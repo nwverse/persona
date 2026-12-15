@@ -61,4 +61,9 @@ func TestFeishuModelCommands(t *testing.T) {
 			t.Fatalf("%s: %+v %v %s", kind, p, ok, note)
 		}
 	}
+	s.models().RememberCustomModel(ctx, "server", "gw", "gpt-custom")
+	command("/modelchange gpt-custom")
+	if p, ok := s.models().ModelPickOf(ctx, "server", "side"); !ok || p.Launcher != "gw" || p.Runtime != "claude" || p.Channel != "gw" || p.Model != "gpt-custom" {
+		t.Fatalf("custom pick %+v: %s", p, note)
+	}
 }

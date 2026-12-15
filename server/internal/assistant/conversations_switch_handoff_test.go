@@ -15,11 +15,36 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// An idle conversation's batch switch is accepted at once, and its handoff waits for the conversation's next message
-// (#14488): that message reaches the target with the summary of what went before, once; the one after it goes as
-// written.
+// Idle acceptance preserves the handoff for exactly one subsequent message (#14488).
 func TestConversationSwitchIdleItemKeepsTheHandoffForTheNextMessage(t *testing.T) {
 	r := newConversationSwitchTestRig(t)
+	started := r.postSwitch(t, `{"conversation_ids":["fresh-chat"],"launcher":"fallback","model":"new-model"}`)
+	conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"fresh-chat": convswitch.Switched})
+	checkNextHandoff(t, r)
+}
+
+func TestConversationSwitchFeishuIdleWithoutBody(t *testing.T) {
+	r, ctx := newConversationSwitchTestRig(t), t.Context()
+	putLaunchers(t, r.s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gateway", Agent: "codex", BaseURL: "https://gateway.example/v1", Model: "gpt"}})
+	q := assistantwire.ChatModelSwitchReq{Target: botTarget{Kind: targetPersona, MachineID: "server", SessionID: "fresh-chat"}, MessageID: "idle", Patch: assistantwire.ChatModelPatch{Runtime: "codex", Channel: "gateway", Model: "gpt"}}
+	book := r.s.convswitch()
+	if got, err := book.ChatSwitch(ctx, q); err != nil || got.Outcome != assistantwire.ChatSwitching {
+		t.Fatal(got, err)
+	}
+	state, _, err := book.Load(ctx)
+	if err != nil || len(state.Batches) != 1 {
+		t.Fatal(state, err)
+	}
+	conversationSwitchTestDrive(t, r.s, state.Batches[0].ID, map[string]string{"fresh-chat": convswitch.Switched})
+	q.MessageID, q.Patch, q.Reset = "reset-idle", assistantwire.ChatModelPatch{}, true
+	if got, err := book.ChatSwitch(ctx, q); err != nil || got.Outcome != assistantwire.ChatSwitched {
+		t.Fatal(got, err)
+	}
+	checkNextHandoff(t, r)
+}
+
+func checkNextHandoff(t *testing.T, r *conversationSwitchTestRig) {
+	t.Helper()
 	ctx := t.Context()
 	to := func(id string) []map[string]any {
 		var out []map[string]any
@@ -31,36 +56,23 @@ func TestConversationSwitchIdleItemKeepsTheHandoffForTheNextMessage(t *testing.T
 		}
 		return out
 	}
-	send := func(text, id string) {
-		t.Helper()
+	if got := to("prepared-chat-1"); len(got) != 0 {
+		t.Fatalf("unexpected delivery: %+v", got)
+	}
+	for i, text := range []string{"the owner's next message", "and one more"} {
+		id := fmt.Sprintf("owner-%d", i+1)
 		if err := r.s.call(ctx, "server", DeviceSessionSend, map[string]any{"session_id": "fresh-chat", "text": text, "client_msg_id": id}, nil); err != nil {
 			t.Fatal(err)
 		}
-	}
-
-	started := r.postSwitch(t, `{"conversation_ids":["fresh-chat"],"launcher":"fallback","model":"new-model"}`)
-	conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"fresh-chat": convswitch.Switched})
-	if got := to("prepared-chat-1"); len(got) != 0 {
-		t.Fatalf("the switch sent something by itself: %+v", got)
-	}
-
-	send("the owner's next message", "owner-1")
-	waitFor(t, "the next message on the target", func() bool {
-		r.s.logicalSweep(ctx)
-		return len(to("prepared-chat-1")) == 1
-	})
-	first := to("prepared-chat-1")[0]
-	if text := fmt.Sprint(first["text"]); first["client_msg_id"] != "owner-1" || !strings.Contains(text, "<persona-context") || !strings.Contains(text, "the owner's next message") {
-		t.Fatalf("the next message did not carry the handoff: %+v", first)
-	}
-
-	send("and one more", "owner-2")
-	waitFor(t, "the message after it", func() bool {
-		r.s.logicalSweep(ctx)
-		return len(to("prepared-chat-1")) == 2
-	})
-	if second := to("prepared-chat-1")[1]; second["client_msg_id"] != "owner-2" || strings.Contains(fmt.Sprint(second["text"]), "<persona-context") {
-		t.Fatalf("the handoff went twice: %+v", second)
+		waitFor(t, "message on the target", func() bool {
+			r.s.logicalSweep(ctx)
+			return len(to("prepared-chat-1")) == i+1
+		})
+		sent := to("prepared-chat-1")[i]
+		body := fmt.Sprint(sent["text"])
+		if sent["client_msg_id"] != id || !strings.Contains(body, text) || strings.Contains(body, "<persona-context") != (i == 0) {
+			t.Fatalf("handoff for %s: %+v", id, sent)
+		}
 	}
 	if got := to("fresh-chat"); len(got) != 0 {
 		t.Fatalf("a message reached the retired source: %+v", got)

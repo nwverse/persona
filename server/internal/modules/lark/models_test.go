@@ -177,3 +177,13 @@ func TestBotModelsReceiptsAndTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestBotModelsUnsetHooks(t *testing.T) {
+	s := newTestService(t, newFakeHub())
+	if got, err := s.SessionModelCatalog(t.Context(), assistantwire.ChatModelQuery{}); err != nil || got.Launcher != "" {
+		t.Fatal(got, err)
+	}
+	if got, err := s.SwitchSessionModel(t.Context(), assistantwire.ChatModelSwitchReq{}); err != nil || got.Outcome != "" {
+		t.Fatal(got, err)
+	}
+}

@@ -190,9 +190,10 @@ const (
 
 // ChatModelQuery addresses a resolved conversation, or its prospective first turn.
 type ChatModelQuery struct {
-	Target    ChatTarget
-	Lang      string
-	Candidate string // optional model to check against the current launcher's list
+	IncludeListed bool // request the live launcher list for legacy model commands
+	Target        ChatTarget
+	Lang          string
+	Candidate     string // optional model to check against the current launcher's list
 }
 
 type ChatModelAlias struct {

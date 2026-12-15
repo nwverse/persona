@@ -95,3 +95,91 @@ func TestChatPatchInheritanceAndCooldown(t *testing.T) {
 		}
 	}
 }
+
+func TestChatCatalogOfflineDiscovery(t *testing.T) {
+	ctx := WithLauncherPurpose(t.Context(), "assistant")
+	c, f := pickFixtureM8(t)
+	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "gone", Model: "last", Effort: "low"})
+	c.CacheLauncherModelRows(ctx, "server", "gw", []proto.AgentModel{{ID: "claude-fable"}})
+	q := assistantwire.ChatModelQuery{Target: assistantwire.ChatTarget{Kind: assistantwire.ChatMain, MachineID: "server", SessionID: "main"}}
+	send := func(context.Context, string, string, map[string]any, i18n.Lang) error {
+		return i18n.Err("assistant-feishu_cards.model_connection")
+	}
+	f.mu.Lock()
+	before := len(f.calls)
+	f.mu.Unlock()
+	cat, err := c.SessionExecutionView(ctx, q, nil, send)
+	if err != nil || cat.Launcher != "gone" || cat.Current.Model != "last" || cat.Current.Effort != "low" || len(cat.Choices) == 0 || len(cat.Aliases) == 0 {
+		t.Fatalf("offline discovery: %+v %v", cat, err)
+	}
+	f.mu.Lock()
+	calls := slices.Clone(f.calls[before:])
+	f.mu.Unlock()
+	for _, call := range calls {
+		if call.Device == "server" {
+			t.Fatalf("discovery called %s", call.Method)
+		}
+	}
+	q.IncludeListed = true
+	if _, err := c.SessionExecutionView(ctx, q, nil, send); err == nil {
+		t.Fatal("live lookup ignored unavailable connection")
+	}
+}
+
+func TestChatChannelOnlyManaged(t *testing.T) {
+	caps := MergeRuntimeCaps(BuiltinRuntimeCaps(), nil)
+	d := ExecDecl{Runtimes: caps, Channels: RunnableRuntimes(map[string]proto.ChannelSupply{
+		"responses": {Name: "responses", Kind: proto.ChannelManaged, Endpoints: []proto.WireProtocol{proto.ProtocolOpenAIResponses}},
+		"messages":  {Name: "messages", Kind: proto.ChannelManaged, Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages}, ModelPolicy: proto.ModelPolicyFixed, Models: []proto.ChannelModel{{Canonical: "m2"}}},
+	}, caps), Aliases: []ExecAlias{{Name: "next", Spec: proto.ExecutionSpec{Channel: "responses", Runtime: "codex"}}, {Name: "other", Spec: proto.ExecutionSpec{Channel: "messages", Runtime: "claude"}}}}
+	base := proto.ExecutionSpec{Runtime: "claude", Channel: "old", Model: "m1", Effort: "high"}
+	for channel, runtime := range map[string]string{"responses": "codex", "messages": "claude"} {
+		v := d.chatResolve("", base, proto.ExecutionSpec{Channel: channel})
+		if v.Blocked() || v.Spec.Channel != channel || v.Spec.Runtime != runtime || v.Spec.Model != "" || v.Spec.Effort != "high" {
+			t.Fatalf("channel %s: %+v", channel, v)
+		}
+	}
+	if v := d.chatResolve("", base, proto.ExecutionSpec{Channel: "messages", Model: "m1"}); !v.Blocked() {
+		t.Fatal("explicit unsupported model silently dropped")
+	}
+}
+
+func TestChatListedCustomStaysOnLauncher(t *testing.T) {
+	ctx := WithLauncherPurpose(t.Context(), "assistant")
+	c, f := pickFixtureM8(t)
+	f.agentModels = map[string][]proto.AgentModel{"gw": {{ID: "m1"}}}
+	const custom = "gpt-custom"
+	c.RememberCustomModel(ctx, "server", "gw", custom)
+	q := assistantwire.ChatModelQuery{Target: assistantwire.ChatTarget{Kind: assistantwire.ChatMain, MachineID: "server", SessionID: "main"}, Candidate: custom, IncludeListed: true}
+	cat, err := c.SessionExecutionView(ctx, q, nil, func(_ context.Context, _, _ string, p map[string]any, _ i18n.Lang) error {
+		p["launcher"], p["model"], p["effort"] = "gw", "m1", "high"
+		return nil
+	})
+	if err != nil || !cat.CandidateListed {
+		t.Fatalf("custom missing: %+v %v", cat.Listed, err)
+	}
+	before := ConversationExecution{Machine: "server", Launcher: cat.Launcher, Runtime: cat.Current.Runtime, Channel: cat.Current.Channel, Model: "m1", Effort: "high"}
+	req := assistantwire.ChatModelSwitchReq{Target: q.Target, ListedLauncher: cat.Launcher, Patch: assistantwire.ChatModelPatch{Model: custom}}
+	got, _, err := c.ChatTargetExecution(ctx, req, before)
+	want := before
+	want.Model = custom
+	if err != nil || got != want {
+		t.Fatalf("listed replacement %+v want %+v err=%v", got, want, err)
+	}
+	req.Patch.Model = "unknown"
+	if _, _, err := c.ChatTargetExecution(ctx, req, before); err == nil {
+		t.Fatal("unlisted model accepted")
+	}
+}
+
+func TestChatCapacityScope(t *testing.T) {
+	ctx := t.Context()
+	c, _ := pickFixtureM8(t)
+	c.models.ZshrcMu.Lock()
+	c.models.Zshrc = map[string][]proto.Launcher{"server": {{Name: "second", QuotaScope: "shared"}, {Name: "third", QuotaScope: "separate"}}}
+	c.models.ZshrcMu.Unlock()
+	c.RecordModelCapacityCooldown(ctx, "server", "first", "shared", "m1", "main", "capacity", time.Now())
+	if c.chatBlockKey(ctx, "server", "second", "m1") != "assistant-feishu_cards.model_cooling" || c.chatBlockKey(ctx, "server", "third", "m1") != "" {
+		t.Fatal("cooldown did not follow the account")
+	}
+}

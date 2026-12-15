@@ -38,7 +38,7 @@ func (s core) botModels(ctx context.Context, f FeishuFeatures, messageID, cmd, m
 		return
 	}
 	ctx = i18n.With(ctx, l)
-	cat, err := s.h.SessionModelCatalog(ctx, assistantwire.ChatModelQuery{Target: t, Lang: string(l), Candidate: model})
+	cat, err := s.h.SessionModelCatalog(ctx, assistantwire.ChatModelQuery{IncludeListed: true, Target: t, Lang: string(l), Candidate: model})
 	if err != nil {
 		note("model_error", i18n.Args{"error": i18n.Localize(err, l)})
 		return

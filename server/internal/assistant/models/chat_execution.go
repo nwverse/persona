@@ -50,6 +50,7 @@ func (c *Component) chatDefault(ctx context.Context, d ExecDecl, machine string,
 func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.ChatModelQuery, dp *assistantwire.TrackDispatchDefaults, send ChatSendModel) (assistantwire.ChatModelCatalog, error) {
 	ctx = WithLauncherPurpose(ctx, "assistant")
 	t := q.Target
+	listed := q.IncludeListed || q.Candidate != ""
 	machine, sid := t.MachineID, t.SessionID
 	lang := i18n.Lang(q.Lang)
 	out := assistantwire.ChatModelCatalog{Efforts: PickEfforts(), Default: true}
@@ -80,9 +81,17 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 				out.Switching = out.Switching || logical.Switch != nil
 			}
 		}
-		l, m, e, err := c.BotMainModel(ctx, machine, sid, lang, send)
-		if err != nil {
-			return out, err
+		// Send resolution may probe the current connection. For discovery, use the
+		// saved selection and last session snapshot even when that connection is down.
+		l, m, e := cmp.Or(p.Launcher, row.Launcher), row.Model, row.Effort
+		if row.RequestedModel != nil {
+			m = *row.RequestedModel
+		}
+		if listed {
+			l, m, e, err = c.BotMainModel(ctx, machine, sid, lang, send)
+			if err != nil {
+				return out, err
+			}
 		}
 		out.Launcher = l
 		out.Current = proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: cmp.Or(p.Model, m), Effort: cmp.Or(p.Effort, e)}
@@ -93,7 +102,7 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 		d = c.ExecDeclFor(ctx, "assistant")
 		out.Launcher, out.Current = c.chatDefault(ctx, d, machine, dp)
 	}
-	if out.Launcher != "" {
+	if listed && out.Launcher != "" {
 		listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		res, err := c.AskLauncherModels(listCtx, machine, out.Launcher, false)
@@ -143,10 +152,13 @@ func (c *Component) chatBlockKey(ctx context.Context, machine, launcher, model s
 		}
 		return "assistant-feishu_cards.model_connection"
 	}
-	if _, bad := c.ModelQuotaUnavailable(ctx, machine, launcher, model); bad {
+	if _, bad := c.modelQuotaUnavailable(ctx, machine, launcher, model, false); bad {
 		return "assistant-feishu_cards.model_cooling"
 	}
-	if _, cooling := c.ModelCapacityCooldown(ctx, machine, launcher, "", model, time.Now()); cooling {
+	seen, _ := c.ZshrcLaunchersLastSeen(ctx)
+	target, _ := launcherInSnapshot(seen, machine, launcher)
+	scope := proto.AgyAccountScope(launcher, target.QuotaScope)
+	if _, cooling := c.ModelCapacityCooldown(ctx, machine, launcher, scope, model, time.Now()); cooling {
 		return "assistant-feishu_cards.model_cooling"
 	}
 	return ""
@@ -226,8 +238,21 @@ func (d ExecDecl) chatResolve(machine string, base, patch proto.ExecutionSpec) E
 	case patch.Runtime != "" && patch.Runtime != base.Runtime:
 		s.Channel, s.Model = patch.Channel, patch.Model
 	case patch.Channel != "" && patch.Channel != base.Channel && patch.Runtime == "":
-		if r := d.Channels[patch.Channel].Runtime; r != "" && r != base.Runtime {
-			s.Runtime, s.Model = r, patch.Model
+		ch := d.channelOn(patch.Channel, machine)
+		runtimes := d.Channels[patch.Channel].Runtimes
+		if ch.Runtime != "" && ch.Runtime != base.Runtime || len(runtimes) > 0 && !slices.Contains(runtimes, base.Runtime) {
+			s.Runtime, s.Model = ch.Runtime, patch.Model
+		} else if patch.Model == "" && proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyFixed {
+			if _, _, ok := FindModel(ch, base.Model); !ok {
+				s.Model = ""
+			}
+		}
+	}
+	if s.Runtime == "" && s.Channel != "" && patch.Effort == "" && base.Effort != "" {
+		route := s
+		route.Effort = ""
+		if v := d.Resolve(route, machine); !v.Blocked() {
+			s.Runtime = v.Spec.Runtime
 		}
 	}
 	if patch.Effort == "" && s.Runtime != base.Runtime {
@@ -259,6 +284,19 @@ func validChatPatch(s proto.ExecutionSpec) bool {
 	return !s.IsZero() && (s.Effort == "" || ValidPickEffort(s.Effort)) && CheckModelID(s.Model) == nil
 }
 
+// chatPickBlock applies the same live checks to a first turn and a switch.
+// Only keys with no machine, connection or model arguments cross the chat boundary.
+func (c *Component) chatPickBlock(ctx context.Context, machine, launcher string, s proto.ExecutionSpec) string {
+	if key := c.chatBlockKey(ctx, machine, launcher, s.Model); key != "" {
+		return key
+	}
+	if c.ModelPickRefusal(ctx, machine, launcher, c.host.Lang(ctx), false) != nil ||
+		c.PickedModelEffortRefusal(ctx, machine, launcher, s.Model, s.Effort) != nil {
+		return "assistant-feishu_cards.model_refused"
+	}
+	return ""
+}
+
 // ChatStart fills the route before Start so even an effort-only choice becomes a durable start pick.
 func (c *Component) ChatStart(ctx context.Context, machine string, p assistantwire.StartParams, patch proto.ExecutionSpec, dp *assistantwire.TrackDispatchDefaults) (assistantwire.StartParams, error) {
 	ctx = WithLauncherPurpose(ctx, "assistant")
@@ -269,13 +307,10 @@ func (c *Component) ChatStart(ctx context.Context, machine string, p assistantwi
 		return p, i18n.Err("assistant-feishu_cards.model_refused")
 	}
 	v := d.chatResolve(machine, base, patch)
-	if v.Blocked() {
-		return p, v.Err()
-	}
-	if v.Spec.Runtime == "" || v.Spec.Channel == "" || v.Launcher == "" {
+	if v.Blocked() || v.Spec.Runtime == "" || v.Spec.Channel == "" || v.Launcher == "" {
 		return p, i18n.Err("assistant-feishu_cards.model_refused")
 	}
-	if key := c.chatBlockKey(ctx, machine, v.Launcher, v.Spec.Model); key != "" {
+	if key := c.chatPickBlock(ctx, machine, v.Launcher, v.Spec); key != "" {
 		return p, i18n.Err(key)
 	}
 	p.MachineID, p.Runtime, p.Channel, p.Model, p.Effort, p.RequireLauncher = machine, v.Spec.Runtime, v.Spec.Channel, v.Spec.Model, v.Spec.Effort, true
@@ -305,19 +340,28 @@ func (c *Component) ChatTargetExecution(ctx context.Context, q assistantwire.Cha
 		if q.ListedLauncher != before.Launcher || patch.Model == "" || patch.Runtime != "" || patch.Channel != "" || patch.Effort != "" {
 			return before, nil, i18n.Err("assistant-feishu_cards.model_refused")
 		}
-		if proto.IsExternalLauncher(before.Launcher) {
-			before.Model = patch.Model
-			return before, nil, nil
+		// The legacy picker accepts remembered IDs on this connection only. A
+		// family-like prefix in a custom ID must never select another launcher.
+		rows := proto.LauncherModels{Models: c.cachedLauncherModelRows(ctx, before.Machine, before.Launcher)}
+		if !ListsModel(rows, patch.Model) && !c.isCustomModel(ctx, before.Machine, before.Launcher, patch.Model) {
+			listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			live, err := c.AskLauncherModels(listCtx, before.Machine, before.Launcher, false)
+			if err != nil || !ListsModel(c.WithCustomModels(ctx, before.Machine, before.Launcher, live), patch.Model) {
+				return before, nil, i18n.Err("assistant-feishu_cards.model_refused")
+			}
 		}
+		base.Model = patch.Model
+		if key := c.chatPickBlock(ctx, before.Machine, before.Launcher, base); key != "" {
+			return before, c.chatAlternatives(ctx, d, before.Machine, d.alternatives(base, before.Machine)), i18n.Err(key)
+		}
+		before.Runtime, before.Channel, before.Model, before.Effort = base.Runtime, base.Channel, base.Model, base.Effort
+		return before, nil, nil
 	}
 	v := d.chatResolve(before.Machine, base, patch)
 	key := "assistant-feishu_cards.model_refused"
-	if !v.Blocked() && (q.ListedLauncher == "" || v.Launcher == q.ListedLauncher) {
-		key = c.chatBlockKey(ctx, before.Machine, v.Launcher, v.Spec.Model)
-		if key == "" && (c.ModelPickRefusal(ctx, before.Machine, v.Launcher, c.host.Lang(ctx), false) != nil ||
-			c.PickedModelEffortRefusal(ctx, before.Machine, v.Launcher, v.Spec.Model, v.Spec.Effort) != nil) {
-			key = "assistant-feishu_cards.model_refused"
-		}
+	if !v.Blocked() {
+		key = c.chatPickBlock(ctx, before.Machine, v.Launcher, v.Spec)
 	}
 	if key != "" {
 		return before, c.chatAlternatives(ctx, d, before.Machine, d.alternatives(v.Spec, before.Machine)), i18n.Err(key)

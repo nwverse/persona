@@ -46,6 +46,7 @@ const (
 
 // ConversationSwitchItem is one conversation's switch in a batch: its before-image, its target and how it went.
 type ConversationSwitchItem struct {
+	ListedPick     bool                         `json:"listed_pick,omitempty"`
 	ResetPick      bool                         `json:"reset_pick,omitempty"`
 	Machine        string                       `json:"machine"`
 	ConversationID string                       `json:"conversation_id"`
@@ -798,9 +799,9 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 		}
 		return true
 	}
-	// External adapters have no runtime/channel declaration. A replacement on the same adapter
-	// still goes through the normal in-place scope and credential checks.
-	if proto.IsExternalLauncher(current.Launcher) && item.Target.Launcher == current.Launcher && strings.HasPrefix(item.OperationID, "fb_sw_") {
+	// A listed replacement is scoped to the same launcher. The launcher-only
+	// pick path also supports custom IDs absent from the channel declaration.
+	if item.ListedPick && item.Target.Launcher == current.Launcher {
 		done, _ := s.runConversationSwitchInPlace(ctx, item, models.SwitchLive, row.Agent)
 		return done
 	}
@@ -878,10 +879,11 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 // on the conversation as its pick does, so the next turn runs on it in the same session and epoch, and the computer
 // switches the running process or restarts it on the same session. No summary is made, so it is switched at once.
 func (c *Component) runConversationSwitchInPlace(ctx context.Context, item *ConversationSwitchItem, level proto.SwitchLevel, agent string) (done, handoff bool) {
-	_, err := c.host.Models().PickModelWithSource(ctx, item.ConversationID, item.Machine, proto.ModelPick{
-		Runtime: item.Target.Runtime, Channel: item.Target.Channel, Launcher: item.Target.Launcher,
-		Model: item.Target.Model, Effort: item.Target.Effort,
-	}, c.host.Lang(ctx), assistantwire.ModelPickSourceSwitch)
+	pick := proto.ModelPick{Runtime: item.Target.Runtime, Channel: item.Target.Channel, Launcher: item.Target.Launcher, Model: item.Target.Model, Effort: item.Target.Effort}
+	if item.ListedPick {
+		pick.Runtime, pick.Channel = "", ""
+	}
+	_, err := c.host.Models().PickModelWithSource(ctx, item.ConversationID, item.Machine, pick, c.host.Lang(ctx), assistantwire.ModelPickSourceSwitch)
 	if conversationSwitchBusyError(err) {
 		item.Outcome, item.Phase = Queued, ""
 		return false, false

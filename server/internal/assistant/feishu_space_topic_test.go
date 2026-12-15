@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -204,8 +205,13 @@ func TestFeishuModelTopicStart(t *testing.T) {
 	start := func(thread string, spec proto.ExecutionSpec) error {
 		return h.StartRun(ctx, rt, target, thread, "first", nil, "", "", map[string]string{"chat": testChat, "thread": thread}, &spec)
 	}
-	if err := start("bad", proto.ExecutionSpec{Runtime: "missing"}); err == nil {
-		t.Fatal("invalid start accepted")
+	e.s.models().RecordModelCapacityCooldown(ctx, "server", "gw", "", "cool", "side", "capacity", time.Now())
+	for thread, spec := range map[string]proto.ExecutionSpec{
+		"bad": {Runtime: "missing"}, "effort": {Channel: "gw", Model: "m1", Effort: "invalid"}, "cooling": {Channel: "gw", Model: "cool"},
+	} {
+		if err := start(thread, spec); err == nil || e.f.sent() != 0 {
+			t.Fatalf("%s: invalid start accepted", thread)
+		}
 	}
 	if err := start("good", proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "m1", Effort: "high"}); err != nil {
 		t.Fatal(err)

@@ -339,10 +339,16 @@ func (s *Service) PendingQuestion(ix proto.Interaction) string { return strings.
 func (s *Service) MainChat(context.Context) (string, string) { return s.ch().main, "server" }
 
 func (s *Service) SessionModelCatalog(_ context.Context, q assistantwire.ChatModelQuery) (assistantwire.ChatModelCatalog, error) {
-	return s.ch().catalog(q)
+	if fn := s.ch().catalog; fn != nil {
+		return fn(q)
+	}
+	return assistantwire.ChatModelCatalog{}, nil
 }
 func (s *Service) SwitchSessionModel(_ context.Context, q assistantwire.ChatModelSwitchReq) (assistantwire.ChatModelSwitchResult, error) {
-	return s.ch().switchModel(q)
+	if fn := s.ch().switchModel; fn != nil {
+		return fn(q)
+	}
+	return assistantwire.ChatModelSwitchResult{}, nil
 }
 
 // EndedText is the core's endedText.

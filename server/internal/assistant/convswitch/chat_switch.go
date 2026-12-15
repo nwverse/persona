@@ -15,8 +15,9 @@ import (
 )
 
 func chatOperationID(message string) string {
-	if len(message) > 122 {
-		return fmt.Sprintf("fb_sw_%x", sha256.Sum256([]byte(message)))
+	message = strings.TrimSpace(message)
+	if len(message) > 122 || strings.HasPrefix(message, "h_") {
+		return fmt.Sprintf("fb_sw_h_%x", sha256.Sum256([]byte(message)))
 	}
 	return "fb_sw_" + message
 }
@@ -87,6 +88,7 @@ func (c *Component) ChatSwitch(ctx context.Context, q assistantwire.ChatModelSwi
 	}
 	item.Target = item.Before
 	item.ResetPick = q.Reset
+	item.ListedPick = q.ListedLauncher != ""
 	if !q.Reset {
 		var alternatives []proto.ExecutionSpec
 		item.Target, alternatives, err = c.host.Models().ChatTargetExecution(ctx, q, item.Before)
@@ -99,7 +101,7 @@ func (c *Component) ChatSwitch(ctx context.Context, q assistantwire.ChatModelSwi
 		}
 	}
 	item.OperationID, item.Outcome = op, Queued
-	batch := ConversationSwitchBatch{ID: randomHex(16), CreatedAt: time.Now().UTC(), Items: []ConversationSwitchItem{item}, FirstTurn: true}
+	batch := ConversationSwitchBatch{ID: randomHex(16), CreatedAt: time.Now().UTC(), Items: []ConversationSwitchItem{item}, FirstTurn: false}
 	state.Batches = append(state.Batches, batch)
 	if err = c.Save(ctx, state); err != nil {
 		return refused, err
