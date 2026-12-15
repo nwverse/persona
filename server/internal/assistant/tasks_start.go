@@ -101,7 +101,9 @@ func (s *Service) startPlanWithOptions(ctx context.Context, id string, edits []P
 }
 
 type automaticPlanRelease struct {
-	replacement *TaskPlan
+	replacement   *TaskPlan
+	standingRev   int64
+	checkStanding bool
 }
 
 func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, edits []PlanTask, remember bool, automatic *automaticPlanRelease, opts planStartOptions) (_ *TaskPlan, err error) {
@@ -331,6 +333,11 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		if err := s.enforcePlacementMachineVerdict(ctx, &p.Tasks[i], p.Tasks[i].Machine, true); err != nil {
 			return nil, err
+		}
+	}
+	if automatic != nil && automatic.checkStanding {
+		if blocked, curRev := standingRevocationBlocksAutoStart(ctx, s, p.Tasks); blocked || curRev != automatic.standingRev {
+			return nil, planInvalid{errors.New("standing authorizations changed; owner confirmation is required")}
 		}
 	}
 	p.State = planStarted

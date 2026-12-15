@@ -91,6 +91,7 @@ type fakeHub struct {
 	itemsFail            int                          // session.items fails this many more times (then recovers)
 	itemsFailPlain       int                          // one-turn completion reads without lazy_images fail this many times
 	items                []proto.Item                 // session.items answers this
+	defaultUserTurn      map[string]bool              // interactive chat sessions that return a default user prompt on turns=1 when items is unset
 	sentItems            map[string][]proto.Item      // user transcript items written by successful assistant.send calls, by session_id
 	omitSentItems        bool                         // suppress sentItems writes to simulate RPC success without a transcript item
 	page                 func(turns int) []proto.Item // when set, session.items answers with this instead (a real transcript's PageTurns)
@@ -249,7 +250,8 @@ type modelCall struct{ System, User string }
 func newFakeHub() *fakeHub {
 	// "Notify tasks from the main chat only in the main chat" is on by default (tasks from the main conversation are quiet, #1731).
 	return &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
-		offline: map[string]bool{}, tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
+		defaultUserTurn: map[string]bool{"conv1": true}, offline: map[string]bool{},
+		tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
 }
 
 // withMachine adds the assistant's machine "server" (no sessions yet).
@@ -498,6 +500,10 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 	}
 	list, ok := f.sessions[p.Device]
 	if !ok {
+		var q map[string]any
+		if p.Device == "" && f.hello.Assistant.MachineID == "" && p.Method == DeviceSessionItems && f.items == nil && f.page == nil && f.nodes[DeviceSessionItems] == nil && json.Unmarshal(p.Params, &q) == nil && q["turns"] == float64(1) && f.defaultUserTurn[fmt.Sprint(q["session_id"])] {
+			return json.Marshal(map[string]any{"items": []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Proceed"}}})
+		}
 		return nil, fmt.Errorf("%w %q", ErrNoDevice, p.Device)
 	}
 	if answer := f.loopbacks[p.Method]; answer != nil {
@@ -590,6 +596,8 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		items := f.items
 		if sid, _ := a["session_id"].(string); sid != "" && len(f.sentItems[sid]) > 0 {
 			items = append(slices.Clone(items), f.sentItems[sid]...)
+		} else if f.items == nil && f.page == nil && a["turns"] == float64(1) && f.defaultUserTurn[sid] {
+			items = []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Proceed"}}
 		}
 		if n, _ := a["turns"].(float64); f.pageTurns && n > 0 {
 			items = lastTurns(items, int(n))

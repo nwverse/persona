@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -619,15 +620,51 @@ func (c *Component) ScheduledTask(ctx context.Context, id string) (Task, bool) {
 	return Task{}, false
 }
 
-// InScheduledTurn: task_plan from session on machine is called in a turn a scheduled task started, as the hub knows it
-// (a round under way there) or as the conversation says (its latest turn began with a scheduled prompt: after a hub
-// restart too). A conversation its own machine cannot read back to it is taken as the ordinary turn it almost always is.
-func (c *Component) InScheduledTurn(ctx context.Context, machine, session string) bool {
-	if c.roundUnderWay(machine, session) {
-		return true
+// TurnProvenance is the three-state origin of a conversation's latest turn.
+type TurnProvenance struct{ kind uint8 }
+
+var (
+	TurnUnknown     = TurnProvenance{0}
+	TurnInteractive = TurnProvenance{1}
+	TurnScheduled   = TurnProvenance{2}
+)
+
+// TurnProvenance classifies the latest turn of session on machine as TurnScheduled (active round or
+// scheduled prompt), TurnInteractive (verified non-empty, non-truncated ordinary user prompt), or
+// TurnUnknown (unreadable, empty, or truncated transcript).
+func (c *Component) TurnProvenance(ctx context.Context, machine, session string) TurnProvenance {
+	if session == "" {
+		return TurnUnknown
+	}
+	if c.roundUnderWay(machine, session) || c.CleanRoundSession(session) {
+		return TurnScheduled
 	}
 	items, ok := c.host.LastTurnItems(ctx, machine, session)
-	return ok && scheduledTurn(items)
+	if !ok || len(items) == 0 || len(items) >= sharedelegation.HandoffTurnMost {
+		return TurnUnknown
+	}
+	_, turn := splitLastTurn(items)
+	if len(turn) == 0 {
+		return TurnUnknown
+	}
+	first := turn[0]
+	if first.Role != "user" || first.Queued || (first.Kind != proto.KindText && first.Kind != proto.KindImage) {
+		return TurnUnknown
+	}
+	if first.Kind == proto.KindText && strings.TrimSpace(first.Text) == "" {
+		return TurnUnknown
+	}
+	src := prompts.ItemSource(first)
+	if first.Wake || (src != nil && (src.Kind == proto.SourcePatrol || src.Kind == proto.SourceFollowup)) {
+		return TurnScheduled
+	}
+	return TurnInteractive
+}
+
+// InScheduledTurn reports whether session on machine is definitely in a scheduled turn (active round or
+// transcript-confirmed patrol/follow-up prompt).
+func (c *Component) InScheduledTurn(ctx context.Context, machine, session string) bool {
+	return c.TurnProvenance(ctx, machine, session) == TurnScheduled
 }
 
 // ClaudeConversation: session on machine is not known to run another agent than Claude Code, the only one whose

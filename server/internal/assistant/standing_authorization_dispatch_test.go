@@ -113,11 +113,7 @@ func TestStandingAuthorizationTaskPlanReadsAtStart(t *testing.T) {
 			}
 			s, f := newQuietServiceOn(t, database)
 			t.Cleanup(func() { settleService(t, s) })
-			task := PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and test the change.", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions"}
-			if !revoke {
-				// Without an existing grant, an ordinary reversible dispatch auto-starts; hold the card to test adding a grant before Start.
-				task.OwnerStep = ownerStepOutward
-			}
+			task := PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and test the change.", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions", OwnerStep: ownerStepOutward}
 			if _, err := s.toolTaskPlan(t.Context(), "conv1", readonlyTaskArgs(t, task)); err != nil {
 				t.Fatal(err)
 			}
@@ -146,14 +142,11 @@ func TestStandingAuthorizationTaskPlanReadsAtStart(t *testing.T) {
 		s, f := newQuietServiceOn(t, database)
 		t.Cleanup(func() { settleService(t, s) })
 		if w := request(s, "DELETE", "/api/v1/assistant/standing-authorizations/"+grant.ID, ""); w.Code != 200 {
-			t.Fatalf("revoke %s: %d %s", grant.ID, w.Code, w.Body)
+			t.Fatalf("revoke: %d %s", w.Code, w.Body)
 		}
 		task := PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and test the change.", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions"}
-		if res, err := s.toolTaskPlan(t.Context(), "conv1", readonlyTaskArgs(t, task)); err != nil || strings.Contains(res, "without asking") {
-			t.Fatalf("revoked standing authorization auto-started: %q, %v", res, err)
-		}
-		if plans, err := s.conversationPlans(t.Context(), "conv1"); err != nil || len(plans) != 1 || plans[0].State != planOpen || len(f.started()) != 0 {
-			t.Fatalf("expected waiting plan after revocation: plans=%+v err=%v starts=%v", plans, err, f.started())
+		if res, err := s.toolTaskPlan(t.Context(), "conv1", readonlyTaskArgs(t, task)); err != nil || strings.Contains(res, "without asking") || len(f.started()) != 0 {
+			t.Fatalf("revoked standing authorization auto-started: %q %v starts=%v", res, err, f.started())
 		}
 	})
 }

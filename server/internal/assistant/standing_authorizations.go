@@ -21,7 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const standingAuthorizationsKey, standingRevokedKey = "assistant.standing_authorizations", "assistant.standing_authorizations_revoked"
+const standingAuthorizationsKey = "assistant.standing_authorizations"
 
 var errStandingConflict = errors.New("standing authorizations changed; read the current revision and try again")
 
@@ -40,10 +40,11 @@ type StandingAuthorization struct {
 	Messages   *MessageAuthorization `json:"messages,omitempty"`
 }
 
-// StandingAuthorizations keeps the revision even after all grants are revoked.
+// StandingAuthorizations keeps the revision and server-owned revoked scopes even after all grants are revoked.
 type StandingAuthorizations struct {
-	Revision       int64                   `json:"revision"`
-	Authorizations []StandingAuthorization `json:"authorizations"`
+	Revision       int64                     `json:"revision"`
+	Authorizations []StandingAuthorization   `json:"authorizations"`
+	RevokedScopes  []cardpolicy.RevokedScope `json:"revoked_scopes,omitempty"`
 }
 
 type standingCASStore interface {
@@ -127,9 +128,10 @@ func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizati
 	if len(in.Authorizations) > 64 {
 		return StandingAuthorizations{}, errors.New("at most 64 standing authorizations are allowed")
 	}
-	out := StandingAuthorizations{Revision: before.Revision + 1, Authorizations: []StandingAuthorization{}}
+	out := StandingAuthorizations{Revision: before.Revision + 1, Authorizations: []StandingAuthorization{}, RevokedScopes: slices.Clone(before.RevokedScopes)}
 	seen := map[string]bool{}
 	normalizeDelegationTargets(&in)
+	var added, removed []StandingAuthorization
 	for _, grant := range in.Authorizations {
 		if err := checkStandingGrant(grant); err != nil {
 			return StandingAuthorizations{}, err
@@ -144,11 +146,9 @@ func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizati
 				}
 			}
 			grant.ID, grant.GrantedAt = "sa_"+randomHex(12), now.UTC()
-		} else {
-			i := slices.IndexFunc(before.Authorizations, func(old StandingAuthorization) bool { return old.ID == grant.ID })
-			if i < 0 || !reflect.DeepEqual(before.Authorizations[i], grant) {
-				return StandingAuthorizations{}, errors.New("existing grant IDs cannot be edited; remove the old grant and add a new one without an ID")
-			}
+			added = append(added, grant)
+		} else if i := slices.IndexFunc(before.Authorizations, func(old StandingAuthorization) bool { return old.ID == grant.ID }); i < 0 || !reflect.DeepEqual(before.Authorizations[i], grant) {
+			return StandingAuthorizations{}, errors.New("existing grant IDs cannot be edited; remove the old grant and add a new one without an ID")
 		}
 		if seen[grant.ID] {
 			return StandingAuthorizations{}, errors.New("duplicate authorization ID")
@@ -156,6 +156,12 @@ func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizati
 		seen[grant.ID] = true
 		out.Authorizations = append(out.Authorizations, grant)
 	}
+	for _, old := range before.Authorizations {
+		if !seen[old.ID] {
+			removed = append(removed, old)
+		}
+	}
+	out.RevokedScopes = cardpolicy.UpdateRevokedScopes(before.RevokedScopes, standingDirPairs(removed), standingDirPairs(added), nil)
 	return out, nil
 }
 
@@ -293,13 +299,14 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 		}, apply: func(ctx context.Context) (string, error) {
 			s.standingMu.Lock()
 			defer s.standingMu.Unlock()
-			if err := s.saveStandingAuthorizations(ctx, before.Revision, after); err != nil {
+			save := after
+			save.RevokedScopes = enrichStandingRevocations(ctx, s, before.RevokedScopes, removed, added)
+			if err := s.saveStandingAuthorizations(ctx, before.Revision, save); err != nil {
 				if errors.Is(err, errStandingConflict) {
 					return "", fmt.Errorf("%w: %w", approvalops.ErrStale, err)
 				}
 				return "", err
 			}
-			recordRevokedStanding(ctx, s.store(), removed)
 			return s.getStandingAuthorizations(ctx)
 		}}, nil
 }
@@ -345,9 +352,8 @@ func (s *Service) standingAuthorizationRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 			return
 		}
-		i := slices.IndexFunc(before.Authorizations, func(grant StandingAuthorization) bool { return grant.ID == r.PathValue("id") })
-		if i >= 0 {
-			after := StandingAuthorizations{Revision: before.Revision + 1, Authorizations: slices.Delete(slices.Clone(before.Authorizations), i, i+1)}
+		if i := slices.IndexFunc(before.Authorizations, func(grant StandingAuthorization) bool { return grant.ID == r.PathValue("id") }); i >= 0 {
+			after := StandingAuthorizations{Revision: before.Revision + 1, Authorizations: slices.Delete(slices.Clone(before.Authorizations), i, i+1), RevokedScopes: enrichStandingRevocations(r.Context(), s, before.RevokedScopes, before.Authorizations[i:i+1], nil)}
 			if err := s.saveStandingAuthorizations(r.Context(), before.Revision, after); err != nil {
 				s.logf("standing authorizations: revoke: %v", err)
 				status, key := http.StatusServiceUnavailable, "http-status.unavailable"
@@ -357,53 +363,51 @@ func (s *Service) standingAuthorizationRoutes() {
 				apierr.Write(w, status, i18n.Err(key))
 				return
 			}
-			recordRevokedStanding(r.Context(), s.store(), before.Authorizations[i:i+1])
 			before = after
 		}
 		apierr.WriteJSON(w, map[string]any{"ok": true, "revision": before.Revision})
 	})
 }
 
-func recordRevokedStanding(ctx context.Context, st Store, removed []StandingAuthorization) {
-	if st == nil {
-		return
-	}
-	var scopes []string
-	_, _ = st.Setting(ctx, standingRevokedKey, &scopes)
-	changed := false
-	for _, g := range removed {
+func standingDirPairs(gs []StandingAuthorization) (out [][2]string) {
+	for _, g := range gs {
 		if g.Messages == nil {
-			var added bool
-			if scopes, added = cardpolicy.AppendRevokedStandingScope(scopes, g.MachineID, g.Directory); added {
-				changed = true
-			}
+			out = append(out, [2]string{g.MachineID, g.Directory})
 		}
 	}
-	if changed {
-		_ = st.PutSetting(ctx, standingRevokedKey, scopes)
-	}
+	return out
 }
 
-func standingBlocksAutoStart(ctx context.Context, s *Service, tasks []PlanTask) bool {
+func readStandingIdentity(ctx context.Context, s *Service, machine, dir string) (proto.RepositoryIdentity, bool) {
+	var out proto.RepositoryIdentity
+	if s.call(ctx, machine, "git.status", map[string]any{"cwd": dir, "identity_only": true}, &out) != nil || out.Version != 1 || !path.IsAbs(out.Cwd) {
+		return proto.RepositoryIdentity{}, false
+	}
+	return out, true
+}
+
+func enrichStandingRevocations(ctx context.Context, s *Service, base []cardpolicy.RevokedScope, removed, added []StandingAuthorization) []cardpolicy.RevokedScope {
+	return cardpolicy.UpdateRevokedScopes(base, standingDirPairs(removed), standingDirPairs(added), func(m, d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, m, d) })
+}
+
+func standingRevocationBlocksAutoStart(ctx context.Context, s *Service, tasks []PlanTask) (bool, int64) {
 	list, err := s.standingAuthorizations(ctx)
-	var revoked []string
-	if err != nil || list.Revision > 0 && len(list.Authorizations) == 0 {
-		return true
+	if err != nil || len(list.RevokedScopes) == 0 {
+		return err != nil, list.Revision
 	}
-	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, standingRevokedKey, &revoked); err != nil {
-			return true
-		}
-	}
-	match := func(m, g, d string) (bool, error) { return s.standingScopeMatches(ctx, m, g, d) }
 	for _, t := range tasks {
-		for _, dir := range []string{t.Cwd, taskRunDir(t)} {
-			if !t.Skipped {
-				if grants, err := s.standingForDirectory(ctx, t.Machine, dir); err != nil || len(grants) > 0 || cardpolicy.MatchesRevokedStanding(revoked, t.Machine, dir, match) {
-					return true
-				}
+		if t.Skipped {
+			continue
+		}
+		paths := []string{t.Cwd, taskRunDir(t)}
+		if t.WorkspaceResolved != nil {
+			for _, repo := range t.WorkspaceResolved.Repositories {
+				paths = append(paths, repo.AbsolutePath)
 			}
 		}
+		if cardpolicy.MatchRevokedScopes(list.RevokedScopes, t.Machine, paths, func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) }) != cardpolicy.ScopeNoMatch {
+			return true, list.Revision
+		}
 	}
-	return false
+	return false, list.Revision
 }

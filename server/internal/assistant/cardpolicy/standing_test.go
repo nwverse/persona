@@ -1,36 +1,73 @@
 package cardpolicy
 
 import (
-	"errors"
+	"encoding/json"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestRevokedStandingScopes(t *testing.T) {
-	scopes, added := AppendRevokedStandingScope(nil, "box", "/code/app/")
-	if !added || len(scopes) != 1 || scopes[0] != "box\n/code/app" {
-		t.Fatalf("unexpected scopes: %+v added=%v", scopes, added)
+func TestRevokedStandingScopesThreeState(t *testing.T) {
+	appID := proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: "/real/app", Root: "/real/app", CommonDir: "/real/app/.git"}
+	wtID := proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: "/wt/app/sub", Root: "/wt/app", CommonDir: "/real/app/.git"}
+	otherID := proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: "/real/other", Root: "/real/other", CommonDir: "/real/other/.git"}
+
+	sc, ok := NewRevokedScope("box", "/code/app", &appID)
+	if !ok {
+		t.Fatal("expected valid revoked scope")
 	}
-	if same, dup := AppendRevokedStandingScope(scopes, "box", "/code/app"); dup || len(same) != 1 {
-		t.Fatalf("duplicate scope added: %+v dup=%v", same, dup)
+	scopes := AppendRevokedScope(nil, sc)
+	// Round-trip JSON through Postgres jsonb representation.
+	raw, err := json.Marshal(scopes)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if same, empty := AppendRevokedStandingScope(scopes, "", "/code/app"); empty || len(same) != 1 {
-		t.Fatalf("empty machine added: %+v", same)
+	var loaded []RevokedScope
+	if err := json.Unmarshal(raw, &loaded); err != nil || len(loaded) != 1 {
+		t.Fatalf("unmarshal revoked scopes: %+v %v", loaded, err)
 	}
-	exact := func(machine, grantDir, targetDir string) (bool, error) {
-		return grantDir == targetDir, nil
+
+	read := func(dir string) (proto.RepositoryIdentity, bool) {
+		switch dir {
+		case "/wt/app/sub":
+			return wtID, true
+		case "/code/other":
+			return otherID, true
+		default:
+			return proto.RepositoryIdentity{}, false
+		}
 	}
-	if !MatchesRevokedStanding(scopes, "box", "/code/app", exact) {
-		t.Fatal("expected matching revoked scope to block")
+	if got := MatchRevokedScopes(loaded, "box", []string{"/code/app"}, read); got != ScopeMatch {
+		t.Fatalf("exact match = %v, want ScopeMatch", got)
 	}
-	if MatchesRevokedStanding(scopes, "box", "/code/other", exact) {
-		t.Fatal("unrelated dir matched revoked scope")
+	if got := MatchRevokedScopes(loaded, "box", []string{"/wt/app/sub"}, read); got != ScopeMatch {
+		t.Fatalf("linked worktree match = %v, want ScopeMatch", got)
 	}
-	if MatchesRevokedStanding(scopes, "other", "/code/app", exact) {
-		t.Fatal("unrelated machine matched revoked scope")
+	if got := MatchRevokedScopes(loaded, "box", []string{"/code/other"}, read); got != ScopeNoMatch {
+		t.Fatalf("disjoint repo = %v, want ScopeNoMatch", got)
 	}
-	failMatch := func(string, string, string) (bool, error) { return false, errors.New("lookup failed") }
-	if !MatchesRevokedStanding(scopes, "box", "/code/other", failMatch) {
-		t.Fatal("scope match error must fail closed")
+	if got := MatchRevokedScopes(loaded, "box", []string{"/code/other", "/wt/app/sub"}, read); got != ScopeMatch {
+		t.Fatalf("multi-repo container with one revoked repo = %v, want ScopeMatch", got)
+	}
+	if got := MatchRevokedScopes(loaded, "box", []string{"/code/unknown"}, read); got != ScopeUnknown {
+		t.Fatalf("unverifiable path on machine with revocation = %v, want ScopeUnknown", got)
+	}
+	// Machine with no revocations does not call readIdentity and returns ScopeNoMatch.
+	called := false
+	if got := MatchRevokedScopes(loaded, "other-box", []string{"/code/unknown"}, func(string) (proto.RepositoryIdentity, bool) {
+		called = true
+		return proto.RepositoryIdentity{}, false
+	}); got != ScopeNoMatch || called {
+		t.Fatalf("unrelated machine = %v (called=%v), want ScopeNoMatch without RPC", got, called)
+	}
+
+	// Narrower subdirectory regrant does NOT clear a repo-root revocation; equal-scope linked worktree regrant DOES clear it.
+	if kept := ClearRegrantedScope(loaded, "box", "/wt/app/sub", &wtID); len(kept) != 1 {
+		t.Fatalf("narrower regrant cleared root revocation: %+v", kept)
+	}
+	wtRootID := proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: "/wt/app", Root: "/wt/app", CommonDir: "/real/app/.git"}
+	if cleared := ClearRegrantedScope(loaded, "box", "/wt/app", &wtRootID); len(cleared) != 0 {
+		t.Fatalf("regrant did not clear revoked scope: %+v", cleared)
 	}
 }
 

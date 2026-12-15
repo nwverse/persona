@@ -608,10 +608,16 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 	}
-	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.schedule().InScheduledTurn(ctx, machine, sessionID) {
-		// A round the hub started has no message of the owner's: "the user asked for this" is only the model's word.
+	turnProv := schedule.TurnUnknown
+	if scope == nil {
+		turnProv = s.schedule().TurnProvenance(ctx, machine, sessionID)
+	}
+	hasWritable := slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return !t.Readonly && !s.pureReadOnlyRolePipeline(ctx, t) })
+	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && turnProv != schedule.TurnInteractive {
 		for i := range a.Tasks {
-			a.Tasks[i].UserRequested = false
+			if turnProv == schedule.TurnScheduled || !a.Tasks[i].Readonly && !s.pureReadOnlyRolePipeline(ctx, a.Tasks[i]) {
+				a.Tasks[i].UserRequested = false
+			}
 		}
 	}
 	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.handedOver(sessionID) {
@@ -663,8 +669,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if inRound {
 		granted = func() func(PlanTask) bool { return s.scheduleGrantCover(ctx, round, machine, sessionID) }
 	}
+	standingRevoked, standingRev := false, int64(0)
+	if scope == nil {
+		standingRevoked, standingRev = standingRevocationBlocksAutoStart(ctx, s, p.Tasks)
+	}
 	step := planOwnerStep(p.Tasks)
-	hardGate := policy.ConfirmOutbound || step != "" ||
+	hardGate := policy.ConfirmOutbound || step != "" || standingRevoked || requestedTerminalCleanup ||
 		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
 			return task.RequestGate != "" || task.continuationNeedsOwner(orchestrates)
 		})
@@ -676,9 +686,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	automatic := scope == nil && !needsOwner && (orchestrates || autoStartReasons != nil)
 	auditedFleet := false
-	if scope == nil && !automatic {
+	if scope == nil && !automatic && !standingRevoked && !requestedTerminalCleanup {
 		fresh := orchestrates && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange && !t.ReadonlyOwnerApproved })
-		eligible := !hardGate && !requestedTerminalCleanup && (!readonlyChange || fresh) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
+		eligible := !hardGate && (!hasWritable || turnProv == schedule.TurnInteractive) && (!readonlyChange || fresh) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
 		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, p, eligible) {
 			automatic, auditedFleet = true, eligible
 			if readonlyChange {
@@ -786,7 +796,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		req := shareTurn.Request()
 		startOpts.shareDelegation = &req
 	}
-	started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement}, startOpts)
+	started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement, standingRev: standingRev, checkStanding: true}, startOpts)
 	if replacement == nil {
 		if err == nil {
 			showPlan(ctx, started)
@@ -1203,7 +1213,7 @@ func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID s
 
 func (s *Service) planFleetAutonomyAllowed(ctx context.Context, machine, sessionID, space string, tasks []PlanTask) bool {
 	if len(tasks) == 0 || strings.TrimSpace(space) != "" || !s.trustedInternalCaller(ctx, machine, sessionID) ||
-		!s.planCapabilityCovers(ctx, machine, sessionID, tasks) || standingBlocksAutoStart(ctx, s, tasks) {
+		!s.planCapabilityCovers(ctx, machine, sessionID, tasks) {
 		return false
 	}
 	homes := s.trustHomes(ctx)
