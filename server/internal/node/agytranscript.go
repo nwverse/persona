@@ -383,7 +383,7 @@ func (f *agyFold) addWithMode(raw []byte, metaOnly bool) {
 		// Pane item IDs deliberately differ from the companion's. Mixing in the conversation
 		// isolates IDs across pane session switches, and named suffixes survive step completions.
 		step.branch = rev.branch
-		if !metaOnly || step.Type == "USER_INPUT" || step.Type == "CHECKPOINT" {
+		if !metaOnly || step.Type == "USER_INPUT" || step.Type == "CHECKPOINT" || (step.Type == "PLANNER_RESPONSE" && slices.ContainsFunc(step.ToolCalls, func(tc *agyToolCall) bool { return tc != nil && strings.TrimPrefix(strings.TrimSpace(tc.Name), "default_api:") == "invoke_subagent" })) {
 			step.key = strconv.Itoa(step.seq) + "@" + agyDigest(conversation+"\n"+step.CreatedAt+"\n"+rev.branch)
 		}
 		steps = slices.Insert(steps, at, step)
