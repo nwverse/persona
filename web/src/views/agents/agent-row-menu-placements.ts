@@ -15,6 +15,7 @@ export const AGENT_ROW_OPEN_SPATIAL = "core/agents.row-open-spatial" satisfies W
 export const AGENT_ROW_OPEN_SPLIT = "core/agents.row-open-split" satisfies WebUIPlacementEntryID;
 export const AGENT_ROW_PIN = "core/agents.row-pin" satisfies WebUIPlacementEntryID;
 export const AGENT_ROW_RENAME = "core/agents.row-rename" satisfies WebUIPlacementEntryID;
+export const AGENT_ROW_AUTO_RENAME = "core/agents.row-auto-rename" satisfies WebUIPlacementEntryID;
 export const AGENT_ROW_MUTE = "core/agents.row-mute" satisfies WebUIPlacementEntryID;
 export const AGENT_ROW_HAND_OFF = "core/agents.row-hand-off" satisfies WebUIPlacementEntryID;
 export const AGENT_ROW_LINK_TODO = "core/agents.row-link-todo" satisfies WebUIPlacementEntryID;
@@ -33,6 +34,7 @@ export const AGENT_ROW_MENU_ENTRY_IDS = [
   AGENT_ROW_OPEN_SPLIT,
   AGENT_ROW_PIN,
   AGENT_ROW_RENAME,
+  AGENT_ROW_AUTO_RENAME,
   AGENT_ROW_MUTE,
   AGENT_ROW_HAND_OFF,
   AGENT_ROW_LINK_TODO,
@@ -54,6 +56,8 @@ export const AGENT_ROW_MENU_DEFAULTS: Readonly<Record<AgentRowMenuEntryID, UIPla
   [AGENT_ROW_OPEN_SPLIT]: "more",
   [AGENT_ROW_PIN]: "more",
   [AGENT_ROW_RENAME]: "more",
+  // opt-in (core-ui-governance.md "Upgrade decisions"): shown only once chosen in Interface Layout
+  [AGENT_ROW_AUTO_RENAME]: "hidden",
   [AGENT_ROW_MUTE]: "more",
   [AGENT_ROW_HAND_OFF]: "more",
   [AGENT_ROW_LINK_TODO]: "more",
@@ -78,6 +82,7 @@ export const AGENT_ROW_MENU_KEY_TO_ID: Readonly<Record<string, AgentRowMenuEntry
   "open-split": AGENT_ROW_OPEN_SPLIT,
   pin: AGENT_ROW_PIN,
   rename: AGENT_ROW_RENAME,
+  "auto-rename": AGENT_ROW_AUTO_RENAME,
   mute: AGENT_ROW_MUTE,
   persona: AGENT_ROW_HAND_OFF,
   "link-todo": AGENT_ROW_LINK_TODO,
@@ -102,13 +107,16 @@ export interface ProjectedAgentRowMenu {
   more: readonly AgentRowMenuEntryID[];
 }
 
+/** Without a Hub projection (an older Hub, not yet adopted), an opt-in entry stays hidden as its default says. */
+const BUNDLED_VISIBLE = AGENT_ROW_MENU_ENTRY_IDS.filter((id) => AGENT_ROW_MENU_DEFAULTS[id] !== "hidden");
+
 const BUNDLED_FALLBACK: ProjectedAgentRowMenu = {
   live: false,
   visibility: AGENT_ROW_MENU_DEFAULTS,
   order: AGENT_ROW_MENU_ENTRY_IDS,
-  visibleOrder: AGENT_ROW_MENU_ENTRY_IDS,
+  visibleOrder: BUNDLED_VISIBLE,
   pinned: [],
-  more: AGENT_ROW_MENU_ENTRY_IDS,
+  more: BUNDLED_VISIBLE,
 };
 
 export function projectAgentRowMenu(
@@ -190,10 +198,16 @@ export function projectAgentRowMenu(
   };
 }
 
+/** Without a Hub projection an entry keeps its bundled default, so an opt-in one (`hidden`) stays out. */
+function shownWithoutHub(item: MenuItem): boolean {
+  const id = AGENT_ROW_MENU_KEY_TO_ID[item.key];
+  return !id || AGENT_ROW_MENU_DEFAULTS[id] !== "hidden";
+}
+
 /** Filter and order governed Agent row menu items while preserving host-protected items (Open in new tab, a browser's
  *  host navigation, and Interrupt/Stop) at the top in their own order. */
 export function applyAgentRowMenuPlacements(items: readonly MenuItem[], projected: ProjectedAgentRowMenu): MenuItem[] {
-  if (!projected.live) return [...items];
+  if (!projected.live) return items.filter(shownWithoutHub);
   const protectedLead: MenuItem[] = [];
   const governed = new Map<AgentRowMenuEntryID, MenuItem>();
   const trailing: MenuItem[] = [];
