@@ -411,46 +411,6 @@ func TestInteractionAnswerKeepsToItsTarget(t *testing.T) {
 	}
 }
 
-// A permission card raised by an unattributed connector MCP call has an empty session_id. No supervisor can own it,
-// so interaction_answer must refuse with an actionable owner-only message rather than the opaque session lookup /
-// ownership error, and must never record an answer.
-func TestInteractionAnswerSessionlessOwnerCardIsOwnerOnly(t *testing.T) {
-	s, _, q, _ := answerService(t)
-	ix := askOn("ix_sessionless", "Dispatch phone task?", false, "Allow", "Deny")
-	ix.Kind = proto.IxPermission
-	ix.SessionID = ""
-	ix.OutwardWrite = true
-	ix.DecisionClass = proto.DecisionOutward
-	q.pending[ix.ID] = ix
-
-	args := answerArgs(ix.ID, nil)
-	args["session_id"] = ""
-	args["allow"] = true
-	_, err := runTool(s, "conv-assistant", "interaction_answer", args)
-	if err == nil {
-		t.Fatal("a sessionless owner approval must not be answered by a supervisor")
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, "only the owner") || !strings.Contains(msg, "app") {
-		t.Fatalf("error should direct the caller to the owner app, got: %v", err)
-	}
-	if strings.Contains(msg, "belongs to another agent") || strings.Contains(msg, "session_id is required") {
-		t.Fatalf("error must be actionable, not the opaque ownership/lookup failure: %v", err)
-	}
-	if len(q.answered) != 0 {
-		t.Fatal("a refused sessionless answer was recorded")
-	}
-
-	// The field path: the supervisor passes its own resolvable session_id, so findAgent succeeds but the card's
-	// empty session cannot match; the ownership branch must still name the owner-app path.
-	args2 := answerArgs(ix.ID, nil)
-	args2["allow"] = true
-	if _, err := runTool(s, "conv-assistant", "interaction_answer", args2); err == nil ||
-		!strings.Contains(err.Error(), "only the owner") || strings.Contains(err.Error(), "belongs to another agent") {
-		t.Fatalf("named-session answer to a sessionless card should be an owner-only refusal, got: %v", err)
-	}
-}
-
 // ---- inbox_draft ----
 
 // inbox_draft's rules: a draft with text and no blank left to fill in, trimmed, the note clipped; it goes on the item

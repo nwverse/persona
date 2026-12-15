@@ -357,7 +357,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		// An approval raised by an unattributed connector/MCP call has no session of its own, so the agent lookup
 		// cannot name it. Tell the supervisor where the decision lives instead of surfacing the opaque lookup error.
 		if ix, ok := s.sessionlessOwnerCard(ctx, strings.TrimSpace(a.InteractionID)); ok {
-			return "", sessionlessOwnerCardError(ix)
+			return "", cardpolicy.SessionlessOwnerAnswerError(ix)
 		}
 		return "", err
 	}
@@ -389,8 +389,8 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 	if ix.MachineID != am.ID || ix.SessionID != c.SessionID {
 		// A sessionless owner card cannot match any named agent; give the actionable owner-only
 		// refusal instead of the misleading "belongs to another agent" (issue #32885).
-		if ix.SessionID == "" && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) {
-			return "", sessionlessOwnerCardError(ix)
+		if cardpolicy.IsSessionlessOwnerDecision(ix) {
+			return "", cardpolicy.SessionlessOwnerAnswerError(ix)
 		}
 		return "", fmt.Errorf("interaction %s belongs to another agent: machine=%s session_id=%s", ix.ID, ix.MachineID, ix.SessionID)
 	}
@@ -597,7 +597,7 @@ func (s *Service) sessionlessOwnerCard(ctx context.Context, id string) (proto.In
 	if id == "" {
 		return proto.Interaction{}, false
 	}
-	if ix, ok := s.pendingIx(id); ok && ix.SessionID == "" {
+	if ix, ok := s.pendingIx(id); ok && cardpolicy.IsSessionlessOwnerDecision(ix) {
 		return ix, true
 	}
 	var got struct {
@@ -607,17 +607,7 @@ func (s *Service) sessionlessOwnerCard(ctx context.Context, id string) (proto.In
 	if err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsGet, map[string]any{"interaction_id": id}, &got); err != nil || !got.OK {
 		return proto.Interaction{}, false
 	}
-	return got.Interaction, got.Interaction.SessionID == ""
-}
-
-// sessionlessOwnerCardError is the actionable refusal for a sessionless owner card. It names the owner-app path so a
-// supervisor/MCP caller does not interpret the opaque lookup failure as a missing agent or a lost task.
-func sessionlessOwnerCardError(ix proto.Interaction) error {
-	kind := "approval"
-	if ix.Kind == proto.IxPlan {
-		kind = "plan"
-	}
-	return fmt.Errorf("interaction %s is a sessionless owner %s from an unattributed connector call: only the owner can decide it in the Persona app's Needs you; a supervisor cannot answer it with interaction_answer", ix.ID, kind)
+	return got.Interaction, cardpolicy.IsSessionlessOwnerDecision(got.Interaction)
 }
 
 var (
