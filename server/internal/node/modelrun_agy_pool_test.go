@@ -422,7 +422,6 @@ func runFakeAgyHelper(args []string) int {
 				stop := make(chan os.Signal, 1)
 				signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 				defer signal.Stop(stop)
-				appendFakeTrace(tracePath, fakeAgyTraceEvent{Mode: "acp", PID: pid, Method: fakeAgyStdinBlocked, SessionID: sid})
 				if gateAddr != "" {
 					conn, err := dialFakeAgyGate(gateAddr, gateToken, fakeAgyStdinBlocked)
 					if err != nil {
@@ -2234,26 +2233,33 @@ func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 	})
 
 	t.Run("request_timeout_unblocks_stalled_prompt_write_and_cleans_up", func(t *testing.T) {
-		fx := setupFakeAgyWarm(t, map[string]string{"FAKE_ACP_MODE": "block_stdin_after_session_new"})
-		bigPrompt := strings.Repeat("Z", 512*1024)
+		const requestTimeout = 3 * time.Second
+		const finishWithin = requestTimeout + 2*time.Second
+		gate := newFakeAgyGate(t)
+		env := gate.env()
+		env["FAKE_ACP_MODE"] = "block_stdin_after_session_new"
+		fx := setupFakeAgyWarm(t, env)
+
 		start := time.Now()
-		_, err := runModelWithNode(t, fx.node, proto.ModelRunParams{
+		result := fx.runAsync(t, t.Context(), proto.ModelRunParams{
 			Launcher:  "agy",
-			Prompt:    bigPrompt,
-			TimeoutMS: 300,
+			Prompt:    strings.Repeat("Z", 512*1024),
+			TimeoutMS: requestTimeout.Milliseconds(),
 		})
-		elapsed := time.Since(start)
-		if runCode(err) != proto.CodeModelRunTimeout {
-			t.Fatalf("expected CodeModelRunTimeout on stalled stdin write, got %v (elapsed %s)", err, elapsed)
+		// The request budget includes startup. Require the fake to stop reading stdin before checking the timeout.
+		conn := gate.wait(t, fakeAgyStdinBlocked)
+		_ = conn.Close()
+
+		select {
+		case r := <-result:
+			elapsed := time.Since(start)
+			if runCode(r.err) != proto.CodeModelRunTimeout || elapsed > finishWithin {
+				t.Fatalf("stalled stdin write returned %v after %s, want CodeModelRunTimeout within %s", r.err, elapsed, finishWithin)
+			}
+		case <-time.After(time.Until(start.Add(finishWithin))):
+			t.Fatalf("stalled stdin write did not return within %s", finishWithin)
 		}
-		if elapsed > 5*time.Second {
-			t.Fatalf("stalled stdin write took too long to abort: %s", elapsed)
-		}
-		events := readFakeTrace(t, fx.tracePath)
-		if !slices.ContainsFunc(events, func(ev fakeAgyTraceEvent) bool { return ev.Method == fakeAgyStdinBlocked }) {
-			t.Fatal("fake ACP did not reach the stdin stall before the request timed out")
-		}
-		for _, ev := range events {
+		for _, ev := range readFakeTrace(t, fx.tracePath) {
 			if ev.Method == "startup" && ev.Cwd != "" {
 				workerDir := filepath.Dir(ev.Cwd)
 				if _, statErr := os.Stat(workerDir); !os.IsNotExist(statErr) {
