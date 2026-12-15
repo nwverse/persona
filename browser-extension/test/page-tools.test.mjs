@@ -62,7 +62,7 @@ async function page(data = {}, getSettings = readState) {
   for (const path of scripts) vm.runInContext(read(path), world, { filename: path });
   await new Promise(setImmediate);
   return {
-    hosts, requests,
+    hosts, requests, runtime: world.chrome.runtime,
     message(type) {
       let result;
       for (const listener of messages) listener({ type }, { id: "test" }, res => { result = res; });
@@ -117,6 +117,14 @@ test("selection, menu and shortcuts opt in independently and reset on removal", 
   await p.set("persona.inPageHotkeys", undefined);
   assert.equal(p.key("p"), false);
   assert.equal(p.hosts.size, 0);
+});
+
+test("a stale tab handles a rejected toggle without changing the selection preference", async () => {
+  const p = await page({ "persona.inPageHotkeys": true });
+  p.runtime.sendMessage = () => Promise.reject(new Error("Extension context invalidated"));
+  assert.equal(p.key("p"), true);
+  await new Promise(setImmediate);
+  assert.equal(p.select(), false);
 });
 
 test("picker requires its own opt-in, stops on removal and obeys site rules", async () => {

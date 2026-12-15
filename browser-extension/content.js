@@ -886,7 +886,7 @@
   // In-page chord fallback: chrome.commands may be unbound or undelivered in some
   // Chromium shells (Dia). background de-duplicates the toggle if both paths fire;
   // startAnnotation's `active` guard makes annotation idempotent.
-  function onInPageHotkey(e) {
+  async function onInPageHotkey(e) {
     if (!e.isTrusted || !inPageHotkeys || !settingsReady) return;
     const action = globalThis.PersonaHotkeys.resolveHotkeyAction(e, {
       bindings: hotkeyBindings || undefined,
@@ -898,7 +898,9 @@
       startAnnotationFromPage();
     } else {
       // All tabs follow the same storage change, including this one.
-      chrome.runtime.sendMessage({ type: "persona.toggleEnabled" });
+      try {
+        await chrome.runtime.sendMessage({ type: "persona.toggleEnabled" });
+      } catch { /* The extension was reloaded while this tab stayed open. */ }
     }
   }
 
