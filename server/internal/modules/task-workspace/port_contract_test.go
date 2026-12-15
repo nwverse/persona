@@ -26,9 +26,8 @@ func TestWorkspacePortContracts(t *testing.T) {
 	for _, port := range []struct {
 		name, selected, declaredOnly string
 	}{
-		// Production selects CheckTarget and WriteError through workspaceHTTPPort,
-		// so both are declaredOnly on the three modapi workspace interfaces.
-		{name: "workspaceHTTPPort", selected: httpMethods},
+		{name: "workspaceTarget", selected: "CheckTarget"},
+		{name: "workspaceErrorWriter", selected: "WriteError"},
 		{
 			name: "WorkspaceConfigPort",
 			selected: `Manager Directions Direction CreateDirection RenameDirection EditDirectionNotes EndDirection
@@ -64,7 +63,7 @@ func TestWorkspacePortContracts(t *testing.T) {
 	} {
 		t.Run(port.name, func(t *testing.T) {
 			pkg := api
-			if port.name == "workspaceHTTPPort" {
+			if port.name == "workspaceTarget" || port.name == "workspaceErrorWriter" {
 				pkg = module
 			}
 			obj := pkg.Scope().Lookup(port.name)

@@ -311,6 +311,40 @@ func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 	})
 }
 
+func TestWorkspaceRoutesRequireTargetAndService(t *testing.T) {
+	var checks, otherChecks atomic.Int64
+	config := &spyWorkspacePort{calls: &checks}
+	service := &spyWorkspacePort{calls: &otherChecks}
+	for _, tc := range []struct {
+		name       string
+		todos      *spyTodoPort
+		want       int
+		wantChecks int64
+	}{
+		{"no target", &spyTodoPort{orchestration: service, governance: service}, http.StatusServiceUnavailable, 0},
+		{"no service", &spyTodoPort{config: config}, http.StatusServiceUnavailable, 0},
+		{"target refused", &spyTodoPort{config: config, orchestration: service, governance: service}, http.StatusTeapot, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &customHost{mux: http.NewServeMux(), todos: tc.todos}
+			if err := (Module{}).Register(h); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{"/hierarchy/example", "/decisions/groups"} {
+				before, otherBefore := checks.Load(), otherChecks.Load()
+				rec := httptest.NewRecorder()
+				h.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, modapi.TaskWorkspacePath+path, nil))
+				if rec.Code != tc.want {
+					t.Errorf("GET %s = %d, want %d", path, rec.Code, tc.want)
+				}
+				if got, other := checks.Load()-before, otherChecks.Load()-otherBefore; got != tc.wantChecks || other != 0 {
+					t.Errorf("GET %s target checks = (%d, %d), want (%d, 0)", path, got, other, tc.wantChecks)
+				}
+			}
+		})
+	}
+}
+
 func TestNilPortsGuardBoardHistoryAndProgressRegistration(t *testing.T) {
 	t.Run("nil_todos_and_tasks_ports", func(t *testing.T) {
 		h := &customHost{mux: http.NewServeMux()}
@@ -326,6 +360,9 @@ func TestNilPortsGuardBoardHistoryAndProgressRegistration(t *testing.T) {
 			modapi.TaskWorkspacePath + "/history",
 			modapi.TaskWorkspacePath + "/history?limit=0",
 			modapi.TaskWorkspacePath + "/health",
+			modapi.TaskWorkspacePath + "/directions",
+			modapi.TaskWorkspacePath + "/hierarchy/example",
+			modapi.TaskWorkspacePath + "/decisions/groups",
 		} {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.Header.Set(roleHeader, "full")
