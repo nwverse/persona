@@ -10,9 +10,11 @@ import {
   type SessionReviewStatus,
 } from "../../lib/session-review-agent";
 import type { Interaction, Session } from "../../lib/types";
-import type { MenuItem } from "../../ui/menu-model";
+import type { HeaderMenuItem } from "./fixed-chat-placements";
 import { toast } from "../../ui/atoms";
 import { t } from "../../i18n";
+
+type ReviewItem = HeaderMenuItem<"session-review" | "session-review-with">;
 
 type ReviewKey =
   | "this_work"
@@ -40,7 +42,7 @@ export function SessionReviewMenuItem({ session, busy: starting, ix: interaction
   session?: Session;
   busy: boolean;
   ix: Interaction[];
-  onItem: (items: MenuItem[]) => void;
+  onItem: (items: ReviewItem[]) => void;
 }) {
   const enabled = useStore((s) => hubHas(s.features, SESSION_REVIEW_FEATURE)) && Boolean(session);
   const [status, setStatus] = useState<SessionReviewStatus>();
@@ -99,8 +101,8 @@ export function SessionReviewMenuItem({ session, busy: starting, ix: interaction
       setStartingReview(false);
     }
   }, [disabled, mid, sid]);
-  const items = useMemo<MenuItem[]>(() => {
-    const primary: MenuItem = {
+  const items = useMemo<ReviewItem[]>(() => {
+    const primary: ReviewItem = {
       key: "session-review",
       label: reviewT("this_work"),
       icon: "pullRequest",
@@ -111,7 +113,7 @@ export function SessionReviewMenuItem({ session, busy: starting, ix: interaction
     const reviewers = status?.reviewers ?? [];
     const defaultInReviewers = reviewers.some((option) => option.launcher === status?.default_launcher);
     if (disabled || reviewers.length === 0 || (reviewers.length === 1 && defaultInReviewers)) return [primary];
-    const picker: MenuItem = {
+    const picker: ReviewItem = {
       key: "session-review-with",
       label: reviewT("review_with"),
       icon: "pullRequest",
