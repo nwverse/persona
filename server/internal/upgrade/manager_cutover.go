@@ -15,15 +15,11 @@ import (
 // ManagerPredecessor accepts an absent legacy manifest entry. An unreadable
 // declaration must stop the handoff before it can select an ordinary update.
 func ManagerPredecessor(declaration json.RawMessage, err error) (int64, error) {
-	if err != nil || declaration == nil {
+	if err != nil || len(declaration) == 0 {
 		return 0, err
 	}
-	// JSON null decodes into an integer as zero. Only omission may do that.
-	var fields struct {
-		From json.RawMessage `json:"manager_from_generation"`
-	}
-	if json.Unmarshal(declaration, &fields) != nil || bytes.Equal(fields.From, []byte("null")) {
-		return 0, fmt.Errorf("invalid Manager preflight declaration")
+	if len(bytes.TrimSpace(declaration)) == 0 {
+		return 0, fmt.Errorf("empty Manager preflight declaration")
 	}
 	policy, err := ParseHubPolicy(declaration)
 	if err != nil {

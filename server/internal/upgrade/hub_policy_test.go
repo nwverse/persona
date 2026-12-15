@@ -186,6 +186,7 @@ func TestCompiledHubPolicySource(t *testing.T) {
 		``, `{}`, `{"format":2}`, `{"format":1,"client":{}}`, `{"format":1,"client":null}`,
 		`{"format":1,"client":{"min_client_protocol":2}}`, `{"format":1,"client":{"min_app_build":50}}`,
 		`{"format":1,"hub_from_generation":1}`, `{"format":1,"config":[{"path":""}]}`,
+		`{"format":1,"hub_from_generation":null}`, `{"format":1,"manager_from_generation":null}`,
 	} {
 		if _, err := compiledHubPolicy([]byte(source), Registry{}); err == nil {
 			t.Errorf("accepted invalid compiled source %q", source)
