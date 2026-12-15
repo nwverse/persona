@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -159,13 +159,8 @@ func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.
 	return p, nil
 }
 
-// reparkError refuses parking task id again after it was parked parks times in a row with no agent turn in between.
-func reparkError(id string, parks int) error {
-	return fmt.Errorf("task %s was parked %d times in a row (re-parked %d times) and its agent did not work in between: a "+
-		"task nobody moves is not waiting, it is stuck. It is not parked again. Close it (cancelled, or accepted when what "+
-		"was done is enough), or state the real decision for the user: needs_user with why_owner, reason, recommend, options "+
-		"and cost_of_waiting", id, parks, parks-1)
-}
+// reparkError refuses a repeated park with no Agent turn between.
+func reparkError(id string, parks int) error { return parkwatch.ReparkRefusal(id, parks) }
 
 // parkedAnswer is what task_review answers a park of task id under the guided policy.
 func parkedAnswer(id string, p Parked, loc *time.Location) string {
@@ -249,24 +244,13 @@ func parkedDueSignal(t Todo, now time.Time) (superviseSignal, bool) {
 }
 
 // laterTime is the later of a and b.
-func laterTime(a, b time.Time) time.Time {
-	if b.After(a) {
-		return b
-	}
-	return a
-}
+var laterTime = parkwatch.LaterTime
 
 // parkKey names one park: when the review parked it.
-func parkKey(r *TaskReview) string { return "parked@" + r.At.UTC().Format(time.RFC3339Nano) }
+func parkKey(r *TaskReview) string { return parkwatch.ParkKey(r.At) }
 
-// parkDueKey names one parked_due reminder of park r: the first carries parkKey, each resend after it adds its number,
-// so a resend is news to the supervision dedup and a reminder already told is not raised under its old key again.
-func parkDueKey(r *TaskReview) string {
-	if r.DueAt.IsZero() {
-		return parkKey(r)
-	}
-	return parkKey(r) + "#resend=" + strconv.Itoa(r.DueResends+1)
-}
+// parkDueKey names one parked_due reminder; resends add their number to the dedup key.
+func parkDueKey(r *TaskReview) string { return parkwatch.ParkDueKey(r.At, r.DueAt, r.DueResends) }
 
 // parkedDueTold keeps on each park in list that a supervision message carried its parked_due (sent, or queued where a
 // restart keeps it), so a manager started again does not tell it a second time; until then the signal is raised again
@@ -297,15 +281,10 @@ func (s *Service) parkedDueTold(ctx context.Context, list []superviseSignal) {
 // (thread). Not an agent's note, a supervisor's answer to a routed card or the hub's default at a deadline (agent),
 // and not what the hub or an extension writes of a task's outcome (outcome, reported): none of those is what a task
 // parked for the owner or for someone else waits for, and its supervisor is not woken for them.
-func decisionEndsPark(source string) bool {
-	return source == db.DecisionManual || source == db.DecisionCard || source == db.DecisionThread
-}
+func decisionEndsPark(source string) bool { return parkwatch.DecisionEndsPark(source) }
 
-// parkWaitsForDecision: a task parked waiting on on waits for an answer (the owner's call, or someone else's), which
-// a decision of the owner's recorded on it may be.
-func parkWaitsForDecision(on string) bool {
-	return on == parkOwnerPriority || on == parkSomeoneElse || on == parkTodoHandoff
-}
+// parkWaitsForDecision reports whether the park waits on an answer an owner decision may end.
+func parkWaitsForDecision(on string) bool { return parkwatch.WaitForDecision(on) }
 
 // decidedPark is the latest park of v that a recorded decision ended (parkDecided), whatever was reviewed since: a
 // review that followed it, parking it again included, does not mean its supervisor heard of the decision, so the

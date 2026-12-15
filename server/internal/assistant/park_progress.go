@@ -25,7 +25,7 @@ type parkWaitReading struct {
 var normalizeParkBlocker = parkwatch.NormalizeBlocker
 
 func reminderOnlyPark(e *ParkEvidence) bool {
-	return e != nil && (e.Kind == "pr_event" || e.PREvent != "" || e.Kind == "merge_review" || e.Kind == "person_reply")
+	return e != nil && parkwatch.ReminderOnly(e.Kind, e.PREvent)
 }
 
 func latestParkReading(v *Supervision) *TaskReview {
@@ -131,11 +131,8 @@ func (v *Supervision) nextParkReading(p Parked, checks []ReviewCheck) (*parkWait
 }
 
 func parkProgressWarning(r *TaskReview) string {
-	if r.WaitReading == nil || r.WaitReading.Count < 2 {
+	if r.WaitReading == nil {
 		return ""
 	}
-	if reminderOnlyPark(r.Evidence) {
-		return fmt.Sprintf("; No progress: %d consecutive identical results; change approach recommended. External event wait: reminder only, no hard re-park limit.", r.WaitReading.Count)
-	}
-	return fmt.Sprintf("; No progress: %d consecutive identical results; change approach recommended. This task_review parked reason must differ from the previous reason. Agent turns do not reset this count.", r.WaitReading.Count)
+	return parkwatch.ProgressWarning(r.WaitReading.Count, reminderOnlyPark(r.Evidence))
 }

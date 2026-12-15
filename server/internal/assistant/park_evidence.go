@@ -366,5 +366,5 @@ func verifyParkTab(todoID string, refs []SessionRef, path []string, lists machin
 }
 
 func parkAgentTargetError(todoID string) error {
-	return fmt.Errorf("parked is refused: evidence.url points to task %s's own Agent conversation. %s", todoID, parkElse)
+	return parkwatch.TargetSelfError(todoID, parkElse)
 }
