@@ -1166,11 +1166,11 @@ internal fun FilePreviewDownloadAction(
                         label = stringResource(R.string.files_save_as),
                         icon = PersonaIcons.folder,
                     ) { onSaveAs(target) },
-                    onShare?.let { share ->
+                    onShare?.let {
                         JAction(
                             label = stringResource(R.string.files_share),
                             icon = PersonaIcons.share,
-                        ) { share(target) }
+                        ) { onShare(target) }
                     },
                 ),
             )
