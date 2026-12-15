@@ -153,7 +153,7 @@ func (c *Component) registerTerminalCooldownRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if !change.Unchanged {
+		if !change.Unchanged() {
 			if _, err := change.Apply(r.Context()); err != nil {
 				apierr.Write(w, http.StatusInternalServerError, err)
 				return
@@ -161,7 +161,7 @@ func (c *Component) registerTerminalCooldownRoutes() {
 		}
 		// Respond with the persisted resolved config, not a fresh snapshot: the operator env override wins only for
 		// the trigger term and must not rewrite the PUT body, matching the route's original response.
-		apierr.WriteJSON(w, terminalCooldownResponse(change.Config))
+		apierr.WriteJSON(w, terminalCooldownResponse(change.Config()))
 	})
 }
 

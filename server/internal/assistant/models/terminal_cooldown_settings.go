@@ -24,16 +24,25 @@ func (c *Component) TerminalCooldownDocument(ctx context.Context) (string, error
 }
 
 // TerminalCooldownChange is a validated settings-tool edit. The root package adapts it into an ownChange; all
-// validation and persistence stay in the models component.
+// validation and persistence stay in the models component. Its fields are unexported with accessors because the
+// domain ratchet counts exported structs with exported fields as app-exported-record and the models group only
+// shrinks that count.
 type TerminalCooldownChange struct {
-	Before string
-	After  string
-	// Config is the resolved configuration the edit persists (the HTTP route responds with it).
-	Config terminalCooldownConfig
-	// Unchanged is true when the submitted document resolves to the same configuration; Apply is nil then.
-	Unchanged bool
-	CardText  func(l i18n.Lang) string
-	Apply     func(ctx context.Context) (string, error)
+	before    string
+	after     string
+	cfg       terminalCooldownConfig
+	unchanged bool
+	cardText  func(l i18n.Lang) string
+	apply     func(ctx context.Context) (string, error)
+}
+
+func (c *TerminalCooldownChange) Before() string                 { return c.before }
+func (c *TerminalCooldownChange) After() string                  { return c.after }
+func (c *TerminalCooldownChange) Config() terminalCooldownConfig { return c.cfg }
+func (c *TerminalCooldownChange) Unchanged() bool                { return c.unchanged }
+func (c *TerminalCooldownChange) CardText(l i18n.Lang) string    { return c.cardText(l) }
+func (c *TerminalCooldownChange) Apply(ctx context.Context) (string, error) {
+	return c.apply(ctx)
 }
 
 // PrepareTerminalCooldown validates a sparse settings document exactly as the HTTP PUT route does, merges it over
@@ -88,18 +97,18 @@ func (c *Component) PrepareTerminalCooldown(ctx context.Context, raw json.RawMes
 		return nil, err
 	}
 	if terminalCooldownConfigEqual(before, cfg) {
-		return &TerminalCooldownChange{Before: string(beforeRaw), After: string(afterRaw), Config: cfg, Unchanged: true}, nil
+		return &TerminalCooldownChange{before: string(beforeRaw), after: string(afterRaw), cfg: cfg, unchanged: true}, nil
 	}
 	return &TerminalCooldownChange{
-		Before: string(beforeRaw),
-		After:  string(afterRaw),
-		Config: cfg,
-		CardText: func(l i18n.Lang) string {
+		before: string(beforeRaw),
+		after:  string(afterRaw),
+		cfg:    cfg,
+		cardText: func(l i18n.Lang) string {
 			return i18n.T(l, "assistant-settings_tool.change_terminal_cooldown", i18n.Args{
 				"changes": terminalCooldownChangeSummary(l, before, cfg),
 			})
 		},
-		Apply: func(ctx context.Context) (string, error) {
+		apply: func(ctx context.Context) (string, error) {
 			if err := st.PutSetting(ctx, ModelTerminalCooldownKey, persisted); err != nil {
 				return "", err
 			}

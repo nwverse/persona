@@ -184,11 +184,11 @@ func (s *Service) setTerminalCooldown(ctx context.Context, raw json.RawMessage) 
 	if err != nil {
 		return nil, err
 	}
-	if change == nil || change.Unchanged {
+	if change == nil || change.Unchanged() {
 		return &ownChange{summary: "assistant.model_terminal_cooldown is unchanged"}, nil
 	}
 	return &ownChange{cardText: change.CardText,
-		preview: &settingChangePreview{before: change.Before, after: change.After}, apply: change.Apply}, nil
+		preview: &settingChangePreview{before: change.Before(), after: change.After()}, apply: change.Apply}, nil
 }
 
 // setLarkAgentModel accepts the same fields as the Web purpose editor. Unlike the older provider-only model groups,

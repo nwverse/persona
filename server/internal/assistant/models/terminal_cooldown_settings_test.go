@@ -53,7 +53,7 @@ func TestTerminalCooldownSettingsPrepareApply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if same == nil || !same.Unchanged || same.Apply != nil {
+	if same == nil || !same.Unchanged() || same.apply != nil {
 		t.Fatalf("default-equal document = %+v, want unchanged without apply", same)
 	}
 
@@ -61,10 +61,10 @@ func TestTerminalCooldownSettingsPrepareApply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if change == nil || change.Unchanged || change.Apply == nil || change.CardText == nil {
+	if change == nil || change.Unchanged() || change.apply == nil || change.cardText == nil {
 		t.Fatalf("valid change incomplete: %+v", change)
 	}
-	if card := change.CardText("en"); !strings.Contains(card, "enabled") && !strings.Contains(card, "{") {
+	if card := change.CardText("en"); !strings.Contains(card, "enabled") {
 		t.Fatalf("card text = %q", card)
 	}
 	if _, err := change.Apply(ctx); err != nil {
