@@ -3,6 +3,5 @@
   "undo": "元に戻す",
   "restored": "元の名前に戻しました",
   "undo_failed": "元の名前に戻せませんでした：{error}",
-  "failed": "{reason} · {title}",
   "retry": "再試行"
 }

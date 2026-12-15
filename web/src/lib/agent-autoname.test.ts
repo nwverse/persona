@@ -81,14 +81,14 @@ describe("Auto Rename", () => {
     hub(() => ({ status: 502, body: { error: "The naming model could not be reached. Try again", code: "model_failed", retryable: true } }));
     await autoRenameAgent(agent);
     let [text, tone, action] = toast.mock.calls.at(-1)!;
-    expect([text, tone]).toEqual([t("agent-autoname.failed", { reason: "The naming model could not be reached. Try again", title: agent.title }), "error"]);
+    expect([text, tone]).toEqual(["The naming model could not be reached. Try again", "error"]);
     expect(action.label).toBe(t("agent-autoname.retry"));
     expect(getSession("m1", "s1")?.title).toBe(agent.title);
 
     hub(() => ({ status: 409, body: { error: "This agent has no conversation to name it from yet", code: "no_dialogue", retryable: false } }));
     await autoRenameAgent(agent);
     [text, tone, action] = toast.mock.calls.at(-1)!;
-    expect(text).toContain("This agent has no conversation to name it from yet");
+    expect(text).toBe("This agent has no conversation to name it from yet");
     expect(action).toBeUndefined();
   });
 

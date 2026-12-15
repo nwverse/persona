@@ -3,6 +3,5 @@
   "undo": "Undo",
   "restored": "Original name restored",
   "undo_failed": "Couldn't restore the original name: {error}",
-  "failed": "{reason} · {title}",
   "retry": "Try Again"
 }

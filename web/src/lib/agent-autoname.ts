@@ -47,9 +47,9 @@ export async function autoRenameAgent(s: Session): Promise<void> {
     // a rename in the app or the Agent finished first: that name stands, which is not a failure
     if (e instanceof ApiError && e.code === "renamed_meanwhile") toast(reason, "info");
     else {
-      const text = t("agent-autoname.failed", { reason, title: sessionTitle(getSession(mid, sid) ?? s) });
+      // only the reason: the action is chosen on this session's own page, and its title can be a whole first prompt
       const retry = () => startAutoRename(getSession(mid, sid) ?? s);
-      toast(text, "error", retryable(e) ? { label: t("agent-autoname.retry"), run: retry } : undefined);
+      toast(reason, "error", retryable(e) ? { label: t("agent-autoname.retry"), run: retry } : undefined);
     }
   } finally {
     setAgentNaming(mid, sid, false);
