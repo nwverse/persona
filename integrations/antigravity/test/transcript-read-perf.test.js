@@ -24,6 +24,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import {
+  clearPagingBrain,
+  hasCachedTranscript,
+  protectActiveTranscript,
   protectBrainDir,
   readTranscript,
   readTranscriptAsync,
@@ -230,6 +233,40 @@ async function checkEvictionDuringPrefixHash(context) {
   assert.equal(unchargedBytes, 0, 'the evicted entry cannot hit while the other two fill the budget')
   assert.deepEqual(reread.steps, first.steps)
 }
+
+it('a list stat racing an active append cannot evict or reread the newer >64 MiB snapshot', async t => {
+  const { root, file } = makeBrainDir(t)
+  const count = makeLargeExport(file, 65)
+  const clock = installFakeNow(t, Date.now() + 5_000)
+  const release = protectActiveTranscript(root)
+  t.after(() => { release(); clearPagingBrain(root) })
+  readTranscript(root, true)
+  const meter = installReadMeter(t, root)
+  const stat = fsPromises.stat
+  let appended = false
+  fsPromises.stat = async (path, ...args) => {
+    const info = await stat(path, ...args)
+    if (path === file && !appended) {
+      appended = true
+      appendFileSync(file, line(makeStep(count, 'new export')))
+      clock.advance(5_000)
+      readTranscript(root, true)
+      meter.reset()
+    }
+    return info
+  }
+  syncBuiltinESMExports()
+  t.after(() => { fsPromises.stat = stat; syncBuiltinESMExports() })
+  const listing = await readTranscriptAsync(root, true, { cold: true })
+  assert.equal(listing.steps.at(-1).content, 'new export')
+  assert.equal(meter.stats.bytesRead, 0, 'an old stat must not look like truncation after a newer poll')
+
+  release()
+  assert.equal((await readTranscriptAsync(root, true)).steps, listing.steps)
+  assert.equal(meter.stats.bytesRead, 0, 'the final list refresh and next turn share a short paging lease')
+  clearPagingBrain(root)
+  assert.equal(hasCachedTranscript(file), false, 'the ordinary limit applies when the lease ends')
+})
 
 it('four watched large exports survive rotation and rejoin the ordinary budget on release', async (context) => {
   const { root } = makeBrainDir(context)

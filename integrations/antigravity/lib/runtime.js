@@ -2214,6 +2214,22 @@ async function advanceListedIncAsync(rawId, priority) {
   });
 }
 
+// An evicted live export still has its turn-start steps and the poller's
+// cursor. The list needs the native suffix for background tasks, even while
+// transcriptOf() is showing ACP steps. Leave cursor ownership with the poller.
+async function listedTurnExport(rawId, turn) {
+  const cursor = turn?.exportCursor;
+  if (!cursor || turn.priorPending.length || cursor.windowStartIndex !== turn.base.steps.length) return null;
+  const delta = await readTranscriptDeltaAsync(brainDirOf(rawId), true, cursor);
+  if (delta.kind === "fallback") return null;
+  const next = delta.cursor;
+  return {
+    steps: [...turn.base.steps, ...next.windowSteps, ...next.trailingSteps],
+    compact: next.compact, branch: next.branch, revision: next.baseRevision,
+    updates: next.baseUpdates, generation: next.baseGeneration, updateVersion: next.baseUpdateVersion,
+  };
+}
+
 async function readListedTranscript(rawId, pid, native, running, cacheLimit, statesFailed) {
   const bDir = brainDirOf(rawId);
   const version = transcriptVersion(bDir, true);
@@ -2325,7 +2341,12 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
   }
   const previousCut = version?.settled && cutNeedsCheck(projection?.cut, native) && cached?.version === version.key
     ? cached.raw?.deref() : undefined;
-  const raw = previousCut || await readTranscriptAsync(bDir, true, { cold: coldRead, priority: readPriority });
+  // A recently written, unprotected export may not yet have a reusable list
+  // projection (for example, after a retry). Retain it only for the paging lease.
+  if (version && !hasLiveWork(pid) && (running || !version.settled)) maybePinPaging(rawId, null, version);
+  const live = liveOverlay(pid);
+  const turnExport = live && !hasCachedTranscript(version?.target) && await listedTurnExport(rawId, live);
+  const raw = previousCut || turnExport || await readTranscriptAsync(bDir, true, { cold: coldRead, priority: readPriority });
   const observedRevision = touchTranscriptRevision(version?.target);
   // Detect rewrites while full prefix verification is pending.
   if (observedRevision && !stopped && !archived.has(rawId)) {
