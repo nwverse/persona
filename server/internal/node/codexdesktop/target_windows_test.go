@@ -47,10 +47,17 @@ func TestCodexPipeUpDoesNotConnect(t *testing.T) {
 			accepted <- struct{}{}
 		}
 	}()
-	time.Sleep(200 * time.Millisecond) // the listener waits for a client by now
-	probe = PipeProbe{}
-	if !probe.Up(name) {
-		t.Fatal("the pipe is not seen")
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	// A fresh probe bypasses the cached negative lookup while the listener starts.
+	for !new(PipeProbe).Up(name) {
+		select {
+		case <-deadline.C:
+			t.Fatal("the pipe is not seen")
+		case <-tick.C:
+		}
 	}
 	select {
 	case <-accepted:
