@@ -239,10 +239,13 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 		opts.ApplySwitch = true
 	}
-	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteAppServer {
-		return n.sendCodex(ctx, id, text, images)
+	sendCodex := func() error {
+		return n.sendCodexInput(ctx, id, text, images, codexInputOptions{steer: opts.Steer})
 	}
-	if handled, err := n.sendCreatedCodexApp(ctx, id, text, images); handled {
+	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteAppServer {
+		return sendCodex()
+	}
+	if handled, err := n.sendCreatedCodexApp(ctx, id, text, images, opts.Steer); handled {
 		return err
 	}
 	if route, ok := sessionRouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
@@ -250,7 +253,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 			if n.codexResumable(ctx, id) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
 				return n.stoppedRefusal(id)
 			}
-			return n.sendCodex(ctx, id, text, images)
+			return sendCodex()
 		}
 	}
 	selected, err := n.sessionSelectedSkills(ctx, id, text)
@@ -304,8 +307,8 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 		if kind == "codex" {
 			// On the default terminal route a modern Codex still runs its thread on the shared
-			// app-server daemon (codex_daemon.go). While a turn is active, queue the follow-up
-			// through thread/queue/add so session.send answers {queued:true} at once and the
+			// app-server daemon (codex_daemon.go). While a turn is active, steer there or
+			// use thread/queue/add so session.send answers {queued:true} at once and the
 			// projected queue renders the row + Send now; typing it into the TUI would block the
 			// echo until turn end (#21867 real-UI acceptance). An idle session keeps the terminal
 			// path below, and a route whose pane lease is gone stays route_unavailable (#18551).
@@ -314,19 +317,18 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 				return derr
 			}
 			if useQueue {
-				return n.sendCodexQueuedAppServer(ctx, id, text, images)
+				return sendCodex()
 			}
 		}
 		if route, ok := sessionRouteFrom(ctx); (!ok || route.Kind != proto.SessionRouteTerminal) && kind == "codex" && n.codexJoined(id) {
 			// On its app-server (codex_daemon.go): a turn or a steer, nothing typed — a draft in its box stays as it is.
-			return n.sendCodex(ctx, id, text, images)
+			return sendCodex()
 		}
 		if kind == "claude" && ps != nil && ps.Agent == "" {
 			n.leaveLimitQuestion(ctx, id, pane) // the switch moves it off its usage limit: Claude Code's question about it goes
 		}
-		if kind == "claude" && host.ParsePane(pane).Kind == host.Tmux && ownerDeliveryOf(ctx) != nil {
-			// An outside Claude's unseen dialog must never take the owner's go-ahead: unlike an ordinary pane's legacy
-			// best-effort read, this route may type only after a successful screen read (#5965).
+		if opts.Steer || (kind == "claude" && host.ParsePane(pane).Kind == host.Tmux && ownerDeliveryOf(ctx) != nil) {
+			// Never press Escape or send an outside owner's go-ahead into an unseen dialog (#5965).
 			opts.readBox = true
 		}
 		if err := n.checkPaneFor(ctx, pane, kind, opts); err != nil {

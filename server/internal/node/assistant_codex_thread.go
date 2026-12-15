@@ -370,6 +370,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	c.p.mu.Unlock()
 	c.mu.Lock()
 	thread, turn := c.threadID, c.turnID
+	waiting := len(c.asks) != 0
 	c.mu.Unlock()
 	_, main := n.writeBoundaryMain(sessionID)
 	writeBoundary := c.p.agent == "codex" && (main || isMain) && c.p.origin != originInbox && n.codexBoundaryApplies(ctx, c.p.writeLaunchPolicy)
@@ -379,6 +380,9 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		}
 	}
 	if turn != "" {
+		if waiting || c.p.compactionInProgress() || n.steerBlocked(sessionID) {
+			return c.queueInput(ctx, thread, input)
+		}
 		err := c.call(ctx, "turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": turn}, nil)
 		if err == nil {
 			if c.p != nil {
@@ -386,7 +390,9 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 			}
 			return nil
 		}
-		n.logger.Printf("assistant codex %s: steer: %v; starting a turn instead", short(thread), err) // the turn just ended
+		if !codexNoActiveTurn(err) {
+			return err
+		}
 	}
 	_, effort := n.modesOf(sessionID)
 	mode := n.codexPermissionMode(sessionID)

@@ -412,8 +412,16 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	f.response = nil // older server rejects the queue method
 	f.reject = "turn/steer"
 	f.mu.Unlock()
+	if err := n.send(t.Context(), id, "blocked", nil, sendOpts{Steer: true}); err == nil || f.count("turn/steer") != 0 {
+		t.Fatalf("rejected queue crossed a blocked card: %v", err)
+	}
+	c.mu.Lock()
+	thread := c.threads[remoteRaw]
+	thread.status = proto.StatusWorking
+	c.threads[remoteRaw] = thread
+	c.mu.Unlock()
 	err := n.send(context.Background(), id, "合成插话", nil, sendOpts{})
-	if err == nil || f.count("thread/queue/add") != 3 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
+	if err == nil || f.count("thread/queue/add") != 4 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
 		t.Fatalf("steer fallback: %v", err)
 	}
 	if err := n.interruptCodex(context.Background(), id); err != nil {
