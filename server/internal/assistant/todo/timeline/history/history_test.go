@@ -1,4 +1,4 @@
-package timeline_test
+package history_test
 
 import (
 	"bytes"
@@ -7,7 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/timeline"
+	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/history"
+	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
 )
 
 // Capture the pre-split reader's bytes, including empty entry lists, absent
@@ -20,7 +21,7 @@ func TestHistoryBytes(t *testing.T) {
 	}
 	var cases []struct {
 		Name     string
-		Input    timeline.Input
+		Input    timelinewire.Input
 		Expected json.RawMessage
 	}
 	if err := json.Unmarshal(data, &cases); err != nil {
@@ -29,7 +30,7 @@ func TestHistoryBytes(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.Name, func(t *testing.T) {
 			c.Input.Loc = time.FixedZone("east", 5*3600+30*60)
-			got, err := json.Marshal(timeline.Derive(c.Input))
+			got, err := json.Marshal(history.Derive(c.Input))
 			if err != nil {
 				t.Fatal(err)
 			}
