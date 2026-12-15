@@ -3,6 +3,7 @@ package decisionformat
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -13,9 +14,9 @@ import (
 func TestCardActionsNumberedChoicesPreserveOriginalLabels(t *testing.T) {
 	options := []assistantwire.TodoDecisionOption{
 		{Label: "Proceed with the proposed schedule after confirming the dependency"},
-		{Label: "Keep the schedule open while the team checks the remaining dependency"},
-		{Label: "Move the target date after everyone reviews the downstream changes"},
-		{Label: "Ask the reviewer for an updated estimate before choosing a date"},
+		{Label: "Review the proposed schedule with the team and wait for the dependency"},
+		{Label: "Review the proposed schedule with the team and move the target date"},
+		{Label: "Review the proposed schedule with the team and request a new estimate"},
 	}
 	for _, tc := range []struct {
 		lang   i18n.Lang
@@ -42,6 +43,10 @@ func TestCardActionsNumberedChoicesPreserveOriginalLabels(t *testing.T) {
 				}
 				if got, want := caption.(assistantwire.BotCardText).Content, tc.prefix+strconv.Itoa(i+2); got != want {
 					t.Errorf("caption = %q, want %q", got, want)
+				}
+				row := CardOptionLine(tc.lang, i+1, option.Label, "Follow-up", false)
+				if !strings.HasPrefix(row, tc.prefix+strconv.Itoa(i+2)) || !strings.Contains(row, option.Label) {
+					t.Errorf("row does not identify the action and preserve the choice: %q", row)
 				}
 				raw, err := json.Marshal(map[string]any{"action": event})
 				if err != nil {

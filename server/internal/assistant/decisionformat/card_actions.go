@@ -15,10 +15,10 @@ func CardActions(l i18n.Lang, todoID, recommend string, options []assistantwire.
 		buttons = append(buttons, botcard.Btn(i18n.T(l, "assistant-reports.verdict_take"), botcard.Primary, map[string]any{"a": "accept", "id": todoID}))
 	}
 	for i, option := range options {
-		if i == 0 && recommend != "" && option.Label == recommend {
+		if IsRecommendedCardOption(i, recommend, option.Label) {
 			continue
 		}
-		label := i18n.T(l, "assistant-reports.decision_pick_option", i18n.Args{"n": i + 1})
+		label := cardOptionCaption(l, i, false)
 		if len(buttons) < 3 {
 			buttons = append(buttons, botcard.Btn(label, botcard.Default, map[string]any{"a": "accept", "id": todoID, "opt": option.Label}))
 			continue
@@ -29,4 +29,25 @@ func CardActions(l i18n.Lang, todoID, recommend string, options []assistantwire.
 		menu = append(menu, botcard.MenuItem{Label: i18n.T(l, "assistant-reports.decision_response_"+response), Value: map[string]any{"resp": response}})
 	}
 	return append(buttons, botcard.Overflow(map[string]any{"a": "accept", "id": todoID}, menu...))
+}
+
+// IsRecommendedCardOption identifies the row represented by the recommendation button.
+func IsRecommendedCardOption(index int, recommendation, label string) bool {
+	return index == 0 && recommendation != "" && label == recommendation
+}
+
+func cardOptionCaption(l i18n.Lang, index int, recommended bool) string {
+	if recommended {
+		return i18n.T(l, "assistant-reports.verdict_take")
+	}
+	return i18n.T(l, "assistant-reports.decision_pick_option", i18n.Args{"n": index + 1})
+}
+
+// CardOptionLine starts with the exact caption used by its button or overflow item.
+func CardOptionLine(l i18n.Lang, index int, label, leadsTo string, recommended bool) string {
+	args := i18n.Args{"caption": cardOptionCaption(l, index, recommended), "label": label, "leads_to": leadsTo}
+	if leadsTo == "" {
+		return i18n.T(l, "assistant-reports.decision_card_option_short", args)
+	}
+	return i18n.T(l, "assistant-reports.decision_card_option", args)
 }
