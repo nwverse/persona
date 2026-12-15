@@ -59,40 +59,31 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 		t.Fatalf("sensitive text to own custody descendant got ok=%v outcome=%q err=%v", ok, outcome, err)
 	}
 
-	// 3. Same sensitive text handed to an unowned agent -> outside boundary, OwnerProposal card.
-	done := make(chan bool, 1)
-	go func() {
-		allowed, _, callErr := s.confirmOutboundTo(ctx, "qa-machine", "qa-plain-1", "box", "stranger-agent", false,
-			"agent_send", "Placeholder ID TEST-0001", "summary", nil)
-		done <- allowed && callErr == nil
-	}()
-	card, gotCard := awaitCard(s)
-	if !gotCard || !card.OwnerProposal || card.ToolName != "agent_send" {
-		t.Fatalf("expected OwnerProposal card for sensitive text outside boundary, got ok=%v card=%+v", gotCard, card)
+	if ok, _, err := s.confirmOutbound(ctx, "qa-machine", "qa-main", "task_create", "Local task", "summary", nil); err != nil || !ok {
+		t.Fatalf("local task: %v %v", ok, err)
 	}
-	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":false}`)}); err != nil {
-		t.Fatal(err)
-	}
-	if <-done {
-		t.Fatal("declined outside-boundary sensitive send succeeded")
-	}
-
-	// 4. Health space (default category health) still confirms even when handing to its own custody descendant.
-	doneHealth := make(chan bool, 1)
-	go func() {
-		allowed, _, callErr := s.confirmOutboundTo(ctx, "qa-machine", "qa-health-1", "box", "child-health", false,
-			"agent_send", "Sleep duration 7h", "health summary", nil)
-		doneHealth <- allowed && callErr == nil
-	}()
-	hCard, gotHCard := awaitCard(s)
-	if !gotHCard || !hCard.OwnerProposal || hCard.SessionID != "qa-health-1" {
-		t.Fatalf("expected OwnerProposal card for health space to own child, got ok=%v card=%+v", gotHCard, hCard)
-	}
-	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: hCard.ID, Answer: json.RawMessage(`{"allow":false}`)}); err != nil {
-		t.Fatal(err)
-	}
-	if <-doneHealth {
-		t.Fatal("declined health-space hand-off succeeded")
+	for _, tc := range []struct{ source, machine, target, tool, text string }{
+		{"qa-plain-1", "box", "stranger-agent", "agent_send", "Placeholder ID TEST-0001"},
+		{"qa-health-1", "box", "child-health", "agent_send", "Sleep duration 7h"},
+		{"qa-health-1", "", "", "task_create", "Sleep duration 7h"},
+		{"qa-main", "qa-machine", "qa-health-1", "a2a_send", "Placeholder ID TEST-0001"},
+		{"qa-main", "", "", "message_send", "Placeholder ID TEST-0001"},
+	} {
+		done := make(chan bool, 1)
+		go func() {
+			allowed, _, callErr := s.confirmOutboundTo(ctx, "qa-machine", tc.source, tc.machine, tc.target, false, tc.tool, tc.text, "summary", nil)
+			done <- allowed && callErr == nil
+		}()
+		card, got := awaitCard(s)
+		if !got || !card.OwnerProposal || card.ToolName != tc.tool || card.SessionID != tc.source {
+			t.Fatalf("expected private approval for %+v, got %+v", tc, card)
+		}
+		if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":false}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if <-done {
+			t.Fatalf("declined transfer succeeded for %+v", tc)
+		}
 	}
 }
 

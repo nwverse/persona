@@ -2262,6 +2262,9 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	return out, doneKeys, func() {
 		if becameDone {
 			s.markAgentSendReplyTodoDone(id, time.Now())
+			if err := s.autonomyEngine().RevokeTodo(context.Background(), s.store(), id); err != nil {
+				s.logf("revoke closed task grants: %v", err)
+			}
 		}
 		if becameTerminal {
 			s.notifyInboxTaskTerminal(todoTerminalEvent(out))
