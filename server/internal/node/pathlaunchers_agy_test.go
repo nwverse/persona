@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func TestAgyPathLaunchers(t *testing.T) {
@@ -261,13 +262,13 @@ func TestExternalAgyRuntimeLauncherBypassesHerdrPane(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeScript(t, filepath.Join(bin, "agy"), `#!/bin/sh
+	fakeexe.Write(t, filepath.Join(bin, "agy"), `#!/bin/sh
 if [ "$1" = "models" ]; then
   printf 'cli-model\tCLI Model\n'
   exit 0
 fi
 exit 0
-`, 0o755)
+`) // agy.exe on Windows (#32726)
 	for _, rc := range []string{".bashrc", ".bash_profile", ".zshrc"} {
 		writeFile(t, filepath.Join(home, rc), "export PATH=\"$HOME/.local/bin\"\n")
 	}

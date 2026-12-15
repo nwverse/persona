@@ -30,8 +30,8 @@ func skipPOSIXOnWindows(t testing.TB, what string) {
 
 // fakeWriters are the calls that write a fake tool so that Windows starts it: fakeexe's, and this package's writers
 // that send a #! body through it.
-var fakeWriters = map[string]bool{"fakeexe.Write": true, "fakeexe.WriteMode": true, "writeScript": true,
-	"writeExecutable": true, "writePathLauncher": true, "writeFakeCodexBin": true, "writeDeliveryScript": true}
+var fakeWriters = map[string]bool{"fakeexe.Write": true, "fakeexe.WriteMode": true, "writeExecutable": true,
+	"writePathLauncher": true, "writeFakeCodexBin": true, "writeDeliveryScript": true}
 
 // handWritten counts, per test file in dir built on Windows too, the #! scripts that do not go through fakeWriters.
 func handWritten(t *testing.T, dir string) map[string]int {
@@ -234,7 +234,7 @@ func TestHandWrittenFakeGuard(t *testing.T) {
 	}
 	for _, body := range []string{
 		"fakeexe.Write(t, filepath.Join(bin, \"gh\"), \"#!/bin/sh\\nexit 0\\n\")",
-		"writeScript(t, p, \"#!/bin/sh\\nexit 0\\n\", 0o755)",
+		"writeExecutable(t, p, \"#!/bin/sh\\nexit 0\\n\")",
 		"fakeexe.Write(t, p, fmt.Sprintf(\"#!/bin/sh\\necho %s\\n\", v))",
 		"fakeexe.WriteMode(t, p, \"#!/bin/sh\\n\"+body, 0o700)",
 		"script := `#!/bin/sh\necho hi\n`\n\tbin := fakeexe.Write(t, p, script)",

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 const scriptKey = "sk-test-0123456789abcdefghij"
@@ -31,16 +30,12 @@ exec claude --settings "$HOME/.claude/providers/demo.settings.json" \
   --effort max "$@"
 `
 
-// writeScript writes body to path; a fake tool (a body starting with #!) through fakeexe, so that Windows starts it
-// as <path>.exe and never hands an extensionless script to PowerShell (#32726).
+// writeScript writes a script the node reads and does not run: a script launcher's probe and wrapper parsing read its
+// text. A fake tool the node runs is written with fakeexe.Write, which Windows starts too (#32726).
 func writeScript(t *testing.T, path, body string, mode os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
-	}
-	if strings.HasPrefix(body, "#!") {
-		fakeexe.WriteMode(t, path, body, mode)
-		return
 	}
 	if err := os.WriteFile(path, []byte(body), mode); err != nil {
 		t.Fatal(err)
