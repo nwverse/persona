@@ -73,6 +73,7 @@ export class PromptSession {
     confirmNoActivity?: () => boolean;
     startSteering?: (send: (blocks: readonly unknown[], options: SteerOptions) => void) => void;
     stopSteering: () => void;
+    onLatestReply?: (reply: PromptResult) => void;
     drain: (pending: Promise<unknown>, failure: unknown) => Promise<boolean>;
   }): Promise<Outcome> {
     const pending = new Set<Request>();
@@ -101,6 +102,7 @@ export class PromptSession {
         // the latest prompt has not returned yet.
         if (latest === request || reply?.stopReason === "cancelled") result = reply;
         if (failure || reply?.stopReason === "cancelled" || !pending.size) resolve({ result, failure });
+        else if (latest === request && reply) options.onLatestReply?.(reply);
       };
       request.done = this.acp.prompt(this.#sessionId, blocks, {
         cancelled: () => request.detached || options.cancelled() || !!steer?.cancelled?.(),
@@ -177,7 +179,7 @@ export class PromptSession {
   }
 }
 import { setTimeout as delay } from "node:timers/promises";
-import { contextWrapped } from "../../runtime-sdk/lib/compat.js";
+import { contextWrapped, findLeadingContextBlocks } from "../../runtime-sdk/lib/compat.js";
 import { inspectImage } from "./media-guard.js";
 import { cleanUserText, isCompactCommand } from "./map.js";
 import { explicitInput, lastRelevantStep } from "./turn-lifecycle.js";
@@ -194,9 +196,20 @@ type PromptBlock = PromptImage | { type: "text"; text: string } |
 export function buildPromptBlocks({ context, text }: PromptSource, images: readonly ImageInput[]): PromptBlock[] {
   const blocks: PromptBlock[] = [];
   if (typeof context === "string" && context.trim()) {
-    const snapshot = context.trim();
-    blocks.push({ type: "resource", resource: { uri: "persona-context:///snapshot.txt", mimeType: "text/plain",
-      text: contextWrapped(snapshot) ? snapshot : `<persona-context>\n${snapshot}\n</persona-context>` } });
+    const resource = (uri: string, text: string) => blocks.push({ type: "resource", resource: { uri, mimeType: "text/plain", text } });
+    // Keep typed records such as recovery in the request, separate from the live snapshot.
+    let snapshot = context.trim(), start = 0, live = "";
+    for (const block of findLeadingContextBlocks(snapshot).blocks) {
+      if (!block.attrs.trim()) continue;
+      resource("persona-context:///typed.txt", snapshot.slice(block.start, block.end));
+      live += snapshot.slice(start, block.start);
+      start = block.end;
+    }
+    snapshot = (live + snapshot.slice(start)).trim();
+    // agy copies non-file resources into USER_REQUEST and then into every checkpoint.
+    // A whole-file URI puts the supplied editor buffer in ADDITIONAL_METADATA. No file is written.
+    if (snapshot) resource("file:///.persona-snapshot",
+      contextWrapped(snapshot) ? snapshot : `<persona-context>\n${snapshot}\n</persona-context>`);
   }
   if (text) {
     const user = { type: "text", text } as const;
