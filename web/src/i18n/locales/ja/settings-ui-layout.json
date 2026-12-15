@@ -220,8 +220,6 @@
   "item_agents_row_pin_desc": "このエージェントを一覧の上部に固定または解除。",
   "item_agents_row_rename": "名前を変更",
   "item_agents_row_rename_desc": "このエージェントセッションの表示タイトルを編集。",
-  "item_agents_row_auto_rename": "自動命名",
-  "item_agents_row_auto_rename_desc": "会話の内容からPersonaがこのAgentに名前を付けます。",
   "item_agents_row_seen": "確認済みにする",
   "item_agents_row_seen_desc": "このエージェントの未読・完了マークを消去。",
   "item_agents_row_stop": "中断",

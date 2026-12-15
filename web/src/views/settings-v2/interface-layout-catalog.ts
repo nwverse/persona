@@ -1865,7 +1865,6 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/agents.row-open-split", titleKey: "settings-ui-layout.item_agents_row_open_split", descKey: "settings-ui-layout.item_agents_row_open_split_desc", icon: "grid", defaultVisibility: "more" },
       { id: "core/agents.row-pin", titleKey: "settings-ui-layout.item_agents_row_pin", descKey: "settings-ui-layout.item_agents_row_pin_desc", icon: "pin", defaultVisibility: "more" },
       { id: "core/agents.row-rename", titleKey: "settings-ui-layout.item_agents_row_rename", descKey: "settings-ui-layout.item_agents_row_rename_desc", icon: "pencil", defaultVisibility: "more" },
-      { id: "core/agents.row-auto-rename", titleKey: "settings-ui-layout.item_agents_row_auto_rename", descKey: "settings-ui-layout.item_agents_row_auto_rename_desc", icon: "sparkles", defaultVisibility: "hidden" },
       { id: "core/agents.row-mute", titleKey: "settings-ui-layout.item_agents_row_mute", descKey: "settings-ui-layout.item_agents_row_mute_desc", icon: "bellOff", defaultVisibility: "more" },
       { id: "core/agents.row-hand-off", titleKey: "settings-ui-layout.item_agents_row_hand_off", descKey: "settings-ui-layout.item_agents_row_hand_off_desc", icon: "spark", defaultVisibility: "more" },
       { id: "core/agents.row-link-todo", titleKey: "settings-ui-layout.item_agents_row_link_todo", descKey: "settings-ui-layout.item_agents_row_link_todo_desc", icon: "todo", defaultVisibility: "more" },

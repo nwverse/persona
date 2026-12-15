@@ -43,9 +43,8 @@ function managed<const ID extends StableID>(
 }
 
 /**
- * The Web composition inventory, keyed by the region rows in scripts/ci/ui_placement_regions.json.
- * Pending regions describe the existing host's composition. Only migratedHosts identifies a live placements consumer.
- * A migrated region can declare pending entries ahead of their Web host bindings.
+ * Web regions grouped by area. Each migratedHosts path identifies a consumer of that region's binding.
+ * Keep entries awaiting a Web binding in pendingEntries.
  * Named entries represent controls or source families, such as conversation references. The host supplies the actual
  * resources, extension contributions and authorized views. Host-protected paths share one policy and stay reachable
  * through the host in both editable chrome and protected surfaces.
@@ -97,7 +96,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "agents.row-menu": [
     {
       ...items("core/agents.row-menu", "core/agents.row-seen", "core/agents.row-attach", "core/agents.row-open-spatial",
-        "core/agents.row-open-split", "core/agents.row-pin", "core/agents.row-rename", "core/agents.row-auto-rename", "core/agents.row-mute",
+        "core/agents.row-open-split", "core/agents.row-pin", "core/agents.row-rename", "core/agents.row-mute",
         "core/agents.row-hand-off", "core/agents.row-link-todo", "core/agents.row-unlink-todo", "core/agents.row-move-direction",
         "core/agents.row-copy-folder", "core/agents.row-copy-resume", "core/agents.row-archive", "core/agents.row-close", "core/agents.row-delete"),
       migratedHosts: [

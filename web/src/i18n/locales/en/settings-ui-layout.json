@@ -223,8 +223,6 @@
   "item_agents_row_pin_desc": "Pin or unpin this agent near the top of the list.",
   "item_agents_row_rename": "Rename",
   "item_agents_row_rename_desc": "Edit the display title of this agent session.",
-  "item_agents_row_auto_rename": "Auto Rename",
-  "item_agents_row_auto_rename_desc": "Let Persona name this agent from its conversation.",
   "item_agents_row_seen": "Mark as Seen",
   "item_agents_row_seen_desc": "Clear the unread or finished indicator on this agent.",
   "item_agents_row_stop": "Interrupt",
