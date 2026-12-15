@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,6 +67,7 @@ type guidedPgHub struct {
 	gitStatus   func(machine, cwd string) (proto.RepositoryIdentity, error)
 	itemsFn     func(machine, session string) ([]proto.Item, error)
 	startPrompt []string
+	startedCh   chan struct{}
 }
 
 func newGuidedPgHub() *guidedPgHub {
@@ -83,6 +85,7 @@ func newGuidedPgHub() *guidedPgHub {
 	base.sessions["box2"] = nil
 	return &guidedPgHub{
 		fleetTestHub: base,
+		startedCh:    make(chan struct{}, 16),
 		itemsFn: func(string, string) ([]proto.Item, error) {
 			return []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Handle this task"}}, nil
 		},
@@ -140,6 +143,10 @@ func (h *guidedPgHub) DeviceCall(ctx context.Context, call assistant.DeviceCall)
 		h.mu.Lock()
 		h.startPrompt = append(h.startPrompt, p.Prompt)
 		h.mu.Unlock()
+		select {
+		case h.startedCh <- struct{}{}:
+		default:
+		}
 		return h.fleetTestHub.DeviceCall(ctx, call)
 	default:
 		return h.fleetTestHub.DeviceCall(ctx, call)
@@ -183,13 +190,19 @@ func (d *guidedPgDevices) CallNode(ctx context.Context, id, method string, param
 
 func newGuidedPgService(t *testing.T, st *guidedPgStore, hub *guidedPgHub) *assistant.Service {
 	t.Helper()
+	var ended atomic.Bool
+	t.Cleanup(func() { ended.Store(true) })
 	s := assistant.New(assistant.Options{
 		Hub:     hub,
 		Store:   func() assistant.Store { return st },
 		Devices: &guidedPgDevices{fleetTestDevices: &fleetTestDevices{hub: hub.fleetTestHub}, pgHub: hub},
 		Trust:   &fleetTestTrust{},
 		Modules: []modapi.Module{},
-		Logf:    t.Logf,
+		Logf: func(format string, args ...any) {
+			if !ended.Load() {
+				t.Logf(format, args...)
+			}
+		},
 	})
 	return s
 }
@@ -235,14 +248,15 @@ func callTaskPlan(t *testing.T, s *assistant.Service, session string, task map[s
 
 func waitForStarts(t *testing.T, hub *guidedPgHub, want int) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(hub.prompts()) >= want {
-			return
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for len(hub.prompts()) < want {
+		select {
+		case <-hub.startedCh:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %d start(s), got %d", want, len(hub.prompts()))
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %d start(s), got %d", want, len(hub.prompts()))
 }
 
 // Item 1: Revoking the last standing authorization (directory or message-only) must not block unrelated directories or machines.
