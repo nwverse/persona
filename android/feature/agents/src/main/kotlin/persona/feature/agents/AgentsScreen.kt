@@ -235,7 +235,7 @@ internal fun AgentsScreen(
     var menu by overlays.menu
     val searchVisibleState = rememberSaveable { mutableStateOf(false) }
     var searchVisible by searchVisibleState
-    val directory = rememberDirectoryPlacement(model, page.includeHidden)
+    val directory = rememberDirectoryPlacement(model, page.includeHidden, sidebar != null)
     val worktreePlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentWorktree)
     val homeChrome = sidebar != null || LocalHomeChrome.current != null
     val isGlass = PersonaTheme.style == AppStyle.Glass

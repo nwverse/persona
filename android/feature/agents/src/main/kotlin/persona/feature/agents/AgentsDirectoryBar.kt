@@ -29,10 +29,14 @@ import persona.core.domain.sort.AgentQuickFilter
 import persona.core.domain.sort.isNestedSubtask
 
 @Composable
-internal fun rememberDirectoryPlacement(model: AgentsViewModel, includeHidden: Boolean): SecondaryPlacement {
+internal fun rememberDirectoryPlacement(
+    model: AgentsViewModel,
+    includeHidden: Boolean,
+    sidebar: Boolean,
+): SecondaryPlacement {
     val directory = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentsDirectory)
-    // A window change can remove the toggle while the temporary filter is active.
-    if (includeHidden && !directory.shown(DirectoryIncludeHidden)) {
+    // The merged sidebar shares the list model but never offers the toggle.
+    if (includeHidden && (sidebar || !directory.shown(DirectoryIncludeHidden))) {
         LaunchedEffect(model) { model.setIncludeHidden(false) }
     }
     return directory
