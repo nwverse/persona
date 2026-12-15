@@ -44,7 +44,7 @@ if [ -z "${PR_WATCH_MERGE_LOCKED:-}" ]; then
   # Not --path-format=absolute: git before 2.31 echoes that option back as a line of output.
   git_common="$(cd "$root" && cd "$(git rev-parse --git-common-dir)" && pwd -P)"
   python3 - "$git_common/persona-pr-merge.lock" "$root/scripts/hooks/merge-pr.sh" "$@" <<'PY'
-import os, subprocess, sys, time
+import os, signal, subprocess, sys, time
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
 bash = "bash"
 if os.name == "nt":  # Windows Python has no fcntl: lock the file's first byte, trying again each second while held.
@@ -61,8 +61,16 @@ else:
     import fcntl
     fcntl.flock(fd, fcntl.LOCK_EX)
 with open(sys.argv[2], "rb") as source:
-    result = subprocess.run([bash, "-s", "--"] + sys.argv[3:], stdin=source, env=os.environ)
-raise SystemExit(result.returncode)
+    proc = subprocess.Popen([bash, "-s", "--"] + sys.argv[3:], stdin=source, env=os.environ)
+if os.name != "nt":
+    def _forward(signum, _frame):
+        try:
+            proc.send_signal(signum)
+        except OSError:
+            pass
+    signal.signal(signal.SIGTERM, _forward)
+    signal.signal(signal.SIGINT, _forward)
+raise SystemExit(proc.wait())
 PY
   exit "$?"
 fi
@@ -193,10 +201,15 @@ if [ "${PERSONA_MERGE_SKIP_VERIFY:-0}" = "1" ]; then
   echo "merge-pr: WARNING: skipping pre-merge build/test verification for #$pr (PERSONA_MERGE_SKIP_VERIFY=1)" >&2
 else
   verify_rc=0
-  python3 "$root/scripts/ci/merge_verify.py" --root "$root" --base "$base_sha" --head "$head" || verify_rc=$?
+  python3 "$root/scripts/ci/merge_verify.py" --root "$root" --base "$base_sha" --head "$head" &
+  verify_pid=$!
+  trap 'kill -TERM "$verify_pid" 2>/dev/null || true; wait "$verify_pid" 2>/dev/null || true; rm -rf "$tmp"; exit 143' TERM
+  trap 'kill -INT "$verify_pid" 2>/dev/null || true; wait "$verify_pid" 2>/dev/null || true; rm -rf "$tmp"; exit 130' INT
+  wait "$verify_pid" || verify_rc=$?
+  trap - TERM INT
   if [ "$verify_rc" -eq 1 ]; then
     echo "merge-pr: #$pr not merged: pre-merge build/test verification failed on the latest $base (above). Fix in the PR first, or set PERSONA_MERGE_SKIP_VERIFY=1 for an emergency bypass." >&2
-    exit 1
+    exit 3
   elif [ "$verify_rc" -ne 0 ]; then
     echo "merge-pr: #$pr not merged: pre-merge build/test verification could not complete (exit $verify_rc, above). Fix the environment/timeout or set PERSONA_MERGE_SKIP_VERIFY=1 for an emergency bypass." >&2
     exit "$verify_rc"

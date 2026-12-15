@@ -46,7 +46,7 @@ RATCHET_SCRIPTS = ("changed_ratchets.py", "sleep_ratchet.py", "web_font_ratchet.
                    "ui_placement_ratchet.py", "ui_placement_parity.py", "ui_placement_baseline.json",
                    "wire_types_ratchet.py", "merge_wire_types.py",
                    "merge_assistant_root.py", "docs_english_ratchet.py", "merge_docs_checks.py", "merge_gofmt.py",
-                   "merge_verify.py", "voice_package_record.py", "ratchet_base.py")  # scripts/ci
+                   "merge_verify.py", "go_failure_compare.py", "voice_package_record.py", "ratchet_base.py")  # scripts/ci
 GO_TEST = "server/internal/demo/demo_test.go"
 
 class MergePrTests(unittest.TestCase):
@@ -66,6 +66,7 @@ class MergePrTests(unittest.TestCase):
                          "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                          "GIT_AUTHOR_NAME": "Test User", "GIT_AUTHOR_EMAIL": "test@example.com",
                          "GIT_COMMITTER_NAME": "Test User", "GIT_COMMITTER_EMAIL": "test@example.com",
+                         "PERSONA_MERGE_SKIP_VERIFY": "1",
                          "FAKE_GH_STATE": str(self.state), "FAKE_GH_LOG": str(self.log)})
         words = self.home / ".config/persona/private-words.txt"
         words.parent.mkdir(parents=True)
@@ -627,8 +628,10 @@ class MergePrTests(unittest.TestCase):
         self.git("commit", "-q", "-m", "Add server module")
         self.git("push", "-q", "origin", "main")
 
-    def _run_merge_with_env(self, pr, extra_env=None):
+    def _run_merge_with_env(self, pr, extra_env=None, enable_verify=True):
         env = dict(self.env)
+        if enable_verify:
+            env.pop("PERSONA_MERGE_SKIP_VERIFY", None)
         if extra_env:
             env.update(extra_env)
         self.state.write_text(json.dumps({"pr": pr, "at_merge": None}), encoding="utf-8")
@@ -642,7 +645,7 @@ class MergePrTests(unittest.TestCase):
         self._init_go_module_on_main()
         work_tmp = self.home / "verify-tmp"
         work_tmp.mkdir()
-        tmp_env = {"TMPDIR": str(work_tmp), "TMP": str(work_tmp), "TEMP": str(work_tmp)}
+        tmp_env = {"PERSONA_MERGE_VERIFY_TMPDIR": str(work_tmp)}
 
         # Clean Go PR merges.
         head_ok = self.open_pr(files={
@@ -653,13 +656,13 @@ class MergePrTests(unittest.TestCase):
         self.assertEqual(len(self.merges(calls_ok)), 1)
         self.assertEqual(list(work_tmp.glob("merge-verify-*")), [])
 
-        # Failing test is refused with package/test name and opt-out hint, and cleaned up.
+        # Failing test is refused with dedicated exit 3, package/test name, and opt-out hint, and cleaned up.
         self.log.unlink(missing_ok=True)
         head_fail = self.open_pr(files={
             "server/pkg/api/api.go": "package api\n\nfunc Value() int { return 99 }\n",
         })
         res_fail, calls_fail = self._run_merge_with_env(self.view(head_fail), tmp_env)
-        self.assertEqual(res_fail.returncode, 1, res_fail.stdout + res_fail.stderr)
+        self.assertEqual(res_fail.returncode, 3, res_fail.stdout + res_fail.stderr)
         self.assertEqual(self.merges(calls_fail), [])
         self.assertIn("TestValue", res_fail.stderr)
         self.assertIn("PERSONA_MERGE_SKIP_VERIFY=1", res_fail.stderr)
@@ -676,7 +679,7 @@ class MergePrTests(unittest.TestCase):
         self.assertIn("PERSONA_MERGE_SKIP_VERIFY=1", res_skip.stderr)
         self.assertEqual(len(self.merges(calls_skip)), 1)
 
-        # Compile break against moved main is refused and cleaned up.
+        # Compile break against moved main is refused with exit 3 and cleaned up.
         self.log.unlink(missing_ok=True)
         head_caller = self.open_pr(files={
             "server/pkg/caller/caller.go": (
@@ -695,7 +698,7 @@ class MergePrTests(unittest.TestCase):
         self.git("commit", "-q", "-m", "Change Value signature on main")
         self.git("push", "-q", "origin", "main")
         res_compile, calls_compile = self._run_merge_with_env(self.view(head_caller), tmp_env)
-        self.assertEqual(res_compile.returncode, 1, res_compile.stdout + res_compile.stderr)
+        self.assertEqual(res_compile.returncode, 3, res_compile.stdout + res_compile.stderr)
         self.assertEqual(self.merges(calls_compile), [])
         self.assertIn("go build ./... failed in server", res_compile.stderr)
         self.assertIn("example.com/mergepr/server/pkg/caller", res_compile.stderr)
@@ -716,9 +719,7 @@ class MergePrTests(unittest.TestCase):
             self.view(head),
             {
                 "PATH": str(slow_bin) + os.pathsep + self.env["PATH"],
-                "TMPDIR": str(work_tmp),
-                "TMP": str(work_tmp),
-                "TEMP": str(work_tmp),
+                "PERSONA_MERGE_VERIFY_TMPDIR": str(work_tmp),
                 "PERSONA_MERGE_VERIFY_BUILD_TIMEOUT": "1",
             },
         )

@@ -2,13 +2,13 @@
 
 `main-verify-fix-loop` is a maintainer-side workflow for checking new `main` commits after PRs merge. It is independent
 of `pr-review-merge-loop`: the PR watcher performs semantic review and exact-head merging (and `scripts/hooks/merge-pr.sh`
-runs `scripts/ci/merge_verify.py` under its merge lock to build and test touched and dependent Go modules/packages,
-compile-check skipped reverse importers, run partitioned tests for directly changed heavy packages, and verify web
-typecheck/build in a credential-free detached worktree of the latest base before merging, unless bypassed with
+runs `scripts/ci/merge_verify.py` under its merge lock to build and test-compile touched and dependent Go modules,
+run light-package Go tests with base-failure attribution, and verify web typecheck/build on a detached temporary
+worktree of the latest base with credential environment variables stripped before merging, unless bypassed with
 `PERSONA_MERGE_SKIP_VERIFY=1`); this watcher runs post-merge repository build/vet/rule checks (plus any configured
-`extra_lanes`, catching issues from direct GitHub merges, bypassed merges, Postgres-backed tests or checks outside the
-fast pre-merge gate) and opens a normal repair PR when a check fails. Neither service changes GitHub rulesets, pushes
-directly to `main` or substitutes for hosted post-merge CI.
+`extra_lanes`, catching issues from direct GitHub merges, bypassed merges, heavy-package or Postgres-backed tests, or
+checks outside the fast pre-merge gate) and opens a normal repair PR when a check fails. Neither service changes GitHub
+rulesets, pushes directly to `main` or substitutes for hosted post-merge CI.
 
 The project skill is `.claude/skills/main-verify-fix-loop/SKILL.md`. Its implementation is
 `scripts/operations/main_watch.py`, with explicit lanes in `main_watch_verify.py`. It reuses the PR watcher's bounded

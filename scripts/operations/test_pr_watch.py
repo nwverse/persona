@@ -4398,6 +4398,62 @@ class PrepareWorktreeTests(unittest.TestCase):
         finally:
             self.watcher.remove_worktree("example/one", worktree)
 
+    def test_merge_verify_exit_3_blocks_same_head_base_comments_once_and_retries_on_new_base(self):
+        """N-P1-1: merge-pr.sh exit 3 blocks same head+base with one comment per head, retries on base move;
+        exit 2 retries with backoff without posting a comment."""
+        head = "a" * 40
+        base1 = "b" * 40
+        base2 = "c" * 40
+        repo = "nwverse/persona"
+        self.watcher.repositories[repo] = dict(self.watcher.repositories["example/one"], name=repo, merge=True)
+        config = self.watcher.repositories[repo]
+        comments = []
+
+        def fake_comment(r, n, body):
+            comments.append((r, n, body))
+
+        current = self.watcher.state.put(repo, 9, head, evidence_key=f"{repo}#9@{base1}..{head}",
+                                         base=base1, format=pr_watch.FORMAT_VERSION, merge_attempts=0)
+        refusal_res = subprocess.CompletedProcess(["merge-pr.sh"], 3, "", "merge verify: go build failed in server")
+        with patch.object(pr_watch, "require_local_gate", return_value=None), \
+             patch.object(pr_watch, "run", return_value=refusal_res), \
+             patch.object(self.watcher, "comment", side_effect=fake_comment):
+            self.watcher.finish_merge(config, pr(number=9, head=head, baseRefOid=base1), current)
+
+        saved = self.watcher.state.get(repo, 9)
+        self.assertEqual(saved["outcome"], "merge_failed")
+        self.assertTrue(saved["blocking"])
+        self.assertTrue(saved["merge_verify_blocked"])
+        self.assertEqual(saved["base"], base1)
+        self.assertEqual(saved["retry_after"], 0)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("Pre-merge verification", comments[0][2])
+        # Same head + same base is skipped; moved base triggers a retry.
+        self.assertTrue(self.watcher.unchanged_head_complete_or_waiting(repo, 9, head, current_base=base1))
+        self.assertFalse(self.watcher.unchanged_head_complete_or_waiting(repo, 9, head, current_base=base2))
+
+        # A second refusal on the same head after base moves must NOT post a duplicate PR comment.
+        current2 = {"head": head, "base": base2, "evidence_key": f"{repo}#9@{base2}..{head}", "merge_attempts": 1}
+        with patch.object(pr_watch, "require_local_gate", return_value=None), \
+             patch.object(pr_watch, "run", return_value=refusal_res), \
+             patch.object(self.watcher, "comment", side_effect=fake_comment):
+            self.watcher.finish_merge(config, pr(number=9, head=head, baseRefOid=base2), current2)
+        self.assertEqual(len(comments), 1, "must post at most one merge-verify comment per head")
+
+        # Infrastructure failure (exit 2) is non-blocking backoff retry and posts no PR comment.
+        infra_res = subprocess.CompletedProcess(["merge-pr.sh"], 2, "", "merge verify: timed out")
+        current3 = {"head": "d" * 40, "base": base2, "evidence_key": f"{repo}#10@{base2}.." + "d" * 40, "merge_attempts": 0}
+        with patch.object(pr_watch, "require_local_gate", return_value=None), \
+             patch.object(pr_watch, "run", return_value=infra_res), \
+             patch.object(self.watcher, "comment", side_effect=fake_comment):
+            self.watcher.finish_merge(config, pr(number=10, head="d" * 40, baseRefOid=base2), current3)
+        saved_infra = self.watcher.state.get(repo, 10)
+        self.assertEqual(saved_infra["outcome"], "merge_failed")
+        self.assertFalse(saved_infra["blocking"])
+        self.assertFalse(saved_infra["merge_verify_blocked"])
+        self.assertGreater(saved_infra["retry_after"], time.time())
+        self.assertEqual(len(comments), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
