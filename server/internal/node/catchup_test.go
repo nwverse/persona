@@ -122,11 +122,21 @@ func shortTempDir(t testing.TB) string {
 // removal does there: a file that a process ending with the test still holds open can't be removed until it has gone.
 func removeShortTempDir(dir string) error {
 	err := os.RemoveAll(dir)
-	for deadline := time.Now().Add(2 * time.Second); err != nil && runtime.GOOS == "windows" && time.Now().Before(deadline); {
-		time.Sleep(50 * time.Millisecond)
-		err = os.RemoveAll(dir)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
 	}
-	return err
+	retry := time.NewTicker(50 * time.Millisecond)
+	defer retry.Stop()
+	deadline := time.After(2 * time.Second)
+	for err != nil {
+		select {
+		case <-deadline:
+			return err
+		case <-retry.C:
+			err = os.RemoveAll(dir)
+		}
+	}
+	return nil
 }
 
 // shortTempDirs holds each running test's shortTempDir directories (testing.TB → *shortDirs) until its cleanup.
