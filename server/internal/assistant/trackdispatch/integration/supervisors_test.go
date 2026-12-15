@@ -215,6 +215,7 @@ func TestSpaceSupervisorReadonlyReview(t *testing.T) {
 			}
 			now := time.Now().UTC().Add(-time.Minute)
 			hub.sessions = append(hub.sessions, proto.Session{MachineID: "server", SessionID: worker, Agent: "claude", Cwd: "/example", Status: proto.StatusDone, UpdatedAt: now})
+			service := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Logf: t.Logf})
 			// Seed a started assignment so review must resolve its execution binding after transfer.
 			tasks, err := json.Marshal([]assistant.PlanTask{{Title: criterion, TodoID: todo, Machine: "server", Readonly: true, UserRequested: true, Audience: tc.audience}})
 			check(err)
@@ -227,7 +228,6 @@ func TestSpaceSupervisorReadonlyReview(t *testing.T) {
 				supervisor = lead // Exercise an existing cross-space assignment.
 			}
 			check(store.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: todo, Supervisor: supervisor, SupervisorSource: "plan", DoneWhen: []string{criterion}, UpdatedAt: now}))
-			service := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Logf: t.Logf})
 			role := func(id string) string {
 				t.Helper()
 				text := service.Context(ctx, assistant.ContextParams{MachineID: "server", SessionID: id}).Text
