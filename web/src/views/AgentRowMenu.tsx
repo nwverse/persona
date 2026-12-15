@@ -3,6 +3,7 @@ import { useEffect, useMemo } from "react";
 import { t } from "../i18n";
 import { offerSessionDelete } from "../lib/agent-archives";
 import { canMarkAgentSeen, flipMute, flipPin, handToPersona, interruptAgent } from "../lib/agent-actions";
+import { agentNaming, canAutoRename, startAutoRename } from "../lib/agent-naming";
 import { errorText } from "../lib/api";
 import { canFileSessionToDirection } from "../lib/direction-sessions-gate";
 import { ownRow } from "../lib/folded-rows";
@@ -104,6 +105,11 @@ export function agentRowMenuItems(
     ...(sessionCanRename(s) ? [
       // ui-placement-ok: projected core/agents.row-rename menu row
       { key: "rename", label: t("agentmenus.rename"), icon: "pencil" as const, accel: "r", onSelect: () => onRename(s) },
+    ] : []),
+    // the server names it from its conversation (#32843, the iPhone's Auto Rename)
+    ...(canAutoRename(own, features) ? [
+      // ui-placement-ok: projected core/agents.row-auto-rename menu row
+      { key: "auto-rename", label: t("chat-chatview.auto_rename"), icon: "sparkles" as const, disabled: agentNaming(own.machine_id, own.session_id), onSelect: () => startAutoRename(own) },
     ] : []),
     // ui-placement-ok: projected core/agents.row-mute menu row
     { key: "mute", label: o.muted ? t("agentmenus.unmute") : t("agentmenus.mute"), icon: o.muted ? "bell" : "bellOff", onSelect: () => (o.onToggleMute ? runControlled(() => o.onToggleMute!(s), o.onNotice) : void flipMute(s)) },
