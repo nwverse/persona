@@ -10,6 +10,7 @@ import { PhoneComposerGlow } from './PhoneComposerGlow';
 import { PhoneChatForward } from '../models/PhoneChatForward';
 import { PhoneChatPickBar, PhoneChatForwardTray, PhoneForwardSentCard } from './PhoneChatForward';
 import { SessionComposerModeChip } from './SessionComposerModeChip';
+import { FollowUpModeToggle } from './FollowUpModeToggle';
 import { ComposerSize, restingComposerSize, ComposerReadingSize, composerReadingSize, composerTypeSample, CompactDraftRoom, compactDraftRoom } from '../core/ComposerSize';
 import { PhoneMessageLift, PhoneMessageLiftHost, PhoneLiftPresentation } from './PhoneMessageLift';
 import { MessageLiftFrame } from '../core/MessageLift';
@@ -1554,7 +1555,8 @@ export struct Conversation {
       this.attachments.attachments.length > 0 || !!this.model.sourceContext;
     const micWidth = !this.hasInlineDictation() ||
       (this.voiceHost?.talkMode && !explicitlyExpanded && this.composerAvailable()) ? 0 : size;
-    return micWidth + (this.hasComposerAction() ? Tokens.touch : 0);
+    const toggleWidth = typeof this.model?.canShowFollowUpModeToggle === 'function' && this.model.canShowFollowUpModeToggle() && !this.viewingHistory && !this.draftEditorOpen && !(this.voiceHost?.talkMode) && !this.sending && this.composerAvailable() ? (this.composerWidth < 340 ? size : 76) + Tokens.fine : 0;
+    return micWidth + toggleWidth + (this.hasComposerAction() ? Tokens.touch : 0);
   }
   private expandedComposer(): boolean {
     if (this.fieldFocused || this.modeMenuOpen || (!this.editorDismissed && this.model.draft.length > 0) ||
@@ -1631,7 +1633,8 @@ export struct Conversation {
     const size = this.composerActionSize();
     const trailing = this.trailingActionWidth(size);
     if (!this.expandedComposer() && trailing <= 0) return 0;
-    const width = this.expandedComposer() ? Tokens.fine + (this.hasInlineDictation() ? size : 0) + (this.hasComposerAction() ? Tokens.fine + size : 0) :
+    const togglePart = typeof this.model?.canShowFollowUpModeToggle === 'function' && this.model.canShowFollowUpModeToggle() && !this.viewingHistory && !this.draftEditorOpen && !(this.voiceHost?.talkMode) && !this.sending && this.composerAvailable() ? Tokens.fine + (this.composerWidth < 340 ? size : 76) : 0;
+    const width = this.expandedComposer() ? Tokens.fine + (this.hasInlineDictation() ? size : 0) + togglePart + (this.hasComposerAction() ? Tokens.fine + size : 0) :
       trailing + Tokens.gap;
     return Math.ceil(width * this.composerColumns() / this.composerWidth);
   }
@@ -6661,6 +6664,7 @@ export struct Conversation {
           if (this.hasInlineDictation() && this.canShowDictation()) {
             this.composerDictationControl(true)
           }
+          if (this.model.canShowFollowUpModeToggle() && !this.viewingHistory && !this.draftEditorOpen && !this.voiceHost.talkMode && !this.sending && this.composerAvailable()) FollowUpModeToggle({ model: this.model, compact: this.composerWidth < 340, compactSlab: this.environment.isCompactSlab, canSend: this.sendCurrent() })
           if (this.hasComposerAction()) Button({ type: ButtonType.Circle }) {
             this.composerRound(this.expandedComposer() ? this.composerActionSize() : 44, this.expandedComposer())
           }.accessibilityText(tr(this.primaryActionKey())).buttonStyle(ButtonStyleMode.TEXTUAL).padding(0)
