@@ -64,8 +64,8 @@ func UnwrapData(raw []byte) (json.RawMessage, error) {
 // FailureKind is the portable subset of the host's CLI error categories.
 type FailureKind struct{ code string }
 
-// Wire returns the stable host error category.
-func (k FailureKind) Wire() string { return k.code }
+// String names the CLI failure category. The host maps it to its own error contract.
+func (k FailureKind) String() string { return k.code }
 
 const (
 	kindStalePageToken    = "stale_page_token"

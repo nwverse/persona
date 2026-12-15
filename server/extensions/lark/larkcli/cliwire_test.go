@@ -34,8 +34,8 @@ func TestClassifyFailure(t *testing.T) {
 		{`{"code":230002}`, kindBotNotInChat, ""},
 	} {
 		got, scopes := ClassifyFailure(Captured(nil, []byte(tc.raw)), true)
-		if got.Wire() != tc.want || !got.Valid() || strings.Join(scopes, ",") != tc.scopes {
-			t.Errorf("got %q %q for %s", got.Wire(), scopes, tc.raw)
+		if got.String() != tc.want || !got.Valid() || strings.Join(scopes, ",") != tc.scopes {
+			t.Errorf("got %q %q for %s", got.String(), scopes, tc.raw)
 		}
 	}
 }

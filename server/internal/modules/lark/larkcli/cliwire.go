@@ -88,5 +88,5 @@ func classifyFailure(result commandResult) *Error {
 	if !kind.Valid() {
 		return nil
 	}
-	return &Error{Kind: ErrorKind(kind.Wire()), MissingScopes: scopes, Diagnostic: diagnostic}
+	return &Error{Kind: ErrorKind(kind.String()), MissingScopes: scopes, Diagnostic: diagnostic}
 }
