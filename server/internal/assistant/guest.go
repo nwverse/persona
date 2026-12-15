@@ -481,27 +481,22 @@ func (s *Service) larkxDMGuestOf(ctx context.Context, machine, session string) (
 	return g.LarkxDM, true, nil
 }
 
-func (s *Service) larkxDMComponent() *larkxdm.Service { return &s.guests.dm }
-
 // StartLarkxDMGuest accepts one manager-admitted private-DM request.
 func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error {
-	s.larkxDMComponent().Bind(larkxDMHost{s: s})
-	return s.larkxDMComponent().Start(ctx, turn)
+	(&s.guests.dm).Bind(larkxDMHost{s: s})
+	return (&s.guests.dm).Start(ctx, turn)
 }
 
 // LarkxDMReplyCall dispatches the guest's sole reply tool after the root has resolved its session key.
 func (s *Service) LarkxDMReplyCall(ctx context.Context, key, session, name string, args json.RawMessage) proto.ToolResult {
-	s.larkxDMComponent().Bind(larkxDMHost{s: s})
-	return s.larkxDMComponent().ReplyCall(ctx, key, session, name, args)
+	(&s.guests.dm).Bind(larkxDMHost{s: s})
+	return (&s.guests.dm).ReplyCall(ctx, key, session, name, args)
 }
-
-// LarkxDMReplyTools is the complete private-DM guest tool list.
-func (s *Service) LarkxDMReplyTools() []proto.Tool { return larkxdm.Tools() }
 
 // LarkxDMDecisionDecided delivers or drops an approved draft.
 func (s *Service) LarkxDMDecisionDecided(ctx context.Context, ref, option string) {
-	s.larkxDMComponent().Bind(larkxDMHost{s: s})
-	s.larkxDMComponent().DecisionDecided(ctx, ref, option)
+	(&s.guests.dm).Bind(larkxDMHost{s: s})
+	(&s.guests.dm).DecisionDecided(ctx, ref, option)
 }
 
 // groupGuestOf is the chat and thread machine's conversation session answers; false when it is none; an error when
@@ -535,7 +530,7 @@ func (h larkxDMHost) MachineID(ctx context.Context) string { return h.s.settings
 func (h larkxDMHost) KnowledgeDir() string                 { return h.s.knowledge.Dir() }
 func (h larkxDMHost) Owner(ctx context.Context) string     { return h.s.owner(ctx) }
 func (h larkxDMHost) Locale(ctx context.Context) string    { return h.s.hello(ctx).Locale }
-func (h larkxDMHost) Lang() i18n.Lang                      { return h.s.lang(context.Background()) }
+func (h larkxDMHost) Lang(ctx context.Context) i18n.Lang   { return h.s.lang(ctx) }
 func (h larkxDMHost) Logf(format string, args ...any)      { h.s.logf(format, args...) }
 func (h larkxDMHost) NewSessionID() string                 { return newGuestSessionID() }
 
@@ -568,22 +563,19 @@ func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt st
 		return err
 	}
 	if sess.SessionID != id {
-		return errGuestSessionChanged
+		return errors.New("guest session id changed")
 	}
 	return nil
 }
-
-var errGuestSessionChanged = &larkxDMStartError{}
-
-type larkxDMStartError struct{}
-
-func (*larkxDMStartError) Error() string { return "guest session id changed" }
 
 func (h larkxDMHost) SendOnce(ctx context.Context, machine, session, text, clientMessageID string) error {
 	return h.s.sendOnce(ctx, machine, map[string]any{"session_id": session, "text": text, "client_msg_id": clientMessageID})
 }
 
-func (h larkxDMHost) KnowsSession(ctx context.Context, key, session string) bool {
+func (h larkxDMHost) KnowsSession(ctx context.Context, key, requestSession, session string) bool {
+	if session == requestSession {
+		return true
+	}
 	s := h.s
 	b := &s.guests
 	b.mu.Lock()
@@ -591,16 +583,10 @@ func (h larkxDMHost) KnowsSession(ctx context.Context, key, session string) bool
 	if err := s.guestsLocked(ctx); err != nil {
 		return false
 	}
-	rec := b.m[session]
-	if rec != nil && rec.Kind == guestKindLarkxDM && rec.LarkxDM == key {
+	rec := b.m[requestSession]
+	if rec != nil && rec.Kind == guestKindLarkxDM && rec.LarkxDM == key &&
+		(rec.RuntimeSession == session || session == requestSession) {
 		return true
-	}
-	if rec == nil {
-		for _, candidate := range b.m {
-			if candidate != nil && candidate.RuntimeSession == session && candidate.Kind == guestKindLarkxDM && candidate.LarkxDM == key {
-				return true
-			}
-		}
 	}
 	return false
 }

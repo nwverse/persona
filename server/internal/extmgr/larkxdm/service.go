@@ -47,27 +47,27 @@ type config struct {
 }
 
 type descriptor struct {
-	version   int    `json:"version"`
-	senderID  string `json:"sender_id"`
-	chatID    string `json:"chat_id"`
-	trigger   string `json:"trigger"`
-	requestID string `json:"request_id"`
+	Version   int    `json:"version"`
+	SenderID  string `json:"sender_id"`
+	ChatID    string `json:"chat_id"`
+	Trigger   string `json:"trigger"`
+	RequestID string `json:"request_id"`
 }
 
 type message struct {
-	id       string            `json:"id"`
-	text     string            `json:"text"`
-	chatID   string            `json:"chat_id"`
-	chatKind string            `json:"chat_kind"`
-	owner    *bool             `json:"owner"`
-	guest    *descriptor       `json:"guest"`
-	context  string            `json:"context"`
-	quote    string            `json:"quote"`
-	forward  string            `json:"forward"`
-	thread   string            `json:"thread"`
-	topic    string            `json:"topic"`
-	images   []json.RawMessage `json:"images"`
-	files    []json.RawMessage `json:"files"`
+	ID       string            `json:"id"`
+	Text     string            `json:"text"`
+	ChatID   string            `json:"chat_id"`
+	ChatKind string            `json:"chat_kind"`
+	Owner    *bool             `json:"owner"`
+	Guest    *descriptor       `json:"guest"`
+	Context  string            `json:"context"`
+	Quote    string            `json:"quote"`
+	Forward  string            `json:"forward"`
+	Thread   string            `json:"thread"`
+	Topic    string            `json:"topic"`
+	Images   []json.RawMessage `json:"images"`
+	Files    []json.RawMessage `json:"files"`
 }
 
 // Host is the manager surface needed by admission and hand-over.

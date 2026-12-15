@@ -39,7 +39,7 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 		return proto.TextResult("reply unavailable", true)
 	}
 	rec := b.records[k]
-	if rec == nil || session != rec.SessionID && !h.KnowsSession(ctx, k, session) {
+	if rec == nil || !h.KnowsSession(ctx, k, rec.SessionID, session) {
 		b.mu.Unlock()
 		return proto.TextResult("no waiting private-chat request", true)
 	}
@@ -156,7 +156,7 @@ func (s *Service) holdDraft(ctx context.Context, k, draft, reason string) proto.
 
 	reversible := true
 	allowDefault := false
-	lang := h.Lang()
+	lang := h.Lang(ctx)
 	decisionID, err := h.RaiseDecision(ctx, assistantwire.OutsideDecisionRequest{
 		Ref: "larkx_dm:" + requestID, Title: i18n.T(lang, "assistant-feishu.larkx_dm_decision_title"),
 		Background: i18n.T(lang, "assistant-feishu.larkx_dm_decision_background", i18n.Args{
@@ -207,7 +207,7 @@ func (s *Service) DecisionDecided(ctx context.Context, ref, option string) {
 		return
 	}
 	draft, chatID := found.Draft, found.ChatID
-	if option != "send" && option != i18n.T(h.Lang(), "assistant-feishu.larkx_dm_decision_send") {
+	if option != "send" && option != i18n.T(h.Lang(ctx), "assistant-feishu.larkx_dm_decision_send") {
 		found.State, found.Draft, found.Question = stateDeclined, "", ""
 		_ = b.save(ctx, h)
 		b.mu.Unlock()

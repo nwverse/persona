@@ -83,27 +83,27 @@ func admission(c config, m message) string {
 	if c.mode != modeShadow && c.mode != modeConfirm && c.mode != modeAuto {
 		return "bad_mode"
 	}
-	if m.guest == nil || m.owner == nil || *m.owner || m.chatKind != string(channel.ChatKindDirect) {
+	if m.Guest == nil || m.Owner == nil || *m.Owner || m.ChatKind != string(channel.ChatKindDirect) {
 		return "not_guest_dm"
 	}
-	g := m.guest
-	if g.version != guestVersion || g.trigger != "agent" && g.trigger != "mention" {
+	g := m.Guest
+	if g.Version != guestVersion || g.Trigger != "agent" && g.Trigger != "mention" {
 		return "bad_descriptor"
 	}
-	if m.id == "" || g.requestID != m.id || g.chatID != m.chatID || m.chatID == "" || g.senderID == "" || g.senderID == "me" {
+	if m.ID == "" || g.RequestID != m.ID || g.ChatID != m.ChatID || m.ChatID == "" || g.SenderID == "" || g.SenderID == "me" {
 		return "bad_identity"
 	}
-	if !c.senders[g.senderID] || len(c.senders) == 0 {
+	if !c.senders[g.SenderID] || len(c.senders) == 0 {
 		return "sender_not_allowed"
 	}
-	if len(c.chats) > 0 && !c.chats[m.chatID] {
+	if len(c.chats) > 0 && !c.chats[m.ChatID] {
 		return "chat_not_allowed"
 	}
-	if m.context != "" || m.quote != "" || m.forward != "" || m.thread != "" || m.topic != "" ||
-		len(m.images) != 0 || len(m.files) != 0 {
+	if m.Context != "" || m.Quote != "" || m.Forward != "" || m.Thread != "" || m.Topic != "" ||
+		len(m.Images) != 0 || len(m.Files) != 0 {
 		return "unsupported_context"
 	}
-	question := strings.TrimSpace(m.text)
+	question := strings.TrimSpace(m.Text)
 	if question == "" || utf8.RuneCountInString(question) > c.questionMax {
 		return "bad_question"
 	}
@@ -210,42 +210,42 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 	cfg := parseConfig(h.ConfigRaw())
 	if why := admission(cfg, m); why != "" {
 		if why != "off" && why != "sender_not_allowed" && why != "not_guest_dm" {
-			h.Audit("refused", why, map[string]any{"chat_id": m.chatID, "request_id": m.id})
+			h.Audit("refused", why, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		}
 		return true, nil
 	}
-	key := m.guest.senderID + "/" + m.chatID
+	key := m.Guest.SenderID + "/" + m.ChatID
 	now := time.Now().UTC()
-	switch why := s.Take(key, m.id, now, cfg.hourly, cfg.daily); why {
+	switch why := s.Take(key, m.ID, now, cfg.hourly, cfg.daily); why {
 	case "":
 	case "busy":
-		h.Audit("refused", guestBusy, map[string]any{"chat_id": m.chatID, "request_id": m.id})
+		h.Audit("refused", guestBusy, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		return true, &rpc.Error{Code: assistantwire.CodeGuestBusy, Message: "another visitor request is being handed over"}
 	default:
-		h.Audit("refused", why, map[string]any{"chat_id": m.chatID, "request_id": m.id})
+		h.Audit("refused", why, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		return true, nil
 	}
 	turn := assistantwire.LarkxDMGuestTurn{
-		RequestID: assistantwire.LarkxDMRequestID(m.id), MessageID: assistantwire.LarkxDMRequestID(m.id),
-		ChatID: assistantwire.LarkxDMRequestChatID(m.chatID), SenderID: assistantwire.LarkxDMSenderID(m.guest.senderID),
-		Question: strings.TrimSpace(m.text), Mode: cfg.mode, ProjectSlugs: cfg.projects, TopicSlugs: cfg.topics,
+		RequestID: assistantwire.LarkxDMRequestID(m.ID), MessageID: assistantwire.LarkxDMRequestID(m.ID),
+		ChatID: assistantwire.LarkxDMRequestChatID(m.ChatID), SenderID: assistantwire.LarkxDMSenderID(m.Guest.SenderID),
+		Question: strings.TrimSpace(m.Text), Mode: cfg.mode, ProjectSlugs: cfg.projects, TopicSlugs: cfg.topics,
 		MemoryFiles: cfg.memory, MainSummaries: cfg.mainSummaries, OwnerNote: cfg.ownerNote, Review: cfg.review,
 		OnReviewError: cfg.reviewError, MaxAnswer: cfg.answerMax, IdleHours: cfg.idleHours,
 		ExpiresAt: time.Now().Add(30 * time.Minute),
 	}
 	h.Audit("triggered", "", map[string]any{
-		"chat_id": m.chatID, "sender_id": m.guest.senderID, "request_id": m.id, "mode": cfg.mode,
+		"chat_id": m.ChatID, "sender_id": m.Guest.SenderID, "request_id": m.ID, "mode": cfg.mode,
 	})
 	err := h.CallAssistant(ctx, turn)
 	s.Done(key)
 	if err != nil {
-		s.Release(key, m.id, now)
+		s.Release(key, m.ID, now)
 		reason := "assistant_unavailable"
 		var re *rpc.Error
 		if errors.As(err, &re) && re.Code == assistantwire.CodeGuestBusy {
 			reason = guestBusy
 		}
-		h.Audit("failed", reason, map[string]any{"request_id": m.id})
+		h.Audit("failed", reason, map[string]any{"request_id": m.ID})
 	}
 	return true, err
 }

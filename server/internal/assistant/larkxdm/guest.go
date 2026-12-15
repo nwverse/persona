@@ -218,9 +218,8 @@ func auditTurn(requestID, chatID, senderID string) assistantwire.LarkxDMGuestTur
 }
 
 func clipRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
 	}
-	return string(r[:n])
+	return s
 }

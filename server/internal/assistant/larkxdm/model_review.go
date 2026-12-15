@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -16,7 +17,7 @@ func (s *Service) reviewModel(ctx context.Context, question, answer string) (rev
 	}
 	ctx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
-	system := prompts.RenderLarkxDMReview(prompts.LarkxDMReview{Language: "same language as the visitor's question"})
+	system := prompts.RenderLarkxDMReview(prompts.LarkxDMReview{Language: answerlang.Of(s.host.Locale(ctx))})
 	action, reason, err := s.host.ReviewModel(ctx, system, clipRunes(question, 2000), clipRunes(answer, 3000))
 	if err != nil {
 		return reviewDecision{}, err
@@ -31,6 +32,6 @@ func (s *Service) reviewModel(ctx context.Context, question, answer string) (rev
 }
 
 // setReviewForTest replaces the model reviewer in focused tests.
-func (s *Service) setReviewForTest(fn func(context.Context, string, string) (reviewDecision, error)) {
+func (s *Service) SetReviewForTest(fn func(context.Context, string, string) (reviewDecision, error)) {
 	s.review = fn
 }

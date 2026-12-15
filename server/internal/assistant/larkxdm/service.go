@@ -35,12 +35,12 @@ type Host interface {
 	MemoryContents(ctx context.Context, names []string) (map[string]string, error)
 	Owner(ctx context.Context) string
 	Locale(ctx context.Context) string
-	Lang() i18n.Lang
+	Lang(ctx context.Context) i18n.Lang
 	Logf(format string, args ...any)
 	NewSessionID() string
 	StartGuest(ctx context.Context, machine, id, key, prompt string) error
 	SendOnce(ctx context.Context, machine, session, text, clientMessageID string) error
-	KnowsSession(ctx context.Context, key, session string) bool
+	KnowsSession(ctx context.Context, key, requestSession, session string) bool
 	Audit(ctx context.Context, action, reason string, turn assistantwire.LarkxDMGuestTurn, session string)
 	SendAnswer(ctx context.Context, chatID, requestID, text string) error
 	RaiseDecision(ctx context.Context, req assistantwire.OutsideDecisionRequest) (string, error)
