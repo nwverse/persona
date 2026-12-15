@@ -255,7 +255,7 @@ func newCaptureE2EEnv(t *testing.T, voiceCfg voice.Config, minutesJSON string) *
 		ModelFor:           func(string) kb.Model { return model },
 	}
 	host.eng = eng
-	layer.Hook(eng, kb.RecordingCore(eng))
+	eng.HookRecording(layer.Hook)
 	eng.ObserveChanges()
 
 	// Wire through extmgr exactly as assistant/main.go does, verifying core/extmgr callers obtain Capture cleanly.
