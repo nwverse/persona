@@ -185,7 +185,7 @@ function SplitSections({ view, ...handlers }: ViewHandlers & { view: UIView }) {
   const label = sideLabel(side.map(({ section }) => section), handlers.model);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const picked = () => {
-    if (open && mediaMatches(NARROW)) toggleRef.current?.focus();
+    if (open && mediaMatches(NARROW)) toggleRef.current?.focus({ preventScroll: true });
     setOpen(false);
   };
   return (

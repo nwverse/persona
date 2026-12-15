@@ -328,6 +328,51 @@ describe("ViewBody split layout sidebar drawer", () => {
     expect(body.classList.contains("hidden")).toBe(true);
   });
 
+  it("preserves diff reveal scrolling when an action-free file tree closes the drawer", () => {
+    viewport.narrow = true;
+    const view: UIView = readView({
+      layout: "split",
+      sections: [
+        {
+          key: "files",
+          pane: "side",
+          title: "Files",
+          items: [
+            {
+              type: "file_tree",
+              key: "tree",
+              entries: [{ path: "src/util.ts", status: "modified" }],
+            },
+          ],
+        },
+        {
+          key: "main",
+          items: [{ type: "text", key: "diff", text: "Diff for src/util.ts" }],
+        },
+      ],
+    });
+
+    const { host: el } = mountSplit(view);
+    const toggle = drawerToggle(el);
+    const body = drawerBody(el);
+    const target = el.querySelector<HTMLElement>("p")!;
+    target.dataset.diffPath = "src/util.ts";
+    const reveal = vi.fn();
+    target.scrollIntoView = reveal;
+    const focus = vi.spyOn(toggle, "focus");
+
+    click(toggle);
+    const fileBtn = [...body.querySelectorAll<HTMLButtonElement>('[role="tree"] button')].find((b) => b.textContent?.includes("util.ts"))!;
+    fileBtn.focus();
+    click(fileBtn);
+
+    expect(reveal).toHaveBeenCalledWith(expect.objectContaining({ block: "start" }));
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(reveal.mock.invocationCallOrder[0]).toBeLessThan(focus.mock.invocationCallOrder[0]!);
+    expect(document.activeElement).toBe(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
   it("keeps keyboard focus on the clicked row when desktop lg:block stays visible", () => {
     const pressed: UIAction[] = [];
     const { host: el } = mountSplit(SPLIT_ROW_VIEW, {
