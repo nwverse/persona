@@ -37,5 +37,4 @@ internal/sessionhistory imports errors
 internal/sessionhistory imports internal/proto
 internal/sessionhistory imports time
 internal/tokenuse imports encoding/json
-internal/tokenuse imports internal/proto
 internal/tokenuse imports time
