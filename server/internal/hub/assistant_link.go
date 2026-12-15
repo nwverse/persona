@@ -230,7 +230,6 @@ func (h *Hub) startConversationOnce() http.HandlerFunc {
 		if !ok {
 			return
 		}
-		r = h.withVerifiedVoiceOrigin(r)
 		r = withManager(withHumanStart(r), id) // a person's own app: its first message is theirs (secret_handoff.go)
 		if legacyAppOwner(r.Context()) {
 			r = r.WithContext(assistantwire.WithReplyInput(r.Context()))

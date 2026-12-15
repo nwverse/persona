@@ -363,6 +363,9 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if isUIPlacementsRoute(r.Pattern) {
 		hdr.Set(assistantwire.UIPlacementHubHeader, h.hubID())
 	}
+	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/assistant/conversations" {
+		r = h.withVerifiedVoiceOrigin(r)
+	}
 	ctx := r.Context()
 	p := principalOf(ctx)
 	set := func(key, value string) {
