@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- GitHub settings display a snapshot of Inbox mutes (#32388). Sending it back with an unrelated CI change
+  can erase another device’s edits. Keep the writes separate. Applying a mute files open messages, so rolling
+  back a connector preference cannot undo an early Inbox write.
+
 - Test upgrades with the old market manifest (#32363). Giving the new manifest an old version number
   misses the case where the registry accepts an installation but the runtime refuses its connector.
   After a settings write, reopen the same store without the built-in and check the package and its grants.
