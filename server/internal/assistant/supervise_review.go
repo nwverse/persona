@@ -1495,7 +1495,13 @@ func (s *Service) ReworkOwner(ctx context.Context, id, reason string) error {
 		return true
 	})
 	if err == nil {
-		s.push(ctx, Notification{Title: "Task needs you", Body: reason}) // i18n-ignore: ladder owner exit
+		// The rework ladder hands the task back to the owner: tag it as the needs-user decision so it is counted
+		// in the owner's direction class and rings under the decision gate instead of falling through to silent.
+		s.push(withCard(ctx, cardLeaderNeedsUser), Notification{
+			Title:     "Task needs you",
+			Body:      reason, // i18n-ignore: ladder owner exit
+			GateClass: assistantwire.PushGateDecision,
+		})
 	}
 	return err
 }

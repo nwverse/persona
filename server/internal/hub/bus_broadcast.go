@@ -32,6 +32,7 @@ var managerMessageTypes = map[string]bool{
 	"ui_placements_changed": true,
 	"assistant_tray":        true, // a conversation's tray changed (assistant conversation_tray.go, #25810)
 	"live_calls":            true, // the calls going on now changed (assistant live_calls.go, #21320)
+	"spending_cap_exceeded": true, // the assistant's spending-cap limiter crossed a threshold (models/spending_cap.go)
 	// its extensions' manager
 	"agents": true, "agents.prefs": true, "inbox": true, "mail_accounts": true, "messaging": true,
 	"extension_auth": true, "extension_operation": true, "extension_ui": true, "plugin_ui": true,

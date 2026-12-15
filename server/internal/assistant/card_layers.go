@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
@@ -111,6 +112,7 @@ const (
 	cardCaptureSorted      = "capture_sorted"       // capture_sort.go
 	cardKBHistory          = "kb_history"           // kbhistory_service.go
 	cardKBOutage           = "kb_outage"            // knowledge_wire.go: a prolonged knowledge base outage
+	cardSpendingCap        = "spending_cap"         // models/spending_cap.go: a global spending-cap threshold crossed (#32095)
 	cardUntagged           = "untagged"             // a push no source was named for
 
 	// Per-why_owner decision and ask_escalate sources.
@@ -168,6 +170,7 @@ var cardCategories = map[string]int{
 	cardPlanMoney:                cardCatMoney,
 	cardSettingsMoney:            cardCatMoney,
 	cardOwnerMoney:               cardCatMoney,
+	cardSpendingCap:              cardCatMoney, // a spend threshold the owner set, pushed P0
 	cardPlanIrreversible:         cardCatIrreversible,
 	cardDecisionIrreversible:     cardCatIrreversible,
 	cardAskEscalatedIrreversible: cardCatIrreversible,
@@ -274,17 +277,15 @@ func cardPushLevelForSource(source string, ix proto.Interaction) string {
 func decisionCardSource(whyOwner string) string  { return cardpolicy.DecisionCardSource(whyOwner) }
 func escalatedCardSource(whyOwner string) string { return cardpolicy.EscalatedCardSource(whyOwner) }
 
-type cardSourceKey struct{}
-
-// withCard is ctx for a push (push, pushResult) or a card (ask) made at source.
+// withCard is ctx for a push (push, pushResult) or a card (ask) made at source. The key lives in platform so
+// component packages (for example models) tag the same ledger source the root reads.
 func withCard(ctx context.Context, source string) context.Context {
-	return context.WithValue(ctx, cardSourceKey{}, source)
+	return platform.WithCardSource(ctx, source)
 }
 
 // cardSourceOf is the source withCard put on ctx, "" for none.
 func cardSourceOf(ctx context.Context) string {
-	s, _ := ctx.Value(cardSourceKey{}).(string)
-	return s
+	return platform.CardSource(ctx)
 }
 
 func settingsDecisionCardSource(class proto.DecisionClass) string {
