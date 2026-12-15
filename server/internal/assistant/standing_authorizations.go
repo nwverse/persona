@@ -431,7 +431,6 @@ func standingDirPairs(gs []StandingAuthorization) (out [][2]string) {
 	}
 	return out
 }
-
 func standingRevokedInputs(gs []StandingAuthorization) (out []cardpolicy.RevokedScopeInput) {
 	for _, g := range gs {
 		if g.Messages == nil {
@@ -440,11 +439,9 @@ func standingRevokedInputs(gs []StandingAuthorization) (out []cardpolicy.Revoked
 	}
 	return out
 }
-
 func newStandingIdentityReader(ctx context.Context, s *Service) func(machine, dir string) (proto.RepositoryIdentity, bool) {
 	return cardpolicy.CachedIdentityReader(func(m, d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, m, d) })
 }
-
 func readStandingIdentity(ctx context.Context, s *Service, machine, dir string) (proto.RepositoryIdentity, bool) {
 	var out proto.RepositoryIdentity
 	if s.call(ctx, machine, "git.status", map[string]any{"cwd": dir, "identity_only": true}, &out) != nil || out.Version != 1 || !path.IsAbs(out.Cwd) {
@@ -455,10 +452,9 @@ func readStandingIdentity(ctx context.Context, s *Service, machine, dir string) 
 func enrichStandingRevocations(ctx context.Context, s *Service, base []cardpolicy.RevokedScope, removed, added []StandingAuthorization) []cardpolicy.RevokedScope {
 	return cardpolicy.UpdateRevokedScopesWithSnapshots(base, standingRevokedInputs(removed), standingDirPairs(added), newStandingIdentityReader(ctx, s))
 }
-
 func standingTaskPaths(t PlanTask, extra ...string) []string {
 	var repos []string
-	targetDir := ""
+	var targetDir string
 	if t.WorkspaceResolved != nil {
 		targetDir = t.WorkspaceResolved.TargetDir
 		for _, repo := range t.WorkspaceResolved.Repositories {
@@ -467,14 +463,12 @@ func standingTaskPaths(t PlanTask, extra ...string) []string {
 	}
 	return cardpolicy.StandingTaskPaths(t.containerWorkspace(), t.scratchWorkspace() || t.spaceWorkspace(), t.Cwd, taskRunDir(t), targetDir, repos, extra)
 }
-
 func standingRevocationBlocksTaskFromList(ctx context.Context, s *Service, list StandingAuthorizations, t PlanTask, extra ...string) bool {
 	if len(list.RevokedScopes) == 0 || t.Skipped || t.Machine == "" {
 		return false
 	}
 	return cardpolicy.MatchRevokedScopes(list.RevokedScopes, t.Machine, standingTaskPaths(t, extra...), func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) }) != cardpolicy.ScopeNoMatch
 }
-
 func standingRevocationBlocksTask(ctx context.Context, s *Service, t PlanTask, extra ...string) (bool, int64, error) {
 	list, err := s.standingAuthorizations(ctx)
 	if err != nil {
