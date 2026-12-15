@@ -35,6 +35,18 @@ func (r *Runner) applyRound(ctx context.Context, sourceID, name string, things [
 	for _, t := range things {
 		existed[ConnectorItemID(sourceID, t.Thread, t.Last)] = r.host.Exists(sourceID, t.Thread, t.Last)
 	}
+	// A source's static tier is the model-free tier for a record's FIRST
+	// creation (it makes triage skip the model). On a later poll the same record
+	// is already in the book and a run-script verdict may have moved it (e.g.
+	// action -> fyi); re-sending the static tier would overwrite that decision.
+	// Drop Tier/Why for already-present moves so collection never re-decides
+	// them; the first round still carries the tier and sets it at creation.
+	for i := range things {
+		if existed[ConnectorItemID(sourceID, things[i].Thread, things[i].Last)] {
+			things[i].Tier = ""
+			things[i].Why = ""
+		}
+	}
 	round := assistantwire.InboxRound{Round: "inboxrun:" + name, Sources: []assistantwire.InboxSource{{ID: sourceID, Name: name, Things: things}}}
 	if err := r.host.ApplyRound(ctx, round); err != nil {
 		return nil, err
@@ -146,7 +158,10 @@ func (r *Runner) RunSource(ctx context.Context, cfg Config, src CommandSource) {
 		r.host.Logf("inboxrun: source %q ingest failed: %v", src.ID, err)
 		return
 	}
-	r.applyRules(ctx, cfg, src.ID, items)
+	// Rules match the Inbox source every command-source item is filed under
+	// (SourceID, "command"), not this registration's per-source config id;
+	// per-source separation is carried by the item tags.
+	r.applyRules(ctx, cfg, SourceID, items)
 }
 
 // applyRules finds a matching rule for each new item and runs its script.
