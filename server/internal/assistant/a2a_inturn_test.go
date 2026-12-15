@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -83,7 +84,7 @@ func TestDeliveredReportIsNotAttachedAgain(t *testing.T) {
 
 // Both senders use the normal authorization path. Only the receiver can consume the persisted queue.
 func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
-	st := &memStore{}
+	st := &spaceA2AStore{memA2AStore: newMemA2AStore(), rows: []db.Track{{Slug: "qa-notes", Kind: trackKindSpace, Title: "Notes", Template: trackTemplateSpace, Revision: 1}}}
 	s, f := newQuietServiceOn(t, st)
 	ctx := context.WithValue(t.Context(), ownerConfirmedKey{}, true)
 	target := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Agent: "claude", Space: "qa-notes", Status: proto.StatusWorking}
@@ -123,11 +124,10 @@ func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
 	if r.queuedFor("conv2") != 0 || len(r.a2aAttachInTurn(ctx, "conv2", small).Content) != 1 {
 		t.Fatal("claimed messages still pending")
 	}
-	done := target
-	done.Status = proto.StatusDone
-	h.setSessions("server", done)
-	r.ownerRoundsSeen([]proto.Session{done})
-	r.drainRelays("server", []proto.Session{done})
+	target.Status = proto.StatusDone
+	h.setSessions("server", target)
+	r.ownerRoundsSeen([]proto.Session{target})
+	r.drainRelays("server", []proto.Session{target})
 	if h.sentTo("conv2") != 0 {
 		t.Fatal("claimed relay redelivered by drain")
 	}
@@ -135,9 +135,9 @@ func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
 	if len(r.a2aAttachInTurn(ctx, "conv2", large).Content) != 1 || r.queuedFor("conv2") != 1 {
 		t.Fatal("oversized result consumed the fallback relay")
 	}
-	r.drainRelays("server", []proto.Session{done})
+	r.drainRelays("server", []proto.Session{target})
 	waitFor(t, "turn-end delivery", func() bool { return h.sentTo("conv2") == 1 && r.queuedFor("conv2") == 0 })
-	r.drainRelays("server", []proto.Session{done})
+	r.drainRelays("server", []proto.Session{target})
 	if h.sentTo("conv2") != 1 {
 		t.Fatal("turn-end relay delivered twice")
 	}
