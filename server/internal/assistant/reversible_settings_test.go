@@ -304,9 +304,12 @@ func TestBriefingWaitsExplicitDefaultNullNoopWhenSwitchOff(t *testing.T) {
 
 func newTrustedReversibleService(t *testing.T) (*Service, *fleetMem) {
 	t.Helper()
-	s, st := newReversibleSettingService(t, true)
-	s.originSet(t.Context(), "server", "conv1", OriginUser, "", "")
-	return s, st
+	f, st := newFakeHub().withMachine(), newFleetMem()
+	f.hello.Assistant.AutoApproveReversibleSettings = true
+	if err := st.PutSetting(t.Context(), originsKey, map[string]convOrigin{"conv1": {MachineID: "server", Origin: OriginUser, By: originByStart, At: time.Now().UTC()}}); err != nil {
+		t.Fatal(err)
+	}
+	return newServiceOn(t, f, st), st
 }
 
 func TestReversibleSettingUnverifiedSessionRequiresApproval(t *testing.T) {
@@ -415,9 +418,7 @@ func TestReversibleSettingsRestoreExplicitBeforeImages(t *testing.T) {
 				needsBriefingModule(t)
 			}
 			s, st := newTrustedReversibleService(t)
-			if err := st.PutSetting(context.Background(), settingsKey, tc.initial); err != nil {
-				t.Fatal(err)
-			}
+			setSettings(t, s, func(v *Settings) { *v = tc.initial })
 			requireAutomaticReversibleSet(t, s, tc.key, tc.value)
 			requireReversibleRaw(t, st, tc.reversibleSettingCase, tc.value)
 			requireAutomaticReversibleSet(t, s, tc.key, tc.undo)
@@ -441,9 +442,7 @@ func TestReversibleNullClearsExplicitDefaults(t *testing.T) {
 				needsBriefingModule(t)
 			}
 			s, st := newTrustedReversibleService(t)
-			if err := st.PutSetting(context.Background(), settingsKey, tc.initial); err != nil {
-				t.Fatal(err)
-			}
+			setSettings(t, s, func(v *Settings) { *v = tc.initial })
 			requireAutomaticReversibleSet(t, s, tc.key, `null`)
 			requireReversibleRaw(t, st, tc.reversibleSettingCase, `null`)
 			recs := reversibleRecords(st)
@@ -485,6 +484,7 @@ func TestReversibleSettingsAuditRestoreRoundTripsRawState(t *testing.T) {
 				}
 				s, st := newTrustedReversibleService(t)
 				putReversibleRaw(t, st, setting, tc.before)
+				s.prefs.profile.Invalidate(nil)
 				requireAutomaticReversibleSet(t, s, setting.key, tc.after)
 				requireReversibleRaw(t, st, setting, tc.after)
 				recs := reversibleRecords(st)
@@ -596,11 +596,11 @@ func TestAutomaticReversibleSettingRequiresPrivateApprovalForJustMe(t *testing.T
 	if !s.justMeNow("server", "conv1") {
 		t.Fatal("test turn is not marked Just me")
 	}
-	requireReversibleApproval(t, s, "assistant.recent_task_chats", `true`, false)
-	recs := reversibleRecords(st)
-	if len(recs) != 1 || !recs[0].Interaction.Private {
-		t.Fatalf("expected one private approval: %+v", recs)
+	ix := requireReversibleApproval(t, s, "assistant.recent_task_chats", `true`, false)
+	if !ix.Private || len(reversibleRecords(st)) != 0 {
+		t.Fatalf("expected private owner approval without automatic history: %+v", ix)
 	}
+	recs := []db.InteractionRecord{{Interaction: ix}}
 	// A known non-health directory isolates the Private filter from the unknown-conversation fallback.
 	recs[0].Interaction.Cwd = t.TempDir()
 	if hidden := s.extensionHiddenCards(context.Background(), true, recs); len(hidden) != 1 || !hidden[0] {
