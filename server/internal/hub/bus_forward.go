@@ -375,6 +375,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	}
 	hdr.Set(assistantwire.RoleHeader, p.Role)
 	if r.URL.Path == "/api/v1/assistant" && p.Role == roleFull && p.Extension == "" {
+		// Attest the routes for both pin capabilities. Only the manager knows whether leads are pinnable.
 		hdr.Set(assistantwire.ConversationPinsHeader, "1")
 	}
 	if (r.Pattern == assistantwire.RouteHealthIntakeUI || r.Pattern == assistantwire.RouteHealthCatalogMedia) && p.Role == roleFull && p.Extension == "" {

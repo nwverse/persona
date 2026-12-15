@@ -485,7 +485,7 @@ func (s *Service) routeRoutes() {
 
 func (s *Service) editPin(ctx context.Context, command convpins.Command) (receipt assistantwire.ConversationPinReceipt, err error) {
 	_, err = s.updateProfile(ctx, func(value *Settings, write settings.ProfileEdit) error {
-		value.PinnedConversations = value.ordinaryPins()
+		value.PinnedConversations = value.normalizedPins()
 		receipt, err = command.Apply(ctx, write, &value.PinnedConversations, &value.Leaders, value.Main, value.BackgroundSupervisor, s.sameMachine, func(id string) (string, error) {
 			direction, _, loaded := s.directionSnapshot(ctx, id)
 			if !loaded {

@@ -37,7 +37,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	response := func() assistantView {
 		out := s.view(ctx, false)
-		out.ConversationPinsSupported = convpins.Supported(r, settings.Conditional(s.store()))
+		out.ConversationPinCapabilities = convpins.Capabilities(r, settings.Conditional(s.store()))
 		return out
 	}
 	var in struct {

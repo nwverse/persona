@@ -166,15 +166,16 @@ func (cmd Command) Apply(ctx context.Context, write settings.ProfileEdit, pins *
 		receipt.Changed = DropPin(pins, cmd.id)
 		return receipt, nil
 	}
-	direction := slices.Contains(*leaders, cmd.id)
-	if cmd.id == main || cmd.id == background || direction && !cmd.convert {
+	if cmd.id == main || cmd.id == background {
 		return receipt, ErrRole
 	}
 	active := facts.visible(*pins)
-	if slices.ContainsFunc(active, func(pin assistantwire.ConversationPin) bool { return pin.ConversationID == receipt.ConversationID }) {
+	if contains(active, cmd.id) {
+		// Legacy conversion still ends a pinned direction. A retry after it ended is a no-op.
+		receipt.Changed = cmd.convert && End(leaders, cmd.id)
 		return receipt, nil
 	}
-	if cmd.convert && !direction {
+	if cmd.convert && !slices.Contains(*leaders, cmd.id) {
 		return receipt, ErrStale
 	}
 	machine, err := resolve(cmd.id)

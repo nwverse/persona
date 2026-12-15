@@ -278,7 +278,7 @@ func TestPostgresApprovalRevalidatesIdentity(t *testing.T) {
 				return
 			}
 			actual := profile(t, store)
-			wantPins(t, actual, second)
+			wantPins(t, actual, second, g.Other)
 			if !slices.Equal(actual.Leaders, []string{g.Other}) {
 				t.Fatal(actual.Leaders)
 			}

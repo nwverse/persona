@@ -657,8 +657,8 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	return s.updateProfile(ctx, func(value *Settings, _ settings.ProfileEdit) error { return fn(value) }, edit)
 }
 
-func (v Settings) ordinaryPins() []assistantwire.ConversationPin {
-	return convpins.Ordinary(v.PinnedConversations, v.Main, v.BackgroundSupervisor, v.Leaders, validSessionID)
+func (v Settings) normalizedPins() []assistantwire.ConversationPin {
+	return convpins.Normalize(v.PinnedConversations, v.Main, v.BackgroundSupervisor, validSessionID)
 }
 
 func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error, edit profileEditOptions) (Settings, error) {
@@ -693,7 +693,7 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 				return err
 			}
 		}
-		v.PinnedConversations = v.ordinaryPins()
+		v.PinnedConversations = v.normalizedPins()
 		if proto.IsExternalLauncher(v.Launcher) {
 			return i18n.Err("external-adapter.purpose_unsupported")
 		}
@@ -711,7 +711,7 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		s.directions.seats.ProfileChanged(v.Main, v.BackgroundSupervisor, after)
 	}
 	gateChanged = floor != deliveryGateOf(v)
-	notify = !slices.Equal(previous.ordinaryPins(), v.PinnedConversations)
+	notify = !slices.Equal(previous.normalizedPins(), v.PinnedConversations)
 	if len(previous.Leaders) != len(v.Leaders) || slices.ContainsFunc(previous.Leaders, func(id string) bool { return !slices.Contains(v.Leaders, id) }) {
 		s.directionRolesChanged(context.WithoutCancel(ctx), previous.Leaders, v.Leaders)
 		notify = true
@@ -1206,7 +1206,7 @@ func (s *Service) profile(ctx context.Context, tasks []TaskView, todos *TodoRepo
 			if err != nil {
 				return p
 			}
-			v.PinnedConversations, err = convpins.Project(ctx, s.store(), v.ordinaryPins(), s.sameMachine)
+			v.PinnedConversations, err = convpins.Project(ctx, s.store(), v.normalizedPins(), s.sameMachine)
 			if err != nil {
 				return p
 			}
@@ -1333,15 +1333,15 @@ type assistantView struct {
 	WorkspaceCleanupRetention taskworkspace.Retention `json:"workspace_cleanup_retention,omitempty"`
 	SystemDefaults            *workspacenaming.Rules  `json:"system_defaults,omitempty"`
 	Settings
-	Manager                       string             `json:"manager"`
-	ConversationGroupsConditional bool               `json:"conversation_groups_conditional"`
-	ConversationPinsSupported     bool               `json:"conversation_pins_supported"`
-	PermissionDefaults            permissionDefaults `json:"permission_defaults"`
-	Cwd                           string             `json:"cwd"`
-	Conversations                 []proto.Session    `json:"conversations"`
-	NotesEffective                string             `json:"notes_effective"`  // what the assistant is told about the user
-	MainTasksQuiet                bool               `json:"main_tasks_quiet"` // in effect (the setting's own is left out while unset)
-	SupervisedTasksQuietUnread    bool               `json:"supervised_tasks_quiet_unread"`
+	Manager                       string `json:"manager"`
+	ConversationGroupsConditional bool   `json:"conversation_groups_conditional"`
+	assistantwire.ConversationPinCapabilities
+	PermissionDefaults         permissionDefaults `json:"permission_defaults"`
+	Cwd                        string             `json:"cwd"`
+	Conversations              []proto.Session    `json:"conversations"`
+	NotesEffective             string             `json:"notes_effective"`  // what the assistant is told about the user
+	MainTasksQuiet             bool               `json:"main_tasks_quiet"` // in effect (the setting's own is left out while unset)
+	SupervisedTasksQuietUnread bool               `json:"supervised_tasks_quiet_unread"`
 	// InternalFleetAutonomy is manager.json's assistant.internal_fleet_autonomy in effect (read only: the settings
 	// page shows the switch's state here, and only PUT /api/v1/settings/fleet-autonomy changes it).
 	InternalFleetAutonomy         bool                             `json:"internal_fleet_autonomy"`
@@ -1541,7 +1541,7 @@ func (s *Service) view(ctx context.Context, withArchived bool, space ...string) 
 }
 
 func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived bool, space ...string) assistantView {
-	v.PinnedConversations, _ = convpins.Project(ctx, s.store(), v.ordinaryPins(), s.sameMachine)
+	v.PinnedConversations, _ = convpins.Project(ctx, s.store(), v.normalizedPins(), s.sameMachine)
 	out, _, _ := s.viewWithSettingsAndTopics(ctx, v, withArchived, true, space...)
 	return out
 }
@@ -1818,7 +1818,7 @@ func (s *Service) profileRoutes() {
 		if !fullRole(r) || r.Header.Get(assistantwire.ExtensionHeader) != "" || space != "" {
 			cfg.PinnedConversations = nil
 		} else {
-			pins, err := convpins.Project(ctx, s.store(), cfg.ordinaryPins(), s.sameMachine)
+			pins, err := convpins.Project(ctx, s.store(), cfg.normalizedPins(), s.sameMachine)
 			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, convpins.ErrUnavailable)
 				return
@@ -1826,7 +1826,7 @@ func (s *Service) profileRoutes() {
 			cfg.PinnedConversations = pins
 		}
 		out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, space)
-		out.ConversationPinsSupported = space == "" && convpins.Supported(r, settings.Conditional(s.store()))
+		out.ConversationPinCapabilities = convpins.Capabilities(r, space == "" && settings.Conditional(s.store()))
 		membership.Apply(out.Conversations, out.Manager, s.sameMachine)
 		if topicsFilter != "" {
 			if !topicsAvailable || topicsErr != nil {

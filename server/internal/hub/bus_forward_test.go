@@ -52,6 +52,7 @@ func TestConversationPinsForwarding(t *testing.T) {
 			req := httptest.NewRequest(method, path, nil)
 			req.RemoteAddr = "127.0.0.1:12345"
 			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set(assistantwire.ConversationPinsHeader, "forged")
 			req.Header["x-persona-conversation-pins"] = []string{"forged", "1"}
 			recorder := httptest.NewRecorder()
 			routes.ServeHTTP(recorder, req)
@@ -65,7 +66,7 @@ func TestConversationPinsForwarding(t *testing.T) {
 				t.Fatalf("%s: %d %s", pattern, recorder.Code, recorder.Body)
 			}
 			forwarded := soon(t, requests, pattern)
-			values := http.Header(forwarded.Header).Values("X-Persona-Conversation-Pins")
+			values := http.Header(forwarded.Header).Values(assistantwire.ConversationPinsHeader)
 			if forwarded.Path != path || forwarded.Method != method || (profile && !reflect.DeepEqual(values, []string{"1"})) || (!profile && len(values) != 0) {
 				t.Fatalf("%s relayed as %s %s, capability %q", pattern, forwarded.Method, forwarded.Path, values)
 			}
