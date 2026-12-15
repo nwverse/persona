@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { t } from "../../i18n";
 import { api, enc, errorText } from "../../lib/api";
+import { uuid } from "../../lib/format";
 import { managerHeaderFor } from "../../lib/manager-choice";
 import { resolveCollaborationRole, roleMention } from "../../lib/collaboration-roles";
 import { useReadOnlyFile } from "../../lib/panel";
@@ -61,7 +62,7 @@ export function HandoffActions({ todo, machine }: { todo: string; machine?: stri
     if (!target || !choice || busy) return;
     setBusy(true);
     setError("");
-    const id = operation || crypto.randomUUID();
+    const id = operation || uuid();
     setOperation(id);
     try {
       const result = await api<{ handoff?: { summary?: string; delivery_status?: string } }>(`/todos/${enc(todo)}/handoff`, {
