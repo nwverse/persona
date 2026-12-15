@@ -597,11 +597,14 @@ function ActionRowView({
         </span>
       </button>
       {sidePanel && (
-        // over the row's empty slot, a chevron's slot and a gap from its end (px-2 + 18 px + gap-1.5 = 2rem)
-        <button type="button" onClick={openFile} title={t("chat-actionrow.open_side")} aria-label={[t("chat-actionrow.open_side"), p.param?.text].filter(Boolean).join(" · ")} data-open-changes
-          className={cx(SIDE_SLOT, "touch-hit z-10 col-start-1 row-start-1 mr-8 flex items-center justify-center self-center justify-self-end rounded-chip transition-colors duration-150 hover:bg-hover-2 hover:text-ink motion-reduce:transition-none", readable ? "text-ink-2" : "text-ink-3")}>
-          <Icon name="workspace" size={13} />
-        </button>
+        // over the row's empty slot, a chevron's slot and a gap from its end (px-2 + 18 px + gap-1.5 = 2rem); in a span
+        // of its own, so `[data-action-row] > button` is still the row
+        <span className="z-10 col-start-1 row-start-1 mr-8 flex self-center justify-self-end">
+          <button type="button" onClick={openFile} title={t("chat-actionrow.open_side")} aria-label={[t("chat-actionrow.open_side"), p.param?.text].filter(Boolean).join(" · ")} data-open-changes
+            className={cx(SIDE_SLOT, "touch-hit flex items-center justify-center rounded-chip transition-colors duration-150 hover:bg-hover-2 hover:text-ink motion-reduce:transition-none", readable ? "text-ink-2" : "text-ink-3")}>
+            <Icon name="workspace" size={13} />
+          </button>
+        </span>
       )}
       {images.length > 0 && (
         <div className="flex min-w-0 flex-wrap gap-1.5 py-2 pl-8">

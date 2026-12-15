@@ -53,6 +53,8 @@ it("an edit row folds its diff in place, and its own button opens the call in th
   await act(async () => { row().click(); });
   expect(row().getAttribute("aria-expanded")).toBe("false");
 
+  // the row stays the one button directly under the row's box: scripts and tests find it as `[data-action-row] > button`
+  expect(host.querySelectorAll("[data-action-row] > button")).toHaveLength(1);
   expect(side()!.getAttribute("aria-label")).toBe(`${t("chat-actionrow.open_side")} · a.ts`);
   await act(async () => { side()!.click(); });
   expect(getPanel()).toEqual({ kind: "changes", mid: "m", sid: "s", at: { path: "/work/a.ts", call: "call-e1" } });
