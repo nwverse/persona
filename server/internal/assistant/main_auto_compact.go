@@ -18,45 +18,45 @@ import (
 // autoCompact is automatic compaction over the Service's book. The component holds no state of its own, so it is made
 // at each call.
 func (s *Service) autoCompact() *autocompact.Component {
-	return autocompact.New(autoCompactHost{s}, &s.mainAutoCompact)
+	return autocompact.New(&autoCompactHost{s}, &s.mainAutoCompact)
 }
 
 // autoCompactHost is autocompact's Host, the Service in a field.
 type autoCompactHost struct{ s *Service }
 
-var _ autocompact.Host = autoCompactHost{}
+var _ autocompact.Host = (*autoCompactHost)(nil)
 
-func (h autoCompactHost) Call(ctx context.Context, device, method string, params, out any) error {
+func (h *autoCompactHost) Call(ctx context.Context, device, method string, params, out any) error {
 	return h.s.call(ctx, device, method, params, out)
 }
-func (h autoCompactHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
+func (h *autoCompactHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
 
 // Settings reads the settings once: the policy, and compactRole on them for a conversation.
-func (h autoCompactHost) Settings(ctx context.Context) autocompact.View {
+func (h *autoCompactHost) Settings(ctx context.Context) autocompact.View {
 	cfg := h.s.settings(ctx)
 	return autocompact.NewView(mainAutoCompactPolicyOf(cfg), func(machine, sid string) string {
 		return h.s.compactRole(ctx, cfg, machine, sid)
 	})
 }
 
-func (h autoCompactHost) ReadSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
+func (h *autoCompactHost) ReadSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	return h.s.readMainSession(ctx, machine, sid)
 }
-func (h autoCompactHost) BackgroundRunning(sess proto.Session) bool { return backgroundRunning(sess) }
-func (h autoCompactHost) HasNonPreemptibleQueuedRelay(id string) bool {
+func (h *autoCompactHost) BackgroundRunning(sess proto.Session) bool { return backgroundRunning(sess) }
+func (h *autoCompactHost) HasNonPreemptibleQueuedRelay(id string) bool {
 	return h.s.hasNonPreemptibleQueuedRelay(id)
 }
-func (h autoCompactHost) QueuedFor(id string) int { return h.s.queuedFor(id) }
-func (h autoCompactHost) MeetingTurnNow(machine, session string) bool {
+func (h *autoCompactHost) QueuedFor(id string) int { return h.s.queuedFor(id) }
+func (h *autoCompactHost) MeetingTurnNow(machine, session string) bool {
 	return h.s.meetingTurnNow(machine, session)
 }
-func (h autoCompactHost) PendingQuestions() []proto.Interaction    { return h.s.pendingQuestions() }
-func (h autoCompactHost) FleetOn() bool                            { return h.s.fleetOn() }
-func (h autoCompactHost) PendingInteractions() []proto.Interaction { return h.s.pendingInteractions() }
-func (h autoCompactHost) SettleDelay(ctx context.Context) time.Duration {
+func (h *autoCompactHost) PendingQuestions() []proto.Interaction    { return h.s.pendingQuestions() }
+func (h *autoCompactHost) FleetOn() bool                            { return h.s.fleetOn() }
+func (h *autoCompactHost) PendingInteractions() []proto.Interaction { return h.s.pendingInteractions() }
+func (h *autoCompactHost) SettleDelay(ctx context.Context) time.Duration {
 	return h.s.settleDelay(ctx)
 }
-func (h autoCompactHost) SchedulePendingSupervision() { h.s.schedulePendingSupervision() }
+func (h *autoCompactHost) SchedulePendingSupervision() { h.s.schedulePendingSupervision() }
 
 // The names service.go, start.go and the root's tests call (the component's NoteInput, NoteTurnEnded, Schedule and
 // TurnSettled).
