@@ -40,7 +40,7 @@ func TestMeetingPhotoSendInDoubt(t *testing.T) {
 	if queued, _ := writersOf(e).PhotosForRoom(meetingRec); len(queued) != 2 {
 		t.Fatalf("queued %+v", queued)
 	}
-	if out := photoNoteTool(e, meetingRec, json.RawMessage(`{"photo":1,"text":"The Q3 budget"}`)); out.IsError {
+	if out := photoNoteTool(writersOf(e), meetingRec, json.RawMessage(`{"photo":1,"text":"The Q3 budget"}`)); out.IsError {
 		t.Fatalf("a note on a photo in doubt: %+v", out)
 	}
 	r.photoNode(taken)
@@ -117,7 +117,7 @@ func TestMeetingPhotosInTheFollowup(t *testing.T) {
 		t.Fatalf("the cited photo went: %v", ps)
 	}
 	wantCode(t, r.do("POST", photosPath(meetingRec), "", photoBody(t, photoThree, 1, nil), http.StatusConflict), codeTranscriptExpired)
-	if seed := r.s.followupSeed(context.Background(), e, rec, m, "x"); strings.Contains(seed, "PHOTO-ONE") || !strings.Contains(seed, "Keep the budget") {
+	if seed := r.s.followupSeed(context.Background(), followupOf(e), rec, m, "x"); strings.Contains(seed, "PHOTO-ONE") || !strings.Contains(seed, "Keep the budget") {
 		t.Fatalf("trimmed seed:\n%s", seed)
 	}
 }
@@ -156,7 +156,7 @@ func TestMeetingPhotoDeletedBeforeTheFollowup(t *testing.T) {
 		t.Fatalf("minutes %+v: %v", mins, err)
 	}
 	lang := i18n.Lang(mins.Language).Or(i18n.ZhHans)
-	seed := m.s.followupSeed(context.Background(), e, rec, meeting, "Draft a summary.")
+	seed := m.s.followupSeed(context.Background(), followupOf(e), rec, meeting, "Draft a summary.")
 	_, block, _ := strings.Cut(seed, "\nMinutes:\n")
 	for _, want := range []string{"The cap stays", "## " + i18n.T(lang, "kb-minutes.conclusions"), "We **keep** the cap",
 		"## Export", "Entries over the cap are **dropped**", i18n.T(lang, "kb-minutes.decided") + "We keep the cap",
