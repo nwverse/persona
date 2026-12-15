@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -285,7 +286,7 @@ func (h *Manager) SocketRelay(options Options) *Manager {
 	}
 	stopped := make(chan struct{})
 	close(stopped)
-	return &Manager{opts: options, stopped: stopped, cfg: &Config{}}
+	return &Manager{opts: options, stopped: stopped, cfg: &Config{}, guestDM: guestdm.NopService{}}
 }
 
 // assistantSocket hands one of assistantwire.SocketRoutes to the assistant in this process (Options.AssistantSocket).

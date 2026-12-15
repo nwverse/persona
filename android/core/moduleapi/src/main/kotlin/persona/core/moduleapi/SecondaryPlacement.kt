@@ -30,19 +30,30 @@ enum class SecondaryPlacementRegion(private val surface: String) {
     FilePreview("files.preview-toolbar"),
     FileBrowser("files.browser-toolbar"),
     FileWorkspace("files.workspace-tabs"),
-    LinkPreview("web-and-document-preview.toolbar");
+    LinkPreview("web-and-document-preview.toolbar"),
+    MessageFooter("message.footer"),
+    TodoCalendar("todos.calendar-options"),
+    PublishedCard("published.card-actions"),
+    Delivery("conversation.delivery-actions");
 
     val namespace = surface.substringBefore('.')
     val actions by lazy { SecondaryAction.entries.filter { it.surface == this } }
     val region by lazy { UIPlacementRegion(UIPlacementRegionID("core/$surface"), actions.mapTo(linkedSetOf()) { it.id }) }
 }
 
+/** A native action and its visibility before the Hub accepts a layout. */
+interface PlacementAction {
+    val name: String
+    val id: UIPlacementID
+    val defaultVisibility: UIPlacementVisibility
+}
+
 /** Native fallback buckets apply until the current Hub accepts the Android entry. */
 enum class SecondaryAction(
     val surface: SecondaryPlacementRegion,
     name: String,
-    val defaultVisibility: UIPlacementVisibility = More,
-) {
+    override val defaultVisibility: UIPlacementVisibility = More,
+) : PlacementAction {
     InboxFilters(SecondaryPlacementRegion.InboxList, "filters", Pinned),
     InboxSearch(SecondaryPlacementRegion.InboxList, "search", Pinned),
     InboxSources(SecondaryPlacementRegion.InboxList, "source-scopes", Pinned),
@@ -98,6 +109,9 @@ enum class SecondaryAction(
     TerminalNew(SecondaryPlacementRegion.Terminal, "new", Pinned),
     TerminalSettings(SecondaryPlacementRegion.Terminal, "settings", Pinned),
     TerminalWrap(SecondaryPlacementRegion.Terminal, "wrap"),
+    TerminalFind(SecondaryPlacementRegion.Terminal, "find", Hidden),
+    TerminalLineInput(SecondaryPlacementRegion.Terminal, "line-input", Hidden),
+    TerminalShortcuts(SecondaryPlacementRegion.Terminal, "shortcuts", Hidden),
     FileViewMode(SecondaryPlacementRegion.FilePreview, "view-mode"),
     FileReload(SecondaryPlacementRegion.FilePreview, "preview-reload"),
     FileHidden(SecondaryPlacementRegion.FileBrowser, "hidden-files"),
@@ -110,10 +124,23 @@ enum class SecondaryAction(
     WorkspaceGit(SecondaryPlacementRegion.FileWorkspace, "workspace-git", Pinned),
     GitRefresh(SecondaryPlacementRegion.FileWorkspace, "git-refresh", Pinned),
     GitHistory(SecondaryPlacementRegion.FileWorkspace, "git-history", Pinned),
+    WorkspaceReview(SecondaryPlacementRegion.FileWorkspace, "workspace-review", Hidden),
+    GitBranches(SecondaryPlacementRegion.FileWorkspace, "git-branches", Hidden),
+    GitStashes(SecondaryPlacementRegion.FileWorkspace, "git-stashes", Hidden),
+    GitPush(SecondaryPlacementRegion.FileWorkspace, "git-push", Hidden),
+    GitStageAll(SecondaryPlacementRegion.FileWorkspace, "git-stage-all", Hidden),
     LinkCopy(SecondaryPlacementRegion.LinkPreview, "copy-link"),
-    LinkOpen(SecondaryPlacementRegion.LinkPreview, "open-tab");
+    LinkOpen(SecondaryPlacementRegion.LinkPreview, "open-tab"),
+    SelectMessages(SecondaryPlacementRegion.MessageFooter, "select-messages", Hidden),
+    ExportImage(SecondaryPlacementRegion.MessageFooter, "export-image", Hidden),
+    TaskWorkspace(SecondaryPlacementRegion.TasksBoard, "open-workspace", Hidden),
+    DirectoryIncludeHidden(SecondaryPlacementRegion.AgentsDirectory, "directory-include-hidden", Hidden),
+    CalendarDeviceEvents(SecondaryPlacementRegion.TodoCalendar, "device-events", Hidden),
+    PageData(SecondaryPlacementRegion.PublishedCard, "manage-data", Hidden),
+    PageDelete(SecondaryPlacementRegion.PublishedCard, "permanent-delete", Hidden),
+    StopBackgroundAndSend(SecondaryPlacementRegion.Delivery, "stop-background-and-send", Hidden);
 
-    val id = UIPlacementID("core/${surface.namespace}.$name")
+    override val id = UIPlacementID("core/${surface.namespace}.$name")
 }
 
 class SecondaryPlacement(snapshot: UIPlacementSnapshot?, form: UIPlacementFormFactor, surface: SecondaryPlacementRegion) {

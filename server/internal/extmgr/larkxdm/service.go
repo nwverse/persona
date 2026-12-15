@@ -4,16 +4,15 @@
 package larkxdm
 
 import (
-	"context"
 	"encoding/json"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 )
 
 const (
-	Channel          = "larkx"
+	Channel          = guestdm.Channel
 	guestVersion     = 1
 	modeOff          = "off"
 	modeShadow       = "shadow"
@@ -71,11 +70,7 @@ type message struct {
 }
 
 // Host is the manager surface needed by admission and hand-over.
-type Host interface {
-	ConfigRaw() json.RawMessage
-	Audit(action, reason string, fields map[string]any)
-	CallAssistant(ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error
-}
+type Host = guestdm.Host
 
 // Service owns process-local duplicate, busy and rate-limit state.
 type Service struct {

@@ -12,7 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -136,7 +136,7 @@ func (h *Manager) extensionChannelCall(extensionID, method string, params json.R
 	}
 	switch method {
 	case channel.MReceive:
-		if id == larkxdm.Channel && larkxdm.HasGuestMarker(params) {
+		if id == guestdm.Channel && guestdm.HasGuestMarker(params) {
 			var envelope struct {
 				Message json.RawMessage `json:"message"`
 			}
@@ -256,7 +256,7 @@ func (h larkxDMManagerHost) ConfigRaw() json.RawMessage {
 	if m.extensions == nil || m.extensions.reg == nil {
 		return nil
 	}
-	p := m.extensions.reg.Get(larkxdm.Channel)
+	p := m.extensions.reg.Get(guestdm.Channel)
 	if p == nil || p.Manifest == nil {
 		return nil
 	}
@@ -270,7 +270,7 @@ func (h larkxDMManagerHost) Audit(action, reason string, fields map[string]any) 
 	if reason != "" {
 		fields["reason"] = reason
 	}
-	h.h.audit(context.Background(), larkxdm.Channel, "larkx_dm_"+action, "", fields)
+	h.h.audit(context.Background(), guestdm.Channel, "larkx_dm_"+action, "", fields)
 }
 
 func (h larkxDMManagerHost) CallAssistant(ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error {
@@ -279,5 +279,5 @@ func (h larkxDMManagerHost) CallAssistant(ctx context.Context, turn assistantwir
 }
 
 func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool, error) {
-	return h.larkxDMLimits.Receive(ctx, larkxDMManagerHost{h: h}, raw)
+	return h.guestDM.Receive(ctx, larkxDMManagerHost{h: h}, raw)
 }

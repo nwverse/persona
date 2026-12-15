@@ -9,7 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 )
 
 // What the assistant asks of the connectors and the extensions for its directory (app.call connectors.*,
@@ -152,5 +152,5 @@ func (h *Manager) githubLogin(ctx context.Context) (login string, known bool) {
 }
 
 func (h *Manager) larkxDMAudit(a assistantwire.LarkxDMGuestAudit) {
-	larkxdm.Audit(larkxDMManagerHost{h: h}, a)
+	guestdm.Audit(larkxDMManagerHost{h: h}, a)
 }

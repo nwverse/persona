@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -24,6 +25,7 @@ func larkxDMTestMessage(id, sender, trigger string) json.RawMessage {
 func larkxDMTestWorld(t *testing.T, mode string) *channelWorld {
 	t.Helper()
 	w := newChannelWorld(t)
+	w.h.guestDM = &larkxdm.Service{}
 	reg := extension.NewRegistry(t.TempDir(), nil, nil, 0)
 	manifest := &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: "larkx", Name: "larkx", Version: "1.0.0",
 		Engines: extension.Engines{ExtensionProtocol: extension.Protocol}, ActivationEvents: []string{extension.OnStartup},
@@ -100,7 +102,7 @@ func TestLarkxDMGuestBusyIsRetriedNotDropped(t *testing.T) {
 	if n := len(w.a.got(assistantwire.MethodLarkxDMGuest)); n != 2 {
 		t.Fatalf("assistant calls=%d, want the retry delivered", n)
 	}
-	if got := w.h.larkxDMLimits.HourlyCount("u_guest/oc_dm"); got != 1 {
+	if got := w.h.guestDM.(*larkxdm.Service).HourlyCount("u_guest/oc_dm"); got != 1 {
 		t.Fatalf("hourly count=%d, want only the accepted attempt", got)
 	}
 	if _, err := w.h.receiveLarkxDM(context.Background(), raw); err != nil {

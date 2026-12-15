@@ -69,6 +69,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    DELETE /api/v1/artifacts/{id}/state
 -                    DELETE /api/v1/artifacts/{id}/state/item
 -                    DELETE /api/v1/assistant-shares/{share_id}
+-                    DELETE /api/v1/assistant/autonomy/grants/{id}
 -                    DELETE /api/v1/assistant/conversations/{id}
 -                    DELETE /api/v1/assistant/conversations/{id}/always/{hash}
 -                    DELETE /api/v1/assistant/conversations/{id}/model
@@ -422,6 +423,7 @@ machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/hub/update/backup-scope
 -                    GET /api/v1/hub/update/backups
 -                    GET /api/v1/hub/update/backups/{id}/entries
+-                    GET /api/v1/hub/update/check/{id}
 -                    GET /api/v1/hub/update/history
 -                    GET /api/v1/hub/update/layers/{id}
 -                    GET /api/v1/imessage
@@ -833,6 +835,7 @@ assistant.ask        POST /api/v1/assistant/conversations/{id}/stop
 leaders.write        POST /api/v1/assistant/directions
 -                    POST /api/v1/assistant/directions/{id}/end
 -                    POST /api/v1/assistant/directions/{id}/end-and-pin
+-                    POST /api/v1/assistant/directions/{id}/handoff
 -                    POST /api/v1/assistant/directions/{id}/make
 leaders.write        POST /api/v1/assistant/directions/{id}/progress
 -                    POST /api/v1/assistant/directions/{id}/start
@@ -862,6 +865,7 @@ leaders.write        POST /api/v1/assistant/directions/{id}/progress
 -                    POST /api/v1/assistant/origins/backfill
 -                    POST /api/v1/assistant/outbound-messages
 -                    POST /api/v1/assistant/outbound/adapt-tone
+machines.read        POST /api/v1/assistant/placement/recommend
 tasks.schedule       POST /api/v1/assistant/placement/{todo_id}/assign
 tasks.schedule       POST /api/v1/assistant/placement/{todo_id}/defer
 -                    POST /api/v1/assistant/places
@@ -878,6 +882,8 @@ tasks.schedule       POST /api/v1/assistant/placement/{todo_id}/defer
 -                    POST /api/v1/assistant/settings/copy
 -                    POST /api/v1/assistant/settings/copy/preview
 -                    POST /api/v1/assistant/settings/model-led-bundle
+-                    POST /api/v1/assistant/settings/pref-scope/drift
+-                    POST /api/v1/assistant/settings/pref-scope/resolve
 -                    POST /api/v1/assistant/starred
 -                    POST /api/v1/assistant/starred/import
 -                    POST /api/v1/assistant/starred/import/preview
@@ -1082,6 +1088,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/machines/{mid}/processes/{pid}/kill
 -                    POST /api/v1/machines/{mid}/reconnect
 -                    POST /api/v1/machines/{mid}/services/action
+-                    POST /api/v1/machines/{mid}/sessions/{sid}/send
 -                    POST /api/v1/machines/{mid}/spaces/close
 -                    POST /api/v1/machines/{mid}/spaces/{wid}/rename
 -                    POST /api/v1/machines/{mid}/storage/cleanup
