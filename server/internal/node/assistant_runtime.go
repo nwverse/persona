@@ -1007,7 +1007,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			n.ttft.disarm(id, sentAt)
 		}
 		if isRPCError(err) {
-			return "", n.localizeSupervisionRefusal(ctx, err)
+			return "", n.localizeSupervisionRefusal(ctx, n.runtimeBackgroundRefusal(ctx, id, err))
 		}
 		return "", fmt.Errorf("%s: %w", h.label(), err)
 	}
@@ -1151,7 +1151,7 @@ func (n *Node) assistantInterruptRuntime(ctx context.Context, id string) error {
 	if h == nil {
 		return errRuntimeAway(label)
 	}
-	_, err := n.interruptRuntimeTurn(ctx, h, id)
+	_, err := n.interruptRuntimeTurn(ctx, h, id, false)
 	if err == nil {
 		n.runtimes.revokeOriginStartsForSession(h, id)
 		n.runtimes.revokeGuestStartsForSession(h, id)
@@ -1161,14 +1161,14 @@ func (n *Node) assistantInterruptRuntime(ctx context.Context, id string) error {
 
 // interruptRuntimeTurn asks the current owner to stop just the turn. Only
 // an explicit Stop revokes the conversation's startup authorizations.
-func (n *Node) interruptRuntimeTurn(ctx context.Context, h *runtimeConn, id string) (bool, error) {
+func (n *Node) interruptRuntimeTurn(ctx context.Context, h *runtimeConn, id string, interactive bool) (bool, error) {
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	var out json.RawMessage
 	n.invalidateRuntimeReadFlights(id)
 	defer n.invalidateRuntimeReadFlights(id)
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.interrupt", id)
-	err := h.peer.Call(cctx, "session.interrupt", map[string]any{"session_id": id}, &out)
+	err := h.peer.Call(cctx, "session.interrupt", nodekit.InterruptParams(id, interactive), &out)
 	settled := runtimeAnswerFlag(out, "settled")
 	finishAgy(err, settled)
 	return settled, err

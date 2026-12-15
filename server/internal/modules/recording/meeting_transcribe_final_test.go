@@ -131,7 +131,7 @@ func TestFinalPassAfterTheWait(t *testing.T) {
 		f.replay = jobScript{windows: []fakeWindow{{0, 6, false, []fakeLine{{0.5, 1.5, "Replay one."}}}}}
 	})
 	e := h.engine()
-	h.s.finalLook(context.Background(), e, meetingRec, time.Now().Add(2*h.s.tmNow().finalGapWait))
+	h.s.finalLook(context.Background(), transcriptionOf(e), meetingRec, time.Now().Add(2*h.s.tmNow().finalGapWait))
 	waitFor(t, "final", func() bool { return h.transcription(meetingRec)["state"] == "final" })
 	tr := h.transcription(meetingRec)
 	if gaps := tr["gaps"].([]any); len(gaps) != 1 {
@@ -184,11 +184,11 @@ func TestFinalPassNeverComplete(t *testing.T) {
 	p.wait("line", 1)
 	_ = p.c.CloseNow()
 	e := h.engine()
-	h.s.finalLook(context.Background(), e, meetingRec, time.Now())
+	h.s.finalLook(context.Background(), transcriptionOf(e), meetingRec, time.Now())
 	if tr := h.transcription(meetingRec); tr["state"] != "live" {
 		t.Fatalf("before its end: %v", tr)
 	}
-	h.s.finalLook(context.Background(), e, meetingRec, time.Now().Add(feedStale+time.Minute))
+	h.s.finalLook(context.Background(), transcriptionOf(e), meetingRec, time.Now().Add(feedStale+time.Minute))
 	waitFor(t, "final", func() bool { return h.transcription(meetingRec)["state"] == "final" })
 	if got := h.hubTexts(meetingRec); !slices.Equal(got, []string{"Replay one."}) {
 		t.Fatalf("the final transcript %q", got)
@@ -214,7 +214,11 @@ func TestHubRunStoppedByDeleteAndRetention(t *testing.T) {
 	other.audio(1)
 	e := h.engine()
 	e.PruneRecordings(time.Now().AddDate(0, 0, 40))
-	h.s.hubSweep(e)
+	// The store can reopen read-only between retention and the sweep, with no provider installed.
+	h.f.mu.Lock()
+	h.f.hello.KB = &KBSettings{ReadOnly: true}
+	h.f.mu.Unlock()
+	h.s.HubSweep(h.s.recordingLookup())
 	if f := other.wait("error", 1); f["code"] != codeRecordingDeleted {
 		t.Fatalf("gone with the retention: %v", f)
 	}
@@ -244,7 +248,7 @@ func TestFinalPassEndsWithTheRecording(t *testing.T) {
 	waitFor(t, "the replay waiting for its acks", func() bool { return len(h.tr.jobsOf(extwire.TranscriptionReplay)) == 2 })
 	e := h.engine()
 	e.PruneRecordings(time.Now().AddDate(0, 0, 40))
-	h.s.hubSweep(e)
+	h.s.HubSweep(h.s.recordingLookup())
 	waitFor(t, "the replay job closed", func() bool { return h.tr.jobsOf(extwire.TranscriptionReplay)[1].over() })
 }
 
@@ -302,7 +306,7 @@ func TestFinalPassMarksEcho(t *testing.T) {
 		f.replay = jobScript{windows: []fakeWindow{{0, 6, false, []fakeLine{{0.5, 1.5, "Replay one."}, {4.2, 5.0, "Bo owns the regression test."},
 			{4.4, 4.9, "Wait, who owns the docs?"}}}}}
 	})
-	h.s.finalLook(context.Background(), h.engine(), meetingRec, time.Now().Add(2*h.s.tmNow().finalGapWait))
+	h.s.finalLook(context.Background(), transcriptionOf(h.engine()), meetingRec, time.Now().Add(2*h.s.tmNow().finalGapWait))
 	waitFor(t, "final", func() bool { return h.transcription(meetingRec)["state"] == "final" })
 	if got, echo := h.hubTexts(meetingRec), h.hubEcho(meetingRec); len(got) != 3 || !slices.Equal(echo, []bool{false, true, false}) {
 		t.Fatalf("the final transcript %q, echo %v", got, echo)
@@ -445,7 +449,7 @@ func TestFinalPassTiming(t *testing.T) {
 					f.replay.features = exactFeatures
 				}
 			})
-			h.s.finalLook(context.Background(), h.engine(), meetingRec, time.Now().Add(2*h.s.tmNow().finalGapWait))
+			h.s.finalLook(context.Background(), transcriptionOf(h.engine()), meetingRec, time.Now().Add(2*h.s.tmNow().finalGapWait))
 			waitFor(t, "final", func() bool { return h.transcription(meetingRec)["state"] == "final" })
 			ht, err := h.engine().HubTranscript(meetingRec)
 			if err != nil || ht.Timing != c.wantFinal || ht.Pass != recordingwire.HubPassFinal {
@@ -469,8 +473,15 @@ func TestFinalPassAfterACrashKeepsItsTiming(t *testing.T) {
 			if _, err := writersOf(h.engine()).HubTranscriptPutWithTiming(meetingRec, recordingwire.HubPassFinal, timing, stored); err != nil {
 				t.Fatal(err)
 			}
-			h.s.finalLook(context.Background(), h.engine(), meetingRec, time.Now().Add(2*h.s.tmNow().finalGapWait))
+			h.s.finalLook(context.Background(), transcriptionOf(h.engine()), meetingRec, time.Now().Add(2*h.s.tmNow().finalGapWait))
 			waitFor(t, "final", func() bool { return h.transcription(meetingRec)["state"] == "final" })
+			h.stopRuns()
+			h.s.finalRound(t.Context())
+			h.stopRuns()
+			m, _, err := writersOf(h.engine()).MeetingRead(meetingRec)
+			if err != nil || m.Transcription.FinalTries != 1 {
+				t.Fatalf("repeat final round: %+v, %v", m.Transcription, err)
+			}
 			ht, err := h.engine().HubTranscript(meetingRec)
 			if err != nil || ht.Timing != timing || !slices.Equal(h.hubTexts(meetingRec), []string{"Stored one."}) {
 				t.Fatalf("after the crash: %+v %v", ht, err)
