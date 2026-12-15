@@ -120,6 +120,12 @@
     <string name="chat_composer_old_version">この下書きはセッションの古いバージョンのものです。確認してから送信してください</string>
     <string name="chat_composer_will_queue">順番に送信されます</string>
     <string name="chat_composer_placeholder_working">補足を入力（順番に送信）</string>
+    <string name="chat_composer_follow_up_queue_short">待機</string>
+    <string name="chat_composer_follow_up_steer_short">すぐ送信</string>
+    <string name="chat_composer_follow_up_queue_tip">返信中は順番待ち。タップですぐ送信へ切替</string>
+    <string name="chat_composer_follow_up_steer_tip">返信中はすぐ送信。タップで順番待ちへ切替</string>
+    <string name="chat_composer_follow_up_toggle_failed">返信中の送信設定を更新できませんでした：%1$s</string>
+    <string name="chat_composer_follow_up_toggle_unconfirmed">サーバーで変更を確認できませんでした。</string>
     <string name="chat_composer_menu_title">添付ファイルとクイックメッセージ</string>
     <string name="chat_composer_photos">写真</string>
     <string name="chat_composer_take_photo">写真を撮る</string>
