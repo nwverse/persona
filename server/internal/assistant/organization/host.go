@@ -102,9 +102,9 @@ type Host interface {
 	Admission() (assistantwire.AdmissionSettings, map[string]int, map[string]int, bool)
 	MachineFreshness(machine string, device assistantwire.Device, now time.Time) (fleet bool, shownUntil, previousConnection, connectedAt time.Time, sample *proto.MetricSample, silent bool)
 	DirectionRunning(direction string) int
-	DirectionCap(direction, project string) int
+	DirectionCap(direction, project string, cfg assistantwire.AdmissionSettings) int
 	WorkingSessions(machine string) (count int, ok bool)
-	MachineLimit(machine string) int
+	MachineLimit(machine string, cfg assistantwire.AdmissionSettings) int
 	RemoteSessionListComplete() bool
 	BriefCriteria(todo string) ([]string, bool)
 	Transcript(ctx context.Context, machine, session string, before int) (items []proto.Item, partial, more bool, hasMore *bool, err error)

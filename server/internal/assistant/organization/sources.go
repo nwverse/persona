@@ -330,7 +330,7 @@ func (b *organizationBuild) machines() []orgMachine {
 			}
 		}
 		claims := b.machineClaims[machine]
-		limit := b.s.MachineLimit(machine)
+		limit := b.s.MachineLimit(machine, b.admission)
 		out = append(out, orgMachine{
 			MachineID: machine, DisplayName: name, State: state, Freshness: fresh, Running: running,
 			UnlinkedStartClaims: orgValue(claims, "admission_machine_claims", orgTime(b.now)),
