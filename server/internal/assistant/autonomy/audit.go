@@ -368,7 +368,8 @@ func (e *Engine) Record(ctx context.Context, st SettingStore, in AuditInput) (as
 
 // recordLocked persists the quota change and the audit in one settings write.
 func (e *Engine) recordLocked(ctx context.Context, st SettingStore, doc auditDocument, in AuditInput, grantID string) (assistantwire.AutonomousAuditEntry, error) {
-	entry := assistantwire.AutonomousAuditEntry{GrantID: grantID,
+	entry := assistantwire.AutonomousAuditEntry{
+		GrantID:         assistantwire.ScopedGrantID(grantID),
 		ID:              e.nextID(),
 		RecordedAt:      e.nowUTC(),
 		Tier:            settings.NormalizeOrchestrationPolicy(in.caller.Policy()),

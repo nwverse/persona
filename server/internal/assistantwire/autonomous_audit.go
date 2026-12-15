@@ -21,6 +21,9 @@ func init() {
 	)
 }
 
+// ScopedGrantID identifies one owner-approved scope across its audit entries.
+type ScopedGrantID string
+
 // AutonomousAuditID uniquely identifies one persisted autonomous cardless audit entry.
 type AutonomousAuditID string
 
@@ -119,7 +122,7 @@ const (
 
 // AutonomousAuditEntry is the public structured audit record for one autonomous cardless action.
 type AutonomousAuditEntry struct {
-	GrantID         string                  `json:"grant_id,omitempty"`
+	GrantID         ScopedGrantID           `json:"grant_id,omitempty"`
 	ID              AutonomousAuditID       `json:"id"`
 	RecordedAt      time.Time               `json:"recorded_at"`
 	Tier            string                  `json:"tier"`

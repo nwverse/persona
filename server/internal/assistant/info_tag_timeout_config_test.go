@@ -61,11 +61,6 @@ func TestDefaultInfoTagExitTimeoutStaysThreeSeconds(t *testing.T) {
 	}
 }
 
-type infoTagTimeoutProbe struct{ timedOut bool }
-
-func (p *infoTagTimeoutProbe) VisitTagged()   { p.timedOut = false }
-func (p *infoTagTimeoutProbe) VisitTimedOut() { p.timedOut = true }
-
 // A slow fake model: a compressed package budget times out, while the hello's manager.json override extends the
 // budget enough for the same call to tag successfully. This pins the config wiring end to end.
 func TestInfoTagExitBudgetConfigChangesOutcome(t *testing.T) {
@@ -79,9 +74,7 @@ func TestInfoTagExitBudgetConfigChangesOutcome(t *testing.T) {
 		f.infoTagModelDelay = 250 * time.Millisecond
 		f.mu.Unlock()
 		_, tag := s.exitUseTagged(context.Background(), "unique slow text alpha", "qa-plain-1", "qa-plain")
-		p := &infoTagTimeoutProbe{}
-		tag.Accept(p)
-		if !p.timedOut {
+		if tag != privacy.TagTimedOut() {
 			t.Fatal("the 80ms budget should time out against a 250ms model")
 		}
 	})
@@ -93,12 +86,8 @@ func TestInfoTagExitBudgetConfigChangesOutcome(t *testing.T) {
 		f.mu.Unlock()
 		f.setHello(func(h *Hello) { h.Assistant.InfoTagExitTimeoutSeconds = ptr(1) })
 		_, tag := s.exitUseTagged(context.Background(), "unique slow text beta", "qa-plain-1", "qa-plain")
-		p := &infoTagTimeoutProbe{}
-		tag.Accept(p)
-		if p.timedOut {
+		if tag != privacy.TagTagged() {
 			t.Fatal("the 1s hello budget should let the 250ms model answer")
 		}
 	})
 }
-
-var _ privacy.TagVisitor = (*infoTagTimeoutProbe)(nil)

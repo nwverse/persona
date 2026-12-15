@@ -99,7 +99,7 @@ func TestScopedGrant(t *testing.T) {
 				t.Error(err)
 			}
 			if ok {
-				if entry.GrantID != id {
+				if string(entry.GrantID) != id {
 					t.Error("audit mismatch")
 				}
 				n.Add(1)
