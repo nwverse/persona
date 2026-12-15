@@ -1431,7 +1431,7 @@ to-do with an origin, a piece nothing touches for 48 h is shelved by the To-dos 
 started is never reported stuck (it has nothing to be stuck on) unless it waits on the owner.
 The main chat and other conversations still create the owner's own to-dos.
 
-**Conversation pins and directions (#31269, #32533).** Pinning keeps a chat easy to find across devices. Making it a direction
+**Ordinary pins and directions (#31269, #32533).** Pinning keeps a chat easy to find across devices. Making it a direction
 lets it supervise work. Filing a chat under a direction or in a tag group is independent of both choices.
 Show a pinned chat once in the sidebar, but keep it in direction details and tag filters. Unpinning returns
 it to its current place under the usual grouping, ordering and visibility rules, not necessarily to Recent.
