@@ -691,6 +691,8 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	change := func(v *Settings, write settings.ProfileEdit) error {
 		previous = *v
 		before, floor = mcpSettings(*v), deliveryGateOf(*v)
+		// Seed the previous leaders before applying the edit so even the first unpin wins.
+		// A side-row writer can skip saving the profile, so it must also defer the migration.
 		if !v.PinnedDirectionsMigrated && settings.Conditional(write.Store()) && edit.sideRowOnly == nil {
 			if err := convpins.Migrate(ctx, write, &v.PinnedConversations, v.Leaders, s.sameMachine, func(id string) string {
 				return s.directionMachine(ctx, s.effective(ctx, *v), id)
