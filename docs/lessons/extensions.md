@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- GitHub settings display a snapshot of Inbox mutes (#32388). Sending it back with an unrelated CI change
+  can erase another device’s edits. Keep the writes separate. Applying a mute files open messages, so rolling
+  back a connector preference cannot undo an early Inbox write.
+
 - When a standard built-in keeps its module's connector address, count all catalog entries for that
   resource ID (#32188). Checking only entries with a module lifecycle misses a second extension card
   that can show the program as running while the account is signed out.
