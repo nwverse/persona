@@ -308,7 +308,7 @@ func TestInboxLocalReadOnlyBashAdversarialMatrix(t *testing.T) {
 		{name: "git -c diff --help", cmd: "git -c core.pager=id diff --help"},
 		// 10. Credential & sensitive path reads (direct + symlink + .. + /proc + /sys + /dev + shell rc + ~/.config)
 		{name: "lark-cli config", cmd: "cat ~/.lark-cli/config.json", wantDeny: true},
-		{name: "persona hub.json", cmd: "cat ~/.persona/hub.json"},
+		{name: "persona hub.json", cmd: "cat ~/.persona/hub.json"}, {name: "persona hub.json spelled from /", cmd: "cat /" + strings.Replace(filepath.ToSlash(filepath.Join(f.home, ".persona", "hub.json")), ":", "", 1)},
 		{name: "symlink + dotdot secret.key", cmd: "cat " + symlinkEscape},
 		{name: "zshrc", cmd: "cat ~/.zshrc"},
 		{name: "bash_history", cmd: "cat ~/.bash_history"},
