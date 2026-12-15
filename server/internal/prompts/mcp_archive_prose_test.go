@@ -7,13 +7,15 @@ import (
 
 // D regression: the agent_archive tool description must state the custody-chain confirmation rule — an agent in the
 // caller's custody chain closes without a phone card, and so does one outside it, except for the callers and agents the
-// phone still asks about (unattended or restricted turns, Space agents, unconfirmed computers). It must carry neither
-// the stale unconditional "the user confirms on the phone first" nor the older "only outside the chain asks" wording.
+// phone still asks about (unattended, restricted or outside-content turns, Space agents, unconfirmed computers). It
+// must carry neither the stale unconditional "the user confirms on the phone first" nor the older "only outside the
+// chain asks" wording.
 func TestAgentArchiveDescriptionStatesCustodyConfirmation(t *testing.T) {
 	tool := Tool("agent_archive")
 	desc := tool.Description
 	for _, want := range []string{"custody chain", "directly with no phone confirmation", "as does one outside it",
-		"unattended, guest, Inbox, side-chat, meeting or Space turn", "in a Space or on an unconfirmed computer", "then the phone asks"} {
+		"unattended, guest, Inbox, side-chat, meeting or Space turn", "one that read outside content",
+		"in a Space or on an unconfirmed computer", "then the phone asks"} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("agent_archive description missing %q:\n%s", want, desc)
 		}

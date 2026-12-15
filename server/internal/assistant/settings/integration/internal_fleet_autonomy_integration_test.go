@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -627,7 +628,13 @@ func newFleetHarness(t *testing.T, on bool) (*assistant.Service, *fleetTestHub, 
 
 func runToolWithCardDeny(t *testing.T, s *assistant.Service, hub *fleetTestHub, call assistant.ToolCall) (proto.ToolResult, proto.Interaction, bool) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	return runToolWithCardDenyIn(t, t.Context(), s, hub, call)
+}
+
+// runToolWithCardDenyIn is runToolWithCardDeny in the turn parent stands for (one that read outside content, say).
+func runToolWithCardDenyIn(t *testing.T, parent context.Context, s *assistant.Service, hub *fleetTestHub, call assistant.ToolCall) (proto.ToolResult, proto.Interaction, bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	done := make(chan proto.ToolResult, 1)
 	go func() {
@@ -672,6 +679,7 @@ func seedGuidedOwner(t *testing.T, store interface {
 
 func TestGuidedTier1WithoutFleetSwitch(t *testing.T) {
 	s, hub, store, _, _, _ := newFleetHarness(t, false)
+	seedGuidedOwner(t, store, "chat-1") // the user's own conversation: a trusted internal caller
 	res, card, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "persona_settings",
 		MachineID: "server",
@@ -1337,6 +1345,7 @@ func TestFleetAutonomyTaskPlanPillarB(t *testing.T) {
 
 func TestFleetAutonomyAgentArchiveClosePillarC(t *testing.T) {
 	s, hub, store, _, _, _ := newFleetHarness(t, true)
+	seedGuidedOwner(t, store, "chat-1") // the user's own conversation: a trusted internal caller
 
 	// 1. Non-chain idle close on confirmed box succeeds without card and records interactions/history.
 	res, _, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
@@ -1396,10 +1405,11 @@ func TestFleetAutonomyAgentArchiveClosePillarC(t *testing.T) {
 	}
 }
 
-// With assistant.internal_fleet_autonomy off, the user's own conversation archives and closes an idle Agent outside
-// its custody chain without a card, after an undoable history record. The callers and Agents the phone still asks
-// about keep their card (or are refused before one): a scheduled turn, a guest, an Inbox conversation, a computer
-// still waiting to be confirmed, an Agent in a Space. A busy Agent stays refused and force keeps its card.
+// With assistant.internal_fleet_autonomy off, the user's own conversation (a trusted internal caller) archives and
+// closes an idle Agent outside its custody chain without a card, after an undoable history record. The callers and
+// Agents the phone still asks about keep their card (or are refused before one): a scheduled turn, a turn that read
+// outside content, a guest, an Inbox conversation, a computer still waiting to be confirmed, an Agent in a Space. A
+// busy Agent stays refused and force keeps its card.
 func TestArchiveCloseOutsideChainWithoutFleetSwitch(t *testing.T) {
 	s, hub, store, _, _, _ := newFleetHarness(t, false)
 	hub.sessions["server"] = append(hub.sessions["server"],
@@ -1417,15 +1427,20 @@ func TestArchiveCloseOutsideChainWithoutFleetSwitch(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutSetting(t.Context(), "assistant.origins", map[string]any{
-		"inbox-1": map[string]any{"machine_id": "server", "origin": assistant.OriginInbox, "by": "start", "at": time.Now().UTC()},
-	}); err != nil {
+	origins := map[string]any{"inbox-1": map[string]any{"machine_id": "server", "origin": assistant.OriginInbox, "by": "start", "at": time.Now().UTC()}}
+	for _, owner := range []string{"chat-1", "patrol-1", "space-conv"} { // opened by the user: only the turn or the Space differs
+		origins[owner] = map[string]any{"machine_id": "server", "origin": "user", "by": "start", "at": time.Now().UTC()}
+	}
+	if err := store.PutSetting(t.Context(), "assistant.origins", origins); err != nil {
 		t.Fatal(err)
 	}
-	closeCall := func(caller, machine, target string, extra string) (proto.ToolResult, bool) {
-		res, _, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{Name: "agent_archive", MachineID: "server", SessionID: caller,
+	closeIn := func(turn context.Context, caller, machine, target string, extra string) (proto.ToolResult, bool) {
+		res, _, gotCard := runToolWithCardDenyIn(t, turn, s, hub, assistant.ToolCall{Name: "agent_archive", MachineID: "server", SessionID: caller,
 			Arguments: json.RawMessage(`{"machine":"` + machine + `","session_id":"` + target + `","close":true` + extra + `}`)})
 		return res, gotCard
+	}
+	closeCall := func(caller, machine, target string, extra string) (proto.ToolResult, bool) {
+		return closeIn(t.Context(), caller, machine, target, extra)
 	}
 	retired := func() []string {
 		hub.mu.Lock()
@@ -1433,7 +1448,12 @@ func TestArchiveCloseOutsideChainWithoutFleetSwitch(t *testing.T) {
 		return slices.Clone(hub.retired)
 	}
 
-	// The phone still asks: a scheduled turn's caller, a computer still pending, a Space conversation's own Agent.
+	// The phone still asks: a turn that read outside content (instructions in it may not speak for the user), a
+	// scheduled turn's caller, a computer still pending, a Space conversation's own Agent.
+	if res, gotCard := closeIn(autonomy.WithExternalDataTurnContext(t.Context()), "chat-1", "box", "idle-agent", ""); !gotCard ||
+		!strings.Contains(toolText(res), "nothing changed") {
+		t.Fatalf("a turn that read outside content: want the phone card (declined, nothing changed), got card=%v res=%s", gotCard, toolText(res))
+	}
 	for _, tc := range []struct{ name, caller, machine, target string }{
 		{"scheduled turn", "patrol-1", "box", "idle-agent"},
 		{"pending computer", "chat-1", "pending", "pending-idle"},

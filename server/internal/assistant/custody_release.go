@@ -122,7 +122,7 @@ func (s *Service) custodyReleaseStop(ctx context.Context, req custodyReleaseRequ
 }
 
 // custodyReleaseClose archives and closes an idle agent on its computer. Callers on the target's custody chain (or
-// system auto-close) proceed without a card; so does an eligibleInternalCaller outside it, for an agent in no Space
+// system auto-close) proceed without a card; so does a trustedInternalCaller outside it, for an agent in no Space
 // on a confirmed computer, after an undoable history record. Any other caller confirms on the phone ("not yours").
 func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseRequest, authorized bool) (custodyReleaseResult, error) {
 	am, c := req.Target, req.Session
@@ -132,7 +132,7 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 	}
 	fleetAuto := false
 	if !authorized {
-		if s.eligibleInternalCaller(ctx, req.CallerMachine, req.CallerSession) &&
+		if s.trustedInternalCaller(ctx, req.CallerMachine, req.CallerSession) &&
 			s.confirmedFleetMachine(ctx, am.ID) && runSpace(c) == "" {
 			fleetAuto = true
 		} else {

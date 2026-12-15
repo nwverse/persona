@@ -257,6 +257,7 @@ func TestAgentArchiveCloseToolRefusesBusy(t *testing.T) {
 // stays archived, and the answer says it is still open and why.
 func TestAgentArchiveCloseToolReportsPartialFailure(t *testing.T) {
 	ft, row := closeTestService(t, nil)
+	_ = ft.st.PutSetting(t.Context(), originsKey, map[string]convOrigin{"conv1": {MachineID: "server", Origin: OriginUser, By: originByStart, At: time.Now().UTC()}})
 	ft.f.mu.Lock()
 	ft.f.retireErr = &rpc.Error{Code: "not_retirable", Message: "this session belongs to another tool"}
 	ft.f.mu.Unlock()
