@@ -462,12 +462,22 @@ createInterface({ input: process.stdin }).on('line', line => {
       for (let i = 0; i < 3; i++) onePass()
     })
     const newest = exports.at(-1)
+    const latest = () => node.peer.call('session.items', {
+      session_id: `agy-${newest.rawId}`, turns: 2, fold_work: true, lazy_images: true,
+    })
+    const active = await latest()
+    assert.equal(active.items.at(-1).text, 'Start turn')
+    assert.equal(active.committed_to_seq, newest.index)
+    assert.equal(active.to_seq, newest.index + 1)
     const appended = line(makeStep(newest.index, 'Start turn', { type: 'USER_INPUT', source: 'USER_EXPLICIT' })) +
       line(makeStep(newest.index + 1, 'new stream text', { type: 'PLANNER_RESPONSE', source: 'MODEL' }))
     appendFileSync(newest.file, appended)
     // Simulate the append landing immediately before the poll while avoiding a race with the next ACP read.
     const appendedAt = Math.max(fs.statSync(newest.file).mtimeMs, fs.statSync(newest.file).ctimeMs)
     clock.set(appendedAt)
+    const during = await measure('live page while the native export advances', async () => {
+      assert.deepEqual(await latest(), active, 'the live overlay owns the turn until handoff')
+    })
     const changed = await measure('one tick after a small append', onePass)
     clock.set(appendedAt + 1000)
     onePass()
@@ -487,6 +497,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     await until('ACP turns completed', () => runtime.idle(), 15_000)
     const page = await node.peer.call('session.items', { session_id: `agy-${newest.rawId}`, limit: 6 })
     assert.ok(page.items.some(item => item.text === 'new stream text'), 'the append is visible after the turn ends')
+    assert.equal(during, 0, 'reading a live page must not open the advancing export')
     assert.equal(stable, 0, 'stable active ticks must not reread transcript bytes')
     assert.ok(changed <= 2 * 4096 + Buffer.byteLength(appended), 'a small append must read only bounded anchors and the added bytes')
     assert.equal(streamed, 0, 'ACP chunks must reuse the verified transcript')
