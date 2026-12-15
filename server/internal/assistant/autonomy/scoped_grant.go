@@ -2,7 +2,9 @@ package autonomy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/connector"
 	"slices"
 	"strconv"
 	"strings"
@@ -136,6 +138,10 @@ func (e *Engine) PrepareSwitch(ctx context.Context, st SettingStore, ix proto.In
 	key, install, revision, enabled, request := op.ScopedSwitch()
 	caller, todo, ok := resolve(ctx)
 	g := ScopedGrant{caller, settings.SettingRiskTier(key, "set", len(ix.Fields) > 0, ok), ix.ToolName, key, todo, install, enabled}
+	var payload settingsCardPayload
+	if connector.HasRepeatedField(ix.ToolInput) || json.Unmarshal(ix.ToolInput, &payload) != nil || payload.Redacted || payload.Key != key || payload.Action != "set" || len(payload.Changes) != 0 || string(payload.Value) != strconv.FormatBool(enabled) || ix.HasVoiceLintHardBlocks() || proto.InternalMaintenanceApproval(ix) {
+		return approval.Outcome{}, false, nil
+	}
 	if !g.eligible() || revision == "" || ix.Kind != proto.IxPermission || isPhysicalSecretOrForm(ix) || HasAuthLink(ix) || ix.OutwardWrite || ix.MachineID == "" || ix.SessionID != caller.SessionID() {
 		return approval.Outcome{}, false, nil
 	}

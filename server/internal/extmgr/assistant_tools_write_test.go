@@ -944,3 +944,17 @@ func TestDescribeReadOnly(t *testing.T) {
 		t.Fatal("write treated as mixed")
 	}
 }
+
+func TestDescribeReadOnlySingleDo(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	log := installMCPToolsExtension(t, h)
+	prepared, _ := approveMCPWritePrepared(t, h, i18n.En)
+	ctx := connector.WithToolCallScope(connector.WithCallContext(t.Context(), connector.CallContext{Track: "main", ConversationID: "session", Categories: []string{}}), true, false)
+	waitLong(t, "mixed tool available", func() bool { _, tools := h.AgentTools(ctx, true); return mcpTestHasTool(tools, "mcptest_manage") })
+	for i, arg := range []string{`{"action":"list"}`, `{"action":"delete"}`} {
+		res, handled := h.CallTool(ctx, "server", "session", "mcptest_manage", []byte(arg), true)
+		if !handled || res.IsError || *prepared != i || len(countMCPWriteRequestIDs(t, mcpWriteDoLogPath(log))) != i+1 {
+			t.Fatalf("args=%s cards=%d result=%+v", arg, *prepared, res)
+		}
+	}
+}

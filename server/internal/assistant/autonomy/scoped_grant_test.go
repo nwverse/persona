@@ -120,7 +120,7 @@ func (rejectGrantWrite) PutSetting(context.Context, string, any) error { return 
 func TestScopedGrantPreparedSwitch(t *testing.T) {
 	e, st := NewEngine(), newMemSettingStore()
 	ctx := t.Context()
-	ix := proto.Interaction{Kind: proto.IxPermission, MachineID: "machine", SessionID: "session", ToolName: "persona_settings"}
+	ix := proto.Interaction{ToolInput: []byte(`{"action":"set","key":"extension.example.enabled","value":true}`), Kind: proto.IxPermission, MachineID: "machine", SessionID: "session", ToolName: "persona_settings"}
 	resolve := func(context.Context) (TrustDecision, string, bool) {
 		return EvaluateCallerTrust(NewCallerContext("guided", "machine", "session").WithRoles(true, false, false, false)), "todo", true
 	}

@@ -25,6 +25,9 @@ func programReads(name string, args []string) bool {
 	if name == "" || strings.ContainsAny(name, `/\`) {
 		return false
 	}
+	if name == "gh" {
+		return GitHubQuery(args)
+	}
 	if name == "docker" || name == "ps" {
 		return ProcessQuery(append([]string{name}, args...))
 	}

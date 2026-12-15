@@ -53,7 +53,7 @@ func ClassifyParkWatchCommand(command string) (risk string, reason string) {
 	}
 	if len(stages) == 2 && shellread.StreamFilter(stages[1]) && shellread.Static(base) {
 		w := stages[0]
-		if parkWatchRead(w) || len(w) >= 3 && w[0] == "gh" && w[1] == "pr" && w[2] == "checks" && parkWatchArgs(w[3:], map[string]string{"--repo": "atom", "-R": "atom", "--json": "fields"}, nil) || shellread.ProcessQuery(w) {
+		if parkWatchRead(w) || watchStatusQuery(w) {
 			return "low", "read-only probe with a stream filter"
 		}
 	}
