@@ -207,8 +207,7 @@ func (h *busyScheduleHost) StateWithBackground(_ string, c proto.Session) (strin
 func (h *busyScheduleHost) AgentState(c proto.Session, _ time.Time) string {
 	return c.State
 }
-func (h *busyScheduleHost) LogicalDeliveryState(c proto.Session) string { return c.State }
-func (h *busyScheduleHost) ManagerCardsOf(string, string) (int, bool)   { return 0, false }
+func (h *busyScheduleHost) ManagerCardsOf(string, string) (int, bool) { return 0, false }
 
 func (h *busyScheduleHost) Call(_ context.Context, _ string, method string, params any, _ any) error {
 	rec := busyCallRecord{method: method}

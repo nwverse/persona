@@ -276,15 +276,10 @@ func (h *transientTestHost) QuietRowAt(int64, time.Time) func(proto.Session) boo
 	return func(proto.Session) bool { return false }
 }
 func (h *transientTestHost) SameTurn(proto.Session, time.Time) bool { return false }
-func (h *transientTestHost) DecorateLimit(*proto.Session)           {}
-func (h *transientTestHost) ProviderRecoveryAt(proto.Session, proto.Session, string, time.Time, time.Time) (time.Time, bool) {
-	return time.Time{}, false
-}
 func (h *transientTestHost) StateWithBackground(_ string, c proto.Session) (string, bool) {
 	return c.State, true
 }
 func (h *transientTestHost) AgentState(c proto.Session, _ time.Time) string { return c.State }
-func (h *transientTestHost) LogicalDeliveryState(c proto.Session) string    { return c.State }
 func (h *transientTestHost) ManagerCardsOf(string, string) (int, bool)      { return 0, false }
 func (h *transientTestHost) SendUnknown(err error) bool {
 	if h.sendUnknown != nil {
