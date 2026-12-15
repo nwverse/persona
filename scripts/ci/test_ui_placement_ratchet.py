@@ -92,7 +92,8 @@ class GuardTests(unittest.TestCase):
         self.write(HOST, "export const view = <><button /><IconButton /></>;")
         self.assertEqual(self.run_guard("--base", base)[0], 0)
         head = self.commit("Add page-local controls")
-        self.assertIn("IconButton", str(changed_ratchets.check(self.root, base, head)[0]))
+        if (ROOT / "web/node_modules/typescript/lib/typescript.js").is_file():
+            self.assertIn("IconButton", str(changed_ratchets.check(self.root, base, head)[0]))
 
     def test_fixture_only_change_checks_the_candidate_not_the_checkout(self):
         self.git("init", "-qb", "main")

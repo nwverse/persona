@@ -1767,6 +1767,32 @@
       ],
       "path_tokens": [],
       "external_refs": []
+    },
+    "android/core/domain/src/test/kotlin/persona/core/domain/ShareRedactTest.kt": {
+      "reason": "Regression fixture proving legacy pairing URLs survive default plain-text redaction.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "android/core/hub/src/main/kotlin/persona/core/hub/HubWebViewAuth.kt": {
+      "reason": "WebView same-origin bootstrap writes both canonical and legacy localStorage auth keys for rolling-upgrade compatibility with older hubs.",
+      "tokens": [
+        "jarvis.token",
+        "jarvis.tokenId"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "android/core/hub/src/test/kotlin/persona/core/hub/HubWebViewAuthTest.kt": {
+      "reason": "Regression fixture verifying WebView bootstrap writes both canonical and legacy localStorage auth keys.",
+      "tokens": [
+        "jarvis.token",
+        "jarvis.tokenId"
+      ],
+      "path_tokens": [],
+      "external_refs": []
     }
   }
 }
