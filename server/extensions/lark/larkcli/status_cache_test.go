@@ -3,6 +3,7 @@ package larkcli
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 )
@@ -77,5 +78,33 @@ func TestChatCacheIsolationAndEviction(t *testing.T) {
 	Invalidate(cache)
 	if len(cache.chats)+len(cache.members) != 0 {
 		t.Fatal("roster survived invalidation")
+	}
+}
+
+func TestVersionRetriesAfterFailureTTL(t *testing.T) {
+	now := time.Now()
+	cache := NewStatusCache[string, string](func() time.Time { return now })
+	binary := func(context.Context) (string, error) { return os.Executable() }
+	attempts := 0
+	load := func(context.Context) ([]byte, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return []byte("lark-cli version 1.2.3"), nil
+	}
+	for range 2 {
+		if _, err := ReadVersion(t.Context(), cache, binary, load); err != context.DeadlineExceeded {
+			t.Fatalf("cached failure = %v, want deadline exceeded", err)
+		}
+	}
+	now = now.Add(failureTTL)
+	for range 2 {
+		if version, err := ReadVersion(t.Context(), cache, binary, load); err != nil || version != "1.2.3" {
+			t.Fatalf("version after retry = %q, %v", version, err)
+		}
+	}
+	if attempts != 2 {
+		t.Fatalf("version probes = %d, want one failure and one success", attempts)
 	}
 }

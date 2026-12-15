@@ -90,7 +90,7 @@ func ReadVersion[C, M any](ctx context.Context, s *StatusCache[C, M], binary fun
 			if info, statErr := os.Stat(bin); statErr == nil {
 				target, _ := filepath.EvalSymlinks(bin)
 				current = executableIdentity{bin, target, info.Size(), info.ModTime().UnixNano()}
-				if current == id && last.fresh(now, versionTTL) {
+				if last.err == nil && last.value != "" && current == id && last.fresh(now, versionTTL) {
 					return last.value, nil
 				}
 			}
