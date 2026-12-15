@@ -17,7 +17,7 @@ PERSONA_HOME) is read. The hub starts the persona-manager beside it, as an insta
 - every device command a module's node half provides (commandport.AddCommand in server/internal/modules/all/node) is
   an unknown subcommand of personad and persona-node, and their usage does not list it;
 - every connector a module registers on every hub (registered in server/internal/modules/all, ALWAYS_CONNECTORS)
-  is not in /api/v1/connectors?all=1, and its route (/api/v1/connectors/<id>/auth) answers 404;
+  is absent from /api/v1/connectors?all=1 and its account route answers 404;
 - every built-in extension a connector module adds (MODULE_EXTENSIONS) is not in /api/v1/extensions, and the routes
   the manager serves for a module (MODULE_ROUTES: mail, recording) answer 404;
 - a module that is off keeps what the user has (#13430, docs/architecture/core-and-modules.md): two recordings a hub
@@ -530,10 +530,12 @@ def expect(base, token, loaded, present, absent, programs, connectors, module_ex
             check((name in extensions) == want, f"extension {name} {what}: {sorted(extensions)}")
         for name in flat(connectors, ids):
             check((name in listed) == want, f"connector {name} {what}: {sorted(listed)}")
-            status, _ = http(f"{base}/api/v1/connectors/{name}/auth", token)
-            check(status == (200 if want else 404), f"/api/v1/connectors/{name}/auth: {status}")
+            # Mail keeps its account route for existing clients.
+            route = MODULE_ROUTES.get(name, f"/api/v1/connectors/{name}/auth")
+            status, _ = http(base + route, token)
+            check(status == (200 if want else 404), f"{route}: {status}")
         for id in ids:
-            if id in MODULE_ROUTES:
+            if id in MODULE_ROUTES and id not in connectors:
                 status, _ = http(base + MODULE_ROUTES[id], token)
                 check((status != 404) == want, f"{MODULE_ROUTES[id]} ({id}): {status}, want {'not ' if want else ''}404")
     if flags and (present or absent):
