@@ -625,11 +625,8 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			held[id] = wait
 			continue
 		}
-		if c.TurnErrorCode == proto.TurnErrorContextStalled && b.st.Queue[id][i].Tool == superviseTool {
-			continue // The next healthy segment can take the queued digest.
-		}
-		if c.Status == proto.StatusBlocked && b.st.Queue[id][i].Continuation {
-			continue // The runtime may still be holding the original request.
+		if msg := b.st.Queue[id][i]; supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) {
+			continue
 		}
 		last, stuck := b.stuck[id]
 		if waiting || (stuck && b.st.Queue[id][i] == last) {
