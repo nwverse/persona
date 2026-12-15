@@ -253,3 +253,41 @@ func TestInsertTodoDecisionLongCardQuestions(t *testing.T) {
 		}
 	}
 }
+
+func TestInsertTodoDecisionConcurrentLongCardRetry(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Now().UTC()
+	const id = "concurrent_card"
+	if err := d.CreateTodo(ctx, TodoRow{ID: id, Title: "Choose", CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	card := TodoDecisionRow{ID: "card", TodoID: id, Question: longCardQuestion(), Choice: "A",
+		Source: DecisionCard, SourceMessage: "same:message", CreatedAt: at}
+	manual := card
+	manual.ID, manual.Source = "manual", DecisionManual
+	type result struct {
+		inserted bool
+		err      error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	go func() {
+		<-start
+		ok, err := d.InsertTodoDecision(ctx, card)
+		results <- result{ok, err}
+	}()
+	go func() {
+		<-start
+		_, rows, err := d.CommitTodoAnswer(ctx, id, []TodoDecisionRow{manual}, nil, at)
+		results <- result{len(rows) == 1, err}
+	}()
+	close(start)
+	a, b := <-results, <-results
+	if a.err != nil || b.err != nil || a.inserted == b.inserted {
+		t.Fatalf("expected one writer to insert: %+v, %+v", a, b)
+	}
+	rows, err := d.ListTodoDecisions(ctx, id, true)
+	if err != nil || len(rows) != 1 || rows[0].Question != card.Question || rows[0].SourceMessage != card.SourceMessage {
+		t.Fatalf("expected one complete decision, got %d rows, err=%v", len(rows), err)
+	}
+}
