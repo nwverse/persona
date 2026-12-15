@@ -596,7 +596,7 @@ def projections(path, source):
         if word in ('shows', 'headerVisibility', 'deviceVisibility', 'messageMore', 'choice', 'nativeActionOrder',
                     'pinnedDeviceEntries', 'placedChatMenuActions', 'guardConversationLayoutActions') or (
                 word in ('order', 'menu', 'visibility', 'pinned', 'more') and i >= 2 and
-                re.search('placement|layout', w[i - 2], re.I)):
+                w[i - 1] in ('.', '::') and re.search('placement|layout', w[i - 2], re.I)):
             value = w[i + 2:source.ends[i + 1]] if w[i + 1] == '(' else []
             yield word, identity(value)
         if word in ('filter', 'filterNot', 'takeIf', 'sortedBy', 'sorted') and w[i + 1] in ('(', '{'):

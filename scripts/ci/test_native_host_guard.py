@@ -83,6 +83,12 @@ class NativeHosts(unittest.TestCase):
             self.assertEqual(guard.Source(directive, 'swift').words, guard.TOKEN.findall(directive))
         self.assertEqual(guard.Source('#""""# + #"x"#', 'swift').words, ['#""""#', '+', '#"x"#'])
 
+    def test_swift_pinned_argument_is_not_a_placement_member(self):
+        before = 'actions(placement: placement, pinned: true)'
+        after = 'actions(placement: placement, memoScope: scope, pinned: true)'
+        self.assertEqual(guard.compare({CHAT: before}, {CHAT: after}), [])
+        self.blocked(CHAT, 'show(placement.pinned)', 'show(all)', 'pinned')
+
     def test_all_production_loom_screens(self):
         screens = sorted((ROOT / LOOM).glob('*.loom'))
         self.assertIn(ROOT / LOOM / 'settings.loom', screens)
