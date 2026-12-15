@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- When a standard built-in keeps its module's connector address, count all catalog entries for that
+  resource ID (#32188). Checking only entries with a module lifecycle misses a second extension card
+  that can show the program as running while the account is signed out.
+
 - When moving a connector into a standard built-in (#31852), replay the chosen account and preferences
   before its first poll. Drain the old watcher before starting the replacement. Restoring the legacy
   connector in that interval starts a second producer with access to the same sealed checkpoint.
