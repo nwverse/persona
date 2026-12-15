@@ -143,14 +143,15 @@ func historyGet(t *testing.T, srv *httptest.Server, token, path string) (int, []
 }
 
 // The hub merges every machine's history pages newest first until each row came once, stamps the machine on each,
-// keeps the history fields, and says which machines and sources were not honored.
+// keeps the history fields, and says which machines and sources were not honored. The namespaced offline ids stay
+// opaque, and none of these unread history rows may reach the live list.
 func TestSessionsHistoryMergesMachinesPageByPage(t *testing.T) {
 	h := newTestHub(t)
 	now := time.Now().UTC().Add(-time.Minute) // the newest row before the window's end (until: now)
 	rowsOf := func(prefix string, n int, every time.Duration) []sessionhistory.Row {
 		var out []sessionhistory.Row
 		for i := 0; i < n; i++ {
-			r := sessionhistory.Row{Session: proto.Session{SessionID: fmt.Sprintf("%s%03d", prefix, i), Status: proto.StatusOffline,
+			r := sessionhistory.Row{Session: proto.Session{SessionID: fmt.Sprintf("%s.ext.ses_retired_%03d", prefix, i), Status: proto.StatusOffline, State: proto.StateUnread,
 				UpdatedAt: now.Add(-time.Duration(i) * every)}, Source: sessionhistory.SourceClaude}
 			if i%10 == 0 { // archived just now, last active where it was
 				r.ActiveAt, r.Session.UpdatedAt, r.Session.Archived = r.Session.UpdatedAt, now.Add(-time.Second), true
@@ -159,13 +160,17 @@ func TestSessionsHistoryMergesMachinesPageByPage(t *testing.T) {
 		}
 		return out
 	}
-	_, askedA := historyNode(t, h, "ma", nodeHistory(rowsOf("a", 300, 5*time.Hour)))
+	machineA, askedA := historyNode(t, h, "ma", nodeHistory(rowsOf("a", 300, 5*time.Hour)))
 	_, askedB := historyNode(t, h, "mb", nodeHistory(rowsOf("b", 100, 13*time.Hour)))
 	historyNode(t, h, "mc", func(method string, _ json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("unknown method %s", method)
 	})
 	off := newMachine(h, MachineConfig{ID: "md", Name: "md", Kind: "local"}) // no node connected
 	h.machines, h.byID["md"] = append(h.machines, off), off
+	machineA.mu.Lock()
+	machineA.sessions = []proto.Session{{MachineID: "ma", SessionID: "online-1", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now}}
+	machineA.mu.Unlock()
+	h.sessionsChanged(machineA)
 	srv := httptest.NewServer(h.routes())
 	t.Cleanup(srv.Close)
 
@@ -238,6 +243,10 @@ func TestSessionsHistoryMergesMachinesPageByPage(t *testing.T) {
 		if strings.HasSuffix(r.Session.SessionID, "0") != (r.Session.Archived && !r.ActiveAt.IsZero()) {
 			t.Fatalf("%s: archived %v active_at %v; every tenth is archived with its active_at kept", key, r.Session.Archived, r.ActiveAt)
 		}
+	}
+	live := runtimePage(t, h, "summary=1&limit=50")
+	if live.Total != 1 || len(live.Sessions) != 1 || live.Sessions[0].SessionID != "online-1" || live.Sessions[0].State == proto.StateUnread {
+		t.Fatalf("history rows entered the live list or changed its unread state: %+v", live)
 	}
 	for _, asked := range [][]string{askedA(), askedB()} {
 		for _, m := range asked {
@@ -531,78 +540,6 @@ func TestHistoryReadsEvictsOldestAtCapacity(t *testing.T) {
 	r.remember("m", "fresher", now)
 	if r.readable("m", "expired", now) {
 		t.Error("an expired grant must not be readable")
-	}
-}
-
-// A retired runtime's ids are opaque strings, not something the hub parses or resolves. History keeps them verbatim,
-// reports an unavailable machine as one degraded source instead of failing the request, and never merges the rows
-// into the live list or asks a node for anything beyond the history page.
-func TestSessionsHistoryRetiredRuntimeIDsStayReadOnly(t *testing.T) {
-	h := newTestHub(t)
-	now := time.Now().UTC()
-	online := proto.Session{SessionID: "online-1", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now.Add(-time.Minute)}
-	rows := historyRows(t, sessionhistory.SourceRuntime,
-		proto.Session{SessionID: "ext.ses_retired_001", Status: proto.StatusOffline, State: proto.StateUnread, UpdatedAt: now.Add(-2 * time.Minute)},
-		proto.Session{SessionID: "enkeep.ses_offline_001", Status: proto.StatusOffline, State: proto.StateUnread, UpdatedAt: now.Add(-3 * time.Minute)},
-	)
-	for i := range rows {
-		rows[i].Runtime = "retired-runtime"
-	}
-	rows = append(rows, historyRows(t, sessionhistory.SourceClaude, online)...)
-	m, asked := historyNode(t, h, "ma", nodeHistory(rows))
-	m.mu.Lock()
-	m.sessions = []proto.Session{online}
-	m.mu.Unlock()
-	h.sessionsChanged(m)
-	before := runtimePage(t, h, "summary=1&limit=50")
-
-	offline := newMachine(h, MachineConfig{ID: "mb", Name: "mb", Kind: "local"}) // no node connected
-	h.machines, h.byID["mb"] = append(h.machines, offline), offline
-
-	srv := httptest.NewServer(h.routes())
-	t.Cleanup(srv.Close)
-	path := "/api/v1/sessions?include_inactive=1&limit=50&since=" + now.Add(-24*time.Hour).Format(time.RFC3339Nano)
-	code, body := historyGet(t, srv, h.cfg.Token, path)
-	if code != http.StatusOK {
-		t.Fatalf("history with a retired runtime and an offline machine: %d %s", code, body)
-	}
-	var resp historyResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]bool{}
-	for _, row := range resp.Sessions {
-		got[row.Session.SessionID] = true
-		if row.Session.MachineID != "ma" || row.Session.Manager != h.machineOwner("ma") {
-			t.Fatalf("history identity not stamped: %+v", row.Session)
-		}
-	}
-	for _, id := range []string{"ext.ses_retired_001", "enkeep.ses_offline_001", "online-1"} {
-		if !got[id] {
-			t.Errorf("history omitted %q: %v", id, got)
-		}
-	}
-	offlineSource := false
-	for _, source := range resp.History.Sources {
-		if source.Machine == "mb" && source.Reason == sessionhistory.ReasonOffline {
-			offlineSource = true
-		}
-	}
-	if !offlineSource || resp.History.Complete {
-		t.Fatalf("offline machine must be an explicit incomplete source: complete=%v sources=%+v", resp.History.Complete, resp.History.Sources)
-	}
-
-	after := runtimePage(t, h, "summary=1&limit=50")
-	if after.Total != before.Total || len(after.Sessions) != 1 || after.Sessions[0].SessionID != "online-1" {
-		t.Fatalf("history changed the live list: before=%+v after=%+v", before, after)
-	}
-	if after.Sessions[0].State == proto.StateUnread {
-		t.Fatalf("the online session became unread from a history read: %+v", after.Sessions[0])
-	}
-	for _, method := range asked() {
-		if method != "sessions.history" {
-			t.Fatalf("history read caused node method %q; only sessions.history is allowed", method)
-		}
 	}
 }
 
