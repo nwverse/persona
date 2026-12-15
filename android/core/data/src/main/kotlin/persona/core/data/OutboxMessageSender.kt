@@ -140,6 +140,8 @@ class OutboxMessageSender(
     @Volatile private var mainResolver: MainConversationResolver? = null
     /** Transcript items that already showed a message (observeTranscript): the same item never shows a second. */
     private val claimed = mutableSetOf<Pair<SessionKey, String>>()
+    /** `(session, normalized withdrawn id)` pairs already settled against the outbox store (#32509). */
+    private val settledWithdrawn = LinkedHashSet<Pair<SessionKey, String>>()
     /** One process-local publication per client id; the repository's durable tombstone covers process recreation. */
     private val publishedDeliveries = mutableSetOf<String>()
     /** A publication interrupted at an unknown store point is recovered by the origin, not blocked on that store again. */
@@ -742,30 +744,44 @@ class OutboxMessageSender(
     /**
      * Settles local outbox bubbles for Persona-sent messages removed from a native runtime queue before ever executing
      * (`withdrawn_queued_ids`, #32509). Unlike transcript echoes, these messages never ran, so no authoritative delivery
-     * event is published.
+     * event is published. Already-settled `(session, id)` pairs short-circuit before locking or reading the store.
      */
     private suspend fun settleWithdrawnQueued(sessions: List<Session>) {
-        val withdrawnBySession = buildMap<SessionKey, Set<String>> {
+        var newBySession: HashMap<SessionKey, MutableSet<String>>? = null
+        synchronized(settledWithdrawn) {
             for (session in sessions) {
-                val ids = session.withdrawnQueuedIds.orEmpty()
-                    .mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }
-                    .toHashSet()
-                if (ids.isNotEmpty()) put(session.key, ids)
+                val raw = session.withdrawnQueuedIds
+                if (raw.isNullOrEmpty()) continue
+                for (item in raw) {
+                    val id = item.trim().lowercase()
+                    if (id.isEmpty()) continue
+                    if ((session.key to id) in settledWithdrawn) continue
+                    val target = newBySession ?: HashMap<SessionKey, MutableSet<String>>().also { newBySession = it }
+                    target.getOrPut(session.key) { HashSet() }.add(id)
+                }
             }
         }
-        if (withdrawnBySession.isEmpty()) return
+        val pending = newBySession ?: return
         lifecycle.withLock {
             if (!job.isActive) return@withLock
             val withdrawnSettleStates = reconcilable + dispatchable + OutboxState.Refused
             var anyMoved = false
             for (entry in store.entries.first()) {
                 if (entry.state !in withdrawnSettleStates) continue
-                val ids = withdrawnBySession[entry.session] ?: continue
+                val ids = pending[entry.session] ?: continue
                 if (entry.clientMessageId.lowercase() !in ids && entry.opId?.lowercase()?.let { it in ids } != true) continue
                 if (store.transition(entry.clientMessageId, withdrawnSettleStates, OutboxState.Shown)) {
                     inlineImages.remove(entry.clientMessageId)
                     unstall(entry.clientMessageId)
                     anyMoved = true
+                }
+            }
+            synchronized(settledWithdrawn) {
+                for ((sessionKey, ids) in pending) {
+                    for (id in ids) settledWithdrawn.add(sessionKey to id)
+                }
+                while (settledWithdrawn.size > SettledWithdrawnLimit) {
+                    settledWithdrawn.remove(settledWithdrawn.first())
                 }
             }
             if (anyMoved) wake.trySend(Unit)
@@ -1158,6 +1174,8 @@ class OutboxMessageSender(
         private const val StallRetryMillis = 10_000L
         /** …and is refused after this long, about six tries (iOS OutboxWait.connectedLimit). */
         private const val StallLimitMillis = 60_000L
+        /** Upper bound on memoized `(session, withdrawn id)` pairs kept to skip redundant store reads (#32509). */
+        private const val SettledWithdrawnLimit = 512
 
         /** The hub takes UUIDs only as operation ids. */
         fun newOperationId(): String = java.util.UUID.randomUUID().toString()

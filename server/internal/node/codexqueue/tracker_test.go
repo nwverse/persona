@@ -125,4 +125,16 @@ func TestWithdrawalsSafetyGuards(t *testing.T) {
 			t.Fatalf("unexpected id %q in %v", id, got)
 		}
 	}
+
+	// ClearWithdrawn removes a withdrawn verdict once a late rollout line self-repairs it.
+	w.MarkWithdrawn("s3", "cid-repair", now)
+	if !w.ClearWithdrawn("s3", "cid-repair") {
+		t.Fatal("ClearWithdrawn should report true when removing an existing withdrawal")
+	}
+	if w.ClearWithdrawn("s3", "cid-repair") {
+		t.Fatal("ClearWithdrawn should report false when already cleared")
+	}
+	if got := w.MergeWithdrawn("s3", nil, nil, now.Add(time.Second)); len(got) != 0 {
+		t.Fatalf("MergeWithdrawn after ClearWithdrawn = %v, want empty", got)
+	}
 }

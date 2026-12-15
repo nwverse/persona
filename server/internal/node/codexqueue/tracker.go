@@ -186,6 +186,36 @@ func (w *Withdrawals) DropTracking(sessionID, clientID string) {
 	}
 }
 
+// ClearWithdrawn drops any tracked or withdrawn record for clientID after a late transcript
+// match self-repairs a premature withdrawal, reporting whether a withdrawn entry was removed.
+func (w *Withdrawals) ClearWithdrawn(sessionID, clientID string) bool {
+	if sessionID == "" || clientID == "" {
+		return false
+	}
+	w.init()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.pending, withdrawKey{sessionID: sessionID, clientMsgID: clientID})
+	if bySession := w.tracked[sessionID]; bySession != nil {
+		delete(bySession, clientID)
+		if len(bySession) == 0 {
+			delete(w.tracked, sessionID)
+		}
+	}
+	bySession := w.withdrawn[sessionID]
+	if bySession == nil {
+		return false
+	}
+	if _, existed := bySession[clientID]; !existed {
+		return false
+	}
+	delete(bySession, clientID)
+	if len(bySession) == 0 {
+		delete(w.withdrawn, sessionID)
+	}
+	return true
+}
+
 // ObserveSnapshot reconciles an authoritative snapshot of client_msg_ids currently in Codex's
 // persistent queue for one session and returns any tracked Persona-sent candidates that vanished
 // and need departure verification.

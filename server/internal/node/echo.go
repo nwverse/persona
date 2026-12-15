@@ -135,9 +135,9 @@ func (l *echoLog) expect(r echoRecord) bool {
 	for _, o := range list {
 		if o.ClientMsgID == r.ClientMsgID {
 			if o.Line == "" && r.Line != "" {
-				o.Line, o.In, o.Parts = r.Line, r.In, r.Parts
+				o.Line, o.In, o.Parts, o.Withdrawn = r.Line, r.In, r.Parts, r.Withdrawn
 			}
-			if o.Withdrawn.IsZero() && !r.Withdrawn.IsZero() {
+			if o.Withdrawn.IsZero() && !r.Withdrawn.IsZero() && (o.Line == "" || r.Line != "") {
 				o.Withdrawn = r.Withdrawn
 			}
 			if o.SentAt.Equal(r.SentAt) {
@@ -306,8 +306,6 @@ func (l *echoLog) waitingFrom(id, in string) (int, bool) {
 	for _, r := range l.recs[id] {
 		at := max(r.AfterSeq, r.scanned)
 		switch {
-		case !r.Withdrawn.IsZero():
-			continue
 		case r.movesTo(in):
 			at = 0 // looked for from the start: its seq counted elsewhere
 		case r.Line != "" || time.Since(r.SentAt) > echoWithin:
@@ -362,34 +360,40 @@ func (l *echoLog) match(id, in string, items []proto.Item) []echoRecord {
 	if len(items) > 0 {
 		last = items[len(items)-1].Seq
 	}
-	for i, r := range recs {
-		if r.Line != "" || !r.Withdrawn.IsZero() || time.Since(r.SentAt) > echoWithin {
-			continue
-		}
-		for _, ln := range lines {
-			if taken[ln.key] || !r.mayBe(ln) {
+	// Active sends match first; unmatched withdrawn sends remain eligible as a fallback so a late Codex rollout
+	// flush repairs a premature withdrawal instead of leaving the ID projected (#32509).
+	for _, withdrawnPass := range []bool{false, true} {
+		for i, r := range recs {
+			if r.Line != "" || r.Withdrawn.IsZero() == withdrawnPass || time.Since(r.SentAt) > echoWithin {
 				continue
 			}
-			// Claude Code writes the messages it queued while a turn ran as one line when the turn ends: each send
-			// takes its own items of it, in the order sent (#14338).
-			if spans := echoSpans(ln, r, recs[i+1:]); len(spans) > 1 {
-				for _, s := range spans {
-					s.rec.Line, s.rec.In, s.rec.Parts = ln.key, in, s.ids
-					found = append(found, *s.rec)
+			for _, ln := range lines {
+				if taken[ln.key] || !r.mayBe(ln) {
+					continue
 				}
-				taken[ln.key] = true
-				break
+				// Claude Code writes the messages it queued while a turn ran as one line when the turn ends: each send
+				// takes its own items of it, in the order sent (#14338).
+				if !withdrawnPass {
+					if spans := echoSpans(ln, r, recs[i+1:]); len(spans) > 1 {
+						for _, s := range spans {
+							s.rec.Line, s.rec.In, s.rec.Parts = ln.key, in, s.ids
+							found = append(found, *s.rec)
+						}
+						taken[ln.key] = true
+						break
+					}
+				}
+				if echoFits(r, ln.items) {
+					r.Line, r.In, r.Parts, r.Withdrawn, taken[ln.key] = ln.key, in, nil, time.Time{}, true
+					found = append(found, *r)
+					break
+				}
 			}
-			if echoFits(r, ln.items) {
-				r.Line, r.In, taken[ln.key] = ln.key, in, true
-				found = append(found, *r)
-				break
+			if r.Line == "" {
+				// Looked at all of these: only later lines can be its copy. A later record may still take one of them
+				// (they are claimed in the order sent), so this only moves its own start.
+				r.scanned = max(r.scanned, last)
 			}
-		}
-		if r.Line == "" {
-			// Looked at all of these: only later lines can be its copy. A later record may still take one of them
-			// (they are claimed in the order sent), so this only moves its own start.
-			r.scanned = max(r.scanned, last)
 		}
 	}
 	return found
@@ -965,9 +969,6 @@ func (n *Node) readEcho(ctx context.Context, id, clientMsgID string) echoCheck {
 	if r.Line != "" {
 		return echoCheck{state: proto.EchoSeen}
 	}
-	if !r.Withdrawn.IsZero() {
-		return unknown
-	}
 	if r.In != echoInTranscript || time.Since(r.SentAt) > echoWithin {
 		return unknown
 	}
@@ -983,6 +984,9 @@ func (n *Node) readEcho(ctx context.Context, id, clientMsgID string) echoCheck {
 	}
 	if current.Line != "" {
 		return echoCheck{state: proto.EchoSeen}
+	}
+	if !current.Withdrawn.IsZero() {
+		return unknown
 	}
 	// Runtime and terminal-only sends can take paths that do not write to this transcript. Commands can succeed
 	// without a user line, and an unmatchable input cannot prove its own absence.
@@ -1042,6 +1046,9 @@ func (n *Node) echoed(id string, f *transcript.File, items []proto.Item) []proto
 		page, more, _ := f.After(from, 2000)
 		for _, r := range n.echoes.match(id, echoInTranscript, page) {
 			n.notifyEcho(r)
+			if n.codexWithdrawals.ClearWithdrawn(id, r.ClientMsgID) {
+				n.notifySessionsSoon()
+			}
 		}
 		if !more || len(page) == 0 {
 			break

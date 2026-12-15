@@ -222,4 +222,25 @@ func TestCodexQueueExternalDeleteMarksWithdrawnAndFreesEcho(t *testing.T) {
 	if ids := n.withdrawnQueuedIDs(sid); len(ids) != 2 || ids[1] != "cid-restored" {
 		t.Fatalf("restored withdrawn ids = %v, want [%s cid-restored]", ids, cidDeleted)
 	}
+	// A late Codex rollout flush repairs a premature withdrawal through readEcho / echoed and drops it from withdrawn_queued_ids.
+	lateAt := time.Now()
+	n.echoes.expect(echoRecord{SessionID: sid, ClientMsgID: "cid-late", Text: "slow flush", SentAt: lateAt, Accepted: true, In: echoInTranscript})
+	if !n.markCodexQueuedWithdrawn(sid, "cid-late") {
+		t.Fatal("expected cid-late to be marked withdrawn")
+	}
+	f, err = os.OpenFile(rollout, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"timestamp":"` + lateAt.Add(time.Second).UTC().Format(time.RFC3339Nano) + `","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"user-msg-3","content":[{"type":"text","text":"slow flush"}]}}}` + "\n")
+	_ = f.Close()
+	if got := n.readEcho(t.Context(), sid, "cid-late").state; got != proto.EchoSeen {
+		t.Fatalf("late rollout readEcho = %q, want %q", got, proto.EchoSeen)
+	}
+	if rec, ok := n.echoes.record(sid, "cid-late"); !ok || rec.Line == "" || !rec.Withdrawn.IsZero() {
+		t.Fatalf("late rollout did not self-repair echo: %+v", rec)
+	}
+	if ids := n.withdrawnQueuedIDs(sid); len(ids) != 2 || ids[0] != cidDeleted || ids[1] != "cid-restored" {
+		t.Fatalf("repaired id remained in withdrawnQueuedIDs: %v", ids)
+	}
 }
