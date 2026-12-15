@@ -1,0 +1,74 @@
+package truth
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+type scan func(*Projection)
+
+func (s scan) ReadWaits(_ context.Context, p *Projection) { s(p) }
+func blocker(p Projection) string {
+	return Pointer(p, func(_, _, _, b string, _ time.Time) string { return b }, "task", "", "", "", "", "user", "check", time.Time{}, time.Time{})
+}
+
+func TestIncompleteWait(t *testing.T) {
+	for _, src := range []string{"agents", "questions", "timeout", ""} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if src == "timeout" {
+			cancel()
+		}
+		p := Read(ctx, scan(func(p *Projection) {
+			if src != "" && src != "timeout" {
+				p.Missing(src)
+			}
+		}))
+		cancel()
+		var d prompts.CompactRecovery
+		p.Apply(&d)
+		got := Assemble("zh-Hans", "id", d, 6144, false)
+		logged := false
+		p.AuditSummary("waiting for user approval", func(string, ...any) { logged = true })
+		if strings.Contains(got, "0 张") != (src == "") || strings.Contains(got, "未能完整读取") != (src != "") || strings.Contains(blocker(p), "INVALID_OWNER_WAIT") != (src == "") || logged != (src == "") {
+			t.Fatal(src, got)
+		}
+	}
+}
+
+func TestWaitKinds(t *testing.T) {
+	for kind, fill := range map[string]scan{
+		"ask":                func(p *Projection) { p.Ask("task") },
+		"decision":           func(p *Projection) { p.Acceptance("task", true, false) },
+		"decision_can_wait":  func(p *Projection) { p.Acceptance("task", true, true) },
+		"user_check":         func(p *Projection) { p.Acceptance("task", false, false) },
+		"approval":           func(p *Projection) { p.Approval("task") },
+		"plan_start":         func(p *Projection) { p.Plan("task") },
+		"worker_interaction": func(p *Projection) { p.Worker("task", proto.Session{PendingInteractions: 1}, false, false) },
+		"a2a_input":          func(p *Projection) { p.A2A("task", "input_required") },
+	} {
+		t.Run(kind, func(t *testing.T) {
+			p := Read(t.Context(), fill)
+			if len(p.cards) != 1 || p.cards[0].Text != kind || blocker(p) != "check" {
+				t.Fatal(p)
+			}
+		})
+	}
+}
+func TestSixFullSections(t *testing.T) {
+	var rows []prompts.RecoveryEntry
+	for i := 0; i < 80; i++ {
+		rows = append(rows, prompts.RecoveryEntry{Source: fmt.Sprint(i), Text: fmt.Sprint(i) + strings.Repeat("界&", 12)})
+	}
+	d := prompts.CompactRecovery{Waits: rows, Active: rows, Rules: rows, Decisions: rows, Pins: rows, State: rows, Legacy: rows}
+	got := Assemble("zh-Hans", "checkpoint", d, 6144, false)
+	if len(got) > 6144 || !utf8.ValidString(got) || strings.Count(got, "另有 ") != 7 || !strings.Contains(got, "todo_list") {
+		t.Fatal(got)
+	}
+}

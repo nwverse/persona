@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -44,7 +45,7 @@ func cardlessSince(t Todo) time.Time {
 // cardlessAgentsReachable, because taskAgentsIn drops a machine whose session list cannot be read.
 func cardlessWorkersStopped(agents []proto.Session) bool {
 	for _, c := range agents {
-		if c.State == proto.StateNeedsYou || c.PendingInteractions > 0 {
+		if truth.Pending(c) {
 			return false // a real pending card stands for the owner
 		}
 		if c.State == proto.StateWorking || c.Starting {

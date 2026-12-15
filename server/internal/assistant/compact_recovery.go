@@ -3,16 +3,17 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"html"
+
 	"io"
 	"os"
 	"slices"
-	"sort"
+
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -22,135 +23,7 @@ import (
 
 const compactRecoveryBytes = 6 * 1024
 
-// compactRecoveryData is the source boundary for the future unified ledger. Collection never summarizes quotes;
-// assembly owns budgets and rendering, independent of today's todo, direction and knowledge-base stores.
-type compactRecoveryData struct {
-	State, Rules, Decisions, Pins []prompts.RecoveryEntry
-	About                         string
-}
-
-func assembleCompactRecovery(language, id string, data compactRecoveryData, budget int, dedup bool) string {
-	d := prompts.CompactRecovery{Language: language, ID: id}
-	render := func() string { return prompts.RenderCompactRecovery(d) }
-	if len(render()) > budget {
-		return ""
-	}
-	// Reserve space for each category; the complete rendered block, including escaped text and wrappers, is bounded.
-	add := func(entries []prompts.RecoveryEntry, target *[]prompts.RecoveryEntry, capBytes int, state bool) int {
-		used := 0
-		var seen map[string]bool
-		if !state {
-			seen = make(map[string]bool, len(entries))
-		}
-		for _, e := range entries {
-			key := ""
-			if seen != nil {
-				key = strings.Join(strings.Fields(e.Text), " ")
-				if key == "" || seen[key] {
-					continue
-				}
-			} else if strings.TrimSpace(e.Text) == "" {
-				continue
-			}
-			rawText := e.Text
-			e.Source = html.EscapeString(e.Source)
-			e.Text = html.EscapeString(rawText)
-			before := len(render())
-			*target = append(*target, e)
-			cost := len(render()) - before
-			entryLimit := capBytes - used
-			if state && len(entries) > 1 {
-				entryLimit = min(entryLimit, capBytes/2)
-			}
-			if state && cost > entryLimit {
-				excess := cost - entryLimit
-				maxEscaped := len(e.Text) - excess - len(" …")
-				if prefix := clipRawForHTMLEscape(rawText, maxEscaped); prefix != "" {
-					e.Text = html.EscapeString(prefix) + " …"
-					(*target)[len(*target)-1] = e
-				}
-			}
-			cost = len(render()) - before
-			if cost > entryLimit || len(render()) > budget {
-				*target = (*target)[:len(*target)-1]
-				continue
-			}
-			used += cost
-			// An entry whose provenance did not fit must not hide a later copy that can fit.
-			if seen != nil {
-				seen[key] = true
-			}
-		}
-		return used
-	}
-	available := budget - len(render())
-	rules := data.Rules
-	if !dedup && data.About != "" {
-		rules = slices.Clip(rules)
-		for _, line := range strings.Split(data.About, "\n") {
-			rules = append(rules, prompts.RecoveryEntry{Source: "assistant/about", Text: line})
-		}
-	}
-	rulesBudget := available * 12 / 100
-	usedRules := add(rules, &d.Rules, rulesBudget, false)
-	stateBudget, decisionsBudget := available*25/100, available*45/100
-	if dedup {
-		// Share the unused Rules allowance using the existing State and Decisions ratio.
-		extra := rulesBudget - usedRules
-		stateShare := extra * 25 / (25 + 45)
-		stateBudget += stateShare
-		decisionsBudget += extra - stateShare
-	}
-	add(data.State, &d.State, stateBudget, true)
-	add(data.Decisions, &d.Decisions, decisionsBudget, false)
-	add(data.Pins, &d.Pins, available*18/100, false)
-	return render()
-}
-
-// clipRawForHTMLEscape returns the largest valid UTF-8 prefix of raw whose html.EscapeString
-// representation fits within maxEscaped bytes without splitting a rune or an HTML entity.
-func clipRawForHTMLEscape(raw string, maxEscaped int) string {
-	if maxEscaped <= 0 {
-		return ""
-	}
-	escaped, end := 0, 0
-	for end < len(raw) {
-		r, w := utf8.DecodeRuneInString(raw[end:])
-		if r == utf8.RuneError && w == 1 {
-			break
-		}
-		eLen := w
-		switch r {
-		case '&', '"', '\'':
-			eLen = 5
-		case '<', '>':
-			eLen = 4
-		}
-		if escaped+eLen > maxEscaped {
-			break
-		}
-		escaped += eLen
-		end += w
-	}
-	return raw[:end]
-}
-
-func compactRecoveryNotes(notes string) string {
-	const maxBytes = 200
-	if strings.TrimSpace(notes) == "" {
-		return ""
-	}
-	preview := clipUTF8Bytes(notes, maxBytes)
-	if len(html.EscapeString(preview)) <= maxBytes {
-		return preview
-	}
-
-	// Find the largest raw budget that still fits after the assembler escapes the preview.
-	firstTooLong := sort.Search(min(len(notes), maxBytes)+1, func(budget int) bool {
-		return len(html.EscapeString(clipUTF8Bytes(notes, budget))) > maxBytes
-	})
-	return clipUTF8Bytes(notes, firstTooLong-1)
-}
+type compactRecoveryData = prompts.CompactRecovery
 
 func recoveryTodoInScope(t Todo, session string, main bool) bool {
 	return main || t.Origin == session || t.Supervision != nil && t.Supervision.Supervisor == session
@@ -166,7 +39,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	cfg := s.settings(ctx)
 	main := cfg.Main == p.SessionID && cfg.mainRouteMachine() == p.MachineID
 	leader := s.runtimeLeadEligible(ctx, p.SessionID) && s.sameMachine(p.MachineID, s.directionMachine(ctx, cfg, p.SessionID))
-	_ = s.ensureTodosLoaded(ctx)
+	loadErr := s.ensureTodosLoaded(ctx)
 	worker, isWorker := s.openTodoOfAgent(p.MachineID, p.SessionID)
 	// The owner's other conversations read their own scope, as a leader does, once the budget admits them (#24669).
 	if !main && !leader && !isWorker && s.compactRecoveryBudget(ctx, p) == 0 {
@@ -175,20 +48,24 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	var todos []Todo
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
-		if isAskTodo(t.ID) {
-			continue
-		}
+
 		if isWorker && t.ID == worker.ID || !isWorker && recoveryTodoInScope(*t, p.SessionID, main) {
 			todos = append(todos, copyTodoLocked(t))
 		}
 	}
 	s.todos.mu.RUnlock()
+	hidden := s.privateSeats(ctx, p.SessionID)
+	todos = slices.DeleteFunc(todos, func(t Todo) bool {
+		return hidden[t.Origin] || hidden[t.DirectionID] || hidden[t.ConversationID] || t.Supervision != nil && hidden[t.Supervision.Supervisor]
+	})
 	slices.SortFunc(todos, func(a, b Todo) int {
 		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
 			return c
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
+	waits := truth.Read(ctx, waitHost{s, todos, p.MachineID, p.SessionID, loadErr})
+	waits.Apply(&out)
 	slugs := []string{}
 	lead := p.SessionID
 	if isWorker {
@@ -218,8 +95,11 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	})
 	scope := map[string]bool{}
 	for _, t := range todos {
+		if isAskTodo(t.ID) {
+			continue
+		}
 		scope[t.ID] = true
-		if t.DoneAt == nil {
+		if t.DoneAt == nil && t.CancelledAt == nil {
 			state := fmt.Sprintf("%s\nstage=%s", t.Title, t.Stage)
 			if t.Supervision != nil {
 				state += "\ndone_when: " + strings.Join(t.Supervision.DoneWhen, "; ") + "\nstate=" + t.Supervision.State
@@ -227,10 +107,10 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			for _, a := range t.Agents {
 				state += fmt.Sprintf("\nsession=%s/%s", a.MachineID, a.SessionID)
 			}
-			if notes := compactRecoveryNotes(t.Notes); notes != "" {
+			if notes := truth.Notes(t.Notes); notes != "" {
 				state += "\n" + notes
 			}
-			out.State = append(out.State, prompts.RecoveryEntry{Source: "todo/" + t.ID, Text: state})
+			out.Active = append(out.Active, prompts.RecoveryEntry{Source: "todo/" + t.ID, Text: state})
 			if t.Project != "" && !slices.Contains(slugs, t.Project) {
 				slugs = append(slugs, t.Project)
 			}
@@ -307,11 +187,11 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			source := "project/" + project.Slug + "/summary.md"
 			// STATE is optional in existing projects; never follow arbitrary paths supplied by a session.
 			if f, err := os.Open(e.Store.Path(kb.KindProject, project.Slug, "STATE.md")); err == nil {
+				info, statErr := f.Stat()
 				raw, readErr := io.ReadAll(io.LimitReader(f, 8192))
 				_ = f.Close()
-				if readErr == nil {
-					state = strings.ToValidUTF8(string(raw), "")
-					source = "project/" + project.Slug + "/STATE.md"
+				if readErr == nil && statErr == nil {
+					out.Legacy = append(out.Legacy, prompts.RecoveryEntry{Source: "project/" + project.Slug + "/STATE.md mtime=" + info.ModTime().UTC().Format(time.RFC3339), Text: strings.ToValidUTF8(string(raw), "")})
 				}
 			}
 			if state == "" {
@@ -321,6 +201,9 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 		}
 	}
 	out.Pins = s.compactRecoveryPins(ctx, p)
+	if ctx.Err() != nil {
+		out.Unknown = "timeout"
+	}
 	return out
 }
 
@@ -387,7 +270,7 @@ func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
 		defer c.mu.Unlock()
 		delete(c.busy, key)
 		if readCtx.Err() != nil {
-			return
+			data.Unknown = "timeout"
 		}
 		if c.entries == nil || len(c.entries) >= 512 {
 			c.entries = map[[2]string]compactRecoveryCached{}
@@ -430,7 +313,7 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 			data.State = state
 		}
 	}
-	return ContextResult{RecoveryID: p.RecoveryID, Recovery: assembleCompactRecovery(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, s.promptContextDedupOn(ctx))}
+	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, s.promptContextDedupOn(ctx))}
 }
 
 func (s *Service) compactRecoveryPins(ctx context.Context, p ContextParams) []prompts.RecoveryEntry {
@@ -451,4 +334,110 @@ func (s *Service) compactRecoveryPins(ctx context.Context, p ContextParams) []pr
 		}
 	}
 	return pins
+}
+
+type waitHost struct {
+	s            *Service
+	todos        []Todo
+	machine, sid string
+	loadErr      error
+}
+
+func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
+	s := h.s
+	if h.loadErr != nil {
+		p.Missing("todos")
+	}
+	s.askTodos.Lock()
+	if !s.loadAskTodosLocked(ctx) {
+		p.Missing("questions")
+	}
+	questions := slices.Clone(s.askTodos.List())
+	s.askTodos.Unlock()
+	open := map[string]bool{}
+	lists := machineSessions{}
+	refs := map[a2aRef]string{{h.machine, h.sid}: h.sid}
+	s.accept.mu.Lock()
+	if !s.loadAcceptLocked(ctx) {
+		p.Missing("acceptance")
+	}
+	s.accept.mu.Unlock()
+	for _, t := range h.todos {
+		if ctx.Err() != nil {
+			return
+		}
+		if t.CancelledAt != nil {
+			continue
+		}
+		if stops, retry := s.cardlessAskStops(t, true); retry {
+			p.Missing("acceptance")
+		} else if stops {
+			a, ok := s.askCopy(t.ID)
+			if !ok {
+				p.Missing("acceptance")
+			} else {
+				p.Acceptance(t.ID, decideAsk(&a), a.ForBriefing)
+			}
+		}
+		if t.DoneAt != nil {
+			continue
+		}
+		open[t.ID] = true
+		if t.Origin != "" && currentDelivery(t).waitsForOwner() {
+			p.Approval(t.ID)
+		}
+		agents := s.taskAgentsIn(ctx, t, lists)
+		if !cardlessAgentsReachable(t, lists) {
+			p.Missing("agents")
+		}
+		for _, a := range t.Agents {
+			if a.ReleasedAt == nil && a.DismissedAt == nil {
+				refs[a2aRef{a.MachineID, a.SessionID}] = t.ID
+			}
+		}
+		for _, c := range agents {
+			group := snapshotAgentGroup(c, time.Now())
+			p.Worker(t.ID, c, group == snapshotAgentAwaiting, group == snapshotAgentUnread)
+		}
+	}
+	for _, a := range askround.SnapshotLines(questions, time.UTC, time.Now(), len(questions), func(id string) bool { return open[id] }, func(askTodo) bool { return false }) {
+		p.Ask(a.TodoID)
+	}
+	main := s.settings(ctx).Main
+	if main != "" {
+		items, plans, err := s.feed(ctx, main, time.Now().Add(-7*24*time.Hour))
+		if err != nil {
+			p.Missing("plans")
+		}
+		for _, it := range items {
+			if it.Kind == feedPlan && plans[it.Ref] == nil {
+				p.Missing("plans")
+			}
+		}
+		for _, plan := range plans {
+			if plan.State == planOpen && (plan.Conversation == h.sid || slices.Contains(planSnapshotRow(plan, time.UTC).Supervisors, h.sid)) {
+				p.Plan(plan.ID)
+			}
+		}
+	}
+	st, err := s.a2aStore()
+	if err != nil {
+		p.Missing("a2a")
+		return
+	}
+	for ref, id := range refs {
+		if ref.Machine == "" || ref.Session == "" {
+			p.Missing("a2a")
+			continue
+		}
+		for _, state := range []string{"input_required", "auth_required"} {
+			rows, err := st.A2AList(ctx, a2aSessionCaller(ref).Owner, ref.Machine, ref.Session, "", state, "", true, nil, 101)
+			if err != nil || len(rows) >= 101 {
+				p.Missing("a2a")
+			}
+			for _, r := range rows {
+				p.A2A(id, r.State)
+			}
+		}
+	}
 }
