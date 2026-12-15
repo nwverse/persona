@@ -430,10 +430,11 @@ func (s *Service) checkGuest(ctx context.Context, g *GuestSpec) error {
 }
 
 // guestPrepare makes a guest conversation's directory on machine and says where it is. A node that does not know
-// guest conversations refuses: nothing starts there. workspace marks a scoped research guest that has read tools.
-func (s *Service) guestPrepare(ctx context.Context, machine string, workspace bool) (string, error) {
+// guest conversations refuses: nothing starts there. workspace marks a scoped research guest that has bounded
+// workspace reads; readOnly marks the private-DM guest with the curated standard read-only hub tier.
+func (s *Service) guestPrepare(ctx context.Context, machine string, workspace, readOnly bool) (string, error) {
 	hello := s.hello(ctx)
-	md := prompts.RenderAssistantGuestClaudeMD(prompts.AssistantGuestClaudeMD{Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Language: answerLanguage(hello.Locale), Workspace: workspace})
+	md := prompts.RenderAssistantGuestClaudeMD(prompts.AssistantGuestClaudeMD{Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Language: answerLanguage(hello.Locale), Workspace: workspace, ReadOnly: readOnly})
 	var prep struct {
 		Cwd string `json:"cwd"`
 	}

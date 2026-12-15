@@ -591,10 +591,24 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args())
 			}
 			if key, dm, err := s.larkxDMGuestOf(ctx, machine, p.SessionID()); err == nil && dm {
-				if p.Name() != larkxdm.ReplyTool {
+				switch {
+				case p.Name() == larkxdm.ReplyTool:
+					return s.LarkxDMReplyCall(ctx, key, p.SessionID(), p.Name(), p.Args())
+				case strings.HasPrefix(p.Name(), "workspace_"):
+					// The bounded workspace research tools keep their dedicated budget/revision/scope gate.
 					return (&s.guests.dm).WorkspaceRead(ctx, key, p.SessionID(), p.Name(), p.Args())
+				case larkxdm.IsReadOnlyTool(p.Name()):
+					// The curated standard read-only hub tools are assistant-owned tools, so dispatch as the
+					// assistant; guestRefuses above already enforced the persisted allowlist. assistantCaller also
+					// admits a guest session explicitly.
+					session := s.guestEffectiveSession(ctx, machine, p.SessionID())
+					res := s.mcpCallWithOrigin(ctx, machine, session, p.Name(), p.Args(), true, p.Origin())
+					res = s.a2aAttachInTurn(ctx, session, res)
+					return res
+				default:
+					// Any other name is not part of this guest kind's surface; guestRefuses normally rejects it first.
+					return proto.TextResult("unknown tool "+p.Name(), true)
 				}
-				return s.LarkxDMReplyCall(ctx, key, p.SessionID(), p.Name(), p.Args())
 			}
 			if key, group, err := s.groupGuestOf(ctx, machine, p.SessionID()); err == nil && group {
 				lark := s.larkModule()

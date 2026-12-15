@@ -2888,7 +2888,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, errors.New("only a new conversation can be started as a guest")
 			}
 			switch p.Guest.Kind {
-			case "", guestMeeting:
+			case "", guestMeeting, guestLarkxDM:
 			default:
 				return nil, fmt.Errorf("unknown guest kind %q", p.Guest.Kind)
 			}

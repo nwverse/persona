@@ -179,6 +179,9 @@ type AssistantGuestClaudeMD struct {
 	// Workspace marks a scoped read-only research guest that additionally receives workspace_* tools. Without it
 	// the generic "only the reply tool exists" wording stays authoritative.
 	Workspace bool
+	// ReadOnly marks a private-DM guest that additionally receives the curated standard read-only hub tools
+	// (KB/task/todo/agent reads).
+	ReadOnly bool
 }
 
 func RenderAssistantGuestClaudeMD(d AssistantGuestClaudeMD) string {

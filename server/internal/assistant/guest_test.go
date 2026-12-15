@@ -305,7 +305,7 @@ func anyStrings(v any) []string {
 func TestGoldenGuestClaudeMD(t *testing.T) {
 	f, s, _ := guestService(t)
 	f.hello.Owner = "示例用户"
-	if _, err := s.guestPrepare(context.Background(), "server", false); err != nil {
+	if _, err := s.guestPrepare(context.Background(), "server", false, false); err != nil {
 		t.Fatal(err)
 	}
 	golden(t, "guest_claude_md", f.guestPrepared[0]["claude_md"].(string))
@@ -313,12 +313,28 @@ func TestGoldenGuestClaudeMD(t *testing.T) {
 
 func TestGuestPrepareWorkspaceClaudeMDPermitsReadTools(t *testing.T) {
 	f, s, _ := guestService(t)
-	if _, err := s.guestPrepare(context.Background(), "server", true); err != nil {
+	if _, err := s.guestPrepare(context.Background(), "server", true, false); err != nil {
 		t.Fatal(err)
 	}
 	md := f.guestPrepared[0]["claude_md"].(string)
 	if !strings.Contains(md, "workspace_*") || strings.Contains(md, "通常只有一个回复工具") {
 		t.Fatalf("workspace guest CLAUDE.md did not permit the read tools:\n%s", md)
+	}
+}
+
+func TestGuestPrepareReadOnlyClaudeMDPermitsStandardReads(t *testing.T) {
+	f, s, _ := guestService(t)
+	if _, err := s.guestPrepare(context.Background(), "server", false, true); err != nil {
+		t.Fatal(err)
+	}
+	md := f.guestPrepared[0]["claude_md"].(string)
+	for _, want := range []string{"kb_*", "task_*", "todo_*", "agents_list", "agent_read", "只读"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("read-only guest CLAUDE.md missing %q:\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, "通常只有一个回复工具") {
+		t.Fatalf("read-only guest still got the reply-only wording:\n%s", md)
 	}
 }
 

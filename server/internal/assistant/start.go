@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
+	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
@@ -450,14 +451,16 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	} else if p.Cwd != "" {
 		cwd = p.Cwd
 	} else if p.GuestTools != nil {
-		workspaceGuest := false
+		workspaceGuest, readOnlyGuest := false, false
 		for _, name := range p.GuestTools {
 			if strings.HasPrefix(name, "workspace_") {
 				workspaceGuest = true
-				break
+			}
+			if larkxdm.IsReadOnlyTool(name) {
+				readOnlyGuest = true
 			}
 		}
-		cwd, err = s.guestPrepare(ctx, machine, workspaceGuest) // its own directory: none of the assistant's instructions, memory or skills
+		cwd, err = s.guestPrepare(ctx, machine, workspaceGuest, readOnlyGuest) // its own directory: none of the assistant's instructions, memory or skills
 	} else {
 		cwd, err = s.prepareSpace(ctx, machine, p.Space)
 	}
@@ -504,8 +507,14 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		params["config_dir"] = p.ConfigDir
 	}
 	if p.GuestTools != nil {
-		// The node starts it with no built-in tools and only these of Persona's (node/assistant_guest.go).
-		params["guest"] = map[string]any{"tools": p.GuestTools}
+		// The node starts it with no built-in tools and only these of Persona's (node/assistant_guest.go). The
+		// larkx_dm kind carries the larger curated read-only tier limit; send it only when the list exceeds the
+		// universal 8-tool cap, so reply-only guests keep working on nodes that do not know the kind yet.
+		guestParam := map[string]any{"tools": p.GuestTools}
+		if p.GuestLarkxDM != "" && len(p.GuestTools) > maxGuestTools {
+			guestParam["kind"] = larkxdm.GuestKind
+		}
+		params["guest"] = guestParam
 	}
 	if p.NewSessionID != "" {
 		params["new_session_id"] = p.NewSessionID // node/assistant_guest.go: under this id, once
