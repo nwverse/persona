@@ -796,15 +796,22 @@ func TestCodexDiscoverySpacesAliasesAndRememberedHomes(t *testing.T) {
 	}
 }
 
+// makePrivateDir makes a directory this user's alone where mode bits can't say it (EnsurePrivateDir on Windows, set by
+// runtimepipe_windows_test.go).
+var makePrivateDir func(dir string) error
+
 func TestCodexRemotePrivateUnixWebSocket(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	// A Unix socket path must fit sun_path (104 bytes on macOS); TempDir under /var/folders with this test's name does not.
-	dir, err := os.MkdirTemp("/tmp", "cxr")
-	if err != nil {
-		t.Fatal(err)
+	// On Windows /tmp is \tmp on the current drive: no absolute path, and not this user's alone (#32723).
+	dir := shortTempDir(t)
+	if makePrivateDir != nil { // Windows: %TEMP% may grant others too, and the node takes only a socket of this user's alone
+		dir = filepath.Join(dir, "s")
+		if err := makePrivateDir(dir); err != nil {
+			t.Fatal(err)
+		}
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
 	socket := filepath.Join(dir, "server.sock")
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
