@@ -429,7 +429,7 @@ func (h *orgHost) MachineFreshness(machine string, device assistantwire.Device, 
 		return false, time.Time{}, time.Time{}, time.Time{}, nil, false
 	}
 	fleet = h.s.fleetOn()
-	if shown, found := h.s.devs.Shown(machine); found {
+	if shown, found := h.s.devs.Shown(machine); fleet && found {
 		shownUntil = shown.Until
 	}
 	previousConnection = h.s.fleetPreviousConn(machine)
@@ -439,12 +439,12 @@ func (h *orgHost) MachineFreshness(machine string, device assistantwire.Device, 
 	return fleet, shownUntil, previousConnection, connectedAt, sample, silent
 }
 func (h *orgHost) DirectionRunning(direction string) int { return h.s.directionCountLocked(direction) }
-func (h *orgHost) DirectionCap(direction, project string) int {
-	return h.s.directionCap(h.ctx, direction, project, h.s.admissionSettings(h.ctx))
+func (h *orgHost) DirectionCap(direction, project string, cfg AdmissionSettings) int {
+	return h.s.directionCap(h.ctx, direction, project, cfg)
 }
 func (h *orgHost) WorkingSessions(machine string) (int, bool) { return h.s.workingSessions(machine) }
-func (h *orgHost) MachineLimit(machine string) int {
-	return h.s.limitsFor(h.ctx, machine, "", "", h.s.admissionSettings(h.ctx)).maxProcs
+func (h *orgHost) MachineLimit(machine string, cfg AdmissionSettings) int {
+	return h.s.limitsFor(h.ctx, machine, "", "", cfg).maxProcs
 }
 func (h *orgHost) RemoteSessionListComplete() bool { return h.s.devs == nil }
 func (h *orgHost) BriefCriteria(id string) ([]string, bool) {
