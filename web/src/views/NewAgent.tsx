@@ -39,6 +39,9 @@ import {
 import { OrchestratorPickers } from "./settings/OrchestratorPickers";
 import { isOrchestratorModelId, normalizeOrchestratorConfig, resolveOrchestratorRoleDefaults, validateRoleModelInput } from "../lib/orchestrator-models";
 import { choiceCarries, type ModelChoice } from "../lib/new-agent-panel";
+import { usesAgyAccount } from "../lib/agy-account-group";
+import { machinePath } from "../lib/machine-route";
+import type { ModelPickerIntent } from "../lib/model-switch";
 import { hostListChoice, hostListKey, listedHost } from "../lib/new-agent-host";
 import { readModels } from "../lib/session-models";
 import { startSpeedOptions, startSpeedTier } from "../lib/session-speed";
@@ -480,8 +483,10 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // the computer the open sheet shows, and the model choice as it stands: a pick made on one computer goes to the next
   // one picked when that one can run it (Cindy keeps a choice the target can run and falls back to its default otherwise)
   const shownMid = useRef("");
+  const [accountIntent, setAccountIntent] = useState<ModelPickerIntent>();
   const choiceNow = useRef<ModelChoice>({ launcher: "", model: "", effort: "" });
-  choiceNow.current = { launcher, model, effort };
+  choiceNow.current = { launcher, model, effort, ...executionRoute };
+  const previousLauncher = useRef("");
   // the preset, list and provider names as they stand, for a host's list read after them (#19313)
   const tierNow = useRef(tier);
   tierNow.current = tier;
@@ -512,6 +517,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     if (!open) {
       setForwards([]); // a forward goes with the sheet it came in, not into the next one
       shownMid.current = "";
+      previousLauncher.current = "";
+      setAccountIntent(undefined);
       touched.current = false;
       carrying.current = null;
       readThisTime.current.clear();
@@ -673,6 +680,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // run it now (#1643: then the first that can), with this computer's latest model for it in the recent setups. No model
   // list for it (the configuration runs no launcher): no model.
   const restoreLauncher = (machine: string, card: RecentSetup | null, ls: Launcher[], effective: ModelBinding | null, carry: ModelChoice | null = null) => {
+    if (!card && carry && usesAgyAccount(carry)) {
+      setLauncher("");
+      setModel("");
+      setEffort("");
+      return;
+    }
     if (!card && carry && (carry.launcher || effective !== null) && choiceCarries(carry, ls)) {
       touched.current = true; // still the user's: it goes on to the computer after this one too
       setLauncher(carry.launcher);
@@ -702,7 +715,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     // another computer picked while the sheet is open: the choice made on the one before goes along if this one can run it
     const before = shownMid.current;
     shownMid.current = mid;
-    const carry = before && before !== mid ? (carrying.current ?? (touched.current ? (hostCarry.current ?? choiceNow.current) : null)) : null;
+    const prior = hostCarry.current ?? choiceNow.current;
+    const effectivePrior = prior.launcher || prior.channel ? prior : { ...prior, launcher: previousLauncher.current };
+    const carry = before && before !== mid ? (carrying.current ?? (usesAgyAccount(effectivePrior) ? effectivePrior : touched.current ? prior : null)) : null;
+    if (carry && usesAgyAccount(carry)) {
+      setAccountIntent({ intent: "switch-account", launcher: "agy", model: carry.model });
+    } else if (preset?.machineId === mid && preset.accountIntent) setAccountIntent(preset.accountIntent);
     carrying.current = carry;
     touched.current = false;
     hostCarry.current = null;
@@ -838,6 +856,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // takes. Starting never waits for it.
   const followed = followedBinding(launcher, unified ? configured : null);
   const listLauncher = launchersOf === mid ? pickerLauncher(launcher, followed) : "";
+  if (launchersOf === mid) previousLauncher.current = listLauncher;
   const listEntry = launchers.find((l) => l.name === listLauncher);
   const desktopStart = !explicitRoute && startsInDesktopApp(listEntry);
   const opensIn = desktopStart ? undefined : workspace?.host ?? (host || undefined);
@@ -922,6 +941,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // A choice made by hand (a model or the follow row picked in the panel, a preset, Try anyway): the launcher, model and
   // effort it runs on. A preset is marked until something else is picked (picking its own setup again keeps it).
   const pickModel = (c: ModelChoice, preset: PickerTier | null = null) => {
+    setAccountIntent(undefined);
     touched.current = true;
     carrying.current = null;
     hostCarry.current = null;
@@ -1281,6 +1301,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // A tap fills every field and puts the focus in the first message; Start stays the user's.
   const pickSetup = ({ setup, online: up }: RecentCard) => {
     if (!up || !online.some((m) => m.id === setup.machine)) return;
+    setAccountIntent(undefined);
     setPickedSetup(setupKey(setup));
     setTier(null);
     presetModeRestore.current = null;
@@ -1319,6 +1340,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     hasPickedMachine: Boolean(pickedMachine),
     targetOnline,
     loadingModels: loadingModels || (Boolean(mid) && targetOnline && cwdFor !== mid),
+    accountRequired: Boolean(accountIntent),
     presetUnavailable,
     presetNeedsModels,
     presetCatalogFailed,
@@ -1336,7 +1358,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     hasPrompt: Boolean(prompt.trim() || (preset?.continuation && forwards.length)),
     hasProjectDocument: Boolean(projectDocument),
   });
-  const startBlockerText = startBlocker ? t(startBlocker.key) : "";
+  const startBlockerText = startBlocker ? t(startBlocker.key, { machine: pickedMachine?.name || mid }) : "";
   const advancedBlockerField: AdvancedBlockerField | null = (!startBlocker?.transient ? startBlocker?.advancedField : undefined) ?? (wtError ? "worktree" : null);
   const advancedBlockerTone = wtError ? "error" : startBlocker?.tone;
   const folderHighlighted = advancedBlockerField === "folder";
@@ -1680,6 +1702,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 <span title={t("newagent.attach_hint")} className="min-w-0 flex-1 truncate text-submeta text-ink-3 max-sm:hidden">{t("newagent.attach_hint")}</span>
                 <span className="ml-auto flex min-w-0 shrink justify-end" data-testid="new-agent-model">
                   <NewAgentModel
+                    intent={accountIntent}
+                    exhaustedLauncher={preset?.machineId === mid ? preset.accountIntent?.launcher : undefined}
+                    onManageAccounts={() => {
+                      dismiss();
+                      navigate(`${machinePath(mid, { subview: "management" })}#agy-accounts`);
+                    }}
                     mid={mid}
                     host={opensIn}
                     startHost={startHost}

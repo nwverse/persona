@@ -7,6 +7,8 @@ import { cx } from "../atoms";
 import { Icon } from "../icons";
 import { DirectApiTag } from "./DirectApiTag";
 import { isDirectApiEngine, ProviderMark } from "./ProviderMark";
+import { AgyProfileBadge } from "./AgyProfileBadge";
+import { isAgyAccount } from "../../lib/agy-account-group";
 
 export function LauncherRow({
   provider: p,
@@ -38,7 +40,7 @@ export function LauncherRow({
   const direct = isDirectApiEngine(p.engine, p.direct);
   const why = p.unavailable || p.locked;
   const label = p.name;
-  const shown = channel || p.name;
+  const shown = channel || (isAgyAccount(p.id) ? "Antigravity" : p.name);
   const named = p.idNote ? `${label} (${p.idNote})` : label;
   const status = p.status && p.status !== why ? p.status : undefined;
   // the launcher the chat runs on says so and no more: its model is on the pill, in the header and lit in its list
@@ -85,6 +87,7 @@ export function LauncherRow({
             <span className="flex min-w-0 items-center gap-1.5 text-meta font-medium">
               <span className="min-w-0 truncate">{shown}</span>
               <DirectApiTag engine={p.engine} direct={p.direct} />
+              {p.id !== "agy" && <AgyProfileBadge id={p.id} />}
               {/* folded, why it can't take a pick is a mark and a tooltip, not a line under every such launcher (#12315) */}
               {why && !expanded && <Icon name="info" size={12} className="shrink-0 text-ink-3" />}
               {(current || p.isDefault) && <span className="shrink-0 text-submeta text-ink-3">{current ? t("ui-modelpanel.current_launcher") : t("ui-modelpanel.default_launcher")}</span>}

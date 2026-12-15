@@ -4,13 +4,30 @@
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { errorText } from "./api";
-import { restoreConversationLastGood } from "./execution";
+import { agySpecAccount } from "./agy-account-group";
+import { conversationLastGood, restoreConversationLastGood } from "./execution";
+import { executionMachineId } from "./mesh";
+import { requestModelPicker } from "./model-switch";
 import { getSession, upsertSession } from "./store";
 import type { Session } from "./types";
 
 /** Restores `s`'s last working setup; the chat's pick is drawn at once. Returns whether it was restored. */
-export async function restoreLastGood(s: Session): Promise<boolean> {
+export async function restoreLastGood(s: Session, pickerKey: string): Promise<boolean> {
   try {
+    const last = await conversationLastGood(s);
+    if (!last) {
+      toast(t("execution.restore_none"), "info");
+      return false;
+    }
+    const launcher = agySpecAccount(last.spec);
+    if (launcher !== undefined) {
+      const machine = executionMachineId(getSession(s.machine_id, s.session_id) ?? s);
+      if (!launcher || !last.machine || last.machine !== machine || launcher !== s.launcher) {
+        toast(t("agy-profiles.choose", { machine }), "info");
+        requestModelPicker(pickerKey, { intent: "switch-account", launcher: launcher || s.launcher || "agy", model: last.spec.model });
+        return false;
+      }
+    }
     const r = await restoreConversationLastGood(s);
     if (!r) {
       toast(t("execution.restore_none"), "info");

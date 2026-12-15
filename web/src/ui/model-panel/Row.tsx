@@ -48,6 +48,7 @@ export interface RowRouteTag {
 
 interface RowProps {
   row: PanelRow;
+  stack?: { label: string; open: boolean; toggle: () => void };
   /** The second line ("" for none) and whether it is the model's description (capped at about 30 characters). */
   second: string;
   describes?: boolean;
@@ -81,7 +82,7 @@ interface RowProps {
   onForget?: () => void;
 }
 
-export function Row({ row, second, describes, asButton, dense, showPrice, routeTag, blocked, customizable, flyoutOpen, starred, starRemoves, frozen, onPick, onStar, onCustomize, onCustomizeKey, onForget }: RowProps) {
+export function Row({ row, stack, second, describes, asButton, dense, showPrice, routeTag, blocked, customizable, flyoutOpen, starred, starRemoves, frozen, onPick, onStar, onCustomize, onCustomizeKey, onForget }: RowProps) {
   const { model, provider } = row;
   const saved = row.kind === "favorite" || row.kind === "recent";
   const displayName = localizeModelName(model.name, model.id);
@@ -138,7 +139,7 @@ export function Row({ row, second, describes, asButton, dense, showPrice, routeT
     if (off && row.current && customizable && !frozen) onCustomizeKey(e.currentTarget);
     else if (!off) onPick();
   };
-  return (
+  const content = (
     <div
       role={asButton ? "button" : "option"}
       aria-selected={asButton ? undefined : row.current}
@@ -225,10 +226,10 @@ export function Row({ row, second, describes, asButton, dense, showPrice, routeT
           <RowButton icon="x" disabled={frozen} label={t("ui-modelpanel.forget", { id: model.id })} onClick={onForget} className={cx("text-ink-3 hover:text-ink-2", REVEAL)} />
         )}
         {/* its reference price in figures, input / output per one million tokens, in the room left (Price.tsx) */}
-        {showPrice && <RowPrice model={model} />}
+        {showPrice && !stack && <RowPrice model={model} />}
         {dense ? (
           <span className="ml-auto flex shrink-0 items-center gap-1.5">
-            {routeTag && (
+            {routeTag && !stack && (
               <span data-row-route title={routeTag.title ?? routeTag.label} className="flex max-w-[120px] shrink items-center gap-1 truncate text-submeta text-ink-3">
                 <span className="truncate">{routeTag.label}</span>
                 {routeTag.quota && (
@@ -272,4 +273,15 @@ export function Row({ row, second, describes, asButton, dense, showPrice, routeT
       )}
     </div>
   );
+  if (!stack) return content;
+  return <div className="flex min-w-0 shrink-0 items-center gap-1">
+    <div className="min-w-0 flex-1">{content}</div>
+    <button type="button" disabled={frozen} data-account-stack="" aria-expanded={stack.open}
+      aria-label={`${t("agy-profiles.accounts")} · ${stack.label}`}
+      className="flex min-h-11 min-w-0 max-w-1/3 items-center gap-1 rounded-control px-2 text-submeta text-accent-ink hover:bg-hover-2"
+      onClick={stack.toggle}>
+      <span className="truncate">{stack.label}</span>
+      <Icon name="chevron" size={12} className={cx("shrink-0", stack.open && "rotate-180")} />
+    </button>
+  </div>;
 }

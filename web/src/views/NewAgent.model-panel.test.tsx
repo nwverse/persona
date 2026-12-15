@@ -178,8 +178,10 @@ async function pick(k: string) {
 
 /** Opens a row's setup flyout. */
 async function customize(k: string) {
-  act(() => row(k).querySelector<HTMLButtonElement>("[data-row-customize]")!.click());
-  await flush();
+  await act(async () => {
+    row(k).querySelector<HTMLButtonElement>("[data-row-customize]")!.click();
+    await vi.dynamicImportSettled();
+  });
   expect(flyout()).not.toBeNull();
 }
 
@@ -423,6 +425,57 @@ describe("New agent's model panel (#5104)", () => {
     start();
     expect(launched[0]).toMatchObject({ launcher: "codex", model: "gpt-5.5" });
     expect(launched[0].effort).toBeUndefined();
+  });
+
+  it("opens quota recovery on the account strip and uses the supported model on the other account", async () => {
+    const originalMac = LAUNCHERS.mac;
+    const work = { name: "agy@work", agent: "agy" };
+    LAUNCHERS.mac = [{ name: "agy", agent: "agy" }, work];
+    LISTS[work.name] = LISTS.agy;
+    try {
+      await act(async () => root.render(<NewAgent open onClose={() => {}} preset={{ machineId: "mac",
+        accountIntent: { intent: "switch-account", launcher: "agy", model: "example-high" } }} />));
+      await act(async () => vi.dynamicImportSettled());
+      await flush();
+      expect(button("启动").disabled).toBe(true);
+      expect(q('[data-agy-account="agy"]')?.textContent).toContain(t("ui-modelpanel.quota_exhausted"));
+      await act(async () => q<HTMLButtonElement>('[data-agy-account="agy@work"]')!.click());
+      await flush();
+      start();
+      expect(launched[0]).toMatchObject({ machineId: "mac", launcher: "agy@work", model: "example-high" });
+    } finally {
+      LAUNCHERS.mac = originalMac;
+      delete LISTS[work.name];
+    }
+  });
+
+  it("blocks Start until the user picks again even if both computers publish agy@work", async () => {
+    const originalMac = LAUNCHERS.mac;
+    const originalStudio = LAUNCHERS.studio;
+    const work = { name: "agy@work", agent: "agy" };
+    LAUNCHERS.mac = [work];
+    LAUNCHERS.studio = [work];
+    LISTS[work.name] = LISTS.agy;
+    try {
+      await open();
+      await pick("model:agy@work\nexample-high");
+      act(() => machineChip("Studio").click());
+      await flush();
+      expect(button("启动").disabled).toBe(true);
+      expect(q('[data-blocker-code="account_required"]')).toBeTruthy();
+      expect(launched).toHaveLength(0);
+      await act(async () => vi.dynamicImportSettled());
+      await flush();
+      if (!panel()) await openPanel();
+      act(() => row("model:agy@work\nexample-high").click());
+      await flush();
+      start();
+      expect(launched[0]).toMatchObject({ machineId: "studio", launcher: "agy@work", model: "example-high" });
+    } finally {
+      LAUNCHERS.mac = originalMac;
+      LAUNCHERS.studio = originalStudio;
+      delete LISTS[work.name];
+    }
   });
 
   it("keeps a pick on another computer that has its launcher", async () => {
