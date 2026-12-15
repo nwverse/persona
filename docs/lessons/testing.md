@@ -1423,6 +1423,13 @@ Walking files has pitfalls of its own. Reviews of `server/plugins/guard_test.go`
 - Decide what a directory is (a plugin's program or not) from its non-test files: a test importing a plugin is not linked into a program.
 - Skip files whose names start with `.` or `_` (the go tool never builds them; editors leave lock files so named), but not directories so named.
 
+## A guard's `go list` calls do not get faster run at once (2026-12-15, #32218)
+
+`TestTrimmedCommandsExcludeOptionalPackages` (`server/internal/archguard`) runs `go list -deps -tags <tag> ./cmd/...` for each of four trimmed builds. It took 10–11 s in the test machine's full server run and 2.0–2.5 s on the idle test machine. There, one list took under a second of wall time but 2.4–4.6 s of system CPU, against 0.5–1.4 s of user CPU, at each `GOMAXPROCS` tried from 1 to 32. The time goes to blocking file system calls, not to Go's scheduler. At `GOMAXPROCS=4` the four lists one after another used 9–14 s of system CPU in 1.9–2.2 s. Run at once, they used 52–53 s and took 2.0–2.2 s. At `GOMAXPROCS` 1 and 2, running them at once did shorten the wall time (1.5–2.1 s against 2.1–3.6 s), at two to five times the system CPU; at 32 it took longer. A full run, where every package's tests compete for the CPUs, stretches such a test by its CPU time.
+
+- Keep one list per set of build tags: a tag changes which files build, so one tag's graph does not stand in for another's, and the lists are the guard's view of indirect imports (the section above). Parallel subtests and a lower `GOMAXPROCS` for the child do not make such a test cheaper. `testkit.Slow` takes it out of the everyday run, and the test machine and the release build still run it.
+- Measure a test that spends its time in child processes by the children's user and system time (`time`, `getrusage`), not by wall time alone.
+
 ## The i18n key scanner reads a function's constant in every function of its package (2026-12-01, #19368)
 
 `TestEveryKeyIsUsed` (`server/internal/i18n`) collects the string constants of each package by name, function-local ones included, and does not see scope. #18804 added `const id = "execution-pools"` inside one function of `server/internal/assistant`; in another function, `i18n.T(l, "assistant-setup_suggest."+id, args)` builds its key from a parameter named `id`. The scanner resolved the parameter to the constant, read the call as the single key `assistant-setup_suggest.execution-pools` instead of the prefix `assistant-setup_suggest.`, and reported every key the prefix covered as unused: main went red, and the message said to delete keys the briefing still shows.

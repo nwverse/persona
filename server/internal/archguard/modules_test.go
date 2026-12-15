@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // The guards of Persona Core and its feature modules (docs/architecture/core-and-modules.md "Guards"). They read the
@@ -145,8 +147,11 @@ func TestStandardExtensionImports(t *testing.T) {
 	}
 }
 
-// A successful build can still pull an omitted module in through an indirect host import.
+// A successful build can still pull an omitted module in through an indirect host import. A tag changes which files
+// build, so each trimmed build needs a `go list` of its own, and each loads up to about 1,700 packages. Run at once,
+// the four lists took as long or longer on the test machine, at more than three times the CPU (#32218).
 func TestTrimmedCommandsExcludeOptionalPackages(t *testing.T) {
+	testkit.Slow(t, "loads every command's dependencies with go list once per trimmed build, four times")
 	github := []string{"extensions/github", "internal/modules/github", "internal/extmgr/githubport"}
 	engines := []string{"extensions/engines-extra", "internal/modules/engines-extra"}
 	mail := []string{"extensions/mail", "internal/modules/mail"}
