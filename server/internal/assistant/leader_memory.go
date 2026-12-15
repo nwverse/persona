@@ -1,14 +1,16 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,6 +20,8 @@ const (
 	leaderProjectMemoryMax = 1536
 	// leaderDecisionsMax caps the scoped user decisions injected into a leader conversation's snapshot.
 	leaderDecisionsMax = 1536
+	// leaderDecisionsMaxCount bounds the number of user decisions injected into one snapshot.
+	leaderDecisionsMaxCount = 12
 )
 
 // withLeaderMemory appends a leader conversation's bound-project extension memory and active scoped user decisions
@@ -28,7 +32,7 @@ func (s *Service) withLeaderMemory(ctx context.Context, machine, session, snapsh
 }
 
 func (s *Service) withLeaderMemoryWith(ctx context.Context, machine, session, snapshot string, dedup *memrecall.TurnDedup) string {
-	if !s.isLeader(ctx, session) {
+	if !s.supervisionRoleOf(ctx, session).IsLeader() {
 		return snapshot
 	}
 	snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
@@ -36,6 +40,7 @@ func (s *Service) withLeaderMemoryWith(ctx context.Context, machine, session, sn
 		return snapshot
 	}
 	snapshot = appendSnapshotSection(snapshot, s.leaderProjectMemorySectionWith(ctx, machine, session, dedup))
+	snapshot = appendSnapshotSection(snapshot, s.leaderKBMemorySection(ctx, machine, session))
 	return appendSnapshotSection(snapshot, s.leaderDecisionsSection(ctx, machine, session))
 }
 
@@ -63,16 +68,20 @@ func (s *Service) leaderProjectMemoryEntries(ctx context.Context, machine, sessi
 }
 
 func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) (projectName string, entries []prompts.RecoveryEntry) {
-	if !s.isLeader(ctx, session) || !s.ownersPersonal(ctx, machine, session) {
+	if !s.supervisionRoleOf(ctx, session).IsLeader() || !s.ownersPersonal(ctx, machine, session) {
 		return "", nil
 	}
 	slug, name := s.leaderBoundProject(ctx, session)
 	if slug == "" {
 		return "", nil
 	}
+	var delivered []proto.AssistantEntry
+	defer func() { s.journalMemory(ctx, session, "leader", "leader_project", delivered, slug) }()
+	f := assembleFor{}
+	s.checkMemoryApplicability(ctx, &f, session, "leader", slug)
 	left := leaderProjectMemoryMax
 	seenNorm := map[string]bool{}
-	addLine := func(source, raw string) bool {
+	addLine := func(source, raw string, whole ...bool) bool {
 		line := oneLine(prompts.ContextBody(raw))
 		if line == "" || left <= 0 {
 			return false
@@ -82,7 +91,7 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 			return false
 		}
 		if len(line) > left {
-			if left < 32 {
+			if len(whole) > 0 && whole[0] || left < 32 {
 				return false
 			}
 			line = clipUTF8Bytes(line, left)
@@ -127,29 +136,18 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	if checkDedup == nil {
 		checkDedup = s.standingTurnDedup(ctx, session, b)
 	}
-	visible := s.nonSensitiveExtensionEntries(ctx, session, b)
-	type matched struct {
-		entry memoryExtensionEntry
-		order int
-	}
-	var hits []matched
-	for idx, e := range visible {
-		if checkDedup.Has(memoryExtensionIDPrefix+e.ID, normalizeMemoryLine(e.Text)) {
-			continue
-		}
-		if _, ok := memrecall.EntryProjectMatch(e.Tags, slug, name); ok {
-			hits = append(hits, matched{entry: e, order: idx})
-		}
-	}
-	slices.SortStableFunc(hits, func(x, y matched) int {
-		if c := cmp.Compare(y.entry.Rank, x.entry.Rank); c != 0 {
-			return c
-		}
-		return cmp.Compare(y.order, x.order)
+	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
+	hits := memrecall.SelectProjectEntries(visible, slug, name, checkDedup, func(e memoryExtensionEntry) (string, string, []string, int) {
+		return memoryExtensionIDPrefix + e.ID, normalizeMemoryLine(e.Text), e.Tags, e.Rank
 	})
-	for _, h := range hits {
-		if addLine("project/"+slug+"/memory/"+h.entry.ID, h.entry.Text) {
-			dedup.Add(memoryExtensionIDPrefix+h.entry.ID, normalizeMemoryLine(h.entry.Text))
+	for _, entry := range hits {
+		text := entry.Text
+		if f.MemoryCheck {
+			text += memoryapp.ProvenanceTail(entry.Where, f.MemoryPlace, f.MemoryMain, f.MemoryLang)
+		}
+		if addLine("project/"+slug+"/memory/"+entry.ID, text, f.MemoryCheck) {
+			dedup.Add(memoryExtensionIDPrefix+entry.ID, normalizeMemoryLine(entry.Text))
+			delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(memoryExtensionIDPrefix + entry.ID), MemoryExtension: entry.Source})
 		}
 		if left == 0 {
 			break
@@ -158,20 +156,58 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	return name, entries
 }
 
-func (s *Service) leaderProjectMemorySection(ctx context.Context, machine, session string) string {
-	return s.leaderProjectMemorySectionWith(ctx, machine, session, nil)
-}
-
 func (s *Service) leaderProjectMemorySectionWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) string {
 	projectName, entries := s.leaderProjectMemoryEntriesWith(ctx, machine, session, dedup)
+	return renderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderProjectMemory)
+}
+
+func renderLeaderProjectSection(lang, projectName string, entries []prompts.RecoveryEntry, fn func(prompts.LeaderProjectMemory) string) string {
 	if len(entries) == 0 {
 		return ""
 	}
-	d := prompts.LeaderProjectMemory{Language: answerLanguage(s.hello(ctx).Locale), Project: projectName}
-	for _, e := range entries {
-		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: e.Text})
+	d := prompts.LeaderProjectMemory{Language: lang, Project: projectName, Entries: make([]prompts.MemoryEntry, len(entries))}
+	for i, e := range entries {
+		d.Entries[i] = prompts.MemoryEntry{Text: e.Text}
 	}
-	return prompts.RenderLeaderProjectMemory(d)
+	return fn(d)
+}
+
+func (s *Service) leaderKBMemoryEntries(ctx context.Context, machine, session string) (string, []prompts.RecoveryEntry) {
+	if !s.supervisionRoleOf(ctx, session).IsLeader() || !s.ownersPersonal(ctx, machine, session) {
+		return "", nil
+	}
+	if space, known := s.conversationSpace(ctx, session); known && space != "" && workerOutcomeBlocked(s.trackPolicy(ctx, space)) {
+		return "", nil
+	}
+	if c, ok := s.session(ctx, machine, session); ok && workerOutcomeBlocked(s.trackPolicy(ctx, runSpace(c))) {
+		return "", nil
+	}
+	slug, name := s.leaderBoundProject(ctx, session)
+	e, err := s.knowledge.Get(ctx)
+	if slug == "" || err != nil || e == nil {
+		return "", nil
+	}
+	mem, ok := e.ProjectMemoryForDispatch(slug, 0, projectDecisionsMost, projectPitfallsMost)
+	var lessons []kb.ProjectMemoryRecord
+	if s.taskLessons(ctx) {
+		lessons = kb.LessonsToShow(e.ProjectLessons(slug).Live, time.Now())
+	}
+	if !ok && len(lessons) == 0 {
+		return "", nil
+	}
+	raw := kb.FormatLeaderKBMemory(slug, mem, lessons, leaderProjectMemoryMax)
+	out := make([]prompts.RecoveryEntry, 0, len(raw))
+	for _, r := range raw {
+		if text := oneLine(prompts.ContextBody(r.Text())); text != "" {
+			out = append(out, prompts.RecoveryEntry{Source: r.Source(), Text: text})
+		}
+	}
+	return name, out
+}
+
+func (s *Service) leaderKBMemorySection(ctx context.Context, machine, session string) string {
+	projectName, entries := s.leaderKBMemoryEntries(ctx, machine, session)
+	return renderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderKBMemory)
 }
 
 func formatLedgerUserDecision(e proto.AssistantEntry) string {
@@ -192,10 +228,32 @@ func formatLedgerUserDecision(e proto.AssistantEntry) string {
 	}
 }
 
-// scopedLedgerUserDecisions reads active, non-expired user decisions from the unified ledger (entriesDB) visible to
-// conversation session. For a leader, it keeps global decisions, decisions scoped to the direction's bound project,
-// and decisions sourced from or relayed via this leader. For main chat, it keeps global and recent (<=14d) user
-// decisions. Results are returned newest first within maxBytes.
+func entryTagValue(tags []string, prefix string) string {
+	for _, tag := range tags {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(tag), prefix); ok {
+			if v = strings.TrimSpace(v); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func entryTodoID(e proto.AssistantEntry) string {
+	return entryTagValue(e.Tag, entryTagTodoPrefix)
+}
+
+func entryDirectionID(e proto.AssistantEntry) string {
+	return entryTagValue(e.Tag, entryTagDirectionPrefix)
+}
+
+// scopedLedgerUserDecisions reads active, non-expired user decisions from the unified ledger visible to session.
+// Both main and leader snapshots age out non-standing decisions (livesnapshot.RecentDecision), and
+// decisions linked to a completed or closed to-do are filtered automatically. Outside main chat, task- or
+// direction-scoped decisions never leak globally across unrelated directions; only truly unscoped global decisions
+// (excluding cards answered outside main chat, #25801), decisions scoped to the direction's bound project/direction,
+// and decisions sourced from or relayed via session are kept. Results are returned newest first within maxBytes and
+// leaderDecisionsMaxCount.
 func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, session string, main bool, projectSlug string, maxBytes int) []prompts.RecoveryEntry {
 	if maxBytes <= 0 || machine == "" || machine != s.settings(ctx).MachineID {
 		return nil
@@ -208,26 +266,52 @@ func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, sessio
 		return nil
 	}
 	now := time.Now().UTC()
-	cutoff := now.AddDate(0, 0, -14)
+	todosLoaded := false
+	lookupTodo := func(id string) (Todo, bool) {
+		if id == "" {
+			return Todo{}, false
+		}
+		if !todosLoaded && s.todoDB() != nil {
+			todosLoaded = true
+			_ = s.ensureTodosLoaded(ctx)
+		}
+		return s.todoNow(id)
+	}
 	var scoped []proto.AssistantEntry
 	for _, e := range raw {
 		if e.By != "user" || e.Status != "active" {
 			continue
 		}
-		if !e.ExpiresAt.IsZero() && !e.ExpiresAt.After(now) {
+		todoID := entryTodoID(e)
+		var todo Todo
+		var hasTodo bool
+		if todoID != "" {
+			todo, hasTodo = lookupTodo(todoID)
+			if hasTodo && todo.DoneAt != nil {
+				continue
+			}
+		}
+		if !livesnapshot.RecentDecision(e, hasTodo, now) {
 			continue
 		}
 		if main {
-			if len(e.Scope.Project) > 0 && !e.At.IsZero() && e.At.Before(cutoff) {
-				continue
-			}
 			scoped = append(scoped, e)
 			continue
 		}
-		inScope := len(e.Scope.Project) == 0 ||
-			(projectSlug != "" && slices.Contains(e.Scope.Project, projectSlug)) ||
-			e.Source.Session == session ||
-			slices.Contains(e.RelayedVia, session)
+		dirID := entryDirectionID(e)
+		matchesSession := e.Source.Session == session || slices.Contains(e.RelayedVia, session)
+		matchesProject := projectSlug != "" && slices.Contains(e.Scope.Project, projectSlug)
+		matchesDir := dirID != "" && dirID == session
+		matchesTodo := hasTodo && ((todo.Supervision != nil && todo.Supervision.Supervisor == session) ||
+			todo.Origin == session ||
+			(todo.DirectionID != "" && todo.DirectionID == session) ||
+			(projectSlug != "" && todo.Project == projectSlug))
+		var inScope bool
+		if len(e.Scope.Project) > 0 || todoID != "" || dirID != "" {
+			inScope = matchesSession || matchesProject || matchesDir || matchesTodo
+		} else {
+			inScope = (e.Source.Card == "" || s.isMain(ctx, e.Source.Session)) || matchesSession
+		}
 		if inScope {
 			scoped = append(scoped, e)
 		}
@@ -265,7 +349,7 @@ func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, sessio
 			src += " at=" + e.At.UTC().Format(time.RFC3339)
 		}
 		out = append(out, prompts.RecoveryEntry{Source: src, Text: line})
-		if left == 0 {
+		if left == 0 || len(out) >= leaderDecisionsMaxCount {
 			break
 		}
 	}
@@ -273,7 +357,7 @@ func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, sessio
 }
 
 func (s *Service) leaderDecisionsSection(ctx context.Context, machine, session string) string {
-	if !s.isLeader(ctx, session) || !s.ownersPersonal(ctx, machine, session) {
+	if !s.supervisionRoleOf(ctx, session).IsLeader() || !s.ownersPersonal(ctx, machine, session) {
 		return ""
 	}
 	slug, _ := s.leaderBoundProject(ctx, session)

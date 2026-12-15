@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,9 +11,12 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 type taskToolTarget struct {
@@ -63,7 +67,7 @@ func (s *Service) toolTaskList(ctx context.Context, args json.RawMessage) (strin
 	case "all":
 		filter = assistantwire.TaskListFilterAll
 	}
-	q := url.Values{"filter": {string(filter)}}
+	q := url.Values{"filter": {string(filter)}, "q": {in.Query}}
 	if in.Limit != nil {
 		q.Set("limit", strconv.Itoa(*in.Limit))
 	}
@@ -82,17 +86,12 @@ func (s *Service) toolTaskList(ctx context.Context, args json.RawMessage) (strin
 	}
 
 	result := assistantwire.TaskList{Tasks: make([]assistantwire.TaskSummary, 0, len(rows))}
-	query := strings.ToLower(strings.TrimSpace(in.Query))
 	for _, row := range rows {
 		summary := *row.taskSummary
 		taskview.Count(&result.Counts, summary.Phase)
-		if !page.Matches(summary.Phase) {
-			continue
+		if page.Shows(summary.Phase, row.Title, row.Notes) {
+			result.Tasks = append(result.Tasks, summary)
 		}
-		if query != "" && !strings.Contains(strings.ToLower(row.Title), query) && !strings.Contains(strings.ToLower(row.Notes), query) {
-			continue
-		}
-		result.Tasks = append(result.Tasks, summary)
 	}
 	result.Tasks, result.NextCursor = page.Slice(result.Tasks, false)
 	return taskToolJSON(result, nil)
@@ -129,40 +128,46 @@ func (s *Service) toolTaskGet(ctx context.Context, args json.RawMessage) (string
 
 func (s *Service) toolTaskCreate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var in struct {
-		Title string `json:"title"`
-		Notes string `json:"notes"`
+		Title     string  `json:"title"`
+		Notes     string  `json:"notes"`
+		WaitingOn *string `json:"waiting_on"`
 	}
 	if err := decodeTaskToolArgs(args, &in); err != nil {
 		return "", err
 	}
 	title := strings.TrimSpace(in.Title)
-	if title == "" {
-		return "", errors.New("title is required")
+	wait, err := tododir.ExternalWait(in.WaitingOn)
+	if err != nil || title == "" {
+		return "", cmp.Or(err, errors.New("title is required"))
 	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "task_create", title+"\n"+in.Notes, title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
 	row := s.newTaskTodoRow(ctx, "todo_"+randomHex(8), title, in.Notes, self, "", "", "", "", "")
-	row.ItemType = db.ItemTypeTask
+	row.ItemType, row.OwnerRequested = db.ItemTypeTask, s.verifiedOwnerRequestTurn(ctx, machine, self)
+	wait.Apply(&row, row.CreatedAt)
 	task, err := s.insertTodo(ctx, row)
 	if err != nil {
 		return "", err
 	}
-	return taskToolJSON(assistantwire.TaskWriteReply{Task: s.taskWritten(task)}, nil)
+	task = s.reconcileUndispatchedWait(ctx, task, task.UpdatedAt)
+	return tododir.TaskReply(assistantwire.TaskWriteReply{Task: s.taskWritten(task)}, s.savedStatus(ctx, task.ID))
 }
 
 func (s *Service) toolTaskUpdate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var in struct {
 		taskToolTarget
-		Title *string `json:"title"`
-		Notes *string `json:"notes"`
-		Quiet *bool   `json:"quiet"`
+		Title     *string `json:"title"`
+		Notes     *string `json:"notes"`
+		Quiet     *bool   `json:"quiet"`
+		WaitingOn *string `json:"waiting_on"`
 	}
 	if err := decodeTaskToolArgs(args, &in); err != nil {
 		return "", err
 	}
-	if in.Title == nil && in.Notes == nil && in.Quiet == nil {
-		return "", errors.New("provide title, notes or quiet to update")
+	edit, err := tododir.ExternalWait(in.WaitingOn)
+	if err != nil || in.Title == nil && in.Notes == nil && in.Quiet == nil && in.WaitingOn == nil {
+		return "", cmp.Or(err, errors.New("provide title, notes, quiet or waiting_on to update"))
 	}
 	if in.Title != nil {
 		title := strings.TrimSpace(*in.Title)
@@ -178,11 +183,25 @@ func (s *Service) toolTaskUpdate(ctx context.Context, machine, self string, args
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "task_update", string(args), task.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
-	task, err = s.editTodo(ctx, task.ID, db.TodoEdit{Title: in.Title, Notes: in.Notes, Quiet: in.Quiet})
+	if edit.WaitingKind != nil && *edit.WaitingKind == db.WaitingKindExternal && len(task.Agents) == 0 && task.Origin == "" && task.ConversationID == "" {
+		edit.ConversationID = &self
+	}
+	edit.Title, edit.Notes, edit.Quiet = in.Title, in.Notes, in.Quiet
+	task, err = s.editTodo(ctx, task.ID, edit)
 	if err != nil {
 		return "", err
 	}
-	return taskToolJSON(assistantwire.TaskWriteReply{Task: s.taskWritten(task)}, nil)
+	task = s.reconcileUndispatchedWait(ctx, task, task.UpdatedAt)
+	return tododir.TaskReply(assistantwire.TaskWriteReply{Task: s.taskWritten(task)}, s.savedStatus(ctx, task.ID))
+}
+
+// savedStatus is the owner-visible Tasks-row status ("Waiting · the deploy") the write reply reports directly.
+// Readback failure returns tododir.StatusUnavailable (one bounded read allowed), never an empty "not saved".
+func (s *Service) savedStatus(ctx context.Context, id string) string {
+	if t, _, found, err := s.viewedTodoRuns(ctx, id, false, false); err == nil && found && t.taskSummary != nil {
+		return inboxview.FormatTaskReceiptStatus(i18n.En, *t.taskSummary)
+	}
+	return tododir.StatusUnavailable
 }
 
 func (s *Service) taskToolTodo(ctx context.Context, id assistantwire.TaskID) (Todo, error) {

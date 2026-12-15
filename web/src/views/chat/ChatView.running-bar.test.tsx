@@ -5,6 +5,7 @@
 // workflow / subagent / wait / working command). Agent chats keep the full dock bar (#6230, rework after live verification).
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { pinFollowUpMode } from "../../test/follow-up-placement";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AssistantInfo, Item, Session } from "../../lib/types";
 import { initI18n, t } from "../../i18n";
@@ -29,6 +30,8 @@ const captured = vi.hoisted(() => ({
   conn: "online" as "online" | "connecting" | "offline",
 }));
 const transcript = vi.hoisted(() => ({ items: [] as Item[], loading: false, error: "", hasMore: false, streaming: "", streamEnded: false, streamEndedThrough: undefined as number | undefined }));
+const toast = vi.hoisted(() => vi.fn());
+vi.mock("../../ui/atoms", async (orig) => ({ ...await orig<typeof import("../../ui/atoms")>(), toast }));
 vi.mock("./useTranscript", () => ({ useTranscript: () => transcript }));
 vi.mock("../../lib/store", async (importOriginal) => {
   const store = await importOriginal<typeof import("../../lib/store")>();
@@ -61,6 +64,8 @@ const inStreamIndicator = () => liveWorkLine() ?? sendFeedback() ?? host.querySe
 
 beforeEach(async () => {
   media.clear();
+  captured.conn = "online";
+  toast.mockClear();
   localStorage.clear();
   const { setOutbox } = await import("../../lib/store");
   for (const key of Object.keys((await import("../../lib/store")).getState().outbox)) setOutbox(key, []);
@@ -74,9 +79,10 @@ beforeEach(async () => {
   document.body.append(host);
   root = createRoot(host);
 });
-afterEach(() => {
+afterEach(async () => {
   act(() => root.unmount());
   captured.assistant = undefined;
+  (await import("../../lib/store")).reset();
   host.remove();
   vi.unstubAllGlobals();
 });
@@ -143,6 +149,35 @@ describe("queued messages around a collapsible composer", () => {
     act(() => summary!.click());
     expect(panel()?.querySelector("[data-queue-relayed]")?.textContent).toContain("Relayed follow-up");
     expect(collapsed()).not.toBeNull();
+  });
+
+  it.each([false, true])("only reports admission to the originating chat (navigated away: %s)", async (navigated) => {
+    let respond!: (response: Response) => void;
+    const fetch = vi.fn((url: string, _init?: RequestInit) => url.endsWith("/relays/deliver")
+      ? new Promise<Response>((resolve) => { respond = resolve; })
+      : Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } })));
+    vi.stubGlobal("fetch", fetch);
+    viewport(true);
+    captured.session = { ...working, assistant: true, queued: ["来自「Review」（稍后唤醒）：Check this"], queued_relayed: 1 };
+    const deliver = () => panel()?.querySelector<HTMLButtonElement>("[data-queue-deliver-now]") ?? null;
+    captured.conn = "offline";
+    await draw();
+    expect(panel()).not.toBeNull();
+    expect(deliver()).toBeNull();
+    captured.conn = "online";
+    await draw();
+    expect(visible(deliver())).toBe(true);
+    act(() => deliver()!.click());
+    expect(fetch).toHaveBeenCalledWith("/api/v1/assistant/conversations/c1/relays/deliver", expect.objectContaining({ method: "POST", body: undefined }));
+
+    // The session push can remove the whole queue strip before the POST responds.
+    captured.session = { ...captured.session, queued: [], queued_relayed: 0 };
+    await draw();
+    expect(panel()).toBeNull();
+    if (navigated) await act(async () => root.render(null));
+    await act(async () => respond(new Response('{"queued_count":1}', { headers: { "Content-Type": "application/json" } })));
+    if (navigated) expect(toast).not.toHaveBeenCalled();
+    else expect(toast).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.delivery_queued", { count: 1 }), "ok");
   });
 
   it("keeps a local follow-up visible when folded before the hub confirms the queue", async () => {
@@ -259,6 +294,28 @@ describe("follow-up delivery while a reply is running", () => {
     captured.assistant = { machine_id: "hub", conversations: [], interject_background: on };
   };
 
+  it.each([1, 2, 4])("keeps recovery on each bubble and sends normally with %i expired receipts", async (count) => {
+    const undelivered = Array.from({ length: count }, (_, i) => ({
+      id: `expired-${i}`, text: `Earlier message ${i}`, at: "2026-11-13T00:00:00Z",
+      state: "failed" as const, reason: "receipt_expired" as const, error: "Delivery was not confirmed",
+    }));
+    captured.session = { ...working, status: "idle", state: "needs_you", undelivered };
+    await draw();
+    expectDelivery(t("chat-chatview.reply_placeholder", { name: "Persona" }), t("chat-composer.send"), t("chat-composer.send_hint"));
+    const banner = host.querySelector("[data-delivery-banner]")!;
+    expect(banner.textContent).toBe(t("chat-undeliveredbubbles.banner_expired", { count }));
+    expect(banner.querySelector('button, [role="alert"], .text-red')).toBeNull();
+    expect(host.querySelectorAll("[data-undelivered]")).toHaveLength(count);
+    for (const message of undelivered) {
+      const bubble = host.querySelector(`[data-undelivered="${message.id}"]`)!;
+      expect(bubble.textContent).toContain(message.text);
+      expect(bubble.querySelectorAll('[role="alert"]')).toHaveLength(1);
+      expect([...bubble.querySelectorAll('[role="alert"] button')].map((b) => b.textContent)).toEqual([
+        t("chat-undeliveredbubbles.resend"), t("chat-undeliveredbubbles.ignore"),
+      ]);
+    }
+  });
+
   it("switches the Assistant composer between queue and immediate delivery in the open chat", async () => {
     captured.session = working;
     setPreference(false);
@@ -281,7 +338,8 @@ describe("follow-up delivery while a reply is running", () => {
     ["a new effort", { model_pick: { launcher: "agy", model: "model-a", effort: "high" } }],
     ["a launcher switch", { pending_switch: { launcher: "other" } }],
     ["a pending permission change", { bypass_pending: true }],
-    ["a runtime without interjection support", { agent: "other", source_kind: "runtime" }],
+    ["a guest chat", { guest: true }],
+    ["an inbox chat", { origin: "inbox" }],
   ])("keeps queue delivery during %s with immediate delivery enabled", async (_reason, patch) => {
     captured.session = { ...working, ...patch };
     setPreference(true);
@@ -296,13 +354,84 @@ describe("follow-up delivery while a reply is running", () => {
     expectQueue(t("chat-chatview.queue_placeholder_background"));
   });
 
-  it("sends immediately on native Claude and queues when it is on the Agent SDK", async () => {
-    captured.session = { ...working, agent: "claude", source_kind: undefined, launcher: "claude" };
+  it("sends immediately across Assistant runtimes (native Claude, Agent SDK, Codex, generic runtime) when enabled", async () => {
+    setPreference(true);
+    for (const patch of [
+      { agent: "claude", source_kind: undefined, launcher: "claude" },
+      { agent: "claude", runtime: "agentsdk" },
+      { agent: "codex", source_kind: "runtime" },
+      { agent: "other", source_kind: "runtime" },
+    ]) {
+      captured.session = { ...working, ...patch };
+      await draw();
+      expectImmediate();
+    }
+  });
+
+  it("switches busy Agent sessions between Queue and Steer with the unified preference", async () => {
+    captured.session = { ...working, assistant: false, agent: "claude", capabilities: { send: true, queue_edit: true, queue_send_now: true } };
+    setPreference(false);
+    await draw();
+    expectQueue();
     setPreference(true);
     await draw();
     expectImmediate();
-    captured.session = { ...captured.session, runtime: "agentsdk" };
+    captured.session = { ...captured.session, status: "blocked", state: "needs_you" };
     await draw();
+    expectQueue();
+  });
+
+  it("hides the composer follow-up toggle when idle or guarded, and syncs PUT /assistant when flipped during a busy turn", async () => {
+    pinFollowUpMode();
+    const toggle = () => host.querySelector<HTMLButtonElement>('[data-testid="composer-follow-up-mode"]');
+    const puts: Record<string, unknown>[] = [];
+    let putResult: () => Response = () => new Response(JSON.stringify({ manager: "assistant", interject_background: true }), { status: 200 });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path.endsWith("/assistant") && init?.method === "PUT") {
+        puts.push(JSON.parse(String(init.body)));
+        return putResult();
+      }
+      if (path.endsWith("/assistant")) {
+        return new Response(JSON.stringify(captured.assistant ?? { manager: "assistant", interject_background: false }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }));
+
+    // Idle composer: toggle is absent (keeps default idle screen uncluttered).
+    setPreference(false);
+    captured.session = { ...working, status: "idle", state: "idle", assistant: false, agent: "claude" };
+    await draw();
+    expect(toggle()).toBeNull();
+
+    // Busy working Agent: toggle shows Queue and flips optimistically to Steer on click, saving PUT /assistant.
+    captured.session = { ...working, assistant: false, agent: "claude", capabilities: { send: true, queue_edit: true, queue_send_now: true } };
+    await draw();
+    expect(toggle()?.getAttribute("data-follow-up-mode")).toBe("queue");
+    expect(toggle()?.getAttribute("aria-pressed")).toBe("false");
+    putResult = () => {
+      captured.assistant = { machine_id: "hub", conversations: [], interject_background: true };
+      return new Response(JSON.stringify({ interject_background: true }), { status: 200 });
+    };
+    await act(async () => toggle()!.click());
+    await flush();
+    expect(puts).toEqual([{ interject_background: true }]);
+    await draw();
+    expect(toggle()?.getAttribute("data-follow-up-mode")).toBe("immediate");
+    expect(toggle()?.getAttribute("aria-pressed")).toBe("true");
+    expectImmediate();
+
+    // Rejection rolls back cleanly and notifies via toast.
+    putResult = () => new Response(JSON.stringify({ error: "Denied" }), { status: 403 });
+    await act(async () => toggle()!.click());
+    await flush();
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining("Denied"), "error");
+    expect(toggle()?.getAttribute("data-follow-up-mode")).toBe("immediate");
+
+    // Safety-guarded needs_you hides the toggle and forces Queue mode.
+    captured.session = { ...captured.session, status: "blocked", state: "needs_you" };
+    await draw();
+    expect(toggle()).toBeNull();
     expectQueue();
   });
 
@@ -314,13 +443,17 @@ describe("follow-up delivery while a reply is running", () => {
   });
 
   it("sends immediately on direct Codex peers and queues on Codex peers with a queue", async () => {
+    pinFollowUpMode();
     setPreference(false);
     captured.session = { ...working, assistant: false, agent: "codex", source_kind: "codex_app_server", capabilities: { send: true } };
     await draw();
     expectImmediate();
+    // Direct Codex peer without queue capability must not show a contradictory Queue toggle.
+    expect(host.querySelector('[data-testid="composer-follow-up-mode"]')).toBeNull();
     captured.session = { ...captured.session, capabilities: { send: true, queue_send_now: true } };
     await draw();
     expectQueue();
+    expect(host.querySelector('[data-testid="composer-follow-up-mode"]')?.getAttribute("data-follow-up-mode")).toBe("queue");
   });
 });
 
@@ -711,7 +844,13 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     expect(fetchMock.mock.calls.slice(callsBefore).some(([url]) => String(url).includes("/interrupt"))).toBe(false);
   });
 
-  it("keeps dock interrupt, composer Stop, queue placeholder, and Esc shortcut during a foreground turn", async () => {
+  it.each([true, false])("keeps foreground Interrupt only in the composer and supports Esc (bar shown: %s)", async (shown) => {
+    media.add("(min-width: 640px)");
+    media.add(NARROW);
+    const chrome = await import("./conversation-chrome-placements");
+    const placement = vi.spyOn(chrome, "projectConversationChrome").mockReturnValue({
+      ...chrome.DEFAULT_CONVERSATION_CHROME, showRunningStatusBar: shown,
+    });
     const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
     captured.session = {
@@ -730,9 +869,14 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
 
-    expect(dockBar()).not.toBeNull();
-    expect(barInterruptBtn()).not.toBeNull();
-    expect(stopBtn()).not.toBeNull();
+    placement.mockRestore();
+    expect(Boolean(dockBar())).toBe(shown);
+    expect(barInterruptBtn() ?? null).toBeNull();
+    const expand = host.querySelector<HTMLButtonElement>("[data-composer-collapsed-bar]")!;
+    expect(expand.nextElementSibling).toBe(stopBtn());
+    act(() => expand.click());
+    expect(host.querySelectorAll('[data-testid="composer-stop"]')).toHaveLength(1);
+    expect(stopBtn()?.closest('[aria-hidden="true"]')).toBeNull();
     expect(composerInput()?.getAttribute("placeholder")).toBe(t("chat-chatview.queue_placeholder"));
 
     escapeKey();
@@ -807,6 +951,39 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     captured.session = fg;
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
+    expect(stopBtn()?.disabled).toBe(false);
+  });
+
+  it("unlocks Stop as soon as the hub settles the interrupt, even while the row still says working", async () => {
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/interrupt") && init?.method === "POST") {
+        return new Response(JSON.stringify({ ok: true, settled: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    captured.session = {
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Agent",
+      agent: "agy",
+      source_kind: "runtime",
+      capabilities: { send: true, interrupt: true },
+      cwd: "/code",
+      status: "working",
+      state: "working",
+      state_since: "2026-11-13T01:00:01Z",
+      background_working: false,
+    } as Session;
+    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    expect(stopBtn()?.disabled).toBe(false);
+
+    act(() => { stopBtn()!.click(); });
+    await flush();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/interrupt"))).toBe(true);
+    // No status push yet: the settled answer alone ends the stopping lock.
+    expect(stopBtn()?.getAttribute("aria-label")).toBe(t("chat-composer.interrupt"));
     expect(stopBtn()?.disabled).toBe(false);
   });
 
@@ -900,6 +1077,25 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     act(() => resetMessageFeedback());
   });
 
+  it.each([
+    { assistant: true, label: "正在处理…" },
+    { assistant: false, label: "进行中" },
+  ])("shows working after a complete reply in an open turn (assistant=$assistant)", async ({ assistant, label }) => {
+    captured.session = { ...captured.session, assistant, status: "working", state: "working", state_since: "2026-11-13T01:00:01Z" };
+    transcript.items.push(
+      { id: "t1#0", seq: 2, role: "assistant", kind: "tool_use", tool_name: "Read", tool_use_id: "read" },
+      { id: "r1#0", seq: 3, role: "user", kind: "tool_result", tool_use_id: "read", text: "OK" },
+      { id: "a1#0", seq: 4, role: "assistant", kind: "text", text: "Here is the complete report." },
+    );
+
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />));
+    await flush();
+
+    expect(host.textContent).toContain("Here is the complete report.");
+    expect((liveWorkLine() ?? dockBar())?.textContent).toContain(label);
+    expect(host.querySelector('[data-answer="streaming"]')).toBeNull();
+  });
+
   it("Agent chats show the active action, completed steps and one elapsed timer together", async () => {
     const { turnCapsule } = await import("./TurnStatusCapsule");
     await turnCapsule.load();
@@ -954,7 +1150,7 @@ describe("previous reply translation while another turn starts (#19309)", () => 
       await act(async () => { await vi.dynamicImportSettled(); });
     };
     const previous = () => host.querySelector('[data-items="a1#0"]')?.closest("[data-segment]");
-    const toggle = () => previous()?.querySelector<HTMLButtonElement>('[data-reply-bar] button[aria-pressed]');
+    const toggle = () => previous()?.querySelector<HTMLButtonElement>('[data-reply-bar] [data-testid="reply-translate"]');
     await draw();
     expect(toggle()).toBeTruthy();
     await act(async () => { toggle()!.click(); await vi.dynamicImportSettled(); });
@@ -1176,5 +1372,85 @@ describe("composer background wait slot (#21108)", () => {
     const ta = host.querySelector<HTMLTextAreaElement>("textarea");
     expect(ta?.placeholder).not.toContain("后台");
     expect(ta?.placeholder).toBe(t("chat-chatview.queue_placeholder"));
+  });
+});
+
+describe("Assistant opt-in token speed in ChatView (#26174)", () => {
+  afterEach(async () => {
+    const { setAssistantTokenSpeedShown } = await import("../../lib/assistant-token-speed");
+    const { clearRateHistories } = await import("../../lib/token-rate");
+    const { clearLive } = await import("../../lib/live");
+    setAssistantTokenSpeedShown(false);
+    clearRateHistories();
+    clearLive("hub", "c1");
+  });
+
+  it("hides TPS by default in Assistant chats and shows live & settled latest-turn tok/s + RunningSpeedCard when enabled", async () => {
+    const { setAssistantTokenSpeedShown } = await import("../../lib/assistant-token-speed");
+    const { receiveLive } = await import("../../lib/live");
+    await import("./RunningSpeedCard");
+
+    captured.session = {
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Assistant Chat",
+      cwd: "/code",
+      assistant: true,
+      status: "idle",
+      state: "idle",
+      capabilities: { send: true, interrupt: true },
+    } as Session;
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Explain throughput", ts: "2026-11-13T01:00:00Z" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Throughput is tokens per second.", ts: "2026-11-13T01:00:05Z", usage: [{ in: 120, out: 210 }] },
+    ];
+
+    // Default OFF: zero TPS bar in Assistant chat.
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    expect(dockBar()).toBeNull();
+    expect(host.querySelector("[data-running-rate]")).toBeNull();
+
+    // Opt-in ON while idle: shows settled latest-turn 42 tok/s (210 tok / 5s) without a left verb, and opens RunningSpeedCard on click.
+    await act(async () => setAssistantTokenSpeedShown(true));
+    await flush();
+    expect(dockBar()?.getAttribute("data-running-status")).toBe("settled");
+    expect(host.querySelector("[data-running-verb]")).toBeNull();
+    expect(host.querySelector("[data-running-rate]")?.textContent).toBe("42 tok/s");
+
+    const trigger = host.querySelector<HTMLButtonElement>("[data-running-speed]")!;
+    expect(trigger).not.toBeNull();
+    await act(async () => trigger.click());
+    expect(document.querySelector('[data-speed-card="pinned"]')).not.toBeNull();
+    expect(document.querySelector("[data-speed-latest]")?.textContent).toBe("42");
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-speed-close]")!.click());
+
+    // Live working turn with streaming SessionLive tokens: keeps single in-stream WorkGroup and surfaces live tok/s in the dock pill.
+    const baseMs = Date.now() - 6_000;
+    captured.session = { ...captured.session, status: "working", state: "working", state_since: new Date(baseMs).toISOString() };
+    transcript.items = [
+      ...transcript.items,
+      { id: "u2#0", seq: 3, role: "user", kind: "text", text: "Keep going", ts: new Date(baseMs).toISOString() },
+    ];
+    act(() => {
+      receiveLive({ machine_id: "hub", session_id: "c1", live: { verb: "Generating", elapsed_s: 1, tokens_down: 50, at: new Date(baseMs + 1_000).toISOString() } });
+      root.render(<ChatView mid="hub" sid="c1" assistant />);
+    });
+    await flush();
+    expect(liveWorkLine()).not.toBeNull();
+    expect(host.querySelector("[data-running-verb]")).toBeNull();
+
+    act(() => receiveLive({ machine_id: "hub", session_id: "c1", live: { verb: "Generating", elapsed_s: 2, tokens_down: 120, at: new Date(baseMs + 2_200).toISOString() } }));
+    await flush();
+    act(() => receiveLive({ machine_id: "hub", session_id: "c1", live: { verb: "Generating", elapsed_s: 4, tokens_down: 220, at: new Date(baseMs + 3_700).toISOString() } }));
+    await flush();
+    act(() => receiveLive({ machine_id: "hub", session_id: "c1", live: { verb: "Generating", elapsed_s: 5, tokens_down: 320, at: new Date(baseMs + 5_400).toISOString() } }));
+    await flush();
+    expect(host.querySelector("[data-running-rate]")?.textContent).toContain("tok/s");
+
+    // Toggling OFF immediately hides the TPS bar again.
+    await act(async () => setAssistantTokenSpeedShown(false));
+    await flush();
+    expect(dockBar()).toBeNull();
   });
 });

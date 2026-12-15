@@ -52,6 +52,11 @@ func setupNeedsUserTaskWithLark(t *testing.T, st Store) (*Service, *fakeHub, Tod
 	t.Helper()
 	presenceTimes(t, 0, 0)
 	ownerTurnTimes(t, 0, 0)
+	return newNeedsUserTaskWithLark(t, st)
+}
+
+func newNeedsUserTaskWithLark(t *testing.T, st Store) (*Service, *fakeHub, Todo, func() []string, func() []string) {
+	t.Helper()
 	s, f, todo, posts, _ := conclusionServiceOn(t, st, false)
 	var mu sync.Mutex
 	var updatedCards []string
@@ -510,7 +515,7 @@ func TestTaskReviewSupersedesNeedsUserCleanlyAcrossVerdicts(t *testing.T) {
 		},
 		{
 			name: "updated_needs_user",
-			args: map[string]any{
+			args: map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"verdict":         "needs_user",
 				"why_owner":       whyIrreversible,
 				"reason":          "PR #42 approved; confirm production deploy window?",

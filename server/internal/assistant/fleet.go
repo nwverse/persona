@@ -8,19 +8,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
+	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +34,7 @@ import (
 //   - each Agent's state as the apps get it — the unified state, "Needs you", "Unread" / "Seen", the work and todos it shows —
 //     and the session lists (this file, fleet_sessions.go, fleet_seen.go);
 //   - the pushes and the Live Activity's content: when a finished turn is worth a push, a card's push, what the
-//     activity shows (fleet_push.go, fleet_live.go);
+//     activity shows (fleet_push.go, internal/assistant/fleetlive);
 //   - the nodes' MCP tools and assistant.lark (fleet_tools.go).
 //
 // The hub is told what the apps need (assistantwire fleet.*: the lists, the pending interactions, the fleet, the
@@ -67,11 +69,9 @@ type fleetBook struct {
 	cardTell sync.Mutex
 	// A card can be withdrawn while it is being told. Reconnect takes both locks to order its
 	// complete inventory with new cards and withdrawals on the same connection.
-	cardEnd sync.Mutex
-	// codexAnnounced: Codex card id -> when it was announced (fleet_ix_codex.go)
-	codexAnnounced map[string]time.Time
-	// codexEnded: Codex card id -> when the node stopped listing it (fleet_ix_codex.go)
-	codexEnded map[string]time.Time
+	cardEnd        sync.Mutex
+	codexAnnounced map[string]time.Time // Codex card id -> when it was announced (fleet_ix_codex.go)
+	codexEnded     map[string]time.Time // Codex card id -> when the node stopped listing it (fleet_ix_codex.go)
 	// An exact occurrence can still be in an in-flight node inventory after its receipt.
 	codexAnswered map[string]time.Time
 	// screenAnswered: screen card id -> when it was answered (fleet_ix_screen.go screenJustAnsweredLocked)
@@ -88,13 +88,14 @@ type fleetBook struct {
 	// handoffPush: hand-off card id -> where the hub said its push went (secret_handoff.go), so an expired hand-off
 	// can say whether the user's devices could have been alerted.
 	handoffPush map[string]handoffPushOutcome
-	// upgradeEvery / upgradeFor override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard). Tests
-	// shorten them on their own Service before any session list comes, so an upgrade loop another test left running
-	// never reads what this one writes (#4554).
-	upgradeEvery, upgradeFor time.Duration
+	// Tests shorten these overrides on their own Service before any session list or card comes, so an upgrade loop or a
+	// card's route another test left running never reads what this one writes (#4554).
+	upgradeEvery, upgradeFor time.Duration  // override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard)
+	proposalRetry, judgeWait time.Duration  // override reconcileOwnerProposalClaim's 200 ms between tries and approveStandingInteraction's 5 s (0: those)
 	upgrades                 sync.WaitGroup // active screen-upgrade loops; database-backed fixtures wait during teardown
 	completionRuns           sync.WaitGroup // delayed turn completions already running when a fixture tears down
 	resolvedRuns             sync.WaitGroup // answered cards' hooks still running (interactionResolvedSoon)
+	followUps                atomic.Int32   // publish's fleet follow-ups still running: tests wait for none, nothing else reads it
 	completionTimers         map[*time.Timer]struct{}
 	completionStopped        bool // test teardown only: no new delayed completion after the drain starts
 	// hooked: Persona's hooks run in the session (a hook event came since the manager started).
@@ -114,8 +115,9 @@ type fleetBook struct {
 	// sent: what is kept of each machine's last session list told the hub (fleet.sessions or fleet.sessions_patch):
 	// digests and, for patches, its session ids in order. sentMu covers decoration through delivery (publishList), so
 	// the lists reach the hub in order.
-	sentMu sync.Mutex
-	sent   sessionspatch.History
+	sentMu  sync.Mutex
+	sent    sessionspatch.History
+	sidebar sidebar.Publisher
 	// archived is what was told of each machine's archived rows (fleet.archived, tellArchived), under sentMu.
 	archived map[string]archivedSent
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
@@ -148,9 +150,9 @@ type fleetBook struct {
 	subagents             map[[2]string]subagentLink
 	subagentsChecked      map[string]map[string]struct{} // machine -> checked sessionIDs
 	subagentsByTask       map[string][2]string
-	// hideAgentIntro packs (generation << 2) | state (0=unloaded, 1=off, 2=on) for lock-free reads (#19545).
-	hideAgentIntro   atomic.Uint64
-	hideAgentIntroAt atomic.Int64
+	// prefs: the Agents display settings with the hub's pins and deleted-session notes, made on first use
+	// (agents_display.go).
+	prefs atomic.Pointer[agentprefs.Component]
 
 	// rep is the last snapshot's parts the session lists show (fleetKeepSnapshot).
 	rep fleetReport
@@ -158,14 +160,6 @@ type fleetBook struct {
 	mutesMu sync.Mutex
 	mutes   *Pins
 	// mutes are the hub's, as fleet.mutes handed them over last (nil: not yet).
-
-	pinsMu sync.Mutex
-	pins   *assistantwire.Pins
-	// pins are the hub's, as fleet.pins handed them over last (nil: not yet).
-
-	deletedMu  sync.RWMutex
-	hubDeleted map[string]map[string]time.Time
-	// hubDeleted are the hub's sessions.deleted notes by machine → conversation id → deleted_at (#21216).
 
 	askMu sync.Mutex
 	asked map[string]*askedOne // the assistant's own questions and cards on the phone (by interaction id)
@@ -179,18 +173,18 @@ type fleetBook struct {
 
 	undelivered heldActs // answers the manager's own Action did not take yet
 
-	live liveState // the Live Activity's content as last told (fleet_live.go)
+	live liveState // the Live Activity's content as last told, the counts view's and the trays' (fleetlive_wire.go)
 
-	started sync.Once
-	// The first reconnect and the first arriving card both wait for prior-process cleanup.
-	restored sync.Once
+	started  sync.Once
+	loops    sync.WaitGroup // expireLoop and the live loop (fleetStart)
+	restored sync.Once      // the first reconnect and the first arriving card both wait for prior-process cleanup
 
-	q        fleetQueue // what the nodes' events start for the assistant, in order (fleet_follow.go)
-	followMu sync.Mutex
-	follows  map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
-	// unsettled: follows the devices did not take (fleet_follow.go): the next follow asks them again
-	unsettled map[[2]string]bool
+	q         fleetQueue // what the nodes' events start for the assistant, in order (fleet_follow.go)
+	followMu  sync.Mutex
+	follows   map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
+	unsettled map[[2]string]bool // follows the devices did not take (fleet_follow.go): the next follow asks them again
 	mcpOps    mcpdedup.Deduper
+	telemetry *tooltelemetry.Component
 }
 
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
@@ -204,6 +198,7 @@ type fleetReport struct {
 	workOn       bool
 	links        map[[2]string]TodoLink
 	completed    map[[2]string]TodoLink
+	originWork   map[string]proto.WorkState // origin conversation -> its todo-only work counts
 	quiet        map[[2]string]bool
 	marks        map[[2]string][]string  // conversation → the channels its messages came from, newest first
 	turns        map[[2]string]time.Time // conversation → when a channel's turn in it was answered (zero: followed now)
@@ -407,9 +402,8 @@ func (s *Service) fleetOn() bool { return s.devs != nil }
 // database that failed while the manager started does not leave every session the user had looked at unread.
 // restoreInteractions stays once: expiring the stale rows later would cancel the ones created since.
 //
-// ctx is the manager run's: the loops end with it. They used to run on with its cancellation taken off, so a run that
-// ended (a revoked token, a restart in place for a new binary) left them reading its closed store every 15 s and
-// telling the hub an old fleet (#16215). The one-time reads still finish when the run ends meanwhile.
+// The loops end with ctx or the service's run, whichever is first (#16215: run on, they read an ended run's closed store
+// and told the hub an old fleet), and fleet.loops waits for them. The one-time reads still finish if the run ends.
 func (s *Service) fleetStart(ctx context.Context) {
 	if !s.fleetOn() {
 		return
@@ -417,8 +411,10 @@ func (s *Service) fleetStart(ctx context.Context) {
 	once := context.WithoutCancel(ctx)
 	s.fleet.started.Do(func() {
 		s.restoreInteractions(once)
-		go s.expireLoop(ctx)
-		go s.liveLoop(ctx)
+		loops, stop := context.WithCancel(ctx)
+		context.AfterFunc(s.runCtx(), stop)
+		s.fleet.loops.Go(func() { s.expireLoop(loops) })
+		s.fleet.loops.Go(func() { s.fleetLive().Loop(loops) })
 	})
 	s.loadSeen(once)
 	s.loadEngagement(once)
@@ -428,6 +424,14 @@ func (s *Service) fleetStart(ctx context.Context) {
 
 func agentState(sess proto.Session, seenAt time.Time) string {
 	return fleetstate.AgentState(sess, seenAt)
+}
+
+func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess proto.Session) bool {
+	if !launcherTurnFailed(sess) {
+		return false
+	}
+	t, ok := s.taskOf(ctx, sess.MachineID, sess.SessionID)
+	return ok && t.Supervision != nil
 }
 
 func seenFinishedTurn(updated, seen time.Time) bool {
@@ -460,124 +464,37 @@ func turnError(sess proto.Session) (text, kind string) {
 	return latestTurnError(sess)
 }
 
-// latestTurnError is turnError whatever sess's state now: the node's word (including a structured kind even without
-// error prose), else its last words when they are the error.
-func latestTurnError(sess proto.Session) (text, kind string) {
-	kind = strings.TrimSpace(sess.TurnErrorKind)
-	if text := strings.TrimSpace(sess.TurnError); text != "" {
-		return text, kind
-	}
-	if text := strings.TrimSpace(sess.LastText); assistantwire.CutOff(text) {
-		return text, kind
-	}
-	if kind != "" {
-		return "", kind
-	}
-	return "", ""
-}
+var (
+	launcherTurnFailed      = models.LauncherTurnFailed
+	latestTurnError         = models.LatestTurnError
+	turnErrorCode           = models.TurnErrorCode
+	sessionTurnErrorCode    = models.SessionTurnErrorCode
+	signedOut               = models.SignedOut
+	userTurnError           = models.UserTurnError
+	runtimeStepDesync       = models.RuntimeStepDesync
+	upstreamInvalidArgument = models.UpstreamInvalidArgument
+	turnErrorTransient      = models.TurnErrorTransient
+	transientRateLimited    = models.TransientRateLimited
+)
 
-// rateLimited: a turn error that says the requests came too fast or used up a limit.
-var rateLimited = lazyre.New(`(?i)\b429\b|rate[ _-]?limit|too many requests|usage limit`)
+// The usage-limit waits moved into limitwait whole (#31033); the root reads them under their old names.
+var (
+	decorateLimit            = limitwait.DecorateLimit
+	usageLimitReset          = limitwait.UsageLimitReset
+	usageLimitWaiting        = limitwait.UsageLimitWaiting
+	limitTakenUp             = limitwait.LimitTakenUp
+	limitLookAgain           = limitwait.LimitLookAgain
+	limitContinueAt          = limitwait.LimitContinueAt
+	providerRecoveryEligible = limitwait.ProviderRecoveryEligible
+	providerRecoveryAt       = limitwait.ProviderRecoveryAt
+)
 
-// turnErrorCode is what a turn's model API error says is wrong, for a card that says what to fix (Session.TurnErrorCode,
-// docs/assistant/onboarding.md 5.2); "" when it does not say.
-func turnErrorCode(text string) string {
-	if code := proto.UnrecoverableTurnErrorCode(text); code != "" {
-		return code
-	}
-	t := strings.TrimSpace(text)
-	switch {
-	case strings.HasPrefix(strings.ToLower(t), "not logged in"):
-		return proto.TurnErrorNotLoggedIn
-	case strings.Contains(t, "There's an issue with the selected model"):
-		return proto.TurnErrorModelRoute
-	case assistantwire.ToolSearchRefused(t):
-		// Before the classes below: a gateway's words for it may say "not supported" next to "model". The node resent
-		// the turn once with every tool loaded and starts the conversation that way from now on (#10365).
-		return proto.TurnErrorToolSearchUnsupported
-	case assistantwire.ImageLimitErrorText(t):
-		// Accumulated pictures pushed the request past the model API's size or multi-image limit (#13045).
-		return proto.TurnErrorImagesTooLarge
-	case assistantwire.ContextTooLongErrorText(t):
-		// The conversation's input exceeded the context/gateway length ceiling, including the numeric
-		// "prompt length <N> exceeds max length <M>" forms (#24951). After the image class (an image overflow can
-		// also phrase a size limit) and before account-exhausted/launcher classes, preserving the shared chain's
-		// precedence ToolSearchRefused -> Image -> ContextTooLong -> AccountExhausted -> ClassifyLauncherError.
-		return proto.TurnErrorContextTooLong
-	case modelretry.AccountExhausted(t):
-		// Explicit upstream account-pool exhaustion (#13372): ahead of model_route in case the message also names the model.
-		return proto.TurnErrorUpstreamUnavailable
-	}
-	switch models.ClassifyLauncherError(t) { // the launcher health checks' classes (launcher_health.go)
-	case models.ErrKindUsageLimit:
-		return proto.TurnErrorRateLimited
-	case models.ErrKindUpstream:
-		return proto.TurnErrorUpstreamUnavailable
-	case models.ErrKindAuth:
-		return proto.TurnErrorAuthFailed
-	case models.ErrKindModelRoute:
-		return proto.TurnErrorModelRoute
-	}
-	if rateLimited.MatchString(t) {
-		return proto.TurnErrorRateLimited
-	}
-	return ""
-}
-
-var fallbackModelMissing = lazyre.New(`(?i)\b404\b|\bmodel_not_found\b`)
-
-// sessionTurnErrorCode uses the active refusal fallback only for a model-route failure. A notice in another
-// session, or a fallback the runtime has since cleared, cannot change the meaning of an ordinary model error.
-func sessionTurnErrorCode(c proto.Session) string {
-	if c.TurnError == "" && c.TurnErrorCode != proto.TurnErrorRateLimited {
-		return ""
-	}
-	code := turnErrorCode(c.TurnError)
-	if proto.UnrecoverableTurnErrorCode(c.TurnError) != "" {
-		return code
-	}
-	if c.TurnErrorKind == proto.TurnErrorUsageLimit || code == "" && c.TurnErrorCode == proto.TurnErrorRateLimited {
-		return proto.TurnErrorRateLimited
-	}
-	if f := c.ModelFallback; f != nil && f.Subtype == "model_refusal_fallback" && f.FallbackModel != "" {
-		if c.TurnErrorCode == proto.TurnErrorModelFallbackUnavailable ||
-			c.TurnErrorKind != proto.TurnErrorTransient && fallbackModelMissing.MatchString(c.TurnError) &&
-				(code == proto.TurnErrorModelRoute || strings.Contains(strings.ToLower(c.TurnError), "model_not_found")) {
-			return proto.TurnErrorModelFallbackUnavailable
-		}
-	}
-	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
-	if code == "" && runtimeStepDesync(c) {
-		return proto.TurnErrorRuntimeStepDesync
-	}
-	// Preserve a node's transcript-streak upstream_unavailable code (#13372), including on a 503 whose words also
-	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.
-	if c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable &&
-		(code == "" || code == proto.TurnErrorUpstreamUnavailable ||
-			(code == proto.TurnErrorModelRoute && modelretry.UpstreamServerError(c.TurnError))) {
-		return proto.TurnErrorUpstreamUnavailable
-	}
-	return code
-}
-
-// signedOut: conversation c's last turn ended "Not logged in". The node says so only in the turn's words: TurnError while
-// the conversation's process runs, and only its last words (LastText, Claude Code's own reply) once it is listed from
-// its transcript with no process, as a task's conversation between runs is (scanOffline). The lists work the error and
-// its code out of those (latestTurnError, sessionTurnErrorCode); session.get answers the node's session as it is.
-func signedOut(c proto.Session) bool {
-	text, _ := latestTurnError(c)
-	return c.TurnErrorCode == proto.TurnErrorNotLoggedIn || turnErrorCode(text) == proto.TurnErrorNotLoggedIn
-}
-
-// userTurnError: a turn error with code is the user's to fix; a rate limit passes (or is the user's when the
-// agent's record says so).
-func userTurnError(code string) bool {
-	switch code {
-	case proto.TurnErrorNotLoggedIn, proto.TurnErrorAuthFailed, proto.TurnErrorModelRoute, proto.TurnErrorModelFallbackUnavailable, proto.TurnErrorImagesTooLarge, proto.TurnErrorContextTooLong:
-		return true
-	}
-	return false
-}
+const (
+	limitContinueAfter  = limitwait.LimitContinueAfter
+	limitContinueSpread = limitwait.LimitContinueSpread
+	limitResumeGrace    = limitwait.LimitResumeGrace
+	maxLimitContinues   = limitwait.MaxLimitContinues
+)
 
 // fillStateMarks keeps the mark update and hook cleanup under the fleet lock.
 func (s *Service) fillStateMarks(machine string, list []proto.Session, now time.Time, publishing bool) {

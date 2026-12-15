@@ -4,15 +4,14 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/kbwire"
-	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"math"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -45,6 +44,17 @@ type hubRuns struct {
 	wg sync.WaitGroup
 }
 
+type transcriptionReader interface {
+	recordingwire.RecordingLookup
+	ReadOnly() bool
+}
+
+type transcriptionStore struct {
+	read          transcriptionReader
+	writers       *writers.Writers
+	hubTranscript func(string) (recordingwire.HubTranscript, error)
+}
+
 // hubRun is one recording's live transcription. mu is held while its state changes; the knowledge base is written
 // under it (never the other way round: the knowledge base's callbacks never reach a run).
 type hubRun struct {
@@ -55,7 +65,7 @@ type hubRun struct {
 	end  context.CancelFunc
 
 	mu       sync.Mutex
-	e        *kb.Engine
+	e        *writers.Writers // refreshed on upload or reconnect under mu
 	stopped  bool
 	stopCode string // what the run ended with (a socket's fatal error code, "" for none)
 
@@ -79,12 +89,13 @@ type hubRun struct {
 	audioAt time.Time
 
 	// The timeline: meeting.json's union and what the socket said since; role is the meeting's own (before the
-	// timeline's first change). openFrom is a speaking span open now (since openAt), openText the answer being said in
-	// it (its speaking on's text) and openOn the socket that sent its speaking on; held the sentences waiting for it to
-	// close, in order. openAssumed: it was held echoHoldMost without closing, and is assumed open since: sentences are
-	// no longer held for it but judged with it (assumedSpanLocked) until a speaking off or the timeline closes it.
+	// timeline's first change). canSpeak tracks whether an active capture feed negotiated bidirectional speaking
+	// support (protocol 2), and speakWhy why it cannot speak when its source says (#28501); both reset when the feed
+	// detaches.
 	timeline    recordingwire.Timeline
 	role        string
+	canSpeak    bool
+	speakWhy    recordingwire.SpeakUnavailable
 	openFrom    *float64
 	openText    string
 	openAt      time.Time
@@ -105,9 +116,17 @@ type hubRun struct {
 	interimRev int64
 
 	// The reminders while it records (meeting_guard.go): speechTo is the end of the latest speech heard (recording
-	// seconds), guard what was reminded and kept.
-	speechTo float64
-	guard    meetingGuard
+	// seconds), speechAt/speechSeq track wall-clock speech progress when no audio frames arrive, createdAt is when
+	// the live run started, bot marks server-captured bot recordings, and guard holds what was reminded and kept.
+	speechTo          float64
+	speechAt          time.Time
+	speechSeq         int64
+	createdAt         time.Time
+	bot               bool
+	deviceSpeechTo    float64
+	deviceSpeechCount int
+	deviceSpeechChars int
+	guard             meetingGuard
 
 	// Problems: the upstream's (upstream_unavailable, upstream_failed) since upstreamAt, no captions, a job ended by
 	// a fatal error; shown is the problem the phone and meeting.json were told last.
@@ -162,7 +181,7 @@ func (s *Recordings) hubRunOf(id string) *hubRun {
 
 // hubRunFor is recording id's run, made when there is none; nil when the recording is not transcribed on the hub or
 // its live pass is over (the final pass started).
-func (s *Recordings) hubRunFor(e *kb.Engine, id string) *hubRun {
+func (s *Recordings) hubRunFor(store transcriptionStore, id string) *hubRun {
 	id, ok := recordingwire.RecordingID(id)
 	if !ok {
 		return nil
@@ -171,12 +190,12 @@ func (s *Recordings) hubRunFor(e *kb.Engine, id string) *hubRun {
 	if r := s.hubTr.by[id]; r != nil {
 		s.hubTr.mu.Unlock()
 		r.mu.Lock()
-		r.e = e
+		r.e = store.writers
 		r.mu.Unlock()
 		return r
 	}
 	s.hubTr.mu.Unlock()
-	r := newHubRun(s, e, id)
+	r := newHubRun(s, store, id)
 	if r == nil {
 		return nil
 	}
@@ -201,8 +220,8 @@ func (s *Recordings) hubRunFor(e *kb.Engine, id string) *hubRun {
 
 // newHubRun is recording id's run as the knowledge base has it: its timeline, the hub's live sentences, the lines
 // the phone's text filled, the standing problem. Nil when it has no live pass.
-func newHubRun(s *Recordings, e *kb.Engine, id string) *hubRun {
-	l, rec, err := writersOf(e).LiveRead(id)
+func newHubRun(s *Recordings, store transcriptionStore, id string) *hubRun {
+	l, rec, err := store.writers.LiveRead(id)
 	if err != nil || !rec.HubTranscribed() || rec.Trimmed() || rec.Stopped() { // the hub ended it: no more live audio
 		return nil
 	}
@@ -210,13 +229,15 @@ func newHubRun(s *Recordings, e *kb.Engine, id string) *hubRun {
 	if !t.FinalFrom.IsZero() || !t.AudioGoneAt.IsZero() || t.State == recordingwire.TranscriptionFinal || t.State == recordingwire.TranscriptionFailed {
 		return nil
 	}
-	h, err := e.HubTranscript(id)
+	h, err := store.hubTranscript(id)
 	if err != nil || h.Pass == recordingwire.HubPassFinal {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(s.runCtx())
-	r := &hubRun{s: s, id: id, e: e, quit: make(chan struct{}), ctx: ctx, end: cancel, role: rec.AttendanceRole(),
-		hub: slices.Clone(h.Segments), wake: make(chan struct{}), shown: t.Problem, fallback: t.Fallback}
+	now := time.Now()
+	r := &hubRun{s: s, id: id, e: store.writers, quit: make(chan struct{}), ctx: ctx, end: cancel, role: rec.AttendanceRole(),
+		hub: slices.Clone(h.Segments), wake: make(chan struct{}), shown: t.Problem, fallback: t.Fallback,
+		bot: isBotRecording(rec), createdAt: now, speechAt: now}
 	if t.Timeline != nil {
 		r.timeline.Merge(*t.Timeline)
 	}
@@ -241,15 +262,25 @@ func newHubRun(s *Recordings, e *kb.Engine, id string) *hubRun {
 			r.filledTo = max(r.filledTo, sg.End)
 		}
 	}
-	if segs, err := writersOf(e).RecordOf(id); err == nil {
+	if segs, err := store.writers.RecordOf(id); err == nil {
 		for _, sg := range segs {
 			if sg.Source == recordingwire.SourceDevice {
 				r.device = append(r.device, sg)
 				r.deviceTo = max(r.deviceTo, sg.End)
+				if !sg.Echo && strings.TrimSpace(sg.Text) != "" {
+					r.deviceSpeechTo = max(r.deviceSpeechTo, sg.End)
+					r.deviceSpeechCount++
+					r.deviceSpeechChars += len(sg.Text)
+				}
 			}
 		}
 	}
 	return r
+}
+
+// isBotRecording reports whether rec is captured server-side by a meeting bot (such as the Feishu/Lark bot).
+func isBotRecording(rec recordingwire.Recording) bool {
+	return rec.Device == recordingwire.DeviceLark || (rec.Conv != nil && rec.Conv.Capture != nil && rec.Conv.Capture.Kind != "")
 }
 
 // loop is the run's clock: spans open too long, the hub's transcript, idle jobs, the fallback.
@@ -353,7 +384,7 @@ func (r *hubRun) begin(p audioPeer, t *recordingwire.Timeline, from float64, gap
 	if r.phone != p || r.stopped {
 		return
 	}
-	l, _, _ := writersOf(r.e).LiveRead(r.id)
+	l, _, _ := r.e.LiveRead(r.id)
 	p.send(map[string]any{"type": "ready", "from": from, "gaps": gaps, "next": len(l.Segments)})
 	r.phoneReady = true
 	r.started, r.downSince, r.ended = true, time.Time{}, false
@@ -369,19 +400,26 @@ func (r *hubRun) begin(p audioPeer, t *recordingwire.Timeline, from float64, gap
 // detach: socket p is over; ended says the phone sent end (else it is down from now).
 func (r *hubRun) detach(p audioPeer, ended bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.phone != p {
+		r.mu.Unlock()
 		return
 	}
 	wasReady := r.phoneReady
-	r.phone, r.phoneReady = nil, false
+	wasSpeak := r.canSpeak || r.speakWhy != ""
+	r.phone, r.phoneReady, r.canSpeak, r.speakWhy = nil, false, false, ""
 	r.clearInterimLocked()
 	if ended {
 		r.ended = true
-		return
-	}
-	if wasReady || r.downSince.IsZero() {
+	} else if wasReady || r.downSince.IsZero() {
 		r.downSince = time.Now() // a socket that never started leaves the time it is down from as it was
+	}
+	r.mu.Unlock()
+	if wasSpeak {
+		r.s.event(context.WithoutCancel(r.s.runCtx()), map[string]any{
+			"type":         "meeting_live",
+			"recording_id": r.id,
+			"changed":      []string{recordingwire.PartRoom},
+		})
 	}
 }
 
@@ -391,6 +429,67 @@ func (r *hubRun) socketOpen() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.phone != nil && !r.ended || r.finishing
+}
+
+func (r *hubRun) setCanSpeak(p audioPeer, canSpeak bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.phone != p || r.stopped || r.ended || r.canSpeak == canSpeak {
+		return false
+	}
+	r.canSpeak = canSpeak
+	return true
+}
+
+// setSpeakUnavailable keeps why socket p's source cannot speak; whether the live view's room part changed. A source
+// refused the meeting's live audio (recordingwire.SpeakRealtimeRefused) sends none, so the fallback starts at once:
+// its uploaded text (a meeting bot's captions) fills the live log rather than nothing for the whole meeting.
+func (r *hubRun) setSpeakUnavailable(p audioPeer, why recordingwire.SpeakUnavailable) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.phone != p || r.stopped || r.ended || r.speakWhy == why {
+		return false
+	}
+	r.speakWhy = why
+	r.fallbackCheckLocked(time.Now())
+	return true
+}
+
+// speakState is whether the source of the meeting's open feed can speak now and, when it cannot, why ("" when it says
+// nothing); neither while no feed is open.
+func (r *hubRun) speakState() (canSpeak bool, why recordingwire.SpeakUnavailable) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.ended || r.phone == nil {
+		return false, ""
+	}
+	if r.canSpeak {
+		return true, ""
+	}
+	return false, r.speakWhy
+}
+
+// speakReason is why the source of the meeting's open feed cannot speak, when it says ("" while it can speak or says
+// nothing), and whether a feed is open at all to say it (roomRole).
+func (r *hubRun) speakReason() (why recordingwire.SpeakUnavailable, open bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.ended || r.phone == nil {
+		return "", false
+	}
+	if r.canSpeak {
+		return "", true
+	}
+	return r.speakWhy, true
+}
+
+func (r *hubRun) notifyAttendance(attendance string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.ended || r.phone == nil {
+		return
+	}
+	r.phone.send(map[string]any{"type": "attendance", "attendance": attendance})
 }
 
 // audio is audio the phone's socket stored, from recording second at: what lies past the live edge goes to the live
@@ -451,6 +550,9 @@ func (r *hubRun) speaking(p audioPeer, on bool, at float64, text string) {
 	}
 	if r.openFrom == nil {
 		return // a span the socket never saw open: the uploads' timeline has it
+	}
+	if t := recordingwire.SpokenText(text); t != "" {
+		r.openText = t
 	}
 	from := *r.openFrom
 	r.closeSpanLocked(from, max(at, from))
@@ -540,7 +642,7 @@ func (r *hubRun) mergeTimelineLocked(t recordingwire.Timeline) {
 	if !r.timeline.Merge(t) {
 		return
 	}
-	if _, err := writersOf(r.e).TranscriptionUpdate(r.id, func(m *recordingwire.MeetingTranscription, _ recordingwire.Recording) error {
+	if _, err := r.e.TranscriptionUpdate(r.id, func(m *recordingwire.MeetingTranscription, _ recordingwire.Recording) error {
 		var tl recordingwire.Timeline
 		if m.Timeline != nil {
 			tl = *m.Timeline
@@ -590,6 +692,8 @@ func (r *hubRun) acceptLocked(s hubSentence, echo bool) {
 	r.lastHubEnd = max(r.lastHubEnd, s.End)
 	if !echo {
 		r.speechTo = max(r.speechTo, s.End)
+		r.speechAt = time.Now()
+		r.speechSeq++
 	}
 	if r.upstream != "" || r.fatal {
 		r.upstream, r.fatal = "", false
@@ -605,7 +709,7 @@ func (r *hubRun) acceptLocked(s hubSentence, echo bool) {
 	if recordingwire.CoveredShare(s.Start, s.End, r.filled) > 0.5 {
 		return // the phone's text said it already
 	}
-	n, err := writersOf(r.e).LiveAppendHub(r.id, []recordingwire.LiveSegment{{Start: s.Start, End: s.End, Text: text}})
+	n, err := r.e.LiveAppendHub(r.id, []recordingwire.LiveSegment{{Start: s.Start, End: s.End, Text: text}})
 	if err != nil {
 		if !errors.Is(err, recordingwire.ErrLiveFull) {
 			r.s.logf("recording %s: live line: %v", r.id, err)
@@ -627,6 +731,8 @@ func (r *hubRun) interimLocked(start float64, text string) {
 	now := time.Now()
 	if strings.TrimSpace(text) != "" { // a caption is speech heard, up to the live edge
 		r.speechTo = max(r.speechTo, float64(r.edge)/recordingwire.AudioRate)
+		r.speechAt = now
+		r.speechSeq++
 	}
 	r.interim = &liveInterim{Start: start, Text: text, At: now}
 	r.interimRev = max(now.UnixMilli(), r.interimRev+1)
@@ -653,7 +759,7 @@ func (r *hubRun) putHubLocked() {
 	}
 	r.hubPutAt = time.Now()
 	timing := cmp.Or(r.timing, recordingwire.TimingSpread)
-	if _, err := writersOf(r.e).HubTranscriptPutWithTiming(r.id, recordingwire.HubPassLive, timing, r.hub); err != nil {
+	if _, err := r.e.HubTranscriptPutWithTiming(r.id, recordingwire.HubPassLive, timing, r.hub); err != nil {
 		switch {
 		case errors.Is(err, kbwire.ErrReadOnly):
 			return // kept until it can be written
@@ -699,7 +805,7 @@ func (r *hubRun) tellProblemLocked() {
 		code = p
 	}
 	r.phoneSendLocked(map[string]any{"type": "problem", "code": code})
-	if _, err := writersOf(r.e).TranscriptionUpdate(r.id, func(t *recordingwire.MeetingTranscription, _ recordingwire.Recording) error {
+	if _, err := r.e.TranscriptionUpdate(r.id, func(t *recordingwire.MeetingTranscription, _ recordingwire.Recording) error {
 		t.Problem = p
 		return nil
 	}); err != nil && !errors.Is(err, kbwire.ErrNotFound) && !errors.Is(err, recordingwire.ErrRecordingDeleted) {
@@ -760,9 +866,9 @@ func (s *Recordings) hubStop(id, code string) {
 	}
 }
 
-// hubSweep ends the runs of recordings deleted, trimmed or past their live pass, and the final passes of recordings
+// HubSweep ends the runs of recordings deleted, trimmed or past their live pass, and the final passes of recordings
 // deleted or trimmed (each retention pass, each final round).
-func (s *Recordings) hubSweep(e *kb.Engine) {
+func (s *Recordings) HubSweep(store recordingwire.RecordingLookup) {
 	s.hubTr.mu.Lock()
 	runs := make([]*hubRun, 0, len(s.hubTr.by))
 	for _, r := range s.hubTr.by {
@@ -776,12 +882,12 @@ func (s *Recordings) hubSweep(e *kb.Engine) {
 	}
 	s.hubTr.mu.Unlock()
 	for _, id := range passes {
-		if _, rec, err := writersOf(e).MeetingRead(id); errors.Is(err, recordingwire.ErrRecordingDeleted) || errors.Is(err, kbwire.ErrNotFound) || err == nil && rec.Trimmed() {
+		if rec, err := writers.LookupRecording(store, id); errors.Is(err, recordingwire.ErrRecordingDeleted) || errors.Is(err, kbwire.ErrNotFound) || err == nil && rec.Trimmed() {
 			s.finalCancel(id)
 		}
 	}
 	for _, r := range runs {
-		_, rec, err := writersOf(e).MeetingRead(r.id)
+		rec, err := writers.LookupRecording(store, r.id)
 		switch {
 		case errors.Is(err, recordingwire.ErrRecordingDeleted), errors.Is(err, kbwire.ErrNotFound):
 			r.stop(codeRecordingDeleted)
@@ -865,16 +971,20 @@ func (s *Recordings) hubFlush(ctx context.Context, id string, at float64) bool {
 	}
 }
 
+type liveReader interface {
+	LiveRead(string) (recordingwire.Live, recordingwire.Recording, error)
+}
+
 // awaitHeard is recording id's live log for heard ask a: in device mode once it holds a.LiveNext positions
 // (awaitLive); in hub mode, whatever live_next says, once the hub's sentences up to a.At are in (hubFlush), or in the
 // fallback once an upload's segments reach it, waiting at most askLiveWait either way.
-func (s *Recordings) awaitHeard(ctx context.Context, e *kb.Engine, id string, a recordingwire.LiveAsk) (recordingwire.Live, error) {
-	l, rec, err := writersOf(e).LiveRead(id)
+func (s *Recordings) awaitHeard(ctx context.Context, reader liveReader, id string, a recordingwire.LiveAsk) (recordingwire.Live, error) {
+	l, rec, err := reader.LiveRead(id)
 	if err != nil {
 		return l, err
 	}
 	if !rec.HubTranscribed() || a.At == nil {
-		return awaitLive(ctx, s.tm(), e, id, a.LiveNext)
+		return awaitLive(ctx, s.tm(), reader, id, a.LiveNext)
 	}
 	if r := s.hubRunOf(id); r != nil {
 		wctx, cancel := context.WithTimeout(ctx, s.tm().askLiveWait)
@@ -888,7 +998,7 @@ func (s *Recordings) awaitHeard(ctx context.Context, e *kb.Engine, id string, a 
 	if err := ctx.Err(); err != nil {
 		return l, err
 	}
-	l, _, err = writersOf(e).LiveRead(id)
+	l, _, err = reader.LiveRead(id)
 	return l, err
 }
 

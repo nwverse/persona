@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -87,8 +88,14 @@ func taskTerminalProcess(ctx context.Context, route herdrRoute) (int, string) {
 // resumes and launcher switches while the node checks and closes the pane.
 func (n *Node) closeTaskTerminal(ctx context.Context, target devicewire.TaskTerminal, authorize func() bool) string {
 	const skipped = devicewire.TaskTerminalSkipped
+	if agentTerminalGrace() <= 0 {
+		return skipped
+	}
 	id := target.SessionID
 	if !validID(id) || !validID(target.Token) || target.PID <= 0 || target.Process == "" {
+		return skipped
+	}
+	if host.ParsePane(target.PaneID).Kind == host.Herdr && !n.terminalReclaimAllowed(ctx, id, agentTerminalGrace()) {
 		return skipped
 	}
 	release, ok := n.recovery.tryLock(id)
@@ -117,6 +124,10 @@ func (n *Node) closeTaskTerminal(ctx context.Context, target devicewire.TaskTerm
 	}
 	pid, process := taskTerminalProcess(ctx, route)
 	if pid != target.PID || process != target.Process || !taskTerminalProcessesIdle(ctx, pid) {
+		return skipped
+	}
+	tail, err := route.c.PaneRead(ctx, route.id, "recent", 24)
+	if err != nil || n.writeFinishedTerminalTail(id, target.PaneID, tail) != nil {
 		return skipped
 	}
 	attempted, err := route.c.PaneCloseIf(ctx, route.id, func() bool {
@@ -210,7 +221,7 @@ func (n *Node) taskTerminalAtRest(ctx context.Context, target devicewire.TaskTer
 		return err == nil && v.View == screen.CodexComposer && v.Draft == "" && len(v.Queued) == 0
 	}
 	text, err := n.dialogScreen(ctx, pane)
-	if err != nil || screen.DialogHead(text) != "" || offersSendNow(text) || n.allowDialog(id) != "" {
+	if err != nil || screen.DialogHead(text) != "" || nodekit.OffersSendNow(text) || n.allowDialog(id) != "" {
 		return false
 	}
 	// Claude's grey suggestion is no draft: on a plain screen (Orca) text in the box is probed (#19352), and a draft, or

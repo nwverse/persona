@@ -146,10 +146,10 @@ func TestAgyStartRoutesHerdrAndCompanion(t *testing.T) {
 			var companion *fakeRuntime
 			if tc.companion {
 				n.logger = log.New(io.Discard, "", 0)
-				n.runtimeSock = filepath.Join(filepath.Dir(f.sock), "runtime.sock")
+				path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
 				ctx, cancel := context.WithCancel(t.Context())
 				t.Cleanup(cancel)
-				if _, err := n.listenRuntimeSocket(ctx); err != nil {
+				if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
 					t.Fatal(err)
 				}
 				hello := assistantRuntimeHello()
@@ -264,10 +264,10 @@ func TestAgyCompanionHostAwayIsRefused(t *testing.T) {
 	}
 
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimeSock = filepath.Join(filepath.Dir(f.sock), "runtime.sock")
+	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	if _, err := n.listenRuntimeSocket(ctx); err != nil {
+	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
 		t.Fatal(err)
 	}
 	hello := assistantRuntimeHello()
@@ -296,6 +296,7 @@ func TestAgyCompanionHostAwayIsRefused(t *testing.T) {
 }
 
 func TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion(t *testing.T) {
+	skipPOSIXOnWindows(t, "shell launchers: scripts on PATH found by #! and the executable bit")
 	n, f, home := herdrNode(t)
 	fakeAgyModels(t, home)
 	wrapper := filepath.Join(home, "bin", "agy-wrapper")
@@ -309,10 +310,10 @@ func TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion(t *testing.T) {
 		t.Fatal("the wrapper was not discovered as a shell launcher")
 	}
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimeSock = filepath.Join(filepath.Dir(f.sock), "runtime.sock")
+	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	if _, err := n.listenRuntimeSocket(ctx); err != nil {
+	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
 		t.Fatal(err)
 	}
 	hello := assistantRuntimeHello()
@@ -368,6 +369,72 @@ func TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion(t *testing.T) {
 	}
 }
 
+// A second Antigravity companion (an external companion.mjs with a runtime id and launcher of its own, a second agy
+// account) runs terminal-less agy sessions too: a start naming host agy with its launcher goes to it while the built-in
+// companion is connected, not launcher_incompatible (#32589). A runtime running agy that is no companion (Antigravity
+// Desktop declares no companion_source) is still refused there, and the built-in companion takes no foreign start.
+func TestAgyCompanionHostTakesExternalCompanionLauncher(t *testing.T) {
+	n, f, home := herdrNode(t)
+	fakeAgyModels(t, home)
+	n.logger = log.New(io.Discard, "", 0)
+	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
+		t.Fatal(err)
+	}
+	dial := func(runtime, launcher, source, session string) *fakeRuntime {
+		hello := assistantRuntimeHello()
+		hello["runtime"], hello["agent"], hello["launcher"] = runtime, agyAgent, launcher
+		hello["launchers"] = []map[string]any{{"name": launcher, "agent": agyAgent}}
+		if source != "" {
+			hello["companion_source"] = source
+		}
+		rt := dialRuntime(t, n, hello)
+		rt.mu.Lock()
+		rt.answer = func(method string, _ json.RawMessage) (any, error) {
+			if method == "session.start" {
+				return map[string]any{"session": proto.Session{SessionID: session, Cwd: home, Status: proto.StatusIdle}}, nil
+			}
+			return map[string]any{"ok": true}, nil
+		}
+		rt.mu.Unlock()
+		return rt
+	}
+	builtin := dial(agyAgent, agyAgent, "builtin", "agy-builtin-session")
+	external := dial("agy-c", "agy-c", "external", "agy-c-session")
+	desktop := dial("agy-desktop", "agy-desktop", "", "agy-desktop-session")
+	if !n.agyRuntimeConnected() {
+		t.Fatal("the built-in companion is not connected")
+	}
+	start := func(launcher string) (json.RawMessage, error) {
+		return nodeCall(t, n, "session.start", map[string]any{"cwd": home, "launcher": launcher, "host": proto.HostAgy, "workspace_id": "w1"})
+	}
+	if res, err := start("agy-c"); err != nil || !strings.Contains(string(res), "agy-c-session") {
+		t.Fatalf("host agy with the external companion's launcher = %s, %v", res, err)
+	}
+	if starts := external.got("session.start"); len(starts) != 1 {
+		t.Fatalf("external companion starts = %s", starts)
+	}
+	if res, err := start(agyAgent); err != nil || !strings.Contains(string(res), "agy-builtin-session") {
+		t.Fatalf("host agy with the built-in launcher = %s, %v", res, err)
+	}
+	_, err := start("agy-desktop")
+	code, data := refusalOf(t, err)
+	if code != proto.CodeLauncherIncompatible || data["reason"] != "agy_companion_launcher_unsupported" || data["delivered"] != deliveredNone {
+		t.Fatalf("host agy with a non-companion runtime's launcher: %v, data %v", err, data)
+	}
+	if starts := desktop.got("session.start"); len(starts) != 0 {
+		t.Fatalf("a non-companion runtime took a host agy start: %s", starts)
+	}
+	if starts := builtin.got("session.start"); len(starts) != 1 {
+		t.Fatalf("built-in companion starts = %s, want only its own launcher's", starts)
+	}
+	if len(f.trace("tab.create")) != 0 || len(f.trace("pane.send_input")) != 0 {
+		t.Fatal("a host agy start reached the terminal")
+	}
+}
+
 func TestAgyStartResolvesSuffixedModelEffort(t *testing.T) {
 	n, _, home := herdrNode(t)
 	catalog, _ := fakeAgyModels(t, home)
@@ -401,10 +468,10 @@ func TestAgyCompanionPlanStartNeedsReadonly(t *testing.T) {
 		t.Run(map[bool]string{true: "readonly", false: "unverified"}[readonly], func(t *testing.T) {
 			n, f, home := herdrNode(t)
 			n.logger = log.New(io.Discard, "", 0)
-			n.runtimeSock = filepath.Join(filepath.Dir(f.sock), "runtime.sock")
+			path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
 			ctx, cancel := context.WithCancel(t.Context())
 			t.Cleanup(cancel)
-			if _, err := n.listenRuntimeSocket(ctx); err != nil {
+			if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
 				t.Fatal(err)
 			}
 			hello := assistantRuntimeHello()
@@ -440,10 +507,10 @@ func TestAgyCompanionPlanStartNeedsReadonly(t *testing.T) {
 func TestAgyCompanionBypassStartReachesCompanion(t *testing.T) {
 	n, f, home := herdrNode(t)
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimeSock = filepath.Join(filepath.Dir(f.sock), "runtime.sock")
+	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	if _, err := n.listenRuntimeSocket(ctx); err != nil {
+	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
 		t.Fatal(err)
 	}
 	hello := assistantRuntimeHello()
@@ -514,10 +581,10 @@ func TestAgyRuntimeSessionSendForwardsModelOverride(t *testing.T) {
 func TestAgyRuntimeSessionSendForwardsMode(t *testing.T) {
 	n, f, home := herdrNode(t)
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimeSock = filepath.Join(filepath.Dir(f.sock), "runtime.sock")
+	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	if _, err := n.listenRuntimeSocket(ctx); err != nil {
+	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
 		t.Fatal(err)
 	}
 	hello := assistantRuntimeHello()
@@ -668,7 +735,14 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 	hello := assistantRuntimeHello()
 	hello["runtime"], hello["agent"], hello["launcher"] = "agy", "agy", "agy"
 	hello["caps"].(map[string]any)["models"] = true
-	hello["launchers"] = []map[string]any{{"name": "agy", "agent": "agy", "models": []map[string]any{{"id": "fallback-model"}}}}
+	wantModes := proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan)
+	hello["launchers"] = []map[string]any{{
+		"name":             "agy",
+		"agent":            "agy",
+		"model":            "companion-default-model",
+		"permission_modes": wantModes,
+		"models":           []map[string]any{{"id": "fallback-model"}},
+	}}
 	host := dialRuntime(t, n, hello)
 	var modelsCalls []map[string]any
 	host.answer = func(method string, raw json.RawMessage) (any, error) {
@@ -678,6 +752,18 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 			_ = json.Unmarshal(raw, &p)
 			modelsCalls = append(modelsCalls, p)
 			return map[string]any{"agent": "agy", "models": []map[string]any{{"id": "acct-model"}}}, nil
+		case "session.check_resume":
+			var p struct {
+				Channel agyChannelSpec `json:"channel"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			switch p.Channel.Env["AGY_ACCOUNT"] {
+			case "b":
+				return map[string]string{"loaded_session": "agy-wrapper-test"}, nil
+			case "a":
+				return nil, errors.New("session not found")
+			}
+			return map[string]bool{"ok": true}, nil
 		case "session.start":
 			return map[string]any{"session": map[string]any{"session_id": "agy-wrapper-test", "cwd": n.home, "status": "idle"}}, nil
 		default:
@@ -699,6 +785,18 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 		if !got[name].Assistant {
 			t.Fatalf("%s: Assistant = false, want true (%+v)", name, got[name])
 		}
+		if got[name].SupervisionPolicy {
+			t.Fatalf("%s: SupervisionPolicy = true without companion capability, want false (%+v)", name, got[name])
+		}
+		if got[name].PermissionModes != wantModes {
+			t.Fatalf("%s: PermissionModes = %v, want %v (%+v)", name, got[name].PermissionModes, wantModes, got[name])
+		}
+		if got[name].Model != "" {
+			t.Fatalf("%s: Model = %q, want empty (companion default model must not look like a fixed wrapper flag)", name, got[name].Model)
+		}
+		if got[name].BuiltinCompanion {
+			t.Fatalf("%s: BuiltinCompanion = true, want false (%+v)", name, got[name])
+		}
 		if n.assistantRuntime(name) == nil {
 			t.Fatalf("%s: assistantRuntime = nil, want connected agy companion", name)
 		}
@@ -708,14 +806,48 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 	}
 
 	companion := n.assistantRuntime("agy-acct-a")
+	// When the local agy companion advertises supervision_policy, eligible discovered wrappers inherit it
+	// (matching assistant.segment.check) without taking BuiltinCompanion, while ineligible wrappers stay closed.
+	companion.mu.Lock()
+	companion.hello.Caps.SupervisionPolicy = true
+	companion.mu.Unlock()
+	raw, err = nodeCall(t, n, "launchers.list", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed.Launchers = nil
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatal(err)
+	}
+	got = byName(listed.Launchers)
+	for _, name := range []string{"agy-acct-a", "agy-acct-b", "agy-gemini"} {
+		if !got[name].SupervisionPolicy || !proto.LauncherSupervisionPolicy(got[name]) {
+			t.Fatalf("%s: expected SupervisionPolicy=true and proto.LauncherSupervisionPolicy=true (%+v)", name, got[name])
+		}
+		if got[name].BuiltinCompanion {
+			t.Fatalf("%s: BuiltinCompanion = true, want false (%+v)", name, got[name])
+		}
+	}
+	segRaw, err := nodeCall(t, n, "assistant.segment.check", map[string]any{"launcher": "agy-acct-a"})
+	if err != nil {
+		t.Fatalf("assistant.segment.check(agy-acct-a): %v", err)
+	}
+	var segCheck struct {
+		Registered        bool `json:"registered"`
+		SupervisionPolicy bool `json:"supervision_policy"`
+	}
+	if err := json.Unmarshal(segRaw, &segCheck); err != nil || !segCheck.Registered || !segCheck.SupervisionPolicy {
+		t.Fatalf("assistant.segment.check(agy-acct-a) = %s, err=%v", segRaw, err)
+	}
+
 	if channel, err := n.agyChannelForRuntime(t.Context(), nil, "agy-acct-a"); err != nil || channel != nil {
 		t.Fatal("account settings escaped the selected companion")
 	}
 
 	// Fail-closed wrappers must stay terminal-only.
 	for _, name := range []string{"agy-remote", "agy-settings", "agy-dynamic", "agy-pinned", "agy-profile", "agy-config", "agy-tilde", "agy-setup"} {
-		if got[name].Assistant {
-			t.Fatalf("%s: Assistant = true, want false (%+v)", name, got[name])
+		if got[name].Assistant || got[name].SupervisionPolicy || got[name].PermissionModes != 0 {
+			t.Fatalf("%s: Assistant/SupervisionPolicy/PermissionModes = (%v/%v/%v), want (false/false/0) (%+v)", name, got[name].Assistant, got[name].SupervisionPolicy, got[name].PermissionModes, got[name])
 		}
 		if n.assistantRuntime(name) != nil {
 			t.Fatalf("%s: assistantRuntime != nil, want nil", name)
@@ -772,6 +904,34 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 	startChEnv, _ := startCh["env"].(map[string]any)
 	if start["assistant"] != true || startCh["id"] != "agy-acct-a" || startCh["auth_mode"] != "oauth" || startChEnv["AGY_ACCOUNT"] != "a" {
 		t.Fatalf("session.start params = %+v", start)
+	}
+
+	const sid = "agy-wrapper-test"
+	for _, tc := range []struct {
+		launcher string
+		want     bool
+	}{{"agy-acct-b", true}, {"agy-acct-a", false}, {"agy", false}} {
+		raw, err := nodeCall(t, n, "assistant.segment.check", map[string]any{"launcher": tc.launcher, "resume_session": sid})
+		var reply struct {
+			Resume string `json:"resume_session"`
+		}
+		if err != nil || json.Unmarshal(raw, &reply) != nil || (reply.Resume == sid) != tc.want {
+			t.Fatalf("check %s: %s, %v", tc.launcher, raw, err)
+		}
+	}
+	if len(host.got("session.check_resume")) != 3 || len(host.got("session.send")) != 1 {
+		t.Fatal("resume checks must only load the target")
+	}
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{"session_id": sid, "launcher": "agy-acct-b", "text": "continue"}); err != nil {
+		t.Fatal(err)
+	}
+	sends := host.got("session.send")
+	var resumed struct {
+		Session string         `json:"session_id"`
+		Channel agyChannelSpec `json:"channel"`
+	}
+	if len(host.got("session.start")) != 1 || len(sends) != 2 || json.Unmarshal(sends[1], &resumed) != nil || resumed.Session != sid || resumed.Channel.Env["AGY_ACCOUNT"] != "b" {
+		t.Fatal("resume must send the original session to account B without starting another session")
 	}
 
 	companion.mu.Lock()

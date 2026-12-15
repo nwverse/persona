@@ -5,6 +5,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -18,15 +19,18 @@ import (
 // appended since: blocks fall at the same offsets as in a cold scan, so the result is the same as one.
 
 const (
-	scanBlock       = 4 << 20
-	scanCacheFiles  = 32
-	scanCacheIdle   = 10 * time.Minute
-	scanCheckWindow = 64 << 10
-	scanSample      = 4 << 10
+	scanBlock             = 4 << 20
+	scanCacheFiles        = 32
+	scanCacheIdle         = 10 * time.Minute
+	scanCheckWindow       = 64 << 10
+	scanSample            = 4 << 10
+	scanNotifLookahead    = 300
+	scanHandbackLookahead = 200
 )
 
-// scanKeep is how far past its block a block reads, so a marker split across two blocks is found.
-var scanKeep = int64(max(len(seedNotification), len(seedStdout), len(seedHandback)) - 1)
+// scanKeep is how far past its block a block reads so split markers and their trailing task IDs
+// (<task-id>...</task-id> or "senderTaskId":"...") stay intact across block boundaries.
+var scanKeep = int64(max(scanNotifLookahead-1, len(seedHandback)+scanHandbackLookahead-1, len(seedStdout)-1))
 
 // scanRead counts the bytes scans read (tests).
 var scanRead atomic.Int64
@@ -37,6 +41,7 @@ type scanHit struct {
 	bash       bool
 	ultracode  bool
 	background bool
+	plan       bool // a plan tool's call (window.plan)
 }
 
 // scanState is a scan's raw findings up to some block: the line starts (the last one is where the line after the last
@@ -111,7 +116,7 @@ func scanResume(size int64) int64 {
 }
 
 // scanLinesCached is scanLines for the file at path (stat'ed as st), from what an earlier scan of it kept.
-func scanLinesCached(path string, fh *os.File, st os.FileInfo) (starts []int64, notif []notifSeed, bash, ultracode, background []int, first []byte, lastNL int64, err error) {
+func scanLinesCached(path string, fh *os.File, st os.FileInfo) (starts []int64, notif []notifSeed, bash, ultracode, background, plan []int, first []byte, lastNL int64, err error) {
 	size, ino := st.Size(), inode(st)
 	e := scanEntryFor(path, time.Now())
 	e.mu.Lock()
@@ -122,14 +127,17 @@ func scanLinesCached(path string, fh *os.File, st os.FileInfo) (starts []int64, 
 		s = idx.state.clone()
 		from = idx.resume
 	}
-	if err := scanBlocks(fh, &s, from, size); err != nil {
+	scanned, err := scanBlocksRange(fh, &s, from, size)
+	if err != nil {
 		e.idx = nil
-		return nil, nil, nil, nil, nil, nil, 0, err
+		return nil, nil, nil, nil, nil, nil, nil, 0, err
 	}
 	e.idx = nil
-	if resume := scanResume(size); s.firstDone && int64(len(s.first)) < resume {
-		if check, ok := checksumAt(fh, resume); ok {
-			e.idx = &scanIndex{ino: ino, size: size, mtime: st.ModTime(), resume: resume, check: check, state: s.upTo(resume)}
+	if scanned == size {
+		if resume := scanResume(size); s.firstDone && int64(len(s.first)) < resume {
+			if check, ok := checksumAt(fh, resume); ok {
+				e.idx = &scanIndex{ino: ino, size: size, mtime: st.ModTime(), resume: resume, check: check, state: s.upTo(resume)}
+			}
 		}
 	}
 	return scanFinish(fh, s)
@@ -157,7 +165,8 @@ func checksumAt(fh *os.File, off int64) (uint32, bool) {
 	sample := func(end, n int64) bool {
 		from := max(end-n, 0)
 		b := buf[:end-from]
-		if _, err := fh.ReadAt(b, from); err != nil && err != io.EOF {
+		got, err := fh.ReadAt(b, from)
+		if (err != nil && err != io.EOF) || got != len(b) {
 			return false
 		}
 		h.Write(b)
@@ -189,19 +198,31 @@ func (s scanState) upTo(off int64) scanState {
 
 // scanBlocks scans the blocks from offset from (a block boundary; 0 with an empty state) to size into s.
 func scanBlocks(fh *os.File, s *scanState, from, size int64) error {
+	_, err := scanBlocksRange(fh, s, from, size)
+	return err
+}
+
+func scanBlocksRange(fh *os.File, s *scanState, from, size int64) (int64, error) {
 	buf := make([]byte, scanBlock+scanKeep)
 	if len(s.starts) == 0 {
 		s.starts = append(s.starts, 0)
 	}
 	claude := s.firstDone && !isCodexLine(s.first) // the first line is read and is no Codex rollout's
+	scanned := from
 	for off := from; off < size; off += scanBlock {
 		n := min(scanBlock+scanKeep, size-off)
-		if _, err := fh.ReadAt(buf[:n], off); err != nil && err != io.EOF {
-			return err
+		got, err := fh.ReadAt(buf[:n], off)
+		if err != nil && err != io.EOF {
+			return scanned, err
 		}
-		scanRead.Add(n)
-		data := buf[:n]
-		own := min(int64(scanBlock), n) // bytes this block owns; the rest is the next block's start, read for markers
+		if got == 0 {
+			break
+		}
+		actual := int64(got)
+		scanRead.Add(actual)
+		data := buf[:actual]
+		own := min(int64(scanBlock), actual) // bytes this block owns; the rest is the next block's start, read for markers
+		scanned = off + own
 		if !s.firstDone {
 			if j := bytes.IndexByte(data[:own], '\n'); j >= 0 {
 				s.first, s.firstDone = append(s.first, data[:j]...), true
@@ -225,12 +246,12 @@ func scanBlocks(fh *os.File, s *scanState, from, size int64) error {
 					background: bytes.Equal(m, seedBackgrounded)}
 				// A backgrounded command's id, and whether the line is one, are read with the line (codexPendingAt).
 				if bytes.Equal(m, seedHandback) {
-					near := data[i+j+len(m) : min(len(data), i+j+len(m)+200)]
+					near := data[i+j+len(m) : min(len(data), i+j+len(m)+scanHandbackLookahead)]
 					if z := bytes.IndexByte(near, '"'); z > 0 {
 						h.id = string(near[:z])
 					}
 				} else if !h.bash && !h.ultracode && !h.background { // the task id follows the marker: "<task-notification>\n<task-id>…</task-id>"
-					near := data[i+j : min(len(data), i+j+300)]
+					near := data[i+j : min(len(data), i+j+scanNotifLookahead)]
 					if a := bytes.Index(near, []byte("<task-id>")); a >= 0 {
 						if z := bytes.Index(near[a:], []byte("</task-id>")); z > 0 {
 							h.id = string(near[a+len("<task-id>") : a+z])
@@ -239,6 +260,25 @@ func scanBlocks(fh *os.File, s *scanState, from, size int64) error {
 				}
 				hits = append(hits, h)
 				i += j + 1
+			}
+		}
+		if claude { // a Codex rollout's plan is not Meta.trackPlan's (codex_plan.go)
+			for _, m := range seedPlanMarkers {
+				for i := 0; ; {
+					j := bytes.Index(data[i:], m)
+					if j < 0 || int64(i+j) >= own {
+						break
+					}
+					at := i + j
+					i = at + 1
+					if m[0] != '_' && at > 0 && data[at-1] != '"' {
+						continue // a tool's name is quoted: this is a word in some text
+					}
+					if bytes.Equal(m, seedTaskTool) && !slices.ContainsFunc(seedTaskTools, func(rest []byte) bool { return bytes.HasPrefix(data[at+len(m):], rest) }) {
+						continue // another name starting with "Task"
+					}
+					hits = append(hits, scanHit{off: off + int64(at), plan: true})
+				}
 			}
 		}
 		sort.SliceStable(hits, func(i, j int) bool { return hits[i].off < hits[j].off })
@@ -251,12 +291,15 @@ func scanBlocks(fh *os.File, s *scanState, from, size int64) error {
 			i += int64(j) + 1
 			s.starts = append(s.starts, off+i)
 		}
+		if actual <= int64(scanBlock) && (err == io.EOF || actual < n) {
+			break
+		}
 	}
-	return nil
+	return scanned, nil
 }
 
 // scanFinish turns a scan's findings into scanLines' results. starts and the line lists are the caller's own.
-func scanFinish(fh *os.File, s scanState) (starts []int64, notif []notifSeed, bash, ultracode, background []int, first []byte, lastNL int64, err error) {
+func scanFinish(fh *os.File, s scanState) (starts []int64, notif []notifSeed, bash, ultracode, background, plan []int, first []byte, lastNL int64, err error) {
 	lastNL = s.starts[len(s.starts)-1]
 	starts = s.starts[:len(s.starts)-1] // the last entry is where the line still being written (or nothing) starts
 	for _, h := range s.hits {
@@ -264,7 +307,11 @@ func scanFinish(fh *os.File, s scanState) (starts []int64, notif []notifSeed, ba
 			break
 		}
 		line := sort.Search(len(starts), func(i int) bool { return starts[i] > h.off }) // 1-based line holding h
-		if h.background {
+		if h.plan {
+			if len(plan) == 0 || plan[len(plan)-1] != line {
+				plan = append(plan, line)
+			}
+		} else if h.background {
 			if len(background) == 0 || background[len(background)-1] != line {
 				background = append(background, line)
 			}
@@ -291,5 +338,5 @@ func scanFinish(fh *os.File, s scanState) (starts []int64, notif []notifSeed, ba
 			notif = append(notif, notifSeed{line, h.id})
 		}
 	}
-	return starts, notif, bash, ultracode, background, s.first, lastNL, nil
+	return starts, notif, bash, ultracode, background, plan, s.first, lastNL, nil
 }

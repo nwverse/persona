@@ -1,6 +1,7 @@
 import { PhoneTextSizePreference, phoneTextSize } from '../platform/PhoneTextSizePreference';
 import { ClientModel } from '../models/ClientModel';
 import { DeviceLook } from '../models/DeviceLook';
+import { toastCenter } from '../models/ToastCenter';
 import { ProjectAgent } from '../models/ProjectCatalog';
 import { ResourceRow } from '../models/Wire';
 import { AgentDirectoryRowContent } from './AgentDirectoryRowContent';
@@ -18,7 +19,6 @@ import { tr } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 import { HAND_PREFERENCE_MODES, HandPreferenceMode } from '../core/HandPreference';
 import { nativeHandPreference, NativeHandPreference } from '../platform/NativeHandPreference';
-import { assistantProfilePathForManager, managerHeader, resolveSettingsV2Enabled } from '../core/LabsSettings';
 import { shouldShowSettingsCopyEntry } from '../core/SettingsCopy';
 import { SettingsCopySheet } from './SettingsCopySheet';
 
@@ -41,21 +41,17 @@ export struct PhoneAppearanceSettings {
     this.ownerScope = this.model.scope();
     this.ownerGeneration = this.model.connectionGeneration();
     this.model.loadNextSuggestions().catch(() => undefined);
-    void this.loadSettingsV2State();
   }
   @Monitor('model.profile', 'model.connected')
   nextSuggestionsOwnerChanged(): void {
     this.model.loadNextSuggestions().catch(() => undefined);
-    void this.loadSettingsV2State();
   }
-  aboutToDisappear(): void { this.owner = undefined; this.settingsV2Seq++; }
+  aboutToDisappear(): void { this.owner = undefined; }
   @Local textSize: PhoneTextSizePreference = phoneTextSize;
   @Local environment: NativeEnvironment = nativeEnvironment;
   @Local handPreference: NativeHandPreference = nativeHandPreference;
   @Local private pressedStyleKey: string = '';
-  @Local private settingsV2Enabled: boolean = false;
   @Local private settingsCopyOpen: boolean = false;
-  private settingsV2Seq: number = 0;
 
   private activeManagerId(): string {
     return (this.model.profile.manager || this.model.rosterDefaultId || '').trim();
@@ -70,42 +66,10 @@ export struct PhoneAppearanceSettings {
     return id || tr('persona');
   }
 
-  private async loadSettingsV2State(): Promise<void> {
-    const seq = ++this.settingsV2Seq;
-    const owner = this.model;
-    if (!owner.connected && !owner.demo) {
-      this.settingsV2Enabled = false;
-      return;
-    }
-    const generation = owner.connectionGeneration();
-    const scope = owner.scope();
-    const manager = this.activeManagerId();
-    try {
-      const assistant = await owner.repo().call(
-        assistantProfilePathForManager(manager),
-        'GET',
-        {},
-        '',
-        undefined,
-        false,
-        undefined,
-        false,
-        undefined,
-        managerHeader(manager)
-      );
-      if (seq !== this.settingsV2Seq || this.owner !== this.model || !owner.owns(generation, scope)) return;
-      this.settingsV2Enabled = resolveSettingsV2Enabled(assistant, false);
-    } catch (_) {
-      if (seq === this.settingsV2Seq && this.owner === this.model) {
-        this.settingsV2Enabled = false;
-      }
-    }
-  }
-
   private canShowSettingsCopy(): boolean {
-    if (!this.model.connected && !this.model.demo) return false;
+    if (!this.model.connected || this.model.demo) return false;
     const managerCount = this.model.listedManagers().filter((r: ResourceRow) => !r.isInstallingManager()).length;
-    return shouldShowSettingsCopyEntry(managerCount, this.settingsV2Enabled);
+    return shouldShowSettingsCopyEntry(managerCount);
   }
 
   @Builder settingsCopyRow() {
@@ -281,6 +245,15 @@ export struct PhoneAppearanceSettings {
         identity: 'settings.appearance.navigation_order',
         action: () => { if (this.active && this.route === 'appearance') this.onOpen('navigation_order'); }
       }).accessibilityRole(AccessibilityRoleType.BUTTON)
+      PhoneSettingsRow({
+        label: tr('phone_look_conversation_layout'),
+        elevated: true,
+        symbol: Symbols.spaces,
+        tint: Colors.teal,
+        identity: 'settings.appearance.conversation-layout',
+        action: () => { if (this.active && this.route === 'appearance') this.onOpen('phone_look_conversation_layout'); }
+      }).accessibilityRole(AccessibilityRoleType.BUTTON)
+      this.sidebarConversationTreeSwitch()
       this.chatSwitch(true)
       this.chatSwitch(false)
       this.hapticsSwitch()
@@ -288,6 +261,85 @@ export struct PhoneAppearanceSettings {
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
       .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
+  @Builder sidebarConversationTreeSwitch() {
+    Column({ space: Tokens.spaceS }) {
+      Row({ space: Tokens.spaceM }) {
+        Column({ space: Tokens.spaceXs }) {
+          Text(tr('phone_look_sidebar_conversation_tree'))
+            .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .fontColor(Colors.ink)
+          Text(tr('phone_look_sidebar_conversation_tree_hint'))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.environment.fontScale, this.environment.isCompactSlab))
+            .fontColor(Colors.secondary)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.look.sidebarConversationTreeEnabled })
+          .constraintSize({ minWidth: Tokens.controlTouch, minHeight: Tokens.controlTouch })
+          .selectedColor(Colors.positive).enabled(this.active && this.look.ready)
+          .accessibilityText(tr('phone_look_sidebar_conversation_tree'))
+          .accessibilityDescription(tr('phone_look_sidebar_conversation_tree_hint'))
+          .id('settings.appearance.sidebar_conversation_tree')
+          .onChange((on: boolean) => {
+            if (!this.active || this.route !== 'appearance' || on === this.look.sidebarConversationTreeEnabled) return;
+            Haptics.selection();
+            void this.look.setSidebarConversationTreeEnabled(on).then((ok: boolean) => {
+              if (!ok && this.look.error === 'device_look_storage_failed') toastCenter.error(tr(this.look.error));
+            });
+          })
+      }.width('100%')
+      this.sidebarConversationTreePreview()
+    }.width('100%').padding(Tokens.spaceL)
+    Divider().color(Colors.divider).strokeWidth(Tokens.hairline).margin({ left: Tokens.spaceL })
+  }
+
+  @Builder sidebarConversationTreePreview() {
+    Column({ space: Tokens.spaceXs }) {
+      Text(tr('preview') + ' · ' + tr(this.look.sidebarConversationTreeEnabled ? 'enabled' : 'disabled'))
+        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.secondary)
+      Row({ space: Tokens.spaceS }) {
+        if (this.look.sidebarConversationTreeEnabled) {
+          SymbolGlyph(Symbols.down).fontSize(Tokens.interfaceFontVp(Tokens.meta, this.environment.fontScale))
+            .fontColor([Colors.secondary]).accessibilityLevel('no')
+          Progress({ value: 2, total: 3, type: ProgressType.Ring })
+            .width(Tokens.spaceL).height(Tokens.spaceL).style({ enableSmoothEffect: false })
+            .color(Colors.workingMark).backgroundColor(Colors.control).accessibilityLevel('no')
+        } else {
+          SymbolGlyph(Symbols.persona).fontSize(Tokens.interfaceFontVp(Tokens.spaceL, this.environment.fontScale))
+            .fontColor([Colors.secondary]).accessibilityLevel('no')
+        }
+        Text(tr('main_chat'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.ink)
+      }
+      if (this.look.sidebarConversationTreeEnabled) {
+        this.sidebarConversationPreviewChild(Symbols.document, 'phone_look_sidebar_conversation_tree_preview_task')
+        this.sidebarConversationPreviewChild(Symbols.agent, 'phone_look_sidebar_conversation_tree_preview_agent')
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.spaceM)
+      .backgroundColor(Colors.grouped).borderRadius(Tokens.radiusControl)
+  }
+
+  @Builder sidebarConversationPreviewChild(symbol: Resource, label: string) {
+    Row({ space: Tokens.spaceS }) {
+      SymbolGlyph(symbol).fontSize(Tokens.interfaceFontVp(Tokens.meta, this.environment.fontScale))
+        .fontColor([Colors.secondary]).accessibilityLevel('no')
+      Text(tr(label))
+        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.secondary)
+    }.padding({ left: Tokens.spaceXl })
+  }
+
   @Builder chatSwitch(glow: boolean) {
     Column() {
       Row({space:12}) {

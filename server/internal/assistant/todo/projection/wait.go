@@ -149,17 +149,14 @@ func parkedWaitKind(pk *Parked) assistantwire.TodoWaitKind {
 	}
 }
 
-// runtimeWait reads the structured wait of an open task. A leftover provider deploy wait from before the
-// completion mode was honored has already met a landed contract once its delivery is merged.
+// runtimeWait reads the structured wait of an open task.
 func (r *reading) runtimeWait() *assistantwire.TaskWaitState {
 	f, w := r.f, r.f.WaitState
 	if f.Phase != assistantwire.TaskPhaseWaiting || w == nil || !w.WaitingOn.Valid() ||
 		acceptanceStands(f) || reviewState(f) == reviewPending || reviewState(f) == reviewUserCheck {
 		return nil
 	}
-	if f.ObservedWait && f.CompletionModeNow == assistantwire.CompletionModeLanded &&
-		w.WaitingOn == assistantwire.WaitExternal && w.Target.Kind == assistantwire.WaitTargetPR &&
-		f.Delivery != nil && f.Delivery.State == deliveryMerged {
+	if f.ObservedDeploymentWait && !f.RequiresDeployment {
 		return nil
 	}
 	return w
@@ -297,6 +294,17 @@ func canonicalWaitEvidence(f *Facts) (*assistantwire.TodoWait, *assistantwire.To
 }
 
 // copyWait is a row's own copy of a wait the facts carry, so the row never shares the facts' value.
+// ledgerWait is the external wait recorded on open to-do f itself (Facts.WaitingKind), nil when there is none. A wait
+// on the owner (owner_decision, owner_action) is not one: it reaches the owner as an ask, never as Waiting. The text
+// recorded with it is the wait's reason, what the to-do waits for in the words it was saved with ("the deploy"); the
+// moment the wait began is not recorded, so it has no since.
+func (f *Facts) ledgerWait() *assistantwire.TodoWait {
+	if f.WaitingKind != string(assistantwire.TodoJourneyWaitingExternal) || f.closed() {
+		return nil
+	}
+	return &assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindExternalEvent, Reason: firstLine(f.WaitingOn)}
+}
+
 func copyWait(w assistantwire.TodoWait) *assistantwire.TodoWait {
 	w.PrBlockers = slices.Clone(w.PrBlockers)
 	return &w

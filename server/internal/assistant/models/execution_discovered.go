@@ -19,9 +19,9 @@ import (
 
 // Discovered external launcher opt-in gate (execution.discovered_opt_in):
 //
-// Core entries (Persona-managed launchers / live channel projections and the three official native engine entries
-// claude, codex, agy) remain visible by default. Auto-scanned external tools (runtime socket broadcasts such as dsh,
-// embedded runtimes, sub-provider launchers, pi-web/pi-files, paseo, opencode; non-core CLI probes such as pi, cursor,
+// Core entries (Persona-managed launchers / live channel projections and the four official native engine entries
+// claude, codex, cursor, agy) remain visible by default. Auto-scanned external tools (runtime socket broadcasts such as
+// dsh, embedded runtimes, sub-provider launchers, pi-web/pi-files, paseo, opencode; non-core CLI probes such as pi,
 // omp, traex; desktop app shells claude-desktop and codex-app; and custom shell/PATH wrappers) stay inactive until
 // explicitly opted in.
 //
@@ -96,6 +96,12 @@ func normalizeDiscoveredStore(st discoveredOptInStore) discoveredOptInStore {
 // classifyDiscoveredEntry distinguishes always-visible Core entries from auto-scanned external tools that require
 // opt-in activation.
 func classifyDiscoveredEntry(l proto.Launcher) entryClass {
+	if isExternalAdapterLauncher(l) {
+		return entryClassDiscoveredExternal
+	}
+	if l.IsAgyProfile() {
+		return entryClassCore
+	}
 	src := compat.Source(l.Source)
 	if src == "persona" {
 		return entryClassCore
@@ -114,6 +120,10 @@ func classifyDiscoveredEntry(l proto.Launcher) entryClass {
 			}
 		case "codex":
 			if (agent == "" || agent == "codex") && (src == "" || src == "builtin" || src == "zshrc" || src == "path") {
+				return entryClassCore
+			}
+		case "cursor":
+			if (agent == "" || agent == "cursor") && (src == "" || src == "builtin" || src == "zshrc" || src == "path") {
 				return entryClassCore
 			}
 		case "agy":
@@ -259,7 +269,7 @@ func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) discoveredO
 				})
 			}
 		}
-		if !matchedExternal && !sawCore && name != "claude" && name != "codex" && name != "agy" {
+		if !matchedExternal && !sawCore && name != "claude" && name != "codex" && name != "cursor" && name != "agy" {
 			dedupe := "*\x00\x00" + name
 			if !seenKeys[dedupe] {
 				seenKeys[dedupe] = true
@@ -547,24 +557,14 @@ func (c *Component) pruneDisallowedHealthRecords(ctx context.Context, machineFil
 	return removed
 }
 
-// DiscoveredToolsView implements GET /api/v1/execution/discovered[?machine=].
-func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter string) proto.DiscoveredToolsResponse {
-	ctx = WithSettingsMemo(ctx)
-	cfg := c.discoveredOptIn(ctx)
-	hidden := c.HiddenLaunchers(ctx)
-	refs := c.discoveredActiveReferences(ctx)
-	managed := map[string]bool{}
-	for _, m := range c.StoredLaunchers(ctx) {
-		managed[m.Name] = true
-	}
-
-	devices := c.host.Devices(ctx)
-	devByID := map[string]assistantwire.Device{}
+func (c *Component) discoveredInventory(ctx context.Context) (devices []assistantwire.Device, devByID map[string]assistantwire.Device, seenMap map[string][]proto.Launcher, machineIDs []string) {
+	devices = c.host.DeviceList(ctx)
+	devByID = map[string]assistantwire.Device{}
 	for _, d := range devices {
 		devByID[d.ID] = d
 	}
 
-	seenMap := c.discoveredSeenSnapshot(ctx)
+	seenMap = c.discoveredSeenSnapshot(ctx)
 	if len(seenMap) == 0 && len(devices) > 0 {
 		for _, z := range c.ZshrcLaunchers(ctx, false) {
 			if len(z.Launchers) > 0 {
@@ -573,7 +573,7 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 		}
 	}
 	// Include any machine from devices or launchers.zshrc snapshot.
-	machineIDs := make([]string, 0, len(devices)+len(seenMap))
+	machineIDs = make([]string, 0, len(devices)+len(seenMap))
 	seenMid := map[string]bool{}
 	for _, d := range devices {
 		if !seenMid[d.ID] {
@@ -587,6 +587,21 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 			machineIDs = append(machineIDs, mid)
 		}
 	}
+	return devices, devByID, seenMap, machineIDs
+}
+
+// DiscoveredToolsView implements GET /api/v1/execution/discovered[?machine=].
+func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter string) proto.DiscoveredToolsResponse {
+	ctx = WithSettingsMemo(ctx)
+	cfg := c.discoveredOptIn(ctx)
+	hidden := c.HiddenLaunchers(ctx)
+	refs := c.discoveredActiveReferences(ctx)
+	managed := map[string]bool{}
+	for _, m := range c.StoredLaunchers(ctx) {
+		managed[m.Name] = true
+	}
+
+	_, devByID, seenMap, machineIDs := c.discoveredInventory(ctx)
 
 	filter := strings.TrimSpace(machineFilter)
 	tools := []proto.DiscoveredToolView{}
@@ -791,6 +806,8 @@ func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscovered
 	evictMemoSetting(ctx, discoveredOptInKey)
 	c.InvalidateLauncherListCache(invalidateMachine)
 	c.pruneDisallowedHealthRecords(ctx, invalidateMachine)
+	c.host.ProfileChanged(ctx)
+	c.pushCursorHistory(ctx, invalidateMachine) // the computers' Cursor CLI history follows the opt-in
 
 	resp := c.DiscoveredToolsView(ctx, "")
 	resp.OK = true

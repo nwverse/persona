@@ -616,6 +616,7 @@
       "tokens": [
         ".jarvis",
         "jarvis-context",
+        "jarvis-file",
         "jarvisd",
         "options.jarvisdBin"
       ],
@@ -674,6 +675,24 @@
       "reason": "Exact regression fixture for absent daemon candidates and isolated model state.",
       "tokens": [
         "jarvisdBin"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "integrations/kiro/lib/assistant.js": {
+      "reason": "Legacy daemon binary and home directory fallback in personadBinary discovery.",
+      "tokens": [
+        ".jarvis",
+        "jarvisd"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "integrations/kiro/test/assistant.test.js": {
+      "reason": "Exact regression fixture asserting legacy assistant environment keys are passed to personad mcp.",
+      "tokens": [
+        "JARVIS_ASSISTANT",
+        "JARVIS_SESSION_ID"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1587,7 +1606,6 @@
         "1jarvis",
         "1jarvis-",
         "X-Jarvis-CSRF",
-        "X-Jarvis-Client",
         "X-Jarvis-Op-Id",
         "ask_jarvis",
         "jarvis",
@@ -1605,6 +1623,14 @@
         "jarvis.tokenId",
         "jarvis_settings",
         "started_by_jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "web/src/lib/early-contract.ts": {
+      "reason": "The inline preload script names the client to deployed hubs with the same request headers as the app; this file stays import-free for that script.",
+      "tokens": [
+        "X-Jarvis-Client"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1665,6 +1691,22 @@
       "tokens": [
         "jarvis",
         "mcp_jarvis_kb_get"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "integrations/antigravity/test/guest-isolation.test.js": {
+      "reason": "Regression fixture: the legacy MCP server key must be denied and never unwrapped.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "integrations/antigravity/test/map.test.js": {
+      "reason": "Regression fixture: the legacy MCP server key must be denied and never unwrapped.",
+      "tokens": [
+        "jarvis"
       ],
       "path_tokens": [],
       "external_refs": []

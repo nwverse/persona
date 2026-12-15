@@ -37,10 +37,12 @@ vi.mock("./router", () => ({ navigate: vi.fn() }));
 vi.mock("../ui/atoms", async (actual) => ({ ...(await actual<typeof import("../ui/atoms")>()), toast: vi.fn() }));
 
 import { acceptOutgoing, arrived, checkOutbox, conversationSwitching, entryReason, failureText, forgetOutgoing, askPersona, discardOutbox, inSendOrder, keepFailed, keepOutgoing, noteSent, noteWritten, outboxMessage, placeFailed, queueToSession, registerOutboxRecheck, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryCompactionWaiters, retryOutbox, sendToSession, waitsForCompaction, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
+import { askPersona as askPersonaLoaded, askPersonaOfWithContext } from "./ask-persona";
 import { messageFeedback, resetMessageFeedback } from "./message-send";
 import type { ChatLine } from "./turns";
-import { ApiError } from "./api";
+import { ApiError, credentialOwner, setPairedToken, setToken } from "./api";
 import { pickedLauncher, pickedModel, pickLauncher, pickModel } from "./assistant-chat";
+import { chooseManager, resetManagerChoice } from "./manager-choice";
 import { navigate } from "./router";
 import { getState } from "./store";
 import { toast } from "../ui/atoms";
@@ -49,6 +51,12 @@ import { skillContext, skillDraft, splitSkillDraft } from "./skill-mentions";
 
 function response(body: unknown, status = 200) {
   return { ok: status < 400, status, text: async () => JSON.stringify(body) };
+}
+function interruptedResponse(status: number) {
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode('{"code":')); },
+    pull(controller) { controller.error(new TypeError("connection lost")); },
+  }), { status });
 }
 const outbox = () => getState().outbox as Record<string, OutboxEntry[]>;
 const entry = (patch: Partial<OutboxEntry> = {}): OutboxEntry => ({ id: "e1", text: "你好", images: [], at: 1000, state: "sent", ...patch });
@@ -65,13 +73,16 @@ const retryPrompts = [
 
 beforeEach(() => {
   vi.stubGlobal("localStorage", { getItem: () => "test" });
+  credentialOwner();
   for (const k of Object.keys(outbox())) delete outbox()[k];
   (getState() as { assistant: unknown }).assistant = null;
+  (getState() as { features: string[] }).features = [];
   vi.clearAllMocks();
 });
 afterEach(() => {
   for (const cleanup of recheckRegistrations.splice(0)) cleanup();
   resetMessageFeedback();
+  resetManagerChoice();
   vi.unstubAllGlobals();
 });
 
@@ -179,6 +190,36 @@ describe("sending from another page", () => {
     expect(outbox()["m/s"]).toBeUndefined();
   });
 
+  it("settles a retired send as checkable instead of leaving it Sending after a manager switch", async () => {
+    let resolve!: (v: unknown) => void;
+    vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(new Promise((r) => { resolve = r; })));
+    const sent = sendToSession("m", "s", { text: "keep the original operation" });
+    const id = outbox()["m/s"][0].id;
+    chooseManager("mgr-b");
+    resolve(interruptedResponse(409));
+    expect(await sent).toBe(false);
+    expect(outbox()["m/s"][0]).toMatchObject({ id, state: "failed", inDoubt: true, newId: false });
+  });
+
+  it("does not let an old completion overwrite a same-id replacement attempt", async () => {
+    const releases: ((v: unknown) => void)[] = [];
+    vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve) => releases.push(resolve))));
+    const first = sendToSession("m", "s", { text: "same operation" });
+    const original = outbox()["m/s"][0];
+    chooseManager("mgr-b");
+    keepFailed("m", "s", original, new TypeError("Failed to fetch"));
+    const retry = retryOutbox("m", "s", original.id);
+    expect(outbox()["m/s"][0]).toMatchObject({ id: original.id, state: "sending" });
+
+    releases[0](response({ ok: true }));
+    expect(await first).toBe(true);
+    expect(outbox()["m/s"][0]).toMatchObject({ id: original.id, state: "sending" });
+    await vi.waitFor(() => { expect(releases).toHaveLength(2); });
+    releases[1](response({ ok: true }));
+    expect(await retry).toBe(true);
+    expect(outbox()["m/s"][0]).toMatchObject({ id: original.id, state: "sent" });
+  });
+
   it("says when the Agent reads it only after the question on the computer is answered (#5890)", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({ ok: true, waits_on_computer: true })).mockResolvedValueOnce(response({ ok: true })));
     expect(await sendToSession("m", "s", { text: "为什么没得点" })).toBe(true);
@@ -226,6 +267,52 @@ describe("sending from another page", () => {
     expect(again.clear_draft).toBe("old");
     discardOutbox("m", "s", again.client_msg_id);
     expect(outbox()["m/s"]).toBeUndefined();
+  });
+
+  it.each(["done", "missing"] as const)("checks an interrupted 409 against the original receipt and chat draft (%s)", async (receipt) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(interruptedResponse(409));
+    vi.stubGlobal("fetch", fetcher);
+    const path = "/api/v1/sessions/m/s/messages";
+    const draft = { text: "Check this attachment.", images: [{ mime: "image/png", data: "AQ==" }] };
+    const picks = { launcher: "codex", model: "sample-model" };
+    const { id, sent } = queueToSession("m", "s", draft, picks);
+    expect(await sent).toBe(false);
+    const failed = outbox()["m/s"][0];
+    fetcher.mockResolvedValueOnce(receipt === "done"
+      ? Response.json({ id, kind: "message", target: { path }, state: "done" })
+      : Response.json({ code: "not_found", error: "no such operation" }, { status: 404 }));
+
+    expect(await retryOutbox("m", "s", id)).toBe(receipt === "done"); // Check, never an immediate second POST.
+    expect(fetcher.mock.calls.map(([url, init]) => [init?.method ?? "GET", url, new Headers(init?.headers).get("X-Persona-Op-Id")])).toEqual([
+      ["POST", path, id], ["GET", `/api/v1/ops/${id}`, null],
+    ]);
+    expect(failed).toMatchObject({ id, ...draft, ...picks, state: "failed", inDoubt: true, newId: false, error: t("lib-outbox.delivery_unknown") });
+
+    if (receipt === "missing") {
+      // A missing recent receipt permits an explicit resend, with the original operation ID and payload.
+      fetcher.mockResolvedValueOnce(Response.json({ delivered: "yes" }));
+      expect(await retryOutbox("m", "s", id)).toBe(true);
+    }
+    const attempts = fetcher.mock.calls.filter(([, init]) => init?.method === "POST").map(([url, init]) =>
+      [url, new Headers(init?.headers).get("X-Persona-Op-Id"), JSON.parse(String(init?.body))]);
+    const expected = [path, id, { ...draft, ...picks, client_msg_id: id }];
+    expect(attempts).toEqual(receipt === "done" ? [expected] : [expected, expected]);
+    expect(outbox()["m/s"]).toMatchObject([{ id, ...draft, ...picks, state: "sent" }]);
+  });
+
+  it.each([
+    ["complete empty 409", () => new Response(null, { status: 409 })],
+    ["interrupted 403", () => interruptedResponse(403)],
+  ] as const)("keeps a %s as a definite refusal", async (_name, refusal) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(refusal()).mockResolvedValueOnce(Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    const { id, sent } = queueToSession("m", "s", { text: "Try again" });
+    expect(await sent).toBe(false);
+    expect(outbox()["m/s"][0]).toMatchObject({ id, state: "failed", newId: true, inDoubt: false });
+    expect(await retryOutbox("m", "s", id)).toBe(true);
+    const [retried] = outbox()["m/s"];
+    expect(retried.id).not.toBe(id);
+    expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get("X-Persona-Op-Id"))).toEqual([id, retried.id]);
   });
 
   it("waits a send refused while compacting and sends it again by itself (#25317)", async () => {
@@ -694,6 +781,51 @@ describe("问 Persona", () => {
     expect(outbox()["hub/new1"][0]).toMatchObject({ state: "sent", text: "说说进展" });
     expect(navigate).toHaveBeenCalledWith({ name: "persona", sid: "new1" });
   });
+  it("pins a new main conversation to the chosen manager and one explicit op id", async () => {
+    (getState() as { features: string[] }).features = ["assistant_start_ops"];
+    chooseManager("mgr-a");
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ session: { machine_id: "hub", session_id: "new-main" } }));
+    vi.stubGlobal("fetch", fetcher);
+    await askPersona("start once");
+    const [url, init] = fetcher.mock.calls[0];
+    const parsed = new URL(String(url), "http://hub");
+    const opId = parsed.searchParams.get("defer_start");
+    expect(opId).toMatch(/^[0-9a-f-]{36}$/);
+    const headers = new Headers(init?.headers);
+    expect(headers.get("X-Persona-Op-Id")).toBe(opId);
+    expect(headers.get("X-Persona-Manager")).toBe("mgr-a");
+  });
+  it("keeps the manager and op id captured before the lazy chunk loads", async () => {
+    (getState() as { features: string[] }).features = ["assistant_start_ops"];
+    const context = { credential: credentialOwner(), manager: "mgr-a", opId: "11111111-1111-4111-8111-111111111111" };
+    chooseManager("mgr-b");
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ session: { machine_id: "hub", session_id: "new-main" } }));
+    vi.stubGlobal("fetch", fetcher);
+    await askPersonaLoaded("start with the click context", context);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(new URL(String(url), "http://hub").searchParams.get("defer_start")).toBe(context.opId);
+    expect(new Headers(init?.headers).get("X-Persona-Manager")).toBe("mgr-a");
+  });
+
+  it("aborts a loaded send whose click credential has retired", async () => {
+    const context = { credential: credentialOwner(), manager: "mgr-a", opId: "11111111-1111-4111-8111-111111111111" };
+    vi.stubGlobal("localStorage", { getItem: () => "test", setItem: () => {}, removeItem: () => {} });
+    setPairedToken("replacement");
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    await expect(askPersonaLoaded("do not send under a new login", context)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("aborts an owner's loaded send when its click credential has retired", async () => {
+    const context = { credential: credentialOwner(), opId: "11111111-1111-4111-8111-111111111111" };
+    vi.stubGlobal("localStorage", { getItem: () => "test", setItem: () => {}, removeItem: () => {} });
+    setPairedToken("replacement");
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    await expect(askPersonaOfWithContext("mgr-a", "old click", context)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 });
 
 describe("where a failed message goes (#1122)", () => {
@@ -765,6 +897,7 @@ describe("messages kept across a reload", () => {
     resetOutboxClaimsForTests();
     resetRestoredForTests();
     vi.stubGlobal("localStorage", fakeStorage);
+    credentialOwner();
   });
 
   it.each(retryPrompts)("restores $kind after a reload, and Retry preserves the same identity and payload", async ({ text }) => {
@@ -781,7 +914,8 @@ describe("messages kept across a reload", () => {
     expect(splitSkillDraft(retried.text)).toEqual(splitSkillDraft(text));
     expect(store.size).toBe(1); // accepted, still waiting for its transcript copy
     settleOutbox("m", "s", [{ id: "accepted-retry", client_msg_id: "a1", text: "accepted", images: [] }]);
-    expect(store.size).toBe(0);
+    expect(outbox()["m/s"]).toBeUndefined();
+    expect([...store.keys()]).toEqual([]);
   });
 
   const dialog = "Choose a workspace";
@@ -1156,6 +1290,36 @@ describe("messages kept across a reload", () => {
     expect(outbox()["m/s"]).toBeUndefined();
     restoreOutbox("m", "s");
     expect(outbox()["m/s"]).toBeUndefined();
+  });
+  it("clears private in-memory images on logout but restores the kept text after pairing again", () => {
+    setPairedToken("test");
+    keepFailed("m", "s", { id: "private-image", text: "recover my words", images: [{ mime: "image/png", data: "SECRET" }], at: 1000 }, new TypeError("offline"));
+    restoreOutbox("m", "s"); // this page already visited the conversation before logout
+    setToken("");
+    delete outbox()["m/s"]; // store.reset() does this in the app
+    expect(store.has("outbox-msg:m/s/private-image")).toBe(true);
+
+    setPairedToken("test");
+    restoreOutbox("m", "s");
+    expect(outbox()["m/s"]).toMatchObject([{ id: "private-image", text: "recover my words", images: [], lostImages: true, state: "failed", restored: true }]);
+  });
+
+  it("keeps the original operation recoverable when an in-flight send retires on logout", async () => {
+    setPairedToken("test");
+    let resolve!: (v: unknown) => void;
+    vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(new Promise((r) => { resolve = r; })));
+    const sent = sendToSession("m", "s", { text: "do not duplicate" });
+    const id = outbox()["m/s"][0].id;
+    setToken("");
+    delete outbox()["m/s"];
+    resolve(response({ error: "signed out", delivered: "none" }, 409));
+    expect(await sent).toBe(false);
+    expect(outbox()["m/s"]).toBeUndefined();
+    expect(JSON.parse(store.get(`outbox-msg:m/s/${id}`)!)).toMatchObject({ state: "sending" });
+
+    setPairedToken("test");
+    restoreOutbox("m", "s");
+    expect(outbox()["m/s"]).toMatchObject([{ id, state: "failed" }]);
   });
 });
 

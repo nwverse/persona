@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -63,8 +63,10 @@ type chanLive struct {
 	stoppedCard string
 	// checking is held by checkChannelRun: the watch loop and a turn's end may both check at once, and two checks
 	// would send the same answer twice.
-	checking chanMutex
-	failing  time.Time // its answer first failed to go out (answerAgain)
+	checking      chanMutex
+	heldBy        string    // under checking: the card checkChannelRun last logged as holding the run
+	inFlightNoted bool      // under checking: the status/transcript contradiction was logged for this run
+	failing       time.Time // its answer first failed to go out (answerAgain)
 	// unsettled: the turn was first read as over without words at its end (its answer may not be written yet)
 	unsettled time.Time
 	// items are the turn's thinking, words and tool calls (for the Feishu bot's agent message).
@@ -115,7 +117,7 @@ func (p *chanLive) liveNote(l i18n.Lang, it proto.Item, now time.Time) {
 			since = now
 		}
 		if it.ToolUseID != "" && !slices.ContainsFunc(p.open, func(o openCall) bool { return o.id == it.ToolUseID }) {
-			p.open = append(p.open, openCall{id: it.ToolUseID, step: botStep(l, it), since: since})
+			p.open = append(p.open, openCall{id: it.ToolUseID, step: turnread.BotStep(l, it), since: since})
 			if len(p.open) > liveOpenMost {
 				p.open = p.open[len(p.open)-liveOpenMost:]
 			}
@@ -288,6 +290,18 @@ func (c *channelsBook) detachFoldedChannelRuns(folded []*channel.Run) map[string
 	return gone
 }
 
+// stop ends a detached watcher. A finished run may already have put its answer in the progress message.
+func (p *chanLive) stop() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.finished {
+		return false
+	}
+	p.finished = true
+	close(p.done)
+	return true
+}
+
 func (s *Service) followChannelRun(r *channel.Run, folded []*channel.Run, gone map[string]*chanLive) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -295,13 +309,7 @@ func (s *Service) followChannelRun(r *channel.Run, folded []*channel.Run, gone m
 	for _, o := range folded {
 		ended := true
 		if p := gone[o.ID]; p != nil {
-			p.mu.Lock()
-			ended = !p.finished // finishChannelRun may have answered it just now: then its message holds the answer
-			if ended {
-				p.finished = true
-				close(p.done)
-			}
-			p.mu.Unlock()
+			ended = p.stop()
 		}
 		if fs, ok := sink.(channelProgress); ok && ended {
 			fs.folded(ctx, o, gone[o.ID])
@@ -397,6 +405,7 @@ func (s *Service) forgetChannelTurns(id string) error {
 	state := c.st
 	state.Runs = slices.DeleteFunc(slices.Clone(state.Runs), func(r *channel.Run) bool { return r.Channel == id })
 	state.Asks = slices.DeleteFunc(slices.Clone(state.Asks), func(a *channel.Ask) bool { return a.Channel == id })
+	state.ChannelAnchor = state.ChannelAnchor.Without(id)
 	if st := s.store(); st != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -411,11 +420,15 @@ func (s *Service) forgetChannelTurns(id string) error {
 			return err
 		}
 	}
+	removedConversation := len(state.ChannelAnchor) < len(c.st.ChannelAnchor)
 	c.st = state
 	c.bindings.invalidate(id)
 	delete(c.lastEnded, id)
-	c.list = nil
+	c.list, c.listAt = nil, time.Now()
 	c.mu.Unlock()
+	if removedConversation {
+		s.mcpChanges.Notify()
+	}
 	s.channelsChanged()
 	return nil
 }
@@ -469,17 +482,6 @@ func (s *Service) runExt(r *channel.Run, key string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return r.Ext[key]
-}
-
-// cotItem: it is part of a turn's process.
-func cotItem(it proto.Item) bool {
-	switch it.Kind {
-	case proto.KindThinking, proto.KindText:
-		return it.Role == "assistant" && strings.TrimSpace(it.Text) != ""
-	case proto.KindToolUse, proto.KindToolResult:
-		return true
-	}
-	return false
 }
 
 // runItems is a copy of what the run saw of its turn's process.

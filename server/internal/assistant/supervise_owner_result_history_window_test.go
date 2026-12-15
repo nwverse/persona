@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,7 +29,7 @@ func newCountingOwnerResultStore() *countingOwnerResultStore {
 	return &countingOwnerResultStore{ownerResultDurableStore: newOwnerResultDurableStore()}
 }
 
-func (s *countingOwnerResultStore) ConversationItems(ctx context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]conversationlog.Item, error) {
+func (s *countingOwnerResultStore) ConversationItems(ctx context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]logwire.Item, error) {
 	s.itemCalls.Add(1)
 	return s.ownerResultDurableStore.ConversationItems(ctx, machine, sid, history, from, through, limit, newest)
 }
@@ -39,7 +39,7 @@ func appendFillerTurns(items []proto.Item, startSeq int, startTS time.Time, coun
 	for i := range count {
 		ts := startTS.Add(time.Duration(i+1) * time.Second)
 		items = append(items,
-			proto.Item{ID: fmt.Sprintf("%s-u-%d", prefix, i), Seq: seq, TS: ts, Role: "user", Kind: proto.KindText, Text: fmt.Sprintf("turn %d", i)},
+			proto.Item{ID: fmt.Sprintf("%s-u-%d", prefix, i), Seq: seq, TS: ts, Role: "user", Kind: proto.KindText, Text: fmt.Sprintf("turn %d", i), Source: &proto.MessageSource{Kind: proto.SourceSupervision, ConversationID: "conv1", TaskResultTurnID: proto.TaskResultTurnID(fmt.Sprintf("feed_turn_filler_%s_%d", prefix, i))}},
 			proto.Item{ID: fmt.Sprintf("%s-a-%d", prefix, i), Seq: seq + 1, TS: ts.Add(100 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("reply %d", i)},
 			proto.Item{ID: fmt.Sprintf("%s-d-%d", prefix, i), Seq: seq + 2, TS: ts.Add(200 * time.Millisecond), Role: "system", Kind: "turn_duration"},
 		)
@@ -96,7 +96,7 @@ func TestOwnerResultHistoryOlderThan32TurnsDurable(t *testing.T) {
 		items, seq = appendFillerTurns(items, seq, after.Add(10*time.Second), 5, "mid1")
 		// An unrelated intermediate turn with truncated assistant text (outside both tail and target round).
 		items = append(items,
-			proto.Item{ID: "mid-trunc-u", Seq: seq, TS: after.Add(20 * time.Second), Role: "user", Kind: proto.KindText, Text: "other question"},
+			proto.Item{ID: "mid-trunc-u", Seq: seq, TS: after.Add(20 * time.Second), Role: "user", Kind: proto.KindText, Text: "other question", Source: &proto.MessageSource{Kind: proto.SourceSupervision, ConversationID: "conv1", TaskResultTurnID: "feed_turn_filler_mid_trunc"}},
 			proto.Item{ID: "mid-trunc-a", Seq: seq + 1, TS: after.Add(21 * time.Second), Role: "assistant", Kind: proto.KindText, Text: "clipped unrelated reply", FullSize: 90000},
 			proto.Item{ID: "mid-trunc-d", Seq: seq + 2, TS: after.Add(22 * time.Second), Role: "system", Kind: "turn_duration"},
 		)
@@ -112,8 +112,8 @@ func TestOwnerResultHistoryOlderThan32TurnsDurable(t *testing.T) {
 		}
 		assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
 		// 4 tail pages + 1 targeted forward window read = 5 ConversationItems reads (not linear full-history scan).
-		if got := st.itemCalls.Load(); got > 6 {
-			t.Fatalf("expected bounded targeted durable reads (<=6), got %d", got)
+		if got := st.itemCalls.Load(); got <= conversationAttentionScan || got > 6 {
+			t.Fatalf("expected bounded targeted durable reads (%d<got<=6), got %d", conversationAttentionScan, got)
 		}
 	})
 
@@ -193,7 +193,7 @@ func TestOwnerResultHistoryOlderThan32TurnsLogicalRetiredSegment(t *testing.T) {
 			frozenEnd := seq - 1
 			retired.FrozenEnd = &frozenEnd
 			active.Offset = frozenEnd
-			conv.Segments = []conversationlog.Segment{retired, active}
+			conv.Segments = []logwire.Segment{retired, active}
 
 			activeItems, activeSeq := appendFillerTurns(nil, 1, after.Add(time.Minute), 40, "act")
 			f.setSessions("server",
@@ -251,7 +251,7 @@ func TestOwnerResultHistoryOlderThan32TurnsLogicalRetiredSegment(t *testing.T) {
 		frozenEnd := seq - 1
 		retired.FrozenEnd = &frozenEnd
 		active.Offset = frozenEnd
-		conv.Segments = []conversationlog.Segment{retired, active}
+		conv.Segments = []logwire.Segment{retired, active}
 
 		// Persist ONLY the retired frozen segment in durable DB; active segment lives only on the node.
 		activeItems, _ := appendFillerTurns(nil, 1, after.Add(time.Minute), 40, "act-live")
@@ -579,7 +579,7 @@ func TestOwnerResultHistoryOlderThan32TurnsRefusalInvariants(t *testing.T) {
 		frozenEnd := seq - 1
 		retired.FrozenEnd = &frozenEnd
 		active.Offset = frozenEnd
-		conv.Segments = []conversationlog.Segment{retired, active}
+		conv.Segments = []logwire.Segment{retired, active}
 
 		activeItems, activeSeq := appendFillerTurns(nil, 1, after.Add(time.Minute), 40, "act")
 		f.setSessions("server",

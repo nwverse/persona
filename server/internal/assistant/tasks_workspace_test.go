@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -316,7 +317,6 @@ func TestTaskWorkspacePreviewEditsAreReadOnlyAndServerOwned(t *testing.T) {
 			t.Fatalf("preview created a workspace: %v", f.worktrees)
 		}
 	}
-	// Invalid choices remain editable; Start cannot get past validation either.
 	for _, choice := range []string{`"invalid"`, `{}`, `{"existing":""}`, `{"existing":"x","new":{}}`} {
 		w := request(s, http.MethodPost, "/api/v1/task-plans/"+p.ID+"/start", `{"tasks":[{"workspace":`+choice+`}]}`)
 		if w.Code != http.StatusBadRequest {
@@ -626,7 +626,6 @@ func TestTaskWorkspaceExplicitNewWithoutCommitsSaysWhy(t *testing.T) {
 	f.nodes[DeviceWorktreePrepare] = func(string, json.RawMessage) (any, error) { return nil, noCommits() }
 	task := PlanTask{Machine: "box", Cwd: "/code/app", Workspace: &TaskWorkspace{Mode: workspaceNew}}
 	err := s.resolveTaskWorkspace(context.Background(), &task)
-	// The manager's own sentence, not the node's text passed through.
 	if err == nil || !strings.Contains(err.Error(), "a new task workspace cannot be made from it") {
 		t.Fatalf("explicit new in a folder without commits: %v", err)
 	}
@@ -944,7 +943,8 @@ func TestTaskWorkspaceExplicitBranchReusesIdleCheckout(t *testing.T) {
 			t.Fatalf("clean branch checkout was not reused: creates=%d starts=%v task=%+v", creates, f.starts, saved.Tasks[0])
 		}
 		task := saved.Tasks[0]
-		if !task.WorkspaceResolved.Reused || task.WorkspaceResolved.Created || task.MachinePolicy != machineFixed {
+		if !task.WorkspaceResolved.Reused || task.WorkspaceResolved.Created || task.MachinePolicy != machineFixed ||
+			task.WorkspaceResolved.Origin != repositorywire.WorkspaceOriginBorrowedLocal || task.WorkspaceResolved.OperationID != "" {
 			t.Fatalf("reused checkout was not saved truthfully and machine-local: %+v", task.WorkspaceResolved)
 		}
 		f.nodes[DeviceWorktreePrepare] = func(string, json.RawMessage) (any, error) {

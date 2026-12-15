@@ -54,6 +54,10 @@ data class ChatSnapshot(
     val retrying: Boolean = false,
     /** True while a bounded short-backoff auto-retry timer is armed for a retryable `/items` failure. */
     val autoRetryPending: Boolean = false,
+    /** Incremented each time an authoritative (non-fallback) latest/reload page commits for this chat. */
+    val pageEpoch: Long = 0L,
+    /** True when live pushes or incremental catch-up items arrived after the last authoritative latest page. */
+    val liveUpdatedAfterPage: Boolean = false,
 )
 
 interface ChatRepository {
@@ -63,6 +67,8 @@ interface ChatRepository {
     suspend fun loadOlder(session: SessionKey)
     /** Explicitly retries loading the latest `/items` page (cancelling any pending auto-retry backoff). */
     suspend fun retryLatest(session: SessionKey) = Unit
+    /** Bounded full-page reread to confirm an apparently empty settled turn without flashing retry banners. */
+    suspend fun confirmLatest(session: SessionKey) = Unit
     /** One read-only page of an earlier engine's transcript. Null only when the hub explicitly reports it gone. */
     suspend fun earlierEnginePage(session: SessionKey, beforeSeq: Int?): ItemsResponse? =
         throw UnsupportedOperationException("Earlier engine history unavailable")
@@ -77,6 +83,10 @@ interface ChatRepository {
      * cannot read a range on its own.
      */
     suspend fun loadRange(session: SessionKey, fromSeq: Int, throughSeq: Int): List<Item> = emptyList()
+
+    /** One authorized page of the history generation named by a compact handoff. */
+    suspend fun handoffRangePage(session: SessionKey, fromSeq: Int, throughSeq: Int, history: String?): ItemsResponse =
+        throw UnsupportedOperationException("Handoff source unavailable")
 
     /** Implementations fetch authenticated bytes; presentation owns decoding and caching. */
     suspend fun loadImage(session: SessionKey, itemId: String): ByteArray =

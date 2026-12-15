@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -188,8 +187,7 @@ func (n *Node) recordsLoaded() bool {
 // stays a candidate: a hook may name a file outside the directories searched.
 func (n *Node) transcriptPath(id string) string { return n.transcriptPathIn(id, nil) }
 
-// transcriptPathIn is transcriptPath with a Codex rollout's stat taken from a list pass (codexListPass; nil: stat'ed
-// here): the list stats each rollout already, and this ran again for every row every second.
+// transcriptPathIn is transcriptPath with filesystem lookups shared by the list pass (nil: look up here).
 func (n *Node) transcriptPathIn(id string, pass *codexListPass) string {
 	p := n.findTranscriptPath(id, pass)
 	if !n.scopedTranscriptAllows(p) {
@@ -217,7 +215,7 @@ func (n *Node) findTranscriptPath(id string, pass *codexListPass) string {
 }
 
 func (n *Node) findOwnTranscriptPath(id string, pass *codexListPass) string {
-	if n.codexBlocked(id) {
+	if n.codexBlockedIn(id, pass) {
 		return ""
 	}
 	if src, ok := n.codexSource(id); ok && !n.ownedAssistantSource(id) {
@@ -252,7 +250,7 @@ func (n *Node) findOwnTranscriptPath(id string, pass *codexListPass) string {
 	p := n.paths[id]
 	at, fresh := n.pathsAt[id]
 	n.mu.Unlock()
-	known := p != "" && fileExists(p)
+	known := p != "" && transcriptFileExistsIn(p, pass)
 	freshHit := known && fresh && time.Since(at) < pathRecheck
 	// Answer a fresh cache hit before the TRAE probe when the path is already known to be another agent's transcript:
 	// a Claude <id>.jsonl, or a list-pass row sessionListIn knows is not TRAE (Antigravity and others cache differently
@@ -263,7 +261,7 @@ func (n *Node) findOwnTranscriptPath(id string, pass *codexListPass) string {
 		return p
 	}
 	if _, ok := n.traexThreadIn(id, pass); ok {
-		if p := n.traexPath(id); p != "" {
+		if p := n.traexPathIn(id, pass); p != "" {
 			n.setPath(id, p)
 			return p
 		}
@@ -288,28 +286,36 @@ func (n *Node) findOwnTranscriptPath(id string, pass *codexListPass) string {
 	if kind != "" {
 		found := ""
 		if kind == traexAgent {
-			found = n.traexPath(id)
+			found = n.traexPathIn(id, pass)
 		}
 		if found == "" {
 			found = n.codexPathIn(id, pass)
 		}
 		if found == "" && kind != traexAgent {
-			found = n.traexPath(id)
+			found = n.traexPathIn(id, pass)
 		}
 		if found != "" {
 			n.setPath(id, found)
 		}
 		return found
 	}
-	matches := n.globProjects("*", id+".jsonl")
+	var matches []string
+	if pass != nil {
+		// One pass-wide id index replaces a per-row fan-out that Lstat every
+		// projects root for every row (#27051). Copy: newestFirstIn sorts in
+		// place and the known-path append must not mutate the shared index.
+		matches = append([]string(nil), n.claudeTranscriptIndexIn(pass)[id]...)
+	} else {
+		matches = n.globProjects("*", id+".jsonl")
+	}
 	if known && !slices.Contains(matches, p) {
 		matches = append(matches, p)
 	}
-	matches = newestFirst(matches)
+	matches = newestFirstIn(matches, pass)
 	if len(matches) == 0 {
 		if p := n.codexPathIn(id, pass); p != "" {
 			matches = []string{p}
-		} else if p := n.traexPath(id); p != "" {
+		} else if p := n.traexPathIn(id, pass); p != "" {
 			matches = []string{p}
 		} else {
 			return ""
@@ -361,12 +367,16 @@ func (n *Node) setPath(id, p string) {
 
 // newestFirst orders the copies of a transcript by modification time, newest first.
 func newestFirst(paths []string) []string {
+	return newestFirstIn(paths, nil)
+}
+
+func newestFirstIn(paths []string, pass *codexListPass) []string {
 	if len(paths) < 2 {
 		return paths
 	}
 	mod := map[string]time.Time{}
 	for _, p := range paths {
-		if st, err := os.Stat(p); err == nil {
+		if st, err := pass.stat(p); err == nil {
 			mod[p] = st.ModTime()
 		}
 	}

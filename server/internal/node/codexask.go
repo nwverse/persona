@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -58,6 +59,7 @@ var (
 
 // codexTail reads one rollout's new lines into its open questions.
 type codexTail struct {
+	file os.FileInfo
 	mu   sync.Mutex // serializes this rollout's cursor and question parser
 	path string
 	off  int64
@@ -76,21 +78,25 @@ type codexCard struct {
 }
 
 type codexCards struct {
-	mu              sync.Mutex
-	tails           map[string]*codexTail              // session id → its rollout
-	sent            string                             // sorted card ids last listed to the hub
-	sentOccurrences string                             // sorted card ids plus occurrence times used for change detection
-	held            map[string]time.Time               // card id → answered from the phone: not listed again until then
-	heldIn          map[string]string                  // card id → the session of a held card
-	dismissed       map[string]dismissedCard           // card id → handed back to the computer from the phone
-	approvals       map[string]bool                    // session id → last screen scan saw a Codex approval dialog
-	created         map[string]codexApprovalOccurrence // approval card id → its first-seen occurrence while open
-	askOccurrences  map[[2]string]codexAskOccurrence   // session, call id → last timestamp-less question occurrence
-	outsideAsks     map[string]string                  // session id → card id of the active clq_ card last listed to the hub
-	outsideAskCache map[string]outsideAskCacheEntry    // session id → stat-cached bounded read-only pending AskUserQuestion
-	pagerAt         map[string]time.Time               // pane → when its transcript pager was last closed to show a dialog
-	joins           map[string]codexJoinState          // session id → joining it on its app-server (codex_daemon.go)
-	input           agyInputs                          // commands waiting for input in agy panes (agyinput.go)
+	lastNativePublish        time.Time
+	publication              sync.Mutex
+	mu                       sync.Mutex
+	tails                    map[string]*codexTail              // session id → its rollout
+	sent                     string                             // sorted card ids last listed to the hub
+	sentOccurrences          string                             // sorted card ids plus occurrence times used for change detection
+	held                     map[string]time.Time               // card id → answered from the phone: not listed again until then
+	heldIn                   map[string]string                  // card id → the session of a held card
+	dismissed                map[string]dismissedCard           // card id → handed back to the computer from the phone
+	approvals                map[string]bool                    // session id → last screen scan saw a Codex approval dialog
+	created                  map[string]codexApprovalOccurrence // approval card id → its first-seen occurrence while open
+	childApprovalCommands    map[codexApprovalPane]map[codexApprovalRequest]codexApprovalEvidence
+	childApprovalSettlements uint64
+	askOccurrences           map[[2]string]codexAskOccurrence // session, call id → last timestamp-less question occurrence
+	outsideAsks              map[string]string                // session id → card id of the active clq_ card last listed to the hub
+	outsideAskCache          map[string]outsideAskCacheEntry  // session id → stat-cached bounded read-only pending AskUserQuestion
+	pagerAt                  map[string]time.Time             // pane → when its transcript pager was last closed to show a dialog
+	joins                    map[string]codexJoinState        // session id → joining it on its app-server (codex_daemon.go)
+	input                    agyInputs                        // commands waiting for input in agy panes (agyinput.go)
 }
 
 type codexApprovalOccurrence struct {
@@ -148,21 +154,31 @@ func (n *Node) watchCodexCards(ctx context.Context) {
 }
 
 func (n *Node) syncCodexCards(ctx context.Context) {
+	n.cx.publication.Lock()
+	defer n.cx.publication.Unlock()
 	var cards []proto.Interaction
+	skippable := map[string]bool{}
 	for _, c := range n.codexCardsNow(ctx, "") {
 		cards = append(cards, c.ix)
+		if c.ix.IsNativeCodexQuestion() && c.ask.HasStableOccurrence(c.desktop != nil && c.desktop.path == "") {
+			skippable[c.ix.ID] = true
+		}
 	}
 	// The questions of Claude sessions outside Persona's terminals ride along: the hub keeps them as it keeps these
 	// (claudeoutside_ask.go). So do the commands waiting for input in agy panes (agyinput.go).
 	cards = append(cards, n.outsideAskCards()...)
 	cards = append(cards, n.commandInputCards(ctx)...)
+	cards = append(cards, n.cursorApprovalCards(ctx)...) // Cursor panes' approval boxes (cursorask.go)
 	cards = append(cards, n.runtimes.inputCards()...)
 	// Matching blocked folders may resolve a symlink on the filesystem.
 	cards = slices.DeleteFunc(cards, func(ix proto.Interaction) bool { return n.sessionBlocked(ix.SessionID, ix.Cwd) })
+	facts := n.nativeQuestionFacts(ctx)
+	factWire, _ := json.Marshal(facts)
 	now := time.Now()
 	n.cx.mu.Lock()
 	var list []proto.Interaction
 	var ids []string
+	var skipIDs []proto.CodexQuestionID
 	var occurrences []string
 	var outsideAsks map[string]string
 	for _, ix := range cards {
@@ -176,7 +192,18 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 		}
 		list = append(list, ix)
 		ids = append(ids, ix.ID)
-		occurrences = append(occurrences, ix.ID+"\x00"+ix.CreatedAt.UTC().Format(time.RFC3339Nano))
+		occurrence := ix.ID + "\x00" + ix.CreatedAt.UTC().Format(time.RFC3339Nano)
+		if ix.QuestionSourceUnavailable {
+			occurrence += ":unavailable"
+		}
+		if ix.TerminalOnly {
+			occurrence += ":terminal"
+		}
+		if skippable[ix.ID] {
+			skipIDs = append(skipIDs, proto.CodexQuestionID(ix.ID))
+			occurrence += ":skippable"
+		}
+		occurrences = append(occurrences, occurrence)
 		if strings.HasPrefix(ix.ID, outsideAskPrefix) {
 			if outsideAsks == nil {
 				outsideAsks = map[string]string{}
@@ -186,10 +213,9 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	}
 	sort.Strings(ids)
 	sort.Strings(occurrences)
-	key := strings.Join(occurrences, ",")
-	changed := key != n.cx.sentOccurrences
+	key := strings.Join(occurrences, ",") + ":" + shortHash(string(factWire))
+	changed := key != n.cx.sentOccurrences || (len(facts) > 0 || slices.ContainsFunc(list, proto.Interaction.IsNativeCodexQuestion)) && time.Since(n.cx.lastNativePublish) > time.Minute
 	n.cx.sent = strings.Join(ids, ",")
-	n.cx.sentOccurrences = key
 	outsideAskAdded := false
 	for sid := range outsideAsks {
 		if n.cx.outsideAsks[sid] == "" {
@@ -224,7 +250,14 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 		if list == nil {
 			list = []proto.Interaction{}
 		}
-		_ = n.peer.Notify("codex.interactions", map[string]any{"interactions": list})
+		if err := n.peer.Notify("codex.interactions", proto.CodexInteractions{
+			Interactions: list, NativeEvidence: true, Facts: facts, SkippableQuestions: skipIDs,
+		}); err == nil {
+			n.cx.mu.Lock()
+			n.cx.sentOccurrences = key
+			n.cx.lastNativePublish = now
+			n.cx.mu.Unlock()
+		}
 	}
 	if outsideAskRemoved {
 		// Clear removed sessions only after codex.interactions withdrew their cards, then flush Approve = false.
@@ -247,7 +280,7 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 		// botmux's sessions are answered in Feishu, as its Claude Code ones: their screens are botmux's.
 		if (a.Agent == "codex" || a.Agent == traexAgent) && a.PaneID != "" && host.ParsePane(a.PaneID).Kind != host.Botmux &&
 			(only == "" || id == only) {
-			agents[id] = codexAgent{kind: a.Agent, pane: a.PaneID, cwd: a.Cwd, readDialog: codexDialogDue(a)}
+			agents[id] = codexAgent{kind: a.Agent, pane: a.PaneID, cwd: a.Cwd, pid: a.ForegroundPID, readDialog: codexDialogDue(a)}
 		}
 	}
 	n.mu.Unlock()
@@ -259,7 +292,15 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 	}
 	desktop := n.desktopCodexAskSources(only)
 	var out []codexCard
+	own := n.lazyOwnPersona()
 	for id, a := range agents {
+		if a.kind == "codex" {
+			row, known := n.nativeQuestionRow(ctx, id)
+			if !known || row.PaneID != a.pane || !n.nativeQuestionVisible(row, own) {
+				continue
+			}
+			a.cwd = row.Cwd
+		}
 		path, title := n.codexPath(id), n.codexTitle(id)
 		if a.kind == traexAgent {
 			path, title = n.traexPath(id), n.traexTitle(id)
@@ -268,7 +309,8 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 			title = filepath.Base(a.cwd)
 		}
 		waiting := false
-		for _, ask := range n.cx.asks(id, path) {
+		open, read := n.cx.readAsks(id, path, true)
+		for _, ask := range open {
 			if ask.Async && !ask.At.IsZero() && time.Since(ask.At) > codexAskMaxAge {
 				continue
 			}
@@ -276,8 +318,9 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 				continue
 			}
 			waiting = waiting || !ask.Async
-			ix := askCard(id, a, title, ask)
+			ix := ask.QuestionCard(id, a.kind, a.cwd, title, time.Now().Add(24*time.Hour))
 			ix.CanQueueAnswer = ask.Async && a.kind == "codex"
+			ix.QuestionSourceUnavailable = ix.IsNativeCodexQuestion() && !read
 			ix.CanAnswerWorking = ix.CanQueueAnswer
 			ix.CanInterruptAnswer = ix.CanQueueAnswer
 			out = append(out, codexCard{ix: ix, pane: a.pane, ask: &ask})
@@ -290,8 +333,10 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 			}
 			continue
 		}
-		d, read := n.codexApprovalOn(ctx, a.pane)
-		if d != nil {
+		checkpoint := n.cx.childApprovalCheckpoint()
+		view, read := n.codexApprovalOn(ctx, a.pane)
+		owned := read && n.codexOwnsApprovalScreen(id, host.Agent{Agent: a.kind, PaneID: a.pane, ForegroundPID: a.pid}, view, checkpoint)
+		if d := view.Approval; d != nil && !owned {
 			if only == "" {
 				n.cx.setApproval(id, true)
 			}
@@ -307,17 +352,27 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 		if _, terminal := agents[id]; terminal {
 			continue
 		}
-		a := codexAgent{kind: "codex"}
+		row, known := n.lastCodexRow(id)
+		a := codexAgent{kind: "codex", cwd: row.Cwd}
 		agents[id] = a // Keep the incremental tail while this desktop chat is listed.
+		if !known || !n.nativeQuestionVisible(row, own) {
+			continue
+		}
 		path := src.path
 		if path == "" {
 			path = n.codexAppHistoryFile(src)
 		}
-		for _, ask := range n.cx.asks(id, path) {
+		unknown := n.desktopQuestionUnavailable(id)
+		open, read := n.cx.readAsks(id, path, !unknown)
+		for _, ask := range open {
 			if !ask.Async || !ask.At.IsZero() && time.Since(ask.At) > codexAskMaxAge {
 				continue
 			}
-			out = append(out, codexCard{ix: askCard(id, a, threadTitle(src.home, src.thread), ask), ask: &ask, desktop: &src})
+			ix := ask.QuestionCard(id, a.kind, a.cwd, row.Title, time.Now().Add(24*time.Hour))
+			ix.CanQueueAnswer, ix.CanAnswerWorking = true, true
+			ix.QuestionSourceUnavailable = !read
+			ix.TerminalOnly = read && row.SessionID != "" && (row.Capabilities == nil || !row.Capabilities.AnswerQuestions)
+			out = append(out, codexCard{ix: ix, ask: &ask, desktop: &src})
 		}
 	}
 	if only == "" {
@@ -343,6 +398,7 @@ func (n *Node) desktopCodexAskSources(only string) map[string]codexSource {
 
 type codexAgent struct {
 	kind, pane, cwd string
+	pid             int
 	readDialog      bool
 	joined          bool // on its app-server (codex_daemon.go)
 }
@@ -367,6 +423,11 @@ func (c *codexCards) forget(live map[string]codexAgent) {
 	for id, occurrence := range c.created {
 		if _, ok := live[occurrence.session]; !ok {
 			delete(c.created, id)
+		}
+	}
+	for pane := range c.childApprovalCommands {
+		if a, ok := live[pane.session]; !ok || a.pane != pane.pane || a.pid != pane.pid {
+			delete(c.childApprovalCommands, pane)
 		}
 	}
 	for key := range c.askOccurrences {
@@ -458,13 +519,17 @@ func (c *codexCards) tail(id, path string) *codexTail {
 // asks reads just this rollout under its own lock. An open waiting for filesystem
 // access cannot keep another session from reading its questions or approval state.
 func (c *codexCards) asks(id, path string) []transcript.CodexAsk {
+	open, _ := c.readAsks(id, path, true)
+	return open
+}
+func (c *codexCards) readAsks(id, path string, readNow bool) ([]transcript.CodexAsk, bool) {
 	t := c.tail(id, path)
 	if t == nil {
-		return nil
+		return nil, false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.read()
+	read := readNow && t.read()
 	open := t.asks.Open()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -490,6 +555,8 @@ func (c *codexCards) asks(id, path string) []transcript.CodexAsk {
 		}
 		c.askOccurrences[key] = occurrence
 		open[i].At = occurrence.at
+		open[i].SyntheticAt = true
+		t.asks.StampOpen(open[i].CallID, occurrence.at)
 		seen[key] = true
 	}
 	for key, occurrence := range c.askOccurrences {
@@ -498,7 +565,7 @@ func (c *codexCards) asks(id, path string) []transcript.CodexAsk {
 			c.askOccurrences[key] = occurrence
 		}
 	}
-	return open
+	return open, read
 }
 
 // A status check may clear the host's blocked state only after it sees that
@@ -575,6 +642,15 @@ func (c *codexCards) hasOutsideAsk(session string) bool {
 }
 
 func (t *codexTail) read() bool {
+	if t.file != nil && t.off >= 0 {
+		if st, err := os.Stat(t.path); err == nil && st.Mode().IsRegular() &&
+			os.SameFile(st, t.file) && st.Size() == t.off &&
+			st.ModTime().Equal(t.file.ModTime()) &&
+			fileChangeTime(st).Equal(fileChangeTime(t.file)) &&
+			nodekit.SettledFileInfo(st, time.Now()) {
+			return true
+		}
+	}
 	f, err := os.Open(t.path)
 	if err != nil {
 		return false
@@ -584,10 +660,11 @@ func (t *codexTail) read() bool {
 	if err != nil || !st.Mode().IsRegular() {
 		return false
 	}
-	if t.off < 0 || st.Size() < t.off { // first read, or the file was replaced
+	if t.off < 0 || st.Size() < t.off || t.file != nil && !os.SameFile(st, t.file) { // first read, or the file was replaced
 		start := max(0, st.Size()-codexTailMax)
 		t.off, t.part, t.skip, t.asks = start, nil, start > 0, transcript.CodexAsks{}
 	}
+	t.file = st
 	if st.Size() == t.off {
 		return true
 	}
@@ -614,36 +691,6 @@ func (t *codexTail) read() bool {
 	}
 	t.part = append([]byte(nil), data...)
 	return true
-}
-
-// askCard is the question card of an open call. Its id changes with the questions still open (a reply may answer
-// one of several), so an answered one never carries over.
-func askCard(session string, a codexAgent, title string, ask transcript.CodexAsk) proto.Interaction {
-	key := session + "\x00" + ask.CallID
-	tool := "request_user_input"
-	if ask.Async {
-		tool = "request_user_input_async"
-	}
-	ix := proto.Interaction{
-		SessionID: session, SessionTitle: title, Cwd: a.cwd, Kind: proto.IxQuestion, CreatedAt: ask.At.UTC(),
-		ExpiresAt: time.Now().Add(24 * time.Hour).UTC(), ToolName: tool, ToolUseID: ask.CallID, Agent: a.kind,
-	}
-	for _, q := range ask.Questions {
-		key += fmt.Sprintf("\x00%d", q.Index)
-		options := q.Options
-		if options == nil {
-			options = []proto.QuestionOption{}
-		}
-		ix.Questions = append(ix.Questions, proto.Question{Question: q.Question, Header: q.Header, Options: options})
-	}
-	if ix.CreatedAt.IsZero() {
-		// A rollout line without a timestamp still needs one stable, nonzero
-		// occurrence on the wire. Wall-clock now would replace the same open
-		// question on every scan and reject an answer to the displayed card.
-		ix.CreatedAt = time.Unix(0, 0).UTC()
-	}
-	ix.ID = "cxq_" + shortHash(key)
-	return ix
 }
 
 // approvalCard is the permission card of an approval on screen: the command (or the edits, the permissions) asked
@@ -716,16 +763,15 @@ func (n *Node) codexScreen(ctx context.Context, pane string) (screen.CodexScreen
 // codexPagerGap: the transcript pager over a pending dialog is closed at most this often (the user may open it again).
 const codexPagerGap = 10 * time.Second
 
-// codexApprovalOn reads the approval a blocked Codex shows, or nil. The 0.153 transcript pager (Ctrl+T) hides a dialog
-// that came while it was open, though Codex waits on it: the pager is read-only, so it is closed ("q", its own key)
-// to show the dialog. read says whether the screen was read (no approval on a screen read is the dialog gone; a failed
-// read or a pager left open says nothing).
-func (n *Node) codexApprovalOn(ctx context.Context, pane string) (d *screen.CodexApprovalDialog, read bool) {
+// codexApprovalOn reads the screen of a blocked Codex. The 0.153 transcript pager (Ctrl+T) hides a dialog that
+// came while it was open, though Codex waits on it: the pager is read-only, so it is closed ("q", its own key)
+// to show the dialog. A failed read or a pager left open says nothing.
+func (n *Node) codexApprovalOn(ctx context.Context, pane string) (screen.CodexScreen, bool) {
 	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	s, err := n.codexScreen(rctx, pane)
 	if err != nil {
-		return nil, false
+		return screen.CodexScreen{}, false
 	}
 	if s.View == screen.CodexTranscript {
 		n.cx.mu.Lock()
@@ -738,21 +784,21 @@ func (n *Node) codexApprovalOn(ctx context.Context, pane string) (d *screen.Code
 		}
 		n.cx.mu.Unlock()
 		if !due {
-			return nil, false
+			return screen.CodexScreen{}, false
 		}
 		n.logf("codex %s: closing the transcript pager over a pending dialog", pane)
 		if n.sendKeys(rctx, pane, "q") != nil {
-			return nil, false
+			return screen.CodexScreen{}, false
 		}
 		time.Sleep(codexStep)
 		if s, err = n.codexScreen(rctx, pane); err != nil {
-			return nil, false
+			return screen.CodexScreen{}, false
 		}
 		if s.View == screen.CodexTranscript {
-			return nil, false // still the pager: what is under it is not known
+			return screen.CodexScreen{}, false // still the pager: what is under it is not known
 		}
 	}
-	return s.Approval, true
+	return s, true
 }
 
 // codexAnswer answers a card from the phone: only into the question or approval it was made from, as it is on screen
@@ -796,8 +842,13 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 	if strings.HasPrefix(id, proto.CommandInputPrefix) {
 		return n.commandInputAnswer(ctx, session, id, r) // a command waiting for input in an agy pane
 	}
+	if strings.HasPrefix(id, cursorApprovalPrefix) {
+		return n.cursorAnswer(ctx, session, id, createdAt, r) // an approval box in a Cursor pane (cursorask.go)
+	}
 	if r.Cancel {
-		return fmt.Errorf("question cancellation is unavailable for terminal-only questions")
+		// Skipping an async rollout card is a Persona action. There is no question-only
+		// cancellation through the rollout, terminal, or desktop reply transport.
+		return fmt.Errorf("question cancellation is unavailable through this Codex answer route")
 	}
 	if waitUntilIdle {
 		unlock, ok := n.typing.tryLock(session)
@@ -819,6 +870,9 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 			}
 		}
 		if card == nil {
+			if waitUntilIdle && strings.HasPrefix(id, "cxq_") && n.nativeQuestionReadUnknown(ctx, session) {
+				return codexAnswerWaiting("The question source is temporarily unavailable.", "transcript_unavailable")
+			}
 			if waitUntilIdle {
 				return refusal(proto.CodexAnswerGone, "The Agent has ended or the question is no longer open.", nil)
 			}
@@ -840,6 +894,9 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 	if card == nil {
 		return refusal(screen.PromptChanged, "Codex 已经不在等这个回答了（可能在电脑上答过了，或者这一轮被中断了），这次什么都没输入。", nil)
 	}
+	if card.ix.QuestionSourceUnavailable {
+		return codexAnswerWaiting("The question source is temporarily unavailable.", "transcript_unavailable")
+	}
 	var err error
 	switch {
 	case card.approval != nil:
@@ -851,7 +908,7 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 		if held {
 			return refusal("codex_busy", "Codex is already processing this answer.", nil)
 		}
-		err = n.codexReplyDesktop(ctx, session, card, r)
+		err = n.codexReplyDesktop(ctx, session, card, r, waitUntilIdle, allowNative)
 	case card.ix.CanQueueAnswer && waitUntilIdle:
 		err = n.deliverCodexQuestion(ctx, session, card, r, allowNative)
 	case card.ask.Async && n.codexJoined(session):
@@ -974,31 +1031,6 @@ var pastedRE = lazyre.New(`^\[Pasted Content \d+ chars\]$`)
 
 func codexPasted(draft, text string) bool {
 	return pastedRE.MatchString(draft) || codexFirstPromptShown(draft, text)
-}
-
-// Desktop answers need their own turn. Do not queue them behind a running turn: the question may be answered in the App in the meantime.
-func (n *Node) codexReplyDesktop(ctx context.Context, session string, card *codexCard, r proto.Resolution) error {
-	msg, err := codexReplyText(card, r)
-	if err != nil {
-		return err
-	}
-	src := *card.desktop
-	if !codexDesktopAvailable(src.home) || !codexDesktopChat(src) {
-		return codexDesktopUnavailable(ctx)
-	}
-	t := codexDesktopQueue.thread(src)
-	t.send.Lock()
-	defer t.send.Unlock()
-	working, mark := n.codexDesktopTurnState(src)
-	if len(t.held) != 0 || working || t.recentlyStarted(mark) {
-		return refusal("codex_busy", "Codex is still working. Wait for this turn to finish, then answer again.", nil)
-	}
-	for _, current := range n.codexCardsNow(ctx, session) {
-		if current.ix.ID == card.ix.ID {
-			return t.start(ctx, n, []codexDesktopMessage{{text: msg}}, mark)
-		}
-	}
-	return refusal(screen.PromptChanged, "Codex is no longer waiting for this answer.", nil)
 }
 
 // codexReply answers an async question: the reply envelope Codex's own clients send, as a message.

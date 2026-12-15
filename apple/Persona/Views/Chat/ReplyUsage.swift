@@ -1,9 +1,16 @@
 import SwiftUI
+#if os(iOS)
+import PersonaModuleAPI
+import PersonaWire
+#endif
 
 extension EnvironmentValues {
     /// What each finished reply says under itself, keyed by that reply's item id. Empty until the page has heard from
     /// the catalog, and on every screen that is not this chat.
     @Entry var replyUsage: [String: ReplyUsageView] = [:]
+    /// Finished reply item ids whose usage is waiting on model prices (#28697): quiet reply model labels hold off
+    /// while pending so a priced reply never flashes a model label and then removes it.
+    @Entry var replyUsagePending: Set<String> = []
 }
 
 /// The label under one finished reply, and the card a tap opens (#5470, the web's reply bar; one card for an Agent's turn
@@ -26,17 +33,28 @@ struct ReplyUsageFooter: View {
     @Environment(\.replyTranslationGroup) private var group
     @Environment(\.rowMemoScope) private var memoScope
     @State private var open = false
+    #if os(iOS)
+    @Environment(\.messagePlacementHub) private var hub
+    #endif
 
     var body: some View {
+        #if os(iOS)
+        let placement = hub?.uiPlacementProjection(in: MessageFooterPlacement.region.id)
+        let showsTranslate = placement?.deviceVisibility(of: MessageFooterPlacement.translate.id) == nil
+        let showsUsage = placement?.deviceVisibility(of: MessageFooterPlacement.turnUsage.id) == nil
+        #else
+        let showsTranslate = true
+        let showsUsage = true
+        #endif
         let view = usage[item.id]
         if let group, answers.contains(item.id), let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           case let row = ReplyTranslations.shared.row(RowMemo.key(memoScope, item.id)),
-           ReplyLanguage.offersTranslation(item.textLang, target: ReplyTranslations.target) || row.translating(text) {
+           case let row = ReplyTranslations.shared.row(RowMemo.renderKey(memoScope, item)),
+           (showsTranslate && ReplyLanguage.offersTranslation(item.textLang, target: ReplyTranslations.target)) || row.translating(text) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 ReplyTranslationStatus(row: row, text: text)
                 HStack(spacing: Theme.Space.sm) {
-                    ReplyTranslationControl(row: row, text: text, group: group)
-                    if let view { usageLine(view) }
+                    if showsTranslate { ReplyTranslationControl(row: row, text: text, group: group) }
+                    if let view { usageLine(view, showsUsage: showsUsage) }
                 }
                 // Translate's 44 pt reach past the row, which is as tall as its icon.
                 .padding(.vertical, -Theme.Space.sm)
@@ -46,26 +64,28 @@ struct ReplyUsageFooter: View {
             // 12 pt under the reply: at 4 pt a press on its last line went to Translate below it (#24011).
             .padding(.top, Theme.Space.m)
         } else if let view {
-            usageLine(view)
+            usageLine(view, showsUsage: showsUsage)
                 .font(Theme.Font.caption)
                 .foregroundStyle(Theme.Reply.secondaryInk)
                 .padding(.top, Theme.Space.m)
         }
     }
 
-    private func usageLine(_ view: ReplyUsageView) -> some View {
+    private func usageLine(_ view: ReplyUsageView, showsUsage: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
             if let ts = item.ts, ts.isMeaningful {
                 Text(ts.formatted(date: .omitted, time: .shortened))
                     .lineLimit(1)
             }
-            Button {
-                open = true
-            } label: {
-                Text(view.label).buttonLabelLine()
+            if showsUsage {
+                Button {
+                    open = true
+                } label: {
+                    Text(view.label).buttonLabelLine()
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(view.actionLabel)
             }
-            .buttonStyle(.plain)
-            .accessibilityHint(view.actionLabel)
         }
         .accessibilityIdentifier("chat.reply-usage")
         .onAppear {
@@ -101,12 +121,20 @@ extension ReplyTranslations {
     /// Translate in a reply's long-press menu (#21695): for a reply that has the footer but no button in it because the
     /// hub said it is already in the interface language, read from the reply row's environment as the bar opens
     /// (`MessageLongPress`). Nil for anything else, and while its translation already runs or shows.
-    func menuAction(for bar: MessageBarInfo, in env: EnvironmentValues?) -> (() -> Void)? {
-        guard let env, !bar.isUser, !bar.pending, let item = bar.starItem, let group = env.replyTranslationGroup,
-              env.replyAnswers.contains(item.id), let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !ReplyLanguage.offersTranslation(item.textLang, target: Self.target) else { return nil }
-        let key = RowMemo.key(env.rowMemoScope, item.id)
-        guard !row(key).translating(text) else { return nil }
+    func menuAction(for bar: MessageBarInfo, in env: EnvironmentValues?, includesFooter: Bool = false) -> (() -> Void)? {
+        guard let env else { return nil }
+        return menuAction(for: bar, group: env.replyTranslationGroup, memoScope: env.rowMemoScope,
+                          finished: env.replyAnswers.contains(bar.id), includesFooter: includesFooter)
+    }
+
+    func menuAction(for bar: MessageBarInfo, group: String?, memoScope: String, finished: Bool,
+                    includesFooter: Bool) -> (() -> Void)? {
+        guard !bar.isUser, !bar.pending, let item = bar.starItem, let group, finished,
+              let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let key = RowMemo.renderKey(memoScope, item)
+        if !includesFooter {
+            guard !ReplyLanguage.offersTranslation(item.textLang, target: Self.target), !row(key).translating(text) else { return nil }
+        }
         return { [weak self] in self?.toggle(row: key, text: text, group: group) }
     }
 }
@@ -114,7 +142,7 @@ extension ReplyTranslations {
 /// The card in a sheet a tap on the cost opens, as tall as the card (the owner, 2026-12-06: no empty half sheet under it).
 /// Measured inside the scroll view, as `KBRemoveLinkSheet` does: a card taller than the screen (the largest text
 /// sizes) gets the tallest sheet the system gives and scrolls; `.medium` only until it is measured.
-private struct ReplyUsageDetails: View {
+struct ReplyUsageDetails: View {
     var detail: ReplyUsageDetail
     var lines: [String]
     @State private var height: CGFloat = 0
@@ -144,6 +172,7 @@ struct ReplyUsageLoader: ViewModifier {
     var group: String
     var catalog: @MainActor ([String]) async throws -> [String: ModelPrice?]
     @State private var map: [String: ReplyUsageView] = [:]
+    @State private var pending: Set<String> = []
     /// Each finished exchange's last reply: where Translate goes (the web's reply bar).
     @State private var answers: Set<String> = []
     @State private var box = ReplyUsageBox()
@@ -156,6 +185,7 @@ struct ReplyUsageLoader: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environment(\.replyUsage, map)
+            .environment(\.replyUsagePending, pending)
             .environment(\.replyAnswers, answers)
             .environment(\.replyTranslationGroup, canAsk ? group : nil)
             .task(id: itemKey) {
@@ -167,18 +197,24 @@ struct ReplyUsageLoader: ViewModifier {
                 let key = ReplyUsageText.catalogIDs(exchanges).joined(separator: "\n")
                 if key != idsKey { idsKey = key }
                 map = ReplyUsageText.views(box)
+                pending = ReplyUsageText.pendingIDs(box)
             }
             .task(id: canAsk ? idsKey : "") {
                 guard canAsk, !idsKey.isEmpty else { return }
                 prepare()
-                box.book.onUpdate = { map = ReplyUsageText.views(box) }
+                box.book.onUpdate = {
+                    map = ReplyUsageText.views(box)
+                    pending = ReplyUsageText.pendingIDs(box)
+                }
                 box.book.request(idsKey.split(separator: "\n").map(String.init))
                 do {
                     try await box.book.drain()
                 } catch {
+                    pending = ReplyUsageText.pendingIDs(box)
                     return
                 }
                 map = ReplyUsageText.views(box)
+                pending = ReplyUsageText.pendingIDs(box)
             }
             .onChange(of: hideAnswerID) { _, _ in publish() }
             .onChange(of: persona) { _, _ in publish() }
@@ -196,6 +232,7 @@ struct ReplyUsageLoader: ViewModifier {
     private func publish() {
         prepare()
         map = ReplyUsageText.views(box)
+        pending = ReplyUsageText.pendingIDs(box)
         publishAnswers()
     }
 
@@ -250,6 +287,16 @@ enum ReplyUsageText {
             for id in summarize(ex.usage).map(catalogIds) ?? [] where seen.insert(id).inserted { ids.append(id) }
         }
         return ids
+    }
+
+    fileprivate static func pendingIDs(_ box: ReplyUsageBox) -> Set<String> {
+        var out: Set<String> = []
+        for ex in box.exchanges {
+            guard let summary = summarize(ex.usage), let answer = ex.answerID, answer != box.hide else { continue }
+            let ids = catalogIds(summary)
+            if !ids.isEmpty, !box.book.ready(ids) { out.insert(answer) }
+        }
+        return out
     }
 
     fileprivate static func views(_ box: ReplyUsageBox) -> [String: ReplyUsageView] {

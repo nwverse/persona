@@ -10,10 +10,9 @@ import {
   formatSettingsV2CategoryPage,
   hubUpdatePayloadFromRecord,
   isSettingsV2CategoryPage,
-  isSettingsV2Enabled,
-  isSettingsV2RecordEnabled,
   modifiedSettingsV2Categories,
   parseSettingsV2CategoryPage,
+  resolveSettingsV2AccessMode,
   resolveSettingsV2CategoryDestination,
   resolveSettingsV2HubBadge,
   searchSettingsV2,
@@ -64,35 +63,30 @@ function defaultPairedContext(overrides = {}) {
     ],
     hasScreenSharing: true,
     hasAlarms: true,
-    useIntegrationsV2: true,
     ...overrides
   };
 }
 
-test('Settings v2 gating is strictly enabled only when assistant.settings_v2 === true', () => {
-  assert.equal(isSettingsV2Enabled(undefined), false);
-  assert.equal(isSettingsV2Enabled(null), false);
-  assert.equal(isSettingsV2Enabled({}), false);
-  assert.equal(isSettingsV2Enabled({ settings_v2: false }), false);
-  assert.equal(isSettingsV2Enabled({ settings_v2: true }), true);
-
-  assert.equal(isSettingsV2RecordEnabled(undefined), false);
-  assert.equal(isSettingsV2RecordEnabled({ settings_v2: 'true' }), false);
-  assert.equal(isSettingsV2RecordEnabled({ settings_v2: true }), true);
+test('Settings v2 classifies all four connection states and parses assistant snapshots without settings_v2 gating', () => {
+  assert.equal(resolveSettingsV2AccessMode(false, false, false), 'unpaired');
+  assert.equal(resolveSettingsV2AccessMode(false, false, true), 'unpaired');
+  assert.equal(resolveSettingsV2AccessMode(true, true, true), 'demo');
+  assert.equal(resolveSettingsV2AccessMode(false, true, false), 'demo');
+  assert.equal(resolveSettingsV2AccessMode(true, false, false), 'offline');
+  assert.equal(resolveSettingsV2AccessMode(true, false, true), 'paired');
 
   const snap = assistantSnapshotFromRecord({
-    settings_v2: true,
+    settings_v2: false,
     todos_v2: true,
     next_suggestions: false,
     default_permission_mode: 'acceptEdits'
   });
-  assert.equal(isSettingsV2Enabled(snap), true);
-  assert.equal(snap.todos_v2, true);
   assert.equal(snap.next_suggestions, false);
   assert.equal(snap.default_permission_mode, 'acceptEdits');
+  assert.equal(modifiedSettingsV2Categories(snap, {}).has('labs'), false);
 });
 
-test('Settings v2 defines 4 flat groups with assistant scoping and all 15 categories', () => {
+test('Settings v2 defines 4 flat groups with assistant scoping and all 17 categories', () => {
   const groups = settingsV2Groups();
   assert.deepEqual(
     groups.map((g) => g.id),
@@ -115,7 +109,7 @@ test('Settings v2 defines 4 flat groups with assistant scoping and all 15 catego
   );
   assert.deepEqual(
     sections.find((s) => s.group.id === 'capabilities')?.categories.map((c) => c.id),
-    ['models', 'agents', 'integrations']
+    ['models', 'agents', 'repositories', 'skills', 'integrations']
   );
   assert.deepEqual(
     sections.find((s) => s.group.id === 'system')?.categories.map((c) => c.id),
@@ -147,7 +141,15 @@ test('single-entry categories route directly while multi-entry categories open v
     page: 'labs'
   });
 
-  for (const multiCat of ['general', 'appearance', 'assistant', 'memory', 'automation', 'safety', 'models', 'agents', 'integrations', 'modules', 'devices', 'hub']) {
+  const integrationsTarget = resolveSettingsV2CategoryDestination('integrations', ctx);
+  assert.deepEqual(integrationsTarget, {
+    kind: 'direct',
+    category: 'integrations',
+    page: 'integrations'
+  });
+  assert.deepEqual(settingsV2EntriesInCategory('integrations', ctx).map((e) => e.id), ['integrations']);
+
+  for (const multiCat of ['general', 'appearance', 'assistant', 'memory', 'automation', 'safety', 'models', 'agents', 'modules', 'devices', 'hub']) {
     const target = resolveSettingsV2CategoryDestination(multiCat, ctx);
     assert.equal(target.kind, 'category', multiCat);
     assert.equal(target.page, SETTINGS_V2_CATEGORY_PREFIX + multiCat);
@@ -169,8 +171,7 @@ test('unpaired and demo visibility gating hides Hub-only groups cleanly', () => 
     pairedHub: false,
     features: [],
     hasScreenSharing: false,
-    hasAlarms: false,
-    useIntegrationsV2: false
+    hasAlarms: false
   });
   const sections = settingsV2Sections(demoCtx);
   assert.deepEqual(sections.map((s) => s.group.id), ['preferences', 'system']);
@@ -181,12 +182,24 @@ test('unpaired and demo visibility gating hides Hub-only groups cleanly', () => 
   assert.equal(settingsV2EntriesInCategory('hub', demoCtx).length, 0);
   assert.equal(settingsV2EntriesInCategory('labs', demoCtx).length, 0);
 
+  // Local preferences, pairing, about, and diagnostics stay reachable and searchable when unpaired or in Demo mode.
+  const generalIds = settingsV2EntriesInCategory('general', demoCtx).map((e) => e.id);
+  assert.deepEqual(generalIds, ['phone_language_options', 'translation', 'navigation_order', 'storage', 'about']);
+  const appearanceIds = settingsV2EntriesInCategory('appearance', demoCtx).map((e) => e.id);
+  assert.deepEqual(appearanceIds, ['appearance', 'phone_look_color', 'phone_look_style', 'phone_look_scheme', 'phone_agent_layout']);
+  assert.deepEqual(settingsV2EntriesInCategory('notifications', demoCtx).map((e) => e.id), ['notifications']);
+  assert.deepEqual(settingsV2EntriesInCategory('devices', demoCtx).map((e) => e.id), ['phone_pairing', 'diagnostics']);
+  assert.ok(searchSettingsV2('hub', demoCtx, (k) => k).entries.some((m) => m.routePage === 'phone_pairing'));
+  assert.ok(searchSettingsV2('pair', demoCtx, (k) => k).entries.some((m) => m.routePage === 'phone_pairing'));
+  assert.ok(searchSettingsV2('连接', demoCtx, (k) => k).entries.some((m) => m.routePage === 'phone_pairing'));
+  assert.ok(searchSettingsV2('diagnostics', demoCtx, (k) => k).entries.some((m) => m.routePage === 'diagnostics'));
+  assert.ok(searchSettingsV2('about', demoCtx, (k) => k).entries.some((m) => m.routePage === 'about'));
+
   // Without optional features, gated capability items omit cleanly without breaking core entries.
   const minimalPaired = defaultPairedContext({
     features: ['model_configuration', 'modules'],
     hasScreenSharing: false,
-    hasAlarms: false,
-    useIntegrationsV2: false
+    hasAlarms: false
   });
   // Core paired entries NEVER rely on synthetic feature flags and stay visible on minimal real hubs.
   assert.ok(settingsV2EntriesInCategory('assistant', minimalPaired).some((e) => e.id === 'assistant'));
@@ -208,17 +221,8 @@ test('unpaired and demo visibility gating hides Hub-only groups cleanly', () => 
   const olderHubMods = settingsV2EntriesInCategory('modules', defaultPairedContext({ features: ['model_configuration'] })).map((e) => e.id);
   assert.ok(olderHubMods.includes('phone_meeting_options'));
 
-  const integIds = settingsV2EntriesInCategory('integrations', minimalPaired).map((e) => e.id);
-  assert.ok(!integIds.includes('integrations'));
-  assert.ok(!integIds.includes('phone_inbox_sources'));
-  assert.ok(!integIds.includes('extensions'));
-  assert.ok(integIds.includes('channels'));
-  assert.ok(integIds.includes('connectors'));
-
-  // Either extension_manager or plugin_manager activates extensions.
-  const pluginHubInteg = settingsV2EntriesInCategory('integrations', defaultPairedContext({ features: ['plugin_manager'] })).map((e) => e.id);
-  assert.ok(pluginHubInteg.includes('extensions'));
-  assert.ok(!pluginHubInteg.includes('phone_inbox_sources'));
+  assert.deepEqual(settingsV2EntriesInCategory('integrations', minimalPaired).map((e) => e.id), ['integrations']);
+  assert.equal(resolveSettingsV2CategoryDestination('integrations', minimalPaired).page, 'integrations');
 });
 
 test('cross-category search matches category titles and entry aliases across all 4 locales', () => {
@@ -245,6 +249,12 @@ test('cross-category search matches category titles and entry aliases across all
     const claudeRes = searchSettingsV2('claude', ctx, tr);
     assert.ok(claudeRes.entries.some((m) => m.routePage === 'phone_claude_config'), `${locale} claude`);
 
+    assert.equal(tr(settingsV2CategoryMeta('integrations').titleKey), tr('integrations_v2_title'));
+    for (const titleKey of ['channels', 'connectors', 'phone_inbox_sources', 'extensions']) {
+      const results = searchSettingsV2(tr(titleKey), ctx, tr).entries.filter((m) => m.entry.category === 'integrations');
+      assert.deepEqual(results.map((m) => m.routePage), ['integrations'], `${locale} ${titleKey}`);
+    }
+
     // Empty/whitespace returns no matches.
     assert.deepEqual(searchSettingsV2('   ', ctx, tr), { categories: [], entries: [] });
   }
@@ -260,13 +270,11 @@ test('modified only detects customized assistant and device settings with zero d
   const ctx = defaultPairedContext();
   // Untouched default server assistant response (`profile.go` view defaults).
   const defaultAssistantRecord = assistantSnapshotFromRecord({
-    settings_v2: false,
-    todos_v2: true,
-    integrations_v2: true,
+    settings_v2: true,
     memory_dreaming: false,
     agents_highlights: false,
     timeline_highlights: false,
-    tasks_kernel: false,
+    tasks_kernel: true,
     intelligent_ui_v1: false,
     owner_words_triage_enabled: false,
     owner_reply_approval: false,
@@ -309,7 +317,7 @@ test('modified only detects customized assistant and device settings with zero d
   // Real modified server and device preferences mark exact matching categories.
   const modified = modifiedSettingsV2Categories(
     assistantSnapshotFromRecord({
-      settings_v2: true,
+      main_tasks_quiet: false,
       owner_words_triage_enabled: true,
       memory_dreaming: true,
       kb_topics: false,
@@ -337,15 +345,19 @@ test('modified only detects customized assistant and device settings with zero d
   assert.ok(modifiedSettingsV2Categories({ start_requested_tasks: false }, {}).has('automation'));
   assert.ok(modifiedSettingsV2Categories({ main_supervises_own_tasks: true }, {}).has('automation'));
   assert.ok(modifiedSettingsV2Categories({ agent_tasks: true }, {}).has('automation'));
-  assert.ok(modifiedSettingsV2Categories({ orchestration_policy: 'model_led' }, {}).has('automation'));
+  assert.ok(modifiedSettingsV2Categories({ orchestration_policy: 'autonomous' }, {}).has('automation'));
+  // Two tiers (#29028): only Autonomous counts as modified; the default and a retired model_led do not.
+  assert.ok(!modifiedSettingsV2Categories({ orchestration_policy: 'guided' }, {}).has('automation'));
+  assert.ok(!modifiedSettingsV2Categories({ orchestration_policy: 'model_led' }, {}).has('automation'));
   assert.ok(modifiedSettingsV2Categories({ agents_highlights: true }, {}).has('labs'));
-  assert.ok(modifiedSettingsV2Categories({ todos_v2: false }, {}).has('labs'));
+  assert.ok(!modifiedSettingsV2Categories(assistantSnapshotFromRecord({ todos_v2: false }), {}).has('labs'));
 
   const filtered = settingsV2Sections(ctx, true, modified);
   assert.deepEqual(filtered.map((s) => s.group.id), ['preferences', 'intelligence', 'system']);
 
-  // Selective lab only -> only System group appears when Modified only is active.
-  const labsOnly = modifiedSettingsV2Categories({ settings_v2: true }, {});
+  // Selective lab only -> only System group appears when Modified only is active; older-Hub settings_v2: false is ignored.
+  assert.equal(modifiedSettingsV2Categories(assistantSnapshotFromRecord({ settings_v2: false }), {}).size, 0);
+  const labsOnly = modifiedSettingsV2Categories({ timeline_highlights: true }, {});
   assert.deepEqual([...labsOnly], ['labs']);
   const labsOnlySections = settingsV2Sections(ctx, true, labsOnly);
   assert.equal(labsOnlySections.length, 1);
@@ -452,22 +464,80 @@ test('SettingsV2View, SettingsPage, Index, and LabsSettingsPage obey design syst
   assert.match(v2View, /Tokens\.controlBar/);
   assert.match(v2View, /else if \(action === 'first_chat'\) this\.onStartFirstChat\(\);/);
 
-  // SettingsPage and Index gate behind settings_v2 while preserving legacy SettingsDirectory and weekly_review.
-  assert.match(settingsPage, /settingsV2Store\.isEnabled\(this\.model\)/);
-  assert.match(settingsPage, /isSettingsV2CategoryPage\(this\.page\)/);
+  // Unpaired and Demo cards render in SettingsV2View with clear pairing and demo exit actions.
+  assert.match(v2View, /resolveSettingsV2AccessMode\(/);
+  assert.match(v2View, /id\('settings_v2\.unpaired_card'\)/);
+  assert.match(v2View, /id\('settings_v2\.unpaired\.pair'\)/);
+  assert.match(v2View, /id\('settings_v2\.unpaired\.demo'\)/);
+  assert.match(v2View, /id\('settings_v2\.demo_card'\)/);
+  assert.match(v2View, /id\('settings_v2\.demo\.pair'\)/);
+  assert.match(v2View, /id\('settings_v2\.demo\.exit'\)/);
+
+  // SettingsPage and Index cut over to the single SettingsV2Home/SettingsV2View home without settings_v2 toggle gating.
+  assert.doesNotMatch(settingsPage, /settingsV2Store\.isEnabled/);
+  assert.match(settingsPage, /this\.page === '' \|\| this\.page === 'settings_v2' \|\| isSettingsV2CategoryPage\(this\.page\)/);
   assert.match(settingsPage, /else this\.delegatedPage\(\)/);
 
-  assert.match(indexSrc, /this\.settingsV2Store\.isEnabled\(this\.model\)/);
-  assert.match(indexSrc, /SettingsV2Home\(/);
-  assert.match(indexSrc, /SettingsDirectory\(/);
+  const settingsRootBlock = indexSrc.slice(
+    indexSrc.indexOf('@Builder private settingsRoot('),
+    indexSrc.indexOf('@Builder settingsList()')
+  );
+  assert.doesNotMatch(indexSrc, /settingsV2Store\.isEnabled/);
+  assert.match(settingsRootBlock, /SettingsV2Home\(/);
+  assert.doesNotMatch(settingsRootBlock, /SettingsDirectory\(/);
+  assert.match(settingsRootBlock, /onPair:\s*\(\)\s*=>\s*this\.pairFromSettings\(\)/);
+  assert.match(settingsRootBlock, /onDemo:\s*\(\)\s*=>/);
+  assert.match(settingsRootBlock, /onExitDemo:\s*\(\)\s*=>/);
   assert.match(indexSrc, /isSettingsV2CategoryPage\(this\.phoneSettingsPage\)/);
+  assert.match(indexSrc, /!this\.model\.profile\.id && \['notifications', 'translation', 'diagnostics'\]\.includes\(page\)/);
   assert.match(indexSrc, /if \(page === 'weekly_review'\) \{ this\.phoneSettingsShown = false; this\.spacesShown = false; this\.openWeeklyReviewSheet\(\); return; \}/);
 
-  // SettingsV2State queues forced/revision-bumped refreshes behind in-flight fetches.
+  // Legacy page keys (phone_settings_advanced, settings_v2, weekly_review) remain routable.
+  assert.match(indexSrc, /this\.phoneSettingsPage==='phone_settings_advanced'/);
+  assert.match(indexSrc, /this\.settingsKind\(param\)==='phone_settings_advanced'/);
+
+  // PhoneSettingsDevicePages keeps pairing connect action always reachable while gating Hub-only rows when unpaired/demo.
+  const devicePages = readFileSync(path.join(HARMONY_ROOT, 'entry/src/main/ets/components/PhoneSettingsDevicePages.ets'), 'utf8');
+  assert.match(devicePages, /this\.page==='phone_pairing'[\s\S]*?if \(this\.model\.profile\.id && !this\.model\.demo\)[\s\S]*?settings\.pairing\.connect/);
+
+  // SettingsV2State queues forced/revision-bumped refreshes behind in-flight fetches without an isEnabled gate.
   const stateSrc = readFileSync(path.join(HARMONY_ROOT, 'entry/src/main/ets/models/SettingsV2State.ets'), 'utf8');
   assert.match(stateSrc, /pendingAssistantSync/);
   assert.match(stateSrc, /inFlightAssistantRevision/);
+  assert.doesNotMatch(stateSrc, /isEnabled\(/);
 
-  // Labs toggle updates SettingsV2StateStore synchronously.
-  assert.match(labsSrc, /settingsV2StateStore\.ingestAssistantRecord\(owner, result\)/);
+  // Labs retires settings_v2 switch and duplicate SettingsCopySheet while keeping assistant snapshot sync.
+  assert.doesNotMatch(labsSrc, /settings\.labs\.settings_v2/);
+  assert.doesNotMatch(labsSrc, /toggleSettingsV2/);
+  assert.doesNotMatch(labsSrc, /settings\.labs\.todos_v2|\.todosV2(?:Supported|\b)/);
+  assert.match(labsSrc, /labs_todos_v2_prefs_title/);
+  assert.doesNotMatch(labsSrc, /SettingsCopySheet/);
+  assert.match(labsSrc, /settingsV2StateStore\.ingestAssistantRecord\(/);
+
+  // PhoneAppearanceSettings owns the single SettingsCopySheet entry without settings_v2 gating.
+  const appearanceSrc = readFileSync(path.join(HARMONY_ROOT, 'entry/src/main/ets/components/PhoneAppearanceSettings.ets'), 'utf8');
+  assert.match(appearanceSrc, /SettingsCopySheet\(/);
+  assert.doesNotMatch(appearanceSrc, /resolveSettingsV2Enabled/);
+  assert.doesNotMatch(appearanceSrc, /loadSettingsV2State/);
+});
+
+test('pairing help follows the connected device settings rows in each locale', () => {
+  const context = defaultPairedContext();
+  const target = resolveSettingsV2CategoryDestination('devices', context);
+  assert.equal(target.kind, 'category');
+  const rows = settingsV2EntriesInCategory(target.category, context);
+  const pairing = rows.find(row => row.id === 'phone_pairing');
+  assert.ok(pairing, 'the pairing page must be reachable without using search');
+  assert.ok(rows.some(row => row.id === 'devices'), 'browser approval has a separate signed-in devices row');
+  const steps = ['settings', resolveSettingsLabelKey(target.page),
+    resolveSettingsLabelKey(pairing.routePage || pairing.id), 'net_pair_qr_header'];
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const catalog = loadMergedLocaleCatalog(locale);
+    const labels = steps.map(key => catalog.get(key));
+    assert.ok(labels.every(Boolean), locale);
+    const path = labels.join(' › ');
+    for (const key of ['welcome_action_hint', 'phone_pair_scan_info']) {
+      assert.ok(catalog.get(key)?.includes(path), `${locale} ${key} should point to ${path}`);
+    }
+  }
 });

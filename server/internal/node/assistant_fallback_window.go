@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -139,7 +141,7 @@ func (n *Node) codexDebugModelsScript(launcher string) string {
 	if _, managed := n.managedLauncher(launcher); managed {
 		script += " debug models"
 	}
-	return codexShellWith(script, "debug models")
+	return nodekit.CodexShell(script, "debug models")
 }
 
 // codexDebugModels is the output of launcher's `codex debug models`, run in an empty directory; a variable for tests.
@@ -156,6 +158,9 @@ var codexDebugModels = func(ctx context.Context, n *Node, launcher string) ([]by
 	ctx, cancel := context.WithTimeout(ctx, launcherModelsTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, shell, shellFlag(shell), n.codexDebugModelsScript(launcher), "persona")
+	if runtime.GOOS == "windows" {
+		cmd = shellCLICommand(ctx, shell, n.launcherForScript(launcher)+" debug models", nil)
+	}
 	cmd.Dir = dir
 	killGroupOnCancel(cmd)
 	return cmd.Output()

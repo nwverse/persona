@@ -65,11 +65,13 @@ func TestRuntimePipeOnlyThisAccount(t *testing.T) {
 	}
 }
 
+func init() { makePrivateDir = EnsurePrivateDir }
+
 // Across a Windows Spawn handover, the outgoing RuntimeHost saves its pipe name inside the protected
 // handover directory and closes its listener cleanly, and the replacement RuntimeHost reclaims the
 // exact same pipe name so surviving companion runtimes can reconnect.
 func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
-	root := t.TempDir()
+	root := shortTempDir(t) // its runtime socket, <root>\run\sock\runtime.sock, stays under 108 bytes (#32723)
 	sockDir := PrivateSocketDir(root)
 	if err := EnsurePrivateDir(sockDir); err != nil {
 		t.Fatal(err)
@@ -77,9 +79,9 @@ func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 	handoverDir := WindowsHandoverDir(root)
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
-	rh1 := NewRuntimeHost("v1", filepath.Join(sockDir, "runtime.sock"))
+	rh1 := testRuntimeHost(t, "v1", filepath.Join(sockDir, "runtime.sock"))
 	rh1.logger = log.New(io.Discard, "", 0)
-	if err := rh1.Listen(ctx1); err != nil {
+	if err := listenTestRuntime(ctx1, rh1); err != nil {
 		cancel1()
 		t.Fatal(err)
 	}
@@ -106,10 +108,10 @@ func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 	}
 
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	rh2 := NewRuntimeHost("v2", filepath.Join(sockDir, "runtime.sock"))
+	rh2 := testRuntimeHost(t, "v2", filepath.Join(sockDir, "runtime.sock"))
 	rh2.logger = log.New(io.Discard, "", 0)
 	rh2.SetHandoverPipe(reclaimed)
-	if err := rh2.Listen(ctx2); err != nil {
+	if err := listenTestRuntime(ctx2, rh2); err != nil {
 		cancel2()
 		t.Fatal(err)
 	}

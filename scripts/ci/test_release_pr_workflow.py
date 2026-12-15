@@ -3,10 +3,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PR = ROOT / ".github/workflows/release-pr.yml"
@@ -77,11 +81,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
         })
         for failed in ("failure", "skipped", "cancelled"):
             with self.subTest(platform_result=failed):
-                result = subprocess.run(["bash", "-c", gate["run"]],
+                result = subprocess.run([host_bash.bash(), "-c", gate["run"]],
                                         env=dict(os.environ, CLI_WEB=failed, ANDROID="success", APPLE="success", WINDOWS="success"),
                                         capture_output=True, text=True, timeout=10)
                 self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(subprocess.run(["bash", "-c", gate["run"]],
+        self.assertEqual(subprocess.run([host_bash.bash(), "-c", gate["run"]],
                                         env=dict(os.environ, CLI_WEB="success", ANDROID="success", APPLE="success", WINDOWS="success"),
                                         capture_output=True, text=True, timeout=10).returncode, 0)
         self.assertIn('test "$result" = success', verify_script)
@@ -118,7 +122,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 python.write_text('#!/bin/sh\nprintf called > bind-called\nexit "${BIND_EXIT:-0}"\n')
                 python.chmod(0o755)
                 env = dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"])
-                result = subprocess.run(["bash", "-c", script], cwd=root, env=env,
+                result = subprocess.run([host_bash.bash(), "-c", script], cwd=root, env=env,
                                         capture_output=True, text=True, timeout=20)
                 if missing:
                     self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -127,7 +131,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((root / "release/downloads/install.sh").read_text(), "rendered installer")
                 self.assertTrue((root / "bind-called").exists())
-                failed = subprocess.run(["bash", "-c", script], cwd=root, env=dict(env, BIND_EXIT="37"),
+                failed = subprocess.run([host_bash.bash(), "-c", script], cwd=root, env=dict(env, BIND_EXIT="37"),
                                         capture_output=True, text=True, timeout=20)
                 self.assertEqual(failed.returncode, 37)
                 self.assertIn("unverified artifacts are diagnostic only", failed.stderr)
@@ -162,6 +166,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('subprocess.run(["security", "list-keychains", "-d", "user", "-s", sys.argv[1], *paths], check=True)', script)
         self.assertIn('security list-keychains -d user | grep -F "$PERSONA_SIGNING_KEYCHAIN"', script)
         self.assertNotIn('security list-keychains -d user -s "$PERSONA_SIGNING_KEYCHAIN" $existing', script)
+
+    def test_both_apple_release_jobs_pass_the_push_relay_to_the_release_config(self):
+        # The hosted TestFlight build shipped an empty PersonaPushRelay because no protected value reached
+        # ci_release_config.py (#25892); release.sh refuses one, so a job that drops it fails before the archive.
+        for name, job in (("release-pr", self.pr["jobs"]["apple"]),
+                          ("ios-release", self.ios_release["jobs"]["ios-testflight-release"])):
+            with self.subTest(workflow=name):
+                self.assertEqual(job["environment"], "persona-release")
+                prepare = next(step for step in job["steps"]
+                               if "ci_release_config.py apple" in step.get("run", ""))
+                self.assertEqual(prepare["env"]["PERSONA_PUSH_RELAY"], "${{ secrets.PERSONA_PUSH_RELAY }}")
+                self.assertNotIn("PERSONA_RELEASE_WITHOUT_PUSH_RELAY", str(job))
 
     def test_apple_archive_stages_exact_source_and_resolved_input(self):
         text = PR.read_text()
@@ -325,7 +341,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                                 "[ \"$1\" = ls-remote ] || exit 2\n"
                                 "case \"$REFS\" in *\"$4\"*) exit 0 ;; *) exit 1 ;; esac\n")
                 fake.chmod(0o755)
-                result = subprocess.run(["bash", "-c", fragment], cwd=fixture,
+                result = subprocess.run([host_bash.bash(), "-c", fragment], cwd=fixture,
                                         env=dict(os.environ, PATH=str(fixture) + os.pathsep + os.environ["PATH"],
                                                  branch="release/0.10.0", REFS=refs, REPOSITORY="nwverse/persona"), capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -356,7 +372,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 env = {"PATH": str(fixture) + os.pathsep + os.environ["PATH"], "PYTHON_ARGV_LOG": str(argv_log),
                        "REPOSITORY": "nwverse/persona", "CHANNEL": "beta", "stable": "v0.9.1",
                        "commit": "c" * 40, "previous": "d" * 40}
-                result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + fragment], cwd=fixture, env=env,
+                result = subprocess.run([host_bash.bash(), "-c", "set -euo pipefail\n" + fragment], cwd=fixture, env=env,
                                         capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(argv_log.read_text().splitlines(), prefix + expected)
@@ -452,7 +468,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     **present_flags,
                 }
                 result = subprocess.run(
-                    ["bash", "-c", gate_step["run"]],
+                    [host_bash.bash(), "-c", gate_step["run"]],
                     cwd=ROOT,
                     env=env,
                     capture_output=True,
@@ -650,7 +666,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                             "FAKE_XCODE_VERSION": fake_version,
                         }
                         result = subprocess.run(
-                            ["bash", "-c", script],
+                            [host_bash.bash(), "-c", script],
                             cwd=root,
                             env=env,
                             capture_output=True,
@@ -682,7 +698,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                         "'PERSONA_APPLE_APP_ID': '1', 'PERSONA_APPLE_TEAM_ID': 'T', "
                         "'PERSONA_APP_BUNDLE_ID': 'org.example.app', "
                         "'PERSONA_TESTFLIGHT_FEEDBACK_EMAIL': 'me@example.com', "
-                        "'PERSONA_TESTFLIGHT_EXTERNAL_JSON': '{}'}); "
+                        "'PERSONA_TESTFLIGHT_EXTERNAL_JSON': '{}', "
+                        "'PERSONA_PUSH_RELAY': 'https://relay.example.com/relay'}); "
                         "cfg = json.loads(cfg_path.read_text()); "
                         "assert cfg['xcode'] == ''; "
                         "os.environ['DEVELOPER_DIR'] = '/Applications/Xcode_27.2.app/Contents/Developer'; "

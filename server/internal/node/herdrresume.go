@@ -2,9 +2,11 @@ package node
 
 import (
 	"context"
-	"encoding/base64"
+	"crypto/sha256"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -13,14 +15,15 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // When herdr's server restarts it restores its panes and, once a client attaches, resumes the agents in them with its
 // built-in command: a bare `claude --resume <id>` (session.resume_agents_on_restore, on by default). For a Claude
 // Persona started that drops everything Persona started it with — the launcher (a gateway's credentials: the
-// session silently moved to the user's own subscription), --settings, --mcp-config, Persona's hooks — and a session
-// without a transcript stopped at Claude's login screen (2026-11-04, #1879).
+// session silently moved to another account), --settings, --mcp-config, Persona's hooks — and a session without a
+// transcript stopped at Claude's login screen (#1879).
 //
 // herdr v0.9.5 has no per-pane switch to turn its resume off, but it takes a per-pane resume command: when herdr
 // detects the agent process in the pane (or a reporter claims an unrecognized one), pane.report_agent_session may
@@ -48,8 +51,12 @@ type agentLaunch struct {
 	Agent                            string // "claude" (empty means claude), "codex", "traex", "pi"
 	Launcher, Settings, Hooks, Model string
 	ConfigDir                        string // a pinned Claude profile for a fork or takeover
-	managed                          bool   // a refresh must run through personad launch even if a later catalog omits it
-	Effort                           string // a work agent's explicit effort, empty for its default
+	// Cwd and MCPPolicy select and describe this launch's third-party MCP exposure. MCPPolicy nil is a session from
+	// before the policy existed and resumes with the CLI's historical user/project inheritance.
+	Cwd       string
+	MCPPolicy *agentMCPPolicy
+	managed   bool   // a refresh must run through personad launch even if a later catalog omits it
+	Effort    string // a work agent's explicit effort, empty for its default
 	// Mode is the permission mode the agent resumes in: an agy's (agyModeFlags), and a Claude's that Persona started in
 	// an explicit mode (--permission-mode, #18250). Empty in a record from before it, or for a start without one: the
 	// agent then resumes in its own default, never in a mode no one picked.
@@ -73,12 +80,18 @@ type claudeLaunch = agentLaunch
 // claudeCommandLine is the command that starts Claude for spec with args (--session-id / --resume …, mode flags),
 // quoting with q.
 func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) string) string {
+	if runtime.GOOS == "windows" {
+		q = powerShellQuote
+	}
 	launcher := n.launcherCommandQ(spec.Launcher, q)
 	if spec.ConfigDir != "" {
 		launcher = n.launcherCommandIn(spec.Launcher, spec.ConfigDir, q)
 	}
 	if spec.managed {
 		launcher = q(n.bin) + " launch " + spec.Launcher
+		if runtime.GOOS == "windows" {
+			launcher = "& " + q(n.bin) + " launch " + q(spec.Launcher)
+		}
 		if spec.ConfigDir != "" {
 			launcher = commandInProfile(launcher, spec.ConfigDir, q)
 		}
@@ -99,7 +112,7 @@ func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) 
 	}
 	// This builder also produces the herdr resume_argv and launcher-switch command, which can be constructed
 	// without a fresh startOnce. Refresh the shared mcp.json from the same snapshot the --allowedTools list below
-	// reads, so a resumed Agent registers exactly the namespace set it is permitted (ST3a lifecycle closure). The
+	// reads, so a resumed Agent registers exactly the namespace set it is permitted. The
 	// write is best effort here; the start boundary and node startup write the same file authoritatively.
 	if err := n.writeAgentMCPConfig(); err != nil {
 		n.logf("write agent mcp config for claude command: %v", err)
@@ -117,6 +130,7 @@ func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) 
 	if spec.Display != "" {
 		cmd += " --plugin-dir " + q(spec.Display)
 	}
+	cmd += n.agentMCPCommandSuffix(spec, q)
 	return cmd
 }
 
@@ -157,8 +171,11 @@ func (n *Node) claudeResumeArgv(spec claudeLaunch, id string) (argv []string, ok
 // restored pane with (herdrRestoreShells). A PowerShell pane on Windows gets powerShellResumeArgv; every other shell
 // gets `eval "<command>"` (dquote), exactly the line it got before.
 func (n *Node) resumeArgv(command func(q func(string) string) string) (argv []string, ok bool) {
+	if runtime.GOOS == "windows" && !powerShellPane(herdrRestoreShells(n.home)...) {
+		return nil, false
+	}
 	if shells := herdrRestoreShells(n.home); powerShellPane(shells...) {
-		return powerShellResumeArgv(n.agentStartCommand(command(shellQuote), shellQuote, shells...))
+		return powerShellResumeArgvIn(n.dir, n.agentStartCommand(command(powerShellQuote), powerShellQuote, shells...))
 	}
 	cmd := n.agentCommand(command(dquote), dquote, herdrPaneShell())
 	if !resumeSayable(cmd) {
@@ -167,45 +184,40 @@ func (n *Node) resumeArgv(command func(q func(string) string) string) (argv []st
 	return []string{"eval", cmd}, true
 }
 
-// windowsRestoreShells are the shells for the resume_argv of classic herdr on Windows. herdr opens a restored pane
-// with `[terminal] default_shell`, else pwsh.exe from PATH, else powershell.exe (pane.rs, v0.9.5), whatever the pane
-// ran before, so this is the config half of a new pane's decision (windowsPaneShellDecision): PowerShell, pwsh and no
-// answer are a PowerShell pane; Git Bash, cmd.exe (which can run neither line) and other shells keep the eval line.
+// windowsRestoreShells selects only PowerShell 7 for Windows restore scripts.
+// A config naming a legacy shell cannot register a POSIX eval fallback.
 func windowsRestoreShells(home string) []string {
 	return windowsPaneShellDecision(true, "", nil, herdr.TerminalDefaultShell(home))
 }
 
-// powerShellResumeArgv is the resume_argv for a restored pane that runs PowerShell (Windows PowerShell 5.1 or
-// PowerShell 7), which has no eval and reads the eval line's quotes differently (#9853). It hands cmd, the Agent's
-// POSIX command as a start file in such a pane holds it (agentStartCommand), to Git Bash; herdr types
-//
-//	. '<Git Bash>' -ic '. <(base64 -d <<< <cmd in base64>)'
-//
-// herdr takes only a plain command name first (agent_resume.rs), so the invocation operator is PowerShell's `.`,
-// which runs a program as `&` does. herdr quotes the other elements in apostrophes, which PowerShell reads as its own
-// verbatim strings while none of its single-quote characters is inside. cmd crosses in base64 because every POSIX
-// quoting of a Windows path needs an apostrophe, a double quote or a backslash: herdr refuses apostrophes, a double
-// quote does not survive Windows PowerShell 5.1's rebuilding of native arguments, and PowerShell 7's escaping of
-// quotes and backslashes is not Git Bash's (powerShellSourceCommand). Git Bash sources the decoded command as it
-// sources a start file, so ~/.bashrc launchers apply and the pane stays the Agent's terminal. ok is false without Git
-// Bash, for a Git Bash path herdr or PowerShell cannot take, and over herdr's length limit.
+// powerShellResumeArgv registers a retained private script with a short, Herdr-safe
+// invocation. The complete command stays in UTF-8 script content.
 func powerShellResumeArgv(cmd string) (argv []string, ok bool) {
-	bash, err := powerShellStartShell()
-	if err != nil {
+	return powerShellResumeArgvIn(os.TempDir(), cmd)
+}
+
+func powerShellResumeArgvIn(dir, cmd string) (argv []string, ok bool) {
+	if _, err := powerShellStartShell(); err != nil {
 		return nil, false
 	}
-	argv = []string{".", bash, "-ic", ". <(base64 -d <<< " + base64.StdEncoding.EncodeToString([]byte(cmd)) + ")"}
-	size := 0
-	for _, a := range argv {
-		if strings.ContainsAny(a, "'\u2018\u2019\u201a\u201b") || strings.IndexFunc(a, unicode.IsControl) >= 0 {
-			return nil, false
-		}
-		size += len(a)
-	}
-	if size > maxResumeArgv {
+	if dir == "" {
 		return nil, false
 	}
-	return argv, true
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, false
+	}
+	// A stable, retained script survives repeated Herdr restores, including when
+	// the node is offline. Identical reports reuse the same private file.
+	sum := sha256.Sum256([]byte(cmd))
+	path := filepath.Join(dir, fmt.Sprintf("agent-resume-%x.ps1", sum[:12]))
+	if strings.ContainsAny(path, "'\u2018\u2019\u201a\u201b") || strings.IndexFunc(path, unicode.IsControl) >= 0 || len(path)+1 > maxResumeArgv {
+		return nil, false
+	}
+	content := "$ErrorActionPreference = 'Stop'\n$global:LASTEXITCODE = 0\ntry {\n" + cmd + "\n} catch { [Console]::Error.WriteLine($_.ToString()); $global:LASTEXITCODE = 1 }\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		return nil, false
+	}
+	return []string{".", path}, true
 }
 
 // maxResumeArgv is herdr's limit on a resume_argv's total length (agent_resume.rs, v0.9.5).
@@ -292,8 +304,8 @@ func herdrCodexRestore(args []string) (codexStartFile, error) {
 
 // agentResumeArgv is the resume_argv for an agent Persona started (Claude, Codex, a compatible CLI, pi, the Cursor
 // CLI, the Antigravity CLI). A Codex, and a work agent herdr detects, gets HERDR_AGENT like Claude. A work agent's
-// command keeps its model and effort overrides. Pi names its session, omp requires its session file, and agy adds a
-// verified conversation ID when available.
+// command keeps its model and effort overrides. Pi names its session, omp requires its session file, agy adds a
+// verified conversation ID when available, and Cursor adds `--resume <uuid>` once linked to a native conversation.
 func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok bool) {
 	kind := spec.Agent
 	if kind == "" || kind == "claude" {
@@ -313,7 +325,7 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 	}
 	return n.resumeArgv(func(q func(string) string) string {
 		if kind == "codex" {
-			return q(n.bin) + " codex-start --herdr-resume " + n.herdrCodexLauncher(spec.Launcher, q) + codexTaskFlags(spec.TaskInstructions, q) + " resume " + id
+			return localInvocation(n.bin, q) + " codex-start --herdr-resume " + n.herdrCodexLauncher(spec.Launcher, q) + codexTaskFlags(spec.TaskInstructions, q) + " resume " + id
 		}
 		if _, program, ok := workAgent(kind); ok {
 			launcher := spec.Launcher
@@ -323,7 +335,7 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 			if kind == agyAgent {
 				launcher = n.agyPaneLauncherQ(launcher, q)
 				resumeID = spec.AgyConversation
-				model = agyEffortModel(model, effort)
+				model, _ = n.agyRuntimeModelEffort(spec.Launcher, model, effort)
 				if proto.IsOrchestratorModelID(model) {
 					effort = ""
 				}
@@ -402,12 +414,19 @@ func (n *Node) reportResume(ctx context.Context, h *herdrHost, pane string, spec
 			n.noteAgyConversationMode(spec.ID, spec.AgyConversation, spec.Mode)
 		}
 	}
+	hookActive := launchhook.Configured(nil)
 	argv, ok := n.agentResumeArgv(spec, spec.ID)
+	if hookActive && !ok && n.resumeGoesThroughLaunchHook(spec) {
+		// Never silently skip reporting resume_argv for a hooked launcher or Codex while the launch-exec hook is
+		// active: herdr would otherwise fall back to bare `claude --resume <id>` on restart and bypass the hook.
+		n.logf("herdr resume: %s (%s) reporting fail-closed refusal while %s is active", pane, spec.ID, launchhook.EnvVar)
+		argv, ok = launchhook.RefuseBareResumeArgv(), true
+	}
 	if !ok {
 		if spec.Agent == ompAgent && n.ompKnownFile(spec.ID) == "" {
 			n.logf("herdr resume: %s (%s) is an omp with no known session file: no resume command reported", pane, spec.ID)
 		} else {
-			n.logf("herdr resume: %s (%s) not given a resume command (herdr would refuse it: an apostrophe, a control character or too long; or no Git Bash for a PowerShell pane)", pane, spec.ID)
+			n.logf("herdr resume: %s (%s) not given a resume command (herdr would refuse it: an apostrophe, a control character or too long; or PowerShell 7 / its restore script is unavailable)", pane, spec.ID)
 		}
 		return
 	}
@@ -430,6 +449,10 @@ func (n *Node) reportResume(ctx context.Context, h *herdrHost, pane string, spec
 		// It would answer ok and keep nothing. Settled against this server all the same, so the server an upgrade
 		// brings (a new one) is given the command (backfillResume).
 		n.warnDroppedResume(server, v)
+		if hookActive {
+			n.logf("herdr resume: %s (%s): herdr %s drops resume_argv while %s is active; upgrade herdr to prevent bare restore",
+				pane, spec.ID, v, launchhook.EnvVar)
+		}
 		settled()
 		return
 	}
@@ -456,6 +479,24 @@ func (n *Node) resumeOnSessionStart(pane, id string) {
 	}
 	n.mu.Unlock()
 	if !moved {
+		return
+	}
+	h, isHerdr := n.hosts.Get(host.Herdr).(*herdrHost)
+	if !isHerdr || h.c == nil || host.ParsePane(pane).Kind != host.Herdr {
+		return
+	}
+	n.resumeWait.Add(1)
+	go func() {
+		defer n.resumeWait.Done()
+		n.reportResume(context.Background(), h, pane, spec)
+		n.updatePersonaTabOnSessionMove(context.Background(), h, pane, prevID, id)
+	}()
+}
+
+// reportCursorResumeMove updates herdr's resume command and Persona tab marker after a Persona-started Cursor pane
+// links to its native conversation (`cursor-cli-<uuid>`) or moves to another conversation (`/new`, `/resume`).
+func (n *Node) reportCursorResumeMove(pane, prevID, id string, spec agentLaunch) {
+	if pane == "" || !isCursorSessionID(id) {
 		return
 	}
 	h, isHerdr := n.hosts.Get(host.Herdr).(*herdrHost)
@@ -535,6 +576,13 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		if a.Agent == agyAgent {
 			id = otherSession(a)
 			agy = agyByPane[a.PaneID]
+		} else if a.Agent == cursorAgent {
+			if id == "" {
+				id = otherSession(a)
+			}
+			if !isCursorSessionID(id) && id != otherSession(a) {
+				continue
+			}
 		} else if !validID(id) {
 			continue
 		}
@@ -568,7 +616,7 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		if n.launches == nil {
 			n.launches = map[string]agentLaunch{}
 		}
-		n.launches[a.PaneID] = agentLaunch{Agent: kind, Launcher: st.Launcher, Model: st.Model, Effort: st.ModelEffort, Mode: backfillMode(kind, st), PlanThen: backfillPlanThen(kind, st), ID: id, AgyConversation: agy, TaskInstructions: codexKeptTaskInstructions(st), TaskInstructionFile: st.TaskInstructionFile} // claimed: once
+		n.launches[a.PaneID] = agentLaunch{Agent: kind, Launcher: st.Launcher, Model: st.Model, Effort: st.ModelEffort, Mode: backfillMode(kind, st), PlanThen: backfillPlanThen(kind, st), ID: id, AgyConversation: agy, TaskInstructions: codexKeptTaskInstructions(st), TaskInstructionFile: st.TaskInstructionFile, Cwd: st.Cwd, MCPPolicy: cloneAgentMCPPolicy(st.MCPPolicy)} // claimed: once
 		work = append(work, todo{a.PaneID, id, st, kind, agy})
 	}
 	n.mu.Unlock()
@@ -626,10 +674,28 @@ func (n *Node) backfillResume(agents []host.Agent) {
 				if w.st.ConfigDir != "" {
 					profile = []string{w.st.ConfigDir}
 				}
+				_, managed := n.managedLauncher(w.st.Launcher)
 				settings, hooks := n.claudeStartSettings(ctx, w.st.Launcher, "claude", w.st.Cwd, profile...)
+				settings, policyErr := n.claudePowerShellStartSettings(ctx, w.st.Launcher, w.st.Cwd, settings)
+				if policyErr != nil {
+					n.logf("herdr resume: Claude shell policy could not be prepared: %v", policyErr)
+					if launchhook.Configured(nil) && managed {
+						_ = h.PaneReportResume(ctx, host.ParsePane(w.pane), resumeSource, "claude", w.id, launchhook.RefuseBareResumeArgv())
+					}
+					continue
+				}
 				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, ConfigDir: w.st.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks),
 					TaskInstructionFile: w.st.TaskInstructionFile, Model: n.claudeModelArg(w.st.Launcher, w.st.Model), Effort: w.st.ModelEffort, Plugins: n.claudeLoadsPlugins(ctx), ID: w.id,
-					Mode: backfillMode(w.kind, w.st), PlanThen: backfillPlanThen(w.kind, w.st)}
+					Mode: backfillMode(w.kind, w.st), PlanThen: backfillPlanThen(w.kind, w.st), Cwd: w.st.Cwd, MCPPolicy: cloneAgentMCPPolicy(w.st.MCPPolicy)}
+				var spaceErr error
+				spec.Settings, spec.AdditionalDirs, spaceErr = n.applySpaceClaudeLaunch(ctx, w.st.Launcher, w.st.Cwd, spec.Settings, spec.AdditionalDirs)
+				if spaceErr != nil {
+					n.logf("herdr resume: Space isolation could not be restored for %s: %v", w.id, spaceErr)
+					if launchhook.Configured(nil) && managed {
+						_ = h.PaneReportResume(ctx, host.ParsePane(w.pane), resumeSource, "claude", w.id, launchhook.RefuseBareResumeArgv())
+					}
+					continue
+				}
 			} else {
 				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, Model: w.st.Model, Effort: w.st.ModelEffort, Mode: backfillMode(w.kind, w.st), ID: w.id, AgyConversation: w.agy, TaskInstructions: codexKeptTaskInstructions(w.st)}
 			}
@@ -655,7 +721,7 @@ func agyBackfillMode(kind, mode string) string {
 }
 
 // backfillMode is the permission mode a Persona-started agent found in herdr resumes in, from its persisted state: an
-// agy's AppMode (agyBackfillMode), a Claude's only when it was recorded as an explicit choice (AppModeExplicit: a
+// agy's or Cursor's AppMode, a Claude's only when it was recorded as an explicit choice (AppModeExplicit: a
 // start in that mode, a pick from Persona, or the mode such a start was seen in since, #18250). A Claude record with no
 // mode, or a legacy or default value, stays empty: it resumes in its profile's default, never escalated.
 func backfillMode(kind string, st sessionState) string {
@@ -663,6 +729,9 @@ func backfillMode(kind string, st sessionState) string {
 		if !st.AppModeExplicit || validModes(st.AppMode, "") != nil {
 			return ""
 		}
+		return st.AppMode
+	}
+	if kind == cursorAgent {
 		return st.AppMode
 	}
 	return agyBackfillMode(kind, st.AppMode)
@@ -741,6 +810,19 @@ func (n *Node) noteAgyConversationMode(paneSessionID, conversation, mode string)
 		AppMode:     mode,
 		StartedAt:   st.StartedAt,
 	})
+}
+
+// resumeGoesThroughLaunchHook reports whether restoring spec via herdr passes through `personad launch` or
+// `personad codex-start` (the entry points that enforce PERSONA_LAUNCH_EXEC_HOOK).
+func (n *Node) resumeGoesThroughLaunchHook(spec agentLaunch) bool {
+	if spec.Agent == "codex" || spec.managed {
+		return true
+	}
+	if spec.Launcher != "" {
+		_, managed := n.managedLauncher(spec.Launcher)
+		return managed
+	}
+	return false
 }
 
 // resumeLocks makes the resume reports of one herdr pane take turns (reportResume).

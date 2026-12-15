@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -14,7 +14,7 @@ const LAPSED = [model('gemini-flash-medium', 'Gemini Flash (Medium)'), model('ge
 const FULL = [...LAPSED, model('gemini-carbon-medium', 'Gemini Carbon (Medium)'), model('gemini-carbon-high', 'Gemini Carbon (High)')]
 const CARBON = 'gemini-carbon-high'
 
-async function fixture(t, models, configured = 'Gemini Carbon (High)') {
+async function fixture(t, models, configured = 'Gemini Carbon (High)', options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'agy-stale-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const account = (value) => writeFileSync(join(home, 'account.json'), JSON.stringify(value))
@@ -28,7 +28,7 @@ async function fixture(t, models, configured = 'Gemini Carbon (High)') {
   chmodSync(bin, 0o755)
   const n = await startFakeNode(t)
   const logs = []
-  const runtime = createAgyRuntime({ home, agyDir, agyBin: bin, personadBin: join(home, 'no-personad'), jarvisdBin: join(home, 'no-personad'), stateHome: join(home, '.persona'), socketPath: n.path, catalogIdleMs: 50, log: (m) => logs.push(m) })
+  const runtime = createAgyRuntime({ home, agyDir, agyBin: bin, personadBin: join(home, 'no-personad'), jarvisdBin: join(home, 'no-personad'), stateHome: join(home, '.persona'), socketPath: n.path, catalogIdleMs: 50, log: (m) => logs.push(m), ...options })
   t.after(() => runtime.stop())
   runtime.start()
   await n.ready
@@ -140,6 +140,19 @@ test('after the CLI signs in again, its signed-out agy acp process is replaced',
   assert.equal(f.processes().length, 2)
 })
 
+test('an agy models timeout is not a sign-out: the next discovery keeps the agy acp process', async (t) => {
+  const f = await fixture(t, FULL, undefined, { modelsTimeoutMs: 2000 })
+  assert.equal((await f.check()).ok, true)
+  f.holdDiscovery(true)
+  // models-hold keeps `agy models` waiting until released, so the 2 s limit always runs out first.
+  await assert.rejects(f.n.peer.call('launchers.models', { refresh: true }), /did not answer within/)
+  f.holdDiscovery(false)
+  await f.n.peer.call('launchers.models', { refresh: true })
+  assert.equal((await f.check()).ok, true)
+  assert.equal(f.processes().length, 1)
+  assert.deepEqual(f.logs.filter((line) => /replacing the process/.test(line)), [])
+})
+
 test('a sign-in seen during a running turn replaces the process only after the turn ends', async (t) => {
   const f = await fixture(t, FULL)
   const end = await runningTurn(f)
@@ -241,4 +254,30 @@ test('a call that arrives while agy acp is being replaced waits for the old proc
   assert.equal((await renewed).session.model, CARBON)
   assert.equal(f.processes().length, 2)
   assert.equal(existsSync(join(f.home, 'overlaps')), false)
+})
+
+test('an agy acp process whose start directory was deleted is replaced at the next start once no turn runs on it (#32251)', async (t) => {
+  const f = await fixture(t, FULL)
+  const launchDir = (pid) => dirname(readFileSync(join(f.home, 'log-files'), 'utf8').trim().split('\n')
+    .map((line) => line.split('\t')).find(([p]) => Number(p) === pid)[1])
+  await runningTurn(f)
+  const [first] = f.processes()
+  rmSync(launchDir(first), { recursive: true, force: true })
+
+  // The running turn keeps the process: this start runs on it too, and nothing is cancelled.
+  const { session } = await f.n.peer.call('session.start', { cwd: f.home })
+  assert.deepEqual(f.processes(), [first])
+  f.hold(false)
+  const rows = () => f.n.last('runtime.sessions')?.sessions || []
+  await until('both turns to end', () => rows().some((row) => row.session_id === session.session_id) &&
+    rows().every((row) => row.status !== 'working'))
+  assert.deepEqual(f.calls().filter((call) => call.method === 'session/cancel'), [])
+  assert.deepEqual(f.logs.filter((line) => /prompt error/.test(line)), [])
+
+  await f.n.peer.call('session.start', { cwd: f.home })
+  assert.equal(f.processes().length, 2)
+  const fresh = f.processes()[1]
+  assert.equal(f.calls().filter((call) => call.method === 'session/new').at(-1).pid, fresh)
+  assert.ok(existsSync(launchDir(fresh)))
+  assert.ok(f.logs.some((line) => /replacing the process \(its temporary start directory was deleted\)/.test(line)))
 })

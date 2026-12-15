@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -106,8 +107,8 @@ func (s *Service) todoDecisionRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if ownerFindingDropRequest(r) && row.Source == db.DecisionManual && row.SourceMachine == "" &&
-			strings.HasPrefix(row.Question, findingDropQuestionPrefix) && row.Choice == "Drop" {
+		if _, findingDrop := findingDropID(row.Question); findingDrop && ownerFindingDropRequest(r) &&
+			row.Source == db.DecisionManual && row.SourceMachine == "" && row.Choice == "Drop" {
 			// A model can relay an answer and write a manual decision, but this
 			// provenance is minted only for a direct owner-app decision.
 			row.SourceMessage = findingOwnerDecisionPrefix + row.ID
@@ -295,15 +296,28 @@ func (s *Service) cardDecisions(ctx context.Context, ix proto.Interaction, r pro
 	if err := s.ledgerCardDecisions(ctx, ix, r, status); err != nil {
 		s.logf("entries: card answer could not be recorded: %v", err)
 	}
-	st := s.todoDB()
-	if st == nil {
-		return
+	s.recordCardTodoDecisions(ctx, ix, r, status)
+}
+
+// recordCardTodoDecisions writes todo decision rows and ends the task-bound owner wait. status is the card resolution
+// status: only "resolved" records decisions, so failed/expired answers cannot write a grant. The Action path passes
+// "resolved" itself; the ledger there is recorded strictly, so this half stays separate.
+func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interaction, r proto.Resolution, status string) {
+	// End the bound owner wait and wake the supervisor first: this must not depend on the decision-row eligibility
+	// or on a configured decision store.
+	if todoID := string(ix.TodoID); todoID != "" && s.clearAskUserOwnerWait(ctx, ix, r) {
+		s.signal(superviseSignal{Todo: todoID, Kind: sigOwnerWords, Key: ownerwait.CardAnswerWakeKey(ix.ID),
+			Detail: "The owner answered the task's ask_user card."})
 	}
 	todo, ok := askround.DecisionTodo(ix, r, status)
 	if !ok {
 		return
 	}
 	todoID := string(todo)
+	st := s.todoDB()
+	if st == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -311,17 +325,24 @@ func (s *Service) cardDecisions(ctx context.Context, ix proto.Interaction, r pro
 		return
 	}
 	at := decisionNow()
+	insertCtx := s.cardThreadCtx(ctx, todoID, ix)
 	wrote, last := false, at
 	for i, a := range proto.QuestionAnswers(ix, r) {
 		q, c := decisionText(a.Question), decisionText(a.Answer)
 		if q == "" || c == "" {
 			continue
 		}
-		// A microsecond apart, so they list in the card's order (the list orders by time, then by the random id).
-		at := at.Add(time.Duration(i) * time.Microsecond)
-		ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todoID,
+		at := at.Add(time.Duration(i) * time.Microsecond) // microsecond apart, card order
+		row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todoID,
 			Question: q, Choice: c, Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID,
-			SourceMessage: ix.ID, CreatedAt: at})
+			SourceMessage: ix.ID, CreatedAt: at}
+		// A selected grants_execute option gets the strict-gate round provenance; plain options keep ix.ID. The
+		// component derives the deterministic stamp the two answer paths share; validContinuationDecision still gates.
+		if _, ok := ownerwait.GrantOption(ix, a.Question, a.Answer); ok {
+			row.GrantsExecute = true
+			row.SourceMessage = ownerwait.DecisionSourceMessage(ix.CreatedAt, at)
+		}
+		ok, err := s.insertDecision(insertCtx, st, row)
 		if err != nil {
 			s.logf("decisions: todo %s, card %s: %v", todoID, ix.ID, err)
 			return
@@ -356,14 +377,32 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 		return "You are not working on an open todo: there are no decisions to read or note.", nil
 	}
 	if name == "todo_decisions" {
-		list, err := st.ListTodoDecisions(ctx, t.ID, false)
+		snapshot, err := visual.ReadDecisionSnapshot(ctx, st, t.ID)
 		if err != nil {
 			return "", err
 		}
-		if len(list) == 0 {
-			return fmt.Sprintf("Todo %s (%q) has no decisions yet.", t.ID, t.Title), nil
+		doneAt := t.DoneAt
+		if snapshot.Todo() != nil {
+			t.Title, doneAt = snapshot.Todo().Title, snapshot.Todo().DoneAt
 		}
-		b, _ := json.Marshal(map[string]any{"todo": map[string]string{"id": t.ID, "title": t.Title}, "decisions": agentDecisionViews(t, list)})
+		if snapshot.Title() != "" {
+			t.Title = snapshot.Title()
+		}
+		todoView := any(map[string]string{"id": t.ID, "title": t.Title})
+		if snapshot.Todo() != nil {
+			todoView = db.NewTodoMaterialView(snapshot.Todo())
+		}
+		response := map[string]any{
+			"todo":              todoView,
+			"decisions":         visual.DecisionViews(doneAt, snapshot.Decisions()),
+			"blockers":          visual.BlockerViews(snapshot.Blockers()),
+			"observations":      snapshot.Observations(),
+			"material_revision": snapshot.Revision(),
+		}
+		if len(snapshot.Decisions()) == 0 {
+			response["message"] = fmt.Sprintf("Todo %s (%q) has no decisions yet.", t.ID, t.Title)
+		}
+		b, _ := json.Marshal(response)
 		return string(b), nil
 	}
 	var a struct {
@@ -411,36 +450,7 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 }
 
 // agentDecisionView is a decision as todo_decisions gives it to an agent: who made the call, in words.
-type agentDecisionView struct {
-	ID               string     `json:"id"`
-	Question         string     `json:"question"`
-	Choice           string     `json:"choice"`
-	Reason           string     `json:"reason,omitempty"`
-	By               string     `json:"by"` // user / agent
-	Supersedes       string     `json:"supersedes,omitempty"`
-	At               string     `json:"at"`
-	PhaseCompletedAt *time.Time `json:"phase_completed_at,omitempty"`
-	SourceSession    string     `json:"source_session,omitempty"`
-	Historical       bool       `json:"historical,omitempty"`
-}
-
-func agentDecisionViews(todo Todo, list []db.TodoDecisionRow) []agentDecisionView {
-	out := make([]agentDecisionView, 0, len(list))
-	for _, r := range list {
-		by := "user"
-		if r.Source == db.DecisionAgent || r.Source == db.DecisionOutcome {
-			by = "agent"
-		}
-		view := agentDecisionView{ID: r.ID, Question: r.Question, Choice: r.Choice, Reason: r.Reason, By: by,
-			Supersedes: r.SupersedesID, At: r.CreatedAt.UTC().Format(time.RFC3339)}
-		if at, ok := completionOfDecision(r); ok {
-			view.PhaseCompletedAt, view.SourceSession = &at, r.SourceSession
-			_, view.Historical = earlierPhase(todo, r)
-		}
-		out = append(out, view)
-	}
-	return out
-}
+type agentDecisionView = assistantwire.TodoAgentDecisionView
 
 // decisionsChanged: the store bumped the todo's updated_at with its decisions; the kept todo follows, and the apps
 // refetch (they reload a todo's decisions when its updated_at moves).

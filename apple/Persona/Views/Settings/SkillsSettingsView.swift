@@ -426,8 +426,9 @@ struct SkillsSettingsView: View {
                     Haptics.tap()
                     showImportSheet = true
                 } label: {
-                    ThemedIcon(Theme.Icon.upload)
+                    ToolbarIcon(Theme.Icon.upload)
                 }
+                .tint(.primary)
                 .accessibilityLabel(String(localized: "Import Skill ZIP [Settings Skills]"))
                 .accessibilityIdentifier("settings-skills-import")
             }
@@ -787,9 +788,9 @@ private struct CLISkillRowView: View {
                             look: bucket == .builtin ? .outline : .tint(Theme.accent),
                             compact: true
                         )
-                        ThemedIcon(isExpanded ? Theme.Icon.collapse : Theme.Icon.expand)
+                        DisclosureChevron(open: isExpanded)
                             .font(Theme.Font.label)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.accent)
                     }
 
                     if let description = item.skill.description?.trimmingCharacters(in: .whitespacesAndNewlines),

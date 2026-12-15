@@ -85,7 +85,7 @@ case "${1:-}" in
     if [ "${2:-}" = "list" ]; then
       cat <<'JSON'
 [
-  {"name":"example","appId":"cli_example","brand":"feishu","user":"Example User","tokenStatus":"valid"},
+  {"name":"example","appId":"cli_example","brand":"feishu","user":"Example User","tokenStatus":"valid","active":true},
   {"name":"other","appId":"cli_other","brand":"lark","user":"","tokenStatus":"signed_out"},
   {"name":"persona","appId":"cli_example","brand":"feishu","user":"Example User","tokenStatus":"valid"}
 ]
@@ -209,10 +209,14 @@ JSON
         esac
         ;;
       *:+chat-messages-list|*:+threads-messages-list)
-        case " $* " in
-          *" oc_example_dm "*) cat "$base/messages_dm.json" ;;
-          *) cat "$base/messages.json" ;;
-        esac
+        if [ -n "${LARKCLI_FAKE_MESSAGES:-}" ]; then
+          cat "$LARKCLI_FAKE_MESSAGES"
+        else
+          case " $* " in
+            *" oc_example_dm "*) cat "$base/messages_dm.json" ;;
+            *) cat "$base/messages.json" ;;
+          esac
+        fi
         ;;
       *:+messages-search|*:+chat-search) cat "$base/search.json" ;;
       *) cat "$base/search.json" ;;

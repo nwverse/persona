@@ -47,7 +47,11 @@ type InboxThing struct {
 	Sender       string        `json:"sender,omitempty"` // who made the newest move
 	PreviewMedia []ThreadMedia `json:"preview_media,omitempty"`
 	Preview      string        `json:"preview,omitempty"` // the newest move in a line
-	Context      string        `json:"context,omitempty"` // the thread as text, for triage, drafting and the AI twin
+	// LastText is the newest message's full text, at most 4000 characters. Watch rules and source pre-filters look for
+	// their keywords and @ mentions in it, so a word past Preview's short line still matches; without it they use
+	// Preview. Preview stays what the Inbox row shows. Optional: an older hub ignores it.
+	LastText string `json:"last_text,omitempty"`
+	Context  string `json:"context,omitempty"` // the thread as text, for triage, drafting and the AI twin
 	// At is when the newest move happened; Last marks it, and a different Last adds to the open item.
 	At   time.Time `json:"at,omitempty"`
 	Last string    `json:"last,omitempty"`
@@ -295,9 +299,9 @@ type GroupNew struct {
 	Title    string   `json:"title,omitempty"`
 }
 
-// MigratableConnectors are the hub's own connectors a plugin may take over while they move out of the hub (Feishu
-// through the Lark extension, docs/plans/plan-extensions.md "Step 3"; GitHub, #2830): a plugin's connector with the same id replaces
-// the hub's while the plugin is on, and its inbox things may carry the items' own blocks (ThingExtra).
+// MigratableConnectors identifies the historical sources whose Inbox
+// blocks (ThingExtra) follow the same id across connector handoffs. Lark
+// can still have a hub connector. GitHub is served only by a program.
 var MigratableConnectors = []string{"lark", "github"}
 
 // ThingExtra is an inbox item's own fields that the generic thing has no place for: the item keeps the shape the

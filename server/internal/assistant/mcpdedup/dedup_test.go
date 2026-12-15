@@ -738,3 +738,107 @@ func TestBeginStoreFailureFailsClosedWithoutExecuting(t *testing.T) {
 		t.Fatalf("store error = (%+v, %v), runs=%d", got, err, runs.Load())
 	}
 }
+
+func TestFlightStaleDetachTimerDoesNotCancelNewGraceWindow(t *testing.T) {
+	// Reproduce the race where an earlier detach timer T1 has already fired and is blocked on f.mu
+	// while a reconnecting waiter joins (addWaiter) and disconnects again (releaseWaiter), arming a
+	// fresh long-lived grace timer T2. Stale T1 must neither overwrite f.detachTimer nor cancel execCancel.
+	for attempt := 0; attempt < 100; attempt++ {
+		var cancelled atomic.Int32
+		f := &flight{
+			done:        make(chan struct{}),
+			waiters:     1,
+			execCancel:  func() { cancelled.Add(1) },
+			detachGrace: 200 * time.Microsecond,
+		}
+		f.releaseWaiter()
+
+		// Hold f.mu while T1 expires so its AfterFunc callback goroutine is live and blocked on f.mu.Lock().
+		f.mu.Lock()
+		t1 := f.detachTimer
+		if t1 == nil {
+			f.mu.Unlock()
+			continue
+		}
+		fireBy := time.Now().Add(2 * time.Millisecond)
+		for time.Now().Before(fireBy) {
+			runtime.Gosched()
+		}
+		if t1.Stop() {
+			// T1 had not fired yet; retry cleanly.
+			f.detachTimer = nil
+			f.mu.Unlock()
+			continue
+		}
+		f.detachGrace = time.Hour
+		f.mu.Unlock()
+
+		// Waiter 2 reconnects and disconnects again, arming T2 with a 1-hour grace period.
+		if !f.addWaiter() {
+			t.Fatal("addWaiter returned false on active flight")
+		}
+		f.releaseWaiter()
+
+		// Give the already-fired T1 callback a chance to acquire f.mu and run.
+		settleBy := time.Now().Add(2 * time.Millisecond)
+		for time.Now().Before(settleBy) {
+			runtime.Gosched()
+		}
+
+		f.mu.Lock()
+		t2 := f.detachTimer
+		f.finished = true
+		if t2 != nil {
+			t2.Stop()
+			f.detachTimer = nil
+		}
+		f.mu.Unlock()
+
+		if t2 == nil {
+			t.Fatalf("attempt %d: stale detach timer clobbered replacement detachTimer (cancelled=%d)", attempt, cancelled.Load())
+		}
+	}
+}
+
+func TestLaneCallerAttestationBindsReceipt(t *testing.T) {
+	verified, err := DecodeRequest(json.RawMessage(`{"name":"resource_lane","session_id":"a","verified_lane_caller":true}`))
+	if err != nil || !verified.VerifiedLaneCaller(false) {
+		t.Fatalf("verified: %v %v", verified, err)
+	}
+	unknown, err := DecodeRequest(json.RawMessage(`{"name":"resource_lane","session_id":"a"}`))
+	if err != nil || unknown.VerifiedLaneCaller(false) || Digest("computer", verified) == Digest("computer", unknown) {
+		t.Fatalf("unverified caller could use a verified receipt: %v %v", unknown, err)
+	}
+}
+
+func TestLaneRolesCannotCross(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		assistant, main, allowed bool
+	}{
+		{"resource_lane", false, false, true},
+		{"resource_lane", false, true, false},
+		{"resource_lane", true, false, false},
+		{"resource_lane_control", false, true, false},
+		{"resource_lane_control", true, false, false},
+		{"resource_lane_control", true, true, true},
+		{"unknown", false, false, false},
+	} {
+		r := Request{name: tc.name, sessionID: "session", assistant: tc.assistant, verifiedLaneCaller: true}
+		if r.VerifiedLaneCaller(tc.main) != tc.allowed {
+			t.Fatal(tc)
+		}
+		for _, invalidate := range []func(*Request){
+			func(p *Request) { p.verifiedLaneCaller = false },
+			func(p *Request) { p.visibilityUnattributed = true },
+			func(p *Request) { p.sessionID = "" },
+			func(p *Request) { p.guest = true },
+		} {
+			denied := r
+			invalidate(&denied)
+			if denied.VerifiedLaneCaller(tc.main) {
+				t.Fatalf("accepted unverified call: %v", tc)
+			}
+		}
+	}
+}

@@ -4,9 +4,51 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// codexQueueEntry is one entry of a Codex app-server thread's persistent queue
+// (`thread/queue/list`). Only the fields the Send-now reconciliation uses are decoded.
+type codexQueueEntry struct {
+	ID    string `json:"id"`
+	Input []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"input"`
+}
+
+// Text returns the entry's concatenated text input. Codex stores one text item for an
+// owner follow-up; joining every text item keeps matching honest if that shape changes.
+func (e codexQueueEntry) Text() string {
+	out := ""
+	for _, in := range e.Input {
+		if in.Type == "text" && in.Text != "" {
+			if out != "" {
+				out += "\n"
+			}
+			out += in.Text
+		}
+	}
+	return out
+}
+
+// TextOnly reports whether every decoded input item is text. A submission that also carries an
+// image, skill mention or another typed item is not safe to steer as text and then delete whole.
+func (e codexQueueEntry) TextOnly() bool {
+	if len(e.Input) == 0 {
+		return false
+	}
+	for _, in := range e.Input {
+		if in.Type != "text" {
+			return false
+		}
+	}
+	return true
+}
+
+func (e codexQueueEntry) HasID() bool { return e.ID != "" }
 
 // codexQueueListPage is one `thread/queue/list` result page.
 type codexQueueListPage struct {
@@ -36,16 +78,31 @@ const codexQueueMaxPages = 32
 //     re-list every page to confirm removal. A failed or unconfirmed removal after the steer is
 //     the one uncertain-delivery outcome.
 func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
-	want := ""
-	if row, ok := n.lastCodexRow(id); ok && len(row.Queued) > 0 {
-		want = row.Queued[0]
+	unlock, err := n.inputTurn(ctx, id)
+	if err != nil {
+		return err
 	}
+	defer unlock()
 
 	// Pin the owner for the whole reconcile. The generic sendCodexInterjection re-resolves the
 	// owner and may turn/start when the turn has just ended, so it is intentionally not used here.
 	c, t, err := n.codexOwnerCtx(ctx, id)
-	if err != nil || c == nil || c.wire == nil || t.id == "" {
+	if err != nil {
+		if rpcCode(err) == codeRouteUnavailable {
+			return err
+		}
 		return refusal("send_now_unsupported", "This Codex conversation has no shared app-server route Persona can send through.", nil)
+	}
+	if c == nil || c.wire == nil || t.id == "" {
+		return refusal("send_now_unsupported", "This Codex conversation has no shared app-server route Persona can send through.", nil)
+	}
+	want := ""
+	if cached, fresh := n.codexCachedQueue(t.id); fresh {
+		if len(cached) > 0 {
+			want = cached[0]
+		}
+	} else if row, ok := n.lastCodexRow(id); ok && len(row.Queued) > 0 {
+		want = row.Queued[0]
 	}
 	turnID := n.codexActiveTurnForSendNow(ctx, c, t)
 	if turnID == "" {
@@ -58,17 +115,17 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 	}
 	if want == "" && len(entries) > 0 {
 		// The session snapshot may be stale right after a queue push; the persistent list is authoritative.
-		want = entries[0].text()
+		want = entries[0].Text()
 	}
-	entry, perr := planCodexQueuedNow(want, entries)
+	entry, perr := nodekit.PlanCodexQueuedNow(want, entries)
 	if perr != nil {
-		return perr
+		return refusal(perr.Code, perr.Message, nil)
 	}
 
 	if err := c.wire.call(ctx, "turn/steer", map[string]any{
 		"threadId":       t.id,
 		"expectedTurnId": turnID,
-		"input":          codexSteerInput(entry.text()),
+		"input":          codexSteerInput(entry.Text()),
 	}, nil); err != nil {
 		return err
 	}
@@ -94,7 +151,7 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 	// thread/queue/changed or the cache TTL.
 	texts := make([]string, 0, len(after))
 	for _, e := range after {
-		if tx := e.text(); tx != "" {
+		if tx := e.Text(); tx != "" {
 			texts = append(texts, tx)
 		}
 	}

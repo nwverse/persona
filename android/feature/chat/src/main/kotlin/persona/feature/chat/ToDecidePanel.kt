@@ -70,7 +70,8 @@ internal fun ToDecideEntry(ids: List<String>, state: ToDecideState, showing: Boo
         else stringResource(R.string.chat_to_decide_arrived, arrived)
     AssistantTrayEntry(title, ids.size, AssistantTrayTone.Pending, showing,
         stringResource(if (showing) R.string.chat_tray_expanded else R.string.chat_tray_collapsed),
-        { if (showing) state.collapse(ids) else onShow() }, Modifier.testTag("assistant-entry-to-decide"))
+        { if (showing) state.collapse(ids) else onShow() }, Modifier.testTag("assistant-entry-to-decide"),
+        hint = stringResource(R.string.chat_tray_hint_to_decide))
 }
 
 @Composable
@@ -96,7 +97,7 @@ internal fun ToDecidePanel(
     val select = { step: Int -> state.select(ids, index + step) }
     val noSkip = request.toDecideSkipReason()
     val requestBlock = resolveRequestApprovalBlockedReason(request, blocked)
-    val canAnswer = requestBlock == null && !busy && !request.answerLocked &&
+    val canAnswer = requestBlock == null && !busy && !request.answerLocked && !request.isSupervisorHeld &&
         (!uncertain || request.answerDeliveryState != null) && !linkVisible && !RequestExpiry.expired(request.expiresAt, now)
     val skip = if (canAnswer && noSkip == null) AnswerBuilder.build(request, AnswerAction.CancelQuestion, AnswerDraft()).resolution else null
     val reviewModel = remember(request) { SessionReviewPresentation.cardOf(request) }
@@ -125,7 +126,7 @@ internal fun ToDecidePanel(
             if (skip != null || noSkip != null || request.canCancel == true) JTextButton(
                 stringResource(R.string.chat_to_decide_skip), { skip?.let(currentAnswer) }, enabled = skip != null,
             )
-            if (onDiscardLocal != null && request.isLocalDiscard(requestBlock)) JTextButton(
+            if (onDiscardLocal != null && !request.isSupervisorHeld && request.isLocalDiscard(requestBlock)) JTextButton(
                 stringResource(R.string.chat_card_discard_local), onDiscardLocal, enabled = !busy && !linkVisible && !request.answerLocked,
             )
             JTextButton(stringResource(R.string.chat_request_collapse_full), collapse)
@@ -163,13 +164,15 @@ internal fun ToDecidePanel(
         }
     ) {
         val reviewKicker = reviewModel?.let { sessionReviewKicker(it) }
-        val dockHeadline = toDecideReviewHeadline(reviewModel, request.headline.text())
+        val fallbackTitle = if (request.kind == "permission") semanticPermissionTitle(request) else request.headline.text()
+        val dockHeadline = toDecideReviewHeadline(reviewModel, fallbackTitle)
         val dockKicker = if (compactDock) null else toDecideReviewKicker(card.title, reviewKicker)
         if (ids.size > 1 && !compactDock) ToDecidePosition(ids.size, index, select)
         key(request.id) {
             DecisionDock(kind, dockHeadline, Modifier.weight(1f, fill = false), onExpand = { full = true },
                 expires = RequestExpiry.label(request.expiresAt, now)?.text(),
-                kicker = dockKicker) {
+                kicker = dockKicker,
+                wholeLinks = request.showsWholeCardLinks) {
                 if (!compactDock) actions { state.collapse(ids) }
                 if (!full) editor(false)
             }
@@ -177,7 +180,8 @@ internal fun ToDecidePanel(
         }
     }
     if (full) {
-        val fullTitle = toDecideReviewHeadline(reviewModel, request.headline.text())
+        val fullFallbackTitle = if (request.kind == "permission") semanticPermissionTitle(request) else request.headline.text()
+        val fullTitle = toDecideReviewHeadline(reviewModel, fullFallbackTitle)
         JSheet(onDismiss = { full = false }, title = fullTitle) {
             Column(Modifier.fillMaxHeight().imePadding()) {
                 if (ids.size > 1) ToDecidePosition(ids.size, index, select)

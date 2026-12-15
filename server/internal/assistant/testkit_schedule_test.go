@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/kernel"
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -87,7 +87,7 @@ func newBriefRunEnvWith(t *testing.T, facts bool, more func(e *briefRunEnv)) *br
 }
 
 // briefRunEnvWith is newBriefRunEnvWith whether or not this build has the briefing module (modules_test.go).
-func briefRunEnvWith(t *testing.T, facts bool, more func(e *briefRunEnv)) *briefRunEnv {
+func briefRunEnvWith(t *testing.T, facts bool, more func(e *briefRunEnv), off ...string) *briefRunEnv {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	e := &briefRunEnv{t: t, f: f}
@@ -110,7 +110,7 @@ func briefRunEnvWith(t *testing.T, facts bool, more func(e *briefRunEnv)) *brief
 		return map[string]any{"message_id": fmt.Sprintf("om_brief_%d", n)}, nil
 	})
 	f.answerApp(AppFeishu, FeishuUpdateCard, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	e.s = newStorelessService(t, f)
+	e.s = withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: off}))
 	e.s.fleet.interactions = map[string]*pending{}
 	e.s.todos.loaded, e.s.todos.todos, e.s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
 	e.s.accept.loaded, e.s.accept.asks = true, map[string]*acceptAsk{}
@@ -310,7 +310,7 @@ type (
 )
 
 func (s *Service) briefFactsAt(ctx context.Context, now time.Time, self string) *briefFacts {
-	r, ok := s.briefingRunner()
+	r, ok := s.briefingRunner(context.Background())
 	if !ok {
 		return nil
 	}
@@ -318,7 +318,7 @@ func (s *Service) briefFactsAt(ctx context.Context, now time.Time, self string) 
 }
 
 func (s *Service) briefModelText(f *briefFacts) string {
-	r, ok := s.briefingRunner()
+	r, ok := s.briefingRunner(context.Background())
 	if !ok {
 		return ""
 	}
@@ -326,7 +326,7 @@ func (s *Service) briefModelText(f *briefFacts) string {
 }
 
 func (s *Service) briefBodyOf(f *briefFacts, title string) briefBody {
-	r, ok := s.briefingRunner()
+	r, ok := s.briefingRunner(context.Background())
 	if !ok {
 		return briefBody{}
 	}
@@ -334,34 +334,29 @@ func (s *Service) briefBodyOf(f *briefFacts, title string) briefBody {
 }
 
 func (s *Service) briefSetSessionRun(session string, run *briefRun) {
-	if r, ok := s.briefingRunner(); ok {
+	if r := s.retainedBriefingRunner(); r != nil {
 		r.SetSessionRun(session, run)
 	}
 }
 
 func (s *Service) briefSetTaskRun(taskID string, run *briefRun) {
-	if r, ok := s.briefingRunner(); ok {
+	if r := s.retainedBriefingRunner(); r != nil {
 		r.SetTaskRun(taskID, run)
 	}
 }
 
 func (s *Service) briefTaskRunCount() int {
-	r, ok := s.briefingRunner()
+	r, ok := s.briefingRunner(context.Background())
 	if !ok {
 		return 0
 	}
 	return r.TaskRunCount()
 }
 
-func briefRunnerForTest(t *testing.T) modapi.ScheduleFactsRunner {
+func briefRunnerForTest(t *testing.T) *briefingadapt.Runner {
 	t.Helper()
 	needsBriefingModule(t)
-	k := kernel.NewWithPorts(kernel.Builtin(), nil, modapi.Ports{Prompts: briefPromptPort{}}, t.Logf)
-	f, ok := k.ScheduleFacts()
-	if !ok || f.Runner == nil {
-		t.Fatal("briefing module runner not registered")
-	}
-	return f.Runner
+	return newTestService(t, newFakeHub().withMachine()).backgroundComponents.briefing
 }
 
 func briefFollowing(t *testing.T, items []InboxItem, now time.Time, loc *time.Location) (waiting, due []prompts.BriefFollow) {
@@ -436,6 +431,8 @@ func (f *fakeHealthLayer) WorkoutReport(_ context.Context, id, _ string) (assist
 	f.reportIDs = append(f.reportIDs, id)
 	return f.report, f.reportOK, f.reportErr
 }
+
+func (f *fakeHealthLayer) StrengthAtlasChanged(context.Context) {}
 
 func (f *fakeHealthLayer) Routes(func(string, http.HandlerFunc)) {}
 
@@ -844,19 +841,13 @@ func attestScheduleOwnerTurn(t *testing.T, s *Service, f *fakeHub, machine, sess
 	clientID := "owner-" + randomHex(8)
 	s.originSet(ctx, machine, session, OriginUser, "", "")
 	if _, err := s.SendParams(ctx, SendParams{
-		MachineID: machine,
-		SessionID: session,
-		Human:     true,
-		Params:    map[string]any{"client_msg_id": clientID, "text": text},
+		MachineID: machine, SessionID: session, Human: true,
+		Params: map[string]any{"client_msg_id": clientID, "text": text},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	f.setItems(proto.Item{
-		ID:          "u_" + randomHex(4),
-		Role:        "user",
-		Kind:        proto.KindText,
-		ClientMsgID: clientID,
-		Text:        text,
+		ID: "u_" + randomHex(4), Role: "user", Kind: proto.KindText, ClientMsgID: clientID, Text: text,
 	})
 	return clientID
 }
@@ -1280,31 +1271,32 @@ func assessTodoBaseline(t *testing.T, s *Service, id string) {
 	}
 }
 
-// limitRun runs task p in conversation s1 on server, its turn ending on Claude Code's usage-limit line, the session
-// then as end makes it. It returns once the run is recorded failed.
-func limitRun(t *testing.T, n *fakeHub, h *Service, end func(*proto.Session)) {
+// limitRun runs task p in conversation s1 on server, its turn ending, once its watcher read it working, on Claude Code's
+// usage-limit line, the session then as end makes it. It returns once the run is recorded failed, with that watcher
+// ("goroutine N"): once it has ended, no retry it decided (the went-on and resumes paths) can follow; one it rearmed
+// after a failed check runs on a goroutine of its own.
+func limitRun(t *testing.T, n *fakeHub, h *Service, end func(*proto.Session)) string {
 	t.Helper()
-	h.schedule().SetTurnPoll(200 * time.Millisecond)
+	h.schedule().SetTurnPoll(20 * time.Millisecond)
 	n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: limitText}}
 	setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true,
 		MachineID: "server", CreatedBy: "assistant"})
 	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
 		Cwd: "/home/me/.persona/assistant"})
+	from := n.callCount()
 	if _, err := runNow(t, h, "p"); err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		time.Sleep(3 * h.schedule().TurnPoll() / 2) // sleep-ok: ends the session after one and a half turn polls; moved unchanged from schedule_usage_limit_test.go (#22704)
-		n.mu.Lock()
-		for i := range n.sessions["server"] {
-			c := &n.sessions["server"][i]
-			c.Status, c.State, c.LastText = proto.StatusDone, proto.StateIdle, limitText
-			if end != nil {
-				end(c)
-			}
+	waitFor(t, "the run's watcher to read its turn working", func() bool { return n.watcherReadAfter(from, "s1") != "" })
+	n.mu.Lock()
+	for i := range n.sessions["server"] {
+		c := &n.sessions["server"][i]
+		c.Status, c.State, c.LastText = proto.StatusDone, proto.StateIdle, limitText
+		if end != nil {
+			end(c)
 		}
-		n.mu.Unlock()
-	}()
+	}
+	n.mu.Unlock()
 	waitFor(t, "the failed run", func() bool {
 		sc := h.schedule().LoadSchedule(context.Background())
 		sc.Mu.Lock()
@@ -1316,6 +1308,7 @@ func limitRun(t *testing.T, n *fakeHub, h *Service, end func(*proto.Session)) {
 	if p := n.pushedBy(time.Now().Add(2 * time.Second)); len(p) == 0 || p[0].Title != "定时任务失败：值守" {
 		t.Fatalf("the failure is pushed: %+v", p)
 	}
+	return n.watcherReadAfter(from, "s1")
 }
 
 func retried(h *Service) bool {
@@ -1323,4 +1316,24 @@ func retried(h *Service) bool {
 	sc.Mu.Lock()
 	defer sc.Mu.Unlock()
 	return slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == "p" && r.Retried })
+}
+
+func newTaskExecutionWaitService(t *testing.T, f *fakeHub, h Hub, assistantConfig string) *Service {
+	t.Helper()
+	if assistantConfig != "" {
+		file := filepath.Join(t.TempDir(), ManagerFile)
+		raw := `{"assistant":` + assistantConfig + `}`
+		if err := os.WriteFile(file, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := readOwnConfig(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.hello = c.Over(f.hello)
+		f.mu.Unlock()
+	}
+	st := &memStore{}
+	return withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
 }

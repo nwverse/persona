@@ -1,7 +1,7 @@
 // Pending and sent comments share the same compact preview. Their details open on demand.
-import { useCallback, useEffect, useRef, useState, type MouseEventHandler, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { jumpToComment, readElementBounds, sameBounds } from "../../lib/comment-marks";
-import { diffLabel, rangeLabel, type CodeSpot, type ElementSpot } from "../../lib/comments";
+import type { CodeSpot, ElementSpot } from "../../lib/comments";
 import { openSpot } from "../../lib/open-comment-spot";
 import { openPanel, type Panel } from "../../lib/panel";
 import { getSession } from "../../lib/store";
@@ -15,34 +15,12 @@ import type { Item } from "../../lib/types";
 import type { CommentBarAnchor, CommentBarBounds } from "./CommentBar";
 import { CommentBarOverlay, preloadCommentBar } from "./CommentBarOverlay";
 import { NumberDot } from "./CommentNumber";
+import { CommentPreview, previewExcerpt, whereOf } from "./QuotePreview";
+import { ReferenceBar } from "./ReferenceBar";
 import { lazyOverlay } from "../LazyOverlay";
 import { t } from "../../i18n";
 
-/** `staged`, `unstaged`, `commit 1a2b3c4d`, worded for the reader. */
-export function diffName(d: NonNullable<CodeSpot["diff"]>): string {
-  if (d.kind === "review") {
-    if (d.scope === "uncommitted") return t("chat-comments.review_uncommitted");
-    return t(d.scope === "branch" ? "chat-comments.review_branch" : d.scope === "turn" ? "chat-comments.review_turn" : "chat-comments.review_since", { sha: d.base });
-  }
-  return d.kind === "commit" ? t("chat-comments.commit", { sha: diffLabel(d).slice(7) }) : t(d.kind === "staged" ? "chat-comments.staged" : "chat-comments.unstaged");
-}
-
-/** `src/app.ts:12-14 · staged`, worded for the reader. */
-export function spotWhere(s: CodeSpot): string {
-  return [`${s.file}:${rangeLabel(s.from, s.to)}`, s.old ? t("chat-comments.side_old") : "", s.diff ? diffName(s.diff) : ""].filter(Boolean).join(" · ");
-}
-
-/** `button.save · /settings`: an element comment's element and the page it is on. */
-export function elementWhere(e: ElementSpot): string {
-  return [e.selector, e.port ? addressOf(e.url, e.port) : e.url].join(" · ");
-}
-
-/** Where a comment points in a reply, a file, or a preview. */
-export function whereOf(c: NonNullable<DraftQuote["comment"]>): string {
-  if (c.image) return t("chat-comments.image_target", { src: c.image.src });
-  if (c.file) return c.file.location;
-  return c.element ? elementWhere(c.element) : c.spot ? spotWhere(c.spot) : "";
-}
+export { diffName, elementWhere, spotWhere, whereOf } from "./QuotePreview";
 
 /** Lines of code (or of an element's HTML) a comment carries beyond the ones sent. */
 function omittedOf(c: NonNullable<DraftQuote["comment"]>): number {
@@ -159,30 +137,7 @@ export const preloadCommentsPopover = CommentsPopover.preload;
 
 const INLINE_COMMENTS = 3;
 const COMMENT_ACTION = "flex size-6 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover-2 hover:text-ink pointer-coarse:min-h-11 pointer-coarse:min-w-11";
-const COMMENT_LIST_ACTION = "inline-flex h-6 max-w-full items-center gap-1 self-start rounded-control px-1.5 text-submeta font-medium text-accent-ink hover:bg-hover-2 hover:brightness-95 pointer-coarse:min-h-11 dark:hover:brightness-110";
-
-function previewExcerpt(q: DraftQuote): string {
-  return whereOf(q.comment!) || q.text.replace(/\s+/g, " ").trim();
-}
-
-function CommentPreview({ quote, onJump, children }: { quote: DraftQuote; onJump?: MouseEventHandler<HTMLButtonElement>; children: ReactNode }) {
-  const excerpt = previewExcerpt(quote);
-  const note = quote.comment!.body.trim();
-  const excerptClass = cx("min-w-0 truncate text-accent-ink", note && "max-w-[45%]");
-  return (
-    <div className="flex min-w-0 items-center gap-1.5 text-tree-row leading-snug" data-comment-preview>
-      <Icon name="quote" size={12} className="shrink-0 text-ink-3" />
-      {excerpt && (onJump ? (
-        <button type="button" data-comment-preview-excerpt onClick={onJump} title={t("chat-comments.jump")}
-          className={cx(excerptClass, "rounded-control text-left hover:underline pointer-coarse:min-h-11 pointer-coarse:min-w-11")}>{excerpt}</button>
-      ) : (
-        <span data-comment-preview-excerpt className={excerptClass}>{excerpt}</span>
-      ))}
-      {note && <span className="min-w-0 truncate text-ink" data-comment-preview-note>{note}</span>}
-      {children}
-    </div>
-  );
-}
+const COMMENT_LIST_ACTION = "-ml-1 inline-flex h-5 max-w-full min-w-0 items-center gap-1 rounded-control px-1 text-submeta font-medium text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2 pointer-coarse:min-h-11";
 
 /** How many comments the preview leaves for the full list. */
 function MoreComments({ count }: { count: number }) {
@@ -307,43 +262,51 @@ export function CommentsChip({ draftKey, comments, onRemove, onAddImages }: {
     />
   ) : null;
 
+  // One bar among the references (#29430): its heading is the full list's button ("Comments", and "+N more" past three),
+  // so the list takes no line of its own; under it, the first three comments.
+  const list = (
+    <button
+      ref={chipRef}
+      type="button"
+      data-comment-chip
+      aria-expanded={open}
+      aria-haspopup="dialog"
+      onClick={() => {
+        if (open) close();
+        else {
+          if (draftKey) void preloadCommentBar().catch(() => {});
+          armDismissal();
+          setOpen(true);
+        }
+        // Edits are live-persisted to the quote store via onDraftChange, so closing the editor keeps any typed note.
+        setEditing(null);
+      }}
+      className={COMMENT_LIST_ACTION}
+    >
+      <Icon name="quote" size={12} className="shrink-0" />
+      <span className="truncate">{t("chat-comments.list_label")}</span>
+      {overflow > 0 && <><span aria-hidden>·</span><MoreComments count={overflow} /></>}
+      <Icon name="chevron" size={11} className={cx("shrink-0", open && "rotate-180")} />
+    </button>
+  );
   return (
-    <div className="flex min-w-0 flex-col" data-comment-chip-row>
-      {comments.slice(0, INLINE_COMMENTS).map((q, index) => (
-        <CommentPreview key={q.id ?? index} quote={q} onJump={() => jump(q)}>
-          {draftKey && q.id && (
-            <button type="button" aria-label={t("chat-comments.edit")} title={t("chat-comments.edit")}
-              data-comment-preview-edit className={COMMENT_ACTION} onClick={(e) => edit(q, index + 1, e.currentTarget)}>
-              <Icon name="pencil" size={12} />
+    <ReferenceBar data-comment-chip-row heading={list}>
+      <div className="flex w-full min-w-0 flex-col">
+        {comments.slice(0, INLINE_COMMENTS).map((q, index) => (
+          <CommentPreview key={q.id ?? index} quote={q} onJump={() => jump(q)}>
+            {draftKey && q.id && (
+              <button type="button" aria-label={t("chat-comments.edit")} title={t("chat-comments.edit")}
+                data-comment-preview-edit className={COMMENT_ACTION} onClick={(e) => edit(q, index + 1, e.currentTarget)}>
+                <Icon name="pencil" size={12} />
+              </button>
+            )}
+            <button type="button" aria-label={t("chat-comments.remove")} title={t("chat-comments.remove")}
+              data-comment-preview-remove className={COMMENT_ACTION} onClick={() => onRemove(q.id!)}>
+              <Icon name="x" size={12} stroke={2.4} />
             </button>
-          )}
-          <button type="button" aria-label={t("chat-comments.remove")} title={t("chat-comments.remove")}
-            data-comment-preview-remove className={COMMENT_ACTION} onClick={() => onRemove(q.id!)}>
-            <Icon name="x" size={12} stroke={2.4} />
-          </button>
-        </CommentPreview>
-      ))}
-      <button
-        ref={chipRef}
-        type="button"
-        data-comment-chip
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        onClick={() => {
-          if (open) close();
-          else {
-            if (draftKey) void preloadCommentBar().catch(() => {});
-            armDismissal();
-            setOpen(true);
-          }
-          // Edits are live-persisted to the quote store via onDraftChange, so closing the editor keeps any typed note.
-          setEditing(null);
-        }}
-        className={COMMENT_LIST_ACTION}
-      >
-        {overflow > 0 ? <MoreComments count={overflow} /> : t("chat-comments.list_label")}
-        <Icon name="chevron" size={11} className={cx("shrink-0", open && "rotate-180")} />
-      </button>
+          </CommentPreview>
+        ))}
+      </div>
       {popover}
       {editing && editedQuote && draftKey && (
         <CommentBarOverlay
@@ -387,7 +350,7 @@ export function CommentsChip({ draftKey, comments, onRemove, onAddImages }: {
           ariaLabel={t("chat-comments.note_label", { n: editing.n })}
         />
       )}
-    </div>
+    </ReferenceBar>
   );
 }
 

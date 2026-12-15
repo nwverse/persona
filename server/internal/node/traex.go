@@ -45,14 +45,17 @@ func (n *Node) traexHome() string {
 	return filepath.Join(n.home, ".trae", "cli")
 }
 
-func (n *Node) traexPath(id string) string {
-	if _, ok := n.traexThread(id); ok {
+func (n *Node) traexPath(id string) string { return n.traexPathIn(id, nil) }
+
+// traexPathIn is traexPath sharing the list pass's paginated snapshot, existence cache, and missLook.
+func (n *Node) traexPathIn(id string, pass *codexListPass) string {
+	if _, ok := n.traexThreadIn(id, pass); ok {
 		p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: id})
-		if fileExists(p) {
+		if transcriptFileExistsIn(p, pass) {
 			return p
 		}
 	}
-	return rolloutPath(n.traexHome(), id)
+	return rolloutPathIn(n.traexHome(), id, pass)
 }
 
 func (n *Node) traexTitle(id string) string {
@@ -77,6 +80,7 @@ type traexOwnerSet struct {
 	direct        map[int][]string // non-shared per-terminal writer pid -> main thread IDs (newest first)
 	shared        map[int][]string // shared app-server writer pid -> main thread IDs (newest first)
 	sharedThreads map[string]bool  // main thread IDs currently locked by a shared app-server writer
+	all           map[int][]string // every valid owner file of a pid (newest first), even before its metadata row exists
 }
 
 // traexOwners maps each live dedicated (non-shared) compatible CLI process to its newest main conversation.
@@ -184,6 +188,7 @@ func (n *Node) traexReadOwners(threads map[string]codexAppThread) traexOwnerSet 
 		direct:        map[int][]string{},
 		shared:        map[int][]string{},
 		sharedThreads: map[string]bool{},
+		all:           map[int][]string{},
 	}
 	dir := filepath.Join(n.traexHome(), "thread-writer-locks")
 	files, _ := filepath.Glob(filepath.Join(dir, "*.owner.json"))
@@ -232,6 +237,9 @@ func (n *Node) traexReadOwners(threads map[string]codexAppThread) traexOwnerSet 
 			}
 			return owners[i].mtime.After(owners[j].mtime)
 		})
+		for _, o := range owners {
+			set.all[pid] = append(set.all[pid], o.thread)
+		}
 		var main, fallback []string
 		for _, o := range owners {
 			t, known := threads[o.thread]
@@ -732,7 +740,7 @@ func (n *Node) traexSnapshotAgents(ctx context.Context, panes []host.Agent, agen
 		}
 		paneClaims[id][pane] = true
 	}
-	fresh := n.traexFreshThreads(ctx, freshPanes, observed, proof)
+	fresh := n.traexFreshThreadsWithOwners(ctx, freshPanes, observed, proof, ownerSet)
 	proof.fresh = fresh
 	proof.writers = directByPane
 	for pane, id := range fgResumed {

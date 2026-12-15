@@ -60,7 +60,6 @@ func (h *roundTrackingTestHost) LastTurnItems(ctx context.Context, machine, sid 
 func (h *roundTrackingTestHost) WorkEntry([2]string) (db.SessionWork, bool) {
 	return db.SessionWork{}, false
 }
-func (h *roundTrackingTestHost) TurnErrorTransient(proto.Session) bool  { return false }
 func (h *roundTrackingTestHost) TransientTriageOn(context.Context) bool { return false }
 func (h *roundTrackingTestHost) Broadcast(string, any)                  {}
 func (h *roundTrackingTestHost) Event(context.Context, map[string]any)  {}
@@ -210,6 +209,31 @@ func TestQuietRoundAndGrantAcceptToolResultMediaAndRejectUserImage(t *testing.T)
 	}
 	if RoundTurn(withHumanImage, now, task.Label()) {
 		t.Fatal("RoundTurn accepted a human-uploaded image")
+	}
+}
+
+func TestQuietRunItemsRecognizesWrappedCalls(t *testing.T) {
+	now := time.Date(2026, 12, 6, 4, 30, 0, 0, time.UTC)
+	task := Task{ID: "patrol", Title: "Patrol", Prompt: "Check.", Repeat: RepeatInterval, EveryMinutes: 30}
+	prompt := prompts.MessageSourceText(TaskPrompt(task, now, now, time.UTC, false, false, true), TaskMessageSource(task))
+	call := quietRunCall{round: now, label: task.Label()}
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, TS: now, Text: prompt},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "quiet", ToolName: "mcp__persona__persona_call",
+			ToolInput: []byte(`{"name":"schedule_run_quiet","arguments":{"summary":"All clear."}}`)},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "quiet", Text: "ok"},
+	}
+	if !quietRunItems(items, call) {
+		t.Error("a wrapped quiet receipt should keep this run quiet")
+	}
+	items[1].ToolName, items[1].ToolInput = ScheduleRunQuietTool, nil
+	items = append(items,
+		proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "notify", ToolName: "persona_tool_call",
+			ToolInput: []byte(`{"name":"notify_user","arguments":{}}`)},
+		proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "notify", Text: "sent"},
+	)
+	if quietRunItems(items, call) {
+		t.Error("a wrapped notification should keep the run visible")
 	}
 }
 

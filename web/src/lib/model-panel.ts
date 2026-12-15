@@ -7,6 +7,7 @@ import { formatTokens } from "./tokens";
 import { effortVariantBase, LAUNCHER_DEFAULT_MODEL_ID, matches } from "./launcher-models";
 import { cleanModelId, validModelId } from "./model-id";
 import { localizeModelDescription } from "./model-copy";
+import { AUTO_EFFORT } from "./session-models";
 import { isCurrentModel } from "./model-switch";
 import { familyBlocks, type PanelBlock } from "./model-families";
 import type { ModelGroupRule } from "./model-group-rules";
@@ -36,7 +37,7 @@ export interface PanelModel {
   unavailable?: string;
   /** What a pick sends (Claude Code's aliases too: opus, sonnet…). */
   id: string;
-  /** Display name (lib/launcher-models.ts modelName). */
+  /** Display name (lib/launcher-model-reads.ts modelName). */
   name: string;
   description?: string;
   /** The concrete model an alias stands for under this provider. */
@@ -44,7 +45,7 @@ export interface PanelModel {
   /** The other spellings the hub folded into this row (lib/launcher-models.ts AgentModel.aliases): a saved setup naming
    *  one is this row's, and a search finds it by them. */
   aliases?: string[];
-  /** Thinking efforts it takes, weakest first (lib/session-actions.ts EFFORTS / CODEX_EFFORTS ids); empty: no effort control. */
+  /** Thinking efforts it takes, weakest first (lib/session-actions.ts efforts() / codexEfforts() ids); empty: no effort control. */
   efforts: string[];
   /** The running session cannot change effort here; keep its actual value visible and explain why. */
   effortUnavailable?: string;
@@ -81,7 +82,7 @@ export interface EffortVariants {
   /** The ID without its level: what the row's key and its override go by, whichever level it stands for. */
   base: string;
   /** Each level and the model ID that runs it, weakest first. */
-  levels: { effort: string; id: string }[];
+  levels: { effort: string; id: string; unavailable?: string }[];
   /** The level a pick takes when none was chosen: Medium where listed, else the one the list names first. */
   first: string;
 }
@@ -241,22 +242,31 @@ export function resetOverride(all: PanelOverrides, provider: string, model: stri
 // ── a provider's Default row ──────────────────────────────────────────────────
 
 /** Claude Code's own "no model given" entry (`default`, "Default (recommended)" in its /model menu) in an Agent's or a
- *  Persona chat's panel, as New Agent's Default row reads (#18970): "Follow launcher default" ("Follow Model settings"
- *  where they name the model it runs, `setting`), the model it runs (`runs`, lib/session-models.ts defaultRunsName)
- *  first on its second line, then the list's own description only while the entry itself is what runs (`own`: the
- *  row its list marks default, no setting naming another model), without the model it names first again. Not a model
- *  of its own. Every other row stays as it is. */
+ *  Persona chat's panel, as New Agent's Default row reads (#18970), in plain words (#26534): "Default model", and on
+ *  its second line the model it runs now (`runs`, lib/session-models.ts defaultRunsName; "Set in Model settings: …"
+ *  where they name it, `setting`), then the list's own description while the entry itself is what runs (`own`: the
+ *  row its list marks default, no setting naming another model), less its "Use the default model (currently …)"
+ *  boilerplate and the model it names first again. Not a model of its own. Every other row stays as it is. */
 export function followDefaultRow(m: PanelModel, runs: string, o: { own?: boolean; setting?: boolean } = {}): PanelModel {
   if (m.id !== LAUNCHER_DEFAULT_MODEL_ID || m.custom) return m;
   const { description, ...row } = m;
-  const out: PanelModel = { ...row, name: t(o.setting ? "newagent.follow_row" : "lib-new-agent-panel.follow_launcher"), providerDefault: true };
+  const out: PanelModel = { ...row, name: t("ui-modelpanel.default_row"), providerDefault: true };
   let note = o.own ? description : undefined;
   if (note && runs && (note === runs || note.startsWith(`${runs} · `))) note = note.slice(runs.length + 3);
   note = localizeModelDescription(note);
-  const detail = [runs, note].filter(Boolean).join(" · ");
-  if (detail) out.description = detail;
+  if (note && defaultBoilerplate(note)) note = undefined;
+  const first = runs ? t(o.setting ? "ui-modelpanel.default_row_setting" : "ui-modelpanel.default_row_runs", { model: runs }) : t("ui-modelpanel.desc_use_default");
+  out.description = [first, note].filter(Boolean).join(" · ");
   if (runs) out.runs = runs;
   return out;
+}
+
+/** Whether a (localized) note is Claude Code's own "Use the default model" or "Use the default model (currently …)":
+ *  the default row's second line says it better. */
+function defaultBoilerplate(note: string): boolean {
+  if (note === t("ui-modelpanel.desc_use_default")) return true;
+  const [before, after = ""] = t("ui-modelpanel.desc_use_default_currently", { model: "\u0000" }).split("\u0000");
+  return Boolean(before) && note.startsWith(before) && note.endsWith(after);
 }
 
 // ── rows ──────────────────────────────────────────────────────────────────────
@@ -276,16 +286,19 @@ const takes = (model: Pick<PanelModel, "efforts">, effort: string | undefined) =
 /**
  * The setup a model's row stands for, and what picking it sends. The model that runs now shows what runs, never a
  * browser override for an unknown session value. An Agent not started yet keeps only supported form values. Any
- * other: the effort last chosen for it here (its override), else none: the model's own default (#12315; the effort
- * running now no longer carries over to another model, so a model always opens at what it was left at). New agy starts
- * use their native effort unless the user picks one. Speed comes from the override when offered.
+ * other: the effort last chosen for it here (its override), else, in a running chat, the effort running now where that
+ * model takes it (#26534: a switch keeps the effort; one the new model doesn't take is said when picked, ModelPanel),
+ * else none: the model's own default (a start's draft, #13764). New agy starts use their native effort unless the user picks one. Speed comes from the
+ * override when offered.
  */
 export function rowSetup(provider: Pick<PanelProvider, "id" | "models" | "runtime" | "channel"> & { engine?: string }, model: PanelModel, state: Pick<PanelState, "current" | "currentEffortDisplayOnly" | "starting">, override?: PanelOverride): PanelConfig {
   const current = state.current;
   const now = runsNow(provider, model, current);
   const displayOnly = state.currentEffortDisplayOnly === "all" || (state.currentEffortDisplayOnly === "agy" && provider.engine === "agy");
   const currentEffort = displayOnly ? undefined : current?.effort;
-  const effort = now ? (state.starting ? takes(model, currentEffort) : currentEffort) : takes(model, override?.effort);
+  // a running conversation's switch keeps its effort (#26534); a start's draft keeps none (#13764: a model starts at its own)
+  const kept = state.starting || currentEffort === AUTO_EFFORT ? undefined : currentEffort;
+  const effort = now ? (state.starting ? takes(model, currentEffort) : currentEffort) : takes(model, override?.effort) ?? takes(model, kept);
   const speed = now && !state.starting ? current?.speed : takesSpeed(model, now ? current?.speed : override?.speed);
   const route = now && (current?.runtime || current?.channel) ? current : undefined;
   return cleanSetup({ provider: provider.id, runtime: route?.runtime ?? provider.runtime, channel: route?.channel ?? provider.channel, model: route?.model ?? model.id, effort, speed });
@@ -321,7 +334,10 @@ export function rowBlock(provider: PanelProvider, state: Pick<PanelState, "busy"
  *  effort and Fast); any other row only while it can be picked. */
 export function rowCustomizable(row: Pick<PanelRow, "kind" | "current" | "provider" | "model">, state: Pick<PanelState, "busy" | "pending">, live: boolean): boolean {
   if (row.kind === "recent" || row.kind === "typed" || row.kind === "preset") return false;
-  if (row.model.unavailable) return false;
+  if (row.model.unavailable) {
+    // A blocked current ID cannot be picked again, but its healthy siblings can.
+    return Boolean(row.model.variants?.levels.some((level) => !level.unavailable)) && !rowBlock(row.provider, state);
+  }
   if (row.kind === "model" && row.current && live) return true;
   return !rowBlock(row.provider, state, row.current, row.model);
 }
@@ -345,7 +361,7 @@ function variantBase(m: PanelModel): string | undefined {
  *  other model alone. Only levels the node told apart (`default_effort` naming the ID's suffix, server agyModelList)
  *  group; a model with one level listed stays as it is. */
 export function variantGroups(models: PanelModel[]): PanelModel[][] {
-  return groupVariants(models, (model) => model.unavailable ? undefined : variantBase(model));
+  return groupVariants(models, variantBase);
 }
 
 /** How many models a list has, each model's levels counted once (a launcher's "N models"). */
@@ -356,7 +372,10 @@ const levelRank = (effort: string) => {
   return i < 0 ? EFFORT_TONES.length : i;
 };
 
-const defaultLevel = (levels: PanelModel[]) => defaultVariant(levels, (m) => m.defaultEffort);
+function defaultLevel(levels: PanelModel[]): PanelModel {
+  const available = levels.filter((m) => !m.unavailable);
+  return defaultVariant(available.length ? available : levels, (m) => m.defaultEffort);
+}
 
 /** One row's model for the levels of one model (two or more, from variantGroups), standing for `chosen`: the model's
  *  name without the level ("Gemini 4 Neon (High)" → "Gemini 4 Neon"; the base ID when the names disagree), the levels
@@ -364,7 +383,7 @@ const defaultLevel = (levels: PanelModel[]) => defaultVariant(levels, (m) => m.d
 export function foldVariants(levels: PanelModel[], chosen: PanelModel): PanelModel {
   const base = variantBase(levels[0]) ?? chosen.id;
   const name = variantName(levels.map((m) => m.name), base);
-  const sorted = levels.map((m) => ({ effort: m.defaultEffort ?? "", id: m.id })).sort((a, b) => levelRank(a.effort) - levelRank(b.effort));
+  const sorted = levels.map((m) => ({ effort: m.defaultEffort ?? "", id: m.id, unavailable: m.unavailable })).sort((a, b) => levelRank(a.effort) - levelRank(b.effort));
   return {
     ...chosen,
     ...(levels.some((m) => m.currentDefault) ? { currentDefault: true } : {}),
@@ -378,10 +397,26 @@ export function foldVariants(levels: PanelModel[], chosen: PanelModel): PanelMod
  *  last chosen for it (`override.effort`), else its default level (defaultLevel). */
 function chosenLevel(provider: PanelProvider, levels: PanelModel[], state: Pick<PanelState, "current" | "pending">, override: PanelOverride | undefined): PanelModel {
   const now = levels.find((m) => runsNow(provider, m, state.current));
+  if (now) {
+    const eff = state.current?.effort;
+    if (eff && eff !== now.defaultEffort) {
+      const matched = levels.find((m) => m.defaultEffort === eff);
+      if (matched) return matched;
+    }
+    return now;
+  }
   const pending = state.pending;
   const waiting = pending && pending.provider === provider.id ? levels.find((m) => isCurrentModel(m, pending.model)) : undefined;
+  if (waiting && !waiting.unavailable) {
+    const eff = pending?.effort;
+    if (eff && eff !== waiting.defaultEffort) {
+      const matched = levels.find((m) => m.defaultEffort === eff);
+      if (matched && !matched.unavailable) return matched;
+    }
+    return waiting;
+  }
   const picked = override?.effort ? levels.find((m) => m.defaultEffort === override.effort) : undefined;
-  return now ?? waiting ?? picked ?? defaultLevel(levels);
+  return picked && !picked.unavailable ? picked : defaultLevel(levels);
 }
 
 /** A provider's model rows (the search applied): one row per model, a model's levels folded into one (#12315). A
@@ -398,15 +433,16 @@ function modelRows(p: PanelProvider, models: PanelModel[], state: PanelState, ov
     const override = overrides[overrideKey(p.id, base)];
     const chosen = chosenLevel(p, levels, state, override);
     const model = foldVariants(levels, chosen);
+    const current = levels.some((m) => runsNow(p, m, state.current));
     const setup = rowSetup(p, { ...chosen, efforts: [] }, state, override);
-    return { key: `model:${p.id}\n${base}`, kind: "model" as const, provider: p, model, setup, current: runsNow(p, chosen, state.current), customized: Boolean(override) };
+    return { key: `model:${p.id}\n${base}`, kind: "model" as const, provider: p, model, setup, current, customized: Boolean(override) };
   });
 }
 
 /** What a folded row's effort control applies for `effort`: that level's model, nothing else (Fast as the row has it). */
 export function levelSetup(row: Pick<PanelRow, "provider" | "model" | "setup">, effort: string): PanelConfig | undefined {
   const level = row.model.variants?.levels.find((l) => l.effort === effort);
-  if (!level) return undefined;
+  if (!level || level.unavailable) return undefined;
   return cleanSetup({ ...row.setup, provider: row.provider.id, model: level.id, effort: undefined, speed: row.setup.speed });
 }
 
@@ -651,6 +687,10 @@ export function engineChoices(providers: PanelProvider[], row: Pick<PanelRow, "k
 /** What choosing another engine in a row's flyout applies: that provider's model, with the effort `from` has when the
  *  model takes it (Cindy keeps the effort in use when only the engine changes). */
 export function engineSetup(choice: Pick<EngineChoice, "provider" | "model">, from: PanelConfig): PanelConfig {
+  if (choice.model.variants) {
+    const level = from.effort ? choice.model.variants.levels.find((l) => l.effort === from.effort && !l.unavailable) : undefined;
+    return cleanSetup({ provider: choice.provider.id, model: level?.id ?? choice.model.id });
+  }
   return cleanSetup({ provider: choice.provider.id, model: choice.model.id, effort: takes(choice.model, from.effort) });
 }
 

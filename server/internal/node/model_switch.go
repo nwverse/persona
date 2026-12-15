@@ -230,6 +230,17 @@ func (n *Node) transcriptModel(id string) string {
 	return n.meta(p, st).model
 }
 
+// pickedModel is the model last picked in the app for session id while this node runs (model_switch.go's /model, a
+// launcher switch's model; ranExecution brings a session back on it too), "" when none was.
+func (n *Node) pickedModel(id string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if m, ok := n.modes[id]; ok && m.Model != nil {
+		return m.Model.Model
+	}
+	return ""
+}
+
 func (n *Node) noteModel(id, model, from string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -246,12 +257,13 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
 		return fmt.Errorf("guest sessions cannot switch models")
 	}
+	rawModel := strings.TrimSpace(model)
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && strings.TrimSpace(model) != "" {
+		if st, ok := n.state.get(id); ok && rawModel != "" {
 			// A tier alias on a gateway provider is its model for that tier (#10365); one it names none for is left out as a
 			// start leaves out its --model: `/model default` puts the session back on the provider's default, and no alias
 			// reaches the gateway as a model's name.
-			model = cmp.Or(n.claudeModelArg(st.Launcher, strings.TrimSpace(model)), "default")
+			model = cmp.Or(n.claudeModelArg(st.Launcher, rawModel), "default")
 		}
 	}
 	cmd, err := modelCommand(model)
@@ -280,8 +292,15 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 	// One at a time with the messages: a send in flight is typing into the same box.
 	defer n.typing.lock(id)()
 	pane, err := n.paneFor(ctx, id)
-	if err != nil {
-		return n.noPaneForModes(id)
+	if err != nil || n.paneProcessStopped(ctx, id, pane) {
+		if saved, _, saveErr := n.saveStoppedClaudeSettings(ctx, id, rawModel, "", ""); saveErr != nil {
+			return saveErr
+		} else if saved {
+			return nil
+		}
+		if err != nil {
+			return n.noPaneForModes(id)
+		}
 	}
 	if a, ok := n.agent(id); ok {
 		if a.Agent != "" && a.Agent != "claude" {
@@ -315,14 +334,22 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 	}
 	n.typing.typed(pane, cmd)
 	var last string
-	recorded := false
+	recorded, confirmed := false, false
 	for range 15 {
-		time.Sleep(modelLook)
+		if ctx.Err() != nil {
+			break
+		}
+		if !sleepCtx(ctx, modelLook) {
+			break
+		}
 		if recorded, _ = modelRecorded(record, recordFrom, model); recorded {
 			break // Claude Code's own word, whatever the screen shows by now
 		}
 		s, err := n.readPane(ctx, pane, "visible", 60)
 		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		last = s
@@ -331,10 +358,20 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 			return fmt.Errorf("Claude Code 打开了模型选择器而没有直接切换，已取消")
 		}
 		if modelOutcome(s, model) == nil {
+			confirmed = true
 			break
 		}
 	}
-	if !recorded {
+	if !recorded && !confirmed && ctx.Err() != nil {
+		if recorded, _ = modelRecorded(record, recordFrom, model); !recorded {
+			if record != "" {
+				// Typed, and Claude Code may yet run it: its record, when it comes, is taken up (takeAwaitedModel).
+				n.awaitModel(id, awaitedModel{Model: model, From: from, Path: record, Offset: recordFrom, Checked: recordFrom, At: time.Now()})
+			}
+			return ctx.Err()
+		}
+	}
+	if !recorded && !confirmed {
 		if err := modelOutcome(last, model); err != nil {
 			if errors.As(err, &modelUnconfirmed{}) && record != "" {
 				// Typed, and Claude Code may yet run it: its record, when it comes, is taken up (takeAwaitedModel).
@@ -412,6 +449,9 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 			if err := validModes("", effort); err != nil {
 				return false, false, "", err
 			}
+			if err := n.switchingRefusal(id); err != nil {
+				return false, false, "", err
+			}
 			if handled, err := n.ccPluginSetSettings(ctx, id, m, effort); handled {
 				if err != nil {
 					return false, false, "", err
@@ -428,6 +468,15 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 		}
 	}
 	if model != "" {
+		if !n.isAssistantSession(id) && !isGuest && !n.externalCodex(id) && n.codexPath(id) == "" && n.traexPath(id) == "" {
+			if pane, pErr := n.paneFor(ctx, id); pErr != nil || n.paneProcessStopped(ctx, id, pane) {
+				if saved, changedAny, saveErr := n.saveStoppedClaudeSettings(ctx, id, model, mode, effort); saveErr != nil {
+					return false, false, "", saveErr
+				} else if saved {
+					return false, changedAny, "resume", nil
+				}
+			}
+		}
 		if err := n.setModel(ctx, id, model); err != nil {
 			return false, false, "", err
 		}

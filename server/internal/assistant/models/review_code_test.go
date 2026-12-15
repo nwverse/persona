@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
 type reviewCodeHost struct {
@@ -30,11 +32,19 @@ func newReviewCodeComponent(t *testing.T) (*Component, *reviewCodeHost) {
 	h := &reviewCodeHost{
 		base:     platformtest.NewBase(t),
 		mux:      http.NewServeMux(),
-		settings: NewSettingsView("server", "conv-main", "server", "claude", "", nil),
+		settings: NewSettingsView("server", "conv-main", "server", "claude", "", nil, false),
 	}
 	h.base.SetHello(assistantwire.Hello{Locale: string(i18n.En)})
 	h.base.SetDevices(assistantwire.Device{ID: "server", Name: "Server", Online: true})
 	c := New(h)
+	c.SetModelsSecret(secretkey.New(filepath.Join(t.TempDir(), "key"))) // as the manager sets it: reading providers can open keys
+	// Listing providers starts background catalog reads that can write the key file: wait for them before the
+	// temporary directory above is removed (cleanups run last-registered first), as newComponentOn does.
+	liveComponents.add(c)
+	t.Cleanup(func() {
+		waitGatewayRefreshes(c)
+		liveComponents.remove(c)
+	})
 	c.discoveredAllowAll = true
 	c.ModelConfigRoutes()
 	return c, h
@@ -44,8 +54,8 @@ func (h *reviewCodeHost) Store() platform.Store                         { return
 func (h *reviewCodeHost) Lang(ctx context.Context) i18n.Lang            { return h.base.Lang(ctx) }
 func (h *reviewCodeHost) Location(ctx context.Context) *time.Location   { return h.base.Location(ctx) }
 func (h *reviewCodeHost) Hello(ctx context.Context) assistantwire.Hello { return h.base.Hello(ctx) }
-func (h *reviewCodeHost) Devices(ctx context.Context) []assistantwire.Device {
-	return h.base.Devices(ctx)
+func (h *reviewCodeHost) DeviceList(ctx context.Context) []assistantwire.Device {
+	return h.base.DeviceList(ctx)
 }
 func (h *reviewCodeHost) Device(ctx context.Context, id string) (assistantwire.Device, bool) {
 	return h.base.Device(ctx, id)
@@ -64,6 +74,9 @@ func (h *reviewCodeHost) Settings(context.Context) SettingsView      { return h.
 func (h *reviewCodeHost) Handle(pattern string, fn http.HandlerFunc) { h.mux.HandleFunc(pattern, fn) }
 func (h *reviewCodeHost) Standalone() bool                           { return false }
 func (h *reviewCodeHost) WithRequestDeviceMemo(ctx context.Context) context.Context {
+	return ctx
+}
+func (h *reviewCodeHost) WithoutRequestDeviceMemo(ctx context.Context) context.Context {
 	return ctx
 }
 

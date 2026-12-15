@@ -7,10 +7,11 @@ vi.mock("../../ui/Markdown", () => ({ Markdown: () => null }));
 vi.mock("../../lib/managers", () => ({
   useRoster: () => ({ default: "assistant", managers: [{ id: "assistant", name: "Personal" }] }),
   managerOrder: (r: { managers: unknown[] }) => r.managers,
+  managerOf: () => null,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("./Skills", () => ({ SkillsGroup: () => null }));
-vi.mock("../../lib/store", () => ({ useStore: () => [], refreshAssistant: vi.fn() }));
+vi.mock("../../lib/store", () => ({ useStore: () => [], refreshAssistant: vi.fn(), onHubEvent: () => () => {} }));
 import { initI18n, t } from "../../i18n";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { AssistantSettings } from "./AssistantSettings";
@@ -100,13 +101,15 @@ describe("Settings › Assistant › Advanced automation", () => {
   });
 
   it("marks non-default values before the disclosure is opened", async () => {
-    stored = { ...stored, delivery_gate: "live", orchestration_policy: "model_led" };
+    stored = { ...stored, delivery_gate: "live", orchestration_policy: "autonomous" };
     await render();
     expect(disclosure()?.getAttribute("aria-expanded")).toBe("false");
     expect(disclosure()?.textContent).toContain(t("settings-assistantsettings.advanced_automation_customized"));
     await click(disclosure()!);
     expect(host.querySelector<HTMLSelectElement>(`select[aria-label="${t("settings-assistantsettings.delivery_gate")}"]`)?.value).toBe("live");
-    expect(host.querySelector<HTMLButtonElement>('[data-testid="orchestration-policy-model_led"]')?.getAttribute("aria-checked")).toBe("true");
+    // Two tiers, Default and Autonomous; Autonomous is a non-default value.
+    expect(host.querySelector('[data-testid="orchestration-policy-autonomous"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(host.querySelector("[data-orchestration-policy-current]")).toBeNull();
   });
 
   it.each([

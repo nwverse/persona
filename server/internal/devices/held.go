@@ -905,10 +905,15 @@ func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session st
 	h := &d.held
 	defer func() {
 		h.mu.Lock()
+		revoke := false
 		if r := h.rowLocked(machine, seq); r != nil {
 			r.checking = false
+			revoke = r.CredentialID != "" && h.revoked[r.CredentialID] && !r.busy && !r.stale && r.State != db.HeldSending && r.Failure != db.HeldSignedOut
 		}
 		h.mu.Unlock()
+		if revoke {
+			d.heldFailRevoked(ctx)
+		}
 		d.heldChanged(machine)
 	}()
 	cctx, cancel := context.WithTimeout(ctx, heldCheckWait)
@@ -919,12 +924,14 @@ func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session st
 		h.mu.Lock()
 		r := h.rowLocked(machine, seq)
 		tries := 0
+		revoked := false
 		if r != nil {
 			r.failedReads++
 			tries = r.failedReads
+			revoked = r.CredentialID != "" && h.revoked[r.CredentialID]
 		}
 		h.mu.Unlock()
-		if tries >= heldCheckTries {
+		if tries >= heldCheckTries && !revoked {
 			d.heldUnconfirmed(ctx, machine, session, seq, retried)
 		}
 		return false, false
@@ -939,7 +946,13 @@ func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session st
 	}
 	if state != proto.EchoSeen {
 		if retried {
-			d.heldUnconfirmed(ctx, machine, session, seq, true)
+			h.mu.Lock()
+			r := h.rowLocked(machine, seq)
+			revoked := r != nil && r.CredentialID != "" && h.revoked[r.CredentialID]
+			h.mu.Unlock()
+			if !revoked {
+				d.heldUnconfirmed(ctx, machine, session, seq, true)
+			}
 		}
 		return true, false
 	}
@@ -1119,11 +1132,17 @@ func heldOutcomeOf(err error) (heldOutcome, string) {
 	}
 	var data struct {
 		Delivered string `json:"delivered"`
+		Retryable bool   `json:"retryable"`
 	}
 	_ = json.Unmarshal(re.Data, &data)
 	switch {
 	case re.Code == proto.CodeEchoUnconfirmed:
 		return heldEchoUnknown, ""
+	case re.Code == devicewire.CodeDeadline && data.Delivered == "none":
+		if data.Retryable {
+			return heldNotSent, ""
+		}
+		return heldRefused, textfmt.Clip(textfmt.OneLine(cmp.Or(re.Message, re.Code)), 300)
 	case data.Delivered == "unknown", re.Code == devicewire.CodeNodeClosed, re.Code == devicewire.CodeDeadline:
 		return heldUnclear, ""
 	case re.Code == "" && (re.Message == rpc.ErrClosed.Error() || re.Message == context.DeadlineExceeded.Error() ||

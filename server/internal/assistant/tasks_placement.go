@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,16 +12,20 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -28,35 +33,31 @@ import (
 )
 
 const (
-	machineFixed    = "fixed"
-	machineFlexible = "flexible"
+	machineFixed    = placementrank.MachinePolicyFixed
+	machineFlexible = placementrank.MachinePolicyFlexible
 )
 
-// Missing policies on older saved plans are fixed too: inferred intent cannot
-// authorize moving work (and its local directory) to a different computer.
+func (t *PlanTask) workspaceLocality(override *TaskWorkspace) placementrank.WorkspaceLocality {
+	ws, inferred, mode := cmp.Or(override, t.Workspace), t.WorkspaceInferred && override == nil, ""
+	if ws != nil {
+		mode = ws.Mode
+	}
+	return placementrank.NewWorkspaceLocality(t.inPane != "", t.Start != nil && t.Start.State == remedying && t.Start.Pane != "", t.usesPreparedWorkspace(), mode, inferred, t.WorkspaceResolved != nil && (t.WorkspaceResolved.Created || t.WorkspaceResolved.Reused))
+}
+
 func (t *PlanTask) normalizeMachinePolicy() error {
-	if t.MachinePolicy == "" {
-		t.MachinePolicy = machineFixed
+	p, err := placementrank.NormalizeMachinePolicy(t.MachinePolicy, t.machineLocalWorkspace())
+	if err == nil {
+		t.MachinePolicy = p
 	}
-	if t.MachinePolicy != machineFixed && t.MachinePolicy != machineFlexible {
-		return fmt.Errorf("unknown machine_policy %q; use fixed or flexible", t.MachinePolicy)
-	}
-	if t.machineLocalWorkspace() {
-		t.MachinePolicy = machineFixed
-	}
-	return nil
+	return err
 }
 
-// A checkout selected explicitly or already allocated belongs to its computer. An inferred directory can be resolved again.
 func (t *PlanTask) machineLocalWorkspace() bool {
-	return t.inPane != "" || t.Start != nil && t.Start.State == remedying && t.Start.Pane != "" ||
-		t.usesPreparedWorkspace() ||
-		t.Workspace != nil && t.Workspace.Mode == workspaceExisting && !t.WorkspaceInferred ||
-		t.WorkspaceResolved != nil && (t.WorkspaceResolved.Created || t.WorkspaceResolved.Reused)
+	return placementrank.MachineLocalWorkspace(t.workspaceLocality(nil))
 }
-
 func (t *PlanTask) canReroute() bool {
-	return t.MachinePolicy == machineFlexible && !t.machineLocalWorkspace()
+	return placementrank.CanReroute(t.MachinePolicy, t.machineLocalWorkspace())
 }
 
 func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from, alt Device) bool {
@@ -64,6 +65,10 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 	if key, args, err := s.machineMatchesPlacementConstraintsWith(ctx, task, alt, true); err != nil {
 		p.hit(alt.ID, key, args)
 		return false
+	}
+	if task.spaceWorkspace() {
+		p.hit(alt.ID, "space_host_fixed", nil)
+		return false // a Space workspace exists only on its host; health/capacity detours must not move it
 	}
 	if task.scratchWorkspace() {
 		if !alt.ScratchWorkspace {
@@ -98,8 +103,6 @@ func (s *Service) placeTask(ctx context.Context, t *PlanTask) bool {
 	return true
 }
 
-// healthyPlace moves t off a machine where its launcher failed its health check, to one where it works and the directory exists
-// (launcher_health_check.go); its why says so. False: it stays.
 func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 	if !t.canReroute() {
 		return false
@@ -146,49 +149,33 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 	return moved
 }
 
-// noteWhy adds note to t's why (once), in brackets after the assistant's reason: the card shows it.
-func (t *PlanTask) noteWhy(note string) {
-	if note != "" && !strings.Contains(t.Why, note) {
-		t.Why = strings.TrimSpace(t.Why + " (" + note + ")")
-	}
-}
+func (t *PlanTask) noteWhy(note string) { t.Why = placementrank.AppendWhyNote(t.Why, note) }
 
-// fitTaskLauncher holds t's resolved launcher (params, resolveStart's) to what m has (fitLauncher): a default m lacks
-// is swapped for one it has, which t then names, without a tier that no longer applies, and its why says so. An
-// explicit tier (or a policy preset) whose launcher m lacks is refused there instead, with no swap and no start
-// (#12032). It also reports what the resolved launcher runs (startAgent: its agent type, and whether it runs with
-// Allow all), using the same launcher list rather than another probe. A read-only task whose launcher has no read-only
-// mode is refused here (readonlyLauncherRefusal), when it is planned and again before it starts.
 func checkAliasAgent(aliases proto.ModelAliases, agent models.StartAgent) error {
-	if len(aliases) > 0 && agent.Agent != "" && agent.Agent != "claude" {
-		return fmt.Errorf("model_aliases require a Claude Code terminal launcher")
-	}
-	return nil
+	return placementrank.CheckAliasAgent(len(aliases) > 0, agent.Agent)
 }
 
 func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, own models.StartPick, params map[string]any) (models.StartAgent, error) {
-	str := func(k string) string { v, _ := params[k].(string); return strings.TrimSpace(v) }
-	var defs *assistantwire.LaunchDefaultsInput
-	if !own.ExplicitLauncher() && str("launcher") != "" {
-		defs = &assistantwire.LaunchDefaultsInput{Launcher: str("launcher"), Model: str("model"), Effort: str("effort"), Speed: str("speed"), Capability: str("permission_mode")}
-	}
 	var agent models.StartAgent
-	resolved, _, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-		Draft: assistantwire.LaunchDraftInput{
-			Machine: m.ID, Pool: t.Pool, Workdir: cmp.Or(t.Cwd, str("cwd")), Host: cmp.Or(t.Host, str("host")),
-			Preset: cmp.Or(own.Tier, t.Tier), Runtime: t.Runtime, Channel: t.Channel, Launcher: own.Launcher,
-			Model: own.Model, Effort: own.Effort, Speed: own.Speed, Capability: t.Capability,
-			LegacyPermissionMode: own.Permission, ReadonlyWork: t.Readonly, Todo: t.TodoID,
-		},
-		DraftFn: launchadapt.DraftFromTaskPlan, Target: &m, OutAgent: &agent, SpaceDefaults: defs, TaskDispatch: true,
-		SkipModelDefaults: defs != nil || t.LauncherDefaultModel, RequireLauncher: t.Pool != "" || params["require_launcher"] == true,
-		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
-	})
+	space, preset := "", ""
+	if t.Resolved != nil && t.Resolved.Preset != "" {
+		if s.collaborationRolesEnabled(ctx) || (t.Tier == "" && own.Tier == "") {
+			preset, space = t.Resolved.Preset, s.taskDispatchSpace(ctx, t.Supervisor)
+		}
+	}
+	resolved, pick, err := s.models().FitTaskLaunch(ctx, models.LaunchResolveReq{
+		Draft:      assistantwire.LaunchDraftInput{Machine: m.ID, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: cmp.Or(own.Tier, t.Tier), Runtime: t.Runtime, Channel: t.Channel, Launcher: own.Launcher, Model: own.Model, Effort: own.Effort, Speed: own.Speed, Capability: t.Capability, LegacyPermissionMode: own.Permission, ReadonlyWork: t.Readonly, Todo: t.TodoID},
+		EntryPoint: "task_plan",
+		Target:     &m, OutAgent: &agent, Space: space, SkipModelDefaults: t.LauncherDefaultModel,
+	}, preset, own.ExplicitLauncher(), params)
 	if err != nil {
 		return models.StartAgent{}, err
 	}
 	cp := resolved
 	t.Resolved = &cp
+	if pick != nil {
+		t.tierChoice = pick
+	}
 	s.models().ApplyResolvedToParams(ctx, resolved, params)
 	if err := checkAliasAgent(t.ModelAliases, agent); err != nil {
 		return agent, err
@@ -198,9 +185,7 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	return agent, nil
 }
 
-// readonlyLaunchersOn are the launchers of m a read-only task can start on, as its picker lists them (plain claude
-// when m has Claude Code, its own, hub.json's and the managed ones): Antigravity companion, Claude Code, or Codex,
-// ordered agy > Claude > Codex. Only plain claude when the list can't be read and m has Claude Code; none otherwise.
+// readonlyLaunchersOn lists launchers m permits for read-only work.
 func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -230,10 +215,7 @@ func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 	return names
 }
 
-// taskDirectoryExists checks the mapped directory before a flexible task changes machines. Missing, denied or
-// unreadable paths (including a node too old to answer fs.stat) keep that machine out of the detour. Concurrent
-// identical checks coalesce in-flight, and positive confirmations are reused within the same logical placement
-// decision (placementOf(ctx)); separate requests always re-check live so deleted directories are rejected immediately.
+// taskDirectoryExists checks a flexible task's directory, coalescing probes.
 func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) bool {
 	status := s.taskDirectoryStatus(ctx, machine, dir)
 	if status == "" {
@@ -292,8 +274,6 @@ func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) 
 	return status
 }
 
-// deferredTaskStart is the first input of a Companion session that answered Starting after defer_mcp. It is activated
-// through the ordinary idempotent session.send path only after the task role and supervision relationship are linked.
 type deferredTaskStart struct {
 	text           string
 	images         []proto.Image
@@ -301,31 +281,11 @@ type deferredTaskStart struct {
 	permissionMode string
 }
 
-// deferredTaskPrompt folds separate task_instructions and task_attachments into the first prompt sent by deferred
-// Companion activation, matching node.startRuntime's immediate fallback order and keeping <attached_images> last.
-func deferredTaskPrompt(prompt string, params map[string]any) string {
-	instructions, _ := params["task_instructions"].(string)
-	attachments, _ := params["task_attachments"].(string)
-	return appendDeferredPromptSection(appendDeferredPromptSection(prompt, instructions), attachments)
-}
-
-func appendDeferredPromptSection(prompt, section string) string {
-	if strings.TrimSpace(section) == "" {
-		return prompt
-	}
-	if strings.TrimSpace(prompt) == "" {
-		return section
-	}
-	if i := strings.LastIndex(prompt, "\n\n<attached_images>"); i >= 0 && strings.HasSuffix(strings.TrimSpace(prompt), "</attached_images>") {
-		return strings.TrimSpace(prompt[:i]) + "\n\n" + section + prompt[i:]
-	}
-	return strings.TrimSpace(prompt) + "\n\n" + section
-}
-
-// startTaskAgent starts the agent for t on its machine (another when its launcher does not work there: t says which)
-// and answers the machine's id and the session's: the machine it reached is the one the agent is linked to (looking it
-// up again after the start could find another, or none). A failed start counts against the launcher there.
+// startTaskAgent starts t and returns the machine and session it reached.
 func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (mid, sid string, err error) {
+	if t.OwnerStep == ownerStepIrreversible && !t.OwnerStarted {
+		return "", "", i18n.Err("assistant-tasks.irreversible_plan_owner_start")
+	}
 	shareDel := t.shareDelegation
 	t.shareDelegation = nil
 	if t.startAttempt != nil || t.reconnectReplay {
@@ -345,7 +305,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				p.At = prev.At
 			}
 		}
-		p.Requested, p.Target, p.ReasonKey, p.Reason = prev.Requested, firstNonEmpty(prev.Target, t.Machine), prev.ReasonKey, prev.Reason
+		p.Requested, p.Target, p.ReasonKey, p.Reason, p.Headroom = prev.Requested, firstNonEmpty(prev.Target, t.Machine), prev.ReasonKey, prev.Reason, prev.Headroom
 		p.Candidates = prev.cloneCandidates()
 	}
 	p.TaskID = t.TodoID
@@ -370,11 +330,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err := t.normalizeMachinePolicy(); err != nil {
 		return "", "", err
 	}
-	// What the task itself named, kept from its first try in this process. The task as stored never carries what a
-	// tier, Model configuration › Agents or a start-defaults policy filled in (storedLaunch, #12618), so a task read
-	// back from the store (task_retry, a remedy, a queued start, a retry from the card, a manager restart) names only
-	// its own and is resolved again against the current defaults, except that a tier keeps the candidate the task's
-	// previous Agent ran on (its Dispatch, below; candidate_keep.go, #14701).
+	// The task's own names survive read-back; defaults and tier choices are resolved again.
 	firstTry := t.callerPick == nil
 	if t.callerPick == nil {
 		own := t.launchPick()
@@ -384,9 +340,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.callerPick = &own
 	}
 	caller := *t.callerPick
-	// Every later try starts from what the task named: what a policy filled in on an earlier try goes back first,
-	// whichever rule fits now (start_defaults.go), so a rule that changed or no longer fits leaves nothing of the earlier one.
-	// The first try keeps the raw input for validation.
+	// Later tries restore the named inputs before applying current defaults.
 	if !firstTry {
 		if t.startFilled.Any() || !t.startNamed.Launcher {
 			t.Launcher, t.Tier = caller.Launcher, caller.Tier
@@ -412,8 +366,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.Host != "" {
 		params["host"] = t.Host // before the fit: an engine host's runtime runs its own launchers (#8140)
 	}
-	// The start-defaults policy: its preset goes in before the start is resolved, as if the task had named that tier;
-	// its effort, ultracode and agy_mode after the launcher fit, and the goal (a rule's or the Codex default) after that.
+	// Start defaults apply before and after launcher resolution.
 	defaults, facts, withDefaults := s.taskStartDefaults(ctx, t)
 	presetNote := ""
 	if withDefaults {
@@ -427,7 +380,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	var keep *models.TierKeep
 	if k := s.taskKeep(ctx, t); k != nil {
-		prof, _, _ := s.models().ActiveModelProfile(ctx)
+		prof, _ := s.models().ActiveTiers(ctx)
 		if models.KeepsTier(prof, params, k.Prev) {
 			if strings.TrimSpace(t.Tier) == "" {
 				t.Tier = k.Prev.Tier
@@ -446,7 +399,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.admissionRelease, t.admissionClaimMachine = nil, ""
 		}
 	}()
-	placedEarly := t.Tier == "" && !t.canReroute() && t.Machine != ""
+	placedEarly := t.Tier == "" && !t.canReroute() && t.Machine != "" && !s.collaborationRolesEnabled(ctx)
 	if placedEarly {
 		if m, err = s.placePlanStart(ctx, t, own, params, retry); err != nil {
 			return "", "", err
@@ -460,19 +413,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	s.models().ApplyResolvedToParams(ctx, resolved, params)
 	t.Dispatch, t.tierChoice = nil, tierPickRes
-	if tierPickRes != nil && !tierPickRes.Bypass {
-		if t.startFilled.Preset {
-			if tierPickRes.Args == nil {
-				tierPickRes.Args = map[string]any{}
-			}
-			tierPickRes.Args[models.DispatchPresetArg] = true
-		}
-		t.Dispatch = tierPickRes.Dispatch()
-		if keep != nil && keep.Prev.Launcher == t.Dispatch.Launcher && keep.Prev.Model == t.Dispatch.Model {
-			t.Dispatch.Failed = keep.Prev.Failed
-		}
+	if t.Dispatch = tierPickRes.TaskDispatch(keep, t.startFilled.Preset); t.Dispatch != nil {
 		defer func() {
-			if err != nil && failedStart(err) {
+			if err != nil && t.Dispatch != nil && failedStart(err) {
 				t.Dispatch.Failed++
 			}
 			if err == nil && sid != "" {
@@ -530,9 +473,14 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if t.Resolved != nil {
 			resolved = *t.Resolved
 		}
+		if t.tierChoice != nil && t.tierChoice != tierPickRes {
+			tierPickRes = t.tierChoice
+			t.Dispatch = tierPickRes.TaskDispatch(keep, t.startFilled.Preset)
+			if tierPickRes.QuotaBlocked {
+				return "", "", errors.New(tierPickRes.QuotaNote)
+			}
+		}
 	}
-	// Explicit launchers can bypass a tier, and placement may have changed the
-	// machine or the effective model after the tier was judged.
 	checkFinalQuota := rerouted
 	if tierPickRes != nil {
 		checkedModel := cmp.Or(tierPickRes.ResolvedModel, tierPickRes.Tier.Model)
@@ -543,11 +491,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			return "", "", errors.New(block.QuotaNote)
 		}
 	}
-	if err := checkHostLauncher(params, fit); err != nil {
+	if err := models.CheckHostLauncher(params, fit); err != nil {
 		return "", "", err
 	}
-	// An agy task that names no host starts on the computer's Antigravity companion where that runs its launcher
-	// (start_host.go, #13447); a retry in a pane an earlier try opened, or a prepared backend workspace, stays as it was.
 	companion := false
 	if t.inPane != "" || t.backendWorkspace() {
 		if t.Host == "" && resolved.Host == "companion" {
@@ -569,6 +515,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 		}
 	}
+	t.preservePermission = t.preservePermission || (t.CallerPermission != nil && strings.TrimSpace(*t.CallerPermission) != "" && !t.Readonly) // X3/G20: explicit writable caller mode survives allow-all absorption; readonly keeps the ceiling settlement below
 	t.Model = resolved.EffectiveModel()
 	configuredMode := resolved.ConfiguredLegacyMode()
 	delete(params, "permission_mode")
@@ -599,23 +546,14 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if withDefaults { // only what the task left open, after the fit, which may itself have filled some in
 		s.applyStartExtras(ctx, t, caller, facts, defaults, fit.Agent, params, presetNote)
 	}
-	// The goal: a rule's, else the Codex default for a task with criteria (startGoalSource); the default is not sent
-	// where the node is known to refuse it, and its refusal elsewhere is only logged (below).
 	defaultGoal := s.applyStartGoal(t, defaults, withDefaults, fit.Agent, defaultGoalRefusedOn(m, params, fit), params)
 	if t.MachinePolicy == machineFixed || (t.Tier != "" && !t.startFilled.Preset) {
-		// Only an actual terminal start can recheck a repaired terminal shell.
-		// An explicit retry keeps that existing recovery path on the fixed target;
-		// login-shell checks and authentication gates are not bypassed.
-		// A failing record is probed once on the spot first, as a detour does: periodic checks may be off, and a
-		// record a fix made stale would otherwise refuse this machine until someone rechecked by hand.
 		launcher := s.models().StartLauncher(ctx, t.Launcher)
 		r, bad := s.models().LauncherUnusableNow(ctx, m.ID, launcher)
 		if bad && r.Kind == models.ErrKindUsageLimit && tierPickRes != nil {
 			available, _, _ := s.models().AvailabilityOn(m.ID).Check(ctx, launcher)
 			bad = !available
 		}
-		// The hub's own retry of a passing failure (start_auto_retry.go) is not refused by the timeout record that
-		// failure itself just left.
 		if bad && !(retry && r.Kind == models.ErrKindNotInTerminal) && !(t.autoRetrying && r.Kind == models.ErrKindTimeout) {
 			return "", "", i18n.Err("assistant-tasks.fixed_launcher_unhealthy", i18n.Args{
 				"machine": m.ID, "launcher": t.Launcher, "reason": r.Error,
@@ -657,22 +595,41 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		effectiveAgyMode = ""
 	}
-	prompt := agentprompt.ApplyAgyMode(fit.Agent, effectiveAgyMode, t.Prompt)
+	taskPrompt, promptContinues := cmpOr(t.rolePrompt, t.Prompt), t.Continues
+	var handoff *TodoContextHandoff
+	freshRerun := false
 	if t.HandoffID != "" {
-		handoff, err := s.getTodoContextHandoff(ctx, t.HandoffID)
+		handoff, err = s.getTodoContextHandoff(ctx, t.HandoffID)
 		if err != nil {
 			return "", "", err
 		}
-		if handoff == nil || handoff.TodoID != t.TodoID {
+		if handoff == nil || handoff.TodoID.String() != t.TodoID {
 			return "", "", errors.New("the saved handoff for this to-do is unavailable")
 		}
 		if err := checkHandoffBrief(t, *handoff); err != nil {
 			return "", "", err
 		}
-		prompt = agentprompt.WithContext(fit.Agent, prompt, strings.TrimSpace(handoff.Summary))
 		if !retry {
-			params["op_id"] = handoff.ID
+			params["op_id"] = string(handoff.ID)
 		}
+		freshRerun = handoff.Strategy == handoffStrategyOriginalRerun
+		if freshRerun {
+			taskPrompt, promptContinues = handoff.Summary, ""
+		}
+	}
+	prompt := agentprompt.ApplyAgyMode(fit.Agent, effectiveAgyMode, taskPrompt)
+	prompt = s.withRoleInstruction(ctx, fit.Agent, prompt, tierPickRes)
+	if handoff != nil && !freshRerun {
+		handoffContext := strings.TrimSpace(handoff.Summary)
+		if handoff.Budget != nil && s.collaborationRolesEnabled(ctx) {
+			handoffContext = strings.TrimSpace(prompts.RenderEngineHandoffMessage(prompts.EngineHandoffMessage{
+				From: handoff.SourceAgent, To: handoff.TargetAgent, Model: handoff.TargetModel,
+				FromTier: handoff.SourceTier, ToTier: handoff.TargetTier, HandoffID: string(handoff.ID), TodoID: handoff.TodoID.String(),
+				Text: handoffContext,
+			}))
+			params["compact_handoff_id"] = string(handoff.ID)
+		}
+		prompt = agentprompt.WithContext(fit.Agent, prompt, handoffContext)
 	}
 	if t.usesPreparedWorkspace() && len(t.WorkspaceResolved.Repositories) > 0 {
 		rows, err := json.Marshal(t.WorkspaceResolved.Repositories)
@@ -691,19 +648,25 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if strings.TrimSpace(t.Context) != "" {
 		prompt += "\n\n" + t.Context
 	}
-	if t.Continues != "" && !slim {
-		prompt += "\n\n" + prompts.RenderTaskContinuation(prompts.TaskContinuation{TodoID: t.Continues, Readonly: t.Readonly})
+	if promptContinues != "" && !slim {
+		prompt += "\n\n" + prompts.RenderTaskContinuation(prompts.TaskContinuation{TodoID: promptContinues, Readonly: t.Readonly})
 	}
+	language := answerLanguage(s.hello(ctx).Locale)
 	if t.Readonly {
-		prompt += "\n\n" + prompts.RenderReadonlyTaskConstraint(answerLanguage(s.hello(ctx).Locale))
+		prompt += "\n\n" + prompts.RenderReadonlyTaskConstraint(language)
+	} else if t.OwnerStep == ownerStepIrreversible {
+		prompt += "\n\n" + prompts.RenderIrreversibleTaskConstraint(language)
 	}
 	if t.planFirst && !slim {
 		prompt += "\n\n" + prompts.RenderPlanFirstTaskConstraint()
 	}
-	language := answerLanguage(s.hello(ctx).Locale)
 	var entry prompts.TaskHandoff // none verified: no to-do
 	if t.TodoID != "" {
-		entry = s.taskEntry(ctx, m.ID, fit)
+		entryHost, _ := params["host"].(string)
+		if t.inPane != "" && entryHost == "" {
+			entryHost = proto.EngineHerdr
+		}
+		entry = s.taskEntryWithHost(ctx, m.ID, fit, entryHost)
 	}
 	entry.Readonly = t.Readonly
 	criteria := t.DoneWhen
@@ -717,7 +680,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		entry.Language = language
 		rules = append(rules, prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{
 			TaskHandoff: entry, HasTodo: t.TodoID != "", UnderLeader: t.Parent != "",
-			Continues: t.Continues, Investigation: investigation, PlanFirst: t.planFirst,
+			Continues: promptContinues, Investigation: investigation, PlanFirst: t.planFirst,
 		}))
 	} else {
 		if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
@@ -730,7 +693,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		case t.Role == roleLeader: // the leader uses the same verified entry as the handoff note above
 			rules = append(rules, prompts.RenderTaskLeader(prompts.TaskLeader{Terminal: entry.Terminal()}))
 		case t.Parent != "":
-			rules = append(rules, prompts.RenderTaskWorker())
+			rules = append(rules, prompts.RenderTaskWorker(s.autonomousOrchestration(ctx)))
 		}
 	}
 	// Keep the attachment syntax available even when the task does not explicitly ask for a file (#10511).
@@ -739,8 +702,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	} else {
 		rules = append(rules, prompts.RenderTaskFiles(language))
 	}
-	contract, _ := s.briefOfTodo(t.TodoID)
-	if t.Brief != nil {
+	contract, committed := s.committedBriefOfTodo(t.TodoID)
+	if !committed && t.Brief != nil {
 		contract = *t.Brief
 	}
 	delivery := !t.Readonly && s.deliveryGateForMode(ctx, contract.CompletionModeNow) == deliveryGateLive
@@ -751,10 +714,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if brief != "" {
 		rules = append(rules, brief)
 	}
-	// The project background, and the decisions of the todo and its continuation ancestors (a task started again may
-	// have some), follow the assignment; they remain user context, never framework policy. Direction notes are prompt
-	// context, separate from the main supervision ledger (#10623, #5732). SkipProjectMemory leaves out the project and
-	// direction context, including extra workspace repositories; the to-do's own decisions still follow.
+	// Project, direction and decision context follows the assignment unless skipped.
 	direction := s.taskDirectionOf(ctx, t)
 	background := ""
 	if !t.SkipProjectMemory {
@@ -774,12 +734,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			}
 		}
 	}
-	if decisions := s.todoHandoffDecisionsContext(ctx, t.TodoID); decisions != "" {
-		background = strings.TrimSpace(background + "\n\n" + decisions)
+	if !freshRerun {
+		if decisions := s.todoHandoffDecisionsContext(ctx, t.TodoID); decisions != "" {
+			background = strings.TrimSpace(background + "\n\n" + decisions)
+		}
 	}
-	// The memory entries the task needs (memory_handoff.go, scene 3): general ones its words bear on, sensitive ones
-	// only after the owner confirmed a plan whose words carry their categories. The brief notes which went only once
-	// this start went through: a failure below, or a fallback to another computer, carried nothing from here.
+	// Carry approved memory only after the owner confirmed this plan.
 	if memory, carried := s.handOffMemoryContext(ctx, *t, m.ID); memory != "" {
 		background = strings.TrimSpace(background + "\n\n" + memory)
 		noteCtx, todoID := context.WithoutCancel(ctx), t.TodoID
@@ -800,12 +760,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			prompt += "\n\n" + framework // old nodes must receive every required rule
 		}
 	}
+	if s.settings(ctx).NotesEnabled() && !facts.Guest {
+		if todo, ok := s.todoNow(t.TodoID); ok && todo.Origin != "" && todo.DoneAt == nil {
+			prompt = s.withAgentNotes(ctx, m, t.Cwd, t.TodoID, t.AgentNotes, prompt)
+		}
+	}
 	prompt, err = s.withStandingAuthorizations(ctx, m.ID, t.Cwd, prompt, repoPaths...)
 	if err != nil {
 		return "", "", err
 	}
-	// The user's attachments end it, copied here when this is not the assistant's computer (#2437): last, so the
-	// pictures' <attached_images> block ends the message as it does one sent straight to an agent.
 	if len(t.Attachments)+len(t.Mentioned) > 0 {
 		handed := s.handAttachments(ctx, t.AttachFrom, m.ID, t.Attachments, t.Mentioned)
 		prompt = withAttachments(prompt, handed)
@@ -814,8 +777,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			prompt = strings.TrimSuffix(prompt, "\n\n"+handed.text())
 		}
 	}
-	// A to-do's stored pictures go with every start for it, as they go with the app's manual handoffs (#11084).
-	// The node decodes them on this machine; any pictures the owner attached to this turn stay in the prompt too.
 	if t.TodoID != "" {
 		if current, ok := s.todoNow(t.TodoID); ok && len(current.Images) > 0 {
 			rows, err := s.todoImageContents(ctx, current)
@@ -825,10 +786,17 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			params["images"] = todoProtoImages(rows)
 		}
 	}
-	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, prompt, localTabName(t.Title)
-	if t.WaitInputID != "" {
-		params["client_msg_id"] = t.WaitInputID
+	if t.spaceWorkspace() && t.WorkspaceResolved != nil {
+		prompt = s.withSpaceTaskPrompt(ctx, prompt, t.Workspace, nodeproto.SpaceWorkspaceResult{
+			SpaceDir: t.WorkspaceResolved.SpaceDir, TargetDir: t.WorkspaceResolved.TargetDir,
+		}, t.Readonly)
 	}
+	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, prompt, localTabName(t.Title)
+	startID := taskStartIDPrefix + newStartSessionID()
+	if t.startAttempt != nil {
+		startID = taskStartIDPrefix + string(t.startAttempt.Key)
+	}
+	params["client_msg_id"], params["message_source"] = cmp.Or(t.WaitInputID, startID), &proto.MessageSource{Kind: proto.SourceConversation}
 	if w := t.WorkspaceResolved; w != nil && w.WorkspaceID != "" {
 		params["workspace_id"] = w.WorkspaceID
 		if w.Created || w.Reused {
@@ -845,7 +813,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	if modes {
 		mode := t.Permission
-		if mode == "" { // a plan saved before task_plan settled it, or a task started another way (tasks_permission.go)
+		if dispatchcap.IsPlanCapability(t.Capability) {
+			mode = "plan"
+		}
+		if mode == "" {
 			if fit.AllowAll() {
 				mode = "bypassPermissions"
 			} else {
@@ -884,22 +855,16 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		params["task_terminal_token"] = terminalToken
 	}
-	// Remember the sessions already there, so a start whose answer never comes back can adopt only the session it
-	// created (the same reconciliation agent_start gets, tools.go): a slow link can leave the node building the tab
-	// after the hub's wait ends (#6540). Capture once per start lifecycle so automatic retries still recognize a late
-	// session created by the first timed-out attempt (#21106). Its own short bound keeps a slow list out of the wait.
 	if t.startAttemptAt.IsZero() {
 		t.startAttemptAt = time.Now().UTC()
 	}
 	knownIDs := t.preStartSessionIDs
 	if knownIDs == nil {
 		lctx, lcancel := context.WithTimeout(ctx, agentStartListTimeout)
-		knownIDs = s.knownSessionIDs(lctx, m.ID)
+		knownIDs, _ = s.knownSessionIDs(lctx, m.ID)
 		lcancel()
 		t.preStartSessionIDs = knownIDs
 	}
-	// Assign a durable op_id before dispatching session.start so retries and manual task_retry can reconcile via
-	// start.status(op_id) and node-side beginStartOp deduplication (#21106).
 	if _, hasOp := params["op_id"]; !hasOp && t.TodoID != "" && t.startAttempt == nil {
 		if t.StartOpID == "" {
 			t.StartOpID = "op_" + randomHex(12)
@@ -920,32 +885,25 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.TodoID != "" && s.supportsTodoCreationID(m) {
 		params["todo_creation_id"] = t.TodoID
 	}
-	if t.TodoID != "" && t.hasDedicatedTaskWorkspace() {
+	if _, dedicated := t.dedicatedWorkspaceDir(); t.TodoID != "" && dedicated {
 		params["exclusive_workspace"] = true
 	}
-	// Name the session ourselves for a Claude start, so an unanswered start is reconciled by this exact id: two
-	// workspace-none tasks share a directory and would otherwise be able to adopt each other's sessions. Agents that
-	// pick their own ids keep the heuristic fallback with its open-todo exclusion (session_adopt.go).
 	expectID := ""
 	if s.models().LauncherAgent(ctx, m.ID, s.models().StartLauncher(ctx, picked)) == "claude" {
 		expectID = newStartSessionID()
 		params["session_id"] = expectID
 	}
-	s.setPlanThen(ctx, m.ID, params)
+	s.setPlanThen(ctx, m.ID, params, t.Capability)
+	if t.Readonly {
+		params["enforce_readonly"] = true
+	}
 	deferredImages, _ := params["images"].([]proto.Image)
-	deferredText := deferredTaskPrompt(prompt, params)
+	deferredText := agentprompt.DeferredTaskPrompt(prompt, params)
 	companionTarget := t.inPane == "" && !t.backendWorkspace() && params["host"] == proto.HostAgy
 	// A role-bearing Companion start must not attach MCP before linkPlanAgent can answer its identity-scoped tools/list.
 	// The real ACP id comes back first; only a Companion that actually answers Starting is activated after the link.
 	if companionTarget && (t.Role == roleLeader || t.Parent != "") && (deferredText != "" || len(deferredImages) > 0) {
 		params["defer_mcp"] = true
-		if id, _ := params["client_msg_id"].(string); id == "" {
-			if t.startAttempt != nil {
-				params["client_msg_id"] = "task-start:" + string(t.startAttempt.Key)
-			} else {
-				params["client_msg_id"] = "task-start:" + newStartSessionID()
-			}
-		}
 	}
 	noteDeferredStart := func(session proto.Session) {
 		if params["defer_mcp"] != true || !session.Starting {
@@ -985,7 +943,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		return s.startBackendTask(bindCtx, t, params, &res)
 	}
-	start := func() error { return s.startWithCodexRouteNotice(ctx, t.TodoID, fit.Agent, params, callNode) }
+	noticeTodoID := t.TodoID
+	if t.spawnedSubagent || ctx.Value(taskSpawnLaunchKey{}) != nil {
+		noticeTodoID = ""
+	}
+	start := func() error { return s.startWithCodexRouteNotice(ctx, noticeTodoID, fit.Agent, params, callNode) }
 	sentAt := time.Now()
 	err = start()
 	// Extras the agent it landed on cannot have (ultracode #3596, a start goal: start_defaults.go) are each dropped
@@ -1028,9 +990,19 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		break
 	}
 	if err == nil && res.Session.SessionID != "" {
-		s.recordCustodyResolvedLaunch(ctx, m.ID, res.Session.SessionID, resolved, launchCustodyMeta{
+		resolved.Agent, resolved.ActualModel = cmp.Or(res.Session.Agent, resolved.Agent), res.Session.Model
+		t.Resolved = &resolved
+		if dispatch := t.Dispatch; dispatch != nil {
+			dispatch.RequestedTier = resolved.RequestedPreset
+			dispatch.Effort, dispatch.Speed, dispatch.ActualModel = resolved.Effort, resolved.Speed, resolved.ActualModel
+		}
+		meta := launchCustodyMeta{
 			ParentKind: db.CustodyParentConversation, ParentSession: t.Supervisor, Origin: "task_plan", TodoID: t.TodoID,
-		})
+		}
+		if spawn, ok := ctx.Value(taskSpawnLaunchKey{}).(assistantwire.LaunchCallerInput); ok {
+			meta.ParentKind, meta.ParentMachine, meta.ParentSession, meta.Origin = db.CustodyParentAgent, spawn.ParentMachine, spawn.ParentSession, proto.SubagentOriginSpawned
+		}
+		s.recordCustodyResolvedLaunch(ctx, m.ID, res.Session.SessionID, resolved, meta)
 	}
 	if err != nil {
 		var stateErr *gatewayQueueStateError
@@ -1042,7 +1014,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if t.startAttempt != nil && (startAttemptUnconfirmed(err) || s.reconnectStartError(ctx, *t, err)) {
 			return "", "", err // only replay the saved key on its original computer
 		}
-		if refusedWith(err, proto.CodeWorkspaceSessionActive) && t.hasDedicatedTaskWorkspace() {
+		if _, dedicated := t.dedicatedWorkspaceDir(); refusedWith(err, proto.CodeWorkspaceSessionActive) && dedicated {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartListTimeout)
 			rm, rsid, found, _, _ := s.startedMeanwhile(rctx, *t)
 			rcancel()
@@ -1064,13 +1036,16 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 					switch st.State {
 					case proto.StartStatusStarted:
 						if rsid := strings.TrimSpace(st.SessionID.String()); rsid != "" {
-							if linked, lok := s.openTodoSessionIDs(context.WithoutCancel(ctx), m.ID); lok && !linked[rsid] {
-								s.logf("task %s: start.status(%s) confirmed session %s/%s; adopting", t.TodoID, opID, m.ID, rsid)
+							if linked, lok := s.knownTodoSessionIDs(context.WithoutCancel(ctx), m.ID); lok {
 								sess, _ := s.session(context.WithoutCancel(ctx), m.ID, rsid)
-								t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
-								noteDeferredStart(sess)
-								s.nameAgentTabLater(agentTabNameStart(m.ID, sess, params["tab_name"].(string), t.Title))
-								return m.ID, rsid, nil
+								sess.SessionID = rsid
+								if !startfailure.SessionBelongsToOtherTodo(sess, t.TodoID, linked) {
+									s.logf("task %s: start.status(%s) confirmed session %s/%s; adopting", t.TodoID, opID, m.ID, rsid)
+									t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
+									noteDeferredStart(sess)
+									s.nameAgentTabLater(agentTabNameStart(m.ID, sess, params["tab_name"].(string), t.Title))
+									return m.ID, rsid, nil
+								}
 							}
 						}
 					case proto.StartStatusPending:
@@ -1099,7 +1074,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			// The node may still have built the tab and launched the agent. Ask the machine itself before this is
 			// called a failure: an adopted session returns through the normal success path, so the task is linked
 			// once, with no failure receipt, retry or reroute (and no duplicate agent on another computer, #6540).
-			if sess, ok := s.adoptTaskStartSession(ctx, m, s.models().StartLauncher(ctx, picked), t.Cwd, expectID, knownIDs); ok {
+			if sess, ok := s.adoptTaskStartSession(ctx, m, s.models().StartLauncher(ctx, picked), t.Cwd, expectID, knownIDs, t.TodoID); ok {
 				s.logf("task %s: start answered late on %s; adopted session %s from the machine's own list", t.TodoID, m.ID, sess.SessionID)
 				t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
 				noteDeferredStart(sess)
@@ -1114,7 +1089,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				if back {
 					// A start that may have reached the node is looked for until the node's own start has run out
 					// of time, so a retry never opens a second agent beside one still being built (#6540).
-					if sess, ok := s.adoptTaskStartSessionUntil(ctx, m, s.models().StartLauncher(ctx, picked), t.Cwd, expectID, knownIDs, startMayHaveArrived(err, sentAt)); ok {
+					if sess, ok := s.adoptTaskStartSessionUntil(ctx, m, s.models().StartLauncher(ctx, picked), t.Cwd, expectID, knownIDs, startMayHaveArrived(err, sentAt), t.TodoID); ok {
 						s.logf("task %s: start's link dropped; adopted session %s on %s after it reconnected", t.TodoID, sess.SessionID, m.ID)
 						t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
 						noteDeferredStart(sess)
@@ -1203,14 +1178,14 @@ var (
 // only the heuristic: the exact expectID still needs no snapshot. With neither a snapshot nor an exact id nothing can
 // be adopted, but a nonzero until still holds the retry while the original request may be running. A machine that
 // cannot answer confirms nothing: the caller keeps its failure behavior, and nothing is started elsewhere.
-func (s *Service) adoptTaskStartSession(ctx context.Context, m Device, launcher, cwd, expectID string, knownIDs map[string]bool) (proto.Session, bool) {
-	return s.adoptTaskStartSessionUntil(ctx, m, launcher, cwd, expectID, knownIDs, time.Time{})
+func (s *Service) adoptTaskStartSession(ctx context.Context, m Device, launcher, cwd, expectID string, knownIDs map[string]bool, todoID ...string) (proto.Session, bool) {
+	return s.adoptTaskStartSessionUntil(ctx, m, launcher, cwd, expectID, knownIDs, time.Time{}, todoID...)
 }
 
 // adoptTaskStartSessionUntil is adoptTaskStartSession that keeps looking until until when that is later than
 // taskStartAdoptWait from now. For a start that may have reached its node (nonzero until), one final lookup uses a
 // fresh context after the polling deadline: the last pre-deadline list can just miss the session (#7772).
-func (s *Service) adoptTaskStartSessionUntil(ctx context.Context, m Device, launcher, cwd, expectID string, knownIDs map[string]bool, until time.Time) (proto.Session, bool) {
+func (s *Service) adoptTaskStartSessionUntil(ctx context.Context, m Device, launcher, cwd, expectID string, knownIDs map[string]bool, until time.Time, todoID ...string) (proto.Session, bool) {
 	if knownIDs == nil && expectID == "" && until.IsZero() {
 		return proto.Session{}, false
 	}
@@ -1218,7 +1193,7 @@ func (s *Service) adoptTaskStartSessionUntil(ctx context.Context, m Device, laun
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 	defer cancel()
 	for {
-		if sess, ok := s.adoptStartedSession(actx, m, launcher, cwd, expectID, knownIDs); ok {
+		if sess, ok := s.adoptStartedSession(actx, m, launcher, cwd, expectID, knownIDs, todoID...); ok {
 			return sess, true
 		}
 		if actx.Err() == nil {
@@ -1236,7 +1211,7 @@ func (s *Service) adoptTaskStartSessionUntil(ctx context.Context, m Device, laun
 		// The final whole-call deadline also covers the todo book load used by heuristic adoption.
 		fctx, fcancel := context.WithTimeout(context.WithoutCancel(ctx), taskStartFinalAdoptTimeout)
 		defer fcancel()
-		return s.adoptStartedSession(fctx, m, launcher, cwd, expectID, knownIDs)
+		return s.adoptStartedSession(fctx, m, launcher, cwd, expectID, knownIDs, todoID...)
 	}
 }
 
@@ -1265,9 +1240,19 @@ func (s *Service) updatePlanTask(ctx context.Context, planID string, i int, t Pl
 
 // A typed pre-launch refusal is safe to retry once the task's conversations have
 // the fallback notice. Never replay an uncertain start.
+// Under bypassPermissions approvals never go to the terminal, so announce the
+// fallback up front without writing a chat notice. Worker-spawned subagents pass
+// an empty todoID so they never emit duplicate parent-task notices.
 func (s *Service) startWithCodexRouteNotice(ctx context.Context, todoID, agent string, params map[string]any, start func() error) error {
 	effort, _ := params["effort"].(string)
-	if todoID == "" || agent != "codex" || effort == "" || params["codex_effort_fallback"] == proto.CodexFallbackAnnounced {
+	if agent != "codex" || effort == "" || params["codex_effort_fallback"] == proto.CodexFallbackAnnounced {
+		return start()
+	}
+	if mode, _ := params["permission_mode"].(string); strings.TrimSpace(mode) == "bypassPermissions" {
+		params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
+		return start()
+	}
+	if todoID == "" {
 		return start()
 	}
 	params["codex_effort_fallback"] = proto.CodexFallbackNotify
@@ -1280,16 +1265,21 @@ func (s *Service) startWithCodexRouteNotice(ctx context.Context, todoID, agent s
 		return err
 	}
 	notice := noticeBody{Text: i18n.T(s.lang(ctx), codexRouteNoticeKey)}
-	if _, err := s.appendFeed(ctx, task.Origin, feedNotice, todoID, notice); err != nil {
+	if _, err := s.appendFeedOnce(ctx, codexRouteNoticeFeedID(task.Origin, todoID), task.Origin, feedNotice, todoID, notice); err != nil {
 		return err
 	}
 	if v := task.Supervision; v != nil && v.Supervisor != "" && v.Supervisor != task.Origin {
-		if _, err := s.appendFeed(ctx, v.Supervisor, feedNotice, todoID, notice); err != nil {
+		if _, err := s.appendFeedOnce(ctx, codexRouteNoticeFeedID(v.Supervisor, todoID), v.Supervisor, feedNotice, todoID, notice); err != nil {
 			return err
 		}
 	}
 	params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
 	return start()
+}
+
+func codexRouteNoticeFeedID(conversation, todoID string) string {
+	sum := sha256.Sum256([]byte(conversation + "\x00" + todoID))
+	return fmt.Sprintf("feed_codex_effort_%x", sum[:16])
 }
 
 const codexRouteNoticeKey = "assistant-tasks.codex_effort_terminal"
@@ -1326,6 +1316,9 @@ func readTaskNotice(item FeedItem) FeedItem {
 // restarted start read back), else the latest dispatch recorded for its to-do (a task_plan continuation, which shares
 // the to-do it continues). nil for a first start, or when the previous Agent did not run on a tier.
 func (s *Service) taskKeep(ctx context.Context, t *PlanTask) *models.TierKeep {
+	if t.freshRerun {
+		return nil
+	}
 	todo := cmp.Or(t.TodoID, t.ReuseTodo, t.Continues)
 	var prev *models.TaskDispatch
 	if t.Dispatch != nil {
@@ -1356,14 +1349,18 @@ func (s *Service) taskKeep(ctx context.Context, t *PlanTask) *models.TierKeep {
 	return keep
 }
 
-func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail], keep *models.TierKeep, target ...*Device) (assistantwire.ResolvedLaunchWire, *models.TierPick, models.StartAgent, map[string]any, error) {
-	if draftFn == nil {
-		draftFn = launchadapt.DraftFromTaskPlan
-	}
+func (s *Service) taskDispatchSpace(ctx context.Context, supervisor string) string {
 	space := ""
-	if t.Supervisor != "" && s.settings(ctx).Main != t.Supervisor {
-		space, _ = s.selfSpace(ctx, t.Supervisor)
+	if supervisor != "" && s.settings(ctx).Main != supervisor {
+		space, _ = s.selfSpace(ctx, supervisor)
 	}
+	return space
+}
+
+// planTaskLaunchReq is the part of t's dispatch request that chooses what it starts: its draft, its space, the
+// direction lead whose pin it follows and whether it skips the model defaults. resolvePlanTask starts t with it and
+// fallbackTaskLauncher judges the computers t could start on with it, so the two never disagree on the launcher.
+func (s *Service) planTaskLaunchReq(ctx context.Context, t *PlanTask) models.LaunchResolveReq {
 	launcher, model, perm := t.Launcher, t.Model, t.Permission
 	if t.defaulted {
 		launcher = ""
@@ -1374,30 +1371,36 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	if t.CallerPermission != nil && !t.preservePermission {
 		perm = *t.CallerPermission
 	}
+	return models.LaunchResolveReq{
+		Draft:      assistantwire.LaunchDraftInput{Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel, Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability, LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, Todo: t.TodoID},
+		EntryPoint: "task_plan", Space: s.taskDispatchSpace(ctx, t.Supervisor), DirectionID: s.taskPinDirection(ctx, t), TaskDispatch: true,
+		SkipModelDefaults: t.LauncherDefaultModel, RequireLauncher: t.Pool != "",
+	}
+}
+
+func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail], keep *models.TierKeep, target ...*Device) (assistantwire.ResolvedLaunchWire, *models.TierPick, models.StartAgent, map[string]any, error) {
+	if draftFn == nil {
+		draftFn = launchadapt.DraftFromTaskPlan
+	}
 	var tgt *Device
 	if len(target) > 0 {
 		tgt = target[0]
 	}
 	var agent models.StartAgent
-	resolved, pick, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-		Draft: assistantwire.LaunchDraftInput{
-			Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel,
-			Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability,
-			LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, Todo: t.TodoID,
-		},
-		DraftFn: draftFn, Space: space, Keep: keep, TaskDispatch: true, Target: tgt, SkipModelDefaults: t.LauncherDefaultModel,
-		RequireLauncher: t.Pool != "", OutAgent: &agent,
-		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
-	})
+	req := s.planTaskLaunchReq(ctx, t)
+	req.DraftFn, req.Keep, req.DescribePreset, req.Target, req.OutAgent = draftFn, keep, true, tgt, &agent
+	req.FailClosedReadonly, req.Caller = true, assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"}
+	if spawn, ok := ctx.Value(taskSpawnLaunchKey{}).(assistantwire.LaunchCallerInput); ok {
+		req.DraftFn, req.Caller, req.IgnorePresetPermission = launchadapt.DraftFromTaskSpawn, spawn, true
+	}
+	resolved, pick, err := s.models().ResolveLaunch(ctx, req)
 	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, err
 	}
 	if t.Resolved != nil && !t.Resolved.SameExplicitChoices(resolved) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
 	}
-	if resolvedLauncher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime); pick == nil && resolvedLauncher != "" {
-		pick = s.models().TaskQuotaBlock(ctx, string(resolved.Machine), resolvedLauncher, resolved.EffectiveModel())
-	}
+	pick = s.models().CheckResolvedTaskQuota(ctx, resolved, pick)
 	cp, params := resolved, map[string]any{}
 	t.Resolved = &cp
 	s.models().ApplyResolvedToParams(ctx, resolved, params)

@@ -13,7 +13,6 @@ import type {
   TodoBoardSectionKey,
   TodoChildSummary,
 } from "../../lib/todo-board-wire";
-import type { WorkspaceRules, WorkspaceRulesPatch } from "../../lib/workspace-naming";
 import type { DirectionNotesDeps, DirectionNotesEntry } from "../../views/settings/DirectionNotes";
 
 const PREFIX = "/modules/task-workspace";
@@ -1262,6 +1261,10 @@ export function filterWriteConflictsByTasks(
   return conflicts.filter((c) => scopedTaskIds.has(c.task_a) || scopedTaskIds.has(c.task_b));
 }
 
+export function mergeTrainItemCount(snapshot: WorkspaceMergeTrainSnapshot): number {
+  return snapshot.repos.reduce((total, repo) => total + (repo.head ? 1 : 0) + repo.queue.length, 0);
+}
+
 /** Filters the read-only merge train snapshot to pull requests belonging to tasks in the active scope. */
 export function filterMergeTrainByTasks(
   snapshot: WorkspaceMergeTrainSnapshot,
@@ -1354,22 +1357,6 @@ export function resolveTaskWorkspaceContext(
 
 // ── P4-8 Workspace Settings configuration clients ─────────────────────────────
 
-export type WorkspaceTaskPreference = "prefer-existing" | "prefer-new";
-
-export interface WorkspaceProfile {
-  manager: string;
-  workspace_rules?: WorkspaceRules;
-  effective_workspace_rules?: WorkspaceRules;
-  system_defaults?: WorkspaceRules;
-  workspace_naming_version?: string;
-  task_workspace_preference?: WorkspaceTaskPreference;
-}
-
-export interface WorkspaceProfileEdit {
-  workspace_rules?: WorkspaceRulesPatch;
-  task_workspace_preference?: WorkspaceTaskPreference;
-}
-
 export interface WorkspaceAttentionPrefs {
   manager: string;
   digest_window_minutes: TodosV2DigestWindowMinutes;
@@ -1378,30 +1365,6 @@ export interface WorkspaceAttentionPrefs {
 export interface WorkspaceDirectionConfig extends WorkspaceDirectionItem {
   notes?: string;
   notes_at?: string;
-}
-
-export async function fetchWorkspaceProfile(
-  opts: WorkspaceRequestOptions = {},
-): Promise<WorkspaceProfile> {
-  return api<WorkspaceProfile>(`${PREFIX}/workspace-profiles`, {
-    headers: managerHeaders(opts.manager),
-    signal: opts.signal,
-    dedupe: false,
-    isAuthContextCurrent: authFence(opts.owner),
-  });
-}
-
-export async function updateWorkspaceProfile(
-  edit: WorkspaceProfileEdit,
-  opts: WorkspaceRequestOptions = {},
-): Promise<WorkspaceProfile> {
-  return api<WorkspaceProfile>(`${PREFIX}/workspace-profiles`, {
-    method: "PUT",
-    json: edit,
-    headers: managerHeaders(opts.manager),
-    signal: opts.signal,
-    isAuthContextCurrent: authFence(opts.owner),
-  });
 }
 
 export async function fetchWorkspaceAttentionPrefs(

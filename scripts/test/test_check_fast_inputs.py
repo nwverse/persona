@@ -31,6 +31,9 @@ except ImportError:  # Windows
 # test_check_fast.py.
 from test_check_fast import GUARD_SUITES, PASSING, copy_check_fast
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -43,9 +46,10 @@ FAKE_GOFMT = ('#!/bin/sh\nprintf "%s|%s\\n" "${PERSONA_HEAVY_SLOT_HELD:-}" "$*" 
               '[ "$1" = -l ] && shift\nfor f in "$@"; do grep -l "' + UNFORMATTED + '" "$f"; done\nexit 0\n')
 # The package lists of check-fast's two repo-wide guard calls: whole packages, and the named guard and contract tests
 # (-run) of packages whose other tests are slow or need Postgres (#12842).
-GUARD_PACKAGES = "./internal/lazyre ./internal/archguard ./internal/tzguard ./plugins ./internal/i18n ./internal/prompts"
-GUARD_RUN_PACKAGES = ("./internal/hub ./internal/assistant ./internal/update ./cmd/persona-hub ./cmd/persona-manager "
-                      "./cmd/persona-node")
+GUARD_PACKAGES = ("./internal/lazyre ./internal/archguard ./internal/tzguard ./plugins ./internal/i18n ./internal/prompts "
+                  "./internal/hub/storeguard")
+GUARD_RUN_PACKAGES = ("./internal/hub ./internal/assistant ./internal/assistant/models ./internal/update "
+                      "./cmd/persona-hub ./cmd/persona-manager ./cmd/persona-node ./internal/upgrade ./internal/hubcli")
 
 
 @unittest.skipUnless(shutil.which("timeout") or shutil.which("gtimeout"), "check-fast.sh needs GNU timeout")
@@ -96,8 +100,10 @@ class CheckFastServerInputsTests(unittest.TestCase):
         (bin_dir / "npm").chmod(0o755)
         self.go_log = bin_dir / "calls.log"
         self.gofmt_log = bin_dir / "gofmt.log"
-        # The fake go records GOOS only as check-fast's Windows vet sets it.
-        self.env = {**{key: value for key, value in os.environ.items() if key not in ("GOOS", "GOARCH")},
+        # The fake go records GOOS only as check-fast's Windows vet sets it; the test binaries' DWARF switch (#26136)
+        # stays at its default.
+        self.env = {**{key: value for key, value in os.environ.items()
+                       if key not in ("GOOS", "GOARCH", "PERSONA_GO_TEST_DWARF")},
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_GO_LOG": str(self.go_log),
                     "FAKE_GOFMT_LOG": str(self.gofmt_log)}
 
@@ -110,7 +116,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
 
     def check_fast(self, code=0, env=None, args=()):
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", "--base", "base", *args], cwd=self.repo,
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--base", "base", *args], cwd=self.repo,
                              env={**self.env, **(env or {})}, capture_output=True, text=True, timeout=300)
         out = run.stdout + run.stderr
         self.assertEqual(code, run.returncode, out)
@@ -213,7 +219,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
         self.git("checkout", "-q", "--", "apple")
         self.write("android/core/contracts/src/Calls.kt", "class Calls(val id: Int)\n")
         # A plan only: the android checks it also queues need the real checkers.
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", "--dry-run", "--base", "base"], cwd=self.repo,
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--dry-run", "--base", "base"], cwd=self.repo,
                              env=self.env, capture_output=True, text=True, timeout=300)
         self.assertEqual(0, run.returncode, run.stdout + run.stderr)
         self.assertIn("queued: server go test ./internal/contract/...", run.stdout)
@@ -221,7 +227,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
 
     def plan(self, listed, env=None):
         """check-fast's plan for the listed paths: (exit code, output)."""
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", "--dry-run", "--changed-from", "-"], cwd=self.repo,
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--dry-run", "--changed-from", "-"], cwd=self.repo,
                              env=env or self.env, input="".join(p + "\n" for p in listed), capture_output=True,
                              text=True, timeout=300)
         return run.returncode, run.stdout + run.stderr
@@ -432,7 +438,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
     def test_all_vets_and_formats_the_whole_trees_as_ci_does(self):
         # --all vets the whole module on both platforms and runs gofmt over server/ and sdk/go/, as scripts/ci/server.sh
         # does. Other checks of --all have nothing to run on in this tree; only these calls matter here.
-        subprocess.run(["bash", "scripts/test/check-fast.sh", "--all"], cwd=self.repo, env=self.env,
+        subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--all"], cwd=self.repo, env=self.env,
                        capture_output=True, text=True, timeout=300)
         self.assertEqual(["server|vet -ldflags= ./...", "server|GOOS=windows vet -ldflags= ./..."], self.vet_calls())
         calls = self.gofmt_calls()
@@ -577,10 +583,12 @@ class CheckFastServerInputsTests(unittest.TestCase):
                                  self.assistant_packages(packages), out)
                 self.assertIn("PASS     server go build ./internal/assistant", out)
                 self.assertIn("server|build ./internal/assistant", self.go_calls())
-                # The root package's guard tests are root package tests: the guard job leaves the package out.
+                # The root package's guard tests are root package tests: the guard job leaves the package out (and
+                # keeps the component packages that have guard tests, internal/assistant/models).
                 self.assertEqual(1, len(self.guard_run_call()), out)
                 self.assertTrue(self.guard_run_call()[0].endswith(
-                    " ./internal/hub ./internal/update ./cmd/persona-hub ./cmd/persona-manager ./cmd/persona-node"), out)
+                    " ./internal/hub ./internal/assistant/models ./internal/update ./cmd/persona-hub"
+                    " ./cmd/persona-manager ./cmd/persona-node ./internal/upgrade ./internal/hubcli"), out)
                 self.assertIn(self.ASSISTANT_INFO_COMPONENTS + " (internal/assistant/launch)", out)
                 self.assertIn("left to the PR gate (scripts/ci/affected.sh) and CI on main", out)
 
@@ -679,9 +687,10 @@ class CheckFastServerInputsTests(unittest.TestCase):
         self.assertIn("server|build ./internal/assistant", self.go_calls())
         self.assertIn(self.ASSISTANT_INFO_COMPONENTS + " (internal/assistant/kbsent)", out)
 
-    def test_go_runs_with_trimpath_and_the_callers_flags(self):
-        # Worktrees share compiled packages only under -trimpath (#10614): check-fast adds it with
-        # scripts/test/go_trimpath.sh, which keeps a user-set GOFLAGS.
+    def go_flags_of_each_call(self):
+        """Run check-fast with the real GOFLAGS helper on a change to one server package, a top-level server/ file and
+        sdk/go; return its go test calls in server/ and its other go calls (vet, build, sdk/go's go test), each as
+        [cwd, GOFLAGS, args]."""
         shutil.copy(ROOT / "scripts/test/go_trimpath.sh", self.repo / "scripts/test/go_trimpath.sh")
         self.git("add", "-A")
         self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "helper")
@@ -692,14 +701,41 @@ class CheckFastServerInputsTests(unittest.TestCase):
             'printf "%s|%s|%s\\n" "${PWD##*/}" "$GOFLAGS" "$*" >> "$FAKE_GO_LOG"\n')
         self.env["GOFLAGS"] = "-mod=readonly"
         self.write("server/internal/foo/x.go", "package foo\n")
+        self.write("server/notes.txt", "notes\n")  # no package group covers it: go build ./...
+        self.write("sdk/go/x.go", "package sdk\n")  # sdk/go's own go test
         self.check_fast()
         calls = [line.split("|", 2) for line in self.go_log.read_text().splitlines()]
         tests = [call for call in calls if call[0] == "server" and call[2].startswith("test ")]
         self.assertEqual(3, len(tests), calls)  # the package and the two guard calls
         vets = [call for call in calls if call[0] == "server" and call[2].startswith("vet ")]
         self.assertEqual(2, len(vets), calls)  # the module and the changed group for Windows
-        for _, goflags, _ in tests + vets:
-            self.assertEqual("-mod=readonly -trimpath", goflags)
+        builds = [call for call in calls if call[0] == "server" and call[2].startswith("build ")]
+        self.assertEqual(1, len(builds), calls)
+        sdk_tests = [call for call in calls if call[0] == "go" and call[2].startswith("test ")]
+        self.assertEqual(1, len(sdk_tests), calls)
+        return tests, vets + builds + sdk_tests
+
+    def test_go_runs_with_trimpath_and_the_callers_flags(self):
+        # Worktrees share compiled packages only under -trimpath (#10614): check-fast adds it with
+        # scripts/test/go_trimpath.sh, which keeps a user-set GOFLAGS. Its go test runs also take the helper's --test
+        # flags, so the test binaries carry no DWARF (#26136); go vet, go build and sdk/go's tests keep the plain value.
+        dwarf_off = "-gcflags=github.com/nwverse/persona/server/internal/assistant=-dwarf=false -ldflags=-w"
+        tests, others = self.go_flags_of_each_call()
+        for _, goflags, args in tests:
+            with self.subTest(call=args):
+                self.assertEqual("-mod=readonly -trimpath " + dwarf_off, goflags)
+        for _, goflags, args in others:
+            with self.subTest(call=args):
+                self.assertEqual("-mod=readonly -trimpath", goflags)
+
+    def test_the_dwarf_switch_keeps_the_plain_value_for_go_test(self):
+        # PERSONA_GO_TEST_DWARF=1 keeps the debug information (#26136): every call sees the plain value. That the
+        # partitioned runner still splits a command under the --test value is test_go_trimpath.py's check.
+        self.env["PERSONA_GO_TEST_DWARF"] = "1"
+        tests, others = self.go_flags_of_each_call()
+        for _, goflags, args in tests + others:
+            with self.subTest(call=args):
+                self.assertEqual("-mod=readonly -trimpath", goflags)
 
     @unittest.skipIf(fcntl is None, "heavy build slots need fcntl (not on Windows)")
     def test_go_and_vitest_run_in_a_heavy_slot_outside_their_timeout(self):
@@ -787,7 +823,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
         env = {key: value for key, value in self.env.items() if not key.startswith("PERSONA_HEAVY_SLOT")}
         env.update(PERSONA_HEAVY_SLOT_DIR=str(slots), PERSONA_HEAVY_SLOTS_GO="1", PERSONA_HEAVY_SLOT_TIMEOUT="0")
         self.write("server/internal/foo/x.go", "package foo\n")
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo, env=env,
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo, env=env,
                              capture_output=True, text=True, timeout=300)
         out = run.stdout + run.stderr
         self.assertEqual(124, run.returncode, out)
@@ -817,7 +853,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
         output = Path(tempfile.mkdtemp(prefix="check-fast-out-"))
         self.addCleanup(shutil.rmtree, output)
         with (output / "out").open("w") as out, (output / "err").open("w") as err:
-            proc = subprocess.Popen(["bash", "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo, env=env,
+            proc = subprocess.Popen([host_bash.bash(), "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo, env=env,
                                     stdout=out, stderr=err, start_new_session=True)
         self.addCleanup(self.stop_group, proc)
         waiting = "check-fast: go test ./internal/foo/...: waiting for a go slot (1 busy, up to 2m)"
@@ -980,7 +1016,7 @@ class CheckFastWebInputsTests(unittest.TestCase):
 
     def check_fast(self, *args, code=0):
         self.npm_log.unlink(missing_ok=True)
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", *(args or ("--base", "base"))], cwd=self.repo,
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", *(args or ("--base", "base"))], cwd=self.repo,
                              env=self.env, capture_output=True, text=True, timeout=300)
         out = run.stdout + run.stderr
         if code is not None:
@@ -1177,7 +1213,7 @@ class CheckFastPlanTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
 
     def check_fast(self, *args, stdin=None, code=0, cwd=None):
-        run = subprocess.run(["bash", str(self.repo / "scripts/test/check-fast.sh"), *args], cwd=cwd or self.repo,
+        run = subprocess.run([host_bash.bash(), str(self.repo / "scripts/test/check-fast.sh"), *args], cwd=cwd or self.repo,
                              env=self.env, input=stdin, capture_output=True, text=True, timeout=300)
         out = run.stdout + run.stderr
         self.assertEqual(code, run.returncode, out)
@@ -1231,7 +1267,7 @@ class CheckFastPlanTests(unittest.TestCase):
                 grep.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{counter}"\nexec "{real_grep}" "$@"\n')
                 grep.chmod(0o755)
                 env = dict(self.env, PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}")
-                run = subprocess.run(["bash", str(self.repo / "scripts/test/check-fast.sh"), "--dry-run",
+                run = subprocess.run([host_bash.bash(), str(self.repo / "scripts/test/check-fast.sh"), "--dry-run",
                                       "--changed-from", "listed.txt", "--each"], cwd=self.repo, env=env,
                                      capture_output=True, text=True, timeout=300)
                 self.assertEqual(0, run.returncode, run.stdout + run.stderr)

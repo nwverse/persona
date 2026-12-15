@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -23,10 +24,10 @@ import (
 // Background API purpose error-rate circuit breaker & configured fallback routing.
 //
 // Each (purpose, provider, model) tuple maintains a thread-safe sliding-window ring buffer of the last
-// purposeCircuitWindow calls (default 20). Caller cancellations (context.Canceled) and unconfigured errors are
-// excluded so user aborts never trip a healthy model. Once at least purposeCircuitMinSamples (default 10) calls have
-// been observed and the failure rate strictly exceeds 20% (failures*5 > calls), the circuit opens for
-// purposeCircuitCooldown (default 15m):
+// purposeCircuitWindow calls (default 20). Caller cancellations (context.Canceled), model refusals and unconfigured
+// errors are excluded so user aborts and content declines never trip a healthy model. Once at least
+// purposeCircuitMinSamples (default 10) calls have been observed and the failure rate strictly exceeds 20% (failures*5
+// > calls), the circuit opens for purposeCircuitCooldown (default 15m):
 //   - Traffic automatically routes to the first explicitly configured healthy direct-API fallback provider/model
 //     (never silently spawning unconfigured CLI model.run or burning local CLI quota).
 //   - A deduplicated, rate-limited operational alert is recorded and logged (at most once per alertCooldown).
@@ -467,13 +468,23 @@ func purposeFailureReason(err error) string {
 	return reason
 }
 
-// Record observes one finished call for key. Caller cancellations and not-configured errors are excluded from the
-// error-rate window (and cleanly release any matching half-open probe).
+// purposeCircuitExcluded reports whether err is an expected outcome of this request rather than evidence that the
+// provider or model channel is unhealthy. Every Record mode (normal, half-open probe and degraded passthrough) applies
+// it before accounting, so a request-level outcome cannot open or re-open the circuit.
+func purposeCircuitExcluded(err error) bool {
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, ai.ErrRefused) ||
+		ai.IsNotConfigured(err) ||
+		ai.IsImageInputUnsupported(err)
+}
+
+// Record observes one finished call for key. Outcomes named by purposeCircuitExcluded stay out of the error-rate
+// window in every mode and cleanly release any matching half-open probe.
 func (b *PurposeHealthBook) Record(key PurposeHealthKey, err error, isProbe bool, probeToken uint64, degradedPassthrough bool, logf func(string, ...any)) {
 	if key.Purpose == "" || key.Provider == "" {
 		return
 	}
-	if errors.Is(err, context.Canceled) || ai.IsNotConfigured(err) || ai.IsImageInputUnsupported(err) {
+	if purposeCircuitExcluded(err) {
 		if isProbe {
 			b.ReleaseProbe(key, probeToken)
 		}
@@ -724,6 +735,73 @@ func (c *Component) viaMachineUnavailable(ctx context.Context, viaMachine string
 
 var ErrPurposeCircuitOpen = errors.New("purpose circuit breaker is open")
 
+// ErrTerminalModelCooldown means the (provider, model) pair was recently proven to reject this account/key with a
+// deterministic model-unavailable answer and is in its terminal-failure cooldown, so the call was not sent. It wraps
+// ai.ErrModelUnavailable so callers classify it as a model problem, while errors.Is(err, ErrTerminalModelCooldown)
+// identifies the skip for background loops.
+var ErrTerminalModelCooldown = errors.New("model is in terminal-failure cooldown")
+
+// terminalCooldownError pairs the skip sentinel with the typed model-unavailable kind. It deliberately does not wrap
+// ai.PausedError: a cooldown skip is a terminal model fact, not a connection hold, and coding it as model_paused
+// would mislabel it to extension callers (ModelCallError prefers the paused branch). Background loops that only know
+// a failed model call take their established failure backoff (inbox triage's failed -> rule tier + ruled exponential
+// retry); loops that must preserve a per-conversation streak branch on IsTerminalModelCooldown in their own component
+// (infotag). The call was never sent, so the ai connection gate is untouched.
+type terminalCooldownError struct {
+	until time.Time
+}
+
+func (e *terminalCooldownError) Error() string {
+	return fmt.Sprintf("%s until %s", ErrTerminalModelCooldown.Error(), e.until.Format(time.RFC3339))
+}
+
+// Unwrap exposes both the skip sentinel (for cooldown branching) and the typed model-unavailable kind
+// (for user-facing/outage classification). Go walks []error via errors.Is/As.
+func (e *terminalCooldownError) Unwrap() []error {
+	return []error{ErrTerminalModelCooldown, ai.ModelUnavailableError()}
+}
+
+// TerminalCooldownError reports the active cooldown error for a key, nil when not cooling down. A half-open probe
+// still in flight counts as cooling down too: concurrent resolves must fail/fallback instead of sending a second
+// request to the unproven pair (the single admitted probe is the only request allowed).
+func (b *terminalCooldownBook) CooldownError(key terminalCooldownKey) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.disabled {
+		return nil
+	}
+	e := b.entries[key]
+	if e == nil {
+		return nil
+	}
+	now := b.clock()
+	switch e.state {
+	case assistantwire.PurposeCircuitOpen:
+		if now.Before(e.openUntil) {
+			return &terminalCooldownError{until: e.openUntil}
+		}
+	case assistantwire.PurposeCircuitHalfOpen:
+		if !e.probing {
+			return nil
+		}
+		probeEnd := e.probeStarted.Add(b.probeLimit())
+		if !e.probeStarted.IsZero() && !now.Before(probeEnd) {
+			return nil // the probe lease expired; the next Acquire admits a fresh probe
+		}
+		until := e.openUntil
+		if probeEnd.After(now) {
+			until = probeEnd
+		}
+		return &terminalCooldownError{until: until}
+	}
+	return nil
+}
+
+// IsTerminalModelCooldown reports whether err is a terminal-cooldown skip (not the upstream 400 itself).
+func IsTerminalModelCooldown(err error) bool {
+	return errors.Is(err, ErrTerminalModelCooldown)
+}
+
 // ResolvePurposeClient resolves purpose id's API client, applying sliding-window error-rate circuit breaking and
 // configured healthy direct-API fallback routing.
 func (c *Component) ResolvePurposeClient(ctx context.Context, id, operation string) (*ai.Client, ai.Config, error) {
@@ -761,12 +839,49 @@ func (s *Component) resolvePurposeClientMode(ctx context.Context, id, operation 
 	}
 	primaryModel := cmp.Or(c.Model, b.Model)
 	primaryKey := PurposeHealthKey{Purpose: id, Provider: b.Provider, Model: primaryModel}
+	terminalKey := terminalCooldownKey{Provider: b.Provider, Model: primaryModel}
 	if !c.Configured() {
-		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, false), c, nil
+		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, false, false, 0), c, nil
 	}
 	if requireImages {
 		if imgErr := s.checkModelImageSupport(ctx, b.Provider, c, true); imgErr != nil {
 			return nil, c, imgErr
+		}
+	}
+	// Resolve the configurable terminal cooldown term once per resolution (cached briefly).
+	s.terminalCooldownDuration(ctx)
+	// The terminal (provider, model) cooldown is a deterministic fact and takes precedence over the error-rate
+	// circuit: it opens on the first "model not supported" answer and blocks every purpose sharing the pair.
+	termDecision, termToken := s.terminalCooldown.Acquire(terminalKey)
+	if termDecision == PurposeRouteProbe {
+		// One half-open probe may run on the primary. A local hold/offline machine cannot probe: defer it until the
+		// hold ends (or a fresh term) and fall through to fallback/fail-fast instead of burning the recovery lease.
+		if pause := ai.Held(c); pause != nil {
+			s.terminalCooldown.DeferProbeUntil(terminalKey, termToken, pause.Until)
+			termDecision = purposeRouteFallback
+		} else if s.viaMachineUnavailable(ctx, c.ViaMachine) {
+			s.terminalCooldown.DeferProbeUntil(terminalKey, termToken, time.Time{})
+			termDecision = purposeRouteFallback
+		}
+	}
+	if termDecision == PurposeRouteProbe {
+		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, false, true, termToken), c, nil
+	}
+	if termDecision == purposeRouteFallback {
+		if fbProvider, fbCfg, fbProbe, fbToken, ok := s.resolveHealthyPurposeFallback(ctx, id, b, c, requireImages); ok {
+			fbModel := cmp.Or(fbCfg.Model, "")
+			fbLabel := fbProvider
+			if fbModel != "" {
+				fbLabel += "/" + fbModel
+			}
+			s.purposeHealth.NoteFallbackRouted(primaryKey, fbLabel, s.host.Logf)
+			fbKey := PurposeHealthKey{Purpose: id, Provider: fbProvider, Model: fbModel}
+			return s.countedClientWithHealth(id, operation, fbProvider, fbCfg, fbKey, fbProbe, fbToken, false, false, 0), fbCfg, nil
+		}
+		// Cooling down with no usable fallback: never send another certain-400 request. Background loops skip the
+		// round on this typed error; interactive callers get the model-unavailable cause immediately.
+		if cdErr := s.terminalCooldown.CooldownError(terminalKey); cdErr != nil {
+			return nil, ai.Config{}, cdErr
 		}
 	}
 	decision, probeToken := s.purposeHealth.Acquire(primaryKey)
@@ -781,7 +896,7 @@ func (s *Component) resolvePurposeClientMode(ctx context.Context, id, operation 
 	}
 	switch decision {
 	case PurposeRouteProbe:
-		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, true, probeToken, false), c, nil
+		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, true, probeToken, false, false, 0), c, nil
 	case purposeRouteFallback:
 		if fbProvider, fbCfg, fbProbe, fbToken, ok := s.resolveHealthyPurposeFallback(ctx, id, b, c, requireImages); ok {
 			fbModel := cmp.Or(fbCfg.Model, "")
@@ -791,7 +906,7 @@ func (s *Component) resolvePurposeClientMode(ctx context.Context, id, operation 
 			}
 			s.purposeHealth.NoteFallbackRouted(primaryKey, fbLabel, s.host.Logf)
 			fbKey := PurposeHealthKey{Purpose: id, Provider: fbProvider, Model: fbModel}
-			return s.countedClientWithHealth(id, operation, fbProvider, fbCfg, fbKey, fbProbe, fbToken, false), fbCfg, nil
+			return s.countedClientWithHealth(id, operation, fbProvider, fbCfg, fbKey, fbProbe, fbToken, false, false, 0), fbCfg, nil
 		}
 		// No healthy configured fallback: clear stale active fallback label and either fail fast (interactive callers)
 		// or pass through without spawning CLI model.run.
@@ -799,9 +914,9 @@ func (s *Component) resolvePurposeClientMode(ctx context.Context, id, operation 
 		if failFastOnOpen {
 			return nil, ai.Config{}, ErrPurposeCircuitOpen
 		}
-		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, true), c, nil
+		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, true, false, 0), c, nil
 	default:
-		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, false), c, nil
+		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, false, false, 0), c, nil
 	}
 }
 
@@ -872,6 +987,10 @@ func (c *Component) resolveHealthyPurposeFallback(ctx context.Context, purpose s
 			continue
 		}
 		seen[key] = true
+		// A candidate pair with a proven terminal model-unavailable answer is skipped while its cooldown runs.
+		if c.terminalCooldown.CoolingDown(terminalCooldownKey{Provider: cand.Provider, Model: model}) {
+			continue
+		}
 		if c.viaMachineUnavailable(ctx, cfg.ViaMachine) {
 			continue
 		}
@@ -955,6 +1074,8 @@ func (c *Component) PurposeHealthRoutes() {
 		}
 		apierr.WriteJSON(w, assistantwire.PurposeFallbacksResponse{Fallbacks: normalized})
 	})
+
+	c.SpendingCapRoutes()
 }
 
 func (c *Component) validatePurposeFallbacks(ctx context.Context, raw map[string][]assistantwire.PurposeFallbackBinding) (map[string][]assistantwire.PurposeFallbackBinding, error) {

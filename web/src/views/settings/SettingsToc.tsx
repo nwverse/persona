@@ -16,6 +16,7 @@ import {
 import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";
 import { scrollBehavior } from "../../ui/stream/motion";
+import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 /** Minimum scroller inner width (px) to render the sticky right-rail outline beside the 760px form column. */
 export const TOC_WIDE_MIN_WIDTH = 1040;
@@ -354,6 +355,7 @@ function scrollPillIntoStrip(strip: HTMLElement, pill: HTMLElement) {
 function SettingsTocShell({ header, contentStyle, children }: { header?: ReactNode; contentStyle?: React.CSSProperties; children: ReactNode }) {
   const { mode, chapters, activeId, scrollTo } = useContext(SettingsTocContext);
   const pillsStripRef = useRef<HTMLDivElement>(null);
+  const pillsRow = useSidewaysRow({ ref: pillsStripRef });
   const pillRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
   // Keep the active pill visible within the horizontal strip without calling scrollIntoView,
@@ -377,7 +379,7 @@ function SettingsTocShell({ header, contentStyle, children }: { header?: ReactNo
           className="sticky top-0 z-10 border-b border-line/60 bg-canvas/90 px-5 py-2 backdrop-blur-sm sm:px-8"
         >
           <div
-            ref={pillsStripRef}
+            ref={pillsRow}
             className="mx-auto flex max-w-[760px] items-center gap-1.5 overflow-x-auto scrollbar-none"
           >
             {chapters.map((chapter) => {
@@ -424,7 +426,7 @@ function SettingsTocShell({ header, contentStyle, children }: { header?: ReactNo
         {/* Keep children at an invariant tree slot so wide/narrow mode flips never unmount forms. */}
         <div
           data-settings-toc-main=""
-          className={cx("min-w-0", mode === "rail" ? "w-full max-w-[760px]" : "w-full")}
+          className={cx("min-w-0", mode === "rail" ? "flex-1 max-w-[760px]" : "w-full")}
           style={contentStyle}
         >
           {children}
@@ -433,7 +435,7 @@ function SettingsTocShell({ header, contentStyle, children }: { header?: ReactNo
           <nav
             data-settings-toc="rail"
             aria-label={tocLabel}
-            className="sticky top-6 w-[176px] shrink-0 self-start"
+            className="sticky top-6 w-[176px] min-w-0 shrink-0 self-start"
           >
             <div className="mb-2 text-submeta font-medium text-ink-3">{tocLabel}</div>
             <ul className="border-l border-line">
@@ -447,7 +449,7 @@ function SettingsTocShell({ header, contentStyle, children }: { header?: ReactNo
                       onClick={() => scrollTo(chapter.id)}
                       aria-current={active ? "location" : undefined}
                       className={cx(
-                        "-ml-px block w-full border-l-[1.5px] py-1 pl-3 text-left text-label leading-snug transition-colors",
+                        "-ml-px block w-full border-l-[1.5px] py-1 pr-1 pl-3 text-left text-label leading-snug break-words transition-colors",
                         "focus-visible:rounded-r-chip focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
                         active
                           ? "border-accent font-medium text-ink"
@@ -474,26 +476,6 @@ export interface SettingsChapterProps {
   className?: string;
   /** Render the chapter's visible heading; set false when the child already renders its own primary heading. */
   showHeading?: boolean;
-}
-
-/** Chapters drawn inside call `onChange` as they come and go, after the commit that drew them (Settings as one long page
- *  lists the chapters of the section being read in its sidebar, SettingsOverview.tsx). */
-export function ChaptersWatched({ onChange, children }: { onChange: () => void; children: ReactNode }) {
-  const latest = useRef(onChange);
-  latest.current = onChange;
-  const value = useMemo<TocContextValue>(() => {
-    let queued = false;
-    const changed = () => {
-      if (queued) return;
-      queued = true;
-      queueMicrotask(() => {
-        queued = false;
-        latest.current();
-      });
-    };
-    return { ...NOOP_CONTEXT, register: () => (changed(), changed) };
-  }, []);
-  return <SettingsTocContext.Provider value={value}>{children}</SettingsTocContext.Provider>;
 }
 
 /** Tracks whether we are already inside a top-level <Group> so nested groups do not register duplicate TOC entries. */

@@ -353,7 +353,7 @@ export function markdownCodeSelection(nodes: readonly MarkdownInline[], start: n
       if (node.kind === 'code') code(node, node.text);
       else if (node.kind === 'text') prose(node.text);
       else if (node.kind === 'math') prose(node.text);
-      else if (node.kind === 'image') prose(markdownInlineText(node.children));
+      else if (node.kind === 'image') prose(safeHttpUrl(node.url) ? node.source : markdownInlineText(node.children));
       else if (node.kind === 'file') {
         const label = markdownInlineText(node.children);
         if (hasMediaOwner && chatImagePath(node.url, workspaceRoot)) { pad(); pad(); append(label); }
@@ -425,7 +425,305 @@ export function structuredBubble(text: string): boolean {
   return text.includes('\n') || /^ {0,3}(?:>|#{1,6}\s|[-+*]\s|\d+[.)]\s|~~~|```)/.test(text);
 }
 
-function safeHttpUrl(value: string): boolean {
+export type MarkdownEntityKind = 'task' | 'agent' | 'conversation' | 'doc';
+
+export interface MarkdownEntityRoute {
+  readonly kind: MarkdownEntityKind;
+  readonly id: string;
+  readonly docKind?: string;
+  readonly machineId?: string;
+  readonly manager?: string;
+  readonly itemId?: string;
+  readonly openAddress: string;
+}
+
+export interface TodoTitleEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly manager?: string;
+}
+
+export interface ReplyEntityLinkItem {
+  readonly key: string;
+  readonly kind: MarkdownEntityKind;
+  readonly id: string;
+  readonly docKind?: string;
+  readonly label: string;
+  readonly hoverId: string;
+  readonly url: string;
+  readonly openAddress: string;
+  readonly machineId?: string;
+  readonly manager?: string;
+  readonly itemId?: string;
+  readonly isCodeLabel: boolean;
+}
+
+function queryParamValue(rawQuery: string, targetKey: string): string {
+  if (!rawQuery) return '';
+  const clean = rawQuery.startsWith('?') ? rawQuery.slice(1) : rawQuery;
+  const parts = clean.split('&');
+  for (let i = 0; i < parts.length; i++) {
+    const pair = parts[i];
+    const eq = pair.indexOf('=');
+    const k = eq >= 0 ? pair.slice(0, eq) : pair;
+    const v = eq >= 0 ? pair.slice(eq + 1) : '';
+    try {
+      if (decodeURIComponent(k) === targetKey) return decodeURIComponent(v).trim();
+    } catch (_) {
+      if (k === targetKey) return v.trim();
+    }
+  }
+  return '';
+}
+
+function safeDecodeSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw).trim();
+  } catch (_) {
+    return raw.trim();
+  }
+}
+
+function appendEntityQuery(base: string, manager?: string, itemId?: string): string {
+  const params: string[] = [];
+  if (manager) params.push('manager=' + encodeURIComponent(manager));
+  if (itemId) params.push('at=' + encodeURIComponent(itemId));
+  if (params.length === 0) return base;
+  return base + (base.includes('?') ? '&' : '?') + params.join('&');
+}
+
+export function stripPersonaUriQuery(address: string): string {
+  const clean = (address || '').trim();
+  if (!clean.startsWith('persona://')) return clean;
+  const hashIdx = clean.indexOf('#');
+  const withoutHash = hashIdx >= 0 ? clean.slice(0, hashIdx) : clean;
+  const qIdx = withoutHash.indexOf('?');
+  return qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+}
+
+export function parseMarkdownEntityRoute(destination: string): MarkdownEntityRoute | undefined {
+  const clean = (destination || '').trim();
+  if (!clean || /[\u0000-\u0020\u007f<>"'\\]/.test(clean)) return undefined;
+  const hashSplit = clean.split('#', 1)[0];
+  const qIndex = hashSplit.indexOf('?');
+  const pathOnly = qIndex >= 0 ? hashSplit.slice(0, qIndex) : hashSplit;
+  const query = qIndex >= 0 ? hashSplit.slice(qIndex + 1) : '';
+  const manager = queryParamValue(query, 'manager') || undefined;
+  const itemId = queryParamValue(query, 'at') || undefined;
+
+  if (pathOnly.startsWith('persona://')) {
+    const rest = pathOnly.slice('persona://'.length);
+    const slash = rest.indexOf('/');
+    if (slash <= 0) return undefined;
+    const host = rest.slice(0, slash).toLowerCase();
+    const tail = rest.slice(slash + 1);
+    const parts = tail.split('/').filter((p: string) => p.length > 0).map(safeDecodeSegment);
+    if (host === 'task' && parts.length === 1) {
+      return {
+        kind: 'task',
+        id: parts[0],
+        manager,
+        itemId,
+        openAddress: appendEntityQuery('persona://task/' + encodeURIComponent(parts[0]), manager, itemId)
+      };
+    }
+    if (host === 'session' && parts.length === 2) {
+      return {
+        kind: 'agent',
+        id: parts[1],
+        machineId: parts[0],
+        manager,
+        itemId,
+        openAddress: appendEntityQuery('persona://session/' + encodeURIComponent(parts[0]) + '/' + encodeURIComponent(parts[1]), manager, itemId)
+      };
+    }
+    if (host === 'kb' && parts.length >= 2) {
+      return {
+        kind: 'doc',
+        docKind: parts[0],
+        id: parts.slice(1).join('/'),
+        manager,
+        itemId,
+        openAddress: appendEntityQuery(pathOnly, manager, itemId)
+      };
+    }
+    return undefined;
+  }
+
+  if (!pathOnly.startsWith('/') || pathOnly.startsWith('//')) return undefined;
+  const parts = pathOnly.slice(1).split('/').filter((p: string) => p.length > 0).map(safeDecodeSegment);
+  if (parts.length === 2 && parts[0] === 'todos') {
+    const id = parts[1];
+    return { kind: 'task', id, manager, itemId, openAddress: appendEntityQuery('persona://task/' + encodeURIComponent(id), manager, itemId) };
+  }
+  if (parts.length === 1 && parts[0] === 'todos') {
+    const todoId = queryParamValue(query, 'id');
+    if (todoId) {
+      return { kind: 'task', id: todoId, manager, itemId, openAddress: appendEntityQuery('persona://task/' + encodeURIComponent(todoId), manager, itemId) };
+    }
+  }
+  if (parts.length === 3 && parts[0] === 's') {
+    return {
+      kind: 'agent',
+      id: parts[2],
+      machineId: parts[1],
+      manager,
+      itemId,
+      openAddress: appendEntityQuery('persona://session/' + encodeURIComponent(parts[1]) + '/' + encodeURIComponent(parts[2]), manager, itemId)
+    };
+  }
+  if (parts.length === 2 && parts[0] === 'persona') {
+    const id = parts[1];
+    const machine = queryParamValue(query, 'machine') || queryParamValue(query, 'machine_id');
+    return { kind: 'conversation', id, machineId: machine || undefined, manager, itemId, openAddress: clean };
+  }
+  if (parts.length >= 2 && (parts[0] === 'docs' || parts[0] === 'kb') && !markdownFilePath(pathOnly)) {
+    const isDocs = parts[0] === 'docs';
+    const docKind = isDocs ? 'docs' : (parts.length >= 3 ? parts[1] : 'docs');
+    const id = isDocs ? parts.slice(1).join('/') : (parts.length >= 3 ? parts.slice(2).join('/') : parts[1]);
+    return {
+      kind: 'doc',
+      docKind,
+      id,
+      manager,
+      itemId,
+      openAddress: isDocs
+        ? clean
+        : appendEntityQuery('persona://kb/' + encodeURIComponent(docKind) + '/' + id.split('/').map((p: string) => encodeURIComponent(p)).join('/'), manager, itemId)
+    };
+  }
+  return undefined;
+}
+
+export function resolveCachedTodoTitle(
+  label: string,
+  url: string,
+  todos: readonly TodoTitleEntry[],
+  defaultManager: string = ''
+): { readonly text: string; readonly hoverId: string; readonly matched: boolean } {
+  const cleanLabel = (label || '').trim();
+  const route = parseMarkdownEntityRoute(url);
+  if (!route || route.kind !== 'task' || !route.id.startsWith('todo_')) {
+    return { text: cleanLabel || url, hoverId: '', matched: false };
+  }
+  const bare = cleanLabel === route.id || cleanLabel === url || cleanLabel === '/todos/' + route.id || cleanLabel === '/todos?id=' + route.id;
+  if (!bare) return { text: cleanLabel, hoverId: '', matched: false };
+  const targetManager = (route.manager || defaultManager || '').trim();
+  for (let i = 0; i < todos.length; i++) {
+    const entry = todos[i];
+    if (entry.id !== route.id) continue;
+    const entryManager = (entry.manager || '').trim();
+    if (targetManager && entryManager && entryManager !== targetManager) continue;
+    const title = (entry.title || '').trim();
+    if (title) return { text: title, hoverId: route.id, matched: true };
+  }
+  return { text: cleanLabel || route.id, hoverId: '', matched: false };
+}
+
+/**
+ * Replaces bare cached to-do labels (`[todo_abc](/todos/todo_abc)` / `[todo_abc](persona://task/todo_abc)`)
+ * outside fenced code blocks with cached task titles while leaving code labels and authored titles untouched (`#25896`).
+ */
+export function resolveReplyMarkdownLinks(
+  source: string,
+  todos: readonly TodoTitleEntry[],
+  defaultManager: string = ''
+): string {
+  if (!source || todos.length === 0 || (!source.includes('todo_') && !source.includes('/todos') && !source.includes('persona://task/'))) {
+    return source;
+  }
+  const lines = source.split('\n');
+  let inFence = false;
+  let changed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const nextLine = line.replace(/(!?)\[([^\]]+)\]\(([^)\s]+)\)/g, (full: string, bang: string, rawLabel: string, rawUrl: string): string => {
+      if (bang || (rawLabel.startsWith('`') && rawLabel.endsWith('`'))) return full;
+      const resolved = resolveCachedTodoTitle(rawLabel, rawUrl, todos, defaultManager);
+      if (!resolved.matched || resolved.text === rawLabel.trim()) return full;
+      changed = true;
+      const safeTitle = resolved.text.replace(/[\[\]]/g, '');
+      return '[' + safeTitle + '](' + rawUrl + ')';
+    });
+    if (nextLine !== line) lines[i] = nextLine;
+  }
+  return changed ? lines.join('\n') : source;
+}
+
+export function extractReplyEntityLinks(
+  source: string,
+  todos: readonly TodoTitleEntry[] = [],
+  defaultManager: string = ''
+): ReplyEntityLinkItem[] {
+  if (!source) return [];
+  const blocks = parseMarkdown(source);
+  const items: ReplyEntityLinkItem[] = [];
+  const seen = new Set<string>();
+
+  const hasCodeChild = (nodes: readonly MarkdownInline[]): boolean => {
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].kind === 'code') return true;
+      if (nodes[i].children.length > 0 && hasCodeChild(nodes[i].children)) return true;
+    }
+    return false;
+  };
+
+  const visitInlines = (nodes: readonly MarkdownInline[]): void => {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (node.kind === 'link') {
+        const route = parseMarkdownEntityRoute(node.url);
+        const isCode = hasCodeChild(node.children);
+        if (route || isCode) {
+          const rawLabel = markdownInlineText(node.children).trim() || node.url;
+          const resolved = resolveCachedTodoTitle(rawLabel, node.url, todos, defaultManager);
+          const key = node.url + '|' + resolved.text + '|' + (route?.manager || '');
+          if (!seen.has(key)) {
+            seen.add(key);
+            items.push({
+              key,
+              kind: route ? route.kind : 'doc',
+              id: route ? route.id : rawLabel,
+              docKind: route?.docKind,
+              label: isCode ? rawLabel : resolved.text,
+              hoverId: isCode ? '' : resolved.hoverId,
+              url: node.url,
+              openAddress: route ? route.openAddress : node.url,
+              machineId: route?.machineId,
+              manager: route?.manager,
+              itemId: route?.itemId,
+              isCodeLabel: isCode
+            });
+          }
+        }
+      }
+      if (node.children.length > 0) visitInlines(node.children);
+    }
+  };
+
+  const visitBlocks = (list: readonly MarkdownBlock[]): void => {
+    for (let i = 0; i < list.length; i++) {
+      const block = list[i];
+      if (block.inlines.length > 0) visitInlines(block.inlines);
+      if (block.children.length > 0) visitBlocks(block.children);
+      if (block.items.length > 0) visitBlocks(block.items);
+      for (let r = 0; r < block.rows.length; r++) {
+        const row = block.rows[r];
+        for (let c = 0; c < row.cells.length; c++) visitInlines(row.cells[c]);
+      }
+    }
+  };
+
+  visitBlocks(blocks);
+  return items;
+}
+
+export function safeHttpUrl(value: string): boolean {
   if (!/^https?:\/\//i.test(value)) return false;
   if (/[\u0000-\u0020\u007f<>"'\\]/.test(value)) return false;
   const authority = value.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0];
@@ -754,7 +1052,8 @@ export function parseInlineMarkdown(value: string): MarkdownInline[] {
         const mathTex = imagePrefix ? decodePersonaMathUri(candidate.url) : undefined;
         if (mathTex !== undefined) nodes.push(new MarkdownInline('math', mathTex, candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (imagePrefix && localImageDestination(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
-        else if (!imagePrefix && safeHttpUrl(candidate.url)) nodes.push(new MarkdownInline('link', '', candidate.url, parseInlineMarkdown(candidate.label), source));
+        else if (imagePrefix && safeHttpUrl(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
+        else if (!imagePrefix && (safeHttpUrl(candidate.url) || parseMarkdownEntityRoute(candidate.url))) nodes.push(new MarkdownInline('link', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (!imagePrefix && (markdownFilePath(candidate.url) || localImageDestination(candidate.url))) nodes.push(new MarkdownInline('file', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else appendPlain(nodes, source);
         index = candidate.end;
@@ -1005,6 +1304,7 @@ export function markdownInlineText(nodes: MarkdownInline[]): string {
   let result = '';
   for (const node of nodes) {
     if (node.kind === 'text' || node.kind === 'code' || node.kind === 'math') result += node.text;
+    else if (node.kind === 'image' && safeHttpUrl(node.url)) result += node.source;
     else result += markdownInlineText(node.children);
   }
   return result;
@@ -1212,4 +1512,74 @@ export function shortenedFileLinkLabel(
   if (!shortened) return rawLabel;
   const suffix = splitFilePathSuffix(trimmed).suffix || splitFilePathSuffix(node.url).suffix;
   return shortened + suffix;
+}
+
+/** Host (plus non-default port) for http/https links, else raw destination (#24195). */
+export function outwardPlace(href: string | undefined): string {
+  if (!href) return '';
+  const raw = href.trim();
+  if (!raw) return '';
+  const match = /^(https?):\/\/([^/?#]+)/i.exec(raw);
+  if (!match) return raw;
+  const authority = match[2];
+  const atIdx = authority.lastIndexOf('@');
+  return atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+}
+
+/** Returns ` (host)` suffix for outward Markdown links unless visible label already names it. */
+export function outwardLinkHostSuffix(label: string, href: string | undefined): string {
+  if (!href) return '';
+  const place = outwardPlace(href);
+  if (!place) return '';
+  const cleanLabel = (label || '').trim();
+  if (cleanLabel === href.trim() || cleanLabel === place) return '';
+  return ` (${place})`;
+}
+
+/** Label for an outward Markdown image that must never be fetched automatically (#24195). */
+export function outwardImageLabel(baseText: string, alt: string, href: string | undefined): string {
+  const host = outwardPlace(href);
+  const head = baseText.replace('{host}', host);
+  const cleanAlt = (alt || '').trim();
+  return cleanAlt ? `${head} · ${cleanAlt}` : head;
+}
+
+const ASSISTANT_FILE_TAG_RE = /<persona-file\b([^>]*?)\/?>(?:\s*<\/persona-file>)?/gi;
+const ASSISTANT_FILE_PATH_ATTR_RE = /\bpath\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const ASSISTANT_REPLY_PATH_RE = new RegExp(
+  '(?:^|[\\s`\'\"(（「:：])((?:~/|/(?!/))[^\\s`\'"()（）<>「」，。；！？]*\\.(?:png|jpe?g|webp|gif|bmp|heic|heif|avif|mp4|m4v|mov|webm|mkv|mp3|m4a|aac|wav|flac|ogg|opus|pdf|docx|doc|pptx|ppt|xlsx|xls|rtf|csv|ipynb|html|zip|key|pages|numbers))(?=$|[\\s`\'\")）」，。；！？.,:;!?])',
+  'gim'
+);
+
+const MAX_EXTRACTED_REPLY_FILES: number = 16;
+
+/**
+ * Extracts `<persona-file path="...">` tags and media/document/picture paths named in assistant replies (#25585, #25672),
+ * preserving order and deduplicating up to 16 paths so up to 8 pictures show as thumbnails and other files fold cleanly.
+ */
+export function extractAssistantReplyFiles(text: string): string[] {
+  if (!text) return [];
+  const out: string[] = [];
+  const add = (candidate: string): void => {
+    const clean = candidate.trim();
+    if (!clean || clean.startsWith('//') || clean.split('/').includes('..')) return;
+    if (!out.includes(clean) && out.length < MAX_EXTRACTED_REPLY_FILES) out.push(clean);
+  };
+  if (text.includes('<persona-file')) {
+    ASSISTANT_FILE_TAG_RE.lastIndex = 0;
+    let m: RegExpExecArray | null = ASSISTANT_FILE_TAG_RE.exec(text);
+    while (m !== null) {
+      const pa = ASSISTANT_FILE_PATH_ATTR_RE.exec(m[1] || '');
+      if (pa) add(pa[1] !== undefined ? pa[1] : (pa[2] || ''));
+      m = ASSISTANT_FILE_TAG_RE.exec(text);
+    }
+  }
+  ASSISTANT_REPLY_PATH_RE.lastIndex = 0;
+  let pm: RegExpExecArray | null = ASSISTANT_REPLY_PATH_RE.exec(text);
+  while (pm !== null) {
+    add(pm[1] || '');
+    if (out.length >= MAX_EXTRACTED_REPLY_FILES) break;
+    pm = ASSISTANT_REPLY_PATH_RE.exec(text);
+  }
+  return out;
 }

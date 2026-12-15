@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -148,6 +149,25 @@ func (c *codexDesktop) request(method string, params any, target string) (codexD
 			return f, nil
 		}
 	}
+}
+
+// A desktop follower can only start a turn. Starting over a live turn can
+// deliver twice, so wait for the App's own turn record after its interrupt.
+func (n *Node) sendCodexDesktopFollowup(ctx context.Context, id string, src codexSource, text string, images []proto.Image, steer bool) error {
+	if steer && !n.steerBlocked(id) {
+		if working, _ := n.codexDesktopTurnState(ctx, src); working {
+			err := interruptForSteer(ctx, func(ctx context.Context) (bool, error) {
+				return false, n.interruptCodexDesktop(ctx, src)
+			}, func(ctx context.Context) bool {
+				busy, mark := n.codexDesktopTurnState(ctx, src)
+				return !busy && mark != ""
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return n.sendCodexDesktop(ctx, src, text, images)
 }
 
 // sendCodexDesktop runs a turn in a thread the Codex App has loaded.
@@ -330,7 +350,7 @@ func (a *codexAppState) project(thread, cwd string) (id, name string) {
 	best := ""
 	for pid, p := range a.projects {
 		for _, root := range p.RootPaths {
-			root = filepath.Clean(root)
+			root = filepath.Clean(stripWinExtendedPath(root))
 			if pathWithin(cwd, root) && len(root) > len(best) {
 				best, id, name = root, pid, p.Name
 			}
@@ -342,8 +362,10 @@ func (a *codexAppState) project(thread, cwd string) (id, name string) {
 // pathWithin: dir is root or under it (both clean). Windows paths do not tell case apart (the App and a rollout may
 // spell a drive or a folder differently), and a drive's root ends in its separator already.
 func pathWithin(dir, root string) bool {
+	dir = stripWinExtendedPath(dir)
+	root = stripWinExtendedPath(root)
 	if runtime.GOOS == "windows" {
-		dir, root = strings.ToLower(filepath.Clean(dir)), strings.TrimSuffix(strings.ToLower(root), `\`)
+		dir, root = strings.ToLower(filepath.Clean(dir)), strings.TrimSuffix(strings.ToLower(filepath.Clean(root)), `\`)
 	}
 	return dir == root || strings.HasPrefix(dir, root+string(filepath.Separator))
 }
@@ -385,6 +407,7 @@ func (a *codexAppState) folders() {
 		for id, p := range a.projects {
 			name := strings.TrimSpace(p.Name)
 			for _, r := range p.RootPaths {
+				r = stripWinExtendedPath(r)
 				if !filepath.IsAbs(r) {
 					continue
 				}
@@ -402,6 +425,7 @@ func (a *codexAppState) folders() {
 
 // folderKey: Windows paths do not tell case apart (see pathWithin).
 func folderKey(p string) string {
+	p = stripWinExtendedPath(p)
 	if runtime.GOOS == "windows" {
 		return strings.ToLower(p)
 	}
@@ -522,8 +546,33 @@ func readBoundedTurnLine(r *bufio.Reader, maxLen int, buf *[]byte) (line []byte,
 	}
 }
 
-// codexDesktopTurn follows turn boundaries across the entire rollout. After the first read, only appended
-// complete lines are read: a long running turn must not lose its start when it leaves a bounded tail window.
+func codexTurnLineStatus(line []byte) (string, bool) {
+	if !bytes.Contains(line, []byte(`"event_msg"`)) ||
+		(!bytes.Contains(line, []byte(`"task_started"`)) &&
+			!bytes.Contains(line, []byte(`"task_complete"`)) &&
+			!bytes.Contains(line, []byte(`"turn_aborted"`))) {
+		return "", false
+	}
+	var e struct {
+		Type    string `json:"type"`
+		Payload struct {
+			Type string `json:"type"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &e) != nil || e.Type != "event_msg" {
+		return "", false
+	}
+	switch e.Payload.Type {
+	case "task_started":
+		return proto.StatusWorking, true
+	case "task_complete", "turn_aborted":
+		return proto.StatusDone, true
+	}
+	return "", false
+}
+
+// codexDesktopTurn follows turn boundaries across the rollout. Cold uncompressed reads scan backward from EOF
+// until the latest task boundary; subsequent reads scan only appended complete lines from the saved offset.
 func (n *Node) codexDesktopTurn(path string) string {
 	st, err := os.Stat(path)
 	if err != nil {
@@ -546,6 +595,17 @@ func (n *Node) codexDesktopTurn(path string) string {
 		return proto.StatusUnknown
 	}
 	defer f.Close()
+	if !compressed && off == 0 {
+		off = eachLineBack(f, 0, st.Size(), codexDesktopTurnLineMax, func(line []byte) bool {
+			if next, ok := codexTurnLineStatus(line); ok {
+				status = next
+				return false
+			}
+			return true
+		})
+		codexTurnMarks.Store(path, codexTurnMark{size: st.Size(), status: status, offset: off, mtime: st.ModTime()})
+		return status
+	}
 	var reader *bufio.Reader
 	var zstLimit *io.LimitedReader
 	if compressed {
@@ -579,19 +639,8 @@ func (n *Node) codexDesktopTurn(path string) string {
 			off += nBytes
 		}
 		if !skipped {
-			var e struct {
-				Type    string `json:"type"`
-				Payload struct {
-					Type string `json:"type"`
-				} `json:"payload"`
-			}
-			if bytes.Contains(line, []byte(`"event_msg"`)) && json.Unmarshal(line, &e) == nil && e.Type == "event_msg" {
-				switch e.Payload.Type {
-				case "task_started":
-					status = proto.StatusWorking
-				case "task_complete", "turn_aborted":
-					status = proto.StatusDone
-				}
+			if next, ok := codexTurnLineStatus(line); ok {
+				status = next
 			}
 		}
 		if eof {
@@ -607,7 +656,42 @@ func (n *Node) codexDesktopTurn(path string) string {
 	return status
 }
 
-var codexTurnMarks sync.Map
+type codexTurnCache struct {
+	mu  sync.Mutex
+	lru *lru[string, codexTurnMark]
+}
+
+func (c *codexTurnCache) Load(path string) (any, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lru == nil {
+		return nil, false
+	}
+	v, ok := c.lru.get(path)
+	if !ok {
+		return nil, false
+	}
+	return v, true
+}
+
+func (c *codexTurnCache) Store(path string, mark codexTurnMark) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lru == nil {
+		c.lru = newLRU[string, codexTurnMark](1024)
+	}
+	c.lru.put(path, mark)
+}
+
+func (c *codexTurnCache) Delete(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lru != nil {
+		c.lru.delete(path)
+	}
+}
+
+var codexTurnMarks codexTurnCache
 
 // codexOrigin is where a rollout's thread came from, from its first line (session_meta): the Codex App writes
 // originator "Codex Desktop" or "codex_work_desktop" (source "vscode" for its chats, "exec" for its background runs, a thread_spawn object for
@@ -789,22 +873,7 @@ func readCodexOriginHeader(path string, pass *codexListPass, useCache bool) code
 // spawned it (thread_spawn's parent_thread_id), or an approval review ({"other": "guardian"}). A rollout's session_meta
 // and the App's database row hold the same object.
 func codexSourceObject(raw json.RawMessage) (parent string, guardian, sub bool) {
-	var top struct {
-		Subagent json.RawMessage `json:"subagent"`
-	}
-	if json.Unmarshal(raw, &top) != nil || len(top.Subagent) == 0 || bytes.Equal(top.Subagent, []byte("null")) {
-		return "", false, false
-	}
-	var spawn struct {
-		ThreadSpawn struct {
-			Parent string `json:"parent_thread_id"`
-		} `json:"thread_spawn"`
-		Other string `json:"other"`
-	}
-	if top.Subagent[0] == '{' && json.Unmarshal(top.Subagent, &spawn) == nil {
-		parent, guardian = spawn.ThreadSpawn.Parent, spawn.Other == "guardian"
-	}
-	return parent, guardian, true
+	return nodekit.ParseCodexSourceObject(raw)
 }
 
 // codexThreadOrigin is where src's thread came from: its rollout's first line, or, once the App moved the rollout into
@@ -825,9 +894,12 @@ func codexAppOrigin(src codexSource) bool {
 	return codexAppOriginIn(src, nil)
 }
 
-func codexAppOriginIn(src codexSource, pass *codexListPass) bool {
-	o := codexThreadOriginIn(src, pass)
+func (o codexOrigin) isAppOrigin() bool {
 	return o.desktop && !o.exec && !o.sub && o.parent == "" && !o.guardian
+}
+
+func codexAppOriginIn(src codexSource, pass *codexListPass) bool {
+	return codexThreadOriginIn(src, pass).isAppOrigin()
 }
 
 // A shared app-server can stamp the node's initialize name on an App-created chat (#10438).

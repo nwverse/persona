@@ -1,3 +1,4 @@
+import type { EntryPreferences } from "./entry-preferences.js";
 import { join } from "node:path";
 import { BrowserWindow, ipcMain, net, protocol, screen } from "electron";
 import { notificationRoute } from "./contract.cjs";
@@ -71,9 +72,10 @@ export class NotchIsland {
 
   status(): IslandStatus { return { supported: this.supported, enabled: Boolean(this.window && !this.window.isDestroyed()) }; }
 
-  setEnabled(on: boolean): IslandStatus {
-    if (on && this.supported) this.create();
-    else this.destroy();
+  // Apply the same choice at startup and after a successful Settings write.
+  applyPreference(entries: EntryPreferences): IslandStatus {
+    if (entries.enabled("island") && this.supported) this.create();
+    else if (this.window) this.destroy();
     return this.status();
   }
 
@@ -158,7 +160,10 @@ export class NotchIsland {
   /** The page's two operations: the pointer over it or away, and a row clicked. Only this window's page is heard. */
   private listen(w: BrowserWindow): void {
     for (const name of ["island:hover", "island:open", "island:live"]) ipcMain.removeAllListeners(name);
-    const own = (event: Electron.IpcMainEvent) => !w.isDestroyed() && event.sender === w.webContents && event.senderFrame === event.sender.mainFrame;
+    const own = (event: Electron.IpcMainEvent): boolean =>
+      this.window === w && !w.isDestroyed() && !w.webContents.isDestroyed() &&
+      event.sender === w.webContents && !!event.senderFrame && !event.senderFrame.detached &&
+      event.senderFrame === event.sender.mainFrame;
     ipcMain.on("island:hover", (event, inside: unknown) => {
       if (!own(event)) return;
       if (this.closing) clearTimeout(this.closing);
@@ -213,7 +218,7 @@ export class NotchIsland {
   /** Places the window for the current state, sends the page what to draw, and hides it while there is nothing. */
   private render(): void {
     const w = this.window;
-    if (!w || w.isDestroyed()) return;
+    if (!w || w.isDestroyed() || w.webContents.isDestroyed()) return;
     const [left] = islandSides(this.state);
     const live = this.liveRows();
     if (!left && !live.length) {

@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -44,6 +43,32 @@ func (d Default) Valid() bool {
 	return d == "" || d == DefaultOn || d == DefaultOff
 }
 
+// ModuleTier is the module's presentation tier in the capability catalog.
+type ModuleTier string
+
+const (
+	TierFeatured ModuleTier = "featured"
+	TierAdvanced ModuleTier = "advanced"
+)
+
+// HostTargetKind is a kind of existing catalog resource a built-in module can belong to.
+type HostTargetKind string
+
+const (
+	HostTargetService   HostTargetKind = "service"
+	HostTargetExtension HostTargetKind = "extension"
+	HostTargetConnector HostTargetKind = "connector"
+)
+
+// HostResourceID is the id of a catalog resource within its host target kind.
+type HostResourceID string
+
+// HostTarget identifies the catalog resource the host associates with a built-in module.
+type HostTarget struct {
+	Kind HostTargetKind `json:"kind"`
+	ID   HostResourceID `json:"id"`
+}
+
 // Info is a module's manifest: the fields of schema/module.schema.json with the same names on every platform
 // (#13430, section 4). Each list names what the module adds through one kind of slot; a module adds nothing it does
 // not declare, and the host refuses a contribution that is not declared. Slots the server does not serve yet are
@@ -60,6 +85,13 @@ type Info struct {
 	Default Default `json:"default,omitempty"`
 	// Title is a short English label for logs and settings ("Daily briefing"); clients localize by id.
 	Title string `json:"title,omitempty"`
+	// Categories are open catalog slugs, with the primary category first.
+	Categories []string   `json:"categories,omitempty"`
+	Tier       ModuleTier `json:"tier,omitempty"`
+	// HostTarget is set by the host for a built-in module that belongs to an existing catalog resource.
+	HostTarget *HostTarget `json:"host_target,omitempty"`
+	// HotReload declares that the running manager can apply changes to this module. It defaults to false.
+	HotReload bool `json:"hot_reload,omitempty"`
 	// Needs are module ids that must be loaded for this one to load (it may import them); Wants are ones it uses
 	// when they are, through the kernel only: a wanted module may be left out of the build.
 	Needs []string `json:"needs,omitempty"`
@@ -91,15 +123,9 @@ func (i Info) DefaultOff() bool {
 	return i.Default == DefaultOff
 }
 
-// Schedule names a Schedules entry the host knows.
-const (
-	// ScheduleFactsName is the facts a scheduled routine with facts on opens with (Host.AddScheduleFacts).
-	ScheduleFactsName = "facts"
-)
-
-// Module is a built-in feature module: its manifest and its registration. Register runs once, when the manager
-// starts, and only for a module that is compiled in and switched on; everything the module adds goes through h. A
-// module that returns an error is left out whole: nothing it added stays.
+// Module is a built-in feature module: its manifest and its registration. The manager registers a compiled-in
+// module when it is first eligible to load and keeps its successful registration for the life of the manager.
+// Everything the module adds goes through h during Register. A module that returns an error is left out whole.
 type Module interface {
 	Info() Info
 	Register(h Host) error
@@ -113,8 +139,6 @@ type Host interface {
 	Logf(format string, args ...any)
 	// AddSetting serves one of Info.Settings.
 	AddSetting(Setting) error
-	// AddScheduleFacts serves Info.Schedules' ScheduleFactsName entry.
-	AddScheduleFacts(ScheduleFacts) error
 	// AddHubRoute serves one declared "METHOD /api/v1/…" route while the module is loaded.
 	AddHubRoute(pattern string, handler http.HandlerFunc) error
 	// AddMCPTool serves one declared assistant tool (Info.MCPTools names it) while the module is loaded.
@@ -126,33 +150,22 @@ type Host interface {
 	// Narrow core ports a module uses at run time (each may be nil in registration-only tests).
 	Tasks() TaskPort
 	Todos() TodoPort
-	Inbox() InboxPort
-	Later() LaterPort
-	Schedule() SchedulePort
-	Feed() FeedPort
-	Delivery() DeliveryPort
-	DayRecap() DayRecapPort
 	Prompts() PromptPort
-	WeeklyReview() WeeklyReviewPort
 	// OwnerUtterances is the queue of the owner's own words and its triage (owner_utterances.go): built-in modules only.
 	OwnerUtterances() OwnerUtterancePort
-	// SecondOpinion serves plan and decision second opinions (second_opinion.go).
-	SecondOpinion() SecondOpinionPort
-	// WebPublish serves static web page drafting and confirmation (web_publish.go).
-	WebPublish() WebPublishPort
 }
 
-// FullDeviceRequest reports whether the hub relayed a request with full device credentials. An omitted role is
-// allowed for in-process callers, as on the legacy to-do routes.
+// FullDeviceRequest reports whether the hub relayed a request with full device credentials.
 func FullDeviceRequest(r *http.Request) bool {
-	role := r.Header.Get(assistantwire.RoleHeader)
-	return role == "" || role == "full"
+	return r.Header.Get(assistantwire.RoleHeader) == "full" && assistantwire.DeviceRequest(r)
 }
 
-// BackgroundJob is a module-owned loop. Run inherits Service.Run's cancellation; an off module never starts it.
+// BackgroundJob is a loop registered by the host under its owning module. Run inherits the manager's lifetime
+// and is canceled when Owner is unloaded.
 type BackgroundJob struct {
-	Name string
-	Run  func(context.Context) error
+	Owner string
+	Name  string
+	Run   func(context.Context) error
 }
 
 // Setting is a module's value in persona_settings. The core keeps the stored value (also while the module is off,
@@ -168,34 +181,6 @@ type Setting struct {
 	// Describe is a value in force (Value's) on one line, for the before / after approval card, in lang: the language
 	// the card is shown in, an i18n code (en, zh-Hans, ja). A module words it through its Host's Prompts().Translate.
 	Describe func(value json.RawMessage, lang string) string
-}
-
-// ScheduleFacts is a module's part in the facts a scheduled routine with facts on opens with (the briefing). The core
-// owns the ledgers (to-dos, cards, agents, queues, schedule); the module gathers the briefing snapshot, builds its feed
-// item, manages per-run retention and model-failure fallbacks, and decides when stopped work counts as waiting. Without
-// it, such a routine opens with no facts.
-type ScheduleFacts struct {
-	// Setting is the key of the module's Setting the rules read ("" for none).
-	Setting string
-	// Waits are the wait rules for the setting's stored value (nil: never set).
-	Waits func(stored json.RawMessage) WaitRules
-	// Runner owns the briefing's fact gathering, feed item, fallback and schedule lifecycle hooks (optional for
-	// wait-only test modules).
-	Runner ScheduleFactsRunner
-}
-
-// WaitRules say when stopped work is waiting and how many rows a direction shows.
-type WaitRules interface {
-	// CardAfter is how long an unanswered card waits before it is a row.
-	CardAfter() time.Duration
-	// OrphanAfter is how long a task whose computer is offline waits before it is a row.
-	OrphanAfter() time.Duration
-	// StalledAfter and SilentAfter are how long a working, or any other, latest session may stay quiet; expectMinutes
-	// is the task's own expectation (0: none).
-	StalledAfter(expectMinutes int) time.Duration
-	SilentAfter(expectMinutes int) time.Duration
-	// FoldDirection orders the rows and counts those beyond the direction's display limit.
-	FoldDirection(*BriefDirection)
 }
 
 // ClientModules are the ids of the feature modules that live only in the clients (web, iOS, Android): the server has
@@ -249,7 +234,7 @@ func WithImpliedOff(off []string) []string {
 // "default": "off" (kept in sync by internal/modules/all and scripts/test/test_module_schema.py), and stays listed
 // here so core-only builds still know the opt-in ids. Only the host adds to this list.
 func OptInModules() []string {
-	return []string{"cache-monitor", "execution-pools", "personal-todos", "task-workspace"}
+	return []string{"execution-pools", "personal-todos", "task-workspace"}
 }
 
 // TasksExperimentModules lists the opt-in modules that require the Tasks Kernel setting at manager startup.
@@ -263,6 +248,21 @@ func TasksExperimentModules() []string { return []string{"personal-todos", "task
 type ExtensionModule struct {
 	ID            ModuleID
 	Contributions []string
+	RequiresHTTP  bool
+}
+
+// ExtensionAliases are the existing settings switches backed directly by an
+// installation. Unlike ExtensionModules they have no independent module flag.
+// Keep the host's required contributions available on builds without the programs.
+func ExtensionAliases() []ExtensionModule {
+	return []ExtensionModule{
+		{ID: "weekly-review", Contributions: []string{"ui/reviews"}, RequiresHTTP: true},
+		{ID: "cache-monitor", Contributions: []string{"ui/cache", "ui/summary"}},
+		{ID: "second-opinion", Contributions: []string{"mcp_tools/secondopinion_review"}, RequiresHTTP: true},
+		{ID: "web-publishing", Contributions: []string{"mcp_tools/webpublishing_publish", "mcp_tools/webpublishing_shares_list", "mcp_tools/webpublishing_comments_get"}, RequiresHTTP: true},
+		{ID: "knowledge-history", Contributions: []string{"api/knowledge-history"}, RequiresHTTP: true},
+		{ID: "briefing", Contributions: []string{"api/briefing"}, RequiresHTTP: true},
+	}
 }
 
 // ModuleID is a module's id (Info.ID's form) where a contract names a module by it.
@@ -278,5 +278,6 @@ func ExtensionModules() []ExtensionModule {
 		// #16271: the Messages connector of the official imessage package (connectors/imessage); the node's built-in
 		// Messages reader follows this flag once the package takes the id over.
 		{ID: "imessage", Contributions: []string{"connectors/imessage"}},
+		{ID: "office", Contributions: []string{"skills/persona-office"}},
 	}
 }

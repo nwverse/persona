@@ -7,6 +7,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -39,7 +42,7 @@ type inboxBook struct {
 	waitHook              func()         // tests: replaces the poll sleep while suggestFrom waits for startup
 	workbenchDraftHook    func()         // tests: runs after Workbench generation and before its card item is reloaded
 	onDemandDraftSaveHook func()         // tests: runs after an on-demand draft save attempt, before its failure tombstone
-	translating           sync.Mutex     // one translation pass at a time (inbox_translate.go)
+	translating           sync.Mutex     // one translation pass at a time (inboxtranslate_wire.go)
 	replies               sync.Map       // item id -> *inboxReply: replies to one item, one at a time (inbox_triage.go)
 	handingOff            sync.Map       // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
 	botHandoff            sync.Mutex     // one pass forwarding explicit owner bot mentions to the main conversation
@@ -54,8 +57,9 @@ type inboxBook struct {
 	folderCfgMu           sync.Mutex // one read-change-save of the folder settings at a time (inbox_folders.go)
 	foldering             sync.Mutex // one folder pass at a time
 	cardSends             cardLocks  // a message card's id → the lock its "Send" holds (sendFromCard)
-	// translations are the translations made, by model, text or mail and language (inbox_translate.go).
-	translations translateCache
+	// translation is the translation component (internal/assistant/inboxtranslate), with the translations made and the
+	// replies being translated: inboxtranslate() reads it and makes it at its first use (inboxtranslate_wire.go).
+	translation atomic.Pointer[inboxtranslate.Component]
 
 	// What the rounds and the hub's settings said of the sources (under srcMu, which is taken after mu when both
 	// are): the plugins' connectors (their new items are triaged before they enter; InboxConfig.Extensions names them
@@ -107,7 +111,8 @@ type inboxBook struct {
 
 	purgedAt time.Time // the last purge of the done items past inboxKeepHistory (purgeInboxHistory), under mu
 
-	listMemo inboxListMemo // each listed item's JSON for GET /api/v1/inbox, under mu (inbox_list_memo.go)
+	listMemo      inboxListMemo              // each listed item's JSON for GET /api/v1/inbox, under mu (inbox_list_memo.go)
+	taskLinkCache taskapp.InboxTaskLinkCache // parsed item references for task routing, under mu
 
 	// Scoped routing receives source arrivals under mu and wakes the outbox worker after persistence.
 	externalCapture bool
@@ -115,16 +120,24 @@ type inboxBook struct {
 	externalWake    chan struct{}
 
 	// Deterministic PR/Issue to-do auto-forwarding state (inbox_forward.go).
-	forwarding      sync.Mutex
-	forwardAgain    atomic.Bool
-	forwardStoreMu  sync.Mutex // serializes ledger DB load and save (lock order: forwardStoreMu -> forwardMu)
-	forwardMu       sync.Mutex
-	forwardLoaded   bool
-	forwardGen      uint64
-	forwardLedger   map[string]inboxTodoForwardRecord
-	forwardPending  map[string]inboxTodoForwardRecord
-	forwardInFlight map[string]bool
-	taskTerm        taskapp.TerminalQueue
+	forwarding         sync.Mutex
+	forwardAgain       atomic.Bool
+	forwardStoreMu     sync.Mutex // serializes ledger DB load and save (lock order: forwardStoreMu -> forwardMu)
+	forwardMu          sync.Mutex
+	forwardLoaded      bool
+	forwardGen         uint64
+	forwardLedger      map[string]inboxTodoForwardRecord
+	forwardPending     map[string]inboxTodoForwardRecord
+	forwardInFlight    map[string]bool
+	taskTerm           taskapp.TerminalQueue
+	autoStarting       map[string]bool                  // due auto-start Agent launches in flight by item id, under mu
+	debounceWake       inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when chat debounce elapses
+	autoStartWake      inboxautoagent.WakeAlarm         // single coalesced timer waking checkInboxAutoAgents for sub-minute delays
+	deliveryWake       inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when deliveryAfter backoff elapses
+	activeChats        inboxautoagent.ActiveChatTracker // recent owner direct replies per chat for active-chat cooldown
+	hardBrakes         inboxautoagent.HardBrakeQueue    // post-commit interrupt / auto-agent stop queue & approval suppression
+	sessionReuses      inboxautoagent.ChatSessionReuseTracker
+	draftAgentStarting inboxcontext.DraftAgentTracker
 }
 
 // inboxVia is what the last round said a subscription reads (the connector's id and the source's name), for the AI
@@ -143,6 +156,7 @@ func (b *inboxBook) init() {
 		b.vias = map[string]inboxVia{}
 		b.retriaged, b.settleAsked, b.settleSeen = map[string]bool{}, map[string]time.Time{}, map[string]string{}
 		b.settleNoGroup, b.settleGrouped = map[string]bool{}, map[string]bool{}
+		b.autoStarting = map[string]bool{}
 	})
 }
 
@@ -196,18 +210,10 @@ func (b *inboxBook) mutedReason(name string) string {
 
 // sourceName is an inbox source for people: Lark (Feishu), mail, a connector's name as the hub last said it.
 func (b *inboxBook) sourceName(source string) string {
-	switch source {
-	case "lark":
-		return i18n.T(b.userLang(), "assistant-inbox.source_lark")
-	case "mail":
-		return i18n.T(b.userLang(), "assistant-inbox.source_mail")
-	}
 	b.srcMu.RLock()
-	defer b.srcMu.RUnlock()
-	if n := b.names[source]; n != "" {
-		return n
-	}
-	return source
+	name := b.names[source]
+	b.srcMu.RUnlock()
+	return inboxcontext.CleanSourceName(b.userLang(), source, name)
 }
 
 // drop forgets an item, under b.mu, with its reply and delivery locks: they would otherwise stay for the life of the
@@ -216,6 +222,8 @@ func (b *inboxBook) drop(id string) {
 	delete(b.items, id)
 	delete(b.listMemo.kept, id)
 	delete(b.filing, id)
+	delete(b.autoStarting, id)
+	b.draftAgentStarting.Drop(id)
 	b.replies.Delete(id)
 	b.telling.Delete(id)
 	b.handingOff.Delete(id)

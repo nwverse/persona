@@ -179,7 +179,8 @@ struct ShellWindowHooks: UIViewRepresentable {
         window = nil
     }
 
-    /// Where a touch is taken: the toast's button (Undo), a little around it; nowhere when it has none.
+    /// Where a touch is taken: the toast's buttons (Undo, and View beside it), a little around them; nowhere when it has
+    /// none.
     final class Touchable {
         var rect = CGRect.null
     }
@@ -233,6 +234,16 @@ private final class ToastWindowHost: UIHostingController<ToastWindowRoot> {
 /// Duo open; `RootView`). In `RootView`'s overlay their toasts were drawn under every cover and sheet: Saved to Photos
 /// from the image viewer and the share card never showed (#1492).
 struct ToastWindowHook: UIViewRepresentable {
+    #if os(iOS)
+    static func refreshStatusBar(for shell: UIWindow) {
+        for window in shell.windowScene?.windows ?? [] {
+            if let host = window.rootViewController as? ToastWindowHost, host.shell === shell {
+                host.setNeedsStatusBarAppearanceUpdate()
+            }
+        }
+    }
+    #endif
+
     func makeUIView(context: Context) -> Host {
         let v = Host()
         v.isUserInteractionEnabled = false
@@ -275,6 +286,7 @@ enum ToastWindowLayout {
 /// at the bottom of its column instead, above its search field; the link's pill stays at the top.
 private struct ToastWindowRoot: View {
     @Environment(\.dynamicTypeSize) private var systemTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let model: AppModel
     let notices: ShellNotices?
     /// The window it lies over (`ToastWindow.over`), where a page may ask for the toast at its bottom.
@@ -296,6 +308,8 @@ private struct ToastWindowRoot: View {
         let toast = model.toast?.id
         let dock = over().flatMap { ToastDock.shared.spot(over: $0) }?.fitted(in: area)
         let spot = place.place(toast, dock: dock)
+        // A new toast starts at its own dock. Only a visible toast follows a moving dock.
+        let followsDock = !reduceMotion && toast != nil && toast == place.toast
         VStack(spacing: Theme.Space.s) {
             if let phase = notices?.pill {
                 ShellLinkPill(phase: phase)
@@ -310,7 +324,7 @@ private struct ToastWindowRoot: View {
                 .padding(.bottom, spot.map { area.maxY - $0.bottom + Theme.Space.s } ?? Theme.Space.flush)
         }
             .animation(Theme.Motion.standard, value: notices?.pill)
-            .animation(Theme.Motion.standard, value: spot)
+            .animation(followsDock ? Theme.Motion.state : nil, value: spot)
             .padding(.top, ToastWindowLayout.topPadding(size: size, verticalBars: barEdge != nil))
             .readsVerticalBarEdge($barEdge)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

@@ -30,7 +30,7 @@ spec/
     input-clip/       the whole-input bound after the hub and runtime SDK's two string passes
     attention/        Persona Link's "Needs you" summary against the web badge
     counts/           every place a count is drawn, the count it draws, and how the clients' replays agree
-    entries/          the Assistant's two composer entries, Needs you and In progress
+    entries/          the Assistant's two composer entries, Needs you and In progress, and the tray's groups and numbers
     needs-you/        the Agents tab's Needs you: one row per waiting session, what its header, filter and badge count
     triage/           the To-dos page's sections (status SOP), checked by the web app and the hub
     todo-view/        a to-do's view (phase, section, reason, line, asks) the manager works out, schema/wire/todo-view
@@ -44,6 +44,7 @@ spec/
     provider-import-link/ provider import links: what the web builds and what the hub reads
     deep-links/       links to Persona's pages: the hub's paths and what each client opens for a link
     agent-names/      what every client calls each coding agent (names.json)
+    model-names/      a model id as people read it, its context window, and whether a reply's model is the one picked (names.json)
     permission-modes/ what every client calls each permission mode, in en, zh-Hans and ja (names.json)
     star-prompt/      when the GitHub star prompts show (empty Agents pill, milestone card, onboarding toast)
     stream-chunks/     the completed-block split of a streaming reply, checked against iOS by the pure Rust core
@@ -57,6 +58,7 @@ spec/
     tool-names/       tool names, subjects and arguments in words, checked by Android (iOS later)
     chat-search/      what search in chat and the assistant's chat index find of each item, checked by web (Go and Android later)
     screen-link/      the live screen's session wire, checked by the node (Go) and the iPhone (PersonaScreenKit)
+    runtime-policy-rotation/ when a rotating runtime starts a new native session for a changed policy and the node resends the full context, checked by the node (Go) and the OpenCode companion
     file-types/       a .ts file's type from its bytes, TypeScript or an MPEG transport stream, checked by the node and the hub (Go)
     screen-udp/       the live screen's video over UDP: sealing, packets, Reed-Solomon blocks, checked by the node (Go) and the iPhone
     token-count/      how a count of model tokens reads (K / M / B / T) in every language, checked by the hub, the web and iOS
@@ -87,7 +89,7 @@ spec/
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |
 | session-search | [README](fixtures/session-search/README.md): ranked runtime-Agent search, explicit query operators and shared local/server matching (#7624) |
 | chat-export | [README](fixtures/chat-export/README.md): a conversation exported as Markdown (#7375): who wrote each part, merged replies, work steps on and off, cut text and fences, written by the web app |
-| entries | [README](fixtures/entries/README.md): which of the Assistant's two composer entries (Needs you, In progress) each task, Agent, plan and message card goes to, checked by the web app and Android (#3387) |
+| entries | [README](fixtures/entries/README.md): which of the Assistant's two composer entries (Needs you, In progress) each task, Agent, plan and message card goes to, checked by the web app and Android (#3387); and the tray the web draws, with In progress's groups and each entry's number, in the shape the hub is to send it (`tray/cases.json`, #25810) |
 | needs-you | [README](fixtures/needs-you/README.md): the Agents tab's Needs you section, one row per session that waits for the user, and what its header, filter and badge count, checked by iOS and Android (#3580) |
 | triage | [README](fixtures/triage/README.md): the To-dos page's sections (the status SOP), related rows and counts, checked by the web app and the hub (#3483) |
 | todo-view | [README](fixtures/todo-view/README.md): the view the manager works out for each to-do (phase, section, reason, line 2, times, marks, asks, steps) by the redesign's decision table, held to `schema/wire/todo-view.schema.json`, answered by the manager's projection (`server/internal/assistant/todo/projection`, `fixtures_test.go`) and read back by the generated Go, Kotlin and Swift types (#10226) |
@@ -143,4 +145,4 @@ spec/
 
 新增用例时，先找到当前 iOS 的函数或单测，编造最小输入，再写明确的期望值。更新领域规则索引，运行已有实现的对照及相关测试；不要用待测实现自动生成期望后直接认定通过。
 
-涉及等待的规格应区分调度常量与实测性能。连续性夹具的 `delay_ms: 1500` 是 `AppModel.settle` 的设定值；实际调度延迟未实测，不作为性能结论。
+涉及等待的规格应区分调度常量与实测性能。当前连续性回填在 `AppModel.settle` 的 `.fill` 分支立即 `Task { await fill(key) }`，不设人为调度延迟；如以后重新引入等待，调度常量与实测耗时应分开记录，调度常量本身不作为性能结论。

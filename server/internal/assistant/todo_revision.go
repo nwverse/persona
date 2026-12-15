@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,11 +29,16 @@ import (
 type todoRevisionBook struct {
 	writes     atomic.Uint64
 	categories atomic.Uint64
+	seed       sync.Once
 	once       sync.Once
 	instance   string
 }
 
-func (b *todoRevisionBook) changed() { b.writes.Add(1) }
+func (b *todoRevisionBook) changed() {
+	// Process-local; a millisecond seed keeps a persisted card mark comparable after restart and exact in JavaScript.
+	b.seed.Do(func() { b.writes.Store(uint64(time.Now().UnixMilli())) })
+	b.writes.Add(1)
+}
 
 type todoListRevision struct {
 	rows, categories uint64
@@ -58,28 +64,27 @@ func (s *Service) todoCategoriesChanged() {
 	s.todosPushSoon()
 }
 
-// todoRevisionPrefs are the effective Labs settings that affect the list projection.
+// todoRevisionPrefs are the effective settings that affect the list projection.
 type todoRevisionPrefs struct {
-	V2            bool
-	FoldChildren  bool
-	PendingReview int
-	CanWait       int
-	Timezone      string
-	AutoSeen      string
-	QuietHours    string
-	DigestMinutes int
-	RestartResume bool
+	V2                      bool // retained in the settings fingerprint
+	FoldChildren            bool
+	PendingReview           int
+	CanWait                 int
+	Timezone                string
+	AutoSeen                string
+	QuietHours              string
+	DigestMinutes           int
+	RestartResume           bool
+	PrioritizeOwnerRequests bool
 }
 
 func todoRevisionPrefsOf(v Settings) todoRevisionPrefs {
-	if !v.todosV2On() {
-		return todoRevisionPrefs{Timezone: v.Timezone, RestartResume: v.restartAutoResumeOn()}
-	}
 	return todoRevisionPrefs{
 		V2: true, FoldChildren: v.todosV2FoldChildrenOn(),
 		PendingReview: v.todosV2PendingReviewSLAHours(), CanWait: v.todosV2CanWaitSLAHours(),
 		Timezone: v.Timezone, AutoSeen: v.todosV2AutoSeenMode(), QuietHours: v.todosV2QuietHours(),
 		DigestMinutes: v.todosV2DigestWindowMinutes(), RestartResume: v.restartAutoResumeOn(),
+		PrioritizeOwnerRequests: prioritizeOwnerRequestsOf(v),
 	}
 }
 
@@ -205,13 +210,16 @@ func (s *Service) todoRevisionRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tag := s.todoRevisionCurrent(r.Context())
+	writes := s.trevision.writes.Load()
 	w.Header().Set("ETag", tag)
 	w.Header().Set(assistantwire.TodoRevisionHeader, tag)
+	w.Header().Set(assistantwire.TodoWriteSeqHeader, strconv.FormatUint(writes, 10))
 	if todoRevisionMatches(r.Header.Values("If-None-Match"), tag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	apierr.WriteJSON(w, struct {
-		Revision string `json:"revision"`
-	}{Revision: tag})
+		Revision     string `json:"revision"`
+		TodoWriteSeq uint64 `json:"todo_write_seq,omitempty"`
+	}{Revision: tag, TodoWriteSeq: writes})
 }

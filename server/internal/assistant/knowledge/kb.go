@@ -80,6 +80,7 @@ type kbState struct {
 	// sourceWrites lets deletion finish after already running connector reads and writes.
 	sourceWrites     sync.Mutex
 	postWrites       sync.Mutex // separate: a connector read may synchronously submit posts
+	itemWrites       sync.Mutex // serializes the unified item ingestion core (pull CollectItems and push PutItems) and Forget's item deletion; lock order is sourceWrites → postWrites → itemWrites
 	archiveCleanupMu sync.Mutex
 	archiveCleanup   map[string]archiveReservation
 	mu               sync.Mutex
@@ -91,8 +92,9 @@ type kbState struct {
 	postsDirty       atomic.Bool                 // posts came in since the post archive's index was written (kb_posts.go)
 	retries          kb.Retries                  // the steps' backoffs, kept across the engines built one after another
 
-	history   kbHistoryShared  // the history import's loop (kbhistory_service.go; the import is the knowledge-history module's)
-	selection kbSelectionState // what is brought in and kept (kb_selection.go)
+	history    kbHistoryShared   // the history import's loop (kbhistory_service.go; the import is the knowledge-history module's)
+	selection  kbSelectionState  // what is brought in and kept (kb_selection.go)
+	organizing kbOrganizingState // the organizing switch and its limits (kb_organizing_settings.go)
 }
 
 // Opened is the open knowledge base and the hub's settings it was opened with.
@@ -138,7 +140,8 @@ func (c *Component) Get(ctx context.Context) (*kb.Engine, error) {
 }
 
 func sameKBSettings(a, b assistantwire.KBSettings) bool {
-	return a.ReadOnly == b.ReadOnly && a.Off == b.Off && a.TextDays == b.TextDays && a.AttachmentDays == b.AttachmentDays && a.ProjectsExistingOnly == b.ProjectsExistingOnly && slices.Equal(a.ExtraDirs, b.ExtraDirs) &&
+	return a.ReadOnly == b.ReadOnly && a.Off == b.Off && a.TextDays == b.TextDays && a.AttachmentDays == b.AttachmentDays &&
+		a.TrashDays == b.TrashDays && a.SelectDays == b.SelectDays && a.ProjectsExistingOnly == b.ProjectsExistingOnly && slices.Equal(a.ExtraDirs, b.ExtraDirs) &&
 		maps.Equal(a.AttachmentDaysBySource, b.AttachmentDaysBySource)
 }
 
@@ -156,14 +159,18 @@ func (c *Component) kbOpen(ctx context.Context, set assistantwire.KBSettings) (*
 		return o.eng, nil
 	}
 	e, err := c.kbOpenLocked(ctx, set)
-	k.open.Unlock()
 	if err != nil {
-		if time.Since(k.notOpen) > time.Minute { // said once a minute
+		logNotOpen := time.Since(k.notOpen) > time.Minute
+		if logNotOpen { // said once a minute
 			k.notOpen = time.Now()
+		}
+		k.open.Unlock()
+		if logNotOpen {
 			c.host.Logf("kb: not open: %v", err)
 		}
 		return nil, ErrKBNotOpen
 	}
+	k.open.Unlock()
 	c.TakeWaiting(e)
 	c.host.AttendResume(e) // the meetings attended before it opened (a restart) go on from their live logs (meeting_feed.go)
 	return e, nil
@@ -176,7 +183,7 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 		if err != nil {
 			return nil, err
 		}
-		e := &kb.Engine{Store: st, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs),
+		e := &kb.Engine{Store: st, Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs),
 			Selection: c.kbSelectionNow, TopicsOn: c.host.TopicsNow}
 		k.cur.Store(&Opened{eng: e, set: set})
 		return e, nil
@@ -214,10 +221,10 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 	// The models are counted per lane run (kb_lanes.go: kbCounted, through the run's context).
 	// Retries: the steps' backoffs carry over to the engine after this one (the hub's settings changed; #4247).
 	e := &kb.Engine{Store: k.store, Retries: &k.retries, Model: kbCounted("inbox.triage", c.kbModel("inbox.triage")), ModelFor: func(id string) kb.Model { return kbCounted(id, c.kbModel(id)) },
-		Owner: c.host.Owner(ctx), Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: c.kbIndexEntity, Unindex: c.kbUnindex, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, TranscriptionReady: c.host.TranscriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: c.kbChanged, MineObserved: c.kbObserveOwner,
+		Owner: c.host.Owner(ctx), Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: c.kbIndexEntity, Unindex: c.kbUnindex, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, TranscriptionReady: c.host.TranscriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: c.kbChanged, MineObserved: c.kbObserveOwner,
 		Selection: c.kbSelectionNow, TopicsOn: c.host.TopicsNow,
 		ProjectsExistingOnly: func() bool { return set.ProjectsExistingOnly },
-		// All-day recordings: the recap time from the evening routine's (recording_host.go); their names and the day's
+		// All-day recordings: the recap time from the evening routine's; their names and the day's
 		// push are the recording module's (recordingHook below).
 		DayRecapClock: c.host.EveningClock,
 		// A recording that says no language has its minutes, summary and recap in the owner's.
@@ -246,8 +253,19 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 		if n := e.RetagMail(); n > 0 {
 			c.host.Logf("kb: %d mail chat(s) queued to be tagged again under the current rules", n)
 		}
+		if changed, err := e.WriteIndex(); err != nil {
+			c.host.Logf("kb: refresh INDEX.md: %v", err)
+		} else if changed {
+			c.host.Logf("kb: refreshed INDEX.md")
+		}
+		if orphans := e.Store.OrphanChatDirs(); len(orphans) > 0 {
+			c.host.Logf("kb: found %d orphan chat dir(s) without meta.json", len(orphans))
+		}
 		if n := e.DedupeLarkSyncChats(); n > 0 {
 			c.host.Logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
+		}
+		if n := e.ClearStaleCompressBackoff(); n > 0 {
+			c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
 		}
 	}
 	k.cur.Store(&Opened{eng: e, set: set})
@@ -490,6 +508,9 @@ type Rounds struct {
 type kbScans struct {
 	last time.Time
 	more bool
+	// state is what other lanes read of it (the organize lane asks whether the topics lane has work left, kb_organize.go),
+	// so it alone is atomic: 0 no run yet, 1 the last run left no work, 2 it stopped at its cap with work left.
+	state atomic.Int32
 }
 
 // due reports whether the steps run in a round at now.
@@ -498,7 +519,13 @@ func (r *kbScans) due(now time.Time) bool {
 }
 
 // ran records a run that started at now, and whether it stopped at a cap with work left.
-func (r *kbScans) ran(now time.Time, more bool) { r.last, r.more = now, more }
+func (r *kbScans) ran(now time.Time, more bool) {
+	r.last, r.more = now, more
+	r.state.Store(map[bool]int32{false: 1, true: 2}[more])
+}
+
+// settled reports whether the lane has run, and its last run left no work: another lane may call it.
+func (r *kbScans) settled() bool { return r.state.Load() == 1 }
 
 // kbPrepare is what a round checks before it starts lanes, quickly, on the loop's goroutine: nothing when the
 // knowledge base is read-only or the user's zone cannot be read (false: the lanes wait for the next round); else the

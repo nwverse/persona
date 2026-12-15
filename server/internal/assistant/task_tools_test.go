@@ -81,10 +81,6 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 			t.Helper()
 			return callAssistantMCP(t, ctx, e.s, "server", "owner", "task_list", args)
 		}
-		if off := call(`{}`); !off.IsError || !strings.Contains(off.Content[0].Text, "unknown tool task_list") {
-			t.Fatalf("disabled task_list: %+v", off)
-		}
-		enableCoreTaskReads(t, e.s)
 		create := func(body string) assistantwire.TaskID {
 			t.Helper()
 			return decodeTaskReply[assistantwire.TaskWriteReply](t, e.must(http.MethodPost, "/api/v1/tasks", body)).Task.ID
@@ -123,26 +119,31 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 			return taskMCPReply[assistantwire.TaskList](t, call(string(body)))
 		}
 		counts := assistantwire.TaskListCounts{Open: 3, NeedsYou: 1, Closed: 1}
+		var found []assistantwire.TaskID
 		for _, tc := range []struct {
-			filter, httpFilter string
-			rows               int
+			filter, httpFilter, query string
+			rows                      int
 		}{
-			{"", "active", 3},
-			{"active", "active", 3},
-			{"needs_you", "needs_you", 1},
-			{"closed", "closed", 1},
-			{"all", "", 4},
+			{"", "active", "", 3},
+			{"active", "active", "", 3},
+			{"needs_you", "needs_you", "", 1},
+			{"closed", "closed", "", 1},
+			{"all", "", "", 4},
+			{"", "active", " rElEaSe ", 2}, // the tool's search is the list's `q` (#24893): a title and a notes match
 		} {
-			args := map[string]any{"limit": 1}
+			args := map[string]any{"limit": 1, "query": tc.query}
 			if tc.filter != "" {
 				args["filter"] = tc.filter
 			}
-			q := url.Values{"filter": {tc.httpFilter}, "limit": {"1"}}
+			q := url.Values{"filter": {tc.httpFilter}, "limit": {"1"}, "q": {tc.query}}
 			for i := range tc.rows {
 				got := list(args)
 				want := decodeTaskReply[assistantwire.TaskList](t, e.must(http.MethodGet, "/api/v1/tasks?"+q.Encode(), ""))
 				if len(got.Tasks) != 1 || got.Counts != counts || !reflect.DeepEqual(got, want) {
 					t.Fatalf("filter %q page %d: MCP %+v, HTTP %+v, counts want %+v", tc.filter, i, got, want, counts)
+				}
+				if tc.query != "" {
+					found = append(found, got.Tasks[0].ID)
 				}
 				if (got.NextCursor != "") != (i+1 < tc.rows) {
 					t.Fatalf("filter %q page %d: unexpected cursor %q", tc.filter, i, got.NextCursor)
@@ -152,19 +153,8 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 			}
 		}
 
-		args := map[string]any{"query": " rElEaSe ", "limit": 1}
-		first := list(args)
-		if len(first.Tasks) != 1 || first.NextCursor == "" || first.Counts != counts {
-			t.Fatalf("first search page: %+v", first)
-		}
-		args["cursor"] = first.NextCursor
-		second := list(args)
-		if len(second.Tasks) != 1 || second.NextCursor != "" || second.Counts != counts {
-			t.Fatalf("last search page: %+v", second)
-		}
-		ids := []assistantwire.TaskID{first.Tasks[0].ID, second.Tasks[0].ID}
-		if !slices.Contains(ids, titleMatch) || !slices.Contains(ids, notesMatch) {
-			t.Fatalf("search IDs = %v, want %s and %s", ids, titleMatch, notesMatch)
+		if !slices.Contains(found, titleMatch) || !slices.Contains(found, notesMatch) {
+			t.Fatalf("search IDs = %v, want %s and %s", found, titleMatch, notesMatch)
 		}
 		if got := list(map[string]any{"filter": "needs_you", "query": "release"}); len(got.Tasks) != 1 || got.Tasks[0].ID != notesMatch {
 			t.Fatalf("search restricted to needs_you: %+v", got)
@@ -178,6 +168,7 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 			{`{"limit":201}`, "invalid_task_limit"},
 			{`{"cursor":""}`, "invalid_task_cursor"},
 			{`{"cursor":"bogus!"}`, "invalid_task_cursor"},
+			{`{"query":"` + strings.Repeat("x", 201) + `"}`, "invalid_task_search"},
 		} {
 			if got := call(tc.args); !got.IsError || !strings.Contains(got.Content[0].Text, tc.code) {
 				t.Errorf("task_list %s: %+v, want %s", tc.args, got, tc.code)
@@ -196,29 +187,30 @@ func TestCoreTaskMCPWritesShareTheTodoLedger(t *testing.T) {
 		t.Helper()
 		return callAssistantMCP(t, ctx, e.s, "server", "owner", name, args)
 	}
-	if off := call("task_create", `{"title":"Kernel is off"}`); !off.IsError || !strings.Contains(off.Content[0].Text, "unknown tool task_create") {
-		t.Fatalf("disabled task_create: %+v", off)
-	}
-	enableCoreTaskReads(t, e.s)
 	setSettings(t, e.s, func(v *Settings) { v.TodosV2 = ptr(false) })
 	if refused := call("task_create", `{"title":"Piece","part_of":"todo_parent"}`); !refused.IsError || !strings.Contains(refused.Content[0].Text, "part_of") {
 		t.Fatalf("flat create accepted a hierarchy request: %+v", refused)
 	}
-	created := taskMCPReply[assistantwire.TaskWriteReply](t, call("task_create", `{"title":"Prepare a release","notes":"First draft"}`)).Task
-	if created.ID == "" || created.Title != "Prepare a release" || created.Manager != assistantwire.AssistantID {
-		t.Fatalf("create receipt: %+v", created)
-	}
+	res := call("task_create", `{"title":"Prepare a release","notes":"First draft","waiting_on":"the deploy"}`) // its reply says what the owner sees (#27352)
+	created, status := taskMCPReply[assistantwire.TaskWriteReply](t, res).Task, taskMCPReply[struct{ Status string }](t, res).Status
 	id := created.ID.String()
 	row, err := st.GetTodo(ctx, id)
-	if err != nil || row.ItemType != db.ItemTypeTask || row.Notes != "First draft" || row.Origin != "owner" {
-		t.Fatalf("stored task: %+v (%v)", row, err)
+	if created.Title != "Prepare a release" || created.Manager != assistantwire.AssistantID || status != "Waiting · the deploy" || err != nil ||
+		row.ItemType != db.ItemTypeTask || row.Notes != "First draft" || row.Origin != "owner" || row.WaitingKind != db.WaitingKindExternal || row.WaitingOn != "the deploy" {
+		t.Fatalf("create receipt %s, stored task %+v (%v)", res.Content[0].Text, row, err)
 	}
 	if _, err := e.s.reusableTodo(ctx, "owner", id, false); err != nil {
 		t.Fatalf("the creating chat cannot plan on the saved task: %v", err)
 	}
-	out := taskMCPReply[assistantwire.TaskWriteReply](t, call("task_update", `{"id":"`+id+`","notes":"Ready to review","quiet":true}`)).Task
-	if !out.Quiet || out.ID != created.ID || out.Notes != "Ready to review" {
-		t.Fatalf("update receipt: %+v", out)
+	if p := todoNow(e.s, id).Supervision.parking(); p == nil || p.Until.IsZero() {
+		t.Fatalf("task_create saved an unbounded external wait: %+v", p)
+	}
+	res = call("task_update", `{"id":"`+id+`","notes":"Ready to review","quiet":true,"waiting_on":""}`)
+	if out := taskMCPReply[assistantwire.TaskWriteReply](t, res).Task; !out.Quiet || out.ID != created.ID || out.Notes != "Ready to review" || taskMCPReply[struct{ Status string }](t, res).Status != "Not started" {
+		t.Fatalf("update receipt: %s", res.Content[0].Text)
+	}
+	if p := todoNow(e.s, id).Supervision.parking(); p != nil {
+		t.Fatalf("task_update left a stale recheck: %+v", p)
 	}
 	path := "/api/v1/tasks/" + id
 	get := func() taskDetailRow {

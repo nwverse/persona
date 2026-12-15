@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Testing
 @testable import Persona
 import PersonaWire
@@ -7,6 +8,34 @@ import PersonaWire
 struct ChatStoreTests {
     private func item(_ seq: Int, _ kind: ItemKind, role: String = "assistant", text: String? = nil, tool: String? = nil, id: String? = nil) -> Item {
         Item(id: "\(seq)#0", seq: seq, ts: nil, role: role, kind: kind, text: text, toolUseID: id, toolName: tool, toolInput: nil, isError: nil, image: nil)
+    }
+
+    @Test func cachedTranscriptKeepsOnlyPublicExtensionViews() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = SessionKey(machineID: "fixture", sessionID: "cards")
+        let copy = #"{"sections":[{"items":[{"type":"button","title":"Copy","action":{"id":"copy","copy":{"sensitive":true,"text":"private fixture"}}}]}]}"#
+        let safe = ExtensionView(title: "Public view")
+        var message = item(1, .text, text: "Before\n```persona-view\n" + copy + "\n```\nAfter")
+        message.toolViews = [try JSONDecoder().decode(ExtensionView.self, from: Data(copy.utf8)), safe]
+        ChatCache.save(key, items: [message], hasMore: false, in: root)
+        let saved = try #require(ChatCache.load(key, in: root)?.items.first)
+        #expect(saved.toolViews == [safe])
+        #expect(saved.text?.hasPrefix("Before") == true && saved.text?.hasSuffix("After") == true)
+        let file = root.appending(path: ChatCache.folder).appending(path: "fixture_cards.json")
+        #expect(try !String(contentsOf: file, encoding: .utf8).contains("private fixture"))
+    }
+
+    @Test func liveTextPresenceDoesNotPublishEveryDelta() {
+        let store = ChatStore(key: SessionKey(machineID: "test", sessionID: "reply-presence"))
+        store.showLive("A")
+        #expect(store.hasLiveText)
+        nonisolated(unsafe) var changed = false
+        withObservationTracking { _ = store.hasLiveText } onChange: { changed = true }
+        store.showLive("A longer reply")
+        #expect(!changed)
+        store.showLive("")
+        #expect(changed && !store.hasLiveText)
     }
 
     @Test func backgroundFlushAndLastUnsubscribeKeepTheNewestChatSnapshot() async throws {
@@ -803,6 +832,40 @@ struct TurnTests {
         #expect(ContextRef.parse("没有标签").refs.isEmpty)
     }
 
+    @Test(arguments: [
+        #"kind="compaction-recovery""#,
+        #"kind="compaction-recovery" title="Other title" url="""#,
+        #"kind="context" title="Compaction recovery" checkpoint="cp-1""#,
+        #"kind="context" title="压缩恢复块" checkpoint="cp-1""#, // i18n-ignore: canonical persisted prompt title
+        #"kind="context" title="圧縮後の復元" checkpoint="cp-1""#, // i18n-ignore: canonical persisted prompt title
+        #"title="Compaction recovery" checkpoint="cp-1""#,
+        #"kind="context" checkpoint="cp-1""#,
+        #"checkpoint="cp-1""#,
+    ]) func recoveryContextIsAbsentFromTheUserRow(_ attributes: String) {
+        let row = UserRowText("""
+            <persona-context \(attributes)>Private recovery record</persona-context>
+            <persona-context kind="context" title="Trip notes" url="">Confirmed dates</persona-context>
+            What should I book?
+            """)
+        let quotes = ContextRef.quotes(row.refs)
+        #expect(quotes?.map(\.title) == ["Trip notes"])
+        #expect(quotes?.map(\.text) == ["Confirmed dates"])
+        #expect(row.shown == "What should I book?")
+    }
+
+    @Test(arguments: [
+        #"kind="context" title="Compaction recovery""#,
+        #"kind="context" title="Compaction recovery" checkpoint=" ""#,
+        #"kind="context" title="Compaction recovery" checkpoint="cp-1" url="""#,
+        #"kind="context" title="Design notes" checkpoint="cp-1""#,
+        #"kind="context" title="" checkpoint="cp-1""#,
+        #"kind="quote" title="Compaction recovery" checkpoint="cp-1""#,
+    ]) func contextWithoutARecoveryHeaderIsKept(_ attributes: String) {
+        let parsed = ContextRef.parse("<persona-context \(attributes)>Quoted wording</persona-context>\nRevise this.")
+        #expect(parsed.refs.map(\.text) == ["Quoted wording"])
+        #expect(parsed.rest == "Revise this.")
+    }
+
     /// A Feishu /agent request (prompts/lark): instructions and context in blocks without a url, the request outside.
     static let larkAgentMessage = """
         <persona-context kind="instructions" title="给 Agent 的说明">
@@ -1032,7 +1095,7 @@ struct TurnTests {
                                       loadedOnce: cold.blocksWindow.loadedOnce || cold.blocksWindow.anchored) == .loading)
         for _ in 0..<50 where cold.isRebuilding { try await Task.sleep(for: .milliseconds(20)) }
         #expect(cold.blocksWindow == ChatStore.BlocksWindowSnapshot(
-            hasItems: true, earliestTimestamp: morningLate, hasMore: true, loadedOnce: true, anchored: true, partial: false
+            history: "h1", firstSequence: 80, hasItems: true, earliestTimestamp: morningLate, hasMore: true, loadedOnce: true, anchored: true, partial: false
         ))
         #expect(feedWindow(for: cold) == ChatLines.FeedWindow(holdUnanchored: false, earliest: morningLate))
         #expect(!ChatLines.mergeFeed(ChatLines(openWork: []).build(cold.blocks, live: nil), [todayCard], earliest: feedWindow(for: cold).earliest)
@@ -1051,7 +1114,7 @@ struct TurnTests {
         #expect(feedWindow(for: cold) == ChatLines.FeedWindow(holdUnanchored: false, earliest: morningLate))
         for _ in 0..<50 where cold.isRebuilding { try await Task.sleep(for: .milliseconds(20)) }
         #expect(cold.blocksWindow == ChatStore.BlocksWindowSnapshot(
-            hasItems: true, earliestTimestamp: morningEarly, hasMore: false, loadedOnce: true, anchored: true, partial: false
+            history: "h2", firstSequence: 10, hasItems: true, earliestTimestamp: morningEarly, hasMore: false, loadedOnce: true, anchored: true, partial: false
         ))
         #expect(feedWindow(for: cold) == ChatLines.FeedWindow(holdUnanchored: false, earliest: nil))
         let gen2Merged = ChatLines.mergeFeed(ChatLines(openWork: []).build(cold.blocks, live: nil), [todayCard], earliest: feedWindow(for: cold).earliest)
@@ -1068,7 +1131,7 @@ struct TurnTests {
         cold.replace(with: winner, hasMore: false, span: ItemSpan(history: "h4", from: nil, to: 201))
         for _ in 0..<50 where cold.isRebuilding { try await Task.sleep(for: .milliseconds(20)) }
         #expect(cold.blocksWindow == ChatStore.BlocksWindowSnapshot(
-            hasItems: true, earliestTimestamp: morningLate, hasMore: false, loadedOnce: true, anchored: true, partial: false
+            history: "h4", firstSequence: 200, hasItems: true, earliestTimestamp: morningLate, hasMore: false, loadedOnce: true, anchored: true, partial: false
         ))
         #expect(cold.rows.map(\.id) == ["200#0", "201#0"])
 

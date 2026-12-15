@@ -4,8 +4,10 @@
 #   ./scripts/deploy/deploy.sh <hub machine>   # only the hub
 #   ./scripts/deploy/deploy.sh <machine id>    # only one machine (node binary; the hub restarts its connection)
 #   ./scripts/deploy/deploy.sh web             # only the web client (web/, docs/web/web.md): no restart
-# The checkout must contain the remote's default branch (it fetches it first), else nothing is deployed;
-# PERSONA_DEPLOY_ANY_COMMIT=1 skips the check.
+# The checkout must have no uncommitted edits to tracked files and must contain the remote's default branch (fetched
+# first), else nothing is deployed; PERSONA_DEPLOY_ANY_COMMIT=1 skips those checkout checks. Each target's currently
+# installed personad commit must also be an ancestor of HEAD before any install runs; acknowledge intentional drops
+# with PERSONA_ALLOW_DROP_LIVE_COMMITS=<sha-prefix[,dirty:<target>,unknown:<target>]>.
 # Who may open the hub's admin UI (docs/operations/admin.md): --admin-access <loopback|lan|cidrs|any> [--admin-cidrs a,b] (or
 # PERSONA_ADMIN_ACCESS / PERSONA_ADMIN_CIDRS) sets it on the hub; without them a hub that never had one chosen asks on
 # a terminal, else keeps the default (lan) and says so.
@@ -54,6 +56,11 @@ set -- ${ARGS[@]+"${ARGS[@]}"}
 # master), validated and fetched as refs/heads/<name>; persona_default_branch / persona_fetch_default_branch in
 # default-branch.sh hold that logic and are shared with build orchestration.
 if [ -z "${PERSONA_DEPLOY_ANY_COMMIT:-}" ]; then
+  if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    echo "deploy: this checkout has uncommitted changes to tracked files." >&2
+    echo "  Commit them before deploying so the live binary maps cleanly to a Git revision; PERSONA_DEPLOY_ANY_COMMIT=1 deploys anyway." >&2
+    exit 2
+  fi
   DEFAULT_BRANCH=$(persona_default_branch)
   if ! persona_fetch_default_branch "$DEFAULT_BRANCH" 2>/dev/null; then
     echo "deploy: could not fetch origin/$DEFAULT_BRANCH to check this checkout is up to date; PERSONA_DEPLOY_ANY_COMMIT=1 deploys anyway" >&2
@@ -383,7 +390,7 @@ install_bin() {
     fi
     { cp "$bin" "$root/bin/personad.new"; } || return 1
     if [[ "$plat" == darwin-* && "$(uname -s)" == Darwin ]]; then
-      python3 internal/update/macsign.py binary "$root/bin/personad.new" "$root/bin/personad" "$root" personad ||
+      python3 internal/update/macsign.py binary "$root/bin/personad.new" "$root/bin/personad" "$root" personad --if-needed ||
         { rm -f "$root/bin/personad.new"; return 1; }
     fi
     if ! out=$(PERSONA_HOME="$root" "$root/bin/personad.new" version 2>&1); then
@@ -427,7 +434,7 @@ $command")
 install_program() {
   local id=$1 plat=$2 name=$3 bin guard= save_prev= out
   bin="bin/$name-$plat"
-  if [ "$name" != persona-manager ]; then
+  if [ "$name" != persona-manager ] && [ "$bin" != "${staged_mac_hub:-}" ]; then
     if declare -F prepare_build_output >/dev/null 2>&1; then
       prepare_build_output "$bin" || return 1
     fi
@@ -450,7 +457,7 @@ install_program() {
     target="$root/bin/$name"
     cp "$bin" "$target.new" && chmod 755 "$target.new" || return 1
     if [[ "$plat" == darwin-* && "$(uname -s)" == Darwin ]]; then
-      python3 internal/update/macsign.py binary "$target.new" "$target" "$root" "$name" ||
+      python3 internal/update/macsign.py binary "$target.new" "$target" "$root" "$name" --fallback "$root/bin/personad" --if-needed ||
         { rm -f "$target.new"; return 1; }
     fi
     if ! out=$(PERSONA_HOME="$root" "$target.new" version 2>&1); then
@@ -532,6 +539,140 @@ hub_admin_access() {
   fi
 }
 
+# On macOS, pre-build any Darwin split Hub and sign all staged Darwin artifacts in bin/
+# before touching a live machine or publishing bin/nodes/, so remote Mac deploys, local
+# persona-node updates, and Redeploy packages keep a stable certificate identity and
+# signing errors stop deployment in staging.
+staged_mac_hub=
+sign_staged_darwin_builds() {
+  [ "$(uname -s)" = Darwin ] && command -v codesign >/dev/null 2>&1 || return 0
+  local root f base prog installed
+  if is_here "$HUB"; then
+    root=$(state_root hub) || return 1
+  else
+    root=$(python3 ../scripts/persona_identity.py --service hub) || return 1
+    if [ -z "${PERSONA_LINK_SIGNING_IDENTITY:-}" ] && [ -z "${PERSONA_SIGNING_KEYCHAIN:-}" ] && [ ! -f "$root/node-signing.json" ]; then
+      return 0
+    fi
+  fi
+  if [[ " ${TARGETS[*]} " == *" $HUB "* ]]; then
+    local hp
+    hp=$(machine_platform "$HUB") || return $?
+    case "$hp" in
+      darwin-*)
+        staged_mac_hub="bin/persona-hub-$hp"
+        if declare -F prepare_build_output >/dev/null 2>&1; then
+          prepare_build_output "$staged_mac_hub" || return 1
+        fi
+        GOOS=darwin GOARCH=${hp#darwin-} CGO_ENABLED=0 go build -tags "$TAGS" -trimpath -ldflags "$LDFLAGS" -o "$staged_mac_hub" ./cmd/persona-hub || return 1
+        adhoc_identifiers "$staged_mac_hub"
+        ;;
+    esac
+  fi
+  for f in bin/*-darwin-amd64 bin/*-darwin-arm64; do
+    [ -f "$f" ] || continue
+    base=${f##*/}
+    prog=${base%-darwin-*}
+    case "$prog" in
+      personad | persona-node | persona-manager | persona-link | persona-hub) ;;
+      *) continue ;;
+    esac
+    installed="$root/bin/$prog"
+    if [ ! -f "$installed" ] && [ -f "$root/bin/nodes/$base" ]; then
+      installed="$root/bin/nodes/$base"
+    fi
+    python3 internal/update/macsign.py binary "$f" "$installed" "$root" "$prog" --fallback "$root/bin/personad" --if-needed || return 1
+  done
+}
+sign_staged_darwin_builds || exit 2
+
+# probe_live_target <machine id>: emit PERSONA_LIVE_* lines describing the currently installed personad binary without
+# mutating state or printing credentials. Falls back from `go version -m` to the loopback hub update API (hub only),
+# matching package-manifest.json commit, and `personad version` when `go` is absent on the target machine.
+probe_live_target() {
+  local id=$1 role=node host via vh quoted probe_cmd
+  [ "$id" = "$HUB" ] && role=hub
+  probe_cmd='bin="$PERSONA_HOME/bin/personad"
+if [ ! -e "$bin" ] && [ ! -L "$bin" ]; then
+  printf "PERSONA_LIVE_STATUS=absent\nPERSONA_LIVE_PROBE_OK=1\n"
+  exit 0
+fi
+printf "PERSONA_LIVE_STATUS=present\n"
+if command -v go >/dev/null 2>&1; then
+  go version -m "$bin" 2>/dev/null | awk "/^\tbuild\tvcs\.(revision|modified)=/ { print \"PERSONA_LIVE_GO_BUILD=\" \$2 }" || true
+fi
+ver=$("$bin" version 2>/dev/null | head -n 1 || true)
+[ -n "$ver" ] && printf "PERSONA_LIVE_BIN_VERSION=%s\n" "$ver"
+if [ -f "$PERSONA_HOME/bin/nodes/package-manifest.json" ] && command -v python3 >/dev/null 2>&1; then
+  PERSONA_HOME="$PERSONA_HOME" python3 -c "import json, os; d = json.load(open(os.path.join(os.environ[\"PERSONA_HOME\"], \"bin\", \"nodes\", \"package-manifest.json\"), encoding=\"utf-8\")); v = str(d.get(\"version\") or \"\").strip(); c = str(d.get(\"commit\") or \"\").strip(); print(\"PERSONA_LIVE_MANIFEST_VERSION=\" + v) if v else None; print(\"PERSONA_LIVE_MANIFEST_COMMIT=\" + c) if c else None" 2>/dev/null || true
+fi
+if [ "'"$role"'" = hub ] && [ -f "$PERSONA_HOME/hub.json" ] && command -v python3 >/dev/null 2>&1; then
+  PERSONA_HOME="$PERSONA_HOME" python3 -c "import json, os, urllib.parse, urllib.request
+cfg = json.load(open(os.path.join(os.environ[\"PERSONA_HOME\"], \"hub.json\"), encoding=\"utf-8\"))
+tok = cfg.get(\"token\") or cfg.get(\"auth_token\") or cfg.get(\"api_token\") or \"\"
+addr = str(cfg.get(\"listen\") or cfg.get(\"addr\") or \"127.0.0.1:18660\").strip()
+if addr.startswith(\":\"): addr = \"127.0.0.1\" + addr
+elif addr.startswith(\"0.0.0.0:\"): addr = \"127.0.0.1:\" + addr.split(\":\", 1)[1]
+u = urllib.parse.urlsplit(\"http://\" + addr) if \"://\" not in addr else None
+if tok and u and u.hostname in (\"127.0.0.1\", \"localhost\", \"::1\") and u.port:
+    req = urllib.request.Request(f\"http://{u.netloc}/api/v1/hub/update\", headers={\"Authorization\": f\"Bearer {tok}\"})
+    d = json.loads(urllib.request.urlopen(req, timeout=3).read().decode(\"utf-8\"))
+    hv = str(d.get(\"version\") or \"\").strip() if isinstance(d, dict) else \"\"
+    dev = d.get(\"development\") if isinstance(d, dict) else None
+    cur = str(dev.get(\"current_commit\") or \"\").strip() if isinstance(dev, dict) else \"\"
+    if hv: print(\"PERSONA_LIVE_HUB_API_VERSION=\" + hv)
+    if cur: print(\"PERSONA_LIVE_HUB_API_COMMIT=\" + cur)" 2>/dev/null || true
+fi
+printf "PERSONA_LIVE_PROBE_OK=1\n"'
+  if [ "$role" = hub ]; then
+    hub_state "$probe_cmd" hub
+  elif is_here "$id"; then
+    local prefix
+    prefix=$(state_prefix node) || return $?
+    bash -c "$prefix
+$probe_cmd"
+  else
+    host=$(field "$id" ssh); host=${host:-$id}
+    via=$(field "$id" via)
+    if [ -n "$via" ]; then
+      vh=$(field "$via" ssh); vh=${vh:-$via}
+      quoted=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$(state_prefix node)
+$probe_cmd")
+      ssh -o ConnectTimeout=10 "$vh" "ssh -o BatchMode=yes -o ConnectTimeout=15 $host $quoted"
+    else
+      remote_state "$host" "$probe_cmd" node
+    fi
+  fi
+}
+
+# Verify every target's currently installed binary before touching any host, preventing partial rollouts or silent
+# drops of unmerged commits. Sleeping non-hub nodes stay skipped for the rest of the run (no wake-up bypass).
+PREFLIGHT_UNREACHABLE_TARGETS=" "
+preflight_live_ancestors() {
+  local t probe_out failed=0
+  for t in "${TARGETS[@]}"; do
+    if [ "$t" != "$HUB" ] && [[ " $PERSONA_MACHINES " != *" $t "* ]]; then
+      echo "unknown machine $t (not in the config)" >&2
+      exit 2
+    fi
+    if ! probe_out=$(probe_live_target "$t" 2>/dev/null) || ! printf '%s\n' "$probe_out" | grep -qx 'PERSONA_LIVE_PROBE_OK=1'; then
+      if [ "$t" = "$HUB" ]; then
+        echo "deploy: $t: could not reach hub to inspect installed personad binary before deploying" >&2
+        failed=2
+      else
+        echo "$t: unreachable, skipped" >&2
+        PREFLIGHT_UNREACHABLE_TARGETS+="$t "
+      fi
+      continue
+    fi
+    if ! printf '%s\n' "$probe_out" | python3 ../scripts/deploy/check_live_ancestor.py --target "$t" --repo-dir .. --probe-stdin; then
+      failed=2
+    fi
+  done
+  [ "$failed" -eq 0 ] || return "$failed"
+}
+preflight_live_ancestors || exit 2
+
 for t in "${TARGETS[@]}"; do
   case "$t" in
     "$HUB")
@@ -574,6 +715,7 @@ for t in "${TARGETS[@]}"; do
       upload_web ;;
     *)
       [[ " $PERSONA_MACHINES " == *" $t "* ]] || { echo "unknown machine $t (not in the config)" >&2; exit 2; }
+      if [[ "$PREFLIGHT_UNREACHABLE_TARGETS" == *" $t "* ]]; then continue; fi
       # A machine that could not be asked is unreachable (asleep, no route), exactly as before: it is skipped and the
       # run still succeeds. A platform there is no build for is skipped by name and fails the run at the end (#3103).
       if plat=$(machine_platform "$t"); then

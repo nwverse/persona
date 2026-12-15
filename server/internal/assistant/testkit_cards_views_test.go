@@ -3,13 +3,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,6 +54,16 @@ func hasRelayFrom(s *Service, to, from, needle string) bool {
 	return false
 }
 
+// relayRouteDelivered reports whether an interaction's ask route has actually delivered its current rung to `to`.
+// That flag stays set after the relay queue head is retired, so it catches a fast delivery that has already left
+// the queue/Later/interaction scans hasRelayFrom reads (#27846).
+func relayRouteDelivered(s *Service, id, to string) bool {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	p := s.fleet.interactions[id]
+	return p != nil && p.route != nil && p.route.at() == to && p.route.delivered
+}
+
 func withTurn(t *testing.T, e *routeEnv, input proto.Item) {
 	t.Helper()
 	e.f.mu.Lock()
@@ -91,10 +101,10 @@ func selfPermission(id, session string) proto.Interaction {
 // Match the reported command's executable expansion without private paths or run IDs.
 const unattendedCommand = `timeout 30 journalctl --list-boots; timeout 30 journalctl --user -b -1; O=/opt/tools/orca; [ -x "$O" ] && timeout 30 "$O" automations runs --id example --json | grep status`
 
-// settleOriginsBackfill waits for what the session lists so far started: their SessionsChanged on the fleet's queue and
-// the conversation origins backfill that runs in the background from there. The backfill publishes when it ends, and
-// that publish drops any screen card whose session the list shows as not blocked (syncScreenInteractions). A card
-// raised before it ends, as on one busy CPU, was gone before it could be routed.
+// settleOriginsBackfill waits for what the session lists so far started: their SessionsChanged on the fleet's queue,
+// the conversation origins backfill that runs in the background from there, and every publication's follow-up, which
+// runs in the background too (#25290). A follow-up drops any screen card whose session the list shows as not blocked
+// (syncScreenInteractions); the backfill's, after a card raised on one busy CPU, dropped it before it was routed.
 func settleOriginsBackfill(t *testing.T, s *Service) {
 	t.Helper()
 	waitFleetOrder(t, s)
@@ -103,6 +113,7 @@ func settleOriginsBackfill(t *testing.T, s *Service) {
 		defer s.origins.mu.Unlock()
 		return !s.origins.running
 	})
+	waitFor(t, "the publications' follow-ups", func() bool { return s.fleet.followUps.Load() == 0 })
 }
 
 func unattendedPermissionEnv(t *testing.T, origin string) (*routeEnv, proto.Interaction) {
@@ -114,8 +125,7 @@ func unattendedPermissionEnv(t *testing.T, origin string) (*routeEnv, proto.Inte
 		{SessionID: "scheduled-run", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusWorking},
 	}
 	e.f.known["scheduled-run"] = true
-	e.sessions("server", convs...)
-	e.f.setSessions("server", convs...)
+	e.listed("server", convs...)
 	e.f.mu.Lock()
 	e.f.items = []proto.Item{{ID: "scheduled-input", Role: "user", Kind: proto.KindText, Text: "Inspect the daily report",
 		Source: &proto.MessageSource{Kind: proto.SourcePatrol}}}
@@ -192,6 +202,13 @@ func (st *infoCategoryMemStore) InfoCategories(_ context.Context, kind string, r
 	return out, nil
 }
 
+// The tagging's names (internal/assistant/infotag) as the root tests spell them, for files the move left as they were.
+var infoTaggedByModel, infoNoneTagged, infoTagTurnText, infoTagTurnTimeout = infotag.ByModel, infotag.NoneTagged, infotag.TurnText, infotag.TurnTagTimeout
+
+func (s *Service) tagConversation(ctx context.Context, sid string, cats []string, by, model string) error {
+	return infoTagOf(s).TagConversation(ctx, sid, cats, by, model)
+}
+
 // infoTagModel answers a tagging call as told, keeping what it was asked.
 type infoTagModel struct {
 	answer string
@@ -235,13 +252,11 @@ type memViewError struct {
 
 type memInlineViewStore struct {
 	*memStore
-	vmu                  sync.Mutex
-	blocks               map[string]map[string]db.AssistantViewBlockRow
-	viewErrs             map[[3]string]*memViewError
-	passMarks            map[[2]string]time.Time
-	failRegisterKey      string
-	registrationAttempts []string
-	errorWrites          int
+	vmu         sync.Mutex
+	blocks      map[string]map[string]db.AssistantViewBlockRow
+	viewErrs    map[[3]string]*memViewError
+	passMarks   map[[2]string]time.Time
+	errorWrites int
 }
 
 var (
@@ -252,11 +267,6 @@ var (
 func (m *memInlineViewStore) RegisterAssistantViewBlock(_ context.Context, row db.AssistantViewBlockRow) (bool, error) {
 	m.vmu.Lock()
 	defer m.vmu.Unlock()
-	m.registrationAttempts = append(m.registrationAttempts, row.Key)
-	if m.failRegisterKey != "" && row.Key == m.failRegisterKey {
-		m.failRegisterKey = ""
-		return false, errors.New("transient block store failure")
-	}
 	conv := m.blocks[row.Conversation]
 	if conv == nil {
 		conv = map[string]db.AssistantViewBlockRow{}

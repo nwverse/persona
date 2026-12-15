@@ -9,6 +9,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test"))
+import file_modes  # noqa: E402
+
 spec = importlib.util.spec_from_file_location("redact_transcript", Path(__file__).with_name("redact_transcript.py"))
 redact = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(redact)
@@ -99,6 +102,33 @@ class KeptAsIsTests(unittest.TestCase):
         for word in ["requirements", "wsplaceholder"]:
             with self.subTest(word=word):
                 self.assertNotIn(word, r.text(f"see {word} here"))
+
+    def test_longer_remapped_ips_and_ids_are_not_truncated_by_shorter_prefixes(self):
+        r = redact.Redactor()
+        ips = [f"10.0.0.{i}" for i in range(1, 105)]
+        redacted = r.text(" ".join(ips))
+        tokens = redacted.split()
+        self.assertEqual(tokens, [r.ids[ip] for ip in ips])
+        self.assertNotIn("0", r.kept.get("word", set()))
+
+        r2 = redact.Redactor()
+        r2.ids["msg_12345678"] = "msg_ABCDEFGH"
+        r2.ids["msg_1234567890"] = "msg_ABCDEFGHIJ"
+        self.assertEqual(r2.text("msg_12345678 msg_1234567890"), "msg_ABCDEFGH msg_ABCDEFGHIJ")
+
+    def test_later_fields_reuse_mappings_without_scanning_session_history(self):
+        class LookupOnly(dict):
+            def values(self):
+                raise AssertionError("scanned all previous replacements")
+
+        r = redact.Redactor()
+        stamp = "2026-03-01T10:00:01Z"
+        message = r.obj({"id": "msg_12345678", "timestamp": stamp})
+        address = r.text("192.0.2.99")
+        r.ids = LookupOnly(r.ids)
+        self.assertEqual(r.text("Read"), "Read")
+        self.assertEqual(r.text(f'<note at="{stamp}">msg_12345678 192.0.2.99 192.0.2.98</note>'),
+                         f'<note at="{message["timestamp"]}">{message["id"]} {address} 192.0.2.2</note>')
 
 
 class RangeTests(unittest.TestCase):
@@ -205,7 +235,7 @@ class OutputTests(unittest.TestCase):
                                  capture_output=True, text=True, timeout=10)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertTrue(link.is_symlink())
-            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            file_modes.assert_mode(self, target, 0o600)
             self.assertEqual(json.loads(target.read_text()), {"line": 1})
 
     def test_skips_non_record_lines_and_keeps_later_valid_entries(self):

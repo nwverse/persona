@@ -89,61 +89,11 @@
     if (!el || typeof el.closest !== "function") return false;
     return Boolean(el.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]'));
   }
-
-
-
   const STYLE_TEXT = `
     :host {
       all: initial;
-      --p-bg: #ffffff;
-      --p-surface-2: #f5f5f7;
-      --p-ink: #111827;
-      --p-ink-2: #52525b;
-      --p-line: rgba(17, 24, 39, 0.12);
-      --p-line-strong: rgba(17, 24, 39, 0.24);
-      --p-accent: #18181b;
-      --p-accent-ink: #ffffff;
-      --p-accent-hover: #27272a;
-      --p-quote-bar: #3b82f6;
-      --p-danger-bg: #fef2f2;
-      --p-danger-ink: #b91c1c;
-      --p-danger-line: rgba(185, 28, 28, 0.22);
-      --p-ok-bg: #18181b;
-      --p-ok-ink: #ffffff;
-      --p-ok-dot: #22c55e;
-      --p-shadow: 0 10px 30px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.08);
-      --p-shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.08);
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
-      font-size: 13px;
-      line-height: 1.45;
-      color: var(--p-ink);
-    }
-
-    @media (prefers-color-scheme: dark) {
-      :host {
-        --p-bg: #1c1c1e;
-        --p-surface-2: #2c2c2e;
-        --p-ink: #f4f4f5;
-        --p-ink-2: #a1a1aa;
-        --p-line: rgba(255, 255, 255, 0.13);
-        --p-line-strong: rgba(255, 255, 255, 0.28);
-        --p-accent: #f4f4f5;
-        --p-accent-ink: #111827;
-        --p-accent-hover: #e4e4e7;
-        --p-quote-bar: #60a5fa;
-        --p-danger-bg: rgba(239, 68, 68, 0.16);
-        --p-danger-ink: #fca5a5;
-        --p-danger-line: rgba(248, 113, 113, 0.34);
-        --p-ok-bg: #27272a;
-        --p-ok-ink: #f4f4f5;
-        --p-ok-dot: #4ade80;
-        --p-shadow: 0 14px 36px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.36);
-        --p-shadow-sm: 0 6px 18px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.3);
-      }
-    }
-
-    *, *::before, *::after {
-      box-sizing: border-box;
+      color: var(--ext-ink);
+      font: 13px/1.45 var(--ext-font);
     }
 
     .floating-btn {
@@ -154,24 +104,24 @@
       gap: 6px;
       height: 34px;
       padding: 0 12px 0 10px;
-      border-radius: 999px;
-      border: 1px solid var(--p-line);
-      background: var(--p-bg);
-      color: var(--p-ink);
-      font: 500 13px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      border-radius: var(--ext-radius-pill);
+      border: var(--ext-border);
+      background: var(--ext-surface);
+      color: var(--ext-ink);
+      font: 500 13px/1 var(--ext-font);
       white-space: nowrap;
       cursor: pointer;
-      box-shadow: var(--p-shadow-sm);
+      box-shadow: var(--ext-shadow-raised);
       transition: transform 0.12s ease, background 0.12s ease;
     }
 
     .floating-btn:hover {
-      background: var(--p-surface-2);
+      background: var(--ext-inset);
       transform: translateY(-1px);
     }
 
     .floating-btn:focus-visible {
-      outline: 2px solid var(--p-quote-bar);
+      outline: var(--ext-focus);
       outline-offset: 2px;
     }
 
@@ -183,11 +133,11 @@
       position: fixed;
       z-index: 2147483647;
       width: min(344px, calc(100vw - 24px));
-      border-radius: 14px;
-      border: 1px solid var(--p-line);
-      background: var(--p-bg);
-      color: var(--p-ink);
-      box-shadow: var(--p-shadow);
+      border-radius: var(--ext-radius-card);
+      border: var(--ext-border);
+      background: var(--ext-surface);
+      color: var(--ext-ink);
+      box-shadow: var(--ext-shadow-overlay);
       overflow: hidden;
     }
 
@@ -197,7 +147,7 @@
       justify-content: space-between;
       gap: 8px;
       padding: 10px 12px 8px;
-      border-bottom: 1px solid var(--p-line);
+      border-bottom: 1px solid var(--ext-line);
     }
 
     .brand {
@@ -206,7 +156,7 @@
       gap: 7px;
       font-weight: 600;
       font-size: 13px;
-      color: var(--p-ink);
+      color: var(--ext-ink);
       min-width: 0;
     }
 
@@ -217,30 +167,31 @@
       flex-shrink: 0;
     }
 
-    .site-disable-btn {
+    .pick-element-btn, .site-disable-btn, .close-btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      min-width: 26px;
-      height: 26px;
+      min-width: 28px;
+      height: 28px;
       padding: 0 6px;
       border: 0;
-      border-radius: 8px;
+      border-radius: var(--ext-radius-control);
       background: transparent;
-      color: var(--p-ink-2);
+      color: var(--ext-ink-2);
       cursor: pointer;
       font-size: 14px;
       line-height: 1;
+      flex-shrink: 0;
     }
 
     .pick-element-btn:hover {
-      background: var(--p-surface-2);
-      color: var(--p-accent, #2563eb);
+      background: var(--ext-inset);
+      color: var(--ext-action);
     }
 
     .site-disable-btn:hover:not(:disabled) {
-      background: var(--p-surface-2);
-      color: var(--p-danger-ink);
+      background: var(--ext-inset);
+      color: var(--ext-danger);
     }
 
     .site-disable-btn:disabled {
@@ -249,24 +200,12 @@
     }
 
     .close-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 26px;
-      height: 26px;
-      border: 0;
-      border-radius: 8px;
-      background: transparent;
-      color: var(--p-ink-2);
-      cursor: pointer;
       font-size: 16px;
-      line-height: 1;
-      flex-shrink: 0;
     }
 
     .close-btn:hover {
-      background: var(--p-surface-2);
-      color: var(--p-ink);
+      background: var(--ext-inset);
+      color: var(--ext-ink);
     }
 
     .popover-body {
@@ -278,9 +217,9 @@
 
     .quote-box {
       padding: 8px 10px;
-      border-radius: 10px;
-      background: var(--p-surface-2);
-      border-left: 3px solid var(--p-quote-bar);
+      border-radius: var(--ext-radius-control);
+      background: var(--ext-inset);
+      border-inline-start: 3px solid var(--ext-accent);
       display: flex;
       flex-direction: column;
       gap: 3px;
@@ -289,7 +228,7 @@
     .quote-title {
       font-size: 11px;
       font-weight: 600;
-      color: var(--p-ink-2);
+      color: var(--ext-ink-2);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -297,7 +236,7 @@
 
     .quote-text {
       font-size: 12.5px;
-      color: var(--p-ink);
+      color: var(--ext-ink);
       display: -webkit-box;
       -webkit-line-clamp: 3;
       -webkit-box-orient: vertical;
@@ -311,36 +250,34 @@
       max-height: 160px;
       resize: vertical;
       padding: 9px 10px;
-      border-radius: 10px;
-      border: 1px solid var(--p-line);
-      background: var(--p-bg);
-      color: var(--p-ink);
-      font: 400 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      border-radius: var(--ext-radius-control);
+      border: var(--ext-border);
+      background: var(--ext-field);
+      color: var(--ext-ink);
+      font: 400 13px/1.45 var(--ext-font);
       outline: none;
     }
 
     .comment-input:focus {
-      border-color: var(--p-line-strong);
-      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22);
+      outline: var(--ext-focus);
+      outline-offset: 1px;
     }
 
     .comment-input::placeholder {
-      color: var(--p-ink-2);
+      color: var(--ext-ink-2);
     }
 
     .error-box {
       padding: 8px 10px;
-      border-radius: 9px;
-      background: var(--p-danger-bg);
-      border: 1px solid var(--p-danger-line);
-      color: var(--p-danger-ink);
+      border-radius: var(--ext-radius-control);
+      background: var(--ext-danger-tint);
+      border: 1px solid var(--ext-danger-line);
+      color: var(--ext-danger);
       font-size: 12px;
       line-height: 1.4;
       word-break: break-word;
     }
 
-    .send-destination { margin: 8px 0; }
-    .send-destination select { max-width: 100%; color: inherit; font: inherit; }
     .popover-footer { flex-wrap: wrap;
       display: flex;
       align-items: center;
@@ -350,7 +287,7 @@
 
     .shortcut-hint {
       font-size: 11px;
-      color: var(--p-ink-2);
+      color: var(--ext-ink-2);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -366,8 +303,8 @@
     .btn {
       height: 30px;
       padding: 0 12px;
-      border-radius: 8px;
-      font: 500 12.5px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      border-radius: var(--ext-radius-control);
+      font: 500 12.5px/1 var(--ext-font);
       white-space: nowrap;
       cursor: pointer;
       border: 1px solid transparent;
@@ -381,21 +318,21 @@
 
     .btn-secondary {
       background: transparent;
-      border-color: var(--p-line);
-      color: var(--p-ink);
+      border-color: var(--ext-line);
+      color: var(--ext-ink);
     }
 
     .btn-secondary:hover:not(:disabled) {
-      background: var(--p-surface-2);
+      background: var(--ext-inset);
     }
 
     .btn-primary {
-      background: var(--p-accent);
-      color: var(--p-accent-ink);
+      background: var(--ext-action);
+      color: var(--ext-action-text);
     }
 
     .btn-primary:hover:not(:disabled) {
-      background: var(--p-accent-hover);
+      background: var(--ext-action-hover);
     }
 
     .toast {
@@ -407,11 +344,12 @@
       align-items: center;
       gap: 8px;
       padding: 9px 14px;
-      border-radius: 999px;
-      background: var(--p-ok-bg);
-      color: var(--p-ok-ink);
-      font: 500 13px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
-      box-shadow: var(--p-shadow-sm);
+      border-radius: var(--ext-radius-pill);
+      border: var(--ext-border);
+      background: var(--ext-surface);
+      color: var(--ext-ink);
+      font: 500 13px/1 var(--ext-font);
+      box-shadow: var(--ext-shadow-raised);
       white-space: nowrap;
     }
 
@@ -419,8 +357,13 @@
       width: 8px;
       height: 8px;
       border-radius: 50%;
-      background: var(--p-ok-dot);
+      background: var(--ext-green);
       flex-shrink: 0;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .floating-btn, .btn { transition: none; }
+      .floating-btn:hover { transform: none; }
     }
 
     .mark {
@@ -432,9 +375,10 @@
 
   const MARK_SVG = `<svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor" opacity="0.12"/><path d="M8.5 16.5V7.5h4.3c2.1 0 3.5 1.2 3.5 3.1 0 1.9-1.4 3.1-3.5 3.1h-2.3v2.8H8.5Zm2-4.6h2.1c1 0 1.7-.5 1.7-1.3s-.7-1.3-1.7-1.3h-2.1v2.6Z" fill="currentColor"/></svg>`;
 
-  let showSelectionButton = true;
-  let annotateEnabled = true;
-  let inPageHotkeys = true;
+  let showSelectionButton = false;
+  let annotateEnabled = false;
+  let inPageHotkeys = false;
+  let contextMenusEnabled = false;
   let settingsReady = false;
   let urlRulesMode = "blacklist";
   let urlRulesText = "";
@@ -472,9 +416,7 @@
     hostEl.id = HOST_ID;
     shadow = hostEl.attachShadow({ mode: "open" });
 
-    const style = document.createElement("style");
-    style.textContent = STYLE_TEXT;
-    shadow.appendChild(style);
+    globalThis.PersonaExtensionTheme.apply(shadow, STYLE_TEXT + globalThis.PersonaDestinationPicker.css);
 
     floatingBtn = document.createElement("button");
     floatingBtn.type = "button";
@@ -488,7 +430,7 @@
       e.stopPropagation();
     });
     floatingBtn.addEventListener("click", (e) => {
-      if (!e.isTrusted) return;
+      if (!e.isTrusted || !showSelectionButton || !urlAllowedOnPage()) return;
       e.preventDefault();
       e.stopPropagation();
       openPopover({
@@ -510,7 +452,7 @@
       <div class="popover-header">
         <div class="brand">${MARK_SVG}<span class="popover-title-text"></span></div>
         <div class="header-actions">
-          <button type="button" class="pick-element-btn" title="" aria-label="">⌖</button>
+          <button type="button" class="pick-element-btn persona-crosshair" title="" aria-label=""></button>
           <button type="button" class="site-disable-btn" title="" aria-label="">⊘</button>
           <button type="button" class="close-btn" aria-label="">×</button>
         </div>
@@ -541,6 +483,7 @@
     disableSiteBtn.setAttribute("aria-label", msg("popoverDisableSite"));
     disableSiteBtn.title = msg("popoverDisableSite");
     const pickElementBtn = popoverEl.querySelector(".pick-element-btn");
+    pickElementBtn.hidden = !annotationAllowedOnPage();
     pickElementBtn.setAttribute("aria-label", msg("popoverPickElement", "Pick an element"));
     pickElementBtn.title = msg("popoverPickElement", "Pick an element");
     quoteTitleEl = popoverEl.querySelector(".quote-title");
@@ -575,6 +518,7 @@
       void disableCurrentSite(disableSiteBtn);
     });
     popoverEl.querySelector(".pick-element-btn").addEventListener("click", (e) => {
+      if (!e.isTrusted || !annotationAllowedOnPage()) return;
       e.preventDefault();
       e.stopPropagation();
       closePopover();
@@ -743,7 +687,7 @@
     sendBtn.textContent = msg("popoverSending");
     cancelBtn.disabled = true;
     addDraftBtn.disabled = true;
-    targetControl.list.disabled = true;
+    targetControl.setDisabled(true);
     commentInput.disabled = true;
     const response = await sender.send(() => ({ selection: currentSelection, comment: commentInput.value,
       title: currentPageTitle, url: currentPageUrl }), drafts.destination());
@@ -759,7 +703,9 @@
     sendBtn.disabled = false;
     sendBtn.textContent = msg("popoverRetry");
     cancelBtn.disabled = false;
-    addDraftBtn.disabled = targetControl.list.disabled = commentInput.disabled = sender.locked();
+    const locked = sender.locked();
+    targetControl.setDisabled(locked);
+    addDraftBtn.disabled = commentInput.disabled = locked;
     if (!sender.locked()) commentInput.focus();
   }
 
@@ -788,8 +734,7 @@
   function urlAllowedOnPage(pageUrl = location.href) {
     const rules = globalThis.PersonaUrlRules;
     if (!rules || typeof rules.resolveSelectionGate !== "function") {
-      // No rules engine (packaging problem): never fail open before settings are known.
-      return settingsReady;
+      return false;
     }
     const signals = detectPersonaPageSignals();
     return rules.resolveSelectionGate({
@@ -804,6 +749,7 @@
   }
 
   function scheduleSelectionCheck() {
+    if (!showSelectionButton || !settingsReady) return;
     clearTimeout(selectionTimer);
     selectionTimer = setTimeout(() => {
       if (!showSelectionButton || !urlAllowedOnPage()) {
@@ -854,52 +800,33 @@
     hideFloatingButton();
   }, { passive: true });
 
-  // annotation-mode.js dispatches this after a successful send through background.
-  window.addEventListener("persona:annotation-sent", () => {
-    showToast(msg("popoverSentToast"));
-  });
+  // Only the isolated extension scripts can announce a successful send.
+  globalThis.__personaAnnotationSent = () => showToast(msg("popoverSentToast"));
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message.type !== "string") return false;
 
-    if (message.type === "persona.enabledChanged") {
-      if (typeof message.enabled === "boolean") {
-        showSelectionButton = message.enabled;
-        settingsReady = true;
-        if (!showSelectionButton || !urlAllowedOnPage()) hideFloatingButton();
-      }
-      sendResponse({ ok: true });
+    if (message.type === "persona.startAnnotation" || message.type === "persona.startAnnotationFromPopup") {
+      const shortcutOff = message.type === "persona.startAnnotation" && !inPageHotkeys;
+      sendResponse(shortcutOff ? { ok: false, reason: "disabled" } : startAnnotationFromPage());
       return false;
     }
 
-    if (message.type === "persona.startAnnotation") {
-      // The picker has its own switch and obeys URL rules: a blacklisted site
-      // (including the hub origin/markers) starts nothing. It is independent of
-      // the text-selection floating-button switch.
-      const gate = annotationGateState();
-      if (!gate.allowed) {
-        sendResponse({ ok: false, blocked: true, reason: gate.reason, annotateEnabled });
-        return false;
-      }
-      if (typeof globalThis.__personaStartAnnotation === "function") {
-        globalThis.__personaStartAnnotation();
-        sendResponse({ ok: true });
-      } else {
-        sendResponse({ ok: false, reason: "unavailable" });
-      }
+    // The popup can request a single comment without enabling automatic page tools.
+    const fromMenu = message.type === "persona.openPopover";
+    if (!fromMenu && message.type !== "persona.commentSelection") return false;
+    if (fromMenu && !contextMenusEnabled) {
+      sendResponse({ ok: false, reason: "disabled" });
       return false;
     }
-
-    if (message.type === "persona.startAnnotationFromPopup") {
-      sendResponse(requestStartAnnotation());
+    if (!urlAllowedOnPage()) {
+      sendResponse({ ok: false, reason: settingsReady ? "url-blocked" : "unavailable" });
       return false;
     }
-
-    if (message.type !== "persona.openPopover") return false;
     const snap = getActiveSelectionSnapshot();
-    const text = (message.selectionText && String(message.selectionText).trim()) || snap?.text || "";
+    const text = (fromMenu && message.selectionText?.trim()) || snap?.text;
     if (!text) {
-      sendResponse({ ok: false });
+      sendResponse({ ok: false, reason: "no-selection" });
       return false;
     }
     openPopover({
@@ -913,38 +840,10 @@
     return false;
   });
 
-  function applySettings(res) {
-    if (!res || typeof res !== "object") return;
-    if (typeof res.showSelectionButton === "boolean") {
-      showSelectionButton = res.showSelectionButton;
-    }
-    if (typeof res.annotateEnabled === "boolean") {
-      annotateEnabled = res.annotateEnabled;
-    }
-    if (typeof res.inPageHotkeys === "boolean") {
-      inPageHotkeys = res.inPageHotkeys;
-    }
-    if (res.urlRulesMode === "blacklist" || res.urlRulesMode === "whitelist") {
-      urlRulesMode = res.urlRulesMode;
-    }
-    if (typeof res.urlRules === "string") {
-      urlRulesText = res.urlRules;
-    }
-    if (typeof res.hubUrl === "string") {
-      connectedHubUrl = res.hubUrl;
-    }
-  }
-
-  // Shared gate for every annotation entry point (command, popup button, popover button).
-  // The picker is gated only by its own switch and URL rules — NOT by the
-  // text-selection floating-button switch (a genuinely separate control).
+  // The picker is independent of the text-selection button.
   function annotationGateState() {
-    const gate = globalThis.PersonaAnnotationLogic?.annotationGate;
-    const urlAllowed = urlAllowedOnPage();
-    if (typeof gate === "function") return gate({ annotateEnabled, urlAllowed });
-    if (annotateEnabled === false) return { allowed: false, reason: "disabled" };
-    if (!urlAllowed) return { allowed: false, reason: "url-blocked" };
-    return { allowed: true, reason: null };
+    const urlAllowed = annotateEnabled && urlAllowedOnPage();
+    return globalThis.PersonaAnnotationLogic.annotationGate({ annotateEnabled, urlAllowed });
   }
 
   function annotationAllowedOnPage() {
@@ -954,25 +853,12 @@
   // Structured result so the popup can show an actionable error instead of
   // closing and leaving the user with nothing (notably a stale content script
   // after the extension was reloaded, where sendMessage hits lastError).
-  function requestStartAnnotation() {
-    const gate = annotationGateState();
-    if (!gate.allowed) {
-      showToast(gate.reason === "url-blocked"
-        ? msg("annotationBlockedSiteToast", "Persona is turned off for this site")
-        : msg("annotationDisabledToast", "Element picker is turned off — enable it in the Persona popup"));
-      return { ok: false, blocked: true, reason: gate.reason };
-    }
-    if (typeof globalThis.__personaStartAnnotation === "function") {
-      globalThis.__personaStartAnnotation();
-      return { ok: true };
-    }
-    // Content script present but the annotator failed to install (packaging error).
-    showToast(msg("annotationUnavailableToast", "Could not start the element picker — reload this page and try again"));
-    return { ok: false, reason: "unavailable" };
-  }
-
   function startAnnotationFromPage() {
-    return requestStartAnnotation().ok;
+    if (!settingsReady) return { ok: false, reason: "unavailable" };
+    const gate = annotationGateState();
+    if (!gate.allowed) return { ok: false, blocked: true, reason: gate.reason };
+    if (!globalThis.__personaStartAnnotation?.()) return { ok: false, reason: "unavailable" };
+    return { ok: true };
   }
 
   // Effective chords for the in-page fallback: the real chrome.commands binding
@@ -1000,112 +886,58 @@
   // In-page chord fallback: chrome.commands may be unbound or undelivered in some
   // Chromium shells (Dia). background de-duplicates the toggle if both paths fire;
   // startAnnotation's `active` guard makes annotation idempotent.
-  function onInPageHotkey(e) {
-    if (!inPageHotkeys) return;
-    const action = globalThis.PersonaHotkeys?.resolveHotkeyAction?.(e, {
-      enabled: true,
+  async function onInPageHotkey(e) {
+    if (!e.isTrusted || !inPageHotkeys || !settingsReady) return;
+    const action = globalThis.PersonaHotkeys.resolveHotkeyAction(e, {
       bindings: hotkeyBindings || undefined,
     });
-    if (!action) return;
+    if (!action || !urlAllowedOnPage() || (action === "annotate" && !annotateEnabled)) return;
     e.preventDefault();
     e.stopPropagation();
     if (action === "annotate") {
       startAnnotationFromPage();
-    } else if (action === "toggle") {
-      // Flip the same stored flag the popup switch and chrome.commands use.
+    } else {
+      // All tabs follow the same storage change, including this one.
       try {
-        chrome.runtime.sendMessage({ type: "persona.toggleEnabled" }, (res) => {
-          if (chrome.runtime.lastError || !res?.ok) return;
-          showSelectionButton = Boolean(res.enabled);
-          if (!showSelectionButton) hideFloatingButton();
-        });
-      } catch { /* context unavailable */ }
+        await chrome.runtime.sendMessage({ type: "persona.toggleEnabled" });
+      } catch { /* The extension was reloaded while this tab stayed open. */ }
     }
   }
 
-  // The first settings read is the gate that stops the button flashing under an
-  // implicit empty-blacklist default. Mark ready exactly once we have either the
-  // background reply or a direct storage read; a totally unavailable extension
-  // context falls back to safe defaults rather than hiding forever.
-  function markSettingsReady() {
-    settingsReady = true;
-    if (!showSelectionButton || !urlAllowedOnPage()) hideFloatingButton();
-  }
-
-  function readSettingsFromStorage() {
-    try {
-      chrome.storage?.local?.get?.(
-        ["persona.showSelectionButton", "persona.annotateEnabled", "persona.inPageHotkeys", "persona.urlRulesMode", "persona.urlRulesList", "persona.hubUrl"],
-        (raw) => {
-          if (chrome.runtime?.lastError) {
-            markSettingsReady();
-            return;
-          }
-          applySettings({
-            showSelectionButton: raw?.["persona.showSelectionButton"],
-            annotateEnabled: raw?.["persona.annotateEnabled"],
-            inPageHotkeys: raw?.["persona.inPageHotkeys"],
-            urlRulesMode: raw?.["persona.urlRulesMode"],
-            urlRules: raw?.["persona.urlRulesList"],
-            hubUrl: raw?.["persona.hubUrl"],
-          });
-          markSettingsReady();
-        },
-      );
-    } catch {
-      markSettingsReady();
-    }
-  }
-
-  // Page-level chord fallback (works even when the shell never binds commands).
-  // Capture phase so it runs before page handlers; resolveHotkeyAction ignores
-  // editable targets and the annotation overlay handles its own keys separately.
-  document.addEventListener("keydown", onInPageHotkey, true);
-  refreshCommandBindings();
-
-  try {
+  // The worker projects storage.js preferences without credentials. A newer
+  // change must win even if the initial request is still in flight.
+  let settingsVersion = 0;
+  function refreshSettings() {
+    const version = ++settingsVersion;
+    settingsReady = false;
     chrome.runtime.sendMessage({ type: "persona.getSettings" }, (res) => {
-      if (chrome.runtime.lastError || !res) {
-        readSettingsFromStorage();
-        return;
-      }
-      applySettings(res);
-      markSettingsReady();
-    });
-    chrome.storage?.onChanged?.addListener((changes, areaName) => {
-      if (areaName !== "local") return;
-      if (changes["persona.showSelectionButton"]) {
-        showSelectionButton = changes["persona.showSelectionButton"].newValue !== false;
-        if (!showSelectionButton) hideFloatingButton();
-      }
-      if (changes["persona.annotateEnabled"]) {
-        annotateEnabled = changes["persona.annotateEnabled"].newValue !== false;
-        if (!annotateEnabled && typeof globalThis.__personaStopAnnotation === "function") {
-          globalThis.__personaStopAnnotation();
-        }
-      }
-      if (changes["persona.inPageHotkeys"]) {
-        inPageHotkeys = changes["persona.inPageHotkeys"].newValue !== false;
-      }
-      if (changes["persona.urlRulesMode"]) {
-        urlRulesMode = changes["persona.urlRulesMode"].newValue === "whitelist" ? "whitelist" : "blacklist";
-        if (settingsReady && !urlAllowedOnPage()) hideFloatingButton();
-      }
-      if (changes["persona.urlRulesList"]) {
-        urlRulesText = typeof changes["persona.urlRulesList"].newValue === "string"
-          ? changes["persona.urlRulesList"].newValue
-          : "";
-        if (settingsReady && !urlAllowedOnPage()) hideFloatingButton();
-      }
-      if (changes["persona.hubUrl"]) {
-        connectedHubUrl = typeof changes["persona.hubUrl"].newValue === "string"
-          ? changes["persona.hubUrl"].newValue
-          : "";
-        if (settingsReady && !urlAllowedOnPage()) hideFloatingButton();
+      if (version !== settingsVersion) return;
+      // A cached worker from before the menu preference reports true even
+      // for unset options. Only trust a reply with the new preference.
+      settingsReady = !chrome.runtime.lastError && typeof res?.contextMenusEnabled === "boolean";
+      showSelectionButton = settingsReady && res.showSelectionButton;
+      annotateEnabled = settingsReady && res.annotateEnabled;
+      contextMenusEnabled = settingsReady && res.contextMenusEnabled;
+      inPageHotkeys = settingsReady && res.inPageHotkeys;
+      urlRulesMode = res?.urlRulesMode;
+      urlRulesText = res?.urlRules;
+      connectedHubUrl = res?.hubUrl;
+
+      if (!showSelectionButton || !urlAllowedOnPage()) hideFloatingButton();
+      const allowPicker = annotationAllowedOnPage();
+      if (popoverEl) popoverEl.querySelector(".pick-element-btn").hidden = !allowPicker;
+      if (!allowPicker) globalThis.__personaStopAnnotation?.();
+      if (inPageHotkeys) {
+        refreshCommandBindings();
+        document.addEventListener("keydown", onInPageHotkey, true);
+      } else {
+        document.removeEventListener("keydown", onInPageHotkey, true);
       }
     });
-  } catch {
-    // Extension APIs unavailable (restricted context): safe defaults, no stored rules.
-    settingsReady = true;
   }
+
+  chrome.storage.onChanged.addListener((_changes, area) => {
+    if (area === "local") refreshSettings();
+  });
+  refreshSettings();
 })();

@@ -13,8 +13,14 @@ import {
   shouldDefaultCollapseComposer,
   useComposerSurfaceMode,
 } from "../../lib/composer-collapse";
+import { storedValue } from "../../lib/compatibility";
+import { useComposerFiles } from "../../lib/composer-files";
+import { hasImageDraft } from "../../lib/composer-images-index";
+import { useComposerImages, useComposerPreparingImages } from "../../lib/composer-images";
+import { useComposerPasted } from "../../lib/composer-pasted";
 import { COMPOSER_INPUT } from "../../lib/dock-focus";
 import { onDraftEvent, useLeftDraft, useQuotes } from "../../lib/drafts";
+import { draftText } from "../../lib/inline-mentions";
 import { useContexts } from "../../lib/links";
 import { NARROW, useMedia } from "../../lib/viewport";
 import { Icon } from "../../ui/icons";
@@ -35,6 +41,13 @@ export interface CollapsibleComposerProps {
   idleTimeoutMs?: number;
   top?: ReactNode;
   hideTopWhenCollapsed?: boolean;
+  /**
+   * Compact active-model summary (#26163), rendered only inside the collapsed capsule (SidePanel / split / narrow).
+   * The expanded composer keeps its full ModelPill, so the model is never shown twice. Omit for surfaces that do not
+   * have a resolved model; the summary itself returns null when the model is unknown.
+   */
+  modelSummary?: ReactNode;
+  collapsedAction?: ReactNode;
   children: (ctx: { collapsed: boolean; autoFocus: boolean; top: ReactNode }) => ReactNode;
 }
 
@@ -48,6 +61,8 @@ export function CollapsibleComposer({
   idleTimeoutMs = COMPOSER_IDLE_AUTO_COLLAPSE_MS,
   top,
   hideTopWhenCollapsed,
+  modelSummary,
+  collapsedAction,
   children,
 }: CollapsibleComposerProps) {
   const surfaceMode = useComposerSurfaceMode();
@@ -56,8 +71,14 @@ export function CollapsibleComposer({
   const leftDraft = useLeftDraft(draftKey);
   const liveQuotes = useQuotes(draftKey);
   const liveContexts = useContexts(draftKey);
-  const hasDraftText = leftDraft.text.trim().length > 0;
-  const hasQuotes = leftDraft.quoted || liveQuotes.list.length > 0 || liveContexts.length > 0;
+  const liveImages = useComposerImages(draftKey);
+  const livePreparing = useComposerPreparingImages(draftKey);
+  const liveFiles = useComposerFiles(draftKey);
+  const livePasted = useComposerPasted(draftKey);
+  const storedDraftText = draftText(storedValue(`draft:${draftKey}`) ?? "").trim();
+  const hasDraftText = leftDraft.text.trim().length > 0 || storedDraftText.length > 0;
+  const hasStagedDraft = liveImages.length > 0 || livePreparing.length > 0 || liveFiles.length > 0 || livePasted.length > 0 || hasImageDraft(draftKey);
+  const hasQuotes = leftDraft.quoted || liveQuotes.list.length > 0 || liveContexts.length > 0 || hasStagedDraft;
   const hasDraftContent = hasDraftText || hasQuotes;
 
   const computeDefaultCollapsed = useCallback(
@@ -88,6 +109,8 @@ export function CollapsibleComposer({
   const prevCompactRef = useRef(collapsible);
   const prevEmptyRef = useRef(isEmptyWelcome);
   const userInteractedRef = useRef(false);
+  const manualCollapsedRef = useRef(false);
+  const prevHasDraftRef = useRef(hasDraftContent);
 
   const focusInnerInput = useCallback(() => {
     const focusNow = () => {
@@ -110,6 +133,7 @@ export function CollapsibleComposer({
   const expand = useCallback(
     (shouldFocus = true) => {
       userInteractedRef.current = true;
+      manualCollapsedRef.current = false;
       setCollapsed(false);
       if (shouldFocus) focusInnerInput();
     },
@@ -135,6 +159,7 @@ export function CollapsibleComposer({
 
     if (keyChanged) {
       userInteractedRef.current = false;
+      manualCollapsedRef.current = false;
       setCollapsed(computeDefaultCollapsed());
     } else if (enteredCompact || (transcriptLoaded && compactNow && !userInteractedRef.current)) {
       const dom = probeComposerDomGuard(editorRef.current);
@@ -157,7 +182,10 @@ export function CollapsibleComposer({
 
   // Any draft, quote, edit-last, or immediate-input requirement expands the composer immediately.
   useEffect(() => {
-    if (collapsed && (hasDraftContent || needsImmediateInput || loadingDraft)) {
+    const gainedDraft = !prevHasDraftRef.current && hasDraftContent;
+    prevHasDraftRef.current = hasDraftContent;
+    if (gainedDraft) manualCollapsedRef.current = false;
+    if (collapsed && ((!manualCollapsedRef.current && hasDraftContent) || needsImmediateInput || loadingDraft)) {
       setCollapsed(false);
     }
   }, [collapsed, hasDraftContent, loadingDraft, needsImmediateInput]);
@@ -313,6 +341,7 @@ export function CollapsibleComposer({
             data-composer-collapse-btn
             onClick={() => {
               userInteractedRef.current = true;
+              manualCollapsedRef.current = true;
               setCollapsed(true);
             }}
             aria-label={t("chat-composer.collapse_composer")}
@@ -326,18 +355,20 @@ export function CollapsibleComposer({
       )}
       {collapsible && topSlot}
       {effectiveCollapsed && (
-        <div className="mx-auto w-full max-w-3xl py-1">
+        <div className="mx-auto flex w-full max-w-3xl items-center gap-2 py-1">
           <button
             type="button"
             data-composer-collapsed-bar
             disabled={disabled}
             onClick={() => expand(true)}
-            className="flex h-9 w-full items-center gap-2 rounded-card border border-line bg-surface px-3 text-left text-xs text-ink-3 shadow-hairline transition-colors hover:border-line-2 hover:bg-hover hover:text-ink disabled:opacity-60"
+            className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-card border border-line bg-surface px-3 text-left text-xs text-ink-3 shadow-hairline transition-colors hover:border-line-2 hover:bg-hover hover:text-ink disabled:opacity-60"
           >
             <Icon name="edit" size={13} className="shrink-0 text-ink-3" />
             <span className="min-w-0 flex-1 truncate">{placeholder?.trim() || t("chat-composer.expand_composer")}</span>
+            {modelSummary}
             <Icon name="chevronUp" size={13} className="shrink-0 text-ink-3" />
           </button>
+          {collapsedAction}
         </div>
       )}
 

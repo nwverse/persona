@@ -13,20 +13,10 @@ import { Icon } from "../../ui/icons";
 import { MOVE_MS } from "../../ui/motion";
 import { useEscapeClose } from "../../ui/overlay";
 
-// ── the marks (cindy's lucide Circle, CircleCheck and loader arc, in the 24-unit stroke grammar of ui/icons.tsx) ──
+// ── the marks (cindy's Circle, CircleCheck and loader arc: the icon library's circle, circle-check, loader-circle) ──
 
-const RING = { cx: 12, cy: 12, r: 10 };
-/** The marks' size and stroke (cindy's 18 at 1.5). */
+/** The marks' size (cindy's 18); the stroke is the library's for that size. */
 const MARK = 18;
-const MARK_STROKE = 1.5;
-
-function Svg({ className, children }: { className?: string; children: React.ReactNode }) {
-  return (
-    <svg width={MARK} height={MARK} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={MARK_STROKE} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false" className={cx("shrink-0", className)}>
-      {children}
-    </svg>
-  );
-}
 
 /** One turn of the arc, while the turn runs (cindy's spinner cycle). */
 const ARC_TURN_MS = 1000;
@@ -38,21 +28,14 @@ const ARC_TURN_MS = 1000;
 function ActiveMark({ live }: { live?: boolean }) {
   return (
     <span className="inline-flex shrink-0 items-center justify-center text-ink" data-plan-arc={live ? "turning" : "still"} style={live ? spinStyle(ARC_TURN_MS) : undefined}>
-      <Svg>
-        <path d="M22 12a10 10 0 1 1-6.91-9.51" />
-      </Svg>
+      <Icon name="loader-circle" size={MARK} className="shrink-0" />
     </span>
   );
 }
 
 function TodoMark({ status, live }: { status: Todo["status"]; live?: boolean }) {
   if (status === "in_progress") return <ActiveMark live={live} />;
-  return (
-    <Svg className={status === "completed" ? "text-tool-ink" : "text-ink"}>
-      <circle {...RING} />
-      {status === "completed" && <path d="m9 12 2 2 4-4" />}
-    </Svg>
-  );
+  return <Icon name={status === "completed" ? "circle-check" : "circle"} size={MARK} className={cx("shrink-0", status === "completed" ? "text-tool-ink" : "text-ink")} />;
 }
 
 /** A step's words: done ones dimmed, the one in progress weighted (`active`: medium in the card, semibold in the
@@ -93,11 +76,12 @@ function ProgressRing({ progress }: { progress: number }) {
  *  and closes the whole list in place (`Collapse`, its chevron turning, as every fold in the chat). It starts open, and
  *  is not remembered; closed, a 2 px bar under the head says how far along it is. Like every tool call it sits inside
  *  its exchange's work summary (super rule 2; cindy draws it in the open, #5162). */
-export function PlanCard({ id, todos, live }: { id?: string; todos: Todo[]; live?: boolean }) {
+export function PlanCard({ id, todos, done: hubDone, total: hubTotal, live }: { id?: string; todos: Todo[]; done?: number; total?: number; live?: boolean }) {
   const [open, setOpen] = useState(true);
   if (!todos.length) return null;
-  const done = todos.filter((todo) => todo.status === "completed").length;
-  const total = todos.length;
+  // the hub's counts where it sent them (work-groups.ts PlanList); a TodoWrite's own list from an older hub counts its items
+  const done = hubDone ?? todos.filter((todo) => todo.status === "completed").length;
+  const total = hubTotal ?? todos.length;
   // cindy's card names the step in progress, else the last one (the pill counts the next pending one instead)
   const head = todos.find((todo) => todo.status === "in_progress")?.content ?? todos[total - 1].content;
   return (
@@ -204,7 +188,7 @@ function useFlyoutPlace(shown: boolean, pill: RefObject<HTMLElement | null>): Pl
  *  Hovering opens the whole list in a flyout above it and leaving closes it; a click pins it open, and a second click, a
  *  click outside or Esc closes it. The flyout's ✕ (Close Plan, `onClose`) hides the pill for this plan; the agent's plan
  *  itself is untouched. `live`: the turn runs, so the step in progress turns. */
-export function PlanPill({ todos, live, onClose }: { todos: Todo[]; live?: boolean; onClose?: () => void }) {
+export function PlanPill({ todos, total, step, live, onClose }: { todos: Todo[]; total?: number; step?: number; live?: boolean; onClose?: () => void }) {
   const flyoutId = useId();
   const pillId = `${flyoutId}-pill`;
   const wrap = useRef<HTMLDivElement>(null);
@@ -233,7 +217,9 @@ export function PlanPill({ todos, live, onClose }: { todos: Todo[]; live?: boole
   }, [pinned]);
 
   if (!todos.length) return null;
-  const p = planProgress(todos);
+  // the hub's count where it sent one; the step comes from the items unless only the counts say it (an older node)
+  const own = planProgress(todos);
+  const p = { total: total ?? own.total, step: step ?? own.step };
   // The flyout is drawn on the body, so the browser's Tab order would reach its ✕ only at the end of the page: Tab goes
   // from the pill to the ✕ while it shows, and from the ✕ on to what comes after the pill (cindy's DOM order).
   const tabIn = (e: React.KeyboardEvent) => {

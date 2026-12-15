@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		Model     string        `json:"model"`
 		Effort    string        `json:"effort"`
 		Mode      string        `json:"permission_mode"`
+		Title     string        `json:"title"`
 	}
 	_ = json.Unmarshal(params, &p)
 	var pics []t3codePicture // checked before anything is sent: a picture T3 Code would not take refuses the message
@@ -78,7 +80,10 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		if strings.TrimSpace(p.Text) == "" && len(pics) == 0 {
 			return ok, nil
 		}
+		lock := b.lockThread(threadID)
+		lock.Lock()
 		queued, err := b.send(ctx, threadID, p.Text, pics, p.Steer)
+		lock.Unlock()
 		if err != nil {
 			return nil, err
 		}
@@ -86,12 +91,21 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 			return map[string]any{"ok": true, "queued": true}, nil
 		}
 		return ok, nil
+	case "session.queue.send_now":
+		return b.sendNow(ctx, threadID)
+	case "session.seen": // seen in Persona: T3 Code's own read mark follows, so the thread is not Done there either
+		return ok, b.seen.Visit(ctx, threadID)
 	case "session.interrupt":
+		// Stop keeps T3 Code's meaning: thread.stop ends the turn, stops the thread's delegated tasks and holds its
+		// queue, which stays listed on the row and goes with Send now (t3codebridge_queue.go).
+		lock := b.lockThread(threadID)
+		lock.Lock()
 		var res struct {
 			Status string `json:"status"`
 		}
 		// Above the bridge's ceiling, with a full-access session signed in for this stop (actOnThread).
 		err := b.actOnThread(ctx, threadID, "stop", "t3_thread_interrupt", map[string]any{"threadId": threadID, "stop": true}, &res)
+		lock.Unlock()
 		var signIn *t3codeSignInError
 		if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
 			b.logf("t3code bridge: stopping thread %s: %v", threadID, err)
@@ -102,8 +116,25 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		}
 		b.wakeSoon()
 		return ok, nil
+	case "session.rename":
+		title := strings.Join(strings.Fields(p.Title), " ")
+		if title == "" {
+			return ok, nil // a tab's name: a T3 Code thread has no tab
+		}
+		if err := b.rename(ctx, threadID, title); err != nil {
+			return nil, err
+		}
+		return ok, nil
 	case "session.close":
-		if err := b.mcp.call(ctx, "t3_thread_organize", map[string]any{"threadId": threadID, "action": "archive"}, nil); err != nil {
+		// Closing archives the thread: above the bridge's ceiling, with a full-access session signed in for this close
+		// (actOnThread), as a stop is. T3 Code refuses the bridge's own session there (runtime_mode_escalation_denied).
+		err := b.actOnThread(ctx, threadID, "close", "t3_thread_organize", map[string]any{"threadId": threadID, "action": "archive"}, nil)
+		var signIn *t3codeSignInError
+		if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
+			b.logf("t3code bridge: closing thread %s: %v", threadID, err)
+			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里归档它"}
+		}
+		if err != nil {
 			return nil, err
 		}
 		b.wakeSoon()
@@ -348,12 +379,14 @@ func errT3CodeOutsideProjects() error {
 // picked for what its start asked (startFor) and the project's root as its workspace, and answers the thread as the
 // bridge knows it until T3 Code lists it. A start with no mode picked goes through `t3 thread start` (with its pictures,
 // T3 Code's MCP tools) and gets T3 Code's default mode for that project; one with a mode is launched in that mode
-// (launchInMode).
+// (launchInMode). Each way it is launched under t3codeLaunchTitle and T3 Code is asked to name it
+// (t3codebridge_titles.go).
 func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt string, pics []t3codePicture, asked t3codeAsked) (t3codeThreadListed, error) {
 	st, err := b.startFor(ctx, p, asked)
 	if err != nil {
 		return t3codeThreadListed{}, err
 	}
+	st.generateTitle = b.namesAtLaunch
 	var launched t3codeLaunched
 	switch {
 	case len(pics) > 0:
@@ -365,7 +398,11 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt strin
 			return t3codeThreadListed{}, err
 		}
 	default:
-		args := []string{"thread", "start", "--json"}
+		// One argument: a title that starts with "-" (a message opening with a list) would read as a flag on its own.
+		args := []string{"thread", "start", "--json", "--title=" + t3codeLaunchTitle(prompt)}
+		if st.generateTitle {
+			args = append(args, "--generate-title")
+		}
 		if sel := st.sel; sel != nil {
 			args = append(args, "--provider", sel.InstanceID, "--model", sel.Model)
 			for _, o := range sel.Options {
@@ -384,7 +421,11 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt strin
 	if t3codeSessionID(launched.ThreadID) == "" {
 		return t3codeThreadListed{}, errors.New("T3 Code 给出的线程 id 用不了")
 	}
-	return st.thread(launched, p, prompt), nil
+	th := st.thread(launched, p, prompt)
+	if !st.generateTitle {
+		b.nameLater(ctx, th)
+	}
+	return th, nil
 }
 
 // thread is a thread just launched with st, as the bridge knows it until T3 Code lists it.
@@ -418,10 +459,14 @@ func (b *t3codeBridge) launchInMode(ctx context.Context, p t3codeProject, prompt
 	return launched, err
 }
 
-// launchArgs are t3_thread_launch's arguments for a thread in project p whose first message is text (may be empty): the
-// title `t3 thread start` gives it, st's provider, model and options, and st's modes when it has them.
+// launchArgs are t3_thread_launch's arguments for a thread in project p whose first message is text (may be empty): its
+// launch title, T3 Code asked to name it when st says so, st's provider, model and options, and st's modes when it has
+// them.
 func (st t3codeStart) launchArgs(p t3codeProject, text string) map[string]any {
 	args := map[string]any{"projectId": p.ID, "title": t3codeLaunchTitle(text)}
+	if st.generateTitle {
+		args["generateTitle"] = true
+	}
 	if strings.TrimSpace(text) != "" {
 		args["message"] = text
 	}
@@ -446,24 +491,23 @@ func t3codeTitleOf(prompt string) string {
 
 // t3codeTimelineItem is an item of a thread's timeline as t3_thread_read answers it (OrchestratorMcpThreadTimelineItem).
 type t3codeTimelineItem struct {
-	Position      int     `json:"position"`
-	Visibility    string  `json:"visibility"`
-	ItemID        string  `json:"itemId"`
-	Type          string  `json:"type"`
-	Status        string  `json:"status"`
-	Title         *string `json:"title"`
-	Text          *string `json:"text"`
-	TextTruncated bool    `json:"textTruncated"`
-	UpdatedAt     string  `json:"updatedAt"`
+	Position       int     `json:"position"`
+	Visibility     string  `json:"visibility"`
+	ItemID         string  `json:"itemId"`
+	Type           string  `json:"type"`
+	Status         string  `json:"status"`
+	Title          *string `json:"title"`
+	Text           *string `json:"text"`
+	TextTruncated  bool    `json:"textTruncated"`
+	NextTextOffset int     `json:"nextTextOffset"`
+	UpdatedAt      string  `json:"updatedAt"`
 }
 
 type t3codeReadResult struct {
 	Thread struct {
 		ItemCount int `json:"itemCount"`
 	} `json:"thread"`
-	Items        []t3codeTimelineItem `json:"items"`
-	NextPosition *int                 `json:"nextPosition"`
-	HasMore      bool                 `json:"hasMore"`
+	Items []t3codeTimelineItem `json:"items"`
 }
 
 // t3codeToolTypes are the timeline items that show as a tool's call.
@@ -574,6 +618,7 @@ type t3codeQuestion struct {
 		Label       string `json:"label"`
 		Description string `json:"description"`
 		Value       string `json:"value"`
+		Preview     string `json:"preview"` // what the option would look like (Claude Code's AskUserQuestion preview)
 	} `json:"options"`
 	MultiSelect       bool  `json:"multiSelect"`
 	AllowCustomAnswer *bool `json:"allowCustomAnswer"`
@@ -635,8 +680,39 @@ func t3codeAnswerText(raw json.RawMessage) string {
 	return string(raw)
 }
 
+// A single message can span several reads. T3 supplies the offset into the original text.
+func (b *t3codeBridge) messageText(ctx context.Context, threadID string, it t3codeTimelineItem) (string, error) {
+	var text strings.Builder
+	offset := 0
+	for page := 0; ; page++ {
+		if it.Text != nil {
+			text.WriteString(*it.Text)
+		}
+		if !it.TextTruncated {
+			return text.String(), nil
+		}
+		if it.NextTextOffset <= offset || page+1 >= t3codeReadPages {
+			break
+		}
+		offset = it.NextTextOffset
+		args := map[string]any{
+			"threadId": threadID, "itemId": it.ItemID, "textOffset": offset,
+			"view": "activity", "maxCharsPerItem": 20000, "runLimit": 1, "limit": 1,
+		}
+		var res t3codeReadResult
+		if err := b.mcp.call(ctx, "t3_thread_read", args, &res); err != nil {
+			return "", err
+		}
+		if len(res.Items) != 1 || res.Items[0].ItemID != it.ItemID {
+			break
+		}
+		it = res.Items[0]
+	}
+	return text.String() + "…", nil
+}
+
 // sessionItems reads a page of a thread's timeline. Seq is a timeline position plus one, so to_seq is the thread's item
-// count; the page holds the positions of the last limit (before before_seq), or those after after_seq.
+// count for history and the last position read plus one for an incremental update.
 func (b *t3codeBridge) sessionItems(ctx context.Context, threadID string, limit int, beforeSeq, afterSeq *int) (any, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 200
@@ -654,38 +730,65 @@ func (b *t3codeBridge) sessionItems(ctx context.Context, threadID string, limit 
 		end = min(max(0, *beforeSeq-1), total)
 		start = max(0, end-limit)
 	}
+	// T3 may cut a page short to fit a large item. Read history from the newest end and
+	// updates from the oldest, so reaching the page budget always leaves a resumable range.
+	forward := afterSeq != nil
 	items := []proto.Item{}
-	after := start - 1
-	for page := 0; page < t3codeReadPages && after < end-1; page++ {
-		var res t3codeReadResult
-		args := map[string]any{"threadId": threadID, "view": "activity", "limit": 100, "maxCharsPerItem": 20000, "runLimit": 1}
-		if after >= 0 {
-			args["afterPosition"] = after
+	for page := 0; page < t3codeReadPages && start < end; page++ {
+		args := map[string]any{
+			"threadId": threadID, "view": "activity", "limit": min(100, end-start),
+			"maxCharsPerItem": 20000, "runLimit": 1,
 		}
+		if forward {
+			args["afterPosition"] = start - 1
+		} else {
+			args["beforePosition"] = end
+		}
+		var res t3codeReadResult
 		if err := b.mcp.call(ctx, "t3_thread_read", args, &res); err != nil {
 			return nil, err
 		}
-		total = max(total, res.Thread.ItemCount)
-		if afterSeq != nil {
-			end = total
+		if forward {
+			end = max(end, res.Thread.ItemCount)
+		} else {
+			slices.Reverse(res.Items)
 		}
+		advanced := false
 		for _, it := range res.Items {
 			if it.Position < start || it.Position >= end {
 				continue
 			}
+			// Even a hidden checkpoint advances the cursor.
+			if forward {
+				start = it.Position + 1
+			} else {
+				end = it.Position
+			}
+			advanced = true
 			if pi, ok := t3codeItem(it); ok {
+				if pi.Kind == proto.KindText && it.TextTruncated {
+					full, err := b.messageText(ctx, threadID, it)
+					if err != nil {
+						return nil, err
+					}
+					pi.Text = full
+				}
 				items = append(items, pi)
 			}
 		}
-		if !res.HasMore || res.NextPosition == nil || *res.NextPosition <= after {
+		if !advanced {
 			break
 		}
-		after = *res.NextPosition
+	}
+	if forward {
+		total = start
+	} else {
+		slices.Reverse(items)
 	}
 	return map[string]any{
 		"items":    items,
 		"to_seq":   total,
-		"has_more": start > 0 && afterSeq == nil,
+		"has_more": !forward && end > 0,
 		"history":  "t3code:" + threadID,
 	}, nil
 }

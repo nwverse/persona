@@ -1,16 +1,68 @@
 package nodeclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestDurableReportDeadLettersPermanentRefusal(t *testing.T) {
+	for _, when := range []string{"initial", "replay"} {
+		t.Run(when, func(t *testing.T) {
+			t.Setenv("PERSONA_HOME", t.TempDir())
+			req := Request{Name: "report_to_supervisor", CodexThreadID: "thread", Args: json.RawMessage(`{"kind":"done","text":"Complete."}`)}
+			refusal, _ := json.Marshal(proto.TextResult("invalid report", true))
+			calls := 0
+			send := func(context.Context, any) ([]byte, error) {
+				calls++
+				if when == "replay" && calls <= 2 {
+					res := proto.TextResult("try later", true)
+					res.ErrorKind = proto.ToolErrorUnavailable
+					if calls == 2 {
+						res.ErrorKind = proto.ToolErrorRateLimited
+					}
+					return json.Marshal(res)
+				}
+				return refusal, nil
+			}
+			line, err := DurableReportCall(t.Context(), req, send)
+			if err != nil || when == "initial" && string(line) != string(refusal) {
+				t.Fatalf("initial call: %s, %v", line, err)
+			}
+			for range 3 {
+				if err := ReplayReports(t.Context(), send); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := 1
+			if when == "replay" {
+				want = 3
+			}
+			if calls != want {
+				t.Fatalf("delivery attempted %d times, want %d", calls, want)
+			}
+			dir := filepath.Join(ReportQueuePath(), "dead-letter")
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("dead-letter entries = %v, err = %v", entries, err)
+			}
+			info, err := entries[0].Info()
+			if err != nil || info.Mode().Perm() != 0600 {
+				t.Fatalf("dead-letter file is not private: %v, %v", info, err)
+			}
+		})
+	}
+}
 
 func TestDurableReportRecoversAcrossRestart(t *testing.T) {
 	t.Setenv("PERSONA_HOME", t.TempDir())
@@ -122,5 +174,40 @@ func TestReportCallerLineageRejectsRecycledProcess(t *testing.T) {
 	req := Request{Input: json.RawMessage(`[{"pid":2,"start":"linux:0"}]`)}
 	if got := ReportCallerLineage(req); len(got) != 0 {
 		t.Fatalf("recycled process accepted: %v", got)
+	}
+}
+
+func TestReadOnlyWorkerReportHandoff(t *testing.T) {
+	if os.Geteuid() == 0 || runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("requires Unix directory permissions")
+	}
+	t.Setenv("PERSONA_HOME", t.TempDir())
+	if err := os.Mkdir(ReportQueuePath(), 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ReportQueuePath(), 0700) })
+	req := Request{Kind: "cli.call", Name: "report_to_supervisor", CodexThreadID: "thread",
+		Args: json.RawMessage(`{"kind":"done","text":"Complete"}`)}
+	calls := 0
+	line, err := DurableReportCall(t.Context(), req, func(_ context.Context, raw any) ([]byte, error) {
+		calls++
+		in := raw.(Request)
+		if in.Kind != "report.submit" || in.CodexThreadID != req.CodexThreadID || in.SessionID != "" || len(in.Input) != 0 || string(in.Args) != string(req.Args) {
+			t.Fatal("unexpected report handoff")
+		}
+		return json.Marshal(proto.TextResult("Recorded", false))
+	})
+	if err != nil || calls != 1 || !bytes.Contains(line, []byte("Recorded")) {
+		t.Fatalf("report was not handed off: calls=%d, err=%v", calls, err)
+	}
+	for cause, outcome := range map[error]string{ErrNoNode: "not queued", io.EOF: "unconfirmed"} {
+		line, err := DurableReportCall(t.Context(), req, func(context.Context, any) ([]byte, error) {
+			return nil, cause
+		})
+		var res proto.ToolResult
+		if err != nil || json.Unmarshal(line, &res) != nil || !res.IsError || len(res.Content) == 0 ||
+			!strings.Contains(res.Content[0].Text, outcome) {
+			t.Fatalf("wrong outcome for %v: %s, %v", cause, line, err)
+		}
 	}
 }

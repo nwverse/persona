@@ -89,6 +89,12 @@ cat >/dev/null
 
 		sendCtx := withNewID(withGuestKind(context.Background(), []string{"meeting_lines", "meeting_earlier"}, guestMeeting), roomID)
 		gotID, err := n.assistantSend(sendCtx, "", roomDir, launcher, "Meeting started", nil, "", "")
+		if setupWrapper {
+			if err == nil || !strings.Contains(err.Error(), "probe did not answer") {
+				t.Fatalf("unobservable wrapper must refuse the start: %v", err)
+			}
+			return
+		}
 		if err != nil {
 			t.Fatalf("meeting room start with launcher %q failed: %v", launcher, err)
 		}
@@ -107,13 +113,16 @@ cat >/dev/null
 		for _, want := range []string{
 			"KEY=" + gwSecret,
 			"BASE=" + gwBaseURL,
-			"[--tools] []",
+			"[--tools] [WebSearch]",
 			"[--strict-mcp-config]",
 			"[--session-id] [" + roomID + "]",
 		} {
 			if !strings.Contains(captured, want) {
 				t.Fatalf("started meeting room missing %q:\n%s", want, captured)
 			}
+		}
+		if strings.Contains(captured, "WebFetch") {
+			t.Fatalf("started meeting room exposed WebFetch without web_read=true:\n%s", captured)
 		}
 
 		n.mu.Lock()
@@ -489,7 +498,7 @@ func TestSideChatAllowsLaunchAndNetTunnelRefusesWrites(t *testing.T) {
 		t.Fatalf("decision.get from side chat was refused as read-only: %v", decGetOut)
 	}
 
-	// Owner-reaching and state-mutating commands stay refused with asideScriptRefusal.
+	// Side callers now reach the ordinary permission checks rather than the obsolete read-only refusal.
 	for _, kind := range []string{
 		"ask",
 		"notify",
@@ -503,14 +512,14 @@ func TestSideChatAllowsLaunchAndNetTunnelRefusesWrites(t *testing.T) {
 		"bundle_update.prepare",
 	} {
 		out := dialRaw(fmt.Sprintf(`{"kind":%q}`, kind))
-		if out["error"] != asideScriptRefusal {
-			t.Fatalf("%s from side chat = %v, want error=%q", kind, out, asideScriptRefusal)
+		if out["error"] == asideScriptRefusal {
+			t.Fatalf("%s from side chat retained the obsolete refusal: %v", kind, out)
 		}
 	}
 }
 
 // A side chat (originAside) starts cleanly with a managed launcher (`personad launch <name>`)
-// while retaining its read-only Claude Code tool restrictions.
+// with the same built-in tools as an ordinary Assistant conversation.
 func TestSideChatStartsWithManagedLauncher(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("POSIX Unix socket peer PID and shell launcher test")
@@ -575,8 +584,7 @@ cat >/dev/null
 	}
 	for _, want := range []string{
 		"KEY=" + gwSecret,
-		"[--tools] [" + assistantAsideBuiltinTools + "]",
-		"[--strict-mcp-config]",
+		"[--tools] [" + assistantBuiltinTools + "]",
 	} {
 		if !strings.Contains(captured, want) {
 			t.Fatalf("started side chat missing %q:\n%s", want, captured)

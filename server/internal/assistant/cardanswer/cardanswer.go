@@ -1,7 +1,9 @@
 // Package cardanswer is who answers a card (#22663): what the hub set on a relayed answer request (it overwrites any copy
 // a client sends, hub/bus_forward.go) or a chat channel's button, kept on the card's history (interactions.answered_via)
 // once the manager has taken the answer, and what an extension's token is shown of it. The assistant's root package
-// calls it from the answer routes (docs/protocol/protocol.md "Who answered a card").
+// calls it from the answer routes (docs/protocol/protocol.md "Who answered a card"). record.go is what the answer says in
+// the conversation's record of it (feed kind "answered"), and answered.go the record itself, its items and their
+// limits (FeedBody), which the root's answered.go appends to the conversation of the card's task.
 //
 //persona:layer application
 package cardanswer

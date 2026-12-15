@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,11 +31,10 @@ const (
 
 // nonSensitiveExtensionEntries returns the entries from b that conversation session may use and that carry no
 // sensitive category (strictly non-sensitive and known).
-func (s *Service) nonSensitiveExtensionEntries(ctx context.Context, session string, b memoryExtensionBatch) []memoryExtensionEntry {
+func (s *Service) nonSensitiveExtensionEntries(ctx context.Context, session string, b memoryExtensionBatch, f assembleFor) []memoryExtensionEntry {
 	if len(b.Entries) == 0 {
 		return nil
 	}
-	f := s.assembleForConversation(ctx, session, assembleStanding)
 	info := s.memoryExtensionUses(ctx, b.Tagged)
 	var out []memoryExtensionEntry
 	for _, e := range b.Entries {
@@ -45,6 +46,11 @@ func (s *Service) nonSensitiveExtensionEntries(ctx context.Context, session stri
 			Tag:         e.Tags,
 			Scope:       proto.AssistantEntryScope{Executor: "any", Personal: true},
 			Status:      "active",
+			Where:       e.Where, Who: e.Who, When: e.When, MemoryExtension: e.Source,
+		}
+		ae.Scope.Executor = memoryapp.MemoryExecutor(ae, f.MemoryCheck, f.MemoryRole)
+		if !memoryapp.EntryApplicable(ae, f.MemoryCheck, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryTodoClosed) {
+			continue
 		}
 		u := info(ae)
 		if !u.Known || u.sensitive() {
@@ -125,24 +131,34 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 		return true
 	}
 
+	var delivered []proto.AssistantEntry
 	b := s.cachedExtensionMemoryBatch(ctx)
 	if len(b.Entries) > 0 {
 		checkDedup := dedup
 		if checkDedup == nil {
 			checkDedup = s.standingTurnDedup(ctx, session, b)
 		}
-		visible := s.nonSensitiveExtensionEntries(ctx, session, b)
+		f := s.assembleForConversation(ctx, session, assembleStanding)
+		visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
+		byID := map[string]memoryExtensionEntry{}
 		candidates := make([]memrecall.EntityEntry, 0, len(visible))
 		for idx, e := range visible {
-			candidates = append(candidates, memrecall.NewEntityEntry(
-				memoryExtensionIDPrefix+e.ID, e.Text, e.Tags, e.Rank, idx))
+			id := memoryExtensionIDPrefix + e.ID
+			byID[id] = e
+			candidates = append(candidates, memrecall.NewEntityEntry(id, e.Text, e.Tags, e.Rank, idx))
 		}
 		for _, m := range memrecall.MatchEntityEntries(queryLower, candidates, checkDedup, normalizeMemoryLine) {
 			if left == 0 {
 				break
 			}
-			if appendLine(m.Entry().Text()) {
-				checkDedup.Add(m.Entry().ID(), normalizeMemoryLine(m.Entry().Text()))
+			id := m.Entry().ID()
+			text := m.Entry().Text()
+			if f.MemoryCheck {
+				text += memoryapp.ProvenanceTail(byID[id].Where, f.MemoryPlace, f.MemoryMain, f.MemoryLang)
+			}
+			if appendLine(text) {
+				checkDedup.Add(id, normalizeMemoryLine(m.Entry().Text()))
+				delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: byID[id].Source})
 			}
 		}
 	}
@@ -158,6 +174,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	if len(d.Entries) == 0 {
 		return ""
 	}
+	s.journalMemory(ctx, session, "", "entity", delivered)
 	return prompts.RenderEntityMemory(d)
 }
 
@@ -213,19 +230,19 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if !ok {
 			continue
 		}
-		siblings, okSib := ownerStylePersonSiblingsStrict(e, p)
+		siblings, okSib := ownerstyle.PersonSiblingsStrict(e, p)
 		if !okSib {
 			continue
 		}
 		sensitive := false
 		for _, sp := range siblings {
-			if kbEntitySensitive(e, sp.Tagging, sp.Projects) {
+			if ownerstyle.EntitySensitive(e, sp.Tagging, sp.Projects) {
 				sensitive = true
 				break
 			}
 			for _, cid := range sp.Chats {
 				c, exists, chatErr := e.Store.ChatStrict(cid)
-				if chatErr != nil || (exists && c != nil && kbEntitySensitive(e, c.Tagging, c.Projects)) {
+				if chatErr != nil || (exists && c != nil && ownerstyle.EntitySensitive(e, c.Tagging, c.Projects)) {
 					sensitive = true
 					break
 				}
@@ -237,16 +254,16 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if sensitive {
 			continue
 		}
-		style, safe := ownerStyleProfileContentSafe(p.CommunicationStyle)
+		style, safe := ownerstyle.ProfileContentSafe(p.CommunicationStyle)
 		if !safe {
 			continue
 		}
 		// Enforce visibility/privacy boundaries for the contact, sibling records, and linked chats.
-		personTarget := ownerStyleTarget{source: kbPersonConnector(p), conversation: p.SourceID, contactID: p.SourceID, isDirect: true}
-		if s.ownerStyleVisibilityExcluded(lookupCtx, personTarget, nil, collectOwnerStyleTargetIDs(personTarget, nil), visCfg) {
+		personTarget := ownerstyle.Target{Source: ownerstyle.PersonConnector(p), Conversation: p.SourceID, ContactID: p.SourceID, IsDirect: true}
+		if s.ownerstyle().VisibilityExcluded(lookupCtx, personTarget, nil, ownerstyle.TargetIDs(personTarget, nil), visCfg) {
 			continue
 		}
-		if s.ownerStylePersonDMExcluded(lookupCtx, e, p, visCfg) {
+		if s.ownerstyle().PersonDMExcluded(lookupCtx, e, p, visCfg) {
 			continue
 		}
 		hits = append(hits, styleHit{
@@ -270,15 +287,15 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if !ok {
 			continue
 		}
-		if kbEntitySensitive(e, c.Tagging, c.Projects) || kbChatDirectPersonSensitive(e, c) {
+		if ownerstyle.EntitySensitive(e, c.Tagging, c.Projects) || ownerstyle.ChatDirectPersonSensitive(e, c) {
 			continue
 		}
-		style, safe := ownerStyleProfileContentSafe(c.CommunicationStyle)
+		style, safe := ownerstyle.ProfileContentSafe(c.CommunicationStyle)
 		if !safe {
 			continue
 		}
-		ct := ownerStyleTarget{source: knowledge.ChatConnector(c), conversation: c.SourceID, kbChat: c.ID, isDirect: c.Kind != "group"}
-		chats, okChats := resolveOwnerStyleChats(e, ct)
+		ct := ownerstyle.Target{Source: knowledge.ChatConnector(c), Conversation: c.SourceID, KbChat: c.ID, IsDirect: c.Kind != "group"}
+		chats, okChats := ownerstyle.ResolveChats(e, ct)
 		if !okChats {
 			continue
 		}
@@ -287,9 +304,9 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		}
 		peerBlocked := false
 		for _, pc := range chats {
-			if kbEntitySensitive(e, pc.Tagging, pc.Projects) ||
-				kbChatDirectPersonSensitive(e, pc) ||
-				s.ownerStyleChatDirectPeopleExcluded(lookupCtx, e, pc, visCfg) {
+			if ownerstyle.EntitySensitive(e, pc.Tagging, pc.Projects) ||
+				ownerstyle.ChatDirectPersonSensitive(e, pc) ||
+				s.ownerstyle().ChatDirectPeopleExcluded(lookupCtx, e, pc, visCfg) {
 				peerBlocked = true
 				break
 			}
@@ -297,7 +314,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if peerBlocked {
 			continue
 		}
-		if s.ownerStyleVisibilityExcluded(lookupCtx, ct, chats, collectOwnerStyleTargetIDs(ct, chats), visCfg) {
+		if s.ownerstyle().VisibilityExcluded(lookupCtx, ct, chats, ownerstyle.TargetIDs(ct, chats), visCfg) {
 			continue
 		}
 		hits = append(hits, styleHit{

@@ -53,6 +53,13 @@ nonisolated enum SessionModes {
     /// Levels for something not started yet: auto starts without --effort, which is what Use Launcher's already does.
     static let startEffortLevels = effortLevels.filter { $0.id != "auto" }
 
+    /// Display option for any server-supplied effort ID (covering minimal..ultra, plus a safe fallback for unknown IDs).
+    static func startEffortOption(_ id: String) -> Option {
+        codexEffortLevels.first { $0.id == id }
+            ?? effortLevels.first { $0.id == id }
+            ?? Option(id: id, title: id, detail: "", symbol: Theme.Icon.effort)
+    }
+
     /// Every mode for an assistant conversation (the main one too, new or running): the node restarts its Claude in
     /// Allow Everything (#2416), so the option doesn't say "only when new".
     static let assistantModes = permissionModes.map { o in
@@ -386,6 +393,33 @@ nonisolated enum SessionModes {
     }
     static func effortLabel(_ id: String?) -> String? { id.map { effort($0)?.title ?? $0 } }
 
+    /// Explicit thinking effort shown in the composer pill: `"auto"` means the model's own default (#26534).
+    static func explicitEffort(_ id: String?) -> String? {
+        guard let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty, trimmed.lowercased() != "auto" else { return nil }
+        return trimmed
+    }
+
+    /// Preserves an explicit thinking effort across a model switch when the target model supports it (#26534).
+    /// `"auto"` and incompatible efforts return `nil` so the target model uses its own default.
+    static func keptEffort(current: String?, targetID: String, list: [AgentModel]?) -> String? {
+        guard let effort = explicitEffort(current) else { return nil }
+        let trimmedTarget = targetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty else { return nil }
+        if let list, !list.isEmpty {
+            let target = list.first(where: { $0.id.caseInsensitiveCompare(trimmedTarget) == .orderedSame })
+                ?? (trimmedTarget.lowercased() == "default" ? list.first(where: \.isDefault) : nil)
+            if let target {
+                if let efforts = target.selectableEfforts {
+                    return efforts.contains(effort) ? effort : nil
+                }
+                return target.custom ? effort : nil
+            }
+            return effort
+        }
+        return trimmedTarget.lowercased() == "haiku" ? nil : effort
+    }
+
     struct EffortChange: Equatable, Sendable {
         var label: String
         var failed: Bool
@@ -449,22 +483,15 @@ nonisolated enum SessionModes {
         return parts.map { $0.capitalized }.joined(separator: " ")
     }
 
-    /// Model display names for the composer. The session keeps its original model ID.
+    /// Model display names for the composer (pinned to `ModelNames.displayName` / `spec/fixtures/model-names/names.json`).
+    /// The session keeps its original model ID. For Antigravity Gemini effort-suffixed variants (`gemini-4-carbon-high`),
+    /// strips the effort suffix because the composer displays thinking effort separately.
     static func modelName(_ model: String?) -> String? {
         guard let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let raw = Fmt.model(model) else { return nil }
-        if let gpt = gptModelName(raw) { return gpt }
         if let gemini = geminiModelName(raw) { return gemini }
-        // A context-window suffix ("[1m]") is not part of the version; the name keeps no 1M marker.
-        let lower = raw.lowercased().replacingOccurrences(of: #"\[[^\]]*\]$"#, with: "", options: .regularExpression)
-        for family in ["fable", "opus", "sonnet", "haiku"] {
-            guard let r = lower.range(of: family) else { continue }
-            // The version follows the family in today's ids; a date (8 digits) and older ids' leading version do not.
-            let after = lower[r.upperBound...].split { $0 == "-" || $0 == "." || $0 == "_" }
-            let version = after.prefix { $0.allSatisfy(\.isNumber) && $0.count <= 2 }.prefix(2).joined(separator: ".")
-            return family.capitalized + (version.isEmpty ? "" : " " + version)
-        }
-        return raw
+        let named = ModelNames.displayName(model)
+        return named.isEmpty ? nil : named
     }
 }
 
@@ -537,8 +564,8 @@ struct SessionModeBar: View {
                     let busy = SessionModes.modelBusy(session)
                     Section("Model [Assistant View c98e11]") {
                         // A typed model (#1644) is a row of its own, by its ID: no alias is ticked for it.
-                        Picker("Model [Assistant View c98e11]", selection: Binding(get: { PromptItems.runningModelID(session?.model, list: list) }, set: { id in change(model: id) })) {
-                            ForEach(PromptItems.runningModels(session?.model, list: list), id: \.id) { m in
+                        Picker("Model [Assistant View c98e11]", selection: Binding(get: { PromptItems.runningModelID(session?.shownModel, list: list) }, set: { id in change(model: id) })) {
+                            ForEach(PromptItems.runningModels(session?.shownModel, list: list), id: \.id) { m in
                                 Text(m.name).tag(m.id)
                             }
                         }
@@ -594,7 +621,7 @@ struct SessionModeBar: View {
     private var effortSpoken: String {
         let effort = session?.effort
         let words = SessionModes.offersModels(session, list: RunningModelLists.shared.models(key, session))
-            ? String(localized: "Thinking effort and model: \(SessionModes.effortLabel(effort) ?? String(localized: "Unknown [Session Modes 4d8c1c]")), \(SessionModes.modelName(session?.model) ?? String(localized: "Unknown model"))")
+            ? String(localized: "Thinking effort and model: \(SessionModes.effortLabel(effort) ?? String(localized: "Unknown [Session Modes 4d8c1c]")), \(SessionModes.modelName(session?.shownModel) ?? String(localized: "Unknown model"))")
             : String(localized: "Thinking effort: \(SessionModes.effortLabel(effort) ?? String(localized: "Unknown [Session Modes 4d8c1c]"))")
         return [words, Ultracode.chipMark(session)?.spoken, SessionModes.effortChange(session)?.spoken]
             .compactMap { $0 }.joined(separator: String(localized: ", ", comment: "List separator"))
@@ -606,11 +633,14 @@ struct SessionModeBar: View {
             return
         }
         let list = RunningModelLists.shared.models(key, session)
-        let newModel = picked.flatMap { SessionModes.modelPatch($0, current: session?.model, list: list) }
+        let newModel = picked.flatMap { SessionModes.modelPatch($0, current: session?.shownModel, list: list) }
         if picked != nil, newModel == nil { return } // the model it runs already
         let modeChanged = mode.map { SessionModes.appliesPick(session, to: $0) } ?? false
         let effortChanged = effort.map { $0 != session?.effort || session?.pendingEffort != nil } ?? false
         guard modeChanged || effortChanged || newModel != nil, !changing else { return }
+        let keptEffort = (newModel != nil && effort == nil)
+            ? newModel.flatMap { SessionModes.keptEffort(current: session?.effort, targetID: $0, list: list) }
+            : nil
         changing = true
         Task {
             #if canImport(PersonaAgentSwitch)
@@ -618,7 +648,10 @@ struct SessionModeBar: View {
                 _ = await model.cancelAgentSwitch(key)
             }
             #endif
-            await model.setModes(key, permissionMode: mode, effort: effort, model: newModel)
+            let applied = await model.setModes(key, permissionMode: mode, effort: effort, model: newModel)
+            if applied, let keptEffort {
+                await model.setModes(key, effort: keptEffort)
+            }
             changing = false
         }
     }
@@ -627,7 +660,11 @@ struct SessionModeBar: View {
 /// The shell composer's model menu for a running conversation (#1091): the model (a choice where Claude Code takes
 /// `/model`, otherwise the one it runs), the effort, and the permission mode a level down. Effort and mode are the same
 /// choices as the `SessionModeBar` used above platform composers.
-struct SessionModesMenu: View {
+///
+/// The composer draws it in a view graph of its own (`ComposerModesMenu`, #29052), given a new one only when it is not
+/// equal to the one open: so its body reads nothing observed. The composer hands in the session and what else it shows
+/// (`shown`); the session is compared without what a working agent's pushes change several times a second (`drawn`).
+struct SessionModesMenu: View, Equatable {
     @Environment(AppModel.self) private var model
     let key: SessionKey
     var session: Session?
@@ -652,12 +689,106 @@ struct SessionModesMenu: View {
     var pick: ((String) -> Void)? = nil
     /// Opens the running Agent engine switch sheet (Claude Code ↔ Codex) when eligible via `SwitchAccess`.
     var switchAgent: (() -> Void)? = nil
+    /// What the menu shows from the app besides the session, read by the composer (`Shown.read`).
+    var shown = Shown()
 
-    /// The button's title for this conversation; the effort carries the workflow mark while ultracode is on (#1307).
+    /// What the menu shows from the app besides the session. Read where the menu is made, so a change to any of it
+    /// makes a menu that is not equal to the open one.
+    nonisolated struct Shown: Equatable, Sendable {
+        /// The launcher's list the model rows come from (`RunningModelLists`); nil: not read, or the session can't switch.
+        var models: [AgentModel]? = nil
+        /// A Speed change is on its way (`AppModel.serviceTierChanges`).
+        var changingSpeed = false
+        /// A running engine switch can be cancelled.
+        var cancelsSwitch = false
+        /// Keep Current Effort is offered for the current effort (`AppModel.canKeepOutboxEffort`).
+        var keepsEffort = false
+        /// Claude Code's ultracode switch and its words; nil where the chat does not offer it.
+        var ultracode: UltracodeMenuSection.Shown? = nil
+
+        @MainActor static func read(_ model: AppModel, key: SessionKey, session: Session?) -> Shown {
+            var shown = Shown(models: RunningModelLists.shared.models(key, session),
+                              changingSpeed: model.serviceTierChanges.contains(key),
+                              keepsEffort: session?.effort.map { model.canKeepOutboxEffort(key, effort: $0) } ?? false,
+                              ultracode: UltracodeMenuSection.shown(model, key: key, session: session))
+            #if canImport(PersonaAgentSwitch)
+            shown.cancelsSwitch = model.agentSwitch.viewState(for: key)?.canCancel == true
+            #endif
+            return shown
+        }
+    }
+
+    /// Equal while it draws and offers the same. The closures count only by whether there is one, so an open menu keeps
+    /// the ones it was made with: they must not capture the session or anything read from it (the page's `requestMode`
+    /// and the sheets they open read the session when they run), or a pick would act on what the session was then.
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.key == b.key && a.picksModel == b.picksModel && a.setsModes == b.setsModes && a.setsEffortOnly == b.setsEffortOnly
+            && a.mainConversation == b.mainConversation && a.assistantModelName == b.assistantModelName
+            && (a.otherModel == nil) == (b.otherModel == nil) && (a.assistantPick == nil) == (b.assistantPick == nil)
+            && (a.pick == nil) == (b.pick == nil) && (a.switchAgent == nil) == (b.switchAgent == nil)
+            && a.shown == b.shown && drawn(a.session) == drawn(b.session)
+    }
+
+    /// The session as the menu sees it: without what a working agent's pushes change all the time (its last line and
+    /// times, activity, context, steps, counts) and where it works (folder, branch, worktree, which can move mid-turn),
+    /// none of which the menu draws or acts on. Its model, effort, modes, state, capabilities and ultracode stay.
+    nonisolated static func drawn(_ session: Session?) -> Session? {
+        guard var s = session else { return nil }
+        s.rev = nil
+        s.title = ""
+        s.cwd = ""
+        s.workspaceCWD = nil
+        s.repoRoot = nil
+        s.worktree = nil
+        s.branch = nil
+        s.updatedAt = nil
+        s.lastText = nil
+        s.stateSince = nil
+        s.seenAt = nil
+        s.view = nil
+        s.activity = nil
+        s.activityAt = nil
+        s.activitySummary = nil
+        s.activityOriginal = nil
+        s.contextTokens = nil
+        s.contextWindow = nil
+        s.promptCache = nil
+        s.checklist = nil
+        s.work = nil
+        s.compaction = nil
+        s.queued = nil
+        s.queuedRelayed = nil
+        s.undelivered = nil
+        s.background = nil
+        s.backgroundWaiting = false
+        s.backgroundWorking = false
+        s.backgroundStalledSince = nil
+        s.listWaiting = nil
+        s.listBackgroundCount = nil
+        s.listRunningSubagents = nil
+        s.listRunningWorkflows = nil
+        s.listBackgroundTasksCount = nil
+        s.listWorkflowProgress = nil
+        s.subagents = nil
+        s.workflows = nil
+        s.children = nil
+        s.ports = nil
+        s.loop = nil
+        s.goal = nil
+        s.asks = nil
+        s.awaitsReply = false
+        s.pendingInteractions = 0
+        s.suggestion = nil
+        s.suggestionRisky = false
+        return s
+    }
+
+    /// The button's title for this conversation; prefers the picked model (`shownModel`, never a gateway echo, #26534).
+    /// The effort carries the workflow mark while ultracode is on (#1307).
     static func title(_ session: Session?, setsModes: Bool) -> SessionModes.ComposerTitle? {
         let showsEffort = setsModes || session?.sourceKind == Launcher.claudeDesktopSource
-        var title = SessionModes.composerTitle(model: SessionModes.modelName(session?.model),
-                                               effort: showsEffort ? SessionModes.effortLabel(session?.effort) : nil)
+        var title = SessionModes.composerTitle(model: SessionModes.modelName(session?.shownModel),
+                                               effort: showsEffort ? SessionModes.effortLabel(SessionModes.explicitEffort(session?.effort)) : nil)
         if setsModes {
             title?.mark = Ultracode.chipMark(session)
             title?.effortChange = SessionModes.effortChange(session)
@@ -670,7 +801,7 @@ struct SessionModesMenu: View {
         let effort = session?.effort
         let speedOptions = SessionModes.speedOptions(session, mainConversation: mainConversation)
         let selectedSpeed = session?.serviceTier ?? ""
-        let changingSpeed = model.serviceTierChanges.contains(key)
+        let changingSpeed = shown.changingSpeed
         // The modes an agent that is not Claude Code's lists (#8261): its own approval and Allow Everything, a switch both ways.
         let listsModes = !setsModes && session?.canSwitchListedModes == true
         // Allow Everything is said here, not on the composer's button (#1117). First: a menu opening upward from the button puts
@@ -680,7 +811,7 @@ struct SessionModesMenu: View {
         }
         Section("Model [Assistant View c98e11]") {
             if picksModel {
-                let list = RunningModelLists.shared.models(key, session)
+                let list = shown.models
                 // First, next to the button the menu opens up from: a launcher's list can be long enough to scroll
                 // (#3754), and the last item would be out of reach at the far end.
                 if let otherModel {
@@ -694,10 +825,11 @@ struct SessionModesMenu: View {
                 }
                 // A typed model (#1644) is a row of its own, by its ID: no alias is ticked for it, and Default switches back.
                 // Switches, not an inline picker, so the section's title is drawn over them (#4322, `MenuChoice`).
-                let running = PromptItems.runningModelID(session?.model, list: list)
-                ForEach(PromptItems.runningModels(session?.model, list: list), id: \.id) { m in
+                let running = PromptItems.runningModelID(session?.shownModel, list: list)
+                ForEach(PromptItems.runningModels(session?.shownModel, list: list), id: \.id) { m in
                     MenuChoice(id: m.id, selected: running, pick: { id in
-                        guard case .send(let text) = PromptItems.modelPick(id, running: session?.model, list: list) else { return }
+                        guard case .send(let text) = PromptItems.modelPick(id, running: session?.shownModel, list: list) else { return }
+                        let keptEffort = SessionModes.keptEffort(current: session?.effort, targetID: id, list: list)
                         Task {
                             #if canImport(PersonaAgentSwitch)
                             if model.agentSwitch.viewState(for: key)?.canCancel == true {
@@ -706,7 +838,10 @@ struct SessionModesMenu: View {
                             #endif
                             // A session whose node takes the model (#6294) gets it through POST …/modes, never as a message.
                             if session?.picksModelByModes == true {
-                                await model.setModes(key, model: id)
+                                let applied = await model.setModes(key, model: id)
+                                if applied, let keptEffort {
+                                    await model.setModes(key, effort: keptEffort)
+                                }
                             } else {
                                 model.sendNow(key, text: text, images: []) // photos and quotes stay for the message
                             }
@@ -724,7 +859,7 @@ struct SessionModesMenu: View {
                             Text("Change Model…")
                                 .font(Theme.Font.heading)
                                 .lineLimit(1)
-                            Text(assistantModelName ?? SessionModes.modelName(session?.model) ?? String(localized: "Unknown model"))
+                            Text(assistantModelName ?? SessionModes.modelName(session?.shownModel) ?? String(localized: "Unknown model"))
                                 .font(Theme.Font.label)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -735,7 +870,7 @@ struct SessionModesMenu: View {
                 }
                 .accessibilityIdentifier("sessionModes.assistantModel")
             } else {
-                Text(SessionModes.modelName(session?.model) ?? String(localized: "Unknown model")) // what it runs; changed where it was started
+                Text(SessionModes.modelName(session?.shownModel) ?? String(localized: "Unknown model")) // what it runs; changed where it was started
             }
         }
         #if canImport(PersonaAgentSwitch)
@@ -745,7 +880,7 @@ struct SessionModesMenu: View {
                     Label { Text("Switch Agent…") } icon: { ThemedIcon(Theme.Icon.switchAgents) }
                 }
                 .accessibilityIdentifier("sessionModes.switchAgent")
-                if model.agentSwitch.viewState(for: key)?.canCancel == true {
+                if shown.cancelsSwitch {
                     Button(role: .destructive) {
                         Task { await model.cancelAgentSwitch(key) }
                     } label: {
@@ -779,13 +914,13 @@ struct SessionModesMenu: View {
         if setsModes || setsEffortOnly {
             // Claude Code's ultracode (#1307): its own switch under the effort, not a level of it (declared before it where
             // the menu lists its items the other way round, `UltracodeMenuSection.leadsEffort`).
-            if UltracodeMenuSection.leadsEffort { UltracodeMenuSection(key: key, session: session) }
+            if UltracodeMenuSection.leadsEffort, let u = shown.ultracode { UltracodeMenuItems(key: key, shown: u) }
             Section("Thinking Effort") { // switches, so the title is drawn (#4322, `MenuChoice`)
                 let effortChange = SessionModes.effortChange(session)
                 if let effortChange {
                     Label(effortChange.spoken, systemImage: effortChange.symbol)
                 }
-                if let effort, effortChange != nil || model.canKeepOutboxEffort(key, effort: effort) {
+                if let effort, effortChange != nil || shown.keepsEffort {
                     Button("Keep Current Effort") { Task { await model.keepCurrentEffort(key, effort: effort) } }
                 }
                 ForEach(SessionModes.effortOptions(session)) { o in
@@ -794,7 +929,7 @@ struct SessionModesMenu: View {
                     }
                 }
             }
-            if !UltracodeMenuSection.leadsEffort { UltracodeMenuSection(key: key, session: session) }
+            if !UltracodeMenuSection.leadsEffort, let u = shown.ultracode { UltracodeMenuItems(key: key, shown: u) }
         } else if session?.sourceKind == Launcher.claudeDesktopSource {
             Section("Thinking Effort") {
                 Text(SessionModes.effortLabel(effort) ?? String(localized: "Unknown [Session Modes 4d8c1c]"))
@@ -852,10 +987,17 @@ struct SessionTypedModelSheet: View {
     var session: Session?
 
     var body: some View {
+        let list = RunningModelLists.shared.models(key, session)
         TypedModelSheet(machine: key.machineRef, launcher: SessionModes.launcher(session),
-                        initial: PromptItems.unlistedModel(session?.model, list: RunningModelLists.shared.models(key, session)) ?? "",
+                        initial: PromptItems.unlistedModel(session?.shownModel, list: list) ?? "",
                         note: String(localized: "The model you pick also becomes the default for new sessions")) { id in
-            Task { await model.setModes(key, model: id) }
+            let keptEffort = SessionModes.keptEffort(current: session?.effort, targetID: id, list: list)
+            Task {
+                let applied = await model.setModes(key, model: id)
+                if applied, let keptEffort {
+                    await model.setModes(key, effort: keptEffort)
+                }
+            }
         }
     }
 }

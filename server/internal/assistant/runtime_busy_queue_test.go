@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,9 +21,7 @@ func busyStart(t *testing.T) (*Service, *fakeHub, *TaskPlan, Todo) {
 	t.Helper()
 	s, f, d := admissionHub(t)
 	busyHealthy(d)
-	f.mu.Lock()
-	f.failStart = &rpc.Error{Code: proto.CodeAgyPoolFull, Message: "pool full", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
-	f.mu.Unlock()
+	f.setFailStart(&rpc.Error{Code: proto.CodeAgyPoolFull, Message: "pool full", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)})
 	p, todo := queuedStart(t, s, "busy")
 	return s, f, p, todo
 }
@@ -71,9 +70,7 @@ func TestRuntimeBusyRefusalQueuesUntilRoom(t *testing.T) {
 	}
 	quiet("past the admission bounds")
 
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	dueQueue(t, s, p, queuedAt, 0)
 	s.sweepAdmissionQueue(context.Background())
 	queueSettle(t, s)
@@ -106,10 +103,10 @@ func TestRuntimeBusyMaxWaitSettingAndStretch(t *testing.T) {
 	if runtimeBusyMaxWaitOf(AdmissionSettings{}) != time.Hour || runtimeBusyMaxWaitOf(AdmissionSettings{RuntimeBusyMaxWaitMinutes: &n}) != 90*time.Minute {
 		t.Fatal("the wait is one hour by default and the setting's minutes when set")
 	}
-	if err := (AdmissionSettings{RuntimeBusyMaxWaitMinutes: &zero}).validate(); err == nil || !strings.Contains(err.Error(), "runtime_busy_max_wait_minutes") {
+	if err := admissionline.ValidateSettings(AdmissionSettings{RuntimeBusyMaxWaitMinutes: &zero}); err == nil || !strings.Contains(err.Error(), "runtime_busy_max_wait_minutes") {
 		t.Fatalf("validate(0) = %v", err)
 	}
-	card := admissionChangeCard(i18n.En, AdmissionSettings{}, AdmissionSettings{RuntimeBusyMaxWaitMinutes: &n}, "")
+	card := admissionline.ChangeCard(i18n.En, AdmissionSettings{}, AdmissionSettings{RuntimeBusyMaxWaitMinutes: &n}, "")
 	if !strings.Contains(card, i18n.T(i18n.En, "assistant-settings_tool.admission_runtime_busy_wait")) || !strings.Contains(card, "90") {
 		t.Fatalf("the approval card must show the changed wait: %q", card)
 	}

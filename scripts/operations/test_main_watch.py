@@ -13,6 +13,9 @@ import main_watch
 from main_watch import MainWatch, WatchError, load_config
 from main_watch_verify import commands, failures
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
+
 
 def check(name="Go vet", ok=False, output="undefined: Example"):
     return {"name": name, "command": ["go", "-C", "server", "vet", "./..."],
@@ -67,7 +70,7 @@ class ConfigTests(unittest.TestCase):
                   "extra_lanes": ["runtimes"], "timeout_seconds": 60}
         resolved = commands(config, self.root)
         self.assertEqual(resolved[0][1], ["check", str(self.root)])
-        self.assertEqual(resolved[1][1], ["bash", str(self.root / "scripts/ci/runtimes.sh")])
+        self.assertEqual(resolved[1][1], [host_bash.bash(), str(self.root / "scripts/ci/runtimes.sh")])
         with self.assertRaisesRegex(WatchError, "unsupported"):
             commands(dict(config, extra_lanes=["unknown"]), self.root)
 
@@ -75,14 +78,14 @@ class ConfigTests(unittest.TestCase):
         resolved = dict((name, argv) for name, argv, _ in commands({"profile": "persona"}, self.checkout))
         for lane, script in (("Repository guards", "guards.sh"), ("Script and documentation guards", "scripts.sh")):
             with self.subTest(lane=lane):
-                self.assertEqual(resolved[lane], ["bash", str(self.checkout / "scripts/ci" / script)])
+                self.assertEqual(resolved[lane], [host_bash.bash(), str(self.checkout / "scripts/ci" / script)])
 
     def test_repair_checkers_stay_in_the_frozen_main_checkout(self):
         frozen = self.root / "frozen-main"
         config = {"profile": "persona", "trusted_checkout": str(frozen)}
         resolved = dict((name, argv) for name, argv, _ in commands(config, self.checkout))
-        self.assertEqual(resolved["Repository guards"], ["bash", str(frozen / "scripts/ci/guards.sh")])
-        self.assertEqual(resolved["Script and documentation guards"], ["bash", str(frozen / "scripts/ci/scripts.sh")])
+        self.assertEqual(resolved["Repository guards"], [host_bash.bash(), str(frozen / "scripts/ci/guards.sh")])
+        self.assertEqual(resolved["Script and documentation guards"], [host_bash.bash(), str(frozen / "scripts/ci/scripts.sh")])
 
 
 class MainWatchTests(unittest.TestCase):
@@ -520,6 +523,21 @@ class MainWatchTests(unittest.TestCase):
                 mock.patch("main_watch.check_public_text"):
             self.watch.record_failure(self.head, [check()])
             self.watch.record_failure(self.head, [check()])
+        post.assert_called_once()
+        self.assertTrue(post.call_args.args[-1].startswith("Abandon:"))
+
+    def test_exhaustion_preserves_abandoned_flag_across_repeated_polls_and_restarts(self):
+        self.watch.config["publish"] = True
+        digest = main_watch.normalized_failed_checks([check()])[1]
+        self.watch.state.data["failures"][digest] = {"attempts": main_watch.REPAIR_LIMIT, "issue": 123}
+        with mock.patch("main_watch.github_post") as post:
+            self.watch.record_failure(self.head, [check()])
+            self.watch.record_failure(self.head, [check()])
+            self.assertTrue(self.watch.state.data["failures"][digest].get("abandoned"))
+            self.watch.record_failure(self.head, [check()])
+            reloaded = MainWatch(self.config, verbose=False)
+            self.assertTrue(reloaded.state.data["failures"][digest].get("abandoned"))
+            reloaded.record_failure(self.head, [check()])
         post.assert_called_once()
         self.assertTrue(post.call_args.args[-1].startswith("Abandon:"))
 

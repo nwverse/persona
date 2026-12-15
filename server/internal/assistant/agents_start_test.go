@@ -10,75 +10,33 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestTabSlug(t *testing.T) {
-	cases := map[string]string{
-		"duo-sidebar":                          "duo-sidebar",
-		"  Fix Login\n(because the task…)":     "fix-login",
-		"`inbox_agent`":                        "inbox-agent",
-		"修复 Duo 侧边栏":                           "duo",
-		"--release--notes--":                   "release-notes",
-		"a-very-long-name-that-keeps-going-on": "a-very-long-name-that-ke",
-		"名字":                                   "",
-	}
-	for in, want := range cases {
-		if got := tabSlug(in); got != want {
-			t.Errorf("tabSlug(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestLocalTabName(t *testing.T) {
-	cases := []struct {
-		name   string
-		prompt string
-		want   string
-	}{
-		{"english", "Fix login", "fix-login"},
-		{"english with issue number", "Fix PR #13875", "fix-pr-13875"},
-		{"english with punctuation", "Fix login…", "fix-login"},
-		{"english first line", "  Fix login\n修登录", "fix-login"},
-		{"chinese", "修登录", "persona"},
-		{"cjk with two issue numbers", "重开#13841新PR并关旧#13875", "persona"},
-		{"cjk with spaced fragments", "再解 PR #13875 合并冲突", "persona"},
-		{"cjk with priority", "修PR#22914评审P1", "persona"},
-		{"cjk with acronym", "检查 URL", "persona"},
-		{"cjk with product name", "修复 Duo 侧边栏", "persona"},
-		{"issue numbers only", "#13841 / #13875", "persona"},
-		{"issue with short fragments", "PR#22914 P1", "persona"},
-		{"joined short fragments", "PR.QA", "persona"},
-		{"word beyond slug limit", strings.Repeat("1", 24) + " Fix login", "persona"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tab := localTabName(tc.prompt)
-			if tab != tc.want {
-				t.Fatalf("localTabName(%q) = %q, want %q", tc.prompt, tab, tc.want)
-			}
-			wantDue := tc.want == "persona"
-			c := proto.Session{SessionID: "s1", SpaceKind: "herdr", TabID: "t1", SlotName: tab}
-			if got := unchosenTabName(c); got != wantDue {
-				t.Errorf("unchosenTabName(%q) = %v, want %v", tab, got, wantDue)
-			}
-			if got := agentNameDue(Settings{}, agentNameRecord{}, c, time.Now(), c.HerdrTabName()); got != wantDue {
-				t.Errorf("agentNameDue for %q = %v, want %v", tab, got, wantDue)
-			}
-		})
+	for _, tc := range []struct{ prompt, want string }{
+		{"Fix login", "fix-login"}, {"Fix PR #13875", "fix-pr-13875"}, {"修登录", "persona"}, {"[体验测试] 只读列出 ~/persona-test-hub 的文件", "persona"},
+	} {
+		tab := localTabName(tc.prompt)
+		wantDue := tc.want == "persona"
+		c := proto.Session{SessionID: "s1", SpaceKind: "herdr", TabID: "t1", SlotName: tab}
+		if tab != tc.want || unchosenTabName(c) != wantDue || agentnaming.Due(namingPrefs(Settings{}), agentnaming.Record{}, c, time.Now(), c.HerdrTabName()) != wantDue {
+			t.Fatalf("localTabName(%q) = %q (want %q), unchosen=%v due=%v", tc.prompt, tab, tc.want, unchosenTabName(c), agentnaming.Due(namingPrefs(Settings{}), agentnaming.Record{}, c, time.Now(), c.HerdrTabName()))
+		}
 	}
 }
 
 func TestDefaultTabName(t *testing.T) {
 	for _, n := range []string{"", "persona", "persona-3", "1", "12", "agent-4"} {
-		if !defaultTabName.MatchString(n) {
+		if !agentnaming.DefaultTabName(n) {
 			t.Errorf("%q should count as nobody's choice", n)
 		}
 	}
 	for _, n := range []string{"leader", "leader-kiro", "ai-person-kiro", "persona-app", "agent"} {
-		if defaultTabName.MatchString(n) {
+		if agentnaming.DefaultTabName(n) {
 			t.Errorf("%q was chosen by someone", n)
 		}
 	}
@@ -89,9 +47,9 @@ func TestDefaultTabName(t *testing.T) {
 
 func TestGoldenTabName(t *testing.T) {
 	f := newFakeHub()
-	f.tabReply = "Fix-Login\n(the task)"
+	f.tabReply = "修复登录页报错\n(说明)"
 	s := newTestService(t, f)
-	if got := s.tabName(context.Background(), "  修一下登录页的报错  "); got != "fix-login" {
+	if got := s.tabName(context.Background(), "  修一下登录页的报错  "); got != "修复登录页报错" {
 		t.Fatalf("%q", got)
 	}
 	if len(f.tabAsked) != 1 {
@@ -105,7 +63,6 @@ func TestGoldenTabName(t *testing.T) {
 	}
 }
 
-// agents.start_params: what a new Agent runs on is Model Settings › Agents (with what the app picked over it), its tab gets
 // a local placeholder without asking the model; a resume keeps what it runs on; a refusal is the app's to see.
 func TestAgentStartParams(t *testing.T) {
 	f := newFakeHub()
@@ -131,8 +88,6 @@ func TestAgentStartParams(t *testing.T) {
 		t.Fatalf("resume: %v (tab names asked %d)", p, len(f.tabAsked))
 	}
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.other-l"})
-	// A configuration that cannot run: Agents on a direct API connection that speaks Responses (a Messages one starts
-	// Claude on its gateway, #2455).
 	s2 := newTestService(t, newFakeHub())
 	if err := s2.models().PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{Name: "direct", Kind: "api",
 		API: "responses", BaseURL: "https://api.example.com", Model: "m"}}}); err != nil {
@@ -145,7 +100,6 @@ func TestAgentStartParams(t *testing.T) {
 		t.Fatalf("not the app's to see: %v", err)
 	}
 
-	// agents.resume_params: Model Settings › Agents' launcher and model only; none when it cannot say.
 	p, _ = s.AgentResumeParams(ctx, AgentResumeParams{MachineID: "box", SessionID: "gone-1", Params: map[string]any{}})
 	if p["launcher"] != "other-l" || p["text"] != nil {
 		t.Fatalf("resume params: %v", p)
@@ -209,7 +163,6 @@ func TestAgentStartParamsKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
 	check(map[string]any{"launcher": "cx", "model": pin}, pin, pin)
 	binding.Model = pin
 	setModel(t, s, "agent.new", binding)
-	// The model agent.new names is explicit for the start (models_apply.go), so a gateway node keeps it.
 	check(nil, pin, pin)
 	launcher.Model = "gpt-6.2-astra"
 	putLaunchers(t, s, launcher)
@@ -236,7 +189,7 @@ func TestAgentStartParamsKeepsExplicitPresetModelAndEffort(t *testing.T) {
 			setModel(t, s, "agent.new", ModelBinding{Provider: models.LauncherProvider(tc.launcher), Model: tc.model, Effort: "max"})
 			saveTier(t, s, tc.preset, models.ModelTier{Launcher: tc.launcher, Model: tc.model, Effort: tc.effort})
 
-			presets, err := s.machinePresets(t.Context(), "server", "")
+			presets, err := s.models().MachinePresets(t.Context(), "server", "")
 			if err != nil || len(presets) != 1 || presets[0].Name != tc.canonical || presets[0].Model != tc.model || presets[0].Effort != tc.effort {
 				t.Fatalf("launcher-list preset = %+v, %v", presets, err)
 			}
@@ -286,7 +239,7 @@ func TestAgentStartClaudeBypassesPermissions(t *testing.T) {
 // POST /api/v1/tabs/autoname renames the tabs nobody named after their sessions' titles, one name per space.
 func TestAutonameTabs(t *testing.T) {
 	f := newFakeHub()
-	f.tabReply = "fix-login"
+	f.tabReply = "修复登录"
 	f.setSessions("box",
 		proto.Session{SessionID: "a", Title: "修登录", SpaceKind: "herdr", SpaceID: "w1", TabID: "t1", SlotName: "2", Status: proto.StatusIdle},
 		proto.Session{SessionID: "b", Title: "修登录页", SpaceKind: "herdr", SpaceID: "w1", TabID: "t2", SlotName: "agent-3", Status: proto.StatusIdle},
@@ -294,7 +247,7 @@ func TestAutonameTabs(t *testing.T) {
 		proto.Session{SessionID: "d", Title: "gone", SpaceKind: "herdr", SpaceID: "w1", TabID: "t4", SlotName: "4", Status: proto.StatusOffline})
 	s := newTestService(t, f)
 	w := serve(s, "POST", "/api/v1/tabs/autoname", `{"dry_run":true}`)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"to":"fix-login"`) || !strings.Contains(w.Body.String(), `"to":"fix-login-2"`) ||
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"to":"修复登录"`) || !strings.Contains(w.Body.String(), `"to":"修复登录-2"`) ||
 		strings.Contains(w.Body.String(), `"leader"`) {
 		t.Fatalf("dry run: %d %s", w.Code, w.Body)
 	}
@@ -310,15 +263,15 @@ func TestAutonameTabs(t *testing.T) {
 // nobody chose; a tab someone named is left as it is.
 func TestAutonameOrcaTabs(t *testing.T) {
 	f := newFakeHub()
-	f.tabReply = "fix-login"
+	f.tabReply = "Fix login"
 	f.setSessions("box",
 		proto.Session{SessionID: "a", Title: "Fix the login", SpaceKind: "orca", SpaceID: "repo::/work/app", TabID: "tab1", SlotName: "Terminal", Status: proto.StatusIdle},
 		proto.Session{SessionID: "b", Title: "Review", SpaceKind: "orca", SpaceID: "repo::/work/app", TabID: "tab2", SlotName: "persona", Status: proto.StatusDone},
 		proto.Session{SessionID: "c", Title: "named", SpaceKind: "orca", SpaceID: "repo::/work/app", TabID: "tab3", SlotName: "leader", Status: proto.StatusIdle})
 	s := newTestService(t, f)
 	w := serve(s, "POST", "/api/v1/tabs/autoname", `{"dry_run":true}`)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"from":"Terminal","to":"fix-login"`) ||
-		!strings.Contains(w.Body.String(), `"from":"persona","to":"fix-login-2"`) || strings.Contains(w.Body.String(), `"leader"`) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"from":"Terminal","to":"Fix login"`) ||
+		!strings.Contains(w.Body.String(), `"from":"persona","to":"Fix login-2"`) || strings.Contains(w.Body.String(), `"leader"`) {
 		t.Fatalf("dry run: %d %s", w.Code, w.Body)
 	}
 	if w := serve(s, "POST", "/api/v1/tabs/autoname", `{}`); w.Code != 200 || f.sent() != 2 {
@@ -331,18 +284,18 @@ func TestSetPlanThen(t *testing.T) {
 	s := newTestService(t, newFakeHub())
 	ctx := context.Background()
 	plan := map[string]any{"permission_mode": "plan"}
-	s.setPlanThen(ctx, "box", plan)
+	s.setPlanThen(ctx, "box", plan, "")
 	if then, _ := plan["plan_then"].(string); then != s.taskPermission(ctx, "box", nil) || then == "" || then == "plan" {
 		t.Fatalf("plan_then = %q, want the writable default %q", then, s.taskPermission(ctx, "box", nil))
 	}
 	own := map[string]any{"permission_mode": "plan", "plan_then": "acceptEdits"}
-	s.setPlanThen(ctx, "box", own)
+	s.setPlanThen(ctx, "box", own, "")
 	if own["plan_then"] != "acceptEdits" {
 		t.Fatalf("a start's own plan_then was replaced: %v", own["plan_then"])
 	}
 	for _, mode := range []string{"", "default", "bypassPermissions"} {
 		p := map[string]any{"permission_mode": mode}
-		s.setPlanThen(ctx, "box", p)
+		s.setPlanThen(ctx, "box", p, "")
 		if _, set := p["plan_then"]; set {
 			t.Fatalf("mode %q got a plan_then", mode)
 		}

@@ -14,13 +14,13 @@ import (
 )
 
 func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
-	t.Run("safe readonly bash on agy readonly task needs no card", func(t *testing.T) {
+	t.Run("safe readonly bash on a strong-readonly claude task needs no card", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s, f := readonlyTaskService(t)
 			f.launcherList = companionLaunchers()
 			setSettings(t, s, func(v *Settings) { v.Main = "readonly-chat" })
 			task := readonlyTestTask("")
-			task.Launcher = "agy"
+			task.Launcher = "claude"
 			if _, err := s.toolTaskPlan(context.Background(), "readonly-chat", readonlyTaskArgs(t, task)); err != nil {
 				t.Fatal(err)
 			}
@@ -31,7 +31,8 @@ func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
 			}
 			agent := todo.Agents[0]
 			for _, cmd := range []string{
-				"git show HEAD",
+				"git show HEAD", "find . -name '*.go'", "gh pr checks 42 | head -n 3",
+				"docker ps", "jq .status data.json",
 				"git diff origin/main...HEAD",
 				"git log -n 5 --oneline",
 				"gh pr view 123 --json title,body",
@@ -86,7 +87,7 @@ func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
 					f.launcherList = companionLaunchers()
 					setSettings(t, s, func(v *Settings) { v.Main = "readonly-chat" })
 					task := readonlyTestTask("")
-					task.Launcher = "agy"
+					task.Launcher = "claude"
 					ctx := context.Background()
 					if _, err := s.toolTaskPlan(ctx, "readonly-chat", readonlyTaskArgs(t, task)); err != nil {
 						t.Fatal(err)

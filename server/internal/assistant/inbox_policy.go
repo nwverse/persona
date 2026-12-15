@@ -16,7 +16,9 @@ var inboxReadOnlyTools = map[string]bool{
 	"kb_search": true, "kb_list": true, "kb_get": true, "kb_update": true, "kb_history_status": true,
 	"machines_list": true, "agents_list": true, "agent_read": true,
 	"conversations_list": true, "conversation_read": true, "view_get": true, "task_scope": true,
-	"repositories_list": true, "repository_get": true, "todo_repositories_get": true, "todo_list": true, "todo_get": true,
+	"repositories_list": true, "repository_get": true, "review_shares_list": true, "review_comments_get": true, "todo_repositories_get": true,
+	// The canonical task lookups and their legacy aliases only read; the Inbox draft prompt points at task_list.
+	"task_list": true, "task_get": true, "todo_list": true, "todo_get": true, "personal_todo_list": true,
 	"list_followups": true, "list_places": true, "model_profiles_list": true, "model_profile_get": true,
 }
 
@@ -100,8 +102,7 @@ func (s *Service) managerOriginDecision(ctx context.Context, machine, session, s
 	origin, originMachine := o.Origin, o.MachineID
 	b.mu.Unlock()
 	if origin == OriginInbox || origin == OriginAside {
-		// A side chat is re-attested on every send like a handling chat, so a node reload keeps its read-only tools
-		// (aside_policy.go) instead of resuming it as an ordinary conversation.
+		// Keep the side's source identity across node reloads; Inbox policy remains independently enforced.
 		if originMachine == "" || s.sameMachine(machine, originMachine) {
 			return origin, true
 		}
@@ -158,10 +159,10 @@ func (s *Service) inboxModelRefusal(ctx context.Context, machine, session, origi
 			if name == "lark_search" || name == "larkcli_search" || s.ext != nil && s.ext.ConnectorTool(name) && strings.HasSuffix(name, "_search") {
 				// Global search becomes allowlistable only for a selected source with an active visibility boundary, where
 				// the provider declaration and the manager's post-result filter apply. Preserve the legacy refusal otherwise.
-				source, kind, _, known := s.inboxVisibilityTool(name)
+				source, kind, _, known := s.inboxVisibility().Tool(name)
 				visibility := fullCfg.Visibility
 				if !known || kind != "search" || visibility == nil || !visibility.DirectChats && len(visibility.Chats) == 0 ||
-					!inboxVisibilitySource(visibility, source) {
+					!visibility.AppliesTo(source) {
 					return proto.TextResult("This Inbox read profile does not allow global search; read a named source chat instead.", true), true
 				}
 			}

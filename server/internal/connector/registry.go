@@ -38,14 +38,17 @@ type Registry struct {
 	uses  map[string]*userRuleUse
 	// ruleUsed is notified when a bounded user rule consumes a turn.
 	ruleUsed func(ctx context.Context, id string, used int)
+	// autoAllowed is notified when an auto-allow rule lets a write through without a card (SetAutoAllowed).
+	autoAllowed func(ctx context.Context, ruleID, connector, action string)
 	// autoConfirm are the hub-side guarded conditional auto-confirm policies (manager.json connector_auto_confirm).
 	autoConfirm []AutoConfirmPolicy
 	off         map[string]bool // switched off by the user (SetEnabled)
 	// feedsOff are the feeds the user turned off, by connector (SetFeed).
-	feedsOff map[string]map[Feed]bool
-	// run is what Start was given, to start a connector switched on later; stop cancels a running one's Run / Watch.
-	run  *starter
-	stop map[string]context.CancelFunc
+	feedsOff        map[string]map[Feed]bool
+	archiveRevision map[string]uint64
+	// run is what Start was given. Each registered ID tracks its workers through cancellation.
+	run     *starter
+	running map[string]*connectorRun
 	// lifecycle orders whole-registry starts and stops. workers includes a removed connector until it returns.
 	lifecycle sync.Mutex
 	workers   sync.WaitGroup
@@ -64,9 +67,15 @@ type starter struct {
 	backoff watchBackoff
 }
 
+type connectorRun struct {
+	cancel  context.CancelFunc // nil after cancellation has been requested under the registry lock
+	workers sync.WaitGroup     // includes workers still exiting from an earlier switch or replacement
+}
+
 // NewRegistry holds no connector yet; rules are the write gate's (hub.json connector_gate, ValidateRules).
 func NewRegistry(rules []Rule) *Registry {
-	return &Registry{rules: rules, off: map[string]bool{}, feedsOff: map[string]map[Feed]bool{}, stop: map[string]context.CancelFunc{}}
+	return &Registry{rules: rules, off: map[string]bool{}, feedsOff: map[string]map[Feed]bool{},
+		archiveRevision: map[string]uint64{}, running: map[string]*connectorRun{}}
 }
 
 // SetUserRules sets the rules the user made from the ledger ("don't ask again in this chat", ChatRuleFor), replacing
@@ -89,6 +98,20 @@ func (r *Registry) SetUserRuleUsed(f func(ctx context.Context, id string, used i
 	r.mu.Lock()
 	r.ruleUsed = f
 	r.mu.Unlock()
+}
+
+// SetAutoAllowed registers f, told of every write an auto-allow rule (autoallow.go) lets through without a card, with
+// the rule's id, before the write runs: the manager records it in the audit (approval_rule_id).
+func (r *Registry) SetAutoAllowed(f func(ctx context.Context, ruleID, connector, action string)) {
+	r.mu.Lock()
+	r.autoAllowed = f
+	r.mu.Unlock()
+}
+
+func (r *Registry) autoAllowedHook() func(ctx context.Context, ruleID, connector, action string) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.autoAllowed
 }
 
 func (r *Registry) userRuleUsed() func(ctx context.Context, id string, used int) {
@@ -184,9 +207,9 @@ func (r *Registry) SetEnabled(id string, on bool) error {
 		r.startOneLocked(c)
 	} else {
 		r.off[id] = true
+		r.archiveRevision[id]++
 		switchedOff.Store(c, true)
-		cancel = r.stop[id]
-		delete(r.stop, id)
+		cancel = r.takeCancelLocked(id)
 	}
 	r.mu.Unlock()
 	if cancel != nil {
@@ -205,17 +228,31 @@ func CheckSwitch(c Connector) error {
 
 // StartOff marks a connector not registered yet as switched off, so adding it after Start does not run it first.
 func (r *Registry) StartOff(id string) {
+	r.startOff(id)
+}
+
+// StartOffAndWait keeps the slot registered for an atomic replacement, but
+// joins the old Run and Watch first. Serialize with enabling the same id.
+func (r *Registry) StartOffAndWait(id string) {
+	if running := r.startOff(id); running != nil {
+		running.workers.Wait()
+	}
+}
+
+func (r *Registry) startOff(id string) *connectorRun {
 	r.mu.Lock()
 	r.off[id] = true
+	r.archiveRevision[id]++
 	if c := r.currentLocked(id); comparableConnector(c) {
 		switchedOff.Store(c, true)
 	}
-	cancel := r.stop[id]
-	delete(r.stop, id)
+	running := r.running[id]
+	cancel := r.takeCancelLocked(id)
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	return running
 }
 
 // Enabled says whether a connector is switched on (every one is, until SetEnabled says otherwise).
@@ -255,6 +292,9 @@ func (r *Registry) SetFeed(id string, f Feed, on bool) error {
 			r.feedsOff[id] = map[Feed]bool{}
 		}
 		r.feedsOff[id][f] = true
+		if f == FeedArchive {
+			r.archiveRevision[id]++
+		}
 	}
 	return nil
 }
@@ -270,6 +310,15 @@ func CheckFeed(c Connector, f Feed) error {
 		return fmt.Errorf("%s has no %s", c.Name(), cp)
 	}
 	return nil
+}
+
+// ArchiveRevision changes when an outstanding archive read loses its source.
+// Switching back on or installing another connector under the same ID cannot
+// restore permission for a response already in flight.
+func (r *Registry) ArchiveRevision(id string) uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.archiveRevision[id]
 }
 
 // Feeds says whether a connector's feed is on (every one is, until SetFeed says otherwise).
@@ -315,23 +364,38 @@ func (r *Registry) Add(c Connector) error {
 // Remove stops a connector and takes it out (a plugin switched off or removed). Its switches stay, for when it
 // comes back.
 func (r *Registry) Remove(id string) {
+	r.remove(id)
+}
+
+// RemoveAndWait removes the connector and joins its workers, including any already stopping.
+// The caller must order this with registration of the same ID when the new workers must wait for the old ones.
+func (r *Registry) RemoveAndWait(id string) {
+	if running := r.remove(id); running != nil {
+		running.workers.Wait()
+	}
+}
+
+func (r *Registry) remove(id string) *connectorRun {
 	r.mu.Lock()
 	i := slices.IndexFunc(r.list, func(o Connector) bool { return o.ID() == id })
 	if i < 0 {
 		r.mu.Unlock()
-		return
+		return nil
 	}
 	c := r.list[i]
 	r.list = slices.Delete(r.list, i, i+1)
+	r.archiveRevision[id]++
 	if comparableConnector(c) {
 		switchedOff.Delete(c)
 	}
-	cancel := r.stop[id]
-	delete(r.stop, id)
+	running := r.running[id]
+	cancel := r.takeCancelLocked(id)
+	delete(r.running, id)
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	return running
 }
 
 // Replace atomically swaps the connector holding c.ID() for c. The replacement is validated (the id pattern and
@@ -354,11 +418,11 @@ func (r *Registry) Replace(c Connector) (Connector, error) {
 	if old != nil {
 		i := slices.IndexFunc(r.list, func(o Connector) bool { return o.ID() == id })
 		r.list = slices.Delete(r.list, i, i+1)
+		r.archiveRevision[id]++
 		if comparableConnector(old) {
 			switchedOff.Delete(old)
 		}
-		oldCancel = r.stop[id]
-		delete(r.stop, id)
+		oldCancel = r.takeCancelLocked(id)
 	}
 	r.list = append(r.list, c)
 	if r.off[id] && comparableConnector(c) {
@@ -480,7 +544,7 @@ func (r *Registry) ToolsFor(ctx context.Context, agents bool) []proto.Tool {
 		}
 		m := c.Manifest()
 		for _, t := range owned(c, allTools(c)) {
-			if m.ForAgents(t.Name) == agents && m.Listed(t.Name) {
+			if WorkspaceOperation(t.Name) == "" && m.ForAgents(t.Name) == agents && m.Listed(t.Name) {
 				localized := prompts.LocalizeTool(prompts.MCPTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema}, string(i18n.From(ctx)))
 				t.Description, t.InputSchema = localized.Description, localized.InputSchema
 				out = append(out, t)
@@ -519,7 +583,7 @@ type PreparedAction struct {
 
 	r       *Registry
 	through LetThrough
-	batch   *batchKey
+	batch   *batchOwner
 	batchMu sync.Mutex
 	settled bool
 	applied atomic.Bool
@@ -554,7 +618,7 @@ func (p *PreparedAction) Detach() {
 	if p.settled {
 		return
 	}
-	p.r.batches.detach(*p.batch)
+	p.r.batches.detach(p.batch.key, p.batch.grant)
 }
 
 // Discard closes any open batch without granting it when the card ends without approval.
@@ -568,7 +632,7 @@ func (p *PreparedAction) Discard() {
 		return
 	}
 	p.settled = true
-	p.r.batches.settle(*p.batch, false, "", batchNow())
+	p.r.batches.settle(p.batch.key, p.batch.grant, false, "", batchNow())
 }
 
 // Apply re-verifies connector availability and gate policy, settles any batch, executes the action
@@ -581,7 +645,7 @@ func (p *PreparedAction) Apply(ctx context.Context, cardID string) (proto.ToolRe
 		return proto.TextResult(p.action+" was already applied", true), ErrAlreadyApplied
 	}
 	c := p.r.Owner(p.action)
-	if c == nil || c.ID() != p.connectorID || !p.r.Enabled(c.ID()) {
+	if c == nil || c.ID() != p.connectorID || !p.r.Enabled(c.ID()) || !permittedWriter(ctx, c, p.action) {
 		p.Discard()
 		res := proto.ErrorResult(proto.ToolErrorUnavailable, fmt.Sprintf("%s is not available", p.action), 0)
 		return res, fmt.Errorf("%w: connector %s is unavailable or disabled", ErrPrecheckFailed, p.connectorID)
@@ -605,7 +669,7 @@ func (p *PreparedAction) Apply(ctx context.Context, cardID string) (proto.ToolRe
 		res := proto.TextResult("unknown tool "+p.action, true)
 		return res, fmt.Errorf("%w: unknown tool %s", ErrPrecheckFailed, p.action)
 	}
-	if d, rule, _ := decide(p.r.gateRules(), c.Manifest(), c.ID(), p.action, p.input, false); d == Deny {
+	if d, rule, _ := decide(p.r.gateRules(), c.Manifest(), c.ID(), p.action, p.input, false, gateCall{}); d == Deny {
 		p.Discard()
 		text := "The hub's rules (connector_gate) do not allow " + p.action + "."
 		if rule == nil {
@@ -619,7 +683,7 @@ func (p *PreparedAction) Apply(ctx context.Context, cardID string) (proto.ToolRe
 		p.batchMu.Lock()
 		if !p.settled {
 			p.settled = true
-			p.r.batches.settle(*p.batch, true, cardID, batchNow())
+			p.r.batches.settle(p.batch.key, p.batch.grant, true, cardID, batchNow())
 		}
 		p.batchMu.Unlock()
 	}
@@ -642,7 +706,7 @@ func (r *Registry) ApplyApproved(ctx context.Context, connectorID, action string
 		args = json.RawMessage(`{}`)
 	}
 	c := r.Owner(action)
-	if c == nil || c.ID() != connectorID || !r.Enabled(c.ID()) {
+	if c == nil || c.ID() != connectorID || !r.Enabled(c.ID()) || !permittedWriter(ctx, c, action) {
 		res := proto.ErrorResult(proto.ToolErrorUnavailable, fmt.Sprintf("%s is not available", action), 0)
 		return res, fmt.Errorf("%w: connector %s is unavailable or disabled", ErrPrecheckFailed, connectorID)
 	}
@@ -663,7 +727,7 @@ func (r *Registry) ApplyApproved(ctx context.Context, connectorID, action string
 		res := proto.TextResult("unknown tool "+action, true)
 		return res, fmt.Errorf("%w: unknown tool %s", ErrPrecheckFailed, action)
 	}
-	if d, rule, _ := decide(r.gateRules(), c.Manifest(), c.ID(), action, args, false); d == Deny {
+	if d, rule, _ := decide(r.gateRules(), c.Manifest(), c.ID(), action, args, false, gateCall{}); d == Deny {
 		text := "The hub's rules (connector_gate) do not allow " + action + "."
 		if rule == nil {
 			field, _ := repeatedField(args)
@@ -684,7 +748,7 @@ func (r *Registry) ApplyApproved(ctx context.Context, connectorID, action string
 // it returns a PreparedAction without executing the write yet.
 func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMessage) (*PreparedAction, *proto.ToolResult) {
 	c := r.Owner(name)
-	if c == nil {
+	if c == nil || !permittedWriter(ctx, c, name) {
 		res := proto.TextResult("unknown tool "+name, true)
 		return nil, &res
 	}
@@ -703,7 +767,7 @@ func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMe
 		res := proto.ErrorResult(kind, fmt.Sprintf("%s is not available: %s", c.Name(), why), 0)
 		return nil, &res
 	}
-	if t, ok := As[ReadTools](c); ok && has(t.Tools(), name) {
+	if t, ok := As[ReadTools](c); ok && WorkspaceOperation(name) == "" && has(t.Tools(), name) {
 		if it, ok := t.(ImageTools); ok { // its answer may carry pictures for the model (#8484)
 			a, err := it.CallImages(ctx, name, args)
 			if err != nil {
@@ -721,7 +785,7 @@ func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMe
 		res := proto.TextResult("unknown tool "+name, true)
 		return nil, &res
 	}
-	plan := prepareGate(ctx, r.gateRules(), r.autoConfirmPolicies(), gatePolicy{ledger: r.ledger(), batches: &r.batches}, c, a, name, args, r.userRuleUsed())
+	plan := prepareGate(ctx, r.gateRules(), r.autoConfirmPolicies(), gatePolicy{ledger: r.ledger(), batches: &r.batches, autoAllowed: r.autoAllowedHook()}, c, a, name, args, r.userRuleUsed())
 	if plan.result != nil {
 		return nil, plan.result
 	}
@@ -774,6 +838,9 @@ func (r *Registry) Call(ctx context.Context, name string, args json.RawMessage, 
 // Run runs the tool name the user themselves asked for (the app's reply box, sent by their own hand): no gate. The
 // gate is there for what the AI writes; asking the user to allow what they just sent would be asking them twice.
 func (r *Registry) Run(ctx context.Context, name string, args json.RawMessage) proto.ToolResult {
+	if WorkspaceOperation(name) != "" {
+		return proto.TextResult("unknown tool "+name, true)
+	}
 	return r.call(ctx, name, args, nil, false)
 }
 

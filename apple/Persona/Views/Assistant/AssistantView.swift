@@ -1,4 +1,8 @@
 import BeautifulUI
+#if os(iOS)
+import PersonaModuleAPI
+import PersonaWire
+#endif
 import PhotosUI
 import SwiftUI
 
@@ -32,8 +36,14 @@ struct AssistantView: View {
     @Environment(\.padRouter) private var padRouter
     #endif
     @State private var pending: PendingStart?
+    /// This page's id for a call from its new conversation (`StarterCall.page`) where there is no Sidebar layout around
+    /// it (`starterPageID`): the classic layouts switch the split and the drawer inside this view, which keeps it.
+    @State private var starterPage = UUID()
     /// Pages pushed by value: the shell's Inbox and Machines (and what they push themselves).
     @State private var path = NavigationPath()
+    #if os(iOS)
+    @State private var drawerDirectionChat: SessionKey?
+    #endif
     #if os(iOS)
     /// The Sidebar layout (#6332): this page is the root of the page beside the sidebar, without a stack of its own; its
     /// pages go on that page's one path (`unifiedPath`), every place a value there, so a pick in the sidebar replaces
@@ -86,8 +96,6 @@ struct AssistantView: View {
     @State private var openedSpace: DomainSpacePage?
     /// What a space conversation's category chips take under the top bar (#13500): the conversation leaves it free.
     @State private var categoriesHeight: CGFloat = 0
-    /// The conversation's pinned card's height under the bar, folded or open (#23000): the conversation leaves it free.
-    @State private var pinnedHeight: CGFloat = 0
     @State private var showRecordings = false
     /// The sidebar (Chat History, or a drag to the right anywhere on the page): docs/apple/ios.md「Persona top bar and sidebar」.
     @State private var drawer = AssistantDrawer()
@@ -149,6 +157,23 @@ struct AssistantView: View {
         return shell?.request
     }
 
+    private var sidebarDirectionAgent: SessionKey? {
+        if let shell { return shell.sidebarDirectionAgent }
+        #if os(iOS)
+        return padRouter?.sidebarDirectionAgent
+        #else
+        return nil
+        #endif
+    }
+
+    #if os(iOS)
+    private var directionChat: Binding<SessionKey?> {
+        guard let unified else { return $drawerDirectionChat }
+        @Bindable var sidebar = unified
+        return $sidebar.directionAgent
+    }
+    #endif
+
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("AssistantView")
@@ -205,6 +230,7 @@ struct AssistantView: View {
                                     // The conversation, not the page pushed over it (the same one open: no change to see).
                                     if places { leavePlace() }
                                 },
+                                openDirectionAgent: { openSidebarDirectionAgent($0) },
                                 newConversation: { newConversation(); drawer.close(); if places { leavePlace() } },
                                 // The iPad's column: places, each keeping its stack (`show`, docs/design/sidebar-navigation.md).
                                 openProfile: places ? { show(.profile) } : { drawer.close(); navPath.wrappedValue.append(AssistantProfileRootRoute()) },
@@ -285,11 +311,21 @@ struct AssistantView: View {
         #endif
     }
 
+    /// A direction chat is pushed by view, outside the value path.
+    private var agentNavigationDepth: Int {
+        let depth = navPath.wrappedValue.count
+        #if os(iOS)
+        return directionChat.wrappedValue == nil ? depth : depth + 1
+        #else
+        return depth
+        #endif
+    }
+
     /// Nothing pushed on the page: the sidebar's drag only works here (pushed pages have their own back swipe).
     private var atRoot: Bool {
         var pushed = showKnowledge || showRoutines || showTodos || openedExtension != nil || showHealth || showRecordings
             || openedSpace != nil
-            || !navPath.wrappedValue.isEmpty
+            || agentNavigationDepth != 0
         #if DEBUG
         pushed = pushed || showAvatars
         #endif
@@ -335,7 +371,7 @@ struct AssistantView: View {
                           launcherModel: starterModelBinding, mode: $starterMode,
                           effort: effortBinding(in: nil), openInbox: openFromOutside,
                           onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
-                          resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }) { text, images in
+                          resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, call: starterCall) { text, images in
                     Task { await start(text, images) }
                 }
                 .onAppear {
@@ -349,17 +385,23 @@ struct AssistantView: View {
                               launcherModel: starterModelBinding, mode: $starterMode,
                               effort: effortBinding(in: nil),
                               onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
-                              resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }) { text, images in
+                              resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }, call: starterCall) { text, images in
                     Task { await start(text, images) }
                 }
                 .onAppear { NewChatCheck.shared.homeAppeared() }
             }
+        }
+        .onChange(of: showsStarter) { _, shown in
+            if !shown { model.voice?.leaveStarter(page: starterPageID) }
         }
     }
 
     /// The root with its top bar, the lift layer and the pages it pushes: split from `stack` for Xcode 26.0 (#5333).
     private var dressedRoot: some View {
         AnyView(rootPage)
+        #if os(iOS)
+        .pushedAgentChat(directionChat)
+        #endif
         .navigationDestination(isPresented: $showKnowledge) { KnowledgeView() }
         .navigationDestination(isPresented: $showRecordings) {
             RecordingsPage()
@@ -379,6 +421,7 @@ struct AssistantView: View {
             DirectionPage(id: $0.id)
                 .modifier(InboxDestinationEnvironment(chat: inboxChatPush, openFeishu: { navPath.wrappedValue.append($0) }))
         }
+        .navigationDestination(for: HubLinkSheet.self) { $0.destination.environment(\.detailPushed, true) }
         .navigationDestination(isPresented: $showHealth) { healthPage }
         .navigationDestination(item: $openedSpace) { spacePage($0) }
         .modifier(ShellDestinations(path: $path, enabled: placesByValue && !embedded, inboxChat: inboxChatPush))
@@ -426,11 +469,8 @@ struct AssistantView: View {
         }
         // A space conversation's categories under the bar (#13500); the conversation leaves their height free.
         .overlay(alignment: .top) { spaceCategories }
-        // The conversation's pinned card under the bar (#23000), and under the categories when there are any; the
-        // conversation leaves its height free, folded or open, and leaves the card out of the transcript.
-        .overlay(alignment: .top) { pinnedCard }
-        .environment(\.assistantTopExtra, (currentSpace == nil ? 0 : categoriesHeight) + pinnedHeight)
-        .environment(\.pinnedCardShown, true)
+        // The progress summary the hub pins is no longer drawn here (#25535): the capsule row's Summary entry opens it.
+        .environment(\.assistantTopExtra, currentSpace == nil ? 0 : categoriesHeight)
         #if os(iOS)
         // A message pressed in the conversation, over the bar too: the whole page dims (#3188).
         .overlay { MessageLiftHostLayer(host: liftHost) }
@@ -486,6 +526,14 @@ struct AssistantView: View {
                 guard let serial, serial > handledRequest else { return }
                 handledRequest = serial
                 show(request?.page)
+            }
+            .onChange(of: sidebarDirectionAgent, initial: true) { _, key in
+                guard let key else { return }
+                shell?.sidebarDirectionAgent = nil
+                #if os(iOS)
+                padRouter?.sidebarDirectionAgent = nil
+                #endif
+                openSidebarDirectionAgent(key)
             }
             // A space's own place (Health's, #24916) handed its first message over: the start, the message coming and
             // a failure all belong here. Each ask once, as the requests above.
@@ -558,9 +606,16 @@ struct AssistantView: View {
             .onChange(of: activeFoldPlace) { _, page in
                 if !leaving { foldNav?.recordPlace(page, tree: builtTree, shown: shownTree) }
             }
-            .onChange(of: navPath.wrappedValue.count) { _, depth in
+            .onChange(of: agentNavigationDepth) { _, depth in
                 if !leaving { foldNav?.assistantPathDepthChanged(depth, tree: builtTree, shown: shownTree) }
             }
+            #if os(iOS)
+            .onChange(of: directionChat.wrappedValue) { old, key in
+                if let old, key == nil, !leaving {
+                    foldNav?.dismissDirectionAgent(old, tree: builtTree, shown: shownTree)
+                }
+            }
+            #endif
             .onAppear { restoreFoldNavigationIfNeeded() })
     }
 
@@ -703,15 +758,25 @@ struct AssistantView: View {
     /// forwarding this environment value to its destination pages.
     private var inboxChatPush: ((InboxChatRoute) -> Void)? {
         guard placesByValue else { return nil }
-        return { route in
-            #if DEBUG
-            ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
-            #endif
+        return { pushAgent($0) }
+    }
+
+    private func pushAgent(_ route: InboxChatRoute, fromDirection: Bool = false) {
+        #if DEBUG
+        ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
+        #endif
+        #if os(iOS)
+        if fromDirection {
+            directionChat.wrappedValue = route.key
+        } else {
             navPath.wrappedValue.append(route)
-            if !leaving {
-                foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: navPath.wrappedValue.count,
-                                              tree: builtTree, shown: shownTree)
-            }
+        }
+        #else
+        navPath.wrappedValue.append(route)
+        #endif
+        if !leaving {
+            foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: agentNavigationDepth,
+                                          fromDirection: fromDirection, tree: builtTree, shown: shownTree)
         }
     }
 
@@ -773,13 +838,36 @@ struct AssistantView: View {
                     show(place)
                 }
                 if let agent = restore.agent {
-                    navPath.wrappedValue.append(InboxChatRoute(key: agent.key, manager: agent.manager))
-                    foldNav.recordAssistantAgent(key: agent.key, manager: agent.manager,
-                                                 depth: navPath.wrappedValue.count,
-                                                 tree: builtTree, shown: shownTree)
+                    pushAgent(InboxChatRoute(key: agent.key, manager: agent.manager), fromDirection: agent.fromDirection)
                 }
             }
         }
+    }
+
+    /// A worker or filed Agent is a drill-down over the selected Assistant conversation.
+    private func openSidebarDirectionAgent(_ key: SessionKey) {
+        // A wide column can be beside another page. Keep its sidebar picks on their existing route.
+        if taskDetailByValue && (!atRoot || unified?.atRoot != true) {
+            openTodoAgentChat(key, in: model)
+            return
+        }
+        let chat: ((InboxChatRoute) -> Void)? = placesByValue ? { route in
+            if atRoot && unified?.atRoot != false {
+                pushAgent(route, fromDirection: true)
+                return
+            }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                leavePlace()
+                backToRoot()
+                pushAgent(route, fromDirection: true)
+            }
+        } : nil
+        underDrawer {
+            openTodoAgentChat(key, in: model, push: conversationAgentPush(chat))
+        }
+        if activeDrawer.isOut { activeDrawer.close() }
     }
 
     /// A page the shell asked for (the drawer, the home page): from the conversation's root, so back comes to it. A place
@@ -930,7 +1018,7 @@ struct AssistantView: View {
             } else if let route = value.base as? SidebarRoute {
                 sidebarPage(route)
             } else {
-                SidebarAgentsRootPage(value: value)
+                SidebarAgentsRootPage(value: value, path: navPath)
             }
         }
         .id(value)
@@ -1052,19 +1140,6 @@ struct AssistantView: View {
         present(.space(slug))
     }
 
-    /// The conversation's pinned card, under the bar (and the categories): nothing while it has none (#23000). The
-    /// conversation leaves its height free, folded or open: the card never covers it.
-    @ViewBuilder private var pinnedCard: some View {
-        if let key = current, pending == nil {
-            GeometryReader { g in
-                // Right under the bar its page color reaches up to the fog's solid part; under categories or a rail, not.
-                PinnedCard(conversation: key, page: g.size.height, room: $pinnedHeight,
-                           above: currentSpace == nil && railEdge == nil ? AssistantTopBar.height - AssistantTopBar.fogSolid : 0)
-            }
-            .padding(.top, AssistantTopBar.room(railEdge) + (currentSpace == nil ? 0 : categoriesHeight))
-        }
-    }
-
     /// The chips of the open space conversation's categories, under the top bar, measured for the room they take.
     @ViewBuilder private var spaceCategories: some View {
         if let key = current, pending == nil, currentSpace != nil {
@@ -1136,6 +1211,7 @@ struct AssistantView: View {
         openedSpace = nil
         showRecordings = false
         #if os(iOS)
+        directionChat.wrappedValue = nil
         // A task pushed beside the sidebar (regular width, `detailPresentation`) is a page of this stack too: going
         // back to the root, or to another conversation, takes it away (else the next chat would push it again). A
         // phone's task sheet stays as it was.
@@ -1211,7 +1287,7 @@ struct AssistantView: View {
     private func resend(_ m: FailedStart.Message?) {
         // A start under way holds every page's first message, Resend's too: a space's page still shows its own failed one,
         // with its Resend, while another page's start spins up (#19500), and two starts would race for `pending`.
-        guard let m, pending == nil, let api = model.api else { return }
+        guard let m, pending == nil, let api = model.api, model.assistantStarts.mayStart(space: m.space, group: api.group) else { return }
         if m.space == nil, let offline = model.assistantManagerOffline {
             model.toast = Toast(ManagerOfflineNote.text(offline), style: .error)
             return
@@ -1229,6 +1305,26 @@ struct AssistantView: View {
     private func deleteFailed(_ m: FailedStart.Message?) { deleteFailedStart(m, in: model, store: failedStart) }
 
     private func effortBinding(in space: String?) -> Binding<String> { picks.effortBinding(in: space) }
+
+    /// The new-conversation page's call (docs/assistant/voice.md 6.14): the phone icon opens the conversation as a typed
+    /// first message opens it, with nothing sent, and the call starts there (`StarterCall.persona`). Persona's own page
+    /// only (not Health's or a space's). It moves the page to the conversation only while the page still shows its new
+    /// conversation at its root with nothing starting there.
+    private var starterCall: StarterCall? {
+        guard let api = model.api else { return nil }
+        return .persona(model: model, group: api.group, page: starterPageID,
+                        choice: { api, main in startChoice(space: nil, api: api, includeEffort: true, main: main) },
+                        onPage: { pending == nil && atRoot }, began: { starterEffort = nil })
+    }
+
+    /// The page shows its new conversation, where a call from it is on its way: once it does not (another conversation,
+    /// a pushed page), that call is given up (`ConversationVoice.leaveStarter`).
+    private var showsStarter: Bool { current == nil && atRoot }
+
+    /// The new conversation's page id, one per window (`StarterCall.page`). In the Sidebar layout the window's
+    /// (`UnifiedSidebar.starterPage`): this view is the split's root there and is drawn anew when the window's width
+    /// crosses compact and regular, so a call on its way keeps its page. Elsewhere this view's own.
+    private var starterPageID: UUID { unified?.starterPage ?? starterPage }
 
     private func startChoice(space: String?, api: APIClient, includeEffort: Bool, main: Bool) -> FailedStart.Choice {
         let pick = AssistantStarterChoice.request(launcher: space == nil ? starterLauncher : healthLauncherPick.wrappedValue,
@@ -1251,6 +1347,9 @@ struct AssistantView: View {
     private func start(_ text: String, _ images: [ImagePayload], space: String? = nil, op: UUID = UUID(),
                        resending: FailedStart.Message? = nil) async {
         guard let api = model.api else { return }
+        // One start at a time on Persona's page (#31254 review B1): a call's start under way holds it, and the two would
+        // both open the main conversation on the main page before there is one. Health's and a space's never do.
+        guard model.assistantStarts.mayStart(space: space, group: api.group) else { return }
         let makesMain = space == nil && model.assistantConfig != nil && model.assistantMain == nil
         var choice = resending?.choice ?? startChoice(space: space, api: api, includeEffort: resending == nil, main: makesMain)
         if resending == nil { starterEffort = nil }
@@ -1270,11 +1369,8 @@ struct AssistantView: View {
         withAnimation(Theme.Motion.standard) { pending = PendingStart(text: text, imageCount: images.count, op: op) }
         let newChat = model.assistantNewChat
         do {
-            let s = try await AssistantStart.run(receipts: model.hubFeatures.contains(AssistantStart.feature), op: op) { [choice] op in
-                try await api.startConversation(prompt: text, images: images, launcher: choice.launcher, model: choice.model,
-                                                permissionMode: choice.permissionMode, effort: choice.effort,
-                                                main: choice.main, space: space, opID: op)
-            }
+            let s = try await model.assistantStarts.typed(api: api, receipts: model.hubFeatures.contains(AssistantStart.feature),
+                                                          text: text, images: images, choice: choice, space: space, op: op)
             if choice.main { Task { await model.refreshAssistant() } }
             let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat,
                                                   pendingOp: pending?.op, op: op, succeeded: true,
@@ -1332,6 +1428,8 @@ struct FirstMessagePending: View {
     var pending: PendingStart
     var name: String
     var shell: Bool
+    /// Its Resend can go now: not while another start holds the page (`AssistantStarts`).
+    var resendable = true
     /// A failed one's Resend and Delete (#1368).
     var resend: () -> Void = {}
     var delete: () -> Void = {}
@@ -1342,7 +1440,7 @@ struct FirstMessagePending: View {
                 // As the chat keeps a message that did not go: the red mark's menu sends it again or deletes it.
                 DayLine(date: failed.at)
                 PendingBubble(msg: PendingMessage(id: failed.op, text: failed.text, images: failed.images, state: .failed, createdAt: failed.at),
-                              retry: resend, discard: delete)
+                              retry: resend, discard: delete, canRetry: resendable)
                     .chatMark("chat.outbox.failed.\(failed.op.uuidString)")
             } else {
                 DayLine(date: .now)
@@ -1383,9 +1481,14 @@ struct AssistantHome: View {
     var onTokenUsage: (() -> Void)? = nil
     var resend: () -> Void = {}
     var delete: () -> Void = {}
+    /// The composer's phone icon opens the conversation for a call (docs/assistant/voice.md 6.14).
+    var call: StarterCall? = nil
     var send: (String, [ImagePayload]) -> Void
     @State private var route: ReadinessRoute?
     @State private var starterModels = AssistantStarterModels()
+
+    /// A start under way on Persona's page (a call's too, `AssistantStarts`): nothing else starts until it settles.
+    private var starting: Bool { model.assistantStarts.busy(model.api?.group ?? "") }
 
     private var starterMachine: MachineRef { model.hubRef(model.assistantConfig?.machineID ?? model.hubMachineID) }
     private var starterManager: String? { model.api(starterMachine.group)?.currentAssistantSettings().managerID }
@@ -1402,13 +1505,14 @@ struct AssistantHome: View {
     /// How far the page fades out above the chips and the field.
     private static let fade = Theme.Space.xl
 
-    /// Nothing can be sent: a first message is spinning up, or the manager the page shows is offline.
-    private var blocked: Bool { pending != nil || model.assistantManagerOffline != nil }
+    /// Nothing can be sent: a first message is spinning up, a call's start is under way (`starting`), or the manager the
+    /// page shows is offline.
+    private var blocked: Bool { pending != nil || starting || model.assistantManagerOffline != nil }
 
     var body: some View {
         ScrollView {
             if let pending {
-                FirstMessagePending(pending: pending, name: model.assistantShownName, shell: false, resend: resend, delete: delete)
+                FirstMessagePending(pending: pending, name: model.assistantShownName, shell: false, resendable: !starting, resend: resend, delete: delete)
                     // The page's height inside its margins, the message at its bottom (a long one runs up out of it, as the
                     // chat shows its newest end).
                     .containerRelativeFrame(.vertical, alignment: .bottom)
@@ -1419,6 +1523,7 @@ struct AssistantHome: View {
             } else {
                 VStack(alignment: .leading, spacing: Theme.Space.xl) {
                     AssistantWelcome(send: sendChecked, openHelp: { route = .help($0, machine: nil) }, onTokenUsage: onTokenUsage)
+                        .disabled(starting) // its suggestions start a conversation too
                 }
                 .padding(.horizontal, Theme.Space.xl)
                 .padding(.bottom, Theme.Space.xl)
@@ -1451,11 +1556,15 @@ struct AssistantHome: View {
                         ReadinessHomeCard(route: $route)
                     }
                 }
+                // A call's start holds the page (the call was hung up, or its row went): say why it waits (#31254).
+                if StarterOpeningLine.shows(starting: starting, pending: pending != nil, call: call, voice: model.voice) {
+                    StarterOpeningLine()
+                }
                 if let m = model.assistantManagerOffline { ManagerOfflineNote(manager: m) }
                 if ChatComposerKind.padCard {
                     // The iPad: the iPhone's composer, the launcher, mode and effort in its model menu (#2779).
                     StarterComposer(disabled: blocked, shell: StarterComposer.ShellModes(launcher: $launcher, launcherModel: $launcherModel, mode: $mode, effort: $effort),
-                                    gate: model.readinessGate(route: $route), offersClear: cleared && pending == nil, send: send)
+                                    gate: model.readinessGate(route: $route), offersClear: cleared && pending == nil, call: call, send: send)
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: Theme.Space.s) {
@@ -1715,11 +1824,12 @@ struct WelcomeFold: PreferenceKey {
 
 struct TypingIndicator: View {
     var text: String
+    var compact = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var phase = 0.0
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { shimmer } else { dots }
+        if compact { compactStatus } else if AppStyle.current.usesBeautifulUI { shimmer } else { dots }
     }
 
     /// The BeautifulUI style: its thinking header while it works, the sparkle and the words with the shimmer across them.
@@ -1736,14 +1846,7 @@ struct TypingIndicator: View {
 
     private var dots: some View {
         HStack(spacing: Theme.Space.m) {
-            HStack(spacing: Theme.Space.xs) {
-                ForEach(0..<3) { i in
-                    Circle()
-                        .fill(Theme.accent)
-                        .scaledFrame(width: Theme.Size.dotS, height: Theme.Size.dotS)
-                        .opacity(0.35 + 0.65 * max(0, sin(phase + Double(i) * 0.9)))
-                }
-            }
+            dotRow(phase: phase, ink: Theme.accent)
             Text(text).font(Theme.Font.secondary).foregroundStyle(.secondary).contentTransition(.opacity)
         }
         .onAppear {
@@ -1751,14 +1854,41 @@ struct TypingIndicator: View {
             withAnimation(.linear(duration: 1.2).repeatForever(autoreverses: false)) { phase = .pi * 2 }
         }
     }
+
+    private var compactStatus: some View {
+        HStack(spacing: Theme.Space.sm) {
+            if !reduceMotion {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.secondary)
+                    .accessibilityHidden(true)
+            }
+            Text(text).lineLimit(1)
+        }
+        .font(Theme.Font.caption)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func dotRow(phase: Double?, ink: Color) -> some View {
+        HStack(spacing: Theme.Space.xs) {
+            ForEach(0..<3) { i in
+                Circle()
+                    .fill(ink)
+                    .scaledFrame(width: Theme.Size.dotS, height: Theme.Size.dotS)
+                    .opacity(phase.map { 0.35 + 0.65 * max(0, sin($0 + Double(i) * 0.9)) } ?? 1)
+            }
+        }
+    }
 }
 
 /// Composer for a conversation that does not exist yet, sent through `send` (it starts the conversation). In the shell
 /// it is a conversation's composer (#3805): `ShellComposerBar`, the iPhone's attach panel on a tap of + and its menu on
-/// touch and hold (#3225), the iPad's + menu, and the same rows (`AttachMoreSection.common`). What differs is what a
+/// touch and hold (#3225), the iPad's + menu, and the same attachment rows (`AttachMenuSection.common`). What differs is what a
 /// conversation that is not there yet cannot have: it keeps its text, quotes and attachments in `StarterDraft`, picks the
-/// launcher, mode and effort to start with (`StarterModesMenu`), and offers no voice call. Elsewhere (Health, the Mac,
-/// visionOS) the chat's input line (`ComposerRow`).
+/// launcher, mode and effort to start with (`StarterModesMenu`), and its phone icon opens the conversation for the call
+/// (`call`, docs/assistant/voice.md 6.14): Persona's own new conversation only, where the hub takes a call. Elsewhere
+/// (Health, the Mac, visionOS) the chat's input line (`ComposerRow`).
 struct StarterComposer: View {
     @Environment(AppModel.self) private var model
     var disabled: Bool
@@ -1775,6 +1905,9 @@ struct StarterComposer: View {
     var gate: SendGate? = nil
     /// The cleared main conversation (#5100): `/clear` is listed and does nothing. It never starts the new chat.
     var offersClear = false
+    /// The phone icon's call (docs/assistant/voice.md 6.14): Persona's new conversation, and its main page before there
+    /// is a main conversation, open the conversation for it. nil (Health, a space): no phone icon.
+    var call: StarterCall? = nil
     var send: (String, [ImagePayload]) -> Void
 
     struct ShellModes {
@@ -1802,9 +1935,28 @@ struct StarterComposer: View {
     #if os(iOS)
     /// The iPhone's 「+」 panel (`AttachSheet`), as in a conversation.
     @State private var attachPanel = AttachPanel()
+    @State private var mentionFilter: MentionSource.Filter?
     #endif
+    /// The @ list's hardware keys, and the @word it was put away for (Escape, a swipe down; `MentionMenuKeys`).
+    @State private var mentionKeys = MentionMenuKeys()
+    /// Escape dismissed the open "/" list while keeping focus in the box.
+    @State private var slashDismissed = false
     @State private var selection: TextSelection?
-    @FocusState private var focused: Bool
+    @FocusState private var fieldFocused: Bool
+    #if os(iOS)
+    @State private var shellFocused = false
+    private var focused: Bool {
+        get { shell != nil ? shellFocused : fieldFocused }
+        nonmutating set {
+            if shell != nil { shellFocused = newValue } else { fieldFocused = newValue }
+        }
+    }
+    #else
+    private var focused: Bool {
+        get { fieldFocused }
+        nonmutating set { fieldFocused = newValue }
+    }
+    #endif
     @Environment(\.scenePhase) private var phase
     /// What it holds for the next message, kept by the app for the new conversation as a chat's draft is (#2626): the
     /// composer is built again with the whole tree when iOS snapshots the app in another width on its way to the
@@ -1825,7 +1977,18 @@ struct StarterComposer: View {
         get { draft.quotes }
         nonmutating set { draft.quotes = newValue }
     }
-    private var textBinding: Binding<String> { Binding(get: { text }, set: { text = $0 }) }
+    /// The draft as the field edits it; a hardware Return or Tab typed right after the open @ list's word picks its row
+    /// (`MentionMenuKeys.takesTypedPick`).
+    private var textBinding: Binding<String> {
+        Binding(get: { text }, set: { new in
+            if mentionKeys.takesTypedPick(from: text, to: new, hardware: MentionMenuKeys.hardwareKeyboard,
+                                          composing: TypedText.composingFocused, keyHeld: MentionMenuKeys.lineBreakKeyHeld) {
+                MentionTypedPick.restoreField(text, over: new)
+                return
+            }
+            text = new
+        })
+    }
     private var imagesBinding: Binding<[(UIImage, ImagePayload)]> { Binding(get: { images }, set: { images = $0 }) }
     private var quotesBinding: Binding<[ContextRef]> { Binding(get: { quotes }, set: { quotes = $0 }) }
     private var files: FileAttachments { draft.held.files }
@@ -1846,21 +2009,54 @@ struct StarterComposer: View {
         images.count + draft.held.ready.count + videos.items.count + quotes.count
     }
 
+    /// What a send from the composer does (its ↑, ⏎, dictation's ↑, the + panel's Send).
+    nonisolated enum Submit: Equatable, Sendable {
+        /// The page is held (a start under way, an offline assistant): nothing goes and the draft stays.
+        case wait
+        /// `/clear` on the cleared main conversation: the draft goes, nothing is sent.
+        case clearCommand
+        /// The main conversation cannot answer yet: Send goes to what is missing, the draft stays.
+        case gate
+        /// Nothing to send yet (an upload under way, an empty draft).
+        case nothing
+        case send
+    }
+
+    /// `disabled` first: dictation's ↑ and the + panel's Send reach here without the composer's own button, and a draft
+    /// sent while the page is held was cleared and then dropped by the page's start (#31254 review).
+    nonisolated static func submitting(disabled: Bool, clearCommand: Bool, gated: Bool, busy: Bool, empty: Bool) -> Submit {
+        if disabled { return .wait }
+        if clearCommand { return .clearCommand }
+        if gated { return .gate }
+        if busy || empty { return .nothing }
+        return .send
+    }
+
     private func submit() {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if offersClear, MainClearCommand.isCommand(t, attachments: attachedCount) {
-            text = ""
-            return
-        }
-        if let gate { gate.action(); return } // nothing goes and nothing is queued: the draft stays
         let ready = draft.held.ready
         // Nothing to send: a second ⏎ on the Mac before the field redraws (#785) would start an empty conversation.
-        guard !draft.held.busy, !t.isEmpty || !images.isEmpty || !ready.isEmpty || !quotes.isEmpty else { return }
+        switch Self.submitting(disabled: disabled, clearCommand: offersClear && MainClearCommand.isCommand(t, attachments: attachedCount),
+                               gated: gate != nil, busy: draft.held.busy,
+                               empty: t.isEmpty && images.isEmpty && ready.isEmpty && quotes.isEmpty) {
+        case .wait, .nothing:
+            return
+        case .clearCommand:
+            selection = nil
+            text = ""
+            return
+        case .gate:
+            gate?.action() // nothing goes and nothing is queued: the draft stays
+            return
+        case .send:
+            break
+        }
         // The keyboard goes down with the send: the conversation that takes over has a field of its own, and the keyboard
         // coming back up and going down again on the way moved the first message up and down with it (#1911).
         focused = false
         if let shell { shell.effort = starterModels.retained(shell.effort, source: effortSource) }
         send(draft.message(t, files: ready), images.map(\.1))
+        selection = nil
         draft.sent()
     }
 
@@ -1880,14 +2076,17 @@ struct StarterComposer: View {
     }
 
     #if os(iOS)
-    /// What + offers besides photos and files, as in a conversation (`AttachMoreSection.common`): an agent's quick
-    /// commands are not Persona's.
-    private var moreSections: [AttachMoreSection] {
-        var sections = AttachMoreSection.common(camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
+    private var composerPlacement: UIPlacementProjection? {
+        model.link(machine.group)?.uiPlacementProjection(in: ComposerActionPlacement.region.id)
+    }
+
+    /// The attachment menu on iPhone (touch and hold) and on iPad (tap).
+    private var attachMenuSections: [AttachMenuSection] {
+        var sections = AttachMenuSection.common(camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
                                                 scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
-                                                modules: Modules.registry.composerActions, open: { moduleSheet = $0 }, mention: { typeMention() },
+                                                modules: Modules.registry.composerActions, open: { moduleSheet = $0 }, placement: composerPlacement, mention: reference,
                                                 context: { contextPick = $0 })
-        if let prompts = AttachMoreSection.prompts(declarations.prompts, fill: { prompt in
+        if let prompts = AttachMenuSection.prompts(declarations.prompts, placement: composerPlacement, fill: { prompt in
             text = ExtensionTextContributions.filling(prompt)
             selection = TextSelection(insertionPoint: text.endIndex)
             focused = true
@@ -1901,21 +2100,27 @@ struct StarterComposer: View {
     /// The iPhone's tap on + in the shell's composer; nil on the iPad (its + is the menu) and for the input line.
     private var attachOpener: ((CGRect) -> Void)? {
         #if os(iOS)
-        shell == nil ? nil : attachPanel.opener(focused: $focused)
+        shell == nil ? nil : attachPanel.opener(focused: Binding(get: { focused }, set: { focused = $0 }))
         #else
         nil
         #endif
     }
 
     #if os(iOS)
-    private var attachHost: AttachSheetHost<AttachMoreRows> {
+    private var attachHost: AttachSheetHost {
         // past the hub's pictures a pick goes as a file (`add`), so the panel takes as many as the files have room for too
         AttachSheetHost(panel: attachPanel, caption: textBinding,
                         photoRoom: limits.roomLeft(holding: images.count) + max(0, FileAttachments.most - files.items.count),
                         videoRoom: max(0, VideoAttachments.most - videos.items.count),
                         camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
-                        files: { showFiles = true }, allPhotos: { showPhotos = true }, showsMore: true,
-                        more: { AttachMoreRows(panel: attachPanel, sections: moreSections) }) { outcome in
+                        scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
+                        files: { showFiles = true }, placement: composerPlacement, allPhotos: { showPhotos = true },
+                        reference: { action in
+                            switch action {
+                            case .pick(let kind): contextPick = kind
+                            default: reference(action)
+                            }
+                        }) { outcome in
             switch outcome {
             case .then(let picks, let action):
                 Task { await draft.held.addPicked(picks, machine: machine, model: model, limits: limits, dest: uploadDest) }
@@ -1932,16 +2137,53 @@ struct StarterComposer: View {
     }
     #endif
 
-    /// The `@word` before the caret, for the @ list (#2319): the shell's composer only, while it has the keyboard.
+    /// The `@word` before the caret, for the @ list (#2319), while the composer has the keyboard.
     private var mentionToken: MentionToken? {
-        guard shell != nil, focused, !disabled else { return nil }
+        guard focused, !disabled, shell != nil || offersRoleMentions else { return nil }
         if TypedText.composingFocused { return nil } // Pinyin still marked: the list waits for the confirmed words
         return MentionToken.at(text, selection: selection)
     }
 
+    /// The @word whose list is up, unless Escape or a swipe down put it away (`MentionMenuKeys`).
+    private var mentionShown: MentionToken? {
+        mentionToken.flatMap { mentionKeys.shows($0) ? $0 : nil }
+    }
+
+    /// The field's ↑ ↓ Return and Escape while the @ list is up, or Escape while the "/" list is up.
+    private var mentionListKeys: ComposerListKeys? {
+        mentionShown.map { ComposerListKeys(keys: mentionKeys, token: $0) }
+    }
+
+    private var slashRows: [SlashMenuRow] {
+        guard offersClear, focused, !slashDismissed else { return [] }
+        return SlashMenuRow.matching(text, in: [.clear])
+    }
+
+    private var activeListKeys: ComposerListKeys? {
+        if let mentionListKeys { return mentionListKeys }
+        guard !slashRows.isEmpty else { return nil }
+        return ComposerListKeys(dismissID: "slash") {
+            withAnimation(Theme.Motion.standard) { slashDismissed = true }
+        }
+    }
+
     /// A new conversation has no files or folder yet: Persona's workspaces, the other sessions, and what a typed
     /// absolute or ~ path lists on the assistant's machine. Health and the frozen Mac/visionOS starters keep theirs.
-    private var mentionSource: MentionSource { MentionSource(machine: machine, workspaces: offersWorkspaceMentions) }
+    private var mentionSource: MentionSource {
+        #if os(iOS)
+        let filter = mentionFilter
+        #else
+        let filter: MentionSource.Filter? = nil
+        #endif
+        return MentionSource(machine: machine, workspaces: filter == nil && offersWorkspaceMentions,
+                             roles: filter == nil && offersRoleMentions, rolesOnly: shell == nil,
+                             directions: filter == nil && shell != nil && offersWorkspaceMentions ? .init(manager: starterManager) : nil,
+                             filter: filter)
+    }
+
+    private var offersRoleMentions: Bool {
+        model.collaborationRolesEnabled(in: machine.group, manager: starterManager)
+    }
 
     private var offersWorkspaceMentions: Bool {
         #if os(iOS)
@@ -1951,11 +2193,21 @@ struct StarterComposer: View {
         #endif
     }
 
+    #if os(iOS)
+    private func reference(_ action: AttachContextAction) {
+        typeMention()
+        mentionFilter = action.filter
+    }
+    #endif
+
     private func typeMention() {
+        #if os(iOS)
+        mentionFilter = nil
+        #endif
         let caret = focused ? PathInsert.range(selection, in: text)?.lowerBound : nil // an unfocused field's is stale
         let r = MentionToken.typing(in: text, caret: caret ?? text.utf16.count)
         text = r.text
-        selection = .cursor(utf16: r.caret)
+        selection = .cursor(utf16: r.caret, in: text)
         focused = true
     }
 
@@ -1973,6 +2225,30 @@ struct StarterComposer: View {
                                       manager: starterManager, revision: model.assistantLauncherRequestRevision)
     }
 
+    /// The phone icon (docs/assistant/voice.md 6.14): where the page opens the conversation for a call and the hub
+    /// takes one (the voice module's `offersStarterCall`), and nothing holds the page (`offersCall`). Its tap shows
+    /// "Calling…" at once; the keyboard goes down.
+    private var voiceEntry: (() -> Void)? {
+        #if os(iOS)
+        guard ComposerActionPlacement.voiceCall.shows(in: composerPlacement) || PersonaCalls.shared.ownerInProgress else { return nil }
+        #endif
+        guard let call, let voice = model.voice,
+              Self.offersCall(call: true, disabled: disabled, gated: gate != nil, hubTakesCall: voice.offersStarterCall(group: call.group))
+        else { return nil }
+        return {
+            focused = false
+            voice.startFromStarter(call)
+        }
+    }
+
+    /// Whether the new conversation's composer shows the phone icon: the page passes a call (Persona's own new
+    /// conversation, not Health's or a space's), nothing holds the page (a start under way, an offline assistant:
+    /// `disabled`), the main conversation can answer (no setup gate: its Send goes to what is missing first, and so
+    /// would a call), and the hub takes a call.
+    nonisolated static func offersCall(call: Bool, disabled: Bool, gated: Bool, hubTakesCall: Bool) -> Bool {
+        call && !disabled && !gated && hubTakesCall
+    }
+
     /// A PhotosPicker inside a Menu never presents (the menu dismisses first): the buttons present it from here.
     @ViewBuilder private var attachments: some View {
         Button { showPhotos = true } label: { Label("Photos", systemImage: Theme.Icon.photos) }
@@ -1988,22 +2264,32 @@ struct StarterComposer: View {
             if !files.items.isEmpty { FileAttachmentsBar(files: files) }
             if !videos.items.isEmpty { VideoAttachmentsBar(videos: videos) }
             if !images.isEmpty { ComposerImages.editable(draft.held) } // a tap marks it up, as in a conversation
-            if let token = mentionToken {
-                ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource) { ref in
+            if let token = mentionShown {
+                ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource, keys: mentionKeys) { ref in
                     if let updated = ContextRef.addingMention(ref, to: quotes) { quotes = updated }
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if offersClear {
-                let rows = SlashMenuRow.matching(text, in: [.clear])
-                if !rows.isEmpty {
-                    SlashMenu(rows: rows) { _ in text = "" }
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+            let slash = slashRows
+            if !slash.isEmpty {
+                SlashMenu(rows: slash, dismiss: { withAnimation(Theme.Motion.standard) { slashDismissed = true } }) { _ in text = "" }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if let shell {
-                ShellComposerBar(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)"), text: textBinding, selection: $selection, focused: $focused,
+            if shell != nil, let call, let dialing = model.voice?.starterDialing(page: call.page) {
+                // The iPad's call from here: "Calling…" in the composer's place while the conversation opens.
+                dialing
+                    .transition(.opacity)
+            } else if let shell {
+                ShellComposerBar(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)"), text: textBinding, selection: $selection,
+                                 focused: {
+                                     #if os(iOS)
+                                     $shellFocused
+                                     #else
+                                     $fieldFocused
+                                     #endif
+                                 }(),
                                  canSend: canSend, hasAttachments: !images.isEmpty || !videos.items.isEmpty || !files.items.isEmpty || !quotes.isEmpty,
+                                 voice: voiceEntry, voiceLabel: call.flatMap { model.voice?.starterIconLabel(group: $0.group) }, sendPaused: disabled,
                                  modesTitle: StarterModesMenu.title(modes: shell, launchers: starterModels.launchers, mainDefault: starterModels.mainDefault, model: model),
                                  quotes: quotesBinding, gate: gate, openAttach: attachOpener,
                                  dictationRequest: uploadDest == nil && space == nil ? model.dictationRequest : nil,
@@ -2011,21 +2297,36 @@ struct StarterComposer: View {
                                  pasteImage: { add($0) }, send: submit) {
                     #if os(iOS)
                     // As a conversation's + (#3225): the iPhone's touch and hold, the iPad's tap with Photos and Files first.
-                    if attachOpener == nil {
+                    let filesPlacement = composerPlacement?.deviceVisibility(of: ComposerActionPlacement.attachLocal.id)
+                    if attachOpener == nil || filesPlacement == .more {
                         Section {
-                            Button { showPhotos = true } label: { Label("Photos", systemImage: Theme.Icon.photos) }
-                            Button { showFiles = true } label: { Label("Files", systemImage: Theme.Icon.file) }
+                            if attachOpener == nil {
+                                Button { showPhotos = true } label: { Label("Photos", systemImage: Theme.Icon.photos) }
+                            }
+                            if filesPlacement == nil || filesPlacement == .more {
+                                Button { showFiles = true } label: { Label("Files", systemImage: Theme.Icon.file) }
+                                    .accessibilityIdentifier("composer-menu-files")
+                            }
                         }
                     }
-                    AttachMenuItems(sections: moreSections)
+                    AttachMenuItems(sections: attachMenuSections)
                     #else
                     attachments
                     #endif
                 } modes: {
-                    StarterModesMenu(modes: shell, starter: starterModels, efforts: starterModels.options(for: effortSource)) {
+                    StarterModesMenu(modes: shell, starter: starterModels, efforts: starterModels.options(for: effortSource),
+                                     listsSource: effortSource) {
                         Task { await starterModels.loadLists(machine, manager: starterManager, revision: model.assistantLauncherRequestRevision) }
                     }
+                } top: {
+                    #if os(iOS)
+                    ComposerAttachmentShortcuts(placement: composerPlacement, files: { showFiles = true }, mention: reference)
+                    #endif
                 }
+                #if os(iOS)
+                .environment(\.composerPlacement, composerPlacement)
+                #endif
+                .environment(\.composerListKeys, activeListKeys)
                 .task(id: effortSource) {
                     if await starterModels.load(machine, launcher: shell.launcher, model: shell.launcherModel, fallback: model.launcherSetting(shell),
                                                 manager: starterManager, revision: model.assistantLauncherRequestRevision) {
@@ -2035,7 +2336,7 @@ struct StarterComposer: View {
                     await starterModels.loadLists(machine, manager: starterManager, revision: model.assistantLauncherRequestRevision)
                 }
             } else {
-                ComposerRow(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)…"), text: textBinding, selection: $selection, focused: $focused, canSend: canSend,
+                ComposerRow(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)…"), text: textBinding, selection: $selection, focused: $fieldFocused, canSend: canSend,
                             send: submit, gate: gate, pasteImage: { add($0) }) {
                     attachments
                 }
@@ -2048,7 +2349,10 @@ struct StarterComposer: View {
         }
         #if os(iOS)
         .modifier(attachHost)
-        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: $focused)
+        .onChange(of: mentionToken != nil) { _, open in
+            if !open { mentionFilter = nil }
+        }
+        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: Binding(get: { focused }, set: { focused = $0 }))
         // The Photos library warmed off the main thread, as a conversation's composer does (#4250).
         .task { if attachOpener != nil { AttachLibrary.prewarm() } }
         .modifier(ComposerCaptureSheets(camera: $showCamera, module: $moduleSheet, scan: $showScan, pages: { addScan($0) }) { add($0) })
@@ -2073,14 +2377,27 @@ struct StarterComposer: View {
                 picks = []
             }
         }
-        .animation(Theme.Motion.standard, value: mentionToken == nil)
-        .preference(key: MentionMenuOpen.self, value: mentionToken != nil)
+        .animation(Theme.Motion.standard, value: slashRows.isEmpty)
+        .animation(Theme.Motion.standard, value: mentionShown == nil)
+        .onChange(of: mentionToken?.start) { _, start in
+            if !TypedText.composingFocused { mentionKeys.follow(start) } // marked text keeps a list put away, away
+        }
+        .onChange(of: text.hasPrefix("/")) { _, hasSlash in
+            if !hasSlash, slashDismissed { slashDismissed = false }
+        }
+        .onChange(of: focused) { _, isFocused in
+            if !isFocused, slashDismissed { slashDismissed = false }
+        }
+        .preference(key: MentionMenuOpen.self, value: mentionShown != nil || !slashRows.isEmpty)
+        // The phone icon's side: the hub asked about voice while the page is in front, and why a call from here did not
+        // start (docs/assistant/voice.md 6.14).
+        .background { if let call { model.voice?.starterSupport(call, active: phase == .active) } }
         #if DEBUG
         .task { // `-openMentionMenu YES`: "@" with the keyboard up and its list open (#2319, screenshots)
             guard shell != nil, let draft = UserDefaults.standard.string(forKey: "openMentionMenu") else { return }
             try? await Task.sleep(for: .seconds(4))
             text = draft.hasPrefix("@") ? draft : "@"
-            selection = .cursor(utf16: text.utf16.count)
+            selection = .cursor(utf16: text.utf16.count, in: text)
             focused = true
         }
         #endif
@@ -2172,6 +2489,8 @@ struct BeautifulStarterComposer: View {
             PromptComposer(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)…"), text: textBinding, selection: $selection, focused: $focused,
                            hasAttachments: !images.isEmpty || !videos.items.isEmpty || !files.items.isEmpty || !quotes.isEmpty, disabled: disabled,
                            attach: PromptItems.attachments(camera: false),
+                           offersRoles: model.collaborationRolesEnabled(in: machine.group,
+                                manager: defaultManager ? nil : model.api(machine.group)?.currentAssistantSettings().managerID),
                            mentions: { PromptItems.sessions(model.sessionsNow, except: nil) },
                            commands: offersClear ? [PromptCommand("/clear", detail: String(localized: "Clear the chat and start over"))] : [],
                            models: models,
@@ -2205,6 +2524,7 @@ struct BeautifulStarterComposer: View {
                                let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                                let attached = images.count + draft.held.ready.count + videos.items.count + quotes.count
                                if offersClear, MainClearCommand.isCommand(t, attachments: attached) {
+                                   selection = nil
                                    text = ""
                                    return
                                }
@@ -2219,6 +2539,7 @@ struct BeautifulStarterComposer: View {
                                    return
                                }
                                send(draft.message(t, files: draft.held.ready), images.map(\.1))
+                               selection = nil
                                draft.sent()
                            })
         }
@@ -2236,7 +2557,7 @@ struct BeautifulStarterComposer: View {
             upload(urls)
         }
         #if os(iOS)
-        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: $focused)
+        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: Binding(get: { focused }, set: { focused = $0 }))
         #endif
         .onChange(of: picks) { _, items in
             Task {
@@ -2260,6 +2581,10 @@ struct BeautifulStarterComposer: View {
 private extension View {
     /// A widget may open the app before the field can become first responder. Keep the request through a tree swap.
     func starterComposerKeyboard(_ model: AppModel, request: UUID?, focused: FocusState<Bool>.Binding) -> some View {
+        starterComposerKeyboard(model, request: request, focused: Binding(get: { focused.wrappedValue }, set: { focused.wrappedValue = $0 }))
+    }
+
+    func starterComposerKeyboard(_ model: AppModel, request: UUID?, focused: Binding<Bool>) -> some View {
         tabActiveTask(id: request) {
             guard let request, model.assistantCurrent == nil, model.starterComposerFocus == request else { return }
             for _ in 0..<10 {
@@ -2316,7 +2641,7 @@ struct AssistantToolsRow: View {
                             Text(sources(calls)).foregroundStyle(.tertiary).lineLimit(1)
                         }
                         Spacer(minLength: 0)
-                        ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong).rotationEffect(.degrees(open ? 90 : 0))
+                        DisclosureChevron(open: open).font(Theme.Font.labelStrong)
                     }
                     .font(Theme.Font.label)
                     .foregroundStyle(.secondary)
@@ -2331,6 +2656,7 @@ struct AssistantToolsRow: View {
                     switch step {
                     case .call(let c): ToolCallRow(call: c, autoExpand: false)
                     case .folded(let f): FoldedWorkRow(fold: f)
+                    case .planResult: EmptyView()
                     case .thought: EmptyView()
                     }
                 }
@@ -2461,13 +2787,35 @@ private extension AppModel {
 /// starts with (#11472, the running chat's model sheet and the web's model panel: launchers first, each one's models a
 /// level down), the effort and, a level down, the permission mode ("" keeps the launcher's own). With nothing picked the
 /// conversation follows Main chat's default and the start names neither launcher nor model.
-struct StarterModesMenu: View {
+struct StarterModesMenu: View, Equatable {
     @Environment(AppModel.self) private var model
     var modes: StarterComposer.ShellModes
     var starter: AssistantStarterModels
     var efforts: [SessionModes.Option]
     /// Reads the launchers' model lists that failed again.
     var retryLists: () -> Void = {}
+    /// Whose lists `retryLists` reads (`AssistantStarterModels.source`: the computer, manager and settings revision):
+    /// an open menu keeps the closure it was made with, so other lists make another menu.
+    var listsSource = ""
+    /// The picks as they were when this menu was made, for `==`: `modes` reads them through bindings, which always say
+    /// what they are now, so an open menu compared through them would never be replaced by one with a new pick. The
+    /// composer draws the menu apart and replaces it only when it differs (`ComposerModesMenu`, #29052); what it reads
+    /// from the app and `starter` it follows itself.
+    private let picks: [String?]
+
+    init(modes: StarterComposer.ShellModes, starter: AssistantStarterModels, efforts: [SessionModes.Option],
+         listsSource: String = "", retryLists: @escaping () -> Void = {}) {
+        self.modes = modes
+        self.starter = starter
+        self.efforts = efforts
+        self.listsSource = listsSource
+        self.retryLists = retryLists
+        picks = [modes.launcher, modes.launcherModel, modes.mode, modes.effort, modes.health ? "health" : nil]
+    }
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.starter === b.starter && a.efforts == b.efforts && a.picks == b.picks && a.listsSource == b.listsSource
+    }
 
     /// The button's title: the model the new conversation starts on (Main chat's default with nothing picked, #11472;
     /// the launcher's name when it names none) and the effort picked. While the launcher is not known (#4200) the title

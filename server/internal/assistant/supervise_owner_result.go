@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/assistant/reviewgate"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -18,26 +20,16 @@ import (
 )
 
 const (
-	// ownerResultWakeSearchLimit bounds candidate rows fetched per segment when
-	// locating a task result wake older than the recent 32-turn tail.
-	ownerResultWakeSearchLimit = 32
-	// ownerResultWakeMaxCandidates caps how many matching historical wakes we
-	// verify via forward window reads within ownerResultDelivery's 10s budget.
+	// Bound the historical wake search and page reads within the delivery timeout.
+	ownerResultWakeSearchLimit   = 32
 	ownerResultWakeMaxCandidates = 4
-	// ownerResultRoundMaxPages caps forward pages read to assemble one targeted
-	// supervision round (4 * 500 = 2000 items, matching a turns page limit).
-	ownerResultRoundMaxPages = 4
-	// ownerResultFallbackMaxPages caps additional backward pages scanned when
-	// durable history cannot cover the older range (non-durable or unsynced
-	// sessions), keeping total RPC cost bounded inside the 10s budget.
-	ownerResultFallbackMaxPages = 16
-	// ownerResultTimestampSkew tolerates small backward clock steps on the
-	// supervisor machine before cutting off backward pagination prior to after.
-	ownerResultTimestampSkew = 5 * time.Minute
+	ownerResultRoundMaxPages     = 4               // Up to 2,000 items in one supervision round.
+	ownerResultFallbackMaxPages  = 16              // Older history without durable coverage.
+	ownerResultTimestampSkew     = 5 * time.Minute // Allow small backward clock steps.
 )
 
 type ownerResultWakeSearchStore interface {
-	ConversationItemsContaining(ctx context.Context, machine, session, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error)
+	ConversationItemsContaining(ctx context.Context, machine, session, history string, after, through int, needle []byte, limit int) ([]logwire.Item, error)
 }
 
 var errOwnerResultNeedsReview = errors.New("bare accepted refused: the owner needs this task's result; use accepted with user_check: true to show the result, or needs_user if the owner has a decision to make")
@@ -82,7 +74,7 @@ func (s *Service) ownerResultRelayTurn(ctx context.Context, to string, msg relay
 }
 
 // checkOwnerResultBeforeAccept separates delivery of an investigation from requests for owner action.
-// The group Inbox and explicit owner gates still take precedence over visible replies.
+// Group Inbox links and existing owner gates take precedence over audience.
 func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string, t Todo, in conclusionInput) (*ownerResultDelivery, error) {
 	// A selected option in the current review is an owner action. An expired, superseded or previous
 	// decision does not establish that the owner settled the current result.
@@ -110,11 +102,29 @@ func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string,
 	if err != nil {
 		return nil, fmt.Errorf("read task assignment before accepting: %w", err)
 	}
-	if !p.Tasks[i].Readonly || !p.Tasks[i].UserRequested {
+	if !p.Tasks[i].Readonly || (!p.Tasks[i].UserRequested && t.Audience != db.AudienceHuman) {
 		return nil, nil
 	}
 	if state := t.Supervision.state(t); state == reviewUserCheck || state == reviewNeedsUser {
 		return nil, errOwnerResultNeedsReview
+	}
+	if t.Audience == db.AudienceAutonomous {
+		return nil, nil
+	}
+	space, inSpace := s.selfSpace(ctx, self)
+	origin, assigned, human := self == t.Origin, supervisorOf(t) == self, t.Audience == db.AudienceHuman
+	var originSpace string
+	var active, known bool
+	if !origin && assigned && !human && inSpace && space != "" && t.Origin != "" {
+		seat, ok := s.activeSupervisor(ctx, self)
+		active = ok && seat.IsSpace() && seat.Space == space
+		if active {
+			originSpace, known = s.conversationSpace(ctx, t.Origin)
+		}
+	}
+	if reviewgate.CanCloseSpaceGovernedReadonlyResult(space, inSpace, origin, active, assigned,
+		originSpace, known, p.Tasks[i].Readonly, human, in.Reason, in.Note) {
+		return nil, nil
 	}
 	delivery := s.ownerResultDelivery(ctx, self, t, in)
 	if delivery == nil {
@@ -131,10 +141,7 @@ func (s *Service) ownerResultDelivery(ctx context.Context, self string, t Todo, 
 	defer cancel()
 	delivery := &ownerResultDelivery{task: t, work: s.taskStretch(t)}
 	if heard, _ := s.turnStartHeard(t.ID); heard && !s.ownerResultCompactTail(ctx, t) {
-		// The last stopped row predates a start the hub has already heard. That
-		// start is a real new stretch unless the worker page's tail is only the
-		// runtime compaction fragment of the already judged result turn; a genuine
-		// resume still blocks the bare accept.
+		// A later start invalidates the stopped row unless it only compacted the judged turn.
 		return nil
 	}
 	turn, _ := s.turnOf(ctx, t.ID)
@@ -513,7 +520,7 @@ func (s *Service) ownerResultDurableWakeReply(ctx context.Context, machine, conv
 
 func (s *Service) ownerResultDurableTargetReady(ctx context.Context, target ownerResultDurableTarget, h *db.ConversationHistory) bool {
 	if target.retired {
-		return h.History == target.history && conversationlog.Covers(h.Coverage, 0, *target.frozenEnd)
+		return h.History == target.history && logread.Covers(h.Coverage, 0, *target.frozenEnd)
 	}
 	if s.historyMachineOffline(ctx, target.machine) {
 		return false
@@ -521,7 +528,7 @@ func (s *Service) ownerResultDurableTargetReady(ctx context.Context, target owne
 	if target.history != "" && h.History != target.history {
 		return false
 	}
-	if h.TailSeq == nil || !conversationlog.Covers(h.Coverage, 0, *h.TailSeq) {
+	if h.TailSeq == nil || !logread.Covers(h.Coverage, 0, *h.TailSeq) {
 		return false
 	}
 	if c, ok := s.historySession(ctx, target.machine, target.session); ok {
@@ -691,10 +698,10 @@ func ownerResultPagePredates(items []proto.Item, after time.Time) bool {
 // ownerResultPageIntegrityOK verifies page-level coverage and freshness: real coverage gaps,
 // offline/fallback snapshots, and external partial responses stay fail-closed.
 func ownerResultPageIntegrityOK(page historyPage, meta *historyPageMeta) bool {
-	if !page.Partial {
-		return true
+	if page.Fallback {
+		return false
 	}
-	return !page.Fallback && meta != nil && meta.observed && !meta.coveragePartial && meta.payloadIncomplete
+	return !page.Partial || meta != nil && meta.observed && !meta.coveragePartial && meta.payloadIncomplete
 }
 
 // ownerResultItemsSafe verifies every incomplete item in items is a truncated payload that
@@ -720,18 +727,10 @@ func ownerResultItemsSafe(items []proto.Item, checkSupervisionTools bool) bool {
 	return true
 }
 
-// ownerResultPageUsable accepts a fresh, coverage-complete durable history page whose
-// Partial flag comes solely from truncated payloads that cannot affect reply, round, or
-// turn-boundary classification. Real coverage gaps, offline/fallback snapshots, external
-// partial responses, and truncated text/boundary/supervision-tool items stay fail-closed.
+// ownerResultPageUsable checks payload safety independently of page coverage: truncated
+// items can affect reply, round, or turn-boundary classification even when Partial is false.
 func ownerResultPageUsable(page historyPage, meta *historyPageMeta, checkSupervisionTools bool) bool {
-	if !page.Partial {
-		return true
-	}
-	if !ownerResultPageIntegrityOK(page, meta) {
-		return false
-	}
-	return ownerResultItemsSafe(page.Items, checkSupervisionTools)
+	return ownerResultPageIntegrityOK(page, meta) && ownerResultItemsSafe(page.Items, checkSupervisionTools)
 }
 
 func ownerResultIncompleteItemSafe(it proto.Item, uses map[string]proto.Item, checkSupervisionTools bool) bool {
@@ -744,16 +743,16 @@ func ownerResultIncompleteItemSafe(it proto.Item, uses map[string]proto.Item, ch
 			return true
 		}
 		use, ok := uses[it.ToolUseID]
-		return ok && !transcript.IsSupervisionToolName(use.ToolName)
+		return ok && !transcript.ToolUseMayAffectSupervision(use)
 	case proto.KindToolUse:
 		if !checkSupervisionTools {
 			return true
 		}
-		return !transcript.IsSupervisionToolName(it.ToolName)
+		return !transcript.ToolUseMayAffectSupervision(it)
 	case proto.KindThinking:
 		return true
 	case proto.KindImage, proto.KindVisualization:
-		return it.FullSize == 0 && it.Stored != nil && it.Stored.SourceBytes <= conversationlog.MaxItemBytes
+		return it.FullSize == 0 && it.Stored != nil && it.Stored.SourceBytes <= logwire.MaxItemBytes
 	default:
 		return false
 	}

@@ -49,6 +49,14 @@ data class AssistantConfig(
     val main: String? = null,
     /** Leader (direction) conversation ids; empty when none or omitted by an older hub. */
     val leaders: List<String> = emptyList(),
+    /** Whether the connected hub and selected manager support ordinary conversation pins (#31269). */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("conversation_pins_supported") val conversationPinsSupported: Boolean? = null,
+    /** Whether conversation pins and directions are orthogonal (`P ∩ {M, B} = ∅`, #32533). */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("conversation_pins_orthogonal") val conversationPinsOrthogonal: Boolean? = null,
+    /** Ordered pinned conversations (newest first, read-only projection, #31269, #32533). */
+    @SerialName("pinned_conversations") val conversationPins: List<ConversationPin> = emptyList(),
     /**
      * "Notify only in the main chat": tasks the main conversation sends out stay out of pushes and the badge (the main conversation
      * tells you instead); null from a hub without the setting.
@@ -63,6 +71,11 @@ data class AssistantConfig(
     @SerialName("recent_task_chats") val recentTaskChats: Boolean? = null,
     /** Exact ordered tag filters. [ConversationTagFilters.Unsupported] means the field was absent. */
     @SerialName("conversation_tag_filters") val conversationTagFilters: ConversationTagFilters = ConversationTagFilters.Unsupported,
+    /** Ordered sidebar conversation groups (#25940). [ConversationGroupsSetting.Unsupported] means the field was absent. */
+    @SerialName("conversation_groups") val conversationGroups: ConversationGroupsSetting = ConversationGroupsSetting.Unsupported,
+    /** Whether the selected manager supports atomic conditional conversation group writes (#29422, #30681). */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("conversation_groups_conditional") val conversationGroupsConditional: Boolean? = null,
     /** Suggest the next message after a reply; null from a hub without the setting, never a local opt-in. */
     @SerialName("next_suggestions") val nextSuggestions: Boolean? = null,
     /**
@@ -120,29 +133,43 @@ data class AssistantConfig(
      */
     @SerialName("memory_dreaming") val memoryDreaming: Boolean? = null,
     /** Task orchestration policy (`orchestration_policy` on `GET` / `PUT /api/v1/assistant`, #18766):
-     * `guided` (conservative default), `model_led` (balanced), or `autonomous` (full autonomy opt-in); null from a hub before it.
+     * `guided` (default) or `autonomous` (full autonomy opt-in); null from a hub before it.
      */
     @SerialName("orchestration_policy") val orchestrationPolicy: OrchestrationPolicy? = null,
+    /**
+     * One-time notice from the hub (`orchestration_policy_notice`): `model_led_retired` after it moved a stored `model_led`
+     * to `guided`, or after this client wrote `model_led`; null otherwise.
+     */
+    @SerialName("orchestration_policy_notice") val orchestrationPolicyNotice: String? = null,
+    /**
+     * Prompt slimming switches (`prompt_runtime_slim`: slim main-chat runtime instructions, `prompt_context_dedup`: context and
+     * recovery deduplication, `prompt_worker_slim`: slim first instruction for worker Agents). Under `autonomous` the hub
+     * reports them on whatever is stored; null from an older hub.
+     */
+    @SerialName("prompt_runtime_slim") val promptRuntimeSlim: Boolean? = null,
+    @SerialName("prompt_context_dedup") val promptContextDedup: Boolean? = null,
+    @SerialName("prompt_worker_slim") val promptWorkerSlim: Boolean? = null,
+    /**
+     * A switch of the same form (#30415): each scheduled run's conclusion goes into the main conversation as a quiet
+     * message. Under `autonomous` the hub reports it on whatever is stored; null from an older hub.
+     */
+    @SerialName("schedule_conclusion_relay") val scheduleConclusionRelay: Boolean? = null,
+    /**
+     * A switch of the same form (#30414): a scheduled run that hit its usage limit or failed to start runs once more on
+     * the next launcher of its role. Under `autonomous` the hub reports it on whatever is stored; null from an older hub.
+     */
+    @SerialName("schedule_launcher_fallback") val scheduleLauncherFallback: Boolean? = null,
     /** Supervisor scope for ordinary Agents' cards (`agent_card_supervision` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
     /** Automatic learning of task lessons from accepted tasks (`task_lessons` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("task_lessons") val taskLessons: Boolean? = null,
-    /** Opt-in idle direction autopull under model_led (`autopull_idle_directions` on `GET` / `PUT /api/v1/assistant`). */
+    /** Opt-in idle direction autopull under autonomous (`autopull_idle_directions` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("autopull_idle_directions") val autopullIdleDirections: Boolean? = null,
     /** Routine supervision batching interval in minutes (`supervision_batch_minutes` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("supervision_batch_minutes") val supervisionBatchMinutes: Int? = null,
-    /**
-     * Unified Integrations & Extensions (`integrations_v2` on `GET` / `PUT /api/v1/assistant`, #14802 / #17954):
-     * modern hubs report `true` by default (or `false` when opted out); null from an older hub that omits it.
-     */
+    /** Effective Task Kernel preference. Supporting assistants report the default as true. */
     @Serializable(with = StrictOptionalBooleanSerializer::class)
-    @SerialName("integrations_v2") val integrationsV2: Boolean? = null,
-    /**
-     * Unified To-dos & Tasks workflow (`todos_v2` on `GET` / `PUT /api/v1/assistant`, #14538):
-     * modern hubs report `true` by default (or `false` when opted out); null from an older hub that omits it.
-     */
-    @Serializable(with = StrictOptionalBooleanSerializer::class)
-    @SerialName("todos_v2") val todosV2: Boolean? = null,
+    @SerialName("tasks_kernel") val tasksKernel: Boolean? = null,
     /**
      * Experimental chat timeline highlights (`timeline_highlights` on `GET` / `PUT /api/v1/assistant`, #18813):
      * modern hubs report `false` by default (or `true` when opted in); null from an older hub that omits it.
@@ -155,6 +182,8 @@ data class AssistantConfig(
      */
     @Serializable(with = StrictOptionalBooleanSerializer::class)
     @SerialName("agents_highlights") val agentsHighlights: Boolean? = null,
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("collaboration_roles") val collaborationRoles: Boolean? = null,
     /**
      * Visual answers density preference (`visual_answers_density` on `GET` / `PUT /api/v1/assistant`):
      * `auto` (default), `compact` (collapse complex visuals behind an expand control), or `text_only` (plain-text fallback).
@@ -187,6 +216,8 @@ data class AssistantConfig(
     /** Follow-up behavior while replying (`interject_background`, #3278, #23266): false = queue (default), true = send immediately; null on older hubs. */
     @SerialName("interject_background") val interjectBackground: Boolean? = null,
     // High-frequency governance settings (all nullable: omitted by older hubs, hidden when null).
+    /** Opt-in: non-forbidden command watches need no approval card; null on older hubs. */
+    @SerialName("park_watch_auto_approve") val parkWatchAutoApprove: Boolean? = null,
     @SerialName("readonly_mode") val readonlyMode: String? = null,
     @SerialName("start_requested_tasks") val startRequestedTasks: Boolean? = null,
     @SerialName("delivery_gate") val deliveryGate: String? = null,
@@ -205,7 +236,36 @@ data class AssistantConfig(
     @SerialName("idle_close_hours") val idleCloseHours: Int? = null,
     @SerialName("archive_closed_days") val archiveClosedDays: Int? = null,
     @SerialName("claude_interactive") val claudeInteractive: Boolean? = null,
+    /** Opt-in Agent-owned durable waits (`wait_until`); null on an older hub that omits it. */
+    @SerialName("wait_until") val waitUntil: Boolean? = null,
+    /** Opt-in deterministic accept-landing guards (#30002, #30007): all off by default; null on an older hub that omits them. */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("accept_goal_landing_check") val acceptGoalLandingCheck: Boolean? = null,
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("accept_unlanded_followup_required") val acceptUnlandedFollowupRequired: Boolean? = null,
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("handoff_requires_structure") val handoffRequiresStructure: Boolean? = null,
+    // Auto-compaction and idle release settings (all nullable: omitted by older hubs; main_compact_window is omitted until set).
+    @SerialName("main_compact_window") val mainCompactWindow: Int? = null,
+    @SerialName("idle_auto_compact") val idleAutoCompact: Boolean? = null,
+    @SerialName("idle_auto_compact_minutes") val idleAutoCompactMinutes: Int? = null,
+    @SerialName("idle_auto_compact_tokens") val idleAutoCompactTokens: Int? = null,
+    @SerialName("agy_idle_auto_compact") val agyIdleAutoCompact: Boolean? = null,
+    @SerialName("agy_idle_auto_compact_minutes") val agyIdleAutoCompactMinutes: Int? = null,
+    @SerialName("agy_idle_auto_compact_tokens") val agyIdleAutoCompactTokens: Int? = null,
+    @SerialName("idle_release_minutes") val idleReleaseMinutes: Int? = null,
 ) {
+    /** True when the hub reports any auto-compaction or idle-release setting (all 8 are absent on older hubs). */
+    val hasAutoCompactSettings: Boolean
+        get() = mainCompactWindow != null ||
+            idleAutoCompact != null ||
+            idleAutoCompactMinutes != null ||
+            idleAutoCompactTokens != null ||
+            agyIdleAutoCompact != null ||
+            agyIdleAutoCompactMinutes != null ||
+            agyIdleAutoCompactTokens != null ||
+            idleReleaseMinutes != null
+
     /** Whether the main conversation folds its background rounds: on unless turned off, also on a hub that omits it. */
     val backgroundFolded: Boolean get() = mainBackgroundFolded ?: true
 
@@ -232,24 +292,8 @@ data class AssistantConfig(
     val effectiveOrchestrationPolicy: OrchestrationPolicy?
         get() = orchestrationPolicy?.takeUnless { it.wire.isBlank() }
 
-    /** Number of model_led companion settings reported on GET /api/v1/assistant that are not yet at their recommended value. */
-    val unmetModelLedCompanionCount: Int
-        get() {
-            if (effectiveOrchestrationPolicy != OrchestrationPolicy.ModelLed) return 0
-            var count = 0
-            if (agentCardSupervision != null && agentCardSupervision != "supervised") count++
-            if (taskLessons == false) count++
-            if (effectiveSupervisionMode != null && effectiveSupervisionMode != AutoSupervisionMode.All) count++
-            if (autopullIdleDirections == false) count++
-            if (supervisionBatchMinutes != null && supervisionBatchMinutes != 15) count++
-            return count
-        }
-
-    /** Whether unified Integrations & Extensions is active; safely degrades to false when omitted by an older hub. */
-    val unifiedIntegrationsEnabled: Boolean get() = integrationsV2 == true
-
-    /** Whether unified To-dos & Tasks is active; safely degrades to false when omitted by an older hub. */
-    val todosV2Enabled: Boolean get() = todosV2 == true
+    /** An assistant that omits the setting still uses the legacy To-dos routes. */
+    val tasksKernelEnabled: Boolean get() = tasksKernel == true
 
     /** Whether chat timeline highlights are active; safely degrades to false when omitted by an older hub. */
     val timelineHighlightsEnabled: Boolean get() = timelineHighlights == true
@@ -260,10 +304,59 @@ data class AssistantConfig(
     /** Whether Phase 1 borderless intelligent UI container is active; safely degrades to false when omitted. */
     val intelligentUiV1Enabled: Boolean get() = intelligentUiV1 == true
 
+    /** Whether the connected hub and selected manager advertise ordinary conversation pins (#31269). */
+    val supportsConversationPins: Boolean get() = conversationPinsSupported == true
+
+    /** Whether the connected hub and selected manager advertise orthogonal conversation pins and directions (#32533). */
+    val supportsOrthogonalConversationPins: Boolean get() = conversationPinsOrthogonal == true
+
+    /** Whether the connected hub and selected manager support atomic conversation group editing (#25940, #30681). */
+    val supportsConversationGroupEdits: Boolean get() = conversationGroupsConditional == true
+
     /** Effective visual answers density (`auto`, `compact`, `text_only`). */
     val effectiveVisualAnswersDensity: VisualAnswersDensity
         get() = VisualAnswersDensity.fromWire(visualAnswersDensity)
+
+    /** Whether goal-vs-delivery landing check is active; defaults to false when omitted by an older hub. */
+    val acceptGoalLandingCheckEnabled: Boolean get() = acceptGoalLandingCheck == true
+
+    /** Whether local-only deliveries require a linked follow-up to-do; defaults to false when omitted by an older hub. */
+    val acceptUnlandedFollowupRequiredEnabled: Boolean get() = acceptUnlandedFollowupRequired == true
+
+    /** Whether cross-conversation handoffs must be structured; defaults to false when omitted by an older hub. */
+    val handoffRequiresStructureEnabled: Boolean get() = handoffRequiresStructure == true
 }
+
+/** One ordinary pinned conversation reference from `GET /api/v1/assistant` (`pinned_conversations`, #31269). */
+@Serializable
+data class ConversationPin(
+    @SerialName("conversation_id") val conversationId: String = "",
+    @SerialName("machine_id") val machineId: String = "",
+) {
+    /** Trims identifiers and drops blank conversation ids; machine id is a routing hint and may be empty. */
+    fun normalized(): ConversationPin? {
+        val cid = conversationId.trim()
+        if (cid.isEmpty()) return null
+        return ConversationPin(conversationId = cid, machineId = machineId.trim())
+    }
+}
+
+/** Typed receipt returned by `POST` and `DELETE /api/v1/assistant/conversations/{id}/pin` (#31269). */
+@Serializable
+data class ConversationPinReceipt(
+    @SerialName("conversation_id") val conversationId: String = "",
+    val pinned: Boolean = false,
+    val changed: Boolean = false,
+)
+
+/** Typed receipt returned by `POST /api/v1/assistant/directions/{id}/end-and-pin` (#31269). */
+@Serializable
+data class EndAndPinReceipt(
+    @SerialName("conversation_id") val conversationId: String = "",
+    val pinned: Boolean = false,
+    val changed: Boolean = false,
+    val ended: Boolean = false,
+)
 
 /** Visual card presentation density in assistant replies (`visual_answers_density`). */
 enum class VisualAnswersDensity(val wire: String) {
@@ -311,6 +404,8 @@ data class AssistantConfigUpdate(
     @SerialName("recent_task_chats") val recentTaskChats: Boolean? = null,
     /** Null on this update object omits the field; a nonnull wrapper with null entries writes JSON null. */
     @SerialName("conversation_tag_filters") val conversationTagFilters: ConversationTagFilters? = null,
+    /** Null omits the field; a nonnull wrapper writes JSON null or an array (including `[]`). */
+    @SerialName("conversation_groups") val conversationGroups: ConversationGroupsSetting? = null,
     @SerialName("next_suggestions") val nextSuggestions: Boolean? = null,
     @SerialName("main_supervises_own_tasks") val mainSupervisesOwnTasks: Boolean? = null,
     @SerialName("close_ended_terminals") val closeEndedTerminals: Boolean? = null,
@@ -335,18 +430,20 @@ data class AssistantConfigUpdate(
     @SerialName("memory_extension_standing_bytes") val memoryExtensionStandingBytes: StandingMemoryBytes? = null,
     /** Consolidate durable preferences into memory (#18472). */
     @SerialName("memory_dreaming") val memoryDreaming: Boolean? = null,
-    /** Task orchestration policy (`guided` / `model_led` / `autonomous`, #18766). */
+    /** Task orchestration policy (`guided` / `autonomous`, #18766). */
     @SerialName("orchestration_policy") val orchestrationPolicy: OrchestrationPolicy? = null,
+    /** Prompt slimming switches; each one is written on its own, never together with `orchestration_policy`. */
+    @SerialName("prompt_runtime_slim") val promptRuntimeSlim: Boolean? = null,
+    @SerialName("prompt_context_dedup") val promptContextDedup: Boolean? = null,
+    @SerialName("prompt_worker_slim") val promptWorkerSlim: Boolean? = null,
+    @SerialName("schedule_conclusion_relay") val scheduleConclusionRelay: Boolean? = null,
+    @SerialName("schedule_launcher_fallback") val scheduleLauncherFallback: Boolean? = null,
     /** Explicit owner confirmation flag required by the hub when escalating `orchestration_policy` to `autonomous`. */
     @SerialName("confirm_autonomous") val confirmAutonomous: Boolean? = null,
-    /** Unified Integrations & Extensions toggle (`integrations_v2`, #14802); null leaves the setting unchanged. */
-    @SerialName("integrations_v2") val integrationsV2: Boolean? = null,
-    /** Optimistic-lock expected current value for `integrations_v2`; serialized only when non-null. */
-    @SerialName("expected_integrations_v2") val expectedIntegrationsV2: Boolean? = null,
-    /** Unified To-dos & Tasks toggle (`todos_v2`, #14538); null leaves the setting unchanged. */
-    @SerialName("todos_v2") val todosV2: Boolean? = null,
-    /** Optimistic-lock expected current value for `todos_v2`; serialized only when non-null. */
-    @SerialName("expected_todos_v2") val expectedTodosV2: Boolean? = null,
+    /** Clear restores the server default. Omit the field to leave the preference unchanged. */
+    @SerialName("tasks_kernel") val tasksKernel: FieldUpdate<Boolean>? = null,
+    /** Expected effective value for assistants that enforce the Tasks Kernel precondition. */
+    @SerialName("expected_tasks_kernel") val expectedTasksKernel: Boolean? = null,
     /** Chat timeline highlights toggle (`timeline_highlights`, #18813); null leaves the setting unchanged. */
     @SerialName("timeline_highlights") val timelineHighlights: Boolean? = null,
     /** Optimistic-lock expected current value for `timeline_highlights`; serialized only when non-null. */
@@ -355,6 +452,8 @@ data class AssistantConfigUpdate(
     @SerialName("agents_highlights") val agentsHighlights: Boolean? = null,
     /** Optimistic-lock expected current value for `agents_highlights`; serialized only when non-null. */
     @SerialName("expected_agents_highlights") val expectedAgentsHighlights: Boolean? = null,
+    @SerialName("collaboration_roles") val collaborationRoles: Boolean? = null,
+    @SerialName("expected_collaboration_roles") val expectedCollaborationRoles: Boolean? = null,
     /** Visual answers density (`auto` / `compact` / `text_only`); null leaves the setting unchanged. */
     @SerialName("visual_answers_density") val visualAnswersDensity: String? = null,
     /** Optimistic-lock expected current value for `visual_answers_density`. */
@@ -379,6 +478,8 @@ data class AssistantConfigUpdate(
     @SerialName("todos_v2_digest_window_minutes") val todosV2DigestWindowMinutes: Int? = null,
     /** Follow-up behavior while replying (`interject_background`, #3278, #23266); null leaves unchanged. */
     @SerialName("interject_background") val interjectBackground: Boolean? = null,
+    /** Opt-in: non-forbidden command watches need no approval card; null on older hubs. */
+    @SerialName("park_watch_auto_approve") val parkWatchAutoApprove: Boolean? = null,
     @SerialName("readonly_mode") val readonlyMode: String? = null,
     @SerialName("start_requested_tasks") val startRequestedTasks: Boolean? = null,
     @SerialName("delivery_gate") val deliveryGate: String? = null,
@@ -397,6 +498,21 @@ data class AssistantConfigUpdate(
     @SerialName("idle_close_hours") val idleCloseHours: Int? = null,
     @SerialName("archive_closed_days") val archiveClosedDays: Int? = null,
     @SerialName("claude_interactive") val claudeInteractive: Boolean? = null,
+    /** Opt-in Agent-owned durable waits (`wait_until` on `GET` / `PUT /api/v1/assistant`); null on an older hub. */
+    @SerialName("wait_until") val waitUntil: Boolean? = null,
+    /** Opt-in deterministic accept-landing guards (#30002, #30007); null leaves each field unchanged. */
+    @SerialName("accept_goal_landing_check") val acceptGoalLandingCheck: Boolean? = null,
+    @SerialName("accept_unlanded_followup_required") val acceptUnlandedFollowupRequired: Boolean? = null,
+    @SerialName("handoff_requires_structure") val handoffRequiresStructure: Boolean? = null,
+    /** Auto-compaction and idle release sparse updates; null leaves each field unchanged, `main_compact_window = 0` follows the launcher. */
+    @SerialName("main_compact_window") val mainCompactWindow: Int? = null,
+    @SerialName("idle_auto_compact") val idleAutoCompact: Boolean? = null,
+    @SerialName("idle_auto_compact_minutes") val idleAutoCompactMinutes: Int? = null,
+    @SerialName("idle_auto_compact_tokens") val idleAutoCompactTokens: Int? = null,
+    @SerialName("agy_idle_auto_compact") val agyIdleAutoCompact: Boolean? = null,
+    @SerialName("agy_idle_auto_compact_minutes") val agyIdleAutoCompactMinutes: Int? = null,
+    @SerialName("agy_idle_auto_compact_tokens") val agyIdleAutoCompactTokens: Int? = null,
+    @SerialName("idle_release_minutes") val idleReleaseMinutes: Int? = null,
 ) {
     companion object {
         const val CLEAR_MAIN = "-"
@@ -531,13 +647,16 @@ sealed interface OrchestrationPolicy {
     val wire: String
 
     data object Guided : OrchestrationPolicy { override val wire: String = "guided" }
+    /** The retired balanced tier: parsed so an older hub's value still reads, never offered or written. Hubs now store `guided`. */
+    @Deprecated("model_led was retired; a hub treats it as guided")
     data object ModelLed : OrchestrationPolicy { override val wire: String = "model_led" }
     data object Autonomous : OrchestrationPolicy { override val wire: String = "autonomous" }
     data class Unknown(override val wire: String) : OrchestrationPolicy
 
     companion object {
-        val OPTIONS: List<OrchestrationPolicy> = listOf(Guided, ModelLed, Autonomous)
+        val OPTIONS: List<OrchestrationPolicy> = listOf(Guided, Autonomous)
 
+        @Suppress("DEPRECATION")
         fun fromWire(value: String): OrchestrationPolicy = when (value) {
             Guided.wire -> Guided
             ModelLed.wire -> ModelLed
@@ -584,101 +703,3 @@ object StandingMemoryBytesSerializer : KSerializer<StandingMemoryBytes> {
     override fun deserialize(decoder: Decoder): StandingMemoryBytes = StandingMemoryBytes.fromBytes(decoder.decodeInt())
     override fun serialize(encoder: Encoder, value: StandingMemoryBytes) = encoder.encodeInt(value.bytes)
 }
-
-/** Companion setting key in the model_led enablement bundle (`GET`/`POST /api/v1/assistant/settings/model-led-bundle`). */
-@Serializable(with = ModelLedBundleSettingKeySerializer::class)
-sealed interface ModelLedBundleSettingKey {
-    val wire: String
-
-    data object AgentCardSupervision : ModelLedBundleSettingKey { override val wire: String = "agent_card_supervision" }
-    data object TaskLessons : ModelLedBundleSettingKey { override val wire: String = "task_lessons" }
-    data object AutoSupervisionMode : ModelLedBundleSettingKey { override val wire: String = "auto_supervision_mode" }
-    data object AutopullIdleDirections : ModelLedBundleSettingKey { override val wire: String = "autopull_idle_directions" }
-    data object SupervisionBatchMinutes : ModelLedBundleSettingKey { override val wire: String = "supervision_batch_minutes" }
-    data class Unknown(override val wire: String) : ModelLedBundleSettingKey
-
-    companion object {
-        fun fromWire(value: String): ModelLedBundleSettingKey = when (value) {
-            AgentCardSupervision.wire -> AgentCardSupervision
-            TaskLessons.wire -> TaskLessons
-            AutoSupervisionMode.wire -> AutoSupervisionMode
-            AutopullIdleDirections.wire -> AutopullIdleDirections
-            SupervisionBatchMinutes.wire -> SupervisionBatchMinutes
-            else -> Unknown(value)
-        }
-    }
-}
-
-object ModelLedBundleSettingKeySerializer : KSerializer<ModelLedBundleSettingKey> {
-    override val descriptor = PrimitiveSerialDescriptor("persona.core.contracts.api.ModelLedBundleSettingKey", PrimitiveKind.STRING)
-    override fun deserialize(decoder: Decoder): ModelLedBundleSettingKey = ModelLedBundleSettingKey.fromWire(decoder.decodeString())
-    override fun serialize(encoder: Encoder, value: ModelLedBundleSettingKey) = encoder.encodeString(value.wire)
-}
-
-@Serializable
-data class ModelLedBundleSettingItem(
-    val key: ModelLedBundleSettingKey,
-    @SerialName("tool_key") val toolKey: String = "",
-    val current: String = "",
-    val recommended: String = "",
-    @SerialName("value_kind") val valueKind: String = "",
-    @SerialName("already_met") val alreadyMet: Boolean = false,
-    val pinned: Boolean = false,
-    @SerialName("default_checked") val defaultChecked: Boolean = false,
-)
-
-@Serializable
-data class ModelLedBundleDirectoryItem(
-    val key: String,
-    val machine: String,
-    @SerialName("machine_name") val machineName: String = "",
-    val directory: String,
-    val project: String = "",
-    val online: Boolean = false,
-    @SerialName("default_checked") val defaultChecked: Boolean = false,
-)
-
-@Serializable
-data class ModelLedBundlePreview(
-    val manager: String = "",
-    @SerialName("current_policy") val currentPolicy: String = "",
-    @SerialName("target_policy") val targetPolicy: String = "model_led",
-    @SerialName("policy_already_met") val policyAlreadyMet: Boolean = false,
-    val settings: List<ModelLedBundleSettingItem> = emptyList(),
-    val directories: List<ModelLedBundleDirectoryItem> = emptyList(),
-    @SerialName("already_trusted_count") val alreadyTrustedCount: Int = 0,
-    @SerialName("skipped_offline_count") val skippedOfflineCount: Int = 0,
-) {
-    val pendingSettings: List<ModelLedBundleSettingItem>
-        get() = settings.filter { !it.alreadyMet && !it.pinned }
-
-    val alreadyMetSettingsCount: Int
-        get() = settings.count { it.alreadyMet }
-
-    val pinnedSettingsCount: Int
-        get() = settings.count { it.pinned && !it.alreadyMet }
-
-    val hasPendingItems: Boolean
-        get() = pendingSettings.isNotEmpty() || directories.isNotEmpty()
-}
-
-@Serializable
-data class ModelLedBundleApplyRequest(
-    @SerialName("setting_keys") val settingKeys: List<ModelLedBundleSettingKey> = emptyList(),
-    @SerialName("directory_keys") val directoryKeys: List<String> = emptyList(),
-)
-
-@Serializable
-data class ModelLedBundleApplyResult(
-    val manager: String = "",
-    @SerialName("orchestration_policy") val orchestrationPolicy: String = "",
-    @SerialName("agent_card_supervision") val agentCardSupervision: String = "",
-    @SerialName("task_lessons") val taskLessons: Boolean = false,
-    @SerialName("auto_supervision_mode") val autoSupervisionMode: String = "",
-    @SerialName("autopull_idle_directions") val autopullIdleDirections: Boolean = false,
-    @SerialName("supervision_batch_minutes") val supervisionBatchMinutes: Int = 0,
-    @SerialName("applied_settings") val appliedSettings: List<ModelLedBundleSettingKey> = emptyList(),
-    @SerialName("skipped_settings") val skippedSettings: List<ModelLedBundleSettingKey> = emptyList(),
-    @SerialName("added_trust_keys") val addedTrustKeys: List<String> = emptyList(),
-    @SerialName("skipped_trust_keys") val skippedTrustKeys: List<String> = emptyList(),
-)

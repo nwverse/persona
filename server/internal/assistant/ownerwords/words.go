@@ -22,9 +22,11 @@ import (
 const (
 	// textMax is the most of one line kept, in characters (the table's check, utterance.Words).
 	textMax = 8000
-	// titleMax and dirMax are the most of a title and of a directory kept.
+	// titleMax and dirMax are the most of a title and of a directory kept; replyMax the most of the reply before a
+	// terminal line, in characters (the table's check is 4,000; the node sends at most 2 KiB).
 	titleMax = 200
 	dirMax   = 1000
+	replyMax = 2048
 	// principalFullDevice is who the hub authenticated for an app send that carries assistantwire.OwnerInputApp (the
 	// hub's personSent: one of the owner's paired devices).
 	principalFullDevice = "full_device"
@@ -56,6 +58,7 @@ type Store interface {
 	TaskOwnerUtterances(ctx context.Context, task string) ([]db.OwnerUtteranceRow, error)
 	SeeTaskWordsTask(ctx context.Context, task string, at time.Time) error
 	ConversationOrigins(ctx context.Context) (map[string]db.ConversationOrigin, error)
+	GuestConversations(ctx context.Context) (map[string]string, error)
 }
 
 var _ Store = (*db.DB)(nil)
@@ -75,7 +78,7 @@ func (w Words) store() Store {
 	return st
 }
 
-// ownerWordsLine is the owner's words in a user line the chat search index kept (its body, chatsearch.IndexText), as
+// ownerWordsLine is the owner's words in a user line the chat search index kept (its body, searchtext.IndexText), as
 // the weekly review reads them (source.OwnerWords) and the queue keeps them: false for what source.NotOwnerWords leaves
 // out (a command, a message Persona injected that the index's own reading let through). One rule for both.
 func ownerWordsLine(body string) (string, bool) {
@@ -101,6 +104,19 @@ func maskText(raw string) (string, bool) {
 	return masked, masked != ""
 }
 
+// maskReply is the reply before a terminal line as the queue keeps it: masked as the words are, its last replyMax
+// characters (the end says what it asked); "" when it cannot be masked.
+func maskReply(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	masked, err := transcript.SanitizeShareText(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(textfmt.TailClip(strings.TrimSpace(masked), replyMax-1))
+}
+
 // errUnreadable: a line's text cannot be masked (not UTF-8, or over the scrubber's limit), so it is not kept.
 var errUnreadable = errors.New("owner words: text cannot be masked")
 
@@ -113,6 +129,7 @@ func arrival(r utteranceadapt.Record, evidence modapi.OwnerUtteranceEvidence) (d
 		return db.OwnerUtteranceRow{}, errUnreadable
 	}
 	r.Text = text
+	r.Reply = maskReply(r.Reply)
 	r.TabTitle = textfmt.Cut(strings.TrimSpace(r.TabTitle), titleMax)
 	r.Directory = textfmt.Cut(r.Directory, dirMax)
 	r.ConversationTitle = textfmt.Cut(strings.TrimSpace(r.ConversationTitle), titleMax)
@@ -139,7 +156,7 @@ func (w Words) put(ctx context.Context, st Store, r utteranceadapt.Record, evide
 
 // ConversationLines keeps the owner's lines among a page the chat search index just stored for the conversation c, on
 // the caller's stack (the index's: one page at a time, under its write fence). rows are what the index kept of the page
-// (chatsearch.IndexText), items the page itself, for the client message id a line carries; title names the
+// (searchtext.IndexText), items the page itself, for the client message id a line carries; title names the
 // conversation, asked only when a line is kept. Lines from before since (the retention) and lines without a time are
 // left out: the index reads a new conversation's whole history.
 func (w Words) ConversationLines(ctx context.Context, c proto.Session, title func() string, rows []db.SearchItemRow, items []proto.Item, since time.Time) {
@@ -158,10 +175,10 @@ func (w Words) ConversationLines(ctx context.Context, c proto.Session, title fun
 			continue
 		}
 		if sent == nil {
-			// Who opened it, from the origins book (the index's conversation list carries no origin), read once a page
-			// has a line to keep; a book that cannot be read keeps nothing of the page, as a write that failed.
-			origins, err := st.ConversationOrigins(ctx)
-			if o := origins[c.SessionID]; err != nil || source.ExtensionOpened(o.Origin, o.Ext) {
+			// Who opened it and whether it is a guest, from the origins and guests books (the index's conversation list
+			// carries neither), read once a page has a line to keep; a book that cannot be read keeps nothing of the
+			// page, as a write that failed.
+			if someoneElses, err := heldBySomeoneElse(ctx, st, c.SessionID); err != nil || someoneElses {
 				return
 			}
 			name = title()
@@ -177,6 +194,27 @@ func (w Words) ConversationLines(ctx context.Context, c proto.Session, title fun
 			Machine: c.MachineID, Session: c.SessionID, Item: r.ItemID, ConversationTitle: name, Text: text,
 		}, modapi.OwnerUtteranceEvidence{Rule: modapi.OwnerUtteranceRuleChatSearch, ClientMsgID: wireids.ClientMsgID(sent[r.ItemID])})
 	}
+}
+
+// heldBySomeoneElse says whether conversation session holds someone else's words, from the origins and guests books:
+// one an extension opened (source.ExtensionOpened), or a guest that answers someone else (source.AnswersSomeoneElse).
+func heldBySomeoneElse(ctx context.Context, st Store, session string) (bool, error) {
+	origins, err := st.ConversationOrigins(ctx)
+	if err != nil {
+		return false, err
+	}
+	guests, err := st.GuestConversations(ctx)
+	if err != nil {
+		return false, err
+	}
+	return conversationOfSomeoneElse(origins, guests, session), nil
+}
+
+// conversationOfSomeoneElse is heldBySomeoneElse on books already read.
+func conversationOfSomeoneElse(origins map[string]db.ConversationOrigin, guests map[string]string, session string) bool {
+	o := origins[session]
+	kind, guest := guests[session]
+	return source.ExtensionOpened(o.Origin, o.Ext) || guest && source.AnswersSomeoneElse(kind)
 }
 
 // AgentSend keeps a message the owner's app sent an Agent, as the owner-input record kept it (source.OwnerInput), within
@@ -228,7 +266,7 @@ func (w Words) Prune(ctx context.Context, before time.Time) {
 func storedRow(r utteranceadapt.Record) db.OwnerUtteranceRow {
 	return db.OwnerUtteranceRow{
 		ID: r.ID, At: r.At, Channel: r.Channel, MachineID: r.Machine, SessionID: r.Session, ItemID: r.Item,
-		TabTitle: r.TabTitle, Directory: r.Directory, ConversationTitle: r.ConversationTitle, Text: r.Text,
+		TabTitle: r.TabTitle, Directory: r.Directory, ConversationTitle: r.ConversationTitle, Text: r.Text, Reply: r.Reply,
 		Source: r.Source, Evidence: r.Evidence, TriageState: r.State, Triage: r.Triage, TriageReason: r.Reason,
 		TriageModel: r.Model, TriagePromptVersion: r.PromptVersion, TriagedAt: r.TriagedAt, Corrected: r.Corrected,
 		CorrectedAt: r.CorrectedAt,
@@ -239,7 +277,7 @@ func storedRow(r utteranceadapt.Record) db.OwnerUtteranceRow {
 func record(r db.OwnerUtteranceRow) utteranceadapt.Record {
 	return utteranceadapt.Record{
 		ID: r.ID, At: r.At, Channel: r.Channel, Machine: r.MachineID, Session: r.SessionID, Item: r.ItemID,
-		TabTitle: r.TabTitle, Directory: r.Directory, ConversationTitle: r.ConversationTitle, Text: r.Text,
+		TabTitle: r.TabTitle, Directory: r.Directory, ConversationTitle: r.ConversationTitle, Text: r.Text, Reply: r.Reply,
 		Source: r.Source, Evidence: r.Evidence, State: r.TriageState, Triage: r.Triage, Reason: r.TriageReason,
 		Model: r.TriageModel, PromptVersion: r.TriagePromptVersion, TriagedAt: r.TriagedAt, Corrected: r.Corrected,
 		CorrectedAt: r.CorrectedAt,

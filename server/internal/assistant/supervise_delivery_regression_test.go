@@ -54,8 +54,71 @@ func TestWorkerReportBookkeepsWhenAutomaticSupervisionIsOff(t *testing.T) {
 	t.Fatal("report is missing from the supervisor's feed")
 }
 
+func TestRejectedWorkerReportDoesNotRepeatBlockedNotice(t *testing.T) {
+	store := newContainerWorkspaceMemStore()
+	s, _, todo := newSupervisedServiceOn(t, store)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	a := todo.Agents[0]
+	args := map[string]any{
+		"kind": "progress", "text": "Waiting for publication", "delivery_pr": "https://github.com/example/project/issues/42",
+		"phase": "waiting", "reported_at": now, "report_id": "00000000-0000-4000-8000-000000000001",
+		"wait_state": map[string]any{"waiting_on": "external", "wait_target": map[string]string{"ref": "Publisher"}, "reason": "Publisher is processing"},
+	}
+	for i := range 3 {
+		if i == 2 {
+			args["report_id"] = "00000000-0000-4000-8000-000000000002"
+			args["reported_at"] = now.Add(time.Second)
+		}
+		raw, _ := json.Marshal(args)
+		if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, raw, now); err == nil || !strings.Contains(err.Error(), "delivery_pr must be a full pull request URL") {
+			t.Fatalf("attempt %d rejection: %v", i, err)
+		}
+		items, err := s.feedItems(ctx, todo.Supervision.Supervisor, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, item := range items {
+			if item.Kind == feedReport && item.Ref == todo.ID && strings.Contains(string(item.Body), "delivery_pr must be a full pull request URL") {
+				n++
+			}
+		}
+		if want := 1 + i/2; n != want {
+			t.Fatalf("attempt %d: got %d blocked notices, want %d", i, n, want)
+		}
+	}
+}
+
+func TestAlreadyQueuedSupervisionSignalIsNotReservedAgain(t *testing.T) {
+	s, _ := newQuietServiceOn(t, newContainerWorkspaceMemStore())
+	ctx := t.Context()
+	now := time.Now().UTC()
+	g := superviseSignal{Todo: "todo", Kind: sigReport, Report: upReportBlocked, Key: "report-key", To: "conv1"}
+	entry := prompts.SuperviseEntry{ID: g.Todo, Kind: g.Kind, Report: g.Report}
+	_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now)
+	if err != nil || len(kept) != 1 {
+		t.Fatalf("initial reservation: %v, %v", kept, err)
+	}
+	if n, err := s.queueRelayDurable(g.To, digestRelayMsg(kept, now)); err != nil || n != 1 {
+		t.Fatalf("queue admission: %d, %v", n, err)
+	}
+	s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[g.id()] = g })
+	g.At = now.Add(time.Minute)
+	_, kept, _, err = s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, g.At)
+	if err != nil || len(kept) != 0 {
+		t.Fatalf("already queued key reserved again: %v, %v", kept, err)
+	}
+	g.Key = "new-report-key"
+	entry.Last = "Different report"
+	_, kept, _, err = s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, g.At)
+	if err != nil || len(kept) != 1 {
+		t.Fatalf("new key with a different report was dropped: %v, %v", kept, err)
+	}
+}
+
 func TestRuntimeRejectionKeepsActualErrorAfterPRBinding(t *testing.T) {
-	for _, reason := range []string{"time", "permission", "CI"} {
+	for _, reason := range []string{"permission", "CI"} {
 		t.Run(reason, func(t *testing.T) {
 			s, f := newQuietServiceOn(t, repositorystore.New(todoTestDB(t)))
 			todo := artifactTask(t, s, f)
@@ -68,11 +131,6 @@ func TestRuntimeRejectionKeepsActualErrorAfterPRBinding(t *testing.T) {
 			f.answerNode("git.pr", func(string, json.RawMessage) (any, error) { return nil, errors.New(nodeError) })
 			args := map[string]any{"kind": "progress", "text": "Waiting for checks", "delivery_pr": artifactPR}
 			want := nodeError
-			if reason == "time" {
-				want = "external wait requires an explicit until"
-				args["phase"] = "waiting"
-				args["wait_state"] = map[string]any{"waiting_on": "external", "wait_target": map[string]string{"ref": "Publisher"}, "reason": "Publisher is processing"}
-			}
 			raw, _ := json.Marshal(args)
 			if _, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now()); err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("actual rejection: %v", err)

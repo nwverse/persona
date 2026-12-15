@@ -71,15 +71,21 @@ import { createInterface } from 'node:readline'
 if (process.argv.includes('models')) { console.log('test-model\\tTest Model'); process.exit(0) }
 const ctrl = ${JSON.stringify(ctrlDir)}
 const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n')
+const cancelled = new Set()
 createInterface({ input: process.stdin }).on('line', async (l) => {
   const req = JSON.parse(l)
+  if (req.method === 'session/cancel') { cancelled.add(req.params.sessionId); return }
   if (req.id === undefined) return
   if (req.method === 'session/prompt') {
     const sid = req.params.sessionId
     send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { text: 'Thinking' } } } })
     if (existsSync(ctrl + '/hold-prompt')) {
       writeFileSync(ctrl + '/prompt-held', '1')
-      while (!existsSync(ctrl + '/release-prompt')) await new Promise((r) => setTimeout(r, 15))
+      while (!existsSync(ctrl + '/release-prompt') && !cancelled.has(sid)) await new Promise((r) => setTimeout(r, 15))
+    }
+    if (cancelled.has(sid)) {
+      send({ id: req.id, result: { stopReason: 'cancelled' } })
+      return
     }
     send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Live reply' } } } })
     send({ id: req.id, result: { stopReason: 'end_turn' } })
@@ -416,6 +422,41 @@ test('preserves context_tokens during live Persona turn (isLive) and settledTurn
   assert.equal(fx.runtime._debugStats().summaryLagTimerCount, 0, 'expired settledTurns token lag must not re-arm')
 })
 
+// A person stops a turn while conversation_summaries.db still lags the transcript. The cancelled turn left a reply
+// nobody expects: its boundary says the turn is over, so the row must read idle, not stay unknown until a new message.
+test('a cancelled turn resolves summary_behind as idle instead of unknown', { timeout: 15_000 }, async (t) => {
+  const initialSteps = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: AT, content: 'Q1' },
+    {
+      step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: AT,
+      content: 'A1', input_tokens: 40000, cache_read_tokens: 80000, output_tokens: 100,
+    },
+  ]
+  const fx = await setupRuntime(t, {
+    sessions: [{ rawId: ID1, steps: initialSteps, summary: { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2 } }],
+    runtimeOptions: { summaryBehindGraceMs: 2500, summaryBehindRetryMs: 40 },
+  })
+  assert.equal(fx.rowOf(ID1).status, 'done')
+
+  writeFileSync(join(fx.ctrlDir, 'hold-prompt'), '1')
+  await fx.node.peer.call('session.send', { session_id: `agy-${ID1}`, text: 'Second turn' })
+  await until('the second prompt is held in flight', () => existsSync(join(fx.ctrlDir, 'prompt-held')))
+  // The compact transcript has the new user input while the summary still says step_count 2: summary_behind.
+  rmSync(fx.transcriptPath(ID1, true))
+  fx.writeSteps(ID1, [
+    ...initialSteps,
+    { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: AT2, content: 'Second turn' },
+  ], false)
+
+  const res = await fx.node.peer.call('session.interrupt', { session_id: `agy-${ID1}` })
+  assert.equal(res?.settled, true, 'the fake agy ended the cancelled turn')
+  await until('the cancelled turn reads idle under summary_behind', () => fx.rowOf(ID1)?.status === 'idle')
+  const statuses = fx.node.all('runtime.sessions')
+    .map((ev) => ev.sessions.find((s) => s.session_id === `agy-${ID1}`)?.status)
+    .filter(Boolean)
+  assert.equal(statuses.includes('unknown'), false, `unexpected unknown status: ${JSON.stringify(statuses)}`)
+})
+
 test('real CHECKPOINT compaction clears context_tokens during true summary_behind and post-compact lower valid tokens overwrite cache', { timeout: 15_000 }, async (t) => {
   const initialSteps = [
     { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: AT, content: 'Big turn' },
@@ -614,4 +655,68 @@ test('close releases summary lag cache and timer, cache size is bounded by maxSu
   // Brief wait to verify no stray timer fires after close.
   await delay(150)
   assert.equal(fx.runtime._debugStats().summaryLagTimerCount, 0)
+})
+
+test('throttles repeated and minor-oscillation summary_behind unknown-status logs while reporting significant jumps, other reasons, recovery, and post-throttle updates (#26408)', { timeout: 15_000 }, async (t) => {
+  const ID6 = '11111111-2222-4333-8444-555555555556'
+  const behindSteps = (label) => [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: AT, content: label },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: AT, content: `${label} reply` },
+  ]
+  const fx = await setupRuntime(t, {
+    sessions: [
+      { rawId: ID1, steps: behindSteps('S1'), summary: { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 1 } },
+      { rawId: ID2, steps: behindSteps('S2'), summary: { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2 } },
+      { rawId: ID3, steps: behindSteps('S3'), summary: { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2 } },
+      { rawId: ID4, steps: behindSteps('S4'), summary: { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2 } },
+      { rawId: ID5, steps: behindSteps('S5'), summary: { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2 } },
+      { rawId: ID6, steps: behindSteps('S6'), summary: { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2 } },
+    ],
+    runtimeOptions: { summaryBehindGraceMs: 0, unknownReportThrottleMs: 2000 },
+  })
+  const unknownLogs = () => fx.logs.filter((m) => m.startsWith('agy unknown status:'))
+
+  // Initial persistent summary_behind logs once.
+  assert.deepEqual(unknownLogs(), ['agy unknown status: summary_behind 1'])
+
+  // Unchanged repeated poll emits nothing.
+  await fx.refresh(ID1, 'Poll 1')
+  assert.deepEqual(unknownLogs(), ['agy unknown status: summary_behind 1'])
+
+  // Minor ±1 oscillation (1 -> 2 -> 1 -> 2) within the throttle window is suppressed.
+  fx.upsert(ID2, { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 1 })
+  await fx.refresh(ID2, 'Lag 2')
+  fx.upsert(ID2, { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2 })
+  await fx.refresh(ID2, 'Back to 1')
+  fx.upsert(ID2, { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 1 })
+  await fx.refresh(ID2, 'Lag 2 again')
+  assert.deepEqual(unknownLogs(), ['agy unknown status: summary_behind 1'], 'minor ±1 summary_behind oscillations must be throttled')
+
+  // After throttle window elapses while count differs (still 2), it logs once.
+  await delay(2100)
+  await fx.refresh(ID2, 'After throttle')
+  assert.deepEqual(unknownLogs(), [
+    'agy unknown status: summary_behind 1',
+    'agy unknown status: summary_behind 2',
+  ])
+
+  // Non-summary_behind reason change (e.g. no_summary) logs immediately without waiting for throttle.
+  fx.removeSummary(ID3)
+  await fx.refresh(ID3, 'Missing summary')
+  assert.equal(unknownLogs().at(-1), 'agy unknown status: no_summary 1, summary_behind 2')
+
+  // Restoring ID3 clears no_summary and logs immediately.
+  fx.upsert(ID3, { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2 })
+  await fx.refresh(ID3, 'Restored summary')
+  assert.equal(unknownLogs().at(-1), 'agy unknown status: summary_behind 2')
+
+  // Significant jump in summary_behind (2 -> 6, delta 4 >= max(4, ceil(2*0.5))) logs immediately within throttle window.
+  for (const id of [ID3, ID4, ID5, ID6]) fx.upsert(id, { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 1 })
+  await fx.refresh(ID6, 'Spike to 6')
+  assert.equal(unknownLogs().at(-1), 'agy unknown status: summary_behind 6')
+
+  // Full recovery to none logs immediately even within throttle window.
+  for (const id of [ID1, ID2, ID3, ID4, ID5, ID6]) fx.upsert(id, { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2 })
+  await fx.refresh(ID1, 'All recovered')
+  assert.equal(unknownLogs().at(-1), 'agy unknown status: none')
 })

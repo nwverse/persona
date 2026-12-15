@@ -3446,7 +3446,7 @@
     },
     {
       "name": "admin_interject_background",
-      "value": "允许在后台主动介入"
+      "value": "回复时的后续消息"
     },
     {
       "name": "admin_knowledge_topics",
@@ -7842,7 +7842,7 @@
     },
     {
       "name": "phone_sidebar_directions",
-      "value": "常驻"
+      "value": "方向"
     },
     {
       "name": "phone_sidebar_show_scheduled",
@@ -7994,27 +7994,27 @@
     },
     {
       "name": "phone_chat_pin",
-      "value": "设为常驻"
+      "value": "设为方向…"
     },
     {
       "name": "phone_chat_unpin",
-      "value": "取消常驻"
+      "value": "结束方向…"
     },
     {
       "name": "phone_chat_pin_title",
-      "value": "设为常驻？"
+      "value": "设为方向？"
     },
     {
       "name": "phone_chat_pin_message",
-      "value": "这个对话会移到常驻区，不再出现在「最近」。"
+      "value": "设为方向后，这个对话会单独跟进它安排的任务。"
     },
     {
       "name": "phone_chat_unpin_title",
-      "value": "取消常驻？"
+      "value": "结束方向？"
     },
     {
       "name": "phone_chat_unpin_message",
-      "value": "「{name}」会回到「最近」；还在办的任务交还主对话督办，不会关闭或删除。"
+      "value": "将结束「{name}」这个方向，对话和历史记录会保留。进行中的任务将尝试交回主对话跟进。"
     },
     {
       "name": "phone_chat_unpin_filing",
@@ -8022,11 +8022,11 @@
     },
     {
       "name": "phone_chat_pinned",
-      "value": "已设为常驻"
+      "value": "已设为方向"
     },
     {
       "name": "phone_chat_unpinned",
-      "value": "已取消常驻"
+      "value": "已结束方向"
     },
     {
       "name": "phone_chat_archived",
@@ -8091,6 +8091,10 @@
     {
       "name": "phone_all_chats_empty_detail",
       "value": "收件箱的 AI 分身、定时任务、飞书 /agent 开的对话会按来源收在这里。"
+    },
+    {
+      "name": "phone_all_chats_total",
+      "value": "未归档对话 · {count}"
     },
     {
       "name": "phone_all_chats_filter_count",
@@ -11509,6 +11513,174 @@
       "value": "本地演示模式下语音转写不可用。"
     },
     {
+      "name": "phone_look_conversation_layout",
+      "value": "界面布局"
+    },
+    {
+      "name": "conversation_layout_sidebar",
+      "value": "侧栏"
+    },
+    {
+      "name": "conversation_layout_chat",
+      "value": "聊天"
+    },
+    {
+      "name": "conversation_layout_other",
+      "value": "其他区域"
+    },
+    {
+      "name": "conversation_layout_attach_local",
+      "value": "添加照片或文件"
+    },
+    {
+      "name": "conversation_layout_reference_file",
+      "value": "引用文件"
+    },
+    {
+      "name": "conversation_layout_reference_session",
+      "value": "引用会话"
+    },
+    {
+      "name": "conversation_layout_header",
+      "value": "会话顶栏"
+    },
+    {
+      "name": "conversation_layout_messages",
+      "value": "消息操作"
+    },
+    {
+      "name": "conversation_layout_composer",
+      "value": "输入框工具"
+    },
+    {
+      "name": "conversation_layout_below_message",
+      "value": "消息下方"
+    },
+    {
+      "name": "conversation_layout_in_message_menu",
+      "value": "消息菜单中"
+    },
+    {
+      "name": "conversation_layout_in_composer",
+      "value": "输入框中"
+    },
+    {
+      "name": "conversation_layout_in_tool_menu",
+      "value": "工具菜单中"
+    },
+    {
+      "name": "conversation_layout_sample_model",
+      "value": "示例模型"
+    },
+    {
+      "name": "conversation_layout_model_hint",
+      "value": "预览模型选择器，设置显示位置和样式。不会更换当前模型。"
+    },
+    {
+      "name": "conversation_layout_full_hint",
+      "value": "显示模型名称和推理强度。"
+    },
+    {
+      "name": "conversation_layout_compact_hint",
+      "value": "仅显示“模型”二字。"
+    },
+    {
+      "name": "conversation_layout_restore_style",
+      "value": "恢复默认样式"
+    },
+    {
+      "name": "conversation_layout_model_style",
+      "value": "模型选择器样式"
+    },
+    {
+      "name": "conversation_layout_model_full",
+      "value": "完整"
+    },
+    {
+      "name": "conversation_layout_model_compact",
+      "value": "紧凑"
+    },
+    {
+      "name": "conversation_layout_restore_section",
+      "value": "恢复此区域的默认设置"
+    },
+    {
+      "name": "conversation_layout_scope_compact",
+      "value": "当前设备为窄窗口。以下布局适用于连接此中枢的 HarmonyOS 窄窗口。"
+    },
+    {
+      "name": "conversation_layout_scope_regular",
+      "value": "当前设备为宽窗口。以下布局适用于连接此中枢的 HarmonyOS 宽窗口。"
+    },
+    {
+      "name": "conversation_layout_position_hint",
+      "value": "选择此项的显示位置。"
+    },
+    {
+      "name": "conversation_layout_in_title",
+      "value": "显示在顶栏"
+    },
+    {
+      "name": "conversation_layout_in_more",
+      "value": "收起至更多"
+    },
+    {
+      "name": "conversation_layout_hidden",
+      "value": "隐藏"
+    },
+    {
+      "name": "conversation_layout_prompt_shortcuts",
+      "value": "已保存提示词快捷入口"
+    },
+    {
+      "name": "conversation_layout_prompt_scope",
+      "value": "这些快捷入口仅适用于当前助手。"
+    },
+    {
+      "name": "conversation_layout_no_prompts",
+      "value": "还没有已保存的提示词。"
+    },
+    {
+      "name": "conversation_layout_above_draft",
+      "value": "显示在草稿上方"
+    },
+    {
+      "name": "conversation_layout_in_quick_commands",
+      "value": "显示在快速命令中"
+    },
+    {
+      "name": "conversation_layout_fill_prompt",
+      "value": "将 {name} 填入草稿"
+    },
+    {
+      "name": "conversation_layout_title_overflow",
+      "value": "顶栏空间不足时，其余操作会收起至更多。"
+    },
+    {
+      "name": "conversation_layout_restore",
+      "value": "恢复默认"
+    },
+    {
+      "name": "conversation_layout_checking",
+      "value": "正在读取布局…"
+    },
+    {
+      "name": "conversation_layout_legacy",
+      "value": "当前 Hub 版本仅支持查看布局。更新 Hub 后即可编辑。"
+    },
+    {
+      "name": "conversation_layout_offline",
+      "value": "暂时无法从 Hub 读取布局，目前只能查看。"
+    },
+    {
+      "name": "conversation_layout_conflict",
+      "value": "布局已在别处更改。请查看当前设置后再编辑。"
+    },
+    {
+      "name": "conversation_layout_unconfirmed",
+      "value": "无法确认更改结果。请查看当前设置后再试。"
+    },
+    {
       "name": "topics_title",
       "value": "讨论主题"
     },
@@ -13049,6 +13221,166 @@
       "value": "{n} 次工具调用"
     },
     {
+      "name": "activity_read_named",
+      "value": "读取了 {name}"
+    },
+    {
+      "name": "browser_script",
+      "value": "运行了页面脚本"
+    },
+    {
+      "name": "browser_script_on",
+      "value": "在 {host} 运行了页面脚本"
+    },
+    {
+      "name": "browser_capture",
+      "value": "截取了页面"
+    },
+    {
+      "name": "browser_zoom",
+      "value": "放大查看"
+    },
+    {
+      "name": "browser_zoom_region",
+      "value": "放大查看 {x0}, {y0} 到 {x1}, {y1}"
+    },
+    {
+      "name": "browser_click",
+      "value": "点击了"
+    },
+    {
+      "name": "browser_type",
+      "value": "输入了文字"
+    },
+    {
+      "name": "browser_key",
+      "value": "按了按键"
+    },
+    {
+      "name": "browser_key_named",
+      "value": "按了 {key}"
+    },
+    {
+      "name": "browser_scroll",
+      "value": "滚动了页面"
+    },
+    {
+      "name": "browser_wait",
+      "value": "等待了"
+    },
+    {
+      "name": "browser_wait_seconds",
+      "value": "等待了 {n} 秒"
+    },
+    {
+      "name": "browser_hover",
+      "value": "悬停了"
+    },
+    {
+      "name": "browser_drag",
+      "value": "拖动了"
+    },
+    {
+      "name": "browser_resize",
+      "value": "调整了浏览器大小"
+    },
+    {
+      "name": "browser_resize_to",
+      "value": "把浏览器调整为 {w} x {h}"
+    },
+    {
+      "name": "browser_resize_reset",
+      "value": "恢复了浏览器大小"
+    },
+    {
+      "name": "browser_navigate",
+      "value": "打开了页面"
+    },
+    {
+      "name": "browser_navigate_to",
+      "value": "打开了 {host}"
+    },
+    {
+      "name": "browser_navigate_back",
+      "value": "返回了上一页"
+    },
+    {
+      "name": "browser_navigate_forward",
+      "value": "前进到下一页"
+    },
+    {
+      "name": "browser_read_text",
+      "value": "读取了页面文字"
+    },
+    {
+      "name": "browser_read_page",
+      "value": "读取了页面结构"
+    },
+    {
+      "name": "browser_find",
+      "value": "在页面中查找"
+    },
+    {
+      "name": "browser_find_named",
+      "value": "在页面中查找“{query}”"
+    },
+    {
+      "name": "browser_form",
+      "value": "填写了表单"
+    },
+    {
+      "name": "browser_console",
+      "value": "查看了控制台"
+    },
+    {
+      "name": "browser_network",
+      "value": "查看了网络请求"
+    },
+    {
+      "name": "browser_tabs",
+      "value": "查看了标签页"
+    },
+    {
+      "name": "browser_tab_open",
+      "value": "新建了标签页"
+    },
+    {
+      "name": "browser_tab_close",
+      "value": "关闭了标签页"
+    },
+    {
+      "name": "browser_tab_switch",
+      "value": "切换了标签页"
+    },
+    {
+      "name": "browser_preview_start",
+      "value": "启动了预览"
+    },
+    {
+      "name": "browser_preview_stop",
+      "value": "停止了预览"
+    },
+    {
+      "name": "browser_preview_list",
+      "value": "查看了预览列表"
+    },
+    {
+      "name": "browser_preview_logs",
+      "value": "查看了预览日志"
+    },
+    {
+      "name": "browser_batch",
+      "value": "执行了浏览器操作"
+    },
+    {
+      "name": "browser_repeat",
+      "value": "{action} {n} 次"
+    },
+    {
+      "name": "browser_more",
+      "value": "另外 {n} 项"
+    },
+    {
       "name": "work_update_summary",
       "value": "更新执行摘要"
     },
@@ -13411,6 +13743,42 @@
     {
       "name": "agent_family_owner",
       "value": "{kind} · 来自「{parent}」"
+    },
+    {
+      "name": "admin_hide_update_notice",
+      "value": "隐藏服务器更新提示"
+    },
+    {
+      "name": "admin_hub_hide_notice_policy_note",
+      "value": "在各端隐藏常规的 Persona 服务器更新提示横幅。兼容性警告、进行中的更新和回滚提示仍会显示。"
+    },
+    {
+      "name": "personal_agent_image_load",
+      "value": "从 {host} 加载图片"
+    },
+    {
+      "name": "follow_up_behavior_title",
+      "value": "回复时的后续消息"
+    },
+    {
+      "name": "follow_up_behavior_queue",
+      "value": "排队等待（默认）"
+    },
+    {
+      "name": "follow_up_behavior_steer",
+      "value": "立即发送（强制介入）"
+    },
+    {
+      "name": "follow_up_behavior_note",
+      "value": "同时适用于助手与 Agent，决定在回复过程中发送后续消息的处理方式。选择「排队等待」会等当前回复完成后再处理（仍可随时点「立即发送」）；选择「立即发送」会在支持时直接切入当前回复，否则先停止当前回复再发送新消息。等待你确认的卡片消息始终保持排队。"
+    },
+    {
+      "name": "follow_up_toggle_failed",
+      "value": "无法更新回复时发送方式：{error}"
+    },
+    {
+      "name": "follow_up_toggle_unconfirmed",
+      "value": "服务器未能确认该更改。"
     }
   ]
 }

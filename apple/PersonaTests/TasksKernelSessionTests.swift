@@ -5,9 +5,9 @@ import TasksKernel
 import Testing
 @testable import Persona
 
-/// Unit tests for the iOS TasksKernel & Personal To-dos integration layer (#23382, Refs #19908):
-/// thin `TaskTransport` adapter, capability negotiation & fallback, store lifecycle (scope switch + teardown),
-/// Core write commands, Personal To-dos CRUD/calendar/delegation, and Labs toggle.
+/// Unit tests for the iOS TasksKernel & Personal To-dos GA integration layer (#23382, #31885):
+/// thin `TaskTransport` adapter, capability negotiation & upgrade/unknown guards, store lifecycle (scope switch + teardown),
+/// Core write commands (with strict blind-write prevention), and Personal To-dos CRUD/calendar/delegation.
 @MainActor
 struct TasksKernelSessionTests {
     private actor MockHTTP {
@@ -54,7 +54,7 @@ struct TasksKernelSessionTests {
             return (data, response)
         }
 
-        func makeTransport() -> TaskTransport {
+        nonisolated func makeTransport() -> TaskTransport {
             TaskTransport(baseURL: URL(string: "https://hub.example")!) { request in
                 try await self.handle(request)
             }
@@ -181,7 +181,7 @@ struct TasksKernelSessionTests {
         #expect(captured[1].value(forHTTPHeaderField: "X-Persona-Manager") == "work")
     }
 
-    @Test func discoveryActivatesIsolatedStoresAndFallsBackOnLegacyHub() async {
+    @Test func discoveryActivatesIsolatedStoresAndShowsUpgradeGuidanceOnLegacyHub() async {
         let mock = MockHTTP()
         await mock.on("GET", "/api/v1/managers", json: Self.fullRosterJSON)
         await mock.on("GET", "/api/v1/tasks", headers: ["X-Persona-Tasks-Revision": "rev-a"], json: Self.coreListJSON)
@@ -204,13 +204,14 @@ struct TasksKernelSessionTests {
         )
 
         #expect(session.discoveryLoaded)
-        #expect(!session.isFallbackToLegacy)
+        #expect(session.state == .active)
         #expect(session.coreAccess == .readWrite)
+        #expect(session.canWriteCore)
         #expect(session.personalAccess == .available)
         #expect(session.coreStore?.list.value?.rows.map(\.id) == [TaskID("task_1")])
         #expect(session.personalStore?.list.value?.map(\.id) == [PersonalTodoID("pt_1")])
 
-        // Scope switch resets old stores and falls back cleanly on a legacy Hub without tasks_contracts_v1.
+        // Scope switch resets old stores and shows read-only upgrade guidance on an older Hub without tasks_contracts_v1.
         let legacyMock = MockHTTP()
         await legacyMock.on("GET", "/api/v1/managers", json: Self.legacyRosterJSON)
         session.configure(.init(makeTransport: { _ in TaskTransport(baseURL: URL(string: "https://old.example")!) { req in
@@ -226,7 +227,8 @@ struct TasksKernelSessionTests {
         await session.activate(scopeKey: legacyScope, helloFeatures: [])
 
         #expect(session.discoveryLoaded)
-        #expect(session.isFallbackToLegacy)
+        #expect(session.state == .upgradeRequired)
+        #expect(!session.canWriteCore)
         #expect(session.coreStore == nil)
         #expect(session.personalStore == nil)
     }
@@ -292,105 +294,192 @@ struct TasksKernelSessionTests {
         #expect(!session.discoveryLoaded)
     }
 
-    /// One switch splits To-dos (#24893, K1): turning it on turns Personal To-dos on and restarts the assistant, then
-    /// says it is ready once the module runs; one the owner turned off stays off and nothing restarts.
-    @Test(arguments: [false, true]) func labModelTurningOnStartsPersonalToDos(ownerTurnedItOff: Bool) async {
+    /// Blockers (#26743): adding one posts its kind and target to the task's gates on its own manager, marking one done
+    /// and removing one go to that gate, each reads the task again; Add Blocker's picker reads the open tasks, and asks
+    /// the hub to search only where the manager searches.
+    @Test func blockerWritesAndPickerReadsTargetTheTasksManager() async throws {
         let mock = MockHTTP()
-        await mock.on("GET", "/api/v1/assistant", json: #"{"tasks_kernel":false}"#)
-        await mock.on("PUT", "/api/v1/assistant", json: #"{"tasks_kernel":true}"#)
-        let restarted = Restarted()
-        await mock.on("GET", "/api/v1/assistant/modules") { _ in
-            let loaded = restarted.value ? #"["personal-todos"]"# : "[]"
-            let disabled = ownerTurnedItOff ? #"["personal-todos"]"# : "[]"
-            return (200, ["Content-Type": "application/json"], Data(#"{"enabled":[],"disabled":\#(disabled),"loaded":\#(loaded)}"#.utf8))
-        }
-        await mock.on("PUT", "/api/v1/assistant/modules", json: #"{"enabled":["personal-todos"],"loaded":[]}"#)
-        await mock.on("POST", "/api/v1/managers/assistant/restart") { _ in
-            restarted.set()
-            return (200, ["Content-Type": "application/json"], Data(#"{"ok":true,"manager":"assistant"}"#.utf8))
-        }
-        let lab = TasksKernelLabModel()
-        lab.configure(.init(
-            managerID: { TaskManagerID("assistant") },
-            makeTransport: { TaskTransport(baseURL: URL(string: "https://hub.example")!) { req in try await mock.handle(req) } },
-            toast: { _ in }
-        ))
-        await lab.load()
-        await lab.setEnabled(true)
+        let searching = Self.fullRosterJSON.replacingOccurrences(of: #""id": "assistant","#, with: #""id": "assistant", "tasks_search_v1": true,"#)
+        await mock.on("GET", "/api/v1/managers", json: searching)
+        await mock.on("GET", "/api/v1/tasks", headers: ["X-Persona-Tasks-Revision": "rev-1"], json: Self.coreListJSON)
+        await mock.on("GET", "/api/v1/tasks/task_1", json: Self.coreDetailJSON)
+        await mock.on("GET", "/api/v1/modules/personal-todos/items", json: Self.personalListJSON)
+        await mock.on("POST", "/api/v1/tasks/task_1/gates", json: #"""
+        {"gate":{"id":"blk_1","kind":"todo_done","target":"task_0","state":"active","edge_epoch":1,
+                 "created_at":"2026-12-05T10:00:00Z","updated_at":"2026-12-05T10:00:00Z","target_title":"Organize the test data","target_status":"open"}}
+        """#)
+        await mock.on("POST", "/api/v1/tasks/task_1/gates/blk_2/satisfy", json: #"{"ok":true}"#)
+        await mock.on("DELETE", "/api/v1/tasks/task_1/gates/blk_1", json: #"{"ok":true}"#)
 
-        let requests = await mock.requests.map { "\($0.method) \($0.url.path)" }
-        if ownerTurnedItOff {
-            #expect(lab.split == .idle)
-            #expect(!requests.contains("POST /api/v1/managers/assistant/restart"))
-            #expect(!requests.contains("PUT /api/v1/assistant/modules"))
-        } else {
-            #expect(lab.split == .ready)
-            #expect(requests.contains("PUT /api/v1/assistant/modules"))
-            #expect(requests.contains("POST /api/v1/managers/assistant/restart"))
-        }
-    }
+        let session = TasksKernelSession()
+        session.configure(.init(makeTransport: { _ in TaskTransport(baseURL: URL(string: "https://hub.example")!) { req in
+            try await mock.handle(req)
+        }}, toast: { _ in }))
+        let manager = TaskManagerID("assistant")
+        await session.activate(scopeKey: TasksKernelScopeKey(group: "", hubURL: "https://hub.example", tokenFingerprint: "tok-1",
+                                                             scope: .manager(manager)),
+                               helloFeatures: ["tasks_contracts_v1", "tasks_write_routes_v1", "modules", "module.personal-todos"])
+        let address = TaskAddress(manager: manager, id: TaskID("task_1"))
 
-    /// Whether the mock assistant was restarted, read and set from the mock's handlers.
-    private final class Restarted: @unchecked Sendable {
-        private let lock = NSLock()
-        private var restarted = false
-        var value: Bool { lock.withLock { restarted } }
-        func set() { lock.withLock { restarted = true } }
-    }
-
-    @Test func labModelReadsDefaultOnAndCanOptOutWithoutStartingPersonalToDos() async {
-        let mock = MockHTTP()
-        await mock.on("GET", "/api/v1/assistant", json: #"{"tasks_kernel":true}"#)
-        await mock.on("PUT", "/api/v1/assistant", json: #"{"tasks_kernel":false}"#)
-
-        let lab = TasksKernelLabModel()
-        lab.configure(.init(
-            managerID: { TaskManagerID("assistant") },
-            makeTransport: { TaskTransport(baseURL: URL(string: "https://hub.example")!) { req in
-                try await mock.handle(req)
-            }},
-            toast: { _ in }
-        ))
-
-        await lab.load()
-        #expect(lab.isSupported)
-        #expect(lab.isEnabled)
-
-        await lab.setEnabled(false)
-        #expect(!lab.isEnabled)
-        #expect(lab.savedNotice)
-        #expect(lab.split == .idle)
-
+        try await session.addCoreTaskBlocker(.task(TaskID("task_0")), to: address)
+        try await session.finishCoreTaskBlocker("blk_2", done: true, at: address)
+        try await session.finishCoreTaskBlocker("blk_1", done: false, at: address)
         let requests = await mock.requests
-        #expect(requests.map { "\($0.method) \($0.url.path)" } == ["GET /api/v1/assistant", "PUT /api/v1/assistant"])
-        #expect(requests.last?.managerHeader == "assistant")
+        let add = try #require(requests.first { $0.method == "POST" && $0.url.path == "/api/v1/tasks/task_1/gates" })
+        #expect(add.managerHeader == "assistant")
+        let body = try JSONSerialization.jsonObject(with: try #require(add.body)) as? [String: String]
+        #expect(body == ["kind": "todo_done", "target": "task_0"])
+        #expect(requests.contains { $0.method == "POST" && $0.url.path == "/api/v1/tasks/task_1/gates/blk_2/satisfy" && $0.managerHeader == "assistant" })
+        #expect(requests.contains { $0.method == "DELETE" && $0.url.path == "/api/v1/tasks/task_1/gates/blk_1" && $0.managerHeader == "assistant" })
+        // each write reads the task's page again
+        #expect(requests.filter { $0.method == "GET" && $0.url.path == "/api/v1/tasks/task_1" }.count == 3)
+        #expect(CoreTaskGateInput.pullRequest(" https://example.com/o/r/pull/7 ") == .pullRequest("https://example.com/o/r/pull/7"))
+
+        let picked = try #require(try await session.blockerCandidates(on: manager))
+        #expect(picked.tasks.map(\.id) == [TaskID("task_1")])
+        let found = try await session.blockerCandidates(on: manager, search: "release")
+        #expect(found != nil)
+        let reads = await mock.requests.filter { $0.method == "GET" && $0.url.path == "/api/v1/tasks" }.suffix(2)
+        let queries = reads.map { URLComponents(url: $0.url, resolvingAgainstBaseURL: false)?.queryItems ?? [] }
+        #expect(queries.first?.contains(URLQueryItem(name: "filter", value: "active")) == true)
+        #expect(queries.first?.contains(URLQueryItem(name: "limit", value: "200")) == true)
+        #expect(queries.last?.contains(URLQueryItem(name: "q", value: "release")) == true)
+        await session.teardown()
     }
 
-    @Test func labModelReportsUnsupportedWhenTheHubOmitsTheSetting() async {
-        let oldMock = MockHTTP()
-        await oldMock.on("GET", "/api/v1/assistant", json: #"{}"#)
-        let oldLab = TasksKernelLabModel()
-        oldLab.configure(.init(
-            managerID: { TaskManagerID("assistant") },
-            makeTransport: { TaskTransport(baseURL: URL(string: "https://old.example")!) { req in
-                try await oldMock.handle(req)
-            }},
-            toast: { _ in }
-        ))
-        await oldLab.load()
-        #expect(!oldLab.isSupported)
-        #expect(!oldLab.isEnabled)
+    /// Unknown capabilities (failed roster or missing target manager) and read-only managers strictly forbid blind writes (#31885).
+    @Test func unknownCapabilitiesAndReadOnlyManagersForbidBlindWrites() async {
+        // 1. Roster fails -> capabilityUnknown, zero stores, zero write requests sent.
+        let failingMock = MockHTTP()
+        await failingMock.on("GET", "/api/v1/managers", status: 503, json: #"{"code":"offline","error":"roster unavailable"}"#)
+        let session = TasksKernelSession()
+        session.configure(.init(makeTransport: { _ in failingMock.makeTransport() }, toast: { _ in }))
+        let unknownScope = TasksKernelScopeKey(
+            group: "",
+            hubURL: "https://hub.example",
+            tokenFingerprint: "tok-u",
+            scope: .manager(TaskManagerID("assistant"))
+        )
+        await session.activate(scopeKey: unknownScope, helloFeatures: ["tasks_contracts_v1", "tasks_write_routes_v1"])
+
+        let address = TaskAddress(manager: TaskManagerID("assistant"), id: TaskID("task_1"))
+        #expect(session.discoveryLoaded)
+        #expect(session.state == .capabilityUnknown)
+        #expect(!session.canWriteCore)
+        #expect(!session.canWriteCoreTask(at: address))
+        #expect(session.coreStore == nil)
+        #expect(session.personalStore == nil)
+
+        await #expect(throws: TaskRequestError.self) {
+            _ = try await session.createCoreTask(title: "Blind write", notes: nil, operationID: "op-blind")
+        }
+        await #expect(throws: TaskRequestError.self) {
+            _ = try await session.markCoreTaskSeen(true, at: address)
+        }
+        let blindWrites = await failingMock.requests.filter { $0.method != "GET" }
+        #expect(blindWrites.isEmpty)
+
+        // 2. Target manager missing from roster -> capabilityUnknown, zero writes.
+        let missingMock = MockHTTP()
+        await missingMock.on("GET", "/api/v1/managers", json: Self.fullRosterJSON)
+        session.configure(.init(makeTransport: { _ in missingMock.makeTransport() }, toast: { _ in }))
+        let missingScope = TasksKernelScopeKey(
+            group: "",
+            hubURL: "https://hub.example",
+            tokenFingerprint: "tok-m",
+            scope: .manager(TaskManagerID("missing"))
+        )
+        await session.activate(scopeKey: missingScope, helloFeatures: ["tasks_contracts_v1", "tasks_write_routes_v1"])
+        #expect(session.state == .capabilityUnknown)
+        #expect(!session.canWriteCore)
+        #expect(session.coreStore == nil)
+
+        // 3. Read-only manager (tasks_contracts_v1 without tasks_write_routes_v1) reads cleanly and forbids writes.
+        let readOnlyRoster = #"""
+        {
+          "default": "assistant",
+          "managers": [
+            {
+              "id": "assistant",
+              "online": true,
+              "tasks_contracts_v1": true,
+              "module_features": ["modules"]
+            }
+          ]
+        }
+        """#
+        let readOnlyMock = MockHTTP()
+        await readOnlyMock.on("GET", "/api/v1/managers", json: readOnlyRoster)
+        await readOnlyMock.on("GET", "/api/v1/tasks", headers: ["X-Persona-Tasks-Revision": "rev-ro"], json: Self.coreListJSON)
+        session.configure(.init(makeTransport: { _ in readOnlyMock.makeTransport() }, toast: { _ in }))
+        let readOnlyScope = TasksKernelScopeKey(
+            group: "",
+            hubURL: "https://hub.example",
+            tokenFingerprint: "tok-ro",
+            scope: .manager(TaskManagerID("assistant"))
+        )
+        await session.activate(scopeKey: readOnlyScope, helloFeatures: ["tasks_contracts_v1", "modules"])
+        #expect(session.state == .active)
+        #expect(session.coreAccess == .readOnly)
+        #expect(session.personalAccess == .unavailable)
+        #expect(!session.canWriteCore)
+        #expect(!session.canWriteCoreTask(at: address))
+        #expect(session.coreStore?.list.value?.rows.map(\.id) == [TaskID("task_1")])
+        #expect(session.personalStore == nil)
+        await #expect(throws: TaskRequestError.self) {
+            _ = try await session.createCoreTask(title: "Read-only write", notes: nil, operationID: "op-ro")
+        }
+        await #expect(throws: TaskRequestError.self) {
+            _ = try await session.setCoreTaskQuiet(true, at: address)
+        }
+        let readOnlyWrites = await readOnlyMock.requests.filter { $0.method != "GET" }
+        #expect(readOnlyWrites.isEmpty)
+    }
+
+    @Test func personalDetailWaitsForPersonalStoreWhileCoreIsMounted() {
+        let request = TodosSurfaceRequest()
+        request.surface = .personal
+        request.detail = "item-1"
+        func route(hasPersonalStore: Bool) -> TasksKernelRouting.DetailRoute? {
+            TasksKernelRouting.detailRoute(for: request, manager: TaskManagerID("work"),
+                                          hasCoreStore: true, hasPersonalStore: hasPersonalStore)
+        }
+
+        #expect(route(hasPersonalStore: false) == nil)
+        #expect(request.detail == "item-1")
+        #expect(route(hasPersonalStore: true) == .personal(PersonalTodoDetailRoute(itemID: PersonalTodoID(rawValue: "item-1"))))
+    }
+
+    @Test func coreDetailWaitsForCoreStoreAndManagerWhilePersonalIsMounted() {
+        let request = TodosSurfaceRequest()
+        request.surface = .core
+        request.detail = "item-1"
+        let manager = TaskManagerID("work")
+        func route(hasCoreStore: Bool, manager: TaskManagerID?) -> TasksKernelRouting.DetailRoute? {
+            TasksKernelRouting.detailRoute(for: request, manager: manager,
+                                          hasCoreStore: hasCoreStore, hasPersonalStore: true)
+        }
+
+        #expect(route(hasCoreStore: false, manager: manager) == nil)
+        #expect(route(hasCoreStore: true, manager: nil) == nil)
+        #expect(request.detail == "item-1")
+        let address = TaskAddress(manager: manager, id: TaskID("item-1"))
+        #expect(route(hasCoreStore: true, manager: manager) == .core(CoreTaskDetailRoute(address: address)))
     }
 
     @Test func routingAndFormattingHelpersStayDeterministic() {
-        #expect(TasksKernelRouting.shouldFallbackToLegacy(core: .unavailable, personal: .unavailable))
-        #expect(!TasksKernelRouting.shouldFallbackToLegacy(core: .readOnly, personal: .unavailable))
-        #expect(!TasksKernelRouting.shouldFallbackToLegacy(core: .offline, personal: .unavailable))
-        #expect(!TasksKernelRouting.shouldFallbackToLegacy(core: .unavailable, personal: .available))
+        #expect(TasksKernelRouting.resolveState(hasTransport: false, core: .readWrite, personal: .available) == .upgradeRequired)
+        #expect(TasksKernelRouting.resolveState(hasTransport: true, core: .readWrite, personal: .unavailable) == .active)
+        #expect(TasksKernelRouting.resolveState(hasTransport: true, core: .readOnly, personal: .unavailable) == .active)
+        #expect(TasksKernelRouting.resolveState(hasTransport: true, core: .offline, personal: .unavailable) == .assistantOffline)
+        #expect(TasksKernelRouting.resolveState(hasTransport: true, core: .unavailable, personal: .unavailable) == .upgradeRequired)
+        #expect(TasksKernelRouting.resolveState(hasTransport: true, core: .unannounced, personal: .unavailable) == .capabilityUnknown)
+        #expect(TasksKernelRouting.resolveState(hasTransport: true, core: .unavailable, personal: .available) == .active)
 
-        #expect(TasksKernelRouting.helloLacksContracts(["sessions_list"]))
-        #expect(!TasksKernelRouting.helloLacksContracts(["tasks_contracts_v1"]))
-        #expect(!TasksKernelRouting.helloLacksContracts([]))
+        #expect(TasksKernelRouting.resolveSurface(requested: .personal, allowsPersonalSetup: false, coreAccess: .readWrite, hasPersonalStore: true) == .personal)
+        #expect(TasksKernelRouting.resolveSurface(requested: .personal, allowsPersonalSetup: false, coreAccess: .readWrite, hasPersonalStore: false) == .core)
+        #expect(TasksKernelRouting.resolveSurface(requested: .personal, allowsPersonalSetup: true, coreAccess: .readWrite, hasPersonalStore: false) == .personal)
+        #expect(TasksKernelRouting.resolveSurface(requested: .core, allowsPersonalSetup: false, coreAccess: .readOnly, hasPersonalStore: false) == .core)
 
         let calendar = Calendar(identifier: .gregorian)
         let date = TasksKernelFormat.parseCivilDate("2026-12-05", calendar: calendar)!
@@ -426,5 +515,76 @@ struct TasksKernelSessionTests {
         #expect(!offers(.done, false, false))
         #expect(!offers(.cancelled, false, false))
         #expect(!offers(.idle, true, false))
+    }
+
+    /// Personal To-dos' search (#24893), the web's rule: the title, notes, section or a step, case ignored; "" is all.
+    @Test func personalSearchMatchesTitleNotesSectionAndSteps() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let item = try decoder.decode(PersonalTodoItem.self, from: Data(#"""
+        {"id":"todo_p1","title":"Renew the passport","notes":"Bring two photos","section":"Paperwork",
+         "created_at":"2026-12-01T09:00:00Z","updated_at":"2026-12-01T09:00:00Z",
+         "checklist":[{"id":"s1","title":"Book the appointment","done":false}]}
+        """#.utf8))
+        let matches = { (query: String) in TasksKernelFormat.personalItem(item, matches: TodoSearch.words(query)) }
+        #expect(matches(""))
+        #expect(matches("   "))
+        #expect(matches("PASSPORT"))
+        #expect(matches(" photos "))
+        #expect(matches("paperwork"))
+        #expect(matches("appointment"))
+        #expect(!matches("groceries"))
+    }
+
+    /// Personal To-dos' due sections (#24893): the module's buckets joined to the rows shown, in its order, an unknown
+    /// bucket, an item not shown and an empty bucket left out; the module's counts, or the rows shown under a search.
+    @Test func personalDueSectionsFollowTheModulesBuckets() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        func item(_ id: String) throws -> PersonalTodoItem {
+            try decoder.decode(PersonalTodoItem.self, from: Data(#"""
+            {"id":"\#(id)","title":"\#(id)","created_at":"2026-12-01T09:00:00Z","updated_at":"2026-12-01T09:00:00Z"}
+            """#.utf8))
+        }
+        let shown = try ["a", "b", "c", "d"].map(item)
+        let due = try JSONDecoder().decode(TodoBoardDue.self, from: Data("""
+        {"groups":[{"key":"overdue","total_count":2,"visible_count":2,"todo_ids":["b","gone"]},
+                   {"key":"someday_new","total_count":1,"visible_count":1,"todo_ids":["a"]},
+                   {"key":"due_today","total_count":0,"visible_count":0,"todo_ids":[]},
+                   {"key":"later","total_count":3,"visible_count":3,"todo_ids":["d","a","b"]}]}
+        """.utf8))
+        let whole = TasksKernelFormat.personalDueSections(due, shown: shown, narrowed: false)
+        #expect(whole.map(\.key) == [.overdue, .later])
+        #expect(whole.map { $0.items.map(\.id.rawValue) } == [["b"], ["d", "a"]])
+        #expect(whole.map(\.count) == [2, 3])
+        let searched = TasksKernelFormat.personalDueSections(due, shown: [shown[1], shown[3]], narrowed: true)
+        #expect(searched.map(\.count) == [1, 1])
+    }
+
+    /// The page reopens where this device left it (#24893): the calendar's day kept as a civil date, the Tasks filter
+    /// read back, and what cannot be read falling back to the default.
+    @Test func pagePositionsReadBackAndFallBack() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/New_York")!
+        let march = calendar.date(from: DateComponents(year: 2027, month: 3, day: 14, hour: 23, minute: 30))!
+        let kept = TasksKernelFormat.storedDay(march, calendar: calendar)
+        #expect(kept == "2027-03-14")
+        let back = TasksKernelFormat.storedDay(kept, calendar: calendar)
+        #expect(back.map { calendar.dateComponents([.year, .month, .day], from: $0) } == DateComponents(year: 2027, month: 3, day: 14))
+        #expect(TasksKernelFormat.storedDay("", calendar: calendar) == nil)
+        #expect(TasksKernelFormat.storedDay("2027-02-30", calendar: calendar) == nil)
+        #expect(TasksKernelFormat.storedDay("soon", calendar: calendar) == nil)
+
+        let key = TasksKernelFormat.taskFilterKey
+        let before = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(before, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .active)
+        TasksKernelFormat.rememberTaskFilter(.closed)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .closed)
+        TasksKernelFormat.rememberTaskFilter(.all)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .all)
+        UserDefaults.standard.set("later_choice", forKey: key)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .active)
     }
 }

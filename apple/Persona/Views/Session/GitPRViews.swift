@@ -167,7 +167,8 @@ struct GitPRSheet: View {
             .toolbar {
                 if let p = pr.answer?.pr, let u = URL(string: p.url) {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button { link = LinkTarget(url: u) } label: { ThemedIcon(Theme.Icon.openExternal) }
+                        Button { link = LinkTarget(url: u) } label: { ToolbarIcon(Theme.Icon.openExternal) }
+                            .tint(.primary)
                             .accessibilityLabel(Text("Open on GitHub"))
                             .accessibilityIdentifier("git.pr.github")
                     }
@@ -275,11 +276,12 @@ struct GitPRSheet: View {
             .lineLimit(unfolded.contains(i) ? nil : 6)
             HStack(spacing: Theme.Space.s) {
                 if th.comments.count > 1 || th.comments.contains(where: { $0.body.count > 240 }) {
-                    Button { if unfolded.contains(i) { unfolded.remove(i) } else { unfolded.insert(i) } } label: {
-                        Text(unfolded.contains(i) ? "Show Less" : "Show All").lineLimit(1)
+                    // The thread cut to six lines: the shared fold's Full Text (3.10.1 `.full`, #23900).
+                    DisclosureButton(kind: .full, open: unfolded.contains(i), identifier: "git-pr.thread.fold") {
+                        withAnimation(Theme.Motion.standard) {
+                            if unfolded.contains(i) { unfolded.remove(i) } else { unfolded.insert(i) }
+                        }
                     }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: Theme.Space.s)
                 if commentKey != nil {

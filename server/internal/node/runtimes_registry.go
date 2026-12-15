@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -218,10 +219,11 @@ func (b *runtimeRegistry) withShell(runtime, shell []proto.Launcher) []proto.Lau
 		names[l.Name] = i
 	}
 	out := slices.Clone(shell)
-	agyAssistant := false
+	var agyRuntime *proto.Launcher
 	for _, l := range runtime {
 		if l.Source == agyAgent && l.Name == agyAgent && l.Agent == agyAgent && l.Assistant && b.discoveredAgyAssistant() != nil {
-			agyAssistant = true
+			cp := l
+			agyRuntime = &cp
 		}
 		if i, exists := names[l.Name]; exists {
 			if shell[i].RuntimeFallback || pathWrapperOf(shell[i], l) {
@@ -236,10 +238,19 @@ func (b *runtimeRegistry) withShell(runtime, shell []proto.Launcher) []proto.Lau
 		}
 		out = append(out, l)
 	}
-	if agyAssistant {
+	if agyRuntime != nil {
 		for i, l := range out {
-			if l.Name != agyAgent && l.Agent == agyAgent && !l.RemoteAgent && !l.Assistant && hasDiscoveredAgyWrapperEnv(l.Name) {
+			if l.Agent == agyAgent && !l.RemoteAgent && !l.Assistant && hasDiscoveredAgyWrapperEnv(l.Name) {
 				out[i].Assistant = true
+				// Carry the connected local companion's verified supervision channel capability;
+				// BuiltinCompanion stays false so discovered wrappers keep their shell-channel / opt-in class.
+				out[i].SupervisionPolicy = agyRuntime.SupervisionPolicy
+				if out[i].PermissionModes == 0 && agyRuntime.PermissionModes != 0 {
+					out[i].PermissionModes = agyRuntime.PermissionModes
+				}
+				if l.Name == agyAgent && out[i].Model == "" && agyRuntime.Model != "" {
+					out[i].Model = agyRuntime.Model
+				}
 			}
 		}
 	}
@@ -438,10 +449,7 @@ func (b *runtimeRegistry) markRemote(id string) {
 
 // remember records that id belongs to h's runtime. Callers hold b.mu and h.mu.
 func (b *runtimeRegistry) remember(h *runtimeConn, id string, now time.Time) {
-	label := h.hello.Name
-	if label == "" {
-		label = h.hello.Runtime
-	}
+	label := cmp.Or(h.hello.Name, h.hello.Runtime)
 	isRemote := b.known[id].remoteAgent || (h.hello.Caps.Assistant && h.hello.Caps.RemoteAgent)
 	if _, latched := b.remoteSessions[id]; latched {
 		isRemote = true
@@ -523,6 +531,41 @@ func (b *runtimeRegistry) owns(h *runtimeConn, id string) bool {
 	return got != nil && got == h
 }
 
+// isLiveRuntimeSessionRow reports whether a runtime session row represents an active, non-archived conversation.
+func isLiveRuntimeSessionRow(s proto.Session) bool {
+	return s.SessionID != "" && !s.Archived && !s.IsDeleted() && s.Status != proto.StatusOffline
+}
+
+// ownsLive reports whether h currently owns id as an active live session in b.owner (not archived, deleted,
+// offline, or closed). Unlike owns, it never falls back to historical b.known records.
+func (b *runtimeRegistry) ownsLive(h *runtimeConn, id string) bool {
+	if b == nil || h == nil || id == "" {
+		return false
+	}
+	if parent, _, ok := splitRuntimeChild(id); ok {
+		id = parent
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.conns[h.serial] != h || h.superseded || b.owner[id] != h {
+		return false
+	}
+	if h.peer != nil {
+		select {
+		case <-h.peer.Done():
+			return false
+		default:
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.ready || h.closed[id] {
+		return false
+	}
+	row, ok := h.rowLocked(id)
+	return ok && isLiveRuntimeSessionRow(row)
+}
+
 // isRemoteSession reports whether id (or any listing/claimed metadata for it) has been associated with a remote
 // assistant runtime, failing closed on ambiguous ownership across multiple connections.
 func (b *runtimeRegistry) isRemoteSession(id string) bool {
@@ -588,14 +631,7 @@ func (b *runtimeRegistry) askable(id string) []*runtimeConn {
 	if u, ok := b.unclaimed[id]; ok && time.Now().Before(u.until) {
 		return nil
 	}
-	var out []*runtimeConn
-	for _, h := range b.conns {
-		h.mu.Lock()
-		if h.ready {
-			out = append(out, h)
-		}
-		h.mu.Unlock()
-	}
+	out := b.readyLocked()
 	sort.Slice(out, func(i, j int) bool { return out[i].serial > out[j].serial })
 	return out
 }
@@ -631,6 +667,10 @@ func (b *runtimeRegistry) goneOf(id string) error {
 func (b *runtimeRegistry) ready() []*runtimeConn {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.readyLocked()
+}
+
+func (b *runtimeRegistry) readyLocked() []*runtimeConn {
 	var out []*runtimeConn
 	for _, h := range b.conns {
 		h.mu.Lock()
@@ -710,6 +750,43 @@ func cleanHostPIDs(pids []int) []int {
 	return out
 }
 
+// identifyHostPID and hostPIDStillIs capture and verify OS process start identities for reported sibling host
+// PIDs so an OS-recycled PID cannot match after the original host exits. Swapped in unit tests when needed.
+var (
+	identifyHostPID = osproc.Identify
+	hostPIDStillIs  = func(id osproc.ProcIdentity, pid int) bool { return id.StillIs(pid) }
+)
+
+func identifyHostPIDs(pids []int, prev map[int]osproc.ProcIdentity) map[int]osproc.ProcIdentity {
+	if len(pids) == 0 {
+		return nil
+	}
+	out := make(map[int]osproc.ProcIdentity, len(pids))
+	for _, pid := range pids {
+		if old, ok := prev[pid]; ok && old.Start != "" && hostPIDStillIs(old, pid) {
+			out[pid] = old
+			continue
+		}
+		if id := identifyHostPID(pid); id.Start != "" {
+			out[pid] = id
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func hostPIDMatches(pid int, procIDs map[int]osproc.ProcIdentity) bool {
+	if pid <= 1 {
+		return false
+	}
+	if id, ok := procIDs[pid]; ok && id.Start != "" {
+		return hostPIDStillIs(id, pid)
+	}
+	return true
+}
+
 func (b *runtimeRegistry) setHostPIDs(h *runtimeConn, pids []int) {
 	if b == nil || h == nil {
 		return
@@ -723,12 +800,93 @@ func (b *runtimeRegistry) setHostPIDs(h *runtimeConn, pids []int) {
 	h.mu.Lock()
 	if h.ready && h.daemon == "" {
 		h.hostPIDs = cleaned
+		h.hostProcIDs = identifyHostPIDs(cleaned, h.hostProcIDs)
 	}
 	h.mu.Unlock()
 }
 
-// localIn is the connected local (non-daemon) runtime whose process (or verified sibling host PID)
-// is a strict ancestor of pids[0], along with its index in pids, or (nil, -1) when none is.
+// cleanSessionPIDs validates a runtime's reported per-session worker PIDs (session_id -> pid)
+// and inverts them into a 1:1 pid -> session_id map, dropping invalid, self, or colliding PIDs.
+func cleanSessionPIDs(pids map[string]int) (map[int]string, []int) {
+	if len(pids) == 0 {
+		return nil, nil
+	}
+	self := os.Getpid()
+	sids := make([]string, 0, len(pids))
+	for sid := range pids {
+		sids = append(sids, sid)
+	}
+	sort.Strings(sids)
+	byPID := make(map[int]string, min(len(sids), 256))
+	collided := map[int]bool{}
+	for _, sid := range sids {
+		if sid == "" || !runtimeIDRe.MatchString(sid) {
+			continue
+		}
+		pid := pids[sid]
+		if pid <= 1 || pid == self || collided[pid] {
+			continue
+		}
+		if _, dup := byPID[pid]; dup {
+			delete(byPID, pid)
+			collided[pid] = true
+			continue
+		}
+		byPID[pid] = sid
+		if len(byPID) >= 256 {
+			break
+		}
+	}
+	if len(byPID) == 0 {
+		return nil, nil
+	}
+	pidList := make([]int, 0, len(byPID))
+	for pid := range byPID {
+		pidList = append(pidList, pid)
+	}
+	return byPID, pidList
+}
+
+// setSessionPIDs records per-session worker OS PIDs reported by a connected local runtime
+// (e.g., per-session cursor-agent acp subprocesses) for process-tree caller attribution.
+func (b *runtimeRegistry) setSessionPIDs(h *runtimeConn, pids map[string]int) {
+	if b == nil || h == nil {
+		return
+	}
+	byPID, pidList := cleanSessionPIDs(pids)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.conns[h.serial] != h {
+		return
+	}
+	h.mu.Lock()
+	if h.ready && h.daemon == "" {
+		h.sessionPIDs = byPID
+		h.sessionProcIDs = identifyHostPIDs(pidList, h.sessionProcIDs)
+	}
+	h.mu.Unlock()
+}
+
+// sessionForPID returns the session ID pinned to a verified per-session worker PID on h, or "".
+func (b *runtimeRegistry) sessionForPID(h *runtimeConn, pid int) string {
+	if b == nil || h == nil || pid <= 1 {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.ready || h.daemon != "" || len(h.sessionPIDs) == 0 {
+		return ""
+	}
+	sid, ok := h.sessionPIDs[pid]
+	if !ok || !hostPIDMatches(pid, h.sessionProcIDs) {
+		return ""
+	}
+	return sid
+}
+
+// localIn is the connected local (non-daemon) runtime whose process (or verified sibling host PID
+// or per-session worker PID) is a strict ancestor of pids[0], along with its index in pids,
+// or (nil, -1) when none is.
 // When more than one runtime appears in pids, the closest ancestor (smallest index > 0, then newest serial) wins.
 func (b *runtimeRegistry) localIn(pids []int) (*runtimeConn, int) {
 	if b == nil || len(pids) < 2 {
@@ -747,6 +905,9 @@ func (b *runtimeRegistry) localIn(pids []int) (*runtimeConn, int) {
 		}
 	}
 	for _, h := range b.conns {
+		if h.superseded {
+			continue
+		}
 		if h.peer != nil {
 			select {
 			case <-h.peer.Done():
@@ -758,13 +919,43 @@ func (b *runtimeRegistry) localIn(pids []int) (*runtimeConn, int) {
 		ok := h.ready && h.daemon == ""
 		rpid := h.pid
 		hosts := slices.Clone(h.hostPIDs)
+		var hostProcIDs map[int]osproc.ProcIdentity
+		if len(h.hostProcIDs) > 0 {
+			hostProcIDs = make(map[int]osproc.ProcIdentity, len(h.hostProcIDs))
+			for k, v := range h.hostProcIDs {
+				hostProcIDs[k] = v
+			}
+		}
+		var sessPIDs []int
+		var sessProcIDs map[int]osproc.ProcIdentity
+		if len(h.sessionPIDs) > 0 {
+			sessPIDs = make([]int, 0, len(h.sessionPIDs))
+			for sp := range h.sessionPIDs {
+				sessPIDs = append(sessPIDs, sp)
+			}
+			if len(h.sessionProcIDs) > 0 {
+				sessProcIDs = make(map[int]osproc.ProcIdentity, len(h.sessionProcIDs))
+				for k, v := range h.sessionProcIDs {
+					sessProcIDs[k] = v
+				}
+			}
+		}
 		h.mu.Unlock()
 		if !ok {
 			continue
 		}
 		consider(h, rpid)
 		for _, hp := range hosts {
+			if !hostPIDMatches(hp, hostProcIDs) {
+				continue
+			}
 			consider(h, hp)
+		}
+		for _, sp := range sessPIDs {
+			if !hostPIDMatches(sp, sessProcIDs) {
+				continue
+			}
+			consider(h, sp)
 		}
 	}
 	return best, bestIdx
@@ -792,6 +983,9 @@ func (b *runtimeRegistry) localAgyDesktopIn(pids, hostPIDs []int) (*runtimeConn,
 	defer b.mu.Unlock()
 	var best *runtimeConn
 	for _, h := range b.conns {
+		if h.superseded {
+			continue
+		}
 		if h.peer != nil {
 			select {
 			case <-h.peer.Done():
@@ -800,7 +994,7 @@ func (b *runtimeRegistry) localAgyDesktopIn(pids, hostPIDs []int) (*runtimeConn,
 			}
 		}
 		h.mu.Lock()
-		ok := h.ready && h.daemon == "" && (h.hello.Runtime == agyDesktopRuntimeID || h.hello.Agent == agyDesktopRuntimeID)
+		ok := h.ready && h.daemon == "" && len(h.hostPIDs) == 0 && (h.hello.Runtime == agyDesktopRuntimeID || h.hello.Agent == agyDesktopRuntimeID)
 		h.mu.Unlock()
 		if ok && (best == nil || h.serial > best.serial) {
 			best = h
@@ -810,6 +1004,47 @@ func (b *runtimeRegistry) localAgyDesktopIn(pids, hostPIDs []int) (*runtimeConn,
 		return nil, -1
 	}
 	return best, bestIdx
+}
+
+// uniqueLiveSessionWithSuffix returns the single active session currently owned by h in b.owner whose ID ends
+// with suffix, or "" if none or more than one matches. Unlike uniqueSessionWithSuffix, it never falls back to
+// historical b.known records and ignores offline, archived, deleted, or closed rows.
+func (b *runtimeRegistry) uniqueLiveSessionWithSuffix(h *runtimeConn, suffix string) string {
+	if b == nil || h == nil || suffix == "" {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.conns[h.serial] != h || h.superseded {
+		return ""
+	}
+	if h.peer != nil {
+		select {
+		case <-h.peer.Done():
+			return ""
+		default:
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.ready {
+		return ""
+	}
+	found := ""
+	for id, owner := range b.owner {
+		if owner != h || !strings.HasSuffix(id, suffix) || h.closed[id] {
+			continue
+		}
+		row, ok := h.rowLocked(id)
+		if !ok || !isLiveRuntimeSessionRow(row) {
+			continue
+		}
+		if found != "" && found != id {
+			return ""
+		}
+		found = id
+	}
+	return found
 }
 
 // uniqueSessionWithSuffix returns the single session owned by h whose ID ends with suffix,
@@ -2226,7 +2461,7 @@ func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, a
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h.mu.Lock()
-	h.sessions = list
+	h.sessions = slices.Clone(list)
 	h.sessionsListed = true
 	if len(h.closed) > 0 {
 		keepClosed := make(map[string]bool, len(h.closed))
@@ -2252,15 +2487,14 @@ func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, a
 	}
 	h.agyPaneBackground = agy.background
 	h.agyNative = agy.native
+	h.agyACPActive = agy.acpActive
+	h.agyACPPIDs = agy.acpPIDs
 	h.inputWaits = b.reconcileInputs(h, list, waits)
 	if h.hello.Runtime == agyRuntimeID && h.daemon == "" {
 		h.agyPreviews = nextAgyPreviews(h.agyPreviews, list)
 	}
 	rt := h.hello.Runtime
-	agent := h.hello.Agent
-	if agent == "" {
-		agent = rt
-	}
+	agent := cmp.Or(h.hello.Agent, rt)
 	h.mu.Unlock()
 	b.backAgain(rt) // its rows while it was away (runtimeaway.go): this list says what it has
 	b.recomputeOwners()
@@ -2285,8 +2519,17 @@ func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, a
 				compact.observe(s)
 			} else if compact.silent && compact.state != nil &&
 				(compact.state.State == proto.CompactionDone || compact.state.State == proto.CompactionFailed) &&
-				(s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked) {
-				compact.postCompactWork = true
+				!s.Compaction.Running() && !compact.postCompactWork {
+				if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
+					compact.postCompactWork = true
+				} else if compact.awaitingFinalRow {
+					// Settlement may precede the final export by several revisions. Capture it
+					// on receipt, even if a later turn arrives before the list is read.
+					compact.awaitingFinalRow = false
+					if finished := compact.state.FinishedAt; finished != nil && !s.UpdatedAt.After(finished.Add(5*time.Second)) {
+						compact.settledRev, compact.settledUpdatedAt = s.Rev, s.UpdatedAt
+					}
+				}
 			}
 		}
 		if st, ok := b.started[s.SessionID]; ok && st.runtime != h.hello.Runtime && now.Sub(st.at) < drivenFor &&
@@ -2305,7 +2548,7 @@ func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, a
 	return rewatch, driven
 }
 
-// assistantRuntimeByPrefix returns the newest ready assistant runtime whose runtime id prefixes id ("<runtime>-...").
+// assistantRuntimeByPrefix returns the newest ready assistant runtime matching id's session prefix.
 func (b *runtimeRegistry) assistantRuntimeByPrefix(id string) (*runtimeConn, bool) {
 	if b == nil || id == "" {
 		return nil, false
@@ -2315,7 +2558,7 @@ func (b *runtimeRegistry) assistantRuntimeByPrefix(id string) (*runtimeConn, boo
 	var best *runtimeConn
 	for _, h := range b.conns {
 		h.mu.Lock()
-		ok := h.ready && h.hello.Caps.Assistant && h.hello.Runtime != "" && strings.HasPrefix(id, h.hello.Runtime+"-")
+		ok := h.ready && h.hello.Caps.Assistant && runtimeSessionPrefixMatches(h.hello, id)
 		h.mu.Unlock()
 		if ok && (best == nil || h.serial > best.serial) {
 			best = h
@@ -2326,6 +2569,10 @@ func (b *runtimeRegistry) assistantRuntimeByPrefix(id string) (*runtimeConn, boo
 
 // unlistedAssistantRuntime reports a ready assistant runtime that has not yet pushed its first runtime.sessions list.
 func (b *runtimeRegistry) unlistedAssistantRuntime() (string, bool) {
+	return b.unlistedRuntime(func(hello *runtimeHello) bool { return hello.Caps.Assistant })
+}
+
+func (b *runtimeRegistry) unlistedRuntime(matches func(*runtimeHello) bool) (string, bool) {
 	if b == nil {
 		return "", false
 	}
@@ -2335,20 +2582,14 @@ func (b *runtimeRegistry) unlistedAssistantRuntime() (string, bool) {
 	var label string
 	for _, h := range b.conns {
 		h.mu.Lock()
-		pending := h.ready && h.hello.Caps.Assistant && !h.sessionsListed
-		name := h.hello.Name
-		if name == "" {
-			name = h.hello.Runtime
-		}
+		pending := h.ready && !h.sessionsListed && matches(&h.hello)
+		name := cmp.Or(h.hello.Name, h.hello.Runtime)
 		h.mu.Unlock()
 		if pending && (first == nil || h.serial < first.serial) {
 			first, label = h, name
 		}
 	}
-	if first == nil {
-		return "", false
-	}
-	return label, true
+	return label, first != nil
 }
 
 func (b *runtimeRegistry) ownerOf(id string) *runtimeConn {
@@ -2360,15 +2601,21 @@ func (b *runtimeRegistry) ownerOf(id string) *runtimeConn {
 	return b.owner[id]
 }
 
-// agyCompanionRows are the rows the Antigravity companion on this computer (not a daemon's) lists now, each true when
-// it marks the row agy_native (agyexited.go); nil when there are none.
-func (b *runtimeRegistry) agyCompanionRows() map[string]bool {
+type agyCompanionRow struct {
+	native         bool
+	acpActive      bool
+	acpKnown       bool
+	paneBackground []proto.BackgroundTask
+}
+
+// agyCompanionRows reports the local Antigravity companion's row provenance and activity as of its last list.
+func (b *runtimeRegistry) agyCompanionRows() map[string]agyCompanionRow {
 	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var rows map[string]bool
+	var rows map[string]agyCompanionRow
 	for _, h := range b.conns {
 		h.mu.Lock()
 		if h.hello.Runtime == agyRuntimeID && h.daemon == "" {
@@ -2377,9 +2624,15 @@ func (b *runtimeRegistry) agyCompanionRows() map[string]bool {
 					continue
 				}
 				if rows == nil {
-					rows = make(map[string]bool, len(h.sessions))
+					rows = make(map[string]agyCompanionRow, len(h.sessions))
 				}
-				rows[s.SessionID] = h.agyNative[s.SessionID]
+				active, known := h.agyACPActive[s.SessionID]
+				rows[s.SessionID] = agyCompanionRow{
+					native:         h.agyNative[s.SessionID],
+					acpActive:      active,
+					acpKnown:       known,
+					paneBackground: h.agyPaneBackground[s.SessionID],
+				}
 			}
 		}
 		h.mu.Unlock()
@@ -2414,6 +2667,17 @@ func (b *runtimeRegistry) agyNativeRows() map[string]bool {
 	return rows
 }
 
+func (b *runtimeRegistry) connectionOrderLocked() []*runtimeConn {
+	conns := make([]*runtimeConn, 0, len(b.conns))
+	for _, conn := range b.conns {
+		conns = append(conns, conn)
+	}
+	slices.SortFunc(conns, func(left, right *runtimeConn) int {
+		return cmp.Compare(left.serial, right.serial)
+	})
+	return conns
+}
+
 // appendSessions appends every connected runtime's sessions to dst, each id once, in the order the runtimes connected:
 // straight into the caller's list (sessionList's), not into a slice of their own grown row by row and copied again.
 // Then the rows the runtimes that left are still listed with (runtimeaway.go). b.mu is held while each connection's
@@ -2424,41 +2688,34 @@ func (b *runtimeRegistry) appendSessions(dst []proto.Session) []proto.Session {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	conns := make([]*runtimeConn, 0, len(b.conns))
-	for _, h := range b.conns {
-		conns = append(conns, h)
-	}
-	sort.Slice(conns, func(i, j int) bool { return conns[i].serial < conns[j].serial })
-	for _, h := range conns {
+	for _, h := range b.connectionOrderLocked() {
 		h.mu.Lock()
 		for i := range h.sessions {
 			if b.owner[h.sessions[i].SessionID] == h {
 				row := h.sessions[i]
 				if compact := b.compactions[row.SessionID]; compact != nil {
-					row.Compaction = compact.state
-					if compact.silent && compact.state != nil {
-						switch compact.state.State {
-						case proto.CompactionRunning:
+					// The settlement notification can arrive before the list replaces its working row.
+					// Keep the companion's classification of that row until it reports the next one.
+					if compact.state.Running() || !row.Compaction.Running() {
+						row.Compaction = compact.state
+					}
+					if compact.silent && compact.state != nil && !compact.postCompactWork {
+						if row.Compaction.Running() {
 							if row.Status == proto.StatusWorking && compact.prevStatus != "" {
 								row.Status = compact.prevStatus
 							}
+						} else if row.Status == proto.StatusWorking || row.Status == proto.StatusBlocked {
+							compact.postCompactWork = true
+						} else {
+							withinGrace := compact.state.FinishedAt != nil && !row.UpdatedAt.After(compact.state.FinishedAt.Add(5*time.Second))
+							sameRev := compact.settledRev == 0 || row.Rev <= compact.settledRev
+							sameTime := !compact.settledUpdatedAt.IsZero() && !row.UpdatedAt.After(compact.settledUpdatedAt)
+							compact.postCompactWork = !(sameRev && (sameTime || withinGrace) || withinGrace && row.Rev <= compact.settledRev+1)
+						}
+						if !compact.postCompactWork {
+							row.LastText = compact.prevLastText
 							if !compact.prevUpdatedAt.IsZero() {
 								row.UpdatedAt = compact.prevUpdatedAt
-							}
-						case proto.CompactionDone, proto.CompactionFailed:
-							if !compact.prevUpdatedAt.IsZero() && !compact.postCompactWork {
-								if row.Status == proto.StatusWorking || row.Status == proto.StatusBlocked {
-									compact.postCompactWork = true
-								} else {
-									withinGrace := compact.state.FinishedAt != nil && !row.UpdatedAt.After(compact.state.FinishedAt.Add(5*time.Second))
-									sameRev := compact.settledRev == 0 || row.Rev <= compact.settledRev
-									sameTime := !compact.settledUpdatedAt.IsZero() && !row.UpdatedAt.After(compact.settledUpdatedAt)
-									if (sameRev && (sameTime || withinGrace)) || (withinGrace && row.Rev <= compact.settledRev+1) {
-										row.UpdatedAt = compact.prevUpdatedAt
-									} else {
-										compact.postCompactWork = true
-									}
-								}
 							}
 						}
 					}
@@ -2497,10 +2754,7 @@ func (b *runtimeRegistry) agySnapshots() []agyRuntimeSnapshot {
 			}
 		}
 		h.mu.Lock()
-		agent := h.hello.Agent
-		if agent == "" {
-			agent = h.hello.Runtime
-		}
+		agent := cmp.Or(h.hello.Agent, h.hello.Runtime)
 		if h.ready && agent == agyAgent {
 			for i := range h.sessions {
 				if b.owner[h.sessions[i].SessionID] == h {
@@ -2513,23 +2767,23 @@ func (b *runtimeRegistry) agySnapshots() []agyRuntimeSnapshot {
 	return out
 }
 
+func (b *runtimeRegistry) offerLocked(conn *runtimeConn, accepts func(*runtimeHello) bool) (string, bool) {
+	conn.mu.Lock()
+	id, offered := conn.hello.Runtime, conn.ready && accepts(&conn.hello)
+	conn.mu.Unlock()
+	return id, offered && (b.hostOff == nil || !b.hostOff(id))
+}
+
 // launcherOwners maps each launcher name the runtimes offer to the one connection that answers for it: the one
 // connected first, so the form and session.start agree and do not change while both stay connected. The others'
 // launcher of that name is not offered (logged once). A disabled engine runtime (b.hostOff) is left out before it can
 // claim a name, so it never hides an enabled runtime's launcher of the same name. Callers hold b.mu.
 func (b *runtimeRegistry) launcherOwners() map[string]*runtimeConn {
-	conns := make([]*runtimeConn, 0, len(b.conns))
-	for _, h := range b.conns {
-		conns = append(conns, h)
-	}
-	sort.Slice(conns, func(i, j int) bool { return conns[i].serial < conns[j].serial })
 	owners := map[string]*runtimeConn{}
 	ownerIDs := map[string]string{}
-	for _, h := range conns {
-		h.mu.Lock()
-		rt, ok := h.hello.Runtime, h.ready && h.hello.Caps.Start
-		h.mu.Unlock()
-		if !ok || b.hostOff != nil && b.hostOff(rt) {
+	for _, h := range b.connectionOrderLocked() {
+		rt, ok := b.offerLocked(h, func(hello *runtimeHello) bool { return hello.Caps.Start })
+		if !ok {
 			continue
 		}
 		for _, l := range h.launcherList() {
@@ -2543,6 +2797,22 @@ func (b *runtimeRegistry) launcherOwners() map[string]*runtimeConn {
 		}
 	}
 	return owners
+}
+
+// piModelCatalog is the live Pi runtime that can answer for the `pi` launcher models query. Its agent/caps are enough
+// to supply the directory; only launcherOwners (which requires caps.start) can claim session.start.
+func (b *runtimeRegistry) piModelCatalog() *runtimeConn {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, h := range b.connectionOrderLocked() {
+		if _, ok := b.offerLocked(h, func(hello *runtimeHello) bool { return hello.Agent == piAgent && hello.Caps.Models }); ok {
+			return h
+		}
+	}
+	return nil
 }
 
 // launchers are the runtimes' entries for the new-session form.
@@ -2568,13 +2838,7 @@ func (b *runtimeRegistry) launchers() []proto.Launcher {
 // Codex can run (the Persona assistant). The permission modes it lists only then: Claude Code's are the apps' own
 // five (#8261). Callers hold h.mu.
 func (h *runtimeConn) formLauncherLocked(l runtimeLauncher) proto.Launcher {
-	agent := l.Agent
-	if agent == "" {
-		agent = h.hello.Agent
-	}
-	if agent == "" {
-		agent = h.hello.Runtime
-	}
+	agent := cmp.Or(l.Agent, h.hello.Agent, h.hello.Runtime)
 	modes := l.PermissionModes
 	if agent == "claude" {
 		agent, modes = "", 0
@@ -2585,11 +2849,14 @@ func (h *runtimeConn) formLauncherLocked(l runtimeLauncher) proto.Launcher {
 		assistantFor = l.AssistantFor
 	}
 	builtinCompanion := h.builtinAgy && h.daemon == "" && h.hello.Runtime == agyRuntimeID && agent == agyAgent
+	// model.run answers for it with the node's own agy: the built-in companion's, or an external one's on the node's own
+	// agy sign-in (RuntimeHost.localAgyAccount, #28936).
+	modelRun := builtinCompanion || h.localAgy && agent == agyAgent
 	inboxPolicy := builtinCompanion && assistant && h.inboxPolicyLocked()
 	guestIsolation := builtinCompanion && assistant && h.guestIsolationLocked()
 	return proto.Launcher{Name: l.Name, Model: l.Model, Source: h.hello.Runtime, Agent: agent, QuotaScope: runtimeQuotaScope(h.hello.Runtime, l.Name), PromptOptional: l.PromptOptional,
 		Assistant: assistant, SupervisionPolicy: assistant && h.hello.Caps.SupervisionPolicy, InboxPolicy: inboxPolicy, GuestIsolation: guestIsolation, AssistantFor: assistantFor, AutoAccept: l.AutoAccept, DisplayName: l.DisplayName, PermissionModes: modes,
-		BuiltinCompanion: builtinCompanion}
+		BuiltinCompanion: builtinCompanion, ModelRun: modelRun}
 }
 
 // launcherRuntime is the runtime offering a launcher name, nil when none does.
@@ -2759,41 +3026,56 @@ func (b *runtimeRegistry) rowOf(id string) (proto.Session, *runtimeConn, bool) {
 	return s, h, ok
 }
 
-// unlistedRuntimeByPrefix reports a ready runtime matching id's "<runtime>-" prefix that has not pushed its first
-// runtime.sessions list yet.
-func (b *runtimeRegistry) unlistedRuntimeByPrefix(id string) (string, bool) {
-	if b == nil || id == "" {
-		return "", false
+const (
+	agyRemoteRuntimeID = "agy-remote"
+	agyRemotePrefix    = "agyr-"
+)
+
+// runtimeSessionPrefixMatches reports whether session id belongs to runtime hello's session ID namespace.
+// Most runtimes prefix sessions with "<runtime>-", while Antigravity Desktop ("antigravity-desktop") uses
+// "desktop-agy-" and Antigravity Remote ("agy-remote") uses "agyr-".
+func runtimeSessionPrefixMatches(hello runtimeHello, id string) bool {
+	if id == "" || hello.Runtime == "" {
+		return false
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var first *runtimeConn
-	var label string
-	for _, h := range b.conns {
-		h.mu.Lock()
-		pending := h.ready && !h.sessionsListed && h.hello.Runtime != "" && strings.HasPrefix(id, h.hello.Runtime+"-")
-		name := h.hello.Name
-		if name == "" {
-			name = h.hello.Runtime
-		}
-		h.mu.Unlock()
-		if pending && (first == nil || h.serial < first.serial) {
-			first, label = h, name
-		}
+	if strings.HasPrefix(id, hello.Runtime+"-") {
+		return true
 	}
-	if first == nil {
-		return "", false
+	if isAgyDesktopRuntimeHello(hello) && strings.HasPrefix(id, agyDesktopPrefix) {
+		return true
 	}
-	return label, true
+	if hello.Runtime == agyRemoteRuntimeID && strings.HasPrefix(id, agyRemotePrefix) {
+		return true
+	}
+	return false
 }
 
-// hasListedRuntimePrefix reports whether any ready connected runtime using id's "<runtime>-" prefix has already
+func (h *runtimeConn) ownsSessionPrefix(id string) bool {
+	if h == nil || id == "" {
+		return false
+	}
+	h.mu.Lock()
+	hello := h.hello
+	h.mu.Unlock()
+	return runtimeSessionPrefixMatches(hello, id)
+}
+
+// unlistedRuntimeByPrefix reports a ready runtime matching id's session prefix that has not pushed its first
+// runtime.sessions list yet.
+func (b *runtimeRegistry) unlistedRuntimeByPrefix(id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	return b.unlistedRuntime(func(hello *runtimeHello) bool { return runtimeSessionPrefixMatches(*hello, id) })
+}
+
+// hasListedRuntimePrefix reports whether any ready connected runtime matching id's session prefix has already
 // pushed its initial runtime.sessions list.
 func (b *runtimeRegistry) hasListedRuntimePrefix(id string) bool {
 	return len(b.listedByPrefix(id)) > 0
 }
 
-// listedByPrefix returns ready connected runtimes using id's "<runtime>-" prefix that have already pushed their
+// listedByPrefix returns ready connected runtimes matching id's session prefix that have already pushed their
 // initial runtime.sessions list.
 func (b *runtimeRegistry) listedByPrefix(id string) []*runtimeConn {
 	if b == nil || id == "" {
@@ -2804,7 +3086,7 @@ func (b *runtimeRegistry) listedByPrefix(id string) []*runtimeConn {
 	var out []*runtimeConn
 	for _, h := range b.conns {
 		h.mu.Lock()
-		listed := h.ready && h.sessionsListed && h.hello.Runtime != "" && strings.HasPrefix(id, h.hello.Runtime+"-")
+		listed := h.ready && h.sessionsListed && runtimeSessionPrefixMatches(h.hello, id)
 		h.mu.Unlock()
 		if listed {
 			out = append(out, h)

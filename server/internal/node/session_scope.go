@@ -47,24 +47,32 @@ func readNodeSessionScope(home, root string) (*nodeSessionScope, error) {
 // Resolve existing ancestors too: a not-yet-created profile beneath a symlink
 // must not escape the independent root.
 func sessionScopePath(p string) string {
-	p = filepath.Clean(p)
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		return real
+	return sessionScopePathIn(p, nil)
+}
+
+func sessionScopePathIn(p string, pass *codexListPass) string {
+	p = filepath.Clean(stripWinExtendedPath(p))
+	if real, err := pass.evalSymlinks(p); err == nil {
+		return stripWinExtendedPath(real)
 	}
 	parent := filepath.Dir(p)
 	if parent == p {
 		return p
 	}
-	return filepath.Join(sessionScopePath(parent), filepath.Base(p))
+	return filepath.Join(sessionScopePathIn(parent, pass), filepath.Base(p))
 }
 
 func sameScopePath(a, b string) bool { return sessionScopePath(a) == sessionScopePath(b) }
 
 func sessionScopeWithin(root, p string) bool {
+	return sessionScopeWithinIn(root, p, nil)
+}
+
+func sessionScopeWithinIn(root, p string, pass *codexListPass) bool {
 	if p == "" {
 		return false
 	}
-	rel, err := filepath.Rel(sessionScopePath(root), sessionScopePath(p))
+	rel, err := filepath.Rel(sessionScopePathIn(root, pass), sessionScopePathIn(p, pass))
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
@@ -113,10 +121,10 @@ func scopeTranscriptCwd(reader io.Reader) string {
 		}
 		if json.Unmarshal(line, &header) == nil {
 			if header.Cwd != "" {
-				return header.Cwd
+				return stripWinExtendedPath(header.Cwd)
 			}
 			if (header.Type == "session_meta" || header.Type == "turn_context") && header.Payload.Cwd != "" {
-				return header.Payload.Cwd
+				return stripWinExtendedPath(header.Payload.Cwd)
 			}
 		}
 		if err != nil {

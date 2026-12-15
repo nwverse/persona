@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -216,8 +217,8 @@ func (e *workspaceExecutor) rejectLaunch(id string, closed bool) error {
 func isPreservedStartRefusal(err error) bool {
 	switch rpcCode(err) {
 	case proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout,
-		proto.CodeAgyStartTimeout, proto.CodeAgyIncompatible, proto.CodeWorkspaceStartInFlight,
-		proto.CodeWorkspaceSessionActive:
+		proto.CodeAgyStartTimeout, proto.CodeAgyIncompatible, proto.CodeAgyMCPUnavailable,
+		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive:
 		return true
 	default:
 		return false
@@ -241,6 +242,9 @@ func (e *workspaceExecutor) observedLaunch(ctx context.Context) *proto.Session {
 		var match *proto.Session
 		for _, row := range e.n.sessionList(ctx, true) {
 			if row.Assistant || row.Starting || row.Archived || row.StartError != "" || row.Cwd != e.journal.Plan.RootPath {
+				continue
+			}
+			if cid := strings.TrimSpace(row.CreationID()); cid != "" && cid != e.journal.Plan.Source.TodoID {
 				continue
 			}
 			if row.SourceKind != proto.SourceRuntime && !row.StartedByPersona {
@@ -319,7 +323,7 @@ func (e *workspaceExecutor) launchMatchesWorkspace(cwd string) bool {
 		return false
 	}
 	root := e.journal.Plan.RootPath
-	if workspaceSamePath(cwd, root) {
+	if managedworkspace.SamePath(cwd, root) {
 		return true
 	}
 	return within(realPath(filepath.Clean(cwd)), realPath(root))

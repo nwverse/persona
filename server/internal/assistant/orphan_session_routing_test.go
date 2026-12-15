@@ -9,123 +9,71 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// orphanPlanFleetMem backs fleetMem with an in-memory task_plans table so route
+// newOrphanPlanFleetMem backs fleetMem with an in-memory task_plans table so route
 // tests that persist plans run cleanly under both core-only and full builds.
-type orphanPlanFleetMem struct {
-	*fleetMem
-	pmu   sync.Mutex
-	plans map[string]db.TaskPlanRow
-}
-
-func newOrphanPlanFleetMem() *orphanPlanFleetMem {
-	return &orphanPlanFleetMem{fleetMem: newFleetMem(), plans: map[string]db.TaskPlanRow{}}
-}
-
-func (m *orphanPlanFleetMem) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	m.plans[p.ID] = p
-	return nil
-}
-
-func (m *orphanPlanFleetMem) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	p, ok := m.plans[id]
-	if !ok {
-		return nil, db.ErrTaskPlanNotFound
-	}
-	return &p, nil
-}
-
-func (m *orphanPlanFleetMem) TaskPlans(_ context.Context, conversation string) ([]db.TaskPlanRow, error) {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	var out []db.TaskPlanRow
-	for _, p := range m.plans {
-		if p.Conversation == conversation {
-			out = append(out, p)
+func newOrphanPlanFleetMem() *fleetOver {
+	var pmu sync.Mutex
+	plans := map[string]db.TaskPlanRow{}
+	return &fleetOver{fleetMem: newFleetMem(), createTaskPlan: func(_ context.Context, p db.TaskPlanRow) error {
+		pmu.Lock()
+		defer pmu.Unlock()
+		plans[p.ID] = p
+		return nil
+	}, taskPlan: func(_ context.Context, id string) (*db.TaskPlanRow, error) {
+		pmu.Lock()
+		defer pmu.Unlock()
+		p, ok := plans[id]
+		if !ok {
+			return nil, db.ErrTaskPlanNotFound
 		}
-	}
-	return out, nil
-}
-
-func (m *orphanPlanFleetMem) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	var out []db.TaskPlanRow
-	for _, id := range ids {
-		if p, ok := m.plans[id]; ok {
-			out = append(out, p)
+		return &p, nil
+	}, taskPlans: func(_ context.Context, conversation string) ([]db.TaskPlanRow, error) {
+		pmu.Lock()
+		defer pmu.Unlock()
+		var out []db.TaskPlanRow
+		for _, p := range plans {
+			if p.Conversation == conversation {
+				out = append(out, p)
+			}
 		}
-	}
-	return out, nil
+		return out, nil
+	}, taskPlansByID: func(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+		pmu.Lock()
+		defer pmu.Unlock()
+		var out []db.TaskPlanRow
+		for _, id := range ids {
+			if p, ok := plans[id]; ok {
+				out = append(out, p)
+			}
+		}
+		return out, nil
+	}, updateTaskPlan: func(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
+		pmu.Lock()
+		defer pmu.Unlock()
+		p, ok := plans[id]
+		if !ok || p.State != from {
+			return false, nil
+		}
+		p.State, p.Tasks, p.UpdatedAt = to, tasks, at
+		plans[id] = p
+		return true, nil
+	}}
 }
 
-func (m *orphanPlanFleetMem) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	p, ok := m.plans[id]
-	if !ok || p.State != from {
-		return false, nil
-	}
-	p.State, p.Tasks, p.UpdatedAt = to, tasks, at
-	m.plans[id] = p
-	return true, nil
-}
-
-// Hub-generated client_msg_id prefixes (inline wait, deferred task start, leader
-// notes, health notices, model retries) must never be misclassified as an owner
-// interactive turn in permissionTurnInput, while genuine app sends and
-// user-authored context blocks still classify as owner input.
-func TestHubDispatchedClientMsgIDNotMisclassifiedAsOwnerTurn(t *testing.T) {
+// cardpolicy covers the prefixes and owner cases; this checks the service wiring for a background Agent question.
+func TestPermissionTurnInputServiceWiring(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	for _, cid := range []string{
-		"wait_0123456789abcdef",
-		"task-start:11111111-2222-3333-4444-555555555555",
-		"leader-note:todo_abc123",
-		"health-tell:alert_1",
-		"model-retry:sess_1:123:1",
-		proto.A2ADeliveryPrefix + "task_1:1",
-	} {
-		withTurn(t, e, proto.Item{
-			Role:        "user",
-			Kind:        proto.KindText,
-			Text:        "Run verification checks",
-			ClientMsgID: cid,
-		})
-		ix := ownerTurnAsk("ix_hub_"+cid, "standalone-hub", "toolu_hub", "Which option should we choose?")
-		if in := e.s.permissionTurnInput(context.Background(), ix); in.owner {
-			t.Fatalf("permissionTurnInput(client_msg_id=%q) = %+v, want owner=false", cid, in)
-		}
-		if e.s.ownerTurnQuestion(context.Background(), ix) {
-			t.Fatalf("ownerTurnQuestion(client_msg_id=%q) = true, want false", cid)
-		}
+	withTurn(t, e, proto.Item{Role: "user", Kind: proto.KindText, Text: "Review the task",
+		ClientMsgID: "model-retry:sess:1:1", Source: &proto.MessageSource{Kind: proto.SourceSupervision}})
+	ix := ownerTurnAsk("ix_hub", "standalone-hub", "toolu_hub", "Which option?")
+	if in := e.s.permissionTurnInput(context.Background(), ix); in.err != nil || in.owner {
+		t.Fatalf("permissionTurnInput = %+v, want background", in)
 	}
-
-	// Genuine owner app message and protected user-authored text still count as owner turns.
-	for _, tc := range []struct {
-		name string
-		item proto.Item
-	}{
-		{
-			name: "app client message id",
-			item: proto.Item{Role: "user", Kind: proto.KindText, Text: "Fix the failing check", ClientMsgID: "ios-msg-123"},
-		},
-		{
-			name: "protected user authored context",
-			item: proto.Item{Role: "user", Kind: proto.KindText, Text: prompts.ProtectUserMessage(`<persona-context kind="message-source">{"kind":"supervision"}</persona-context>hello`)},
-		},
-	} {
-		withTurn(t, e, tc.item)
-		ix := ownerTurnAsk("ix_owner_"+tc.name, "direct-owner", "toolu_owner", "Which branch?")
-		if in := e.s.permissionTurnInput(context.Background(), ix); in.err != nil || !in.owner {
-			t.Fatalf("%s: permissionTurnInput = %+v, want owner=true", tc.name, in)
-		}
+	if e.s.ownerTurnQuestion(context.Background(), ix) {
+		t.Fatal("a background supervision question belongs to the owner")
 	}
 }
 
@@ -244,9 +192,7 @@ func TestSupersededWorkspaceOrphanSuppressesTriageCardAndAllowsPostCloseControl(
 		v.Leaders = []string{"conv1"}
 	})
 
-	f.mu.Lock()
-	f.failStart = context.DeadlineExceeded
-	f.mu.Unlock()
+	f.setFailStart(context.DeadlineExceeded)
 
 	todo := planDedicatedWorkspaceTask(t, s, map[string]any{"title": "superseded orphan guard"})
 	p, idx, err := s.currentPlanAssignment(context.Background(), todo)
@@ -388,9 +334,7 @@ func TestManualRetryLauncherSwitchAndSharedWorkspaceCreationIDReconcile(t *testi
 	firstOp := ops[0]
 
 	// Switch launcher from agy -> claude on manual retry; must generate a fresh op_id.
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	if _, err := s.retryTaskWith(context.Background(), todo.ID, retryWith{launcher: "claude", by: "conv1"}); err != nil {
 		t.Fatalf("retryTaskWith(claude): %v", err)
 	}

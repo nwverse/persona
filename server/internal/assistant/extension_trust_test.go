@@ -88,6 +88,9 @@ func TestExtensionTrustDecidesReads(t *testing.T) {
 	if got := extensionListedIDs(t, s, "qa-memory"); got != "main-0000-0000,slee-0000-0000" {
 		t.Fatalf("the user's own extension, the main conversation tagged finance: %s", got)
 	}
+	if titles, err := (ownerWordsHost{s, s}).ActivityConversations(s.withExtensionReader(ctx, "qa-memory")); err != nil || len(titles) != 0 {
+		t.Fatalf("activity must exclude Health and sensitive conversations even for owner trust: %v, %v", titles, err)
+	}
 
 	// Other reads follow the same grant: the health space's memory is the owner's to read, not a third party's.
 	if !s.extensionHides(s.withExtensionReader(ctx, "qa-third"), SpaceHealth) || s.extensionHides(s.withExtensionReader(ctx, "qa-memory"), SpaceHealth) {
@@ -107,7 +110,7 @@ func TestExtensionTrustDecidesReads(t *testing.T) {
 	}
 }
 
-// Only the user changes who reads what or what a conversation carries (#13246, acceptance 14): an extension's token
+// Only the user changes who reads what or what a conversation carries (#13246): an extension's token
 // or a scoped device gets 403; the user's own changes are kept, and a track's own categories cannot be taken away.
 func TestInfoAccessRoutesAreTheUsers(t *testing.T) {
 	s, st := trustService(t)
@@ -172,7 +175,7 @@ func TestInfoAccessRoutesAreTheUsers(t *testing.T) {
 	if err := s.tagConversation(context.Background(), "main-0000-0000", []string{categoryFinance}, infoTaggedByModel, ""); err != nil {
 		t.Fatal(err)
 	}
-	if cats, _ := s.conversationCategories(context.Background(), "main-0000-0000"); len(cats) != 0 {
+	if cats, _, _ := infoTagOf(s).CategoryState(context.Background(), "main-0000-0000"); len(cats) != 0 {
 		t.Fatalf("after a model tag: %v", cats)
 	}
 }

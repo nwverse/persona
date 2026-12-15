@@ -26,7 +26,11 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
+func TestMain(m *testing.M) {
+	// The reconnect backoff's unit (pathRetry, 1 s): the tests cause reconnects and would wait out every backoff.
+	pathRetry = 10 * time.Millisecond
+	os.Exit(dbtest.Main(m))
+}
 func TestSharePreparedHTTPContract(t *testing.T) {
 	ctx := context.Background()
 	dsn := os.Getenv(dbtest.Env)
@@ -751,7 +755,7 @@ func TestShareTitleMetadataAndMetaEndpoint(t *testing.T) {
 
 	anon := devicewire.Caller{Kind: "anonymous"}
 	code, pub, _ := call(anon, "GET", "/api/public/agent-shares/"+token, nil)
-	if code != 200 || pub["title"] != "Rate limiter architecture review" || pub["agent"] != "claude" || pub["agent_label"] != "Claude Code" || pub["model"] != "sonnet-4.6" || pub["total_messages"] != float64(2) || pub["created_at"] == "" {
+	if code != 200 || pub["title"] != "Rate limiter architecture review" || pub["agent"] != "claude" || pub["agent_label"] != "Claude Code" || pub["model"] != "Sonnet 4.6" || pub["target_kind"] != "agent" || pub["total_messages"] != float64(2) || pub["created_at"] == "" {
 		t.Fatalf("unexpected public metadata: %d %v", code, pub)
 	}
 	// ?meta=1 returns only the title and never any message content.
@@ -791,6 +795,31 @@ func TestShareTitleMetadataAndMetaEndpoint(t *testing.T) {
 	}
 }
 
+// The dialog's "Latest messages" snippet keeps a message's lines, so a table or a list still reads as one there (#27787).
+func TestShareRecentSnippetKeepsLines(t *testing.T) {
+	table := "Hello, I can help.\r\n\n\n\n| Item | Notes |   \n| --- | --- |\n| Calendar | Meetings\x07 and reminders |\n"
+	if got, want := shareRecentSnippet(table, 240), "Hello, I can help.\n\n| Item | Notes |\n| --- | --- |\n| Calendar | Meetings and reminders |"; got != want {
+		t.Fatalf("table snippet = %q, want %q", got, want)
+	}
+	command := "Run:\n1) find ~/project -not -path '*/.*' | sort\n2) du -sh ~/project/*\tdone"
+	if got := shareRecentSnippet(command, 240); got != command {
+		t.Fatalf("command snippet = %q, want it unchanged", got)
+	}
+	// Cut at the last line break once that keeps half the limit: no table row is cut through.
+	rows := "| A | B |\n| --- | --- |\n| one | two |\n| three | four |"
+	if got, want := shareRecentSnippet(rows, 40), "| A | B |\n| --- | --- |\n| one | two |"; got != want {
+		t.Fatalf("cut snippet = %q, want %q", got, want)
+	}
+	// A first line longer than the limit is cut in it, by characters.
+	if got := shareRecentSnippet("中文标题很长需要按字符截断\n第二行", 4); got != "中文标题" {
+		t.Fatalf("long first line = %q, want %q", got, "中文标题")
+	}
+	// A short first line under half the limit does not leave the snippet that short.
+	if got, want := shareRecentSnippet("Hi\nabcdefghijklmnopqrstuvwxyz", 10), "Hi\nabcdefg"; got != want {
+		t.Fatalf("short first line = %q, want %q", got, want)
+	}
+}
+
 func TestSharePublicMetadataHelpers(t *testing.T) {
 	if got := sanitizeShareText("  Line 1\n\tLine 2  ", 200); got != "Line 1 Line 2" {
 		t.Fatalf("sanitizeShareText = %q, want %q", got, "Line 1 Line 2")
@@ -798,12 +827,23 @@ func TestSharePublicMetadataHelpers(t *testing.T) {
 	if got := sanitizeShareText("中文标题很长需要按字符截断", 4); got != "中文标题" {
 		t.Fatalf("sanitizeShareText UTF-8 truncation = %q, want %q", got, "中文标题")
 	}
-	reqModel := "fallback-model"
-	if got := sessionShareModel(proto.Session{Model: "sonnet-4.6", RequestedModel: &reqModel}); got != "sonnet-4.6" {
-		t.Fatalf("sessionShareModel(Model) = %q, want sonnet-4.6", got)
-	}
-	if got := sessionShareModel(proto.Session{RequestedModel: &reqModel}); got != "fallback-model" {
-		t.Fatalf("sessionShareModel(RequestedModel) = %q, want fallback-model", got)
+	// The model the owner picked, as people read it; never a gateway's route (#26534).
+	reqModel, routed, launcherDefault := "seed-ultrafast[1m]", "model_api/seed-serving-dev-test-20261128", ""
+	for _, c := range []struct {
+		name string
+		sess proto.Session
+		want string
+	}{
+		{"the pick first", proto.Session{Model: routed, RequestedModel: &reqModel, ModelPick: &proto.ModelPick{Launcher: "gw", Model: "seed-lite"}}, "Seed Lite"},
+		{"then the model asked for", proto.Session{Model: routed, RequestedModel: &reqModel}, "Seed Ultrafast"},
+		{"a picked route by its model", proto.Session{RequestedModel: new("passthrough/model_api/seed-flash")}, "Seed Flash"},
+		{"a reported route never", proto.Session{Model: routed, RequestedModel: &launcherDefault}, ""},
+		{"a reported plain id by its name", proto.Session{Model: "claude-opus-5-5"}, "Opus 5.5"},
+		{"nothing", proto.Session{}, ""},
+	} {
+		if got := sessionShareModel(c.sess); got != c.want {
+			t.Errorf("%s: sessionShareModel = %q, want %q", c.name, got, c.want)
+		}
 	}
 
 	// Meta.Title takes precedence over ConversationTitle; assistant shares default agentLabel to Persona.
@@ -813,8 +853,15 @@ func TestSharePublicMetadataHelpers(t *testing.T) {
 		Model:             "sonnet-4.6",
 		Meta:              shareMetadata{Title: "Custom share title"},
 	})
-	if title != "Custom share title" || agent != "" || label != "Persona" || model != "sonnet-4.6" {
+	if title != "Custom share title" || agent != "" || label != "Persona" || model != "Sonnet 4.6" {
 		t.Fatalf("assistant sharePublicMetadata = (%q,%q,%q,%q)", title, agent, label, model)
+	}
+	// A share stored before names were kept may hold a route: visitors don't read it.
+	if _, _, _, model = sharePublicMetadata(sealedShare{TargetKind: db.ShareTargetAgent, Model: "model_api/seed-serving-dev-test-20261128"}); model != "" {
+		t.Fatalf("a stored route reached visitors: %q", model)
+	}
+	if _, _, _, model = sharePublicMetadata(sealedShare{TargetKind: db.ShareTargetAgent, Model: "Seed Ultrafast"}); model != "Seed Ultrafast" {
+		t.Fatalf("a stored name changed: %q", model)
 	}
 
 	// Older sealed shares with only ConversationTitle still expose a display title.
@@ -826,6 +873,31 @@ func TestSharePublicMetadataHelpers(t *testing.T) {
 	})
 	if title != "Legacy agent title" || agent != "claude" || label != "Claude Code" || model != "" {
 		t.Fatalf("legacy agent sharePublicMetadata = (%q,%q,%q,%q)", title, agent, label, model)
+	}
+}
+
+func TestBuildPublicShareResponseTargetKind(t *testing.T) {
+	// The authoritative kind lets the viewer label the assistant correctly. Every
+	// non-assistant sealed share normalizes to "agent", including Agent shares created
+	// before target_kind/metadata existed (empty TargetKind and no agent fields) and
+	// Agent shares that captured only a display label without the runtime id.
+	cases := []struct {
+		name string
+		s    sealedShare
+		want string
+	}{
+		{"current assistant", sealedShare{TargetKind: db.ShareTargetAssistant, AgentLabel: "Persona"}, db.ShareTargetAssistant},
+		{"current agent", sealedShare{TargetKind: db.ShareTargetAgent, Agent: "claude", AgentLabel: "Claude Code"}, db.ShareTargetAgent},
+		{"legacy agent without kind or metadata", sealedShare{}, db.ShareTargetAgent},
+		{"legacy agent with label but no id", sealedShare{AgentLabel: "Claude Code"}, db.ShareTargetAgent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildPublicShareResponse(tc.s, publicSharePageResult{}, 0)
+			if got["target_kind"] != tc.want {
+				t.Fatalf("target_kind = %v, want %q (full: %v)", got["target_kind"], tc.want, got)
+			}
+		})
 	}
 }
 
@@ -1217,4 +1289,275 @@ func TestShareOpenAtAndBidirectionalPaginationHTTP(t *testing.T) {
 			t.Fatalf("expired public read %q = %d, want 404", q, code)
 		}
 	}
+}
+
+func TestShareInspectPreviewUniqueMessageIDsAndAttribute(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip("test database is required")
+	}
+	store, err := db.Open(ctx, dsn, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	suffix := rand.Text()
+	issuer := "issuer-insp-" + suffix
+	machine := "m-insp-" + suffix
+	adminSID := "sess-admin-" + suffix
+	claimSID := "sess-claim-" + suffix
+	gen := "gen-insp-" + suffix
+	subject := "10000000-0000-4000-8000-000000000401"
+	a := devicewire.ShareAuthority{Issuer: issuer, Machine: machine, Generation: gen}
+	admin := devicewire.Caller{Kind: devicewire.CallerKindAdmin, Issuer: issuer, OwnerSubject: subject, CredentialID: "admin-insp-" + devicewire.CredentialID(suffix), AdmissionID: "adm-insp-" + devicewire.AdmissionID(suffix)}
+	ownerCaller := devicewire.Caller{Kind: devicewire.CallerKindDevice, Issuer: issuer, OwnerSubject: subject, CredentialID: "dev-insp-" + devicewire.CredentialID(suffix), BindingRevision: 1, AdmissionID: "adm-dev-" + devicewire.AdmissionID(suffix), SingleOwnerSelfClaim: true}
+
+	var mu sync.Mutex
+	transcriptData := []byte(`{"type":"user","uuid":"u1","timestamp":"2026-02-01T00:00:00Z","message":{"role":"user","content":"First question"}}
+{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-02-01T00:00:01Z","message":{"role":"assistant","content":"First answer"}}
+{"type":"system","subtype":"turn_duration","uuid":"a1-end","parentUuid":"a1","timestamp":"2026-02-01T00:00:02Z"}
+{"type":"user","uuid":"u2","parentUuid":"a1-end","timestamp":"2026-02-01T00:00:03Z","message":{"role":"user","content":"Follow-up question"}}
+{"type":"assistant","uuid":"a2","parentUuid":"u2","timestamp":"2026-02-01T00:00:04Z","message":{"role":"assistant","content":"Follow-up answer"}}
+{"type":"system","subtype":"turn_duration","uuid":"a2-end","parentUuid":"a2","timestamp":"2026-02-01T00:00:05Z"}
+`)
+	nodeIncarnation := "inc-insp-" + suffix
+
+	mgrConn, nodeConn := net.Pipe()
+	node := rpc.New("node-insp", nodeConn)
+	manager := rpc.New("mgr-insp", mgrConn)
+	node.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		var req devicewire.ShareProjectionRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		captured := append([]byte(nil), transcriptData...)
+		inc := nodeIncarnation
+		mu.Unlock()
+		return transcript.ProjectShareBytes(ctx, captured, "src-"+string(req.SessionID), inc, req.Previous)
+	}
+	go node.Serve(ctx, nodeConn)
+	go manager.Serve(ctx, mgrConn)
+	t.Cleanup(func() {
+		node.Close(nil)
+		manager.Close(nil)
+		_ = nodeConn.Close()
+		_ = mgrConn.Close()
+	})
+
+	d := New(Options{Store: store})
+	d.cfg = devicewire.Config{ShareAuthorities: map[string]devicewire.ShareAuthority{machine: a}}
+	d.byID[machine] = &Machine{
+		cfg:    MachineConfig{ID: machine},
+		d:      d,
+		peer:   manager,
+		online: true,
+		info:   proto.NodeInfo{Protocol: 1, Capabilities: []string{"sessions", devicewire.ProjectionCapability}},
+	}
+
+	mux := d.Handler(http.NotFoundHandler())
+	call := func(c devicewire.Caller, method, path string, body any) (int, map[string]any) {
+		t.Helper()
+		var raw []byte
+		if body != nil {
+			raw, _ = json.Marshal(body)
+		}
+		r := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		r.Header.Set("Content-Type", "application/json")
+		rCtx := devicewire.WithCaller(r.Context(), c)
+		rCtx = devicewire.WithShareAuthority(rCtx, a)
+		r = r.WithContext(rCtx)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		var out map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s %s invalid JSON (%d): %q", method, path, w.Code, w.Body.String())
+		}
+		return w.Code, out
+	}
+
+	assertUniquePreviewIDs := func(label string, preview []any, wantCount int) {
+		t.Helper()
+		if len(preview) != wantCount {
+			t.Fatalf("%s preview len = %d, want %d: %+v", label, len(preview), wantCount, preview)
+		}
+		seen := make(map[string]int, len(preview))
+		for i, item := range preview {
+			m := item.(map[string]any)
+			mid, _ := m["message_id"].(string)
+			if mid == "" {
+				t.Fatalf("%s preview[%d] has empty message_id: %+v", label, i, m)
+			}
+			if prevIdx, dup := seen[mid]; dup {
+				t.Fatalf("%s preview[%d] duplicated message_id %q from preview[%d]: %+v", label, i, mid, prevIdx, preview)
+			}
+			seen[mid] = i
+		}
+	}
+
+	// 1. Admin ownership-inspection assigns distinct preview message_ids on a fresh projection.
+	code, insp := call(admin, http.MethodGet, "/api/v1/admin/sessions/"+machine+"/"+adminSID+"/ownership-inspection", nil)
+	if code != http.StatusOK {
+		t.Fatalf("admin ownership-inspection = %d %+v", code, insp)
+	}
+	if int(insp["message_count"].(float64)) != 4 {
+		t.Fatalf("admin message_count = %v, want 4", insp["message_count"])
+	}
+	assertUniquePreviewIDs("admin ownership-inspection", insp["preview"].([]any), 4)
+
+	// 2. Transcript drift between inspect and attribute is still rejected as 409 inspection_changed.
+	mu.Lock()
+	origData := append([]byte(nil), transcriptData...)
+	transcriptData = append(transcriptData, []byte(`{"type":"user","uuid":"u3","parentUuid":"a2-end","timestamp":"2026-02-01T00:00:06Z","message":{"role":"user","content":"Late message"}}
+`)...)
+	mu.Unlock()
+	code, out := call(admin, http.MethodPost, "/api/v1/admin/sessions/"+machine+"/"+adminSID+"/owner", map[string]any{
+		"verification_id":         insp["verification_id"],
+		"verification_version":    insp["verification_version"],
+		"owner_subject":           subject,
+		"expected_owner_revision": 0,
+		"confirmed":               true,
+		"reason":                  "Verify drift rejection",
+	})
+	if code != http.StatusConflict || out["code"] != "inspection_changed" {
+		t.Fatalf("admin attribute after drift = %d %+v, want 409 inspection_changed", code, out)
+	}
+	mu.Lock()
+	transcriptData = origData
+	mu.Unlock()
+
+	// 3. Unchanged transcript attributes cleanly even though snap.Projection carries assigned Message.IDs.
+	code, out = call(admin, http.MethodPost, "/api/v1/admin/sessions/"+machine+"/"+adminSID+"/owner", map[string]any{
+		"verification_id":         insp["verification_id"],
+		"verification_version":    insp["verification_version"],
+		"owner_subject":           subject,
+		"expected_owner_revision": 0,
+		"confirmed":               true,
+		"reason":                  "Verify attribution succeeds",
+	})
+	if code != http.StatusOK || out["owner_subject"] != subject {
+		t.Fatalf("admin attribute unchanged = %d %+v, want 200", code, out)
+	}
+
+	// 4. Self-claim ownership-claim preview also assigns distinct message_ids across pages and confirms cleanly.
+	claimBase := "/api/v1/sessions/" + machine + "/" + claimSID + "/ownership-claim"
+	code, cInsp1 := call(ownerCaller, http.MethodGet, claimBase+"?limit=2", nil)
+	if code != http.StatusOK {
+		t.Fatalf("ownership-claim page 1 = %d %+v", code, cInsp1)
+	}
+	page1 := cInsp1["preview"].([]any)
+	assertUniquePreviewIDs("ownership-claim page 1", page1, 2)
+	nextCur, _ := cInsp1["next_cursor"].(string)
+	if nextCur == "" {
+		t.Fatalf("expected next_cursor on page 1: %+v", cInsp1)
+	}
+	code, cInsp2 := call(ownerCaller, http.MethodGet, claimBase+"?verification_id="+url.QueryEscape(cInsp1["verification_id"].(string))+"&cursor="+url.QueryEscape(nextCur)+"&limit=2", nil)
+	if code != http.StatusOK {
+		t.Fatalf("ownership-claim page 2 = %d %+v", code, cInsp2)
+	}
+	page2 := cInsp2["preview"].([]any)
+	assertUniquePreviewIDs("ownership-claim combined pages", append(append([]any(nil), page1...), page2...), 4)
+	code, cOut := call(ownerCaller, http.MethodPost, claimBase, map[string]any{
+		"verification_id":      cInsp1["verification_id"],
+		"verification_version": cInsp1["verification_version"],
+		"confirmed":            true,
+	})
+	if code != http.StatusOK || cOut["owner_subject"] != subject {
+		t.Fatalf("ownership-claim confirm = %d %+v, want 200", code, cOut)
+	}
+}
+
+// TestPublicShareResultlessToolKeepsPageWhole is the DB-backed end of the
+// unfinished-tool fix: a sealed share whose assistant turn carries a tool call
+// with no result entry must still serve HTTP 200 with an explicit empty results
+// array on that tool. Before the fix the strict public viewer rejected such a
+// payload and replaced the whole page with its error state; the current viewer
+// tolerates the shape and marks the call unfinished.
+func TestPublicShareResultlessToolKeepsPageWhole(t *testing.T) {
+	ctx := context.Background()
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip("test database is required")
+	}
+	store, err := db.Open(ctx, dsn, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	owner := db.SessionShareOwnership{Machine: "synthetic-resultless-machine", SessionID: "synthetic-resultless-session", Issuer: "synthetic-resultless-authority", Subject: "50000000-0000-4000-8000-000000000001", Incarnation: "synthetic-resultless-incarnation", Generation: "synthetic-resultless-generation"}
+	owner, err = store.AttributeSession(ctx, owner, "synthetic-admin", "Synthetic resultless acceptance", "synthetic-checkpoint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := devicewire.ShareAuthority{Issuer: owner.Issuer, Machine: owner.Machine, Generation: owner.Generation}
+	handle := make([]byte, 16)
+	if _, err = rand.Read(handle); err != nil {
+		t.Fatal(err)
+	}
+	d := New(Options{Store: store})
+	d.cfg = devicewire.Config{ShareAuthorities: map[string]devicewire.ShareAuthority{owner.Machine: a}, SharePublicOrigin: "http://share.example.test:18661", ShareRoutingHandle: handle}
+	token, err := d.mintShareToken(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := sealedShare{
+		Owner:     owner,
+		Authority: a,
+		Excluded:  map[string]bool{},
+		Meta:      shareMetadata{ID: "synthetic-resultless-share", Title: "Resultless tool", Revision: 1, ContentVersion: 1, Status: "active", Publication: "frozen", Tools: true, OpenAt: shareOpenAtStart, Created: time.Now().UTC(), Updated: time.Now().UTC(), Expires: time.Now().Add(time.Hour)},
+		Messages: []devicewire.ShareProjectionMessage{{
+			Identity: "synthetic-resultless-turn",
+			Message: devicewire.PublicShareMessage{
+				ID:   "synthetic-resultless-msg",
+				Role: devicewire.PublicShareRoleAssistant,
+				Text: "Still running.",
+				Execution: []devicewire.ShareExecution{{
+					Kind:      devicewire.ShareExecutionKindTool,
+					ToolID:    "synthetic-resultless-tool",
+					Name:      "Bash",
+					Arguments: `{"command":"npm test"}`,
+					Results:   nil,
+				}},
+			},
+		}},
+	}
+	row := db.ShareRow{ID: s.Meta.ID, Issuer: owner.Issuer, Subject: owner.Subject, Machine: owner.Machine, Session: owner.SessionID, Hash: shareHash([]byte(token)), Active: true, TargetKind: db.ShareTargetAgent}
+	if err = store.ShareTransaction(ctx, func(tx *db.ShareTx) error { return saveSealed(tx, row, s) }); err != nil {
+		t.Fatal(err)
+	}
+	mux := d.Handler(http.NotFoundHandler())
+	r := httptest.NewRequest(http.MethodGet, "/api/public/agent-shares/"+token, nil)
+	r = r.WithContext(devicewire.WithCaller(r.Context(), devicewire.Caller{Kind: devicewire.CallerKindAnonymous}))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("public read status = %d body=%s", w.Code, w.Body.String())
+	}
+	var out map[string]any
+	if err = json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	msgs, ok := out["messages"].([]any)
+	if !ok || len(msgs) != 1 {
+		t.Fatalf("messages = %#v", out["messages"])
+	}
+	exec, ok := msgs[0].(map[string]any)["execution"].([]any)
+	if !ok || len(exec) != 1 {
+		t.Fatalf("execution = %#v", msgs[0])
+	}
+	tool := exec[0].(map[string]any)
+	if tool["name"] != "Bash" {
+		t.Fatalf("pending tool missing from response: %v", tool)
+	}
+	results, ok := tool["results"].([]any)
+	if !ok {
+		t.Fatalf("public wire must carry a results array for the pending tool: %s", w.Body.String())
+	}
+	if len(results) != 0 {
+		t.Fatalf("pending results = %v, want an empty array", results)
+	}
+	t.Log("result-less tool public read serves 200 with an explicit empty results array PASS")
 }

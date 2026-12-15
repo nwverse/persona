@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -24,6 +25,7 @@ import (
 // list); each item gets "manager". The rest of the answer is the default manager's.
 var mergedLists = map[string]string{
 	"GET /api/v1/inbox":                   "items",
+	"GET /api/v1/inbox/sources":           "source_options",
 	"GET /api/v1/todos":                   "todos",
 	"GET /api/v1/extensions":              "extensions",
 	"GET /api/v1/extensions/-/web-shells": "web_shells",
@@ -245,6 +247,10 @@ func (h *Hub) mergeList(w http.ResponseWriter, r *http.Request, key string, ask 
 		writeMergedWebShells(w, answers)
 		return
 	}
+	if key == "source_options" {
+		writeInboxSourceOptions(w, answers)
+		return
+	}
 	writeMerged(w, key, answers)
 }
 
@@ -254,6 +260,14 @@ func (h *Hub) mergeList(w http.ResponseWriter, r *http.Request, key string, ask 
 // of the SHA-256 of its bytes>"; a request whose If-None-Match names it gets 304 with the 200's headers and no body.
 // set are top-level members written instead of the default's (writeMergedSet), so the tag covers them too.
 func writeTaggedList(w http.ResponseWriter, r *http.Request, key string, answers []listAnswer, set map[string]json.RawMessage) {
+	writeSeq, hasWriteSeq := todoWriteSeqOfAnswers(answers)
+	if hasWriteSeq && key == "todos" {
+		if set == nil {
+			set = map[string]json.RawMessage{}
+		}
+		// The merged body is rebuilt from the managers, so carry the same high-water mark for clients that read it there.
+		set["todo_write_seq"] = json.RawMessage(strconv.FormatUint(writeSeq, 10))
+	}
 	out := newBufferedWriter()
 	writeMergedSet(out, key, answers, set)
 	status := cmp.Or(out.status, http.StatusOK)
@@ -266,6 +280,9 @@ func writeTaggedList(w http.ResponseWriter, r *http.Request, key string, answers
 			hd.Del(assistantwire.TodoRevisionHeader) // the base answer's manager token is not a hub-wide one
 			if revision, complete := todoRevisionOfAnswers(answers); complete {
 				hd.Set(assistantwire.TodoRevisionHeader, revision)
+			}
+			if hasWriteSeq {
+				hd.Set(assistantwire.TodoWriteSeqHeader, strconv.FormatUint(writeSeq, 10))
 			}
 		}
 		sum := sha256.Sum256(out.body.Bytes())
@@ -284,9 +301,11 @@ func writeTaggedList(w http.ResponseWriter, r *http.Request, key string, answers
 // noteTodoOwners notes a's manager as the owner of each todo in a, a 2xx answer to a todos list. It reads the ids from
 // the scan the merge then writes a from, where that scan alone says what decodedTodoIDs reads, else by decoding.
 func (h *Hub) noteTodoOwners(a *listAnswer) {
-	s, use := scanAnswer(a.body, "todos")
-	a.scanned = &scannedAnswer{s: s, use: use}
-	if ids, ok := scannedTodoIDs(s, use); ok {
+	if a.scanned == nil {
+		s, use := scanAnswer(a.body, "todos")
+		a.scanned = &scannedAnswer{s: s, use: use}
+	}
+	if ids, ok := scannedTodoIDs(a.scanned.s, a.scanned.use); ok {
 		for _, id := range ids {
 			if len(id) > 0 {
 				h.noteTodoOwner(string(id), a.id)

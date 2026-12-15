@@ -42,9 +42,9 @@ const (
 	OriginExtension = "extension"
 	// OriginWeeklyReview is a weekly review meeting's call conversation (#19127); origin_ref is the review's id.
 	OriginWeeklyReview = "weekly_review"
-	// OriginAside is a read-only side chat opened beside another assistant conversation (aside.go,
+	// OriginAside is a side chat opened beside another assistant conversation (internal/assistant/aside,
 	// docs/assistant/assistant.md "Side chats"); origin_ref is that conversation's public id.
-	OriginAside = "aside"
+	OriginAside = conversationhistory.OriginAside
 	// OriginSubagent marks an internal runtime trajectory that is hidden from conversation lists.
 	OriginSubagent = "subagent"
 )
@@ -72,10 +72,11 @@ type originBook struct {
 	m      map[string]*convOrigin // by session id
 	// checked: the sessions the backfill has seen since the hub started (an origin it could not save is tried again
 	// after a restart, not on every list).
-	checked   map[string]bool
-	running   bool
-	pending   map[string][]proto.Session // latest list needing a backfill, by machine
-	extAgents webpublishadapt.ExternalAgentOriginStore
+	checked    map[string]bool
+	running    bool
+	pending    map[string][]proto.Session // latest list needing a backfill, by machine
+	extAgents  webpublishadapt.ExternalAgentOriginStore
+	publishing *webpublishadapt.Port
 }
 
 // originsLocked reads the book once; b.mu is held. A failed read leaves it unloaded (nothing is saved over it).
@@ -264,8 +265,8 @@ func (s *Service) recordExternalAgentOrigin(ctx context.Context, p assistantwire
 	return s.origins.extAgents.Record(ctx, s.store(), s.logf, s.canonical(strings.TrimSpace(string(p.MachineID))), p)
 }
 
-func (s *Service) externalAgentOriginOf(ctx context.Context, machine, session string) (role, ext string, external bool, err error) {
-	return s.origins.extAgents.Lookup(ctx, s.store(), s.logf, s.canonical(strings.TrimSpace(machine)), session, s.sameMachine)
+func (s *Service) externalAgentOriginOf(ctx context.Context, canonMachine, session string) (role, ext string, external bool, err error) {
+	return s.origins.extAgents.Lookup(ctx, s.store(), s.logf, canonMachine, session, s.sameMachine)
 }
 
 // ---- the backfill ----

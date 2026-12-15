@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,19 +34,18 @@ func cardSourceConsts(t *testing.T) map[string]string {
 		if !ok || g.Tok != token.CONST {
 			continue
 		}
-		out := map[string]string{}
-		holds := false
+		out, holds := map[string]string{}, false
 		for _, sp := range g.Specs {
 			vs := sp.(*ast.ValueSpec)
 			for i, n := range vs.Names {
-				if n.Name == "cardSecretForm" {
-					holds = true
+				holds = holds || n.Name == "cardSecretForm"
+				if i >= len(vs.Values) {
+					continue
 				}
-				if i < len(vs.Values) {
-					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-						v, _ := strconv.Unquote(lit.Value)
-						out[n.Name] = v
-					}
+				if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					out[n.Name], _ = strconv.Unquote(lit.Value)
+				} else if sel, ok := vs.Values[i].(*ast.SelectorExpr); ok && sel.Sel.Name == "CardSourceSpendingCap" {
+					out[n.Name] = platform.CardSourceSpendingCap
 				}
 			}
 		}
@@ -401,7 +401,7 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	if sent, err := s.pushDecisionErr(ctx, "todo_held"); err != nil || !sent {
 		t.Fatalf("pushDecisionAbout held: sent=%v err=%v", sent, err)
 	}
-	if _, err := (healthHost{s}).Notify(ctx, Notification{Kind: assistantwire.NotifyHealthWater, Title: "water", SessionID: "conv1"}); err != nil {
+	if _, err := (healthHost{s: s}).Notify(ctx, Notification{Kind: assistantwire.NotifyHealthWater, Title: "water", SessionID: "conv1"}); err != nil {
 		t.Fatalf("healthHost.Notify held: %v", err)
 	}
 	if err := s.remindReply("mac", proto.Session{SessionID: "sess_reply", Title: "Agent", Asks: "ready?", UpdatedAt: time.Now().UTC()}); err != nil {
@@ -472,7 +472,7 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	if _, err := s.pushDecisionErr(ctx, "todo_held"); err == nil {
 		t.Fatal("expected pushDecisionAbout error")
 	}
-	if _, err := (healthHost{s}).Notify(ctx, Notification{Kind: assistantwire.NotifyHealthWater, Title: "water err", SessionID: "conv1"}); err == nil {
+	if _, err := (healthHost{s: s}).Notify(ctx, Notification{Kind: assistantwire.NotifyHealthWater, Title: "water err", SessionID: "conv1"}); err == nil {
 		t.Fatal("expected healthHost.Notify error")
 	}
 	if err := s.remindReply("mac", proto.Session{SessionID: "sess_reply_err", Title: "Agent", Asks: "ready?", UpdatedAt: time.Now().UTC()}); err == nil {

@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build unix
 
 package node
 
@@ -10,10 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -66,7 +68,7 @@ func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
 	t.Cleanup(func() { connectionWouldCut = wouldCut })
 
 	// A resident node ran here and stopped (the Mac restarted and nobody signed in yet): its socket file refuses.
-	sock := filepath.Join(home, "a.sock")
+	sock := AttachSocketPath()
 	stale, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +105,7 @@ func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
 	served, serveErr := make(chan struct{}), error(nil)
 	go func() {
 		defer close(served)
-		serveErr = n.serveStdio(ctx, struct{ io.Reader }{h2nR}, n2hW) // a blocking stdin: nothing closes it
+		serveErr = serveStandalone(ctx, n, DefaultLocalConfig(), struct{ io.Reader }{h2nR}, n2hW) // a blocking stdin: nothing closes it
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -136,12 +138,10 @@ func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
 
 	// The resident node starts while ending would cut work: the node waits, its looks writing nothing.
 	cut.Store(true)
-	_ = os.Remove(sock)
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	hookBefore := socketFile(t, nodeclient.SocketPath())
+	runtimeBefore := socketFile(t, RuntimeSocketPath())
+	resident := openTestResident(t)
+	ln := resident.sockets.binding(resident.config.AttachPath)
 	looks := make(chan int64, 64)
 	go func() {
 		for {
@@ -167,7 +167,15 @@ func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
 			t.Fatal("no look at the resident node's socket")
 		}
 	}
+	config := resident.config
+	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	_, stopLocal := resident.sockets.startLocal(t.Context(), config, rh, newStandby(nil, t.Logf), t.Logf)
+	defer stopLocal()
 	quiet("while ending would cut work")
+	if !os.SameFile(hookBefore, socketFile(t, nodeclient.SocketPath())) ||
+		!os.SameFile(runtimeBefore, socketFile(t, RuntimeSocketPath())) {
+		t.Fatal("late resident changed the busy standalone's socket pair")
+	}
 
 	// Work is done: the restart is announced, but work begins during the barrier, so it is taken back; at the next
 	// look nothing would be cut on either side of the barrier, and the connection ends.
@@ -210,6 +218,19 @@ func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the connection did not end once the resident node listened")
 	}
+	waitWithin(t, socketCheckEvery+5*time.Second, "resident to acquire the relinquished pair", func() bool {
+		hook := resident.sockets.binding(config.HookPath)
+		runtime := resident.sockets.binding(config.RuntimePath)
+		return hook != nil && runtime != nil && hook.matchesPath() && runtime.matchesPath()
+	})
+	got, err := nodeclient.Dial(t.Context(), sockRequest{Kind: "ping"})
+	if err != nil || !strings.Contains(string(got), `"standby":true`) {
+		t.Fatalf("resident did not serve the relinquished hook endpoint: %s, %v", got, err)
+	}
+	if hello := dialRuntimeAt(t, config.RuntimePath, dshHello()).helloR; hello["hub"] != false {
+		t.Fatalf("resident did not serve hello while offline: %v", hello)
+	}
+
 }
 
 // Only a node serving itself where a resident node ran announces it: not one with no resident node's socket on the

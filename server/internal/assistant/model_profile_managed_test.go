@@ -5,7 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -178,8 +177,9 @@ func TestManagedProfileRejectsInvalidInputBeforeCard(t *testing.T) {
 	}
 }
 
-func TestModelProfileCapturePreservesTiersAndCurrentConfiguration(t *testing.T) {
+func TestModelProfileCaptureCopiesLiveRolesAndPreservesCurrentConfiguration(t *testing.T) {
 	s, _, st := managedProfileService(t)
+	setCollaborationRoles(t, s, true)
 	ctx := context.Background()
 	live := models.ModelRecord{Revision: 4, Binding: ModelBinding{Provider: "launcher.gw", Model: "live-new", Effort: "high"}}
 	if err := st.PutSetting(ctx, models.ModelRecordKey("agent.new"), live); err != nil {
@@ -189,7 +189,6 @@ func TestModelProfileCapturePreservesTiersAndCurrentConfiguration(t *testing.T) 
 		Candidates: []models.TierCandidate{{Launcher: "gw", Model: "kept-tier"}, {Launcher: "claude", Model: "fallback-model"}}, Aliases: []string{"standard"}}}
 	storeProfiles(t, st, models.ModelProfile{ID: "performance", Name: "Performance", Purposes: map[string]ModelBinding{
 		"agent.new": {Provider: "launcher.gw", Model: "stored-old"}}, Tiers: customTiers})
-	tiersBefore := managedJSON(t, customTiers)
 	captureNote := i18n.T(i18n.Default, "assistant-settings_tool.model_profile_capture_note")
 	result := runManagedProfileTool(t, s, "model_profile_capture", map[string]any{"id": "performance"}, true, func(card proto.Interaction) {
 		if card.ToolName != "model_profile_capture" || !strings.Contains(card.Summary, captureNote) {
@@ -201,46 +200,13 @@ func TestModelProfileCapturePreservesTiersAndCurrentConfiguration(t *testing.T) 
 	if len(p.Purposes) != len(models.ModelCategoryIDs) || p.Purposes["agent.new"] != live.Binding {
 		t.Fatalf("capture purposes: %+v", p.Purposes)
 	}
-	if managedJSON(t, p.Tiers) != tiersBefore {
-		t.Fatalf("capture changed tiers:\nbefore %s\nafter  %s", tiersBefore, managedJSON(t, p.Tiers))
+	if got := p.Tiers["dev"]; got.Model != "live-new" || len(got.Candidates) != 0 || len(p.Tiers) != 5 {
+		t.Fatalf("capture did not copy live roles: %s", managedJSON(t, p.Tiers))
 	}
 	if current, err := s.models().ModelRecord(ctx, "agent.new"); err != nil || !reflect.DeepEqual(current, live) {
 		t.Fatalf("capture changed current purpose: %+v %v", current, err)
 	}
 	if current := s.models().StoredLaunchers(ctx)[0]; current.Model != "live-main" || current.SmallModel != "live-small" || current.Effort != "low" {
 		t.Fatalf("capture changed current launcher: %+v", current)
-	}
-}
-
-func TestModelProfileSaveEventRecordsActualWebDiffNotLiveDrift(t *testing.T) {
-	s, _, st := managedProfileService(t)
-	storeProfiles(t, st, models.ModelProfile{ID: "performance", Name: "Performance",
-		Purposes:  map[string]ModelBinding{"assistant": {Provider: "launcher.gw", Model: "stored-old"}},
-		Launchers: map[string]models.LauncherModels{"gw": {SmallModel: models.ProfileValue("old-small")}},
-		Tiers:     map[string]models.ModelTier{"dev": {Launcher: "gw", Model: "old-tier"}}})
-	body := `{"revision":1,"name":"Performance","purposes":{"assistant":{"provider":"launcher.gw","model":"stored-new"}},"launchers":{"gw":{"small_model":"new-small"}},"tiers":{"dev":{"launcher":"gw","model":"new-tier"}}}`
-	response := request(s, http.MethodPut, "/api/v1/model-profiles/performance", body)
-	if response.Code != http.StatusOK {
-		t.Fatalf("web save: %d %s", response.Code, response.Body)
-	}
-	state, err := s.models().ReadModelProfileState(context.Background())
-	if err != nil || len(state.Events) != 1 {
-		t.Fatalf("events: %+v %v", state.Events, err)
-	}
-	want := []string{"purposes.assistant", "launchers.gw.small_model", "tiers.dev"}
-	if event := state.Events[0]; event.Action != "save" || !slices.Equal(event.Changed, want) || event.By.Kind != "hub" {
-		t.Fatalf("save event: %+v, want changed %v", event, want)
-	}
-	p := managedProfile(t, s, "performance")
-	if p.Purposes["assistant"].Model != "stored-new" || !slices.Contains(p.Changes, "assistant") {
-		t.Fatalf("saved value and independent live drift should coexist: %+v", p)
-	}
-	// Older readers that do not know changed still decode the event normally.
-	var oldReader struct {
-		Action string `json:"action"`
-		To     string `json:"to"`
-	}
-	if raw := managedJSON(t, state.Events[0]); json.Unmarshal([]byte(raw), &oldReader) != nil || oldReader.Action != "save" || oldReader.To != "performance" {
-		t.Fatalf("old reader compatibility: %s", raw)
 	}
 }

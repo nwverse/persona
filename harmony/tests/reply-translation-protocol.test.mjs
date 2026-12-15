@@ -120,7 +120,7 @@ registerHooks({
     if (specifier === '../platform/LocalStore') return { url: 'rtp-stub:local-store', shortCircuit: true };
     if (specifier === './MutationStore') return { url: 'rtp-stub:client-boundary', shortCircuit: true };
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './Compatibility', './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/SessionSnapshot', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubCompat', '../core/HubModules', '../core/Markdown', '../core/ChatForwardWire', '../core/PhoneInterfaceStyle', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', './ReplyTranslationStore'].includes(specifier)) {
+      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './Compatibility', './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/SessionSnapshot', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubCompat', '../core/HubModules', '../core/Markdown', '../core/ChatForwardWire', '../core/PhoneInterfaceStyle', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', './ReplyTranslationStore'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
       }
@@ -443,7 +443,7 @@ test('Settings › Translation payload stays isolated to { translate } across al
 });
 
 test('#21232 HubTransport hello constants, HubCompat evaluation, and ClientModel hello compat banner state work accurately', () => {
-  assert.equal(CLIENT_PROTOCOL, 1);
+  assert.equal(CLIENT_PROTOCOL, 2);
   assert.equal(MIN_HUB_PROTOCOL, 1);
   const transportSrc = readEts('platform/HubTransport.ets');
   assert.match(transportSrc, /identity\['client_protocol'\]\s*=\s*CLIENT_PROTOCOL/);
@@ -609,6 +609,7 @@ test('#21829 neutral queued tones, source hygiene, Surpass-iOS Read Aloud transl
     'components/MarkdownText.ets',
     'components/AssistantMessage.ets',
     'components/Conversation.ets',
+    'components/ConversationMessageFooter.ets',
     'components/AdminWorkspacePage.ets'
   ];
   for (const rel of checkedUiFiles) {
@@ -626,11 +627,13 @@ test('#21829 neutral queued tones, source hygiene, Surpass-iOS Read Aloud transl
   // Surpass-iOS Read Aloud translated reply wiring & localized server sentence error handling
   const conv = readEts('components/Conversation.ets');
   assert.match(conv, /readAloudTranslation/);
-  assert.match(conv, /chat\.translate\.read\./);
+  const footer = readEts('components/ConversationMessageFooter.ets');
+  assert.match(footer, /chat\.translate\.read\./);
+  assert.match(conv, /onReadTranslation:.*this\.readAloudTranslation/);
   assert.match(conv, /ttsLocaleForTarget/);
   assert.match(conv, /chat_undelivered_queued_default/);
-  assert.match(conv, /!\s*\/?\^?\[a-z0-9_\]\+\$\/\.test\(trimmed\)/);
-  assert.match(conv, /entry\.error && !entry\.visible/);
+  assert.match(footer, /!\s*\/?\^?\[a-z0-9_\]\+\$\/\.test\(trimmed\)/);
+  assert.match(footer, /entry\.error && !entry\.visible/);
 
   // MarkdownText SelectionContainer ownership, inline Markdown slot spans, and Repeat recycling cleanup
   const markdownText = readEts('components/MarkdownText.ets');

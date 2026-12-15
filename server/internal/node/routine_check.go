@@ -11,6 +11,8 @@ import (
 	"hash"
 	"os"
 	"os/exec"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -42,10 +44,17 @@ func executeRoutineCheck(ctx context.Context, raw json.RawMessage, watch bool) (
 	maxTimeout := proto.RoutineCheckMaxTimeout
 	if watch {
 		maxTimeout = proto.WatchCheckMaxTimeout
+		if runtime.GOOS == "windows" && strings.Contains(p.Command, ">") && strings.Contains(p.Command, "/dev/null") {
+			return proto.RoutineCheckResult{}, errors.New("watch /dev/null redirection is only supported on POSIX nodes")
+		}
 	}
 	if strings.TrimSpace(p.Command) == "" || len(p.Command) > proto.RoutineCheckMaxCommand ||
 		p.Timeout < 1 || p.Timeout > maxTimeout || len(p.Match) > 2048 {
 		return proto.RoutineCheckResult{}, errors.New("invalid routine check command or timeout")
+	}
+	re, err := proto.ValidateWatchPatterns(p.Match, p.MatchAny, p.MatchRegex)
+	if err != nil {
+		return proto.RoutineCheckResult{}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(p.Timeout)*time.Second)
 	defer cancel()
@@ -54,13 +63,22 @@ func executeRoutineCheck(ctx context.Context, raw json.RawMessage, watch bool) (
 	// The subshell preserves the command's status without interactive bash printing its own "exit" afterward.
 	// This unattended check needs no job control: keep its children in the group cancellation owns.
 	marker := "\x1epersona-routine-" + rand.Text() + "\x1f"
-	cmd := loginShell(ctx, "set +m; builtin printf '%s' "+shellQuote(marker)+"; ( builtin eval "+shellQuote(p.Command)+" )")
+	script := "set +m; builtin printf '%s' " + shellQuote(marker) + "; ( builtin eval " + shellQuote(p.Command) + " )"
+	if runtime.GOOS == "windows" {
+		script = "[Console]::Out.Write(" + powerShellQuote(marker) + "); & ([ScriptBlock]::Create(" + powerShellQuote(p.Command) + "))"
+	}
+	cmd := loginShell(ctx, script)
 	cmd.Dir, _ = os.UserHomeDir()
 	killGroupOnCancel(cmd)
 	output := routineCheckOutput{marker: []byte(marker)}
 	if watch {
 		output.digest = sha256.New()
 		output.match = []byte(p.Match)
+		output.matchAny = p.MatchAny
+		output.regex = re
+		for _, literal := range p.MatchAny {
+			output.matchTail = max(output.matchTail, len(literal)-1)
+		}
 	}
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if err := cmd.Start(); err != nil {
@@ -77,7 +95,7 @@ func executeRoutineCheck(ctx context.Context, raw json.RawMessage, watch bool) (
 		case <-waited:
 		}
 	})
-	err := cmd.Wait() // killGroupOnCancel also sets a bounded WaitDelay.
+	err = cmd.Wait() // killGroupOnCancel also sets a bounded WaitDelay.
 	close(waited)
 	cleanup.Wait()
 	stop() // A child may have closed its output and kept running.
@@ -99,6 +117,12 @@ func executeRoutineCheck(ctx context.Context, raw json.RawMessage, watch bool) (
 		if !output.started {
 			return proto.RoutineCheckResult{}, errors.New("watch shell exited before command started")
 		}
+		if output.regexOverflow {
+			return proto.RoutineCheckResult{}, errors.New("watch match_regex output exceeded 1 MiB")
+		}
+		if output.regex != nil {
+			output.matched = output.regex.Match(output.regexOutput)
+		}
 		result.Matched = output.matched
 		result.OutputHash = hex.EncodeToString(output.digest.Sum(nil))
 		result.Summary = strings.ToValidUTF8(string(output.summary), "")
@@ -116,6 +140,11 @@ type routineCheckOutput struct {
 	summary          []byte
 	match, tail      []byte
 	matched          bool
+	matchAny         []string
+	matchTail        int
+	regex            *regexp.Regexp
+	regexOutput      []byte
+	regexOverflow    bool
 }
 
 func (w *routineCheckOutput) Write(p []byte) (int, error) {
@@ -175,6 +204,24 @@ func (w *routineCheckOutput) observe(p []byte) {
 		w.matched = bytes.Contains(data, w.match)
 		start := max(0, len(data)-len(w.match)+1)
 		w.tail = append(w.tail[:0], data[start:]...)
+	}
+	if len(w.matchAny) > 0 && !w.matched {
+		data := append(w.tail, p...)
+		for _, literal := range w.matchAny {
+			if bytes.Contains(data, []byte(literal)) {
+				w.matched = true
+				break
+			}
+		}
+		w.tail = append(w.tail[:0], data[max(0, len(data)-w.matchTail):]...)
+	}
+	if w.regex != nil && !w.regexOverflow {
+		if len(p) > proto.WatchCheckRegexOutputBytes-len(w.regexOutput) {
+			w.regexOverflow = true
+			w.regexOutput = nil
+		} else {
+			w.regexOutput = append(w.regexOutput, p...)
+		}
 	}
 	room := proto.WatchCheckSummaryBytes - len(w.summary)
 	w.summary = append(w.summary, p[:min(room, len(p))]...)

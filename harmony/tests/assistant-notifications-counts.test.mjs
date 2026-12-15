@@ -19,19 +19,21 @@ registerHooks({
       if ([
         './Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore',
         './HubRepository', './MutationStore', './Compatibility', './InteractionDecision',
-        '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan',
+        '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan',
         '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent',
         '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity',
         '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention',
         './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules',
         '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit',
+        '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages',
         '../core/PhoneInterfaceStyle', '../core/ChatForwardWire', '../core/Markdown',
         '../core/SessionSnapshot', '../core/HubCompat', '../core/CountsView', '../core/NotificationSettings',
         '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation',
         '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover',
         '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet',
         '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue',
-        '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder'
+        '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins',
+        '../core/FollowUpDelivery'
       ].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };

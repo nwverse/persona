@@ -30,12 +30,13 @@ func TestTodoStateMigrationUpgrade(t *testing.T) {
 	if _, err := d.pool.Exec(t.Context(), `UPDATE todos SET seen_at = $2 WHERE id = $1`, "legacy", at); err != nil {
 		t.Fatal(err)
 	}
+	// Run the upgrade first: the current putTodoSupervision writes resumed_at, added after this pinned 2026-11-29 schema (#32112).
+	if err := d.migrateFrom(t.Context(), migrations); err != nil {
+		t.Fatal(err)
+	}
 	if err := putTodoSupervision(t.Context(), d.pool, TodoSupervisionRow{
 		TodoID: "legacy", State: "accepted", Supervisor: "assistant", UpdatedAt: at,
 	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.migrateFrom(t.Context(), migrations); err != nil {
 		t.Fatal(err)
 	}
 
@@ -518,5 +519,17 @@ func TestTodoExecutionRejectsStaleRunAndAsk(t *testing.T) {
 	}
 	if got := readTodoState(t, d, id); got.State.ExecutionState != "running" || got.State.AskID != "" || got.SupervisionState != "rework" {
 		t.Fatalf("answered state = %+v", got)
+	}
+	if changed, err := d.SettleTodoWork(ctx, id, &first); changed || !errors.Is(err, ErrTodoRunChanged) {
+		t.Fatalf("stale settle = %t, %v; want false, ErrTodoRunChanged", changed, err)
+	}
+	if changed, err := d.SettleTodoWork(ctx, id, &current); !changed || err != nil {
+		t.Fatalf("current settle = %t, %v; want true, nil", changed, err)
+	}
+	if got := readTodoState(t, d, id); got.State.ExecutionState != "idle" || got.State.RunEpoch != current.RunEpoch {
+		t.Fatalf("settled state = %+v, want idle in same run epoch", got)
+	}
+	if changed, err := d.SettleTodoWork(ctx, id, &current); changed || err != nil {
+		t.Fatalf("idempotent settle = %t, %v; want false, nil", changed, err)
 	}
 }

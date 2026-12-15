@@ -28,7 +28,7 @@ import { useWorkspaceCatalog, workspaceTarget, type HostWorkspace } from "../lib
 import { directoryKey } from "../lib/workspace-directory";
 import { startChoices, startGroups } from "../lib/workspace-start";
 import { WorkspaceChoices } from "./NewAgentWorkspaces";
-import { AttachmentTray } from "../ui/AttachmentTray";
+import { ViewableAttachmentTray } from "../ui/ViewableAttachmentTray";
 import { agentId, providerAgent } from "../lib/agent-kind";
 import { modelPurpose, modelSummary, type ModelBinding } from "../lib/model-config";
 import { formatFollowDetail, resolveFollowBinding, resolvedStartModel } from "../lib/new-agent-follow";
@@ -42,7 +42,8 @@ import { choiceCarries, type ModelChoice } from "../lib/new-agent-panel";
 import { hostListChoice, hostListKey, listedHost } from "../lib/new-agent-host";
 import { readModels } from "../lib/session-models";
 import { startSpeedOptions, startSpeedTier } from "../lib/session-speed";
-import { BYPASS_MODE, BYPASS_WARNING, effortTitle, listedModeOption, modeTitle, PERMISSION_MODES } from "../lib/session-actions";
+import { permissionModeLook, permissionModeToneClass } from "../lib/header-mode";
+import { BYPASS_MODE, bypassWarning, effortTitle, listedModeOption, modeTitle, permissionModes } from "../lib/session-actions";
 import {
   clearRecentSetups, forgetSetup, formHolds, loadRecentSetups, machineModel, recentCards, rememberSetup, setupKey, setupTime, type RecentCard, type RecentSetup,
 } from "../lib/recent-setups";
@@ -856,8 +857,17 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // its runtime narrows permission_modes), or the permission modes a launcher lists (Paseo's other providers) and the
   // efforts its model lists, or Codex's reported efforts alone
   const { agyModes, claudeModes, providerModes } = launcherPermissionKinds(agent, listEntry, nativeOmp);
-  const claudeModeOptions = agyModes ? PERMISSION_MODES.filter((m) => agyModes.includes(m.id)) : PERMISSION_MODES;
+  const claudeModeOptions = agyModes ? permissionModes().filter((m) => agyModes.includes(m.id)) : permissionModes();
   const effectiveClaudeMode = agyModes && mode && !agyModes.includes(mode) ? "" : mode;
+  const resolvedDefaultPermissionMode = (!explicitRoute ? (followed?.permission_mode || listEntry?.default_permission_mode) : listEntry?.default_permission_mode) || "";
+  const resolvedClaudeDefault = resolvedDefaultPermissionMode && (!agyModes || agyModes.includes(resolvedDefaultPermissionMode)) ? resolvedDefaultPermissionMode : "";
+  const resolvedClaudeMode = effectiveClaudeMode || resolvedClaudeDefault;
+  const resolvedProviderDefault = providerModes
+    ? (resolvedDefaultPermissionMode && resolvedDefaultPermissionMode !== "default" && providerModes.includes(resolvedDefaultPermissionMode) ? resolvedDefaultPermissionMode : "")
+    : "";
+  const resolvedProviderMode = providerModes
+    ? (providerMode && providerMode !== "default" && providerModes.includes(providerMode) ? providerMode : resolvedProviderDefault)
+    : "";
   // Codex CLI can omit the first message when prompt_optional is advertised. The App needs one to expose its new chat.
   const codex = agent === "codex";
   const needsFirst = codex && (desktopStart || listEntry?.prompt_optional !== true);
@@ -1054,7 +1064,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const helpBlock = helpLauncher ? launcherBlock(helpLauncher) : null;
   // what a launcher ID is called (#5029): this computer's launchers first, then the model configuration's providers
   const names: Named[] = [...launchers, ...providerNames];
-  const rule = effortRule(agent, listEntry);
+  const rule = effortRule(agent, listEntry, models.list);
   const efforts = effortChoices(models.list, model, followed, rule);
   const effortsKey = efforts.join(" ");
   const effortsSettled = rule !== "listed" || models.list !== undefined || Boolean(models.error);
@@ -1094,9 +1104,11 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     : undefined;
   const speedOptions = startSpeedOptions(speedModel);
   const speedKey = speedOptions && JSON.stringify([mid, startHost, listLauncher, speedModel?.id]);
-  const speed = speedOptions?.some(({ id }) => id === speedChoice?.value) && speedChoice?.key === speedKey
+  const explicitSpeed = speedOptions?.some(({ id }) => id === speedChoice?.value) && speedChoice?.key === speedKey
     ? speedChoice?.value
-    : "standard";
+    : undefined;
+  const speed = explicitSpeed ?? "standard";
+  const fasterServiceTier = speed !== "standard" ? startSpeedTier(speedModel, speed) : undefined;
   useEffect(() => {
     setSpeedChoice((choice) => choice?.key === speedKey ? choice : undefined);
   }, [speedKey]);
@@ -1110,7 +1122,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // form only checks that this start still keeps the default
   const orcaChat = launchersOf === mid && !desktopStart && !projectDocument ? opensAsOrcaChat(defaultOpens, {
     launcher, tier: Boolean(tier), model, host: opensIn, mode: claudeModes ? effectiveClaudeMode : "",
-    ultracode: ultracodeShown && !ultracodeBlocked && ultracode, serviceTier: startSpeedTier(speedModel, speed),
+    ultracode: ultracodeShown && !ultracodeBlocked && ultracode, serviceTier: fasterServiceTier,
   }) : null;
 
   // The recent setups' cards (#2134): not when another page opened the sheet on a folder of its own (a space's or a
@@ -1265,10 +1277,10 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       : undefined;
     // what every start of this sheet goes with (each run of a comparison too)
     const launcherDefaultEffort = agent === "agy" && !startIsOrchestrator && !!launcher && !picks.effort;
-    const serviceTier = startSpeedTier(speedModel, speed);
+    const serviceTier = explicitSpeed || launcher || picks.model ? startSpeedTier(speedModel, speed) : undefined;
     const target = {
       ...(explicitRoute ? executionRoute : {}),
-      launcher: explicitRoute ? "" : projectDocument || desktopStart || serviceTier ? listLauncher : launcher,
+      launcher: explicitRoute ? "" : projectDocument || desktopStart || fasterServiceTier || explicitSpeed ? listLauncher : launcher,
       ...picks,
       ...(startIsOrchestrator ? { effort: undefined, orchestrator: startOrchestrator } : explicitRoute ? { model: model || undefined, effort: effort || undefined } : {}),
       serviceTier,
@@ -1368,8 +1380,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               <div className="flex items-start gap-2.5">
                 <Icon name="machine" size={15} className="mt-0.5 shrink-0 text-ink-3" />
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="text-[13px] font-medium text-ink">{t("newagent.no_computer_title")}</span>
-                  <span className="text-[12.5px] leading-relaxed text-ink-2">{t("newagent.no_computer_body")}</span>
+                  <span className="text-meta font-medium text-ink">{t("newagent.no_computer_title")}</span>
+                  <span className="text-meta leading-relaxed text-ink-2">{t("newagent.no_computer_body")}</span>
                 </div>
               </div>
               <Button
@@ -1394,7 +1406,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     !desktopScratch && cwd.trim() ? shortPath(cwd) : "",
     inWorktree && worktreeOffered && !desktopScratch ? wtBranch.trim() || t("newagent.worktree") : "",
     runCount > 1 ? t("newagent.advanced_runs", { count: runCount }) : "",
-    claudeModes ? (effectiveClaudeMode ? modeTitle(effectiveClaudeMode) : "") : providerModes && providerMode ? listedModeOption(providerMode).title : "",
+    claudeModes ? (resolvedClaudeMode ? modeTitle(resolvedClaudeMode) : "") : providerModes && resolvedProviderMode ? listedModeOption(resolvedProviderMode).title : "",
     advancedEffort ? effortTitle(advancedEffort) : "",
   ].filter(Boolean).join(" · ");
 
@@ -1466,7 +1478,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               {/* an Inbox item handed to a new Agent (#5933) shows as forwarded from where it came ("Lark · <title>"); shown
                   only: it goes as the <persona-context> an Agent target gets */}
               {forwards.length > 0 && <div className="px-2 pt-2" data-new-agent-forward>{forwards.length > 1 ? <Suspense fallback={null}><ForwardGroupBar forwards={forwards} onRemove={() => setForwards([])} /></Suspense> : <ForwardBar forward={forwards[0].kind === "context" ? { ...forwards[0], attrs: { author: forwards[0].title } } : forwards[0]} onRemove={() => setForwards([])} />}</div>}
-              {attachments.length > 0 && <div className="px-3 pt-2"><AttachmentTray attachments={attachments} onRemove={(id) => {
+              {attachments.length > 0 && <div className="px-3 pt-2"><ViewableAttachmentTray attachments={attachments} onRemove={(id) => {
                 releaseAttachments(attachments.filter((a) => a.id === id));
                 setAttachments((current) => current.filter((a) => a.id !== id));
               }} /></div>}
@@ -1483,13 +1495,13 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 rows={3}
                 aria-label={t("newagent.first_message")}
                 placeholder={keys ? t("newagent.prompt_placeholder_keys", { keys }) : t("newagent.prompt_placeholder")}
-                className="w-full resize-none bg-transparent px-3 py-2 text-[13px] leading-relaxed text-ink outline-none placeholder:text-ink-3"
+                className="w-full resize-none bg-transparent px-3 py-2 text-meta leading-relaxed text-ink outline-none placeholder:text-ink-3"
               />
               <div className="flex items-center gap-2 px-2 pb-2">
                 <input ref={fileInput} type="file" multiple hidden onChange={(e) => { if (e.currentTarget.files) addFiles(e.currentTarget.files); e.currentTarget.value = ""; }} />
                 <button type="button" aria-label={t("newagent.add_files")} title={t("newagent.add_files")} onClick={() => fileInput.current?.click()} className="flex size-7 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover hover:text-ink"><Icon name="plus" size={16} stroke={2} /></button>
                 {/* the hint gives way to the model pill (on a phone it is only the + button's tooltip) */}
-                <span title={t("newagent.attach_hint")} className="min-w-0 flex-1 truncate text-[11.5px] text-ink-3 max-sm:hidden">{t("newagent.attach_hint")}</span>
+                <span title={t("newagent.attach_hint")} className="min-w-0 flex-1 truncate text-submeta text-ink-3 max-sm:hidden">{t("newagent.attach_hint")}</span>
                 <span className="ml-auto flex min-w-0 shrink justify-end" data-testid="new-agent-model">
                   <NewAgentModel
                     mid={mid}
@@ -1574,7 +1586,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 // what runs this time can't start here (#1643): one flow of words that wraps (a phone has no hover), the link a unit
                 <Note data-testid="new-agent-blocked" icon="warning" tone="orange">
                   <Pill tone="orange">{t("newagent.runs_this_time")}</Pill>{" "}
-                  <ProviderName of={namedLauncher(runs, names)} className="text-ink-2" idClassName="text-[11px]" /> <span className="text-ink-3">{runsBlock.reason}</span>{" "}
+                  <ProviderName of={namedLauncher(runs, names)} className="text-ink-2" idClassName="text-submeta" /> <span className="text-ink-3">{runsBlock.reason}</span>{" "}
                   <button
                     type="button"
                     aria-expanded={helpFor === runs}
@@ -1624,8 +1636,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
             <Icon name="todo" className="shrink-0" />
             <span className="min-w-0 break-words">{t("chat-chatview.todo_label", { title: continuationTodo.title })}</span>
           </p>}
-          {presetUnavailable && <p role="alert" className="text-xs text-red">{t("newagent.desktop_unavailable", { app: presetSource === "codex_app" ? "Codex" : "Claude" })}</p>}
-          {presetProject && !desktopProjectId && <p role="status" className="text-xs text-ink-3">{t("newagent.desktop_project_detached")}</p>}
+          {presetUnavailable && <p role="alert" className="text-submeta text-red">{t("newagent.desktop_unavailable", { app: presetSource === "codex_app" ? "Codex" : "Claude" })}</p>}
+          {presetProject && !desktopProjectId && <p role="status" className="text-submeta text-ink-3">{t("newagent.desktop_project_detached")}</p>}
           {cards.length > 0 && !presetFolder && (
             <RecentSetups
               names={names}
@@ -1686,14 +1698,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               data-testid="new-agent-workspace"
               data-start-blocker-field={workspaceHighlighted ? "workspace" : undefined}
               className={cx(
-                "flex min-w-0 flex-col gap-1.5 rounded-control bg-inset px-3 py-2.5 text-[12.5px] text-ink",
+                "flex min-w-0 flex-col gap-1.5 rounded-control bg-inset px-3 py-2.5 text-meta text-ink",
                 workspaceHighlighted ? "shadow-[0_0_0_1px_var(--red)]" : "shadow-hairline",
               )}
             >
               <span className="font-medium [overflow-wrap:anywhere]">{workspace.label || baseName(workspace.cwd) || t("newagent-workspace.destination")}</span>
               <span className="font-mono text-ink-2 [overflow-wrap:anywhere]">{workspace.cwd}</span>
               <span className="text-ink-2 [overflow-wrap:anywhere]">{engineName(workspace.host, picked)}</span>
-              <p className="text-[11.5px] text-ink-3">{t("newagent-workspace.existing_hint")}</p>
+              <p className="text-submeta text-ink-3">{t("newagent-workspace.existing_hint")}</p>
               {!workspaceCurrent && <p role="alert" className="text-red">{t("newagent-workspace.owner_changed")}</p>}
               <Button tone="quiet" onClick={clearWorkspace}>{t("newagent-workspace.choose_folder")}</Button>
             </div>
@@ -1888,13 +1900,13 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
             >
               <div className="flex items-center gap-2">
                 <Icon name="branch" size={13} stroke={2.2} className="shrink-0 text-ink-2" />
-                <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">{t("newagent.worktree")}</span>
+                <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink">{t("newagent.worktree")}</span>
                 <Switch on={inWorktree} onChange={setInWorktree} label={t("newagent.worktree")} />
               </div>
-              <p className="mt-1 pl-[21px] text-[11.5px] leading-snug text-ink-3">{t("newagent.worktree_hint")}</p>
+              <p className="mt-1 pl-[21px] text-submeta leading-snug text-ink-3">{t("newagent.worktree_hint")}</p>
               {inWorktree && (
                 <label className="mt-1.5 flex items-center gap-2 pl-[21px]">
-                  <span className="shrink-0 text-[11.5px] text-ink-3">{t("newagent.worktree_branch")}</span>
+                  <span className="shrink-0 text-submeta text-ink-3">{t("newagent.worktree_branch")}</span>
                   <input
                     ref={worktreeBranchRef}
                     value={wtBranch}
@@ -1910,7 +1922,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 </label>
               )}
               {inWorktree && repo?.checkouts && (
-                <p data-worktree-path className="mt-1 truncate pl-[21px] font-mono text-[11px] text-ink-3">
+                <p data-worktree-path className="mt-1 truncate pl-[21px] font-mono text-submeta text-ink-3">
                   {t("newagent.worktree_path", { path: shortPath(suggestedPath(repo.checkouts, wtBranch.trim() || agentBranch(agentNameHint(prompt, cwd)))) })}
                 </p>
               )}
@@ -1927,7 +1939,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                   {runTimes > 1 && <p className="mt-1 text-submeta leading-snug text-ink-3">{t("newagent.runs_hint", { count: runTimes })}</p>}
                 </div>
               )}
-              {wtError && <p role="alert" className="mt-1 pl-[21px] text-[11.5px] leading-snug text-red">{t("newagent.worktree_failed", { error: wtError })}</p>}
+              {wtError && <p role="alert" className="mt-1 pl-[21px] text-submeta leading-snug text-red">{t("newagent.worktree_failed", { error: wtError })}</p>}
             </div>
           )}
 
@@ -1947,15 +1959,28 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
           {claudeModes && (
             <Field label={t("newagent.permission_mode")}>
               <div role="radiogroup" aria-label={t("newagent.permission_mode")} className="flex flex-wrap gap-1.5">
-                <Choice radio selected={effectiveClaudeMode === ""} onClick={() => chooseMode("")}>{t("newagent.follow_launcher")}</Choice>
+                <Choice radio selected={effectiveClaudeMode === ""} onClick={() => chooseMode("")}>
+                  {resolvedClaudeDefault ? t("newagent.follow_launcher_mode", { mode: modeTitle(resolvedClaudeDefault) }) : t("newagent.follow_launcher")}
+                </Choice>
                 {claudeModeOptions.map((m) => (
                   <Choice key={m.id} radio selected={effectiveClaudeMode === m.id} onClick={() => chooseMode(m.id)} title={m.detail}>
                     {m.title}
                   </Choice>
                 ))}
               </div>
-              <p className={cx("mt-1.5 text-[11.5px]", effectiveClaudeMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
-                {effectiveClaudeMode === BYPASS_MODE ? BYPASS_WARNING : claudeModeOptions.find((m) => m.id === effectiveClaudeMode)?.detail ?? t("newagent.permission_mode_hint")}
+              <p className={cx("mt-1.5 text-submeta", resolvedClaudeMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
+                {effectiveClaudeMode === BYPASS_MODE
+                  ? bypassWarning()
+                  : effectiveClaudeMode
+                    ? claudeModeOptions.find((m) => m.id === effectiveClaudeMode)?.detail ?? t("newagent.permission_mode_hint")
+                    : resolvedClaudeDefault
+                      ? t("newagent.permission_mode_resolved", {
+                        mode: modeTitle(resolvedClaudeDefault),
+                        detail: resolvedClaudeDefault === BYPASS_MODE
+                          ? bypassWarning()
+                          : claudeModeOptions.find((m) => m.id === resolvedClaudeDefault)?.detail ?? t("newagent.permission_mode_hint"),
+                      })
+                      : t("newagent.permission_mode_hint")}
               </p>
             </Field>
           )}
@@ -1965,15 +1990,24 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
           {providerModes && providerModes.some((m) => m !== "default") && (
             <Field label={t("newagent.permission_mode")}>
               <div role="radiogroup" aria-label={t("newagent.permission_mode")} data-testid="new-agent-provider-modes" className="flex flex-wrap gap-1.5">
-                <Choice radio selected={providerMode === "" || providerMode === "default" || !providerModes.includes(providerMode)} onClick={() => chooseProviderMode("")}>{t("newagent.follow_launcher")}</Choice>
+                <Choice radio selected={providerMode === "" || providerMode === "default" || !providerModes.includes(providerMode)} onClick={() => chooseProviderMode("")}>
+                  {t("newagent.follow_launcher")}
+                </Choice>
                 {providerModes.filter((id) => id !== "default").map(listedModeOption).map((m) => (
                   <Choice key={m.id} radio selected={providerMode === m.id} onClick={() => chooseProviderMode(m.id)} title={m.detail}>
                     {m.title}
                   </Choice>
                 ))}
               </div>
-              <p className={cx("mt-1.5 text-submeta", providerMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
-                {providerMode === BYPASS_MODE ? BYPASS_WARNING : t("newagent.provider_mode_hint")}
+              <p className={cx("mt-1.5 text-submeta", resolvedProviderMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
+                {resolvedProviderMode === BYPASS_MODE
+                  ? bypassWarning()
+                  : !providerMode && resolvedProviderDefault
+                    ? t("newagent.permission_mode_resolved", {
+                      mode: listedModeOption(resolvedProviderDefault).title,
+                      detail: listedModeOption(resolvedProviderDefault).detail || t("newagent.provider_mode_hint"),
+                    })
+                    : t("newagent.provider_mode_hint")}
               </p>
             </Field>
           )}
@@ -2016,7 +2050,7 @@ function ModelNotes({ children }: { children: React.ReactNode }) {
 
 function Note({ icon, tone, children, ...rest }: { icon: "info" | "warning" | "layers"; tone?: "orange"; children: React.ReactNode; "data-testid"?: string }) {
   return (
-    <p {...rest} className={cx("flex min-w-0 items-start gap-1.5 text-[11.5px] leading-snug", tone === "orange" ? "text-orange" : "text-ink-3")}>
+    <p {...rest} className={cx("flex min-w-0 items-start gap-1.5 text-submeta leading-snug", tone === "orange" ? "text-orange" : "text-ink-3")}>
       <Icon name={icon} size={12} className={cx("mt-px shrink-0", tone === "orange" && "text-orange")} />
       <span className="min-w-0 [overflow-wrap:anywhere]">{children}</span>
     </p>
@@ -2026,7 +2060,7 @@ function Note({ icon, tone, children, ...rest }: { icon: "info" | "warning" | "l
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div>
-      <div className="mb-1.5 text-[12px] font-medium text-ink-2">{label}</div>
+      <div className="mb-1.5 text-label font-medium text-ink-2">{label}</div>
       {children}
     </div>
   );
@@ -2042,7 +2076,7 @@ function RecentSetups({ cards, machines, names, picked, onPick, onForget, onClea
   return (
     <div data-testid="recent-setups">
       <div className="mb-1.5 flex h-[18px] items-center justify-between gap-2">
-        <span className="text-[12px] font-medium text-ink-2">{t("newagent.recent_setups")}</span>
+        <span className="text-label font-medium text-ink-2">{t("newagent.recent_setups")}</span>
         <IconButton icon="more" size={22} iconSize={14} label={t("newagent.recent_options")} onClick={menu.open} active={Boolean(menu.anchor)} />
         {menu.anchor && (
           <Menu
@@ -2062,15 +2096,16 @@ function RecentSetups({ cards, machines, names, picked, onPick, onForget, onClea
           const s = c.setup;
           const on = picked === setupKey(s);
           const claude = s.agent_type === "claude";
+          const bypassLook = permissionModeLook(BYPASS_MODE);
           // the launcher by its display name (#5029), its startup ID in the card's tooltip; an rc alias keeps its ID in mono
           const runsOn = s.launcher ? namedLauncher(s.launcher, names) : null;
           const runsId = runsOn ? providerIdNote(runsOn) : "";
           const parts: React.ReactNode[] = [
             runsOn ? <span key="l" className={cx(!runsId && "font-mono")}>{providerTitle(runsOn)}</span> : t("newagent.follow_model_settings"),
             s.model && <span key="m" className="font-mono">{s.model}</span>,
-            // "Allow everything" said with the warning it has in the form
+            // "Allow everything" uses the shared mode glyph and tone, not a hard-coded colour (#27077)
             claude && s.mode && (s.mode === BYPASS_MODE
-              ? <span key="p" className="inline-flex items-center gap-0.5 font-medium text-orange"><Icon name="warning" size={11} className="shrink-0" />{modeTitle(s.mode)}</span>
+              ? <span key="p" className={cx("inline-flex items-center gap-0.5 font-medium", permissionModeToneClass(bypassLook.tone))}><Icon name={bypassLook.icon} size={11} className="shrink-0" />{modeTitle(s.mode)}</span>
               : modeTitle(s.mode)),
             claude && s.effort && effortTitle(s.effort),
             !c.online && t("machines.offline"),
@@ -2090,12 +2125,12 @@ function RecentSetups({ cards, machines, names, picked, onPick, onForget, onClea
                 on ? "bg-accent-tint shadow-[0_0_0_1.5px_var(--accent)]" : "bg-surface shadow-btn enabled:hover:bg-hover",
               )}
             >
-              <span className="flex min-w-0 items-baseline gap-1 text-[12.5px] leading-snug">
+              <span className="flex min-w-0 items-baseline gap-1 text-meta leading-snug">
                 <span className={cx("min-w-0 shrink truncate font-medium", on ? "text-accent-ink" : "text-ink")}>{folder(s)}</span>
                 <span className="shrink-0 text-ink-3">·</span>
                 <span className="min-w-0 shrink-[2] truncate text-ink-2">{machines.find((m) => m.id === s.machine)?.name ?? s.machine}</span>
               </span>
-              <span className="line-clamp-2 text-[11.5px] leading-snug text-ink-3">
+              <span className="line-clamp-2 text-submeta leading-snug text-ink-3">
                 {parts.map((p, i) => (
                   <span key={i}>
                     {i > 0 && " · "}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -33,10 +34,14 @@ var codexHookHomes codexHomeIndex
 
 func codexHookBinary(path string) bool {
 	name := strings.TrimSuffix(strings.ToLower(crossBaseName(path)), ".exe")
-	return name == "persona-node" || name == "personad"
+	return name == "persona-node" || name == "personad" || name == compat.NodeUpgrade || name == compat.DaemonBinary
 }
 
 func codexHookCommandLine(dir, bin string) string {
+	return codexHookCommandLineFor(dir, bin, CodexHookCommand)
+}
+
+func codexHookCommandLineFor(dir, bin, command string) string {
 	name := "persona-node"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
@@ -51,7 +56,7 @@ func codexHookCommandLine(dir, bin string) string {
 		quote = func(arg string) string { return `"` + arg + `"` } // Codex uses cmd.exe /C on Windows.
 		prefix = ""
 	}
-	return prefix + quote(resolved) + " " + CodexHookCommand + " " + nodeclient.HomeFlag + " " + quote(dir)
+	return prefix + quote(resolved) + " " + command + " " + nodeclient.HomeFlag + " " + quote(dir)
 }
 
 func (n *Node) ensureCodexHooks(homes []string) {
@@ -77,6 +82,9 @@ func (n *Node) ensureCodexHooks(homes []string) {
 		return nil
 	}
 	for _, home := range homes {
+		if n.codexDirBlocked(home) {
+			continue
+		}
 		codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string { return install(home) })
 	}
 }
@@ -206,11 +214,12 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 	if report.At.IsZero() || report.At.After(now) {
 		report.At = now
 	}
-	path, thread := report.TranscriptPath, report.SessionID
+	path, thread := stripWinExtendedPath(report.TranscriptPath), report.SessionID
 	if child := report.AgentID; rolloutUUID(child) && child != thread {
 		thread = child
-		path = firstNonEmpty(report.AgentTranscriptPath, path)
+		path = stripWinExtendedPath(firstNonEmpty(report.AgentTranscriptPath, path))
 	}
+	report.Cwd = stripWinExtendedPath(report.Cwd)
 	home := canonicalCodexHome(firstNonEmpty(report.Home, codexHomeOf(path), n.codexHome()), n.home)
 	if home == "" || !filepath.IsAbs(path) || !strings.HasPrefix(filepath.Base(path), "rollout-") || !strings.EqualFold(rolloutID(path), thread) ||
 		!pathWithin(realPath(path), filepath.Join(home, "sessions")) {

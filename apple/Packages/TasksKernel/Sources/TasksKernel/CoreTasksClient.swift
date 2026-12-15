@@ -32,10 +32,13 @@ public actor CoreTasksClient {
         filter: CoreTaskFilter = .all,
         limit: Int? = nil,
         cursor: TaskPageCursor? = nil,
+        search: String? = nil,
         ifNoneMatch: String? = nil
     ) async throws -> ConditionalTaskRead<TaskList> {
         var query: [URLQueryItem] = []
         if filter != .all { query.append(.init(name: "filter", value: filter.rawValue)) }
+        // The words the manager keeps tasks by (#24893); only where `TasksDiscovery.searches` says it takes them.
+        if let search, !search.isEmpty { query.append(.init(name: "q", value: search)) }
         if let limit { query.append(.init(name: "limit", value: String(limit))) }
         if let cursor { query.append(.init(name: "cursor", value: cursor.rawValue)) }
         let response = try await transport.request(
@@ -129,6 +132,27 @@ public actor CoreTasksClient {
         try await change(address, suffix: ["quiet"], method: "PUT", input: ["quiet": quiet])
     }
 
+    /// Makes the task wait for `input` (#26743, `POST /tasks/{id}/gates`): the blocker as the hub recorded it.
+    public func addGate(_ input: CoreTaskGateInput, to address: TaskAddress) async throws -> CoreTaskDetail.Gate {
+        try await write(for: address.manager) {
+            let body = try JSONEncoder().encode(input)
+            return try await transport.request(path(address) + ["gates"], method: "POST", manager: address.manager, body: body)
+                .decode(GateReply.self).gate
+        }
+    }
+
+    /// Clears a blocker: `done` marks something the owner waits on as done (only a `manual_wait` one; the hub refuses
+    /// the others), otherwise the blocker is removed and the task no longer waits for it.
+    public func finishGate(_ gateID: String, done: Bool, at address: TaskAddress) async throws {
+        try await write(for: address.manager) {
+            let reply = try await transport.request(
+                path(address) + ["gates", gateID] + (done ? ["satisfy"] : []), method: done ? "POST" : "DELETE",
+                manager: address.manager
+            ).decode(DeleteReply.self)
+            guard reply.ok else { throw TaskRequestError.invalidResponse }
+        }
+    }
+
     public func delete(_ address: TaskAddress, expected: TaskRevision) async throws {
         try await write(for: address.manager) {
             try await validate(expected, for: address)
@@ -177,6 +201,7 @@ public actor CoreTasksClient {
     private struct RevisionBody: Decodable { let revision: String }
     private struct WriteReply: Decodable { let task: CoreTaskWritten }
     private struct DeleteReply: Decodable { let ok: Bool }
+    private struct GateReply: Decodable { let gate: CoreTaskDetail.Gate }
 }
 
 private extension TaskScope {

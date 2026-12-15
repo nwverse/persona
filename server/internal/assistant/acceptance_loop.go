@@ -54,7 +54,7 @@ func (s *Service) acceptLoop(ctx context.Context) {
 func (s *Service) reconciler() *reconcile.Reconciler {
 	return reconcile.NewRoot(s.store(), s.reconcileSnapshot, func(ctx context.Context, id, reason string, work time.Time, guard db.TodoProtectionGuard) (bool, error) {
 		return s.autoDoneTodoWithGuard(ctx, id, reason, work, guard)
-	})
+	}, s.devs)
 }
 
 // reconcileSnapshot only copies existing state. Merge/dedup and every close/protection decision live in reconcile.
@@ -149,7 +149,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 	}
 	slices.Sort(due)
 	st, stErr := s.chat().Status(ctx)
-	quiet := s.quietModeOn(ctx)
+	quiet, policy := s.quietModeOn(ctx), s.settings(ctx).OrchestrationPolicy
 	quietHolds := func(a *acceptAsk) bool { return quiet && !decideAsk(a) } // as quietHoldsAsk, read once for the sweep
 	for _, id := range due {
 		t, ok := s.todoNow(id)
@@ -168,9 +168,8 @@ func (s *Service) retryAcceptance(now time.Time) {
 			b.mu.Unlock()
 			continue
 		}
-		if !ok || acceptAskEnded(a, t) || acceptAskStale(a, t) {
-			// The todo is gone, it ended without the hub's auto-judge, or the ask is from before its latest reopen: it
-			// can never be passed, so its card is not posted and the ask is dropped (as remindAcceptance does).
+		if !ok || acceptAskEndedForPolicy(a, t, policy) || acceptAskStale(a, t) {
+			// Gone, ended, or stale: drop without posting (as remindAcceptance does).
 			delete(b.asks, id)
 			s.saveAcceptLocked(ctx)
 			b.mu.Unlock()
@@ -199,6 +198,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 		}
 		cp := copyAcceptAsk(a)
 		b.mu.Unlock()
+		s.prepareDecisionTodoImages(t, &cp)
 		visualUpdated := s.prepareVisualEvidence(ctx, t, &cp)
 		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
 		if err != nil {
@@ -240,6 +240,10 @@ func (s *Service) retryAcceptance(now time.Time) {
 	}
 }
 
+func acceptReminderDue(a *acceptAsk, today time.Time) bool {
+	return a != nil && a.MessageID != "" && !a.Conclusion && a.AcceptedAt.IsZero() && a.AskedAt.Before(today) && a.RemindedAt.Before(today)
+}
+
 func (s *Service) remindAcceptance(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -261,7 +265,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 	for id, a := range b.asks {
 		// A card again only for an ask that has a card; a card-less one (NoCard) is listed by the briefing and the board,
 		// and so is a conclusion: it was pushed once, and the next pushes are the briefing's (#1226).
-		if a.MessageID != "" && !a.Conclusion && a.AcceptedAt.IsZero() && a.AskedAt.Before(today) && a.RemindedAt.Before(today) {
+		if acceptReminderDue(a, today) {
 			due = append(due, id)
 			seen[id] = a.AskedAt
 		}
@@ -278,6 +282,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 		s.logf("acceptance reminders: low-distraction mode, %d left to the briefing without a card", len(due))
 		return
 	}
+	policy := s.settings(ctx).OrchestrationPolicy
 	slices.Sort(due)
 	for _, id := range due {
 		t, ok := s.todoNow(id)
@@ -286,21 +291,20 @@ func (s *Service) remindAcceptance(now time.Time) {
 		}
 		b.mu.Lock()
 		a := b.asks[id]
-		if a == nil || !a.AskedAt.Equal(seen[id]) {
-			// Gone, or a new round asked while the book was unlocked (the todo read is from before it): not this card.
+		if !acceptReminderDue(a, today) || !a.AskedAt.Equal(seen[id]) {
+			// Gone, already answered/reminded, or a new round asked while the book was unlocked: not this card.
 			b.mu.Unlock()
 			continue
 		}
-		if !ok || acceptAskEnded(a, t) || acceptAskStale(a, t) {
-			// The todo is gone, it ended without the hub's auto-judge (the owner closed it or a review did), or the
-			// card is from before its latest reopen: it can never be passed, so stop asking and drop it.
+		if !ok || acceptAskEndedForPolicy(a, t, policy) || acceptAskStale(a, t) {
+			// Gone, ended, or stale: stop asking and drop it.
 			delete(b.asks, id)
 			s.saveAcceptLocked(ctx)
 			b.mu.Unlock()
 			s.boardChanged()
 			continue
 		}
-		cp := *a
+		cp := copyAcceptAsk(a)
 		b.mu.Unlock()
 		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, true), cp.Changed, "")
 		if err != nil {
@@ -309,15 +313,19 @@ func (s *Service) remindAcceptance(now time.Time) {
 		}
 		b.mu.Lock()
 		var done *acceptAsk
-		if a := b.asks[id]; a != nil {
+		if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
 			a.RemindedAt = now.UTC()
 			a.Messages = append(a.Messages, mid)
 			if !a.AcceptedAt.IsZero() {
-				cp := *a // passed while the reminder went out: that card says so too
-				done = &cp
+				c := copyAcceptAsk(a) // passed while the reminder went out: that card says so too
+				done = &c
 			}
+			s.saveAcceptLocked(ctx)
+		} else if a != nil {
+			// Another round asks now (the todo reopened and deployed again meanwhile): this card is an earlier round's.
+			a.Earlier = lastOf(append(slices.Clone(a.Earlier), mid), acceptEarlierMost)
+			s.saveAcceptLocked(ctx)
 		}
-		s.saveAcceptLocked(ctx)
 		b.mu.Unlock()
 		if done != nil {
 			if err := s.chat().UpdateCard(ctx, mid, s.acceptCard(ctx, t, *done, false)); err != nil {
@@ -369,6 +377,7 @@ func (s *Service) snapshotUnaccepted(ctx context.Context, loc *time.Location) ([
 		}
 	}
 	b.mu.Unlock()
+	policy := s.settings(ctx).OrchestrationPolicy
 	sort.Slice(list, func(i, j int) bool { return list[i].a.AskedAt.Before(list[j].a.AskedAt) })
 	var out []prompts.SnapshotAccept
 	var ended []ask
@@ -384,7 +393,7 @@ func (s *Service) snapshotUnaccepted(ctx context.Context, loc *time.Location) ([
 		if !x.a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision) {
 			continue // back with the supervisor: keep the stored facts, but do not present them to the owner again
 		}
-		if acceptAskEnded(&x.a, t) || acceptAskStale(&x.a, t) {
+		if acceptAskEndedForPolicy(&x.a, t, policy) || acceptAskStale(&x.a, t) {
 			ended = append(ended, x) // closed by the owner or a review, or asked before the todo's latest reopen
 			continue
 		}

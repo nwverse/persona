@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,7 +22,7 @@ var claudeSecretNames = []string{".credentials.json", "settings.json", "settings
 var codexSecretNames = []string{"auth.json"}
 
 // agyCredentialNames are the files of an Antigravity CLI data directory that hold credentials or settings.
-var agyCredentialNames = []string{"antigravity-oauth-token", "settings.json"}
+var agyCredentialNames = []string{agyLegacyTokenFile, agyUnifiedTokenFile, agyUnifiedSessionFile, "settings.json"}
 
 // agentSecret says whether path (absolute, clean) is a credential of an agent config directory the node knows. It
 // reads only what is already known (no process scan) and compares by name as written and by the directories' real
@@ -31,7 +32,20 @@ func (n *Node) agentSecret(path string) bool {
 	claude, codex := n.knownAgentDirs()
 	return secretIn(dir, base, claude, claudeSecretNames) ||
 		secretIn(dir, base, codex, codexSecretNames) ||
-		secretIn(dir, base, n.knownAgyDirs(), agyCredentialNames)
+		secretIn(dir, base, n.knownAgyDirs(), agyCredentialNames) ||
+		n.managedAgyProfileSecret(path)
+}
+
+// managedAgyProfileSecret refuses the whole managed Antigravity profiles folder (~/.persona/agy-profiles), not only
+// the profiles the registry still lists: a disabled profile or one deregistered without a purge leaves its OAuth
+// token files on disk, so the rule matches the fixed home-relative folder instead of reading the registry. A link
+// into the folder is refused too, because realPath checks every resolved component with offLimits.
+func (n *Node) managedAgyProfileSecret(path string) bool {
+	rel, ok := homeRel(fold(path), n.home)
+	if !ok {
+		return false
+	}
+	return identity.AgyManagedProfilePath(rel)
 }
 
 func (n *Node) knownAgyDirs() []string {

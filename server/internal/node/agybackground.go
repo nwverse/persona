@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,7 +32,7 @@ var (
 	agyTimerDescRe     = lazyre.New(`(?i)^Timer:\s*((?:\d+(?:\.\d+)?[hms]\s*)+)(?:,|$)`)
 	agyTimerUnitRe     = lazyre.New(`(?i)(\d+(?:\.\d+)?)([hms])`)
 	agyTaskHeartbeat   = lazyre.New(`(?i)^(?:\[Notice\]\s+)?Task(?:\s+id\s+"[^"\n]+")?\s+is\s+still\s+running\b`)
-	agyServerRestart   = lazyre.New(`(?i)^(?:\[Notice\]\s+)?All your subagents and background tasks have been stopped due to server restart\b`)
+	agyServerRestart   = lazyre.New(`(?i)^(?:\[Notice\]\s+)?All your (subagents and )?background tasks have been stopped due to server restart\b`)
 	agySubagentIdleRe  = lazyre.New(`(?i)^Subagent ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) has gone idle\b`)
 	agyTaskListRow     = lazyre.New("^- .* \\(`([^`\\s]+)`\\)$")
 	agyTaskStatusRe    = lazyre.New(`^Task:\s*(\S+)\r?\nStatus:\s*([A-Za-z_]+)(?:\r?\n|$)`)
@@ -138,9 +139,25 @@ func agyParseTimerDescription(description string) time.Duration {
 }
 
 type agyBackgroundTasks struct {
-	running    []proto.BackgroundTask
-	ended      []proto.BackgroundTask
-	nextExpiry time.Time
+	running      []proto.BackgroundTask
+	ended        []proto.BackgroundTask
+	nextExpiry   time.Time
+	finiteShells map[proto.BackgroundTaskID]procKind
+	// over holds every task the transcript shows ended (ended keeps only the newest), and typed when agy last typed
+	// into each task itself (manage_task send_input), both by task id: what a command waiting for input checks
+	// (agyinput.go).
+	over  map[string]bool
+	typed map[string]time.Time
+}
+
+// taskOver says whether the transcript shows task id ended, or agy typing into it at or after since (when the task's
+// output last changed): either way the task no longer waits on what its output ends with.
+func (b agyBackgroundTasks) taskOver(id string, since time.Time) bool {
+	if b.over[id] {
+		return true
+	}
+	at, ok := b.typed[id]
+	return ok && !at.Before(since)
 }
 
 func (b agyBackgroundTasks) apply(s *proto.Session) {
@@ -153,6 +170,7 @@ func (b agyBackgroundTasks) apply(s *proto.Session) {
 
 type agyTaskRecord struct {
 	task          proto.BackgroundTask
+	finiteShell   bool
 	lastSeen      time.Time
 	lastSeenOrder int
 	inferred      bool
@@ -192,11 +210,12 @@ type agyBackgroundCall struct {
 }
 
 type agyReconcileEvent struct {
-	at         time.Time
-	order      int
-	status     proto.BackgroundTaskStatus
-	sender     string
-	subagentID string
+	at             time.Time
+	order          int
+	status         proto.BackgroundTaskStatus
+	sender         string
+	subagentID     string
+	stopsSubagents bool
 }
 
 func compareAgyReconcileEvents(a, b agyReconcileEvent) int {
@@ -257,34 +276,57 @@ func agyBackground(steps []agyStep, conversation, dir string, brain *os.Root) ag
 }
 
 func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, now time.Time) agyBackgroundTasks {
-	byID := make(map[string]*agyTaskRecord)
+	var byID map[string]*agyTaskRecord
 	var ordered []*agyTaskRecord
-	pending := make(map[int]agyBackgroundCall)
+	var pending map[int]agyBackgroundCall
+	var typed map[string]time.Time
+	var over map[string]bool // also an end or a kill of a task whose start step is not in the transcript
 	var restarts []agyReconcileEvent
 	var messages []agyReconcileEvent
 	var inventories []agyReconcileEvent
-	inventorySeen := make(map[string]agyReconcileEvent)
-	statusSeen := make(map[string]agyReconcileEvent)
-	statusEnds := make(map[string][]agyReconcileEvent)
+	var inventorySeen map[string]agyReconcileEvent
+	var statusSeen map[string]agyReconcileEvent
+	var statusEnds map[string][]agyReconcileEvent
 	var subagentKillAlls []agyReconcileEvent
-	subagentKills := make(map[string][]agyReconcileEvent)
-	subagentIdles := make(map[string][]agyReconcileEvent)
+	var subagentKills map[string][]agyReconcileEvent
+	var subagentIdles map[string][]agyReconcileEvent
 	var subagentEmptyLists []agyReconcileEvent
-	recordMapSeen := func(m map[string]agyReconcileEvent, id string, ev agyReconcileEvent) {
-		if prev, exists := m[id]; !exists || compareAgyReconcileEvents(ev, prev) > 0 {
-			m[id] = ev
+	recordMapSeen := func(m *map[string]agyReconcileEvent, id string, ev agyReconcileEvent) {
+		if *m == nil {
+			*m = make(map[string]agyReconcileEvent)
 		}
+		if prev, exists := (*m)[id]; !exists || compareAgyReconcileEvents(ev, prev) > 0 {
+			(*m)[id] = ev
+		}
+	}
+	markOver := func(id string) {
+		if over == nil {
+			over = make(map[string]bool)
+		}
+		over[strings.Clone(id)] = true
 	}
 	for i := range steps {
 		step := &steps[i]
-		at, _ := time.Parse(time.RFC3339Nano, step.CreatedAt)
-		slot := pending[step.seq]
-		delete(pending, step.seq)
+		var slot agyBackgroundCall
+		if len(pending) > 0 {
+			var found bool
+			if slot, found = pending[step.seq]; found {
+				delete(pending, step.seq)
+				if len(pending) == 0 {
+					clear(pending)
+				}
+			}
+		}
 		switch step.Type {
 		case "PLANNER_RESPONSE":
+			var at time.Time
+			atParsed := false
 			for offset, call := range step.ToolCalls {
 				// Late results retain their native step index. An overlapping claim makes the slot ambiguous.
 				seq := step.seq + 1 + offset
+				if pending == nil {
+					pending = make(map[int]agyBackgroundCall, 4)
+				}
 				if _, claimed := pending[seq]; claimed {
 					pending[seq] = agyBackgroundCall{}
 				} else {
@@ -294,11 +336,36 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 					continue
 				}
 				var args map[string]json.RawMessage
-				if json.Unmarshal(call.Args, &args) == nil && strings.EqualFold(agyToolString(args["Action"]), "kill") {
-					byID[agyQualifiedTaskID(conversation, agyToolString(args["TaskId"]))].finish(proto.BackgroundTaskStatusKilled, at, false)
+				if json.Unmarshal(call.Args, &args) != nil {
+					continue
+				}
+				if !atParsed {
+					at, _ = time.Parse(time.RFC3339Nano, step.CreatedAt)
+					atParsed = true
+				}
+				switch action := agyToolString(args["Action"]); {
+				case strings.EqualFold(action, "kill"):
+					id := agyQualifiedTaskID(conversation, agyToolString(args["TaskId"]))
+					byID[id].finish(proto.BackgroundTaskStatusKilled, at, false)
+					if agyIsOwnTaskID(conversation, id) {
+						markOver(id)
+					}
+				case strings.EqualFold(action, "send_input") && !at.IsZero():
+					if id := agyQualifiedTaskID(conversation, strings.TrimSpace(agyToolString(args["TaskId"]))); agyIsOwnTaskID(conversation, id) && at.After(typed[id]) {
+						if typed == nil {
+							typed = make(map[string]time.Time)
+						}
+						typed[strings.Clone(id)] = at
+					}
 				}
 			}
 		case "SYSTEM_MESSAGE":
+			at, _ := time.Parse(time.RFC3339Nano, step.CreatedAt)
+			m := agyTaskMessageIn(step.Content)
+			msgAt := at
+			if msgAt.IsZero() && m != nil {
+				msgAt, _ = time.Parse(time.RFC3339Nano, m[1])
+			}
 			end := agyTaskEndIn(step.Content)
 			if end != nil {
 				status := proto.BackgroundTaskStatusKilled
@@ -308,11 +375,14 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 				case "failed":
 					status = proto.BackgroundTaskStatusFailed
 				}
-				byID[agyQualifiedTaskID(conversation, end[1])].finish(status, at, false)
+				id := agyQualifiedTaskID(conversation, end[1])
+				byID[id].finish(status, msgAt, false)
+				if agyIsOwnTaskID(conversation, id) {
+					markOver(id)
+				}
 			}
-			m := agyTaskMessageIn(step.Content)
-			if restartAt, ok := agyServerRestartTime(step.Content, m, at); ok {
-				restarts = append(restarts, agyReconcileEvent{at: restartAt, order: i, status: proto.BackgroundTaskStatusKilled})
+			if restartAt, stopsSubagents, ok := agyServerRestartTime(step.Content, m, at); ok {
+				restarts = append(restarts, agyReconcileEvent{at: restartAt, order: i, status: proto.BackgroundTaskStatusKilled, stopsSubagents: stopsSubagents})
 				continue
 			}
 			if m != nil {
@@ -327,10 +397,6 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 					iteration = agyCronIteration.FindStringSubmatch(message)
 				}
 				cronCompleted := false
-				msgAt := at
-				if msgAt.IsZero() {
-					msgAt, _ = time.Parse(time.RFC3339Nano, m[1])
-				}
 				if record := byID[sender]; record != nil {
 					record.recordSeen(msgAt, i)
 					if end == nil {
@@ -361,50 +427,88 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 					ev := agyReconcileEvent{at: msgAt, order: i, sender: sender, subagentID: subID}
 					messages = append(messages, ev)
 					if subID != "" {
+						if subagentIdles == nil {
+							subagentIdles = make(map[string][]agyReconcileEvent)
+						}
 						subagentIdles[subID] = append(subagentIdles[subID], ev)
 					}
 				}
 			}
 		case "GENERIC":
+			var at time.Time
+			atParsed := false
+			ensureAt := func() time.Time {
+				if !atParsed {
+					at, _ = time.Parse(time.RFC3339Nano, step.CreatedAt)
+					atParsed = true
+				}
+				return at
+			}
 			var call *agyToolCall
-			if slot.planner != nil && slot.planner.branch == step.branch {
+			slotMatch := slot.planner != nil && slot.planner.branch == step.branch
+			if slotMatch && slot.tool != nil && (slot.tool.Name == "manage_task" || slot.tool.Name == "manage_subagents") {
+				at = ensureAt()
 				calledAt, _ := time.Parse(time.RFC3339Nano, slot.planner.CreatedAt)
 				if at.IsZero() || calledAt.IsZero() || !at.Before(calledAt) {
 					call = slot.tool
 				}
 				ev := agyReconcileEvent{at: calledAt, order: slot.plannerOrder}
-				if ids, ok := agyTaskInventory(step, slot, calledAt, at, conversation); ok {
-					inventories = append(inventories, ev)
-					for id := range ids {
-						recordMapSeen(inventorySeen, id, ev)
+				if slot.tool.Name == "manage_task" {
+					if ids, ok := agyTaskInventory(step, slot, calledAt, at, conversation); ok {
+						inventories = append(inventories, ev)
+						for id := range ids {
+							recordMapSeen(&inventorySeen, id, ev)
+						}
 					}
-				}
-				if obs, ok := agyTaskStatusObservation(step, slot, calledAt, at, conversation); ok {
-					if obs.live {
-						recordMapSeen(statusSeen, obs.id, ev)
-					} else {
-						statusEnds[obs.id] = append(statusEnds[obs.id], agyReconcileEvent{at: calledAt, order: slot.plannerOrder, status: obs.status})
+					if obs, ok := agyTaskStatusObservation(step, slot, calledAt, at, conversation); ok {
+						if obs.live {
+							recordMapSeen(&statusSeen, obs.id, ev)
+						} else {
+							if statusEnds == nil {
+								statusEnds = make(map[string][]agyReconcileEvent)
+							}
+							statusEnds[obs.id] = append(statusEnds[obs.id], agyReconcileEvent{at: calledAt, order: slot.plannerOrder, status: obs.status})
+						}
 					}
-				}
-				if act, ok := agySubagentAction(step, slot, calledAt, at); ok {
+				} else if act, ok := agySubagentAction(step, slot, calledAt, at); ok {
 					switch act.kind {
 					case "kill_all":
 						subagentKillAlls = append(subagentKillAlls, agyReconcileEvent{at: calledAt, order: slot.plannerOrder, status: proto.BackgroundTaskStatusKilled})
 					case "empty_list":
 						subagentEmptyLists = append(subagentEmptyLists, ev)
 					case "kill":
+						if subagentKills == nil {
+							subagentKills = make(map[string][]agyReconcileEvent)
+						}
 						for _, subID := range act.ids {
 							subagentKills[subID] = append(subagentKills[subID], agyReconcileEvent{at: calledAt, order: slot.plannerOrder, status: proto.BackgroundTaskStatusKilled})
 						}
 					}
 				}
 			}
-			notice := agyBackgroundNotice(firstNonEmpty(step.backgroundStart, step.Content))
+			content := firstNonEmpty(step.backgroundStart, step.Content)
+			notice := agyBackgroundNotice(content)
+			if notice == "" {
+				continue
+			}
 			id, details, _ := strings.Cut(notice, "\n")
 			id = strings.TrimSpace(id)
 			name, ours := strings.CutPrefix(id, conversation+"/")
 			if !ours || !agyTaskName.MatchString(name) {
 				continue
+			}
+			at = ensureAt()
+			if call == nil && slotMatch && slot.tool != nil {
+				calledAt, _ := time.Parse(time.RFC3339Nano, slot.planner.CreatedAt)
+				if at.IsZero() || calledAt.IsZero() || !at.Before(calledAt) {
+					call = slot.tool
+				}
+			}
+			if at.IsZero() {
+				if header, ok := strings.CutPrefix(strings.TrimSpace(content), "Created At: "); ok {
+					stamp, _, _ := strings.Cut(header, "\n")
+					at, _ = time.Parse(time.RFC3339Nano, strings.TrimSpace(stamp))
+				}
 			}
 			record := byID[id]
 			if record == nil {
@@ -418,12 +522,11 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 						task.OutputFile = agyTaskLog(strings.TrimSpace(value), dir, conversation, name, brain)
 					}
 				}
-				if call != nil {
-					setAgyTaskKind(&task, call.Name, call.Args)
-				}
+				finiteShell := call != nil && setAgyTaskKind(&task, call.Name, call.Args)
 				oneShot, condition, duration, maxIterations := agyScheduleConfig(task.Description, call, conversation)
 				record = &agyTaskRecord{
 					task:          task,
+					finiteShell:   finiteShell,
 					lastSeenOrder: i,
 					oneShot:       oneShot,
 					condition:     condition,
@@ -434,6 +537,9 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 				}
 				if task.Kind == proto.BackgroundTaskKindAgent {
 					record.subagentID = agyFirstForeignUUID(details, conversation)
+				}
+				if byID == nil {
+					byID = make(map[string]*agyTaskRecord)
 				}
 				byID[id] = record
 				ordered = append(ordered, record)
@@ -474,6 +580,9 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 			}
 			var best *agyReconcileEvent
 			for _, ev := range restarts {
+				if record.task.Kind == proto.BackgroundTaskKindAgent && !ev.stopsSubagents {
+					continue
+				}
 				if agyEventAfterTask(ev, lastSeen, lastSeenOrder) {
 					best = pickEarliest(best, ev, proto.BackgroundTaskStatusKilled)
 				}
@@ -545,10 +654,18 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 		}
 		if record.task.EndedAt != nil {
 			result.ended = append(result.ended, record.task)
+			markOver(string(record.task.ID))
 		} else if len(result.running) < maxRuntimeBackground {
 			result.running = append(result.running, record.task)
+			if record.finiteShell {
+				if result.finiteShells == nil {
+					result.finiteShells = make(map[proto.BackgroundTaskID]procKind)
+				}
+				result.finiteShells[record.task.ID] = processKind(record.task.Command)
+			}
 		}
 	}
+	result.over, result.typed = over, typed
 	slices.SortStableFunc(result.ended, func(a, b proto.BackgroundTask) int { return a.EndedAt.Compare(*b.EndedAt) })
 	if extra := len(result.ended) - agyBackgroundEndedLimit; extra > 0 {
 		result.ended = slices.Clone(result.ended[extra:])
@@ -573,26 +690,31 @@ func agySystemMessageBody(content string) string {
 	return strings.TrimSpace(trimmed)
 }
 
-// agyServerRestartTime recognizes the global stop notice Antigravity writes when its server restarts.
-func agyServerRestartTime(content string, message []string, createdAt time.Time) (time.Time, bool) {
+// agyServerRestartTime recognizes the global stop notice Antigravity writes when its server restarts,
+// and reports whether the notice stopped subagents too ("subagents and background tasks") or only
+// background tasks while interrupted subagents resume automatically.
+func agyServerRestartTime(content string, message []string, createdAt time.Time) (time.Time, bool, bool) {
 	if message != nil {
 		if message[2] != "system" {
-			return time.Time{}, false
+			return time.Time{}, false, false
 		}
 		body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(message[3]), "</SYSTEM_MESSAGE>"))
-		if !agyServerRestart.MatchString(body) {
-			return time.Time{}, false
+		match := agyServerRestart.FindStringSubmatch(body)
+		if match == nil {
+			return time.Time{}, false, false
 		}
+		stopsSubagents := match[1] != ""
 		if !createdAt.IsZero() {
-			return createdAt, true
+			return createdAt, stopsSubagents, true
 		}
 		ts, _ := time.Parse(time.RFC3339Nano, message[1])
-		return ts, true
+		return ts, stopsSubagents, true
 	}
-	if !agyServerRestart.MatchString(agySystemMessageBody(content)) {
-		return time.Time{}, false
+	match := agyServerRestart.FindStringSubmatch(agySystemMessageBody(content))
+	if match == nil {
+		return time.Time{}, false, false
 	}
-	return createdAt, true
+	return createdAt, match[1] != "", true
 }
 
 func agyValidToolResult(step *agyStep, slot agyBackgroundCall, calledAt, at time.Time) bool {
@@ -800,20 +922,29 @@ func agyScheduleConfig(description string, call *agyToolCall, conversation strin
 	return false, "", 0, maxIterations
 }
 
-func setAgyTaskKind(task *proto.BackgroundTask, tool string, raw json.RawMessage) {
+// setAgyTaskKind reports whether this is a finite shell with a verified tool call.
+func setAgyTaskKind(task *proto.BackgroundTask, tool string, raw json.RawMessage) bool {
 	switch tool {
-	case "schedule":
-		task.Kind = proto.BackgroundTaskKindMonitor
+	case "schedule", "run_command":
+		if tool == "schedule" {
+			task.Kind = proto.BackgroundTaskKindMonitor
+		}
+		var args map[string]json.RawMessage
+		if json.Unmarshal(raw, &args) != nil {
+			return false
+		}
+		daemon := args["IsDaemon"]
+		task.Daemon = strings.EqualFold(strings.TrimSpace(firstNonEmpty(agyToolString(daemon), string(daemon))), "true")
+		if tool == "run_command" {
+			task.Command = firstNonEmpty(agyToolString(args["CommandLine"]), agyToolString(args["command"]))
+			return task.Command != "" && !task.Daemon
+		}
 	case "run_workflow":
 		task.Kind = proto.BackgroundTaskKindWorkflow
 	case "invoke_subagent":
 		task.Kind = proto.BackgroundTaskKindAgent
-	case "run_command":
-		var args map[string]json.RawMessage
-		if json.Unmarshal(raw, &args) == nil {
-			task.Command = firstNonEmpty(agyToolString(args["CommandLine"]), agyToolString(args["command"]))
-		}
 	}
+	return false
 }
 
 // The export can name only this task's log inside its conversation directory.
@@ -842,15 +973,21 @@ type agyRowExtras struct {
 	background map[string][]proto.BackgroundTask
 	// native: the rows whose conversation Persona neither started nor continued (agy_native, agyexited.go).
 	native map[string]bool
+	// acpActive says whether the companion itself has this native conversation loaded or is running a turn.
+	// An absent entry means the companion did not report its own activity.
+	acpActive map[string]bool
+	acpPIDs   map[string]int // ACP child PID, verified against the local companion before sampling CPU.
 }
 
-// agyRowExtrasFrom reads both of a runtime.sessions push in one pass.
+// agyRowExtrasFrom reads the companion-specific fields of a runtime.sessions push.
 func agyRowExtrasFrom(params json.RawMessage) agyRowExtras {
 	var push struct {
 		Sessions []struct {
-			ID     string                 `json:"session_id"`
-			Tasks  []proto.BackgroundTask `json:"agy_pane_background"`
-			Native bool                   `json:"agy_native"`
+			ID        string                 `json:"session_id"`
+			Tasks     []proto.BackgroundTask `json:"agy_pane_background"`
+			Native    bool                   `json:"agy_native"`
+			ACPActive *bool                  `json:"agy_acp_active"`
+			ACPPID    int                    `json:"agy_acp_pid"`
 		} `json:"sessions"`
 	}
 	if json.Unmarshal(params, &push) != nil {
@@ -867,11 +1004,23 @@ func agyRowExtrasFrom(params json.RawMessage) agyRowExtras {
 			}
 			x.background[row.ID] = runtimeBackground(row.Tasks, maxRuntimeBackground, true)
 		}
+		if row.ACPPID > 0 {
+			if x.acpPIDs == nil {
+				x.acpPIDs = make(map[string]int)
+			}
+			x.acpPIDs[row.ID] = row.ACPPID
+		}
 		if row.Native {
 			if x.native == nil {
 				x.native = make(map[string]bool)
 			}
 			x.native[row.ID] = true
+			if row.ACPActive != nil {
+				if x.acpActive == nil {
+					x.acpActive = make(map[string]bool)
+				}
+				x.acpActive[row.ID] = *row.ACPActive
+			}
 		}
 	}
 	return x
@@ -895,34 +1044,16 @@ func (b *runtimeRegistry) agyPaneRuntimeRow(id string) (proto.Session, agyPrevie
 	return row, h.agyPreviews[id], ok
 }
 
-// Runtime task metadata cannot grant access to node-local files. Join the log
-// paths independently confirmed by the local conversation's transcript.
-func (n *Node) agyRuntimeTaskLogs(s *proto.Session, conversation string) {
+// Runtime metadata cannot grant access to node-local files. Use the local transcript
+// for log paths and identify daemons before judging the remaining commands.
+func (n *Node) agyRuntimeTaskLogs(s *proto.Session, conversation string, pass *codexListPass) {
 	if len(s.Background) == 0 && len(s.BackgroundEnded()) == 0 {
 		return
 	}
-	meta, ok := n.agyTranscriptMeta(conversation)
+	meta, ok := n.agyTranscriptMetaForList(conversation, pass)
 	if !ok {
 		return
 	}
-	logs := make(map[proto.BackgroundTaskID]string)
-	for _, tasks := range [][]proto.BackgroundTask{meta.background.running, meta.background.ended} {
-		for _, task := range tasks {
-			if task.OutputFile != "" {
-				logs[task.ID] = task.OutputFile
-			}
-		}
-	}
-	if len(logs) == 0 {
-		return
-	}
-	attach := func(tasks []proto.BackgroundTask) []proto.BackgroundTask {
-		tasks = slices.Clone(tasks)
-		for i := range tasks {
-			tasks[i].OutputFile = logs[tasks[i].ID]
-		}
-		return tasks
-	}
-	s.Background = attach(s.Background)
-	s.SetBackgroundEnded(attach(s.BackgroundEnded()))
+	nodekit.AttachBackgroundMetadata(s, meta.background.running, meta.background.ended)
+	n.setAgyBackgroundWait(s, conversation, meta.background, time.Now())
 }

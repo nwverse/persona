@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, StrictMode, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ManagerList } from "../lib/managers";
 import type { Route } from "../lib/router";
 import type { Session } from "../lib/types";
@@ -134,6 +134,18 @@ function hub({ several = false, pinned = false, mainItems, roster }: {
     Socket.latest.onopen?.();
   });
 }
+
+// Cold-transform the i18n/store/gate/Sidebar/App graph outside the 5s per-test and 10s per-hook budgets; the original cold cost sat in beforeEach (docs/lessons/testing.md). Each test still resets modules and re-imports.
+beforeAll(async () => {
+  await Promise.all([
+    import("../i18n"),
+    import("../lib/store"),
+    import("../lib/first-screen-gate"),
+    import("../lib/agents-display"),
+    import("./Sidebar"),
+    import("../App"),
+  ]);
+}, 60_000);
 
 beforeEach(async () => {
   vi.resetModules();
@@ -354,9 +366,9 @@ describe("the complete catalog on the main first screen", () => {
       return <TodoRequestGraph todos={[]} lookup={() => undefined} machines={[]} onOpenTodo={noop} />;
     }],
     ["to-do handover", async () => {
-      const { HandoverDialog } = await import("../features/todos/dialogs/HandoverDialog");
+      const { HandoverDialog } = await import("../features/tasks/HandoverDialog");
       const at = "2026-01-01T00:00:00Z";
-      return <HandoverDialog open todo={{ id: "demo", title: "Example", created_at: at, updated_at: at }} machines={[]} initialMachine="" onClose={noop} />;
+      return <HandoverDialog open todo={{ id: "demo", title: "Example", created_at: at, updated_at: at }} machines={[]} onClose={noop} />;
     }],
     ["recording handoff", async () => {
       const { useRecordingHandoff } = await import("../modules/recording/RecordingHandoff");

@@ -2,7 +2,7 @@
 // (#19908 P4-14d / P4-16b / P4-19b).
 // Reversible rollout (`docs/design/PRINCIPLES.md`, "Reversible rollout for existing UI interaction changes"):
 // the entire `task-workspace` module is already gated behind the off-by-default Assistant Labs switch
-// (`tasks_kernel` / `module.task-workspace`; see `module.ts` and `views/settings/TasksKernelModules.tsx`),
+// (`tasks_kernel` / `module.task-workspace`; see `module.ts` and the Task Workspace integration detail),
 // so default primary screens stay 100% pixel-identical when Labs is off (`npm run build:core-only` verifies
 // zero module chunks or strings load). Inside the opted-in module, `"auto"` nesting mode is paired with an
 // immediate, persisted one-click toolbar switch (`persona.taskWorkspace.kanbanNestingMode`: `"auto"` <->
@@ -16,11 +16,13 @@
 // umbrella into a compact clickable header bar (with a quick menu for View details and Move to direction,
 // preserving full subtree move semantics) and flattens its direct active subtasks into standalone cards
 // (keeping deeper grandchildren converged inside their parent card). Never shown in single-direction mode.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createTask, getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createTask, getCachedTaskDetail, type TaskCreateRetry, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { composing } from "../../lib/send-history";
+import { useStore } from "../../lib/store";
+import type { RolePipelineSummary } from "../../lib/task-core-wire";
 import {
   parseTodoBoardSectionKey,
   type TodoBoardProjection,
@@ -41,6 +43,8 @@ import {
   UNCATEGORIZED_DIRECTION_KEY,
   type WorkspaceSidebarTask,
 } from "./workspace-tree";
+
+const RolePipelineMiniRail = lazy(() => import("../../views/assistant/RolePipelineMiniRail"));
 
 const DRAG_MIME = "application/x-persona-task-id";
 const MAX_INLINE_SUBTASKS = 3;
@@ -97,6 +101,8 @@ export interface DirectionKanbanCardModel {
   repoLabel?: string;
   /** Real direction ID (`""` for Uncategorized). */
   directionId: string;
+  /** The task's already-projected collaboration-role summary; absent while the Labs switch is off. */
+  rolePipeline?: RolePipelineSummary;
 }
 
 export interface DirectionKanbanColumnModel {
@@ -452,6 +458,7 @@ export function buildDirectionKanbanColumns({
         waitReason: sidebarTask?.waitReason || summary?.wait?.reason?.trim() || hydrated?.waitReason?.trim() || "",
         repoLabel: sidebarTask?.repos?.[0]?.label,
         directionId: serverDirId,
+        rolePipeline: summary?.role_pipeline ?? cached?.role_pipeline,
       });
     }
   }
@@ -519,6 +526,7 @@ export function TaskWorkspaceDirectionKanban({
   const uncategorizedLabel = t("task-workspace.uncategorized_direction");
 
   const [optimisticMoves, setOptimisticMoves] = useState<Record<string, string>>({});
+  const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const [optimisticCreated, setOptimisticCreated] = useState<DirectionKanbanCardModel[]>([]);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverKey, setDragOverKey] = useState<string | null>(null);
@@ -545,6 +553,7 @@ export function TaskWorkspaceDirectionKanban({
   const draggingIdRef = useRef<string | null>(null);
   const lanesRef = useRef<HTMLDivElement>(null);
   const addInputRef = useRef<HTMLInputElement>(null);
+  const addRetry = useRef<TaskCreateRetry>({});
   const drawerPanelRef = useRef<HTMLElement>(null);
   const drawerCloseBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -815,7 +824,7 @@ export function TaskWorkspaceDirectionKanban({
     if (!title || addSubmitting || !canWrite) return;
     setAddSubmitting(true);
     try {
-      const reply = await createTask({ title }, manager);
+      const reply = await createTask({ title }, manager, undefined, addRetry.current);
       const createdId = reply.task.id;
       const createdMgr = reply.task.manager || manager;
 
@@ -1208,6 +1217,14 @@ export function TaskWorkspaceDirectionKanban({
                               >
                                 {card.waitReason}
                               </p>
+                            )}
+
+                            {rolesOn && card.rolePipeline && (
+                              <div className="mt-1 pl-3.5" onClick={(e) => e.stopPropagation()}>
+                                <Suspense fallback={null}>
+                                  <RolePipelineMiniRail todo={{ id: card.id, manager: card.manager, role_pipeline: card.rolePipeline }} />
+                                </Suspense>
+                              </div>
                             )}
 
                             <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 pl-3.5 text-submeta text-ink-3">

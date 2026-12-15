@@ -319,7 +319,7 @@ func TestGoldenAssistantSnapshotWork(t *testing.T) {
 	ft.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		return FeishuStatus{PublicURL: "http://hub.example.com:18660"}, nil
 	})
-	res := s.Context(context.Background(), ContextParams{SessionID: "side-session"})
+	res := s.Context(context.Background(), ContextParams{SessionID: "side-session", Cwd: "/code/demo"})
 	head := regexp.MustCompile(`^- 现在：\d{4}-\d\d-\d\d 周[日一二三四五六] \d\d:\d\d（([^）]+)）\n`)
 	m := head.FindStringSubmatch(res.Text)
 	if m == nil {
@@ -349,7 +349,7 @@ func TestSnapshotNeedsYouIsTheState(t *testing.T) {
 		Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 
 	needs, unread, awaiting, waiting, _, _, _ := s.snapshotAgents(context.Background(), ft.f.devices, "")
-	if live := s.fleetSnapshot().NeedsYou; len(needs) != live || live != 1 || needs[0].Session != "cccccccc" {
+	if live := s.fleetLive().FleetSnapshot().NeedsYou; len(needs) != live || live != 1 || needs[0].Session != "cccccccc" {
 		t.Fatalf("需要你: snapshot %+v, Live Activity %d; want the one asking", needs, live)
 	}
 	if len(unread) != 1 || unread[0].Session != "aaaaaaaa" || unread[0].Line != "你说先不管" {
@@ -387,7 +387,7 @@ func TestSnapshotLeavesMutedAgentsOut(t *testing.T) {
 	}
 
 	needs, unread, _, _, _, muted, working := s.snapshotAgents(context.Background(), ft.f.devices, "")
-	live := s.fleetSnapshot()
+	live := s.fleetLive().FleetSnapshot()
 	if len(needs) != live.NeedsYou || live.NeedsYou != 1 || needs[0].Session != "aaaaaaaa" {
 		t.Fatalf("需要你: snapshot %+v, Live Activity %d; want only the agent not muted", needs, live.NeedsYou)
 	}

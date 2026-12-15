@@ -8,19 +8,111 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/behaviorevents"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+const (
+	// cardDecisionDefaultTTL bounds interactive question-card decisions unless superseded earlier.
+	cardDecisionDefaultTTL  = 14 * 24 * time.Hour
+	entryTagTodoPrefix      = "todo:"
+	entryTagDirectionPrefix = "direction:"
+)
+
+func interactionTodoID(ix proto.Interaction) string {
+	if id := strings.TrimSpace(string(ix.TodoID)); id != "" {
+		return id
+	}
+	if len(ix.ToolInput) > 0 {
+		var raw struct {
+			TodoID string `json:"todo_id"`
+		}
+		if json.Unmarshal(ix.ToolInput, &raw) == nil {
+			if id := strings.TrimSpace(raw.TodoID); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Service) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interaction) (projects []string, tags []string, expiresAt time.Time) {
+	addProject := func(slug string) {
+		slug = strings.TrimSpace(slug)
+		if slug != "" && !slices.Contains(projects, slug) {
+			projects = append(projects, slug)
+		}
+	}
+	addTag := func(tag string) {
+		tag = strings.TrimSpace(tag)
+		if tag != "" && !slices.Contains(tags, tag) {
+			tags = append(tags, tag)
+		}
+	}
+
+	todoID := interactionTodoID(ix)
+	if todoID == "" && ix.MachineID != "" && ix.SessionID != "" {
+		s.todos.mu.RLock()
+		todoID = strings.TrimSpace(s.todos.activeBySession[[2]string{ix.MachineID, ix.SessionID}])
+		s.todos.mu.RUnlock()
+	}
+	if todoID != "" {
+		addTag(entryTagTodoPrefix + todoID)
+		if s.todoDB() != nil {
+			_ = s.ensureTodosLoaded(ctx)
+		}
+		if todo, ok := s.todoNow(todoID); ok {
+			addProject(todo.Project)
+			sup := ""
+			if todo.Supervision != nil {
+				sup = strings.TrimSpace(todo.Supervision.Supervisor)
+			}
+			if sup != "" && s.supervisionRoleOf(ctx, sup).IsLeader() {
+				addTag(entryTagDirectionPrefix + sup)
+				if len(projects) == 0 {
+					slug, _ := s.leaderBoundProject(ctx, sup)
+					addProject(slug)
+				}
+			} else if d := strings.TrimSpace(todo.DirectionID); d != "" {
+				addTag(entryTagDirectionPrefix + d)
+			}
+		}
+	}
+	if s.supervisionRoleOf(ctx, ix.SessionID).IsLeader() {
+		addTag(entryTagDirectionPrefix + ix.SessionID)
+		if len(projects) == 0 {
+			slug, _ := s.leaderBoundProject(ctx, ix.SessionID)
+			addProject(slug)
+		}
+	}
+	// Derive TTL deterministically from card timestamps so idempotent replays produce identical immutable content.
+	baseAt := ix.CreatedAt
+	if baseAt.IsZero() {
+		baseAt = ix.ExpiresAt
+	}
+	if !baseAt.IsZero() {
+		expiresAt = baseAt.UTC().Truncate(time.Microsecond).Add(cardDecisionDefaultTTL)
+	}
+	return projects, tags, expiresAt
+}
+
 // These are trusted card resolutions. Model-supplied quotes enter as inferred
-// until H1b verifies them against their source messages.
+// until the source messages verify them.
 func (s *Service) ledgerCardDecisions(ctx context.Context, ix proto.Interaction, r proto.Resolution, status string) error {
-	st := s.entriesDB()
-	if st == nil || status != "resolved" || ix.Kind != proto.IxQuestion || ix.Secret || len(ix.Fields) > 0 || r.Dismiss || r.Cancel || r.AnsweredBy != "" {
+	st := s.entries().DB()
+	if st == nil || ix.Kind != proto.IxQuestion || ix.Secret || len(ix.Fields) > 0 || r.Dismiss || r.Cancel || (status != "resolved" && !(status == "expired" && r.AnsweredBy == proto.AnsweredByDefault)) {
 		return nil
 	}
 	if s.isGuest(ctx, ix.MachineID, ix.SessionID) {
+		return nil
+	}
+	if ix.ID != "" && len(r.Answers) > 0 {
+		behaviorevents.New(func() any { return s.store() }, s.logf).RecordAskBehavior(ctx, ix, r.AnsweredBy)
+	}
+	if r.AnsweredBy != "" || status != "resolved" {
 		return nil
 	}
 	for _, q := range ix.Questions {
@@ -47,8 +139,10 @@ func (s *Service) ledgerCardDecisions(ctx context.Context, ix proto.Interaction,
 				}
 			}
 		}
+		projects, tags, expiresAt := s.cardDecisionScopeAndMeta(ctx, ix)
 		e := proto.AssistantEntry{ID: proto.AssistantEntryID(entrySourceID("card", ix.MachineID, ix.ID, q.Question)), Type: "decision", Text: q.Question + ": " + answer, Quote: answer,
-			OriginSpace: s.entriesSourceSpace(ctx, ix.MachineID, ix.SessionID), Source: proto.AssistantEntrySource{Machine: ix.MachineID, Session: ix.SessionID, Card: proto.AssistantEntryCardID(ix.ID)}, Scope: proto.AssistantEntryScope{Executor: "system", Machine: []string{ix.MachineID}, Personal: true},
+			OriginSpace: s.entriesSourceSpace(ctx, ix.MachineID, ix.SessionID), Source: proto.AssistantEntrySource{Machine: ix.MachineID, Session: ix.SessionID, Card: proto.AssistantEntryCardID(ix.ID)}, Scope: proto.AssistantEntryScope{Executor: "system", Machine: []string{ix.MachineID}, Project: projects, Personal: true},
+			ExpiresAt: expiresAt, Tag: tags,
 			Trust: "user_verbatim", By: "user", Status: "active", Decision: &proto.AssistantEntryDecision{Options: options, Selected: selected, Rejected: rejected, Reason: r.Reason, Reversible: ix.Reversible}}
 		if _, err := st.AppendAssistantEntry(ctx, e); err != nil {
 			return err
@@ -77,7 +171,7 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 		}
 		p.Type = "decision"
 		personal := machine != "" && machine == s.settings(ctx).MachineID
-		out, err := s.listEntries(ctx, p, personal)
+		out, err := s.entries().List(ctx, p, personal)
 		if err != nil {
 			return "", err
 		}
@@ -97,8 +191,15 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 			if p.By != "" || p.Trust != "" || (p.Status != "" && p.Status != "active") {
 				memoryOmitted = "ledger_filters"
 			} else {
-				projectSlug, projectName := s.resolveRecallProject(ctx, session, p.Project)
+				projectSlug, projectName := s.resolveRecallProject(ctx, machine, session, p.Project, p.Tag)
 				memory = s.recallExtensionMemoryFor(ctx, session, p.Tag, projectSlug, projectName)
+			}
+			if len(memory) > 0 {
+				delivered := make([]proto.AssistantEntry, 0, len(memory))
+				for _, m := range memory {
+					delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(m.ID), MemoryExtension: m.Extension})
+				}
+				s.journalMemory(ctx, session, "", "recall", delivered)
 			}
 		}
 		b, err := json.Marshal(struct {
@@ -134,7 +235,7 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 		}
 		quotes = append(quotes, q)
 	}
-	st := s.entriesDB()
+	st := s.entries().DB()
 	if st == nil {
 		return "", errors.New("entries require the manager database")
 	}

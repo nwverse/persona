@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -169,8 +171,12 @@ func (s *Service) deletedConversation(ctx context.Context, machine, id string) (
 	return deletedConversation{}, false, nil
 }
 
+func (s *Service) conversationDeletedError(ctx context.Context) error {
+	return &rpc.Error{Code: "conversation_deleted", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.deleted")}
+}
+
 func (s *Service) conversationAvailable(ctx context.Context, machine, id string) error {
-	if err := webbundlereview.CheckSessions(id); err != nil || id == "" {
+	if err := checkReservedWebBundleSessions(id); err != nil || id == "" {
 		return err
 	}
 	_, deleted, err := s.deletedConversation(ctx, machine, id)
@@ -178,7 +184,7 @@ func (s *Service) conversationAvailable(ctx context.Context, machine, id string)
 		return err
 	}
 	if deleted {
-		return &rpc.Error{Code: "conversation_deleted", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.deleted")}
+		return s.conversationDeletedError(ctx)
 	}
 	return nil
 }
@@ -316,9 +322,9 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 	if cfg.Main == id || s.isBackground(ctx, id) {
 		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.protected")}
 	}
-	if slices.Contains(cfg.Leaders, id) {
-		// A current direction's lead conversation (#11392): unpinning it (…/end) ends the direction, after which it
-		// deletes as any other conversation.
+	if seat, _ := s.activeSupervisor(ctx, id); seat.IsDirection() || s.isLeader(ctx, id) {
+		// A lead chat is protected until its direction ends (#11392).
+		// Unpinning only changes where the chat appears.
 		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.lead_protected")}
 	}
 	c, found := s.session(ctx, machine, id)
@@ -359,6 +365,40 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 	}
 	s.directionTreeSoon()
 	return s.finishDeletedConversation(ctx, machine, id)
+}
+
+// finishDeletedConversation is what a deletion takes along once its tombstone is committed: the conversation's chat
+// search index entries, the owner's queued lines, its tags and direction filing. A retry finishes it too.
+func (s *Service) finishDeletedConversation(ctx context.Context, machine, id string) error {
+	if err := s.supervisors(ctx).EndSpaceConversation(ctx, id, "deleted"); err != nil {
+		return err
+	}
+	if pins := slices.Clone(s.settings(ctx).PinnedConversations); convpins.DropPin(&pins, id) { // no pin: profile and cache stay as they are
+		if _, err := s.editPin(ctx, convpins.Cleanup(id)); errors.Is(err, settings.ErrProfileConflict) {
+			return &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "extension-status.settings_moved")}
+		} else if err != nil {
+			return err
+		}
+	}
+	s.invalidateSpaceCatalog()
+	s.clearConversationOriginDevice(id)
+	s.logicalChanged()
+	s.historyWake()
+	if err := errors.Join(s.searchIndex().Drop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id)); err != nil {
+		return err
+	}
+	// A deleted conversation takes its user-defined tags and direction filing with it; a missing record is fine.
+	if err := s.tagEditor().Drop(ctx, id); errors.Is(err, convtags.ErrGroupsChanged) {
+		return &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.tags_changed")}
+	} else if err != nil {
+		return err
+	}
+	if err := s.dropDirectionSession(ctx, machine, id); err != nil {
+		return err
+	}
+	s.sessionsChanged(machine)
+	s.publish(ctx)
+	return nil
 }
 
 // A pin racing with deletion must either protect this chat or see its tombstone.
@@ -547,7 +587,10 @@ func conversationWrite(method string) bool {
 // the old transcript it would copy, and neither may bypass a tombstone.
 func (s *Service) conversationParamsAvailable(ctx context.Context, machine string, params any) error {
 	ids := assistantwire.ConversationParamIDs(params)
-	if err := webbundlereview.CheckSessions(ids[:]...); err != nil {
+	if ids == [3]string{} {
+		return nil
+	}
+	if err := checkReservedWebBundleSessions(ids[:]...); err != nil {
 		return err
 	}
 	var err error

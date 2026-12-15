@@ -30,7 +30,7 @@ const captured = vi.hoisted(() => ({
   onSend: undefined as ((out: Outgoing) => Promise<boolean>) | undefined,
   session: { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle" } as Session | undefined,
   assistant: undefined as AssistantInfo | undefined,
-  composer: undefined as { placeholder?: string; disabled?: boolean; blocked?: { label: string }; onSendNow?: () => Promise<void>; top?: React.ReactNode } | undefined,
+  composer: undefined as { placeholder?: string; disabled?: boolean; blocked?: { label: string }; onSendNow?: () => Promise<void>; top?: React.ReactNode; trailing?: React.ReactNode } | undefined,
   // set: the hub answers the exact-session lookup (useRuntimeSession) and the page is connected
   features: [] as string[],
   // set: the computers the page knows (an Agent's computer away, #10661)
@@ -88,8 +88,8 @@ vi.mock("../assistant/Tasks", () => ({
 
 // the wait for an ultracode change to go through (#3428): the test says when
 const ultra = vi.hoisted(() => ({ release: undefined as ((through: boolean) => void) | undefined }));
-vi.mock("../../lib/ultracode", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../../lib/ultracode")>(),
+vi.mock("../../lib/ultracode-reads", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/ultracode-reads")>(),
   ultracodeQueueDone: () => new Promise<boolean>((resolve) => (ultra.release = resolve)),
 }));
 
@@ -303,7 +303,7 @@ describe("the working chat's outgoing queue", () => {
   const sending = (row: Element) => row.querySelector('[role="status"]');
   const previews = (row: Element) => [...row.querySelectorAll("[data-queue-photo-thumb]")].map((img) => img.getAttribute("src"));
   const preview = (i: number) => `data:image/png;base64,${photos[i].data}`;
-  const bodies: { text: string; client_msg_id: string }[] = [];
+  const bodies: { text: string; client_msg_id: string; steer?: boolean }[] = [];
   const replies: ((r: Response) => void)[] = [];
   const editQueue = vi.fn<(keep: number[]) => Response | Promise<Response>>();
   let previousSession: Session | undefined;
@@ -436,6 +436,58 @@ describe("the working chat's outgoing queue", () => {
       expect(host.querySelector('[data-user-bubble]')?.textContent).toContain(text);
     }
     expect(bodies).toHaveLength(1);
+    expect(bodies[0].steer).toBe(true);
+  });
+
+  it("sends steer: true on busy Agent sessions when interject_background is enabled and never calls /interrupt", async () => {
+    captured.assistant = { machine_id: "hub", conversations: [], interject_background: true };
+    await open({ ...working, agent: "claude", capabilities: { send: true, queue_edit: true, queue_send_now: true } });
+    const sent = sendFromBox({ text: "Change course now", images: [] });
+    await flush();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].steer).toBe(true);
+    expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith("/interrupt"))).toBe(false);
+    await finish(0, sent, json({ ok: true }));
+    expect(rows()).toHaveLength(0);
+    expect(host.querySelector('[data-user-bubble]')?.textContent).toContain("Change course now");
+  });
+
+  it("applies single-message Cmd/Ctrl+Enter reverse overrides (Queue -> steer:true, Steer -> steer:false)", async () => {
+    captured.assistant = { machine_id: "hub", conversations: [], interject_background: false };
+    await open({ ...working, agent: "codex", space_kind: "codex_app", capabilities: { send: true, queue_send_now: true } });
+    const steerOnce = sendFromBox({ text: "Steer this once", images: [], followUpOverride: "immediate" });
+    await flush();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].steer).toBe(true);
+    expect(rows()).toHaveLength(0);
+    await finish(0, steerOnce, json({ ok: true }));
+
+    captured.assistant = { machine_id: "hub", conversations: [], interject_background: true };
+    await open({ ...working, agent: "codex", space_kind: "codex_app", capabilities: { send: true, queue_send_now: true } });
+    const queueOnce = sendFromBox({ text: "Queue this once", images: [], followUpOverride: "queue" });
+    await flush();
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1].steer).toBe(false);
+    expect(rows().map((row) => row.textContent)).toEqual([expect.stringContaining("Queue this once")]);
+    await finish(1, queueOnce, json({ ok: true, queued: true }));
+    expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith("/interrupt"))).toBe(false);
+  });
+
+  it.each<[string, Partial<Session>]>([
+    ["needs_you", { status: "blocked", state: "needs_you" }],
+    ["pending_interactions", { pending_interactions: 1 }],
+    ["pending_switch", { pending_switch: { launcher: "codex" } }],
+    ["bypass_pending", { bypass_pending: true }],
+    ["compaction", { compaction: { state: "running", started_at: "2026-11-13T01:00:01Z" } }],
+  ])("never sends steer: true while %s is active even with interject_background and override", async (_reason, patch) => {
+    captured.assistant = { machine_id: "hub", conversations: [], interject_background: true };
+    await open({ ...working, ...patch, capabilities: { send: true, queue_edit: true, queue_send_now: true } });
+    const sent = sendFromBox({ text: "Keep queued safely", images: [], followUpOverride: "immediate" });
+    await flush();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].steer).toBeUndefined();
+    expect(rows().map((row) => row.textContent)).toEqual([expect.stringContaining("Keep queued safely")]);
+    await finish(0, sent, json({ ok: true, queued: true }));
   });
 
   it("reveals a new send past the queue's fold and keeps it visible after confirmation", async () => {
@@ -768,6 +820,9 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
   let bodies: { client_msg_id: string; text: string }[];
   let answer!: (r: Response) => void;
   beforeEach(() => {
+    // signed in before sending: a token that first appears on return to the tab is a new credential, and a new
+    // credential empties the outbox (#32670)
+    localStorage.setItem("persona.token", "fixture-token");
     bodies = [];
     transcript.items = [];
     resetOutboxClaimsForTests();
@@ -1518,17 +1573,18 @@ describe("sending in order, and with no row yet", () => {
     }
   });
 
-  it("keeps a missing chat's own title and the still-readable notice while something of it is here", async () => {
+  it("keeps cached Assistant history readable without a model picker when the hub has no session", async () => {
     captured.session = undefined;
     captured.features = [SESSIONS_LOOKUP_FEATURE];
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(json(String(input).includes("/sessions?") ? { sessions: [], remove: [], has_more: false, revision: "r", total: 0 } : {}))));
     const previous = transcript.items;
     transcript.items = [{ id: "u1", seq: 1, role: "user", kind: "text", text: "cached line", ts: "2026-11-12T09:00:00Z" }];
     try {
-      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
       await flush();
       expect(host.querySelector("[data-chat-not-found]")).toBeNull();
       expect(host.textContent).toContain(t("runtime-session.missing"));
+      expect(captured.composer?.trailing).toBeNull();
     } finally {
       transcript.items = previous;
       captured.features = [];

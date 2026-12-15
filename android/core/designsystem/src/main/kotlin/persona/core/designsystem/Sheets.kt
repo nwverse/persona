@@ -10,14 +10,20 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
@@ -82,6 +88,7 @@ fun JSheet(
     showDragHandle: Boolean = true,
     /** False disables downward drag dismissal while keeping button, scrim and system Back dismissal intact. */
     sheetGesturesEnabled: Boolean = true,
+    toastModifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = PersonaTheme.palette
@@ -122,6 +129,14 @@ fun JSheet(
     val shortcutHelpOwner = androidx.compose.runtime.remember { Any() }
     val settle = androidx.compose.runtime.remember { SheetSettle() }
     val densities = currentTextDensities()
+    val toastHosts = LocalSheetToastHosts.current
+    val toast = if (toastHosts != null) rememberToastState() else null
+    if (toastHosts != null && toast != null) {
+        DisposableEffect(toastHosts, toast) {
+            toastHosts.attach(toast)
+            onDispose { toastHosts.detach(toast) }
+        }
+    }
     ModalBottomSheet(
         onDismissRequest = { if (canDismiss) onDismiss() }, modifier = modifier,
         sheetState = sheetState,
@@ -139,24 +154,37 @@ fun JSheet(
             LocalSplitDetail provides null,
             LocalHardwareShortcutHelpOwner provides shortcutHelpOwner,
         ) {
-        Column(Modifier.fillMaxWidth().hardwareShortcutDismiss({
-            if (canDismiss) onDismiss() else blocked?.invoke()
-        }, shortcutHelpOwner).dismissKeyboardOnBlankTap(onClearFocus)
-            // Content that grows once the sheet is open ("Session info" after it loads) would stay where the opening left the
-            // sheet, its rest below the screen and out of reach: settle the sheet again at its new height. Only growth past
-            // the tallest height so far counts (SheetSettle): the keyboard and the sheet's own offset resize the content on
-            // every animation frame, and re-expanding on each of them would fight the keyboard under a focused field.
-            .onSizeChanged {
-                if (settle.grew(it.height) && skipPartiallyExpanded && sheetState.targetValue == SheetValue.Expanded) {
-                    scope.launch { sheetState.expand() }
+        var titleHeight by remember { mutableIntStateOf(0) }
+        val titleGap = 12.dp.dense
+        Box(Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().hardwareShortcutDismiss({
+                if (canDismiss) onDismiss() else blocked?.invoke()
+            }, shortcutHelpOwner).dismissKeyboardOnBlankTap(onClearFocus)
+                // Content that grows once the sheet is open ("Session info" after it loads) would stay where the opening left the
+                // sheet, its rest below the screen and out of reach: settle the sheet again at its new height. Only growth past
+                // the tallest height so far counts (SheetSettle): the keyboard and the sheet's own offset resize the content on
+                // every animation frame, and re-expanding on each of them would fight the keyboard under a focused field.
+                .onSizeChanged {
+                    if (settle.grew(it.height) && skipPartiallyExpanded && sheetState.targetValue == SheetValue.Expanded) {
+                        scope.launch { sheetState.expand() }
+                    }
+                }
+                .then(if (scrollable) Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier).padding(horizontal = contentPadding ?: pagePadding).padding(bottom = bottomPadding ?: 16.dp.dense)) {
+                title?.let {
+                    Text(
+                        it, modifier = Modifier.onSizeChanged { size -> titleHeight = size.height },
+                        style = PersonaTheme.type.title, color = palette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(titleGap))
+                }
+                content()
+            }
+            if (toast != null) {
+                val titleClearance = if (title != null) with(LocalDensity.current) { titleHeight.toDp() } + titleGap else Tokens.Space.flush
+                Box(Modifier.matchParentSize().padding(top = titleClearance)) {
+                    JToastHost(toast, Modifier.align(Alignment.TopCenter).then(toastModifier))
                 }
             }
-            .then(if (scrollable) Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier).padding(horizontal = contentPadding ?: pagePadding).padding(bottom = bottomPadding ?: 16.dp.dense)) {
-            title?.let {
-                Text(it, style = PersonaTheme.type.title, color = palette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(12.dp.dense))
-            }
-            content()
         }
         }
         }
@@ -191,6 +219,8 @@ internal class SheetSettle {
 fun JActionSheet(
     actions: List<JAction>, onDismiss: () -> Unit, title: String? = null, note: String? = null,
     preview: String? = null, previewCaption: String? = null,
+    /** Keep the distinguishing part of a choice label visible at large text sizes. */
+    multilineActions: Boolean = false,
 ) {
     val palette = PersonaTheme.palette
     // When some actions have an icon, the others keep its place, so every label starts in one column.
@@ -212,8 +242,10 @@ fun JActionSheet(
                     modifier = Modifier.padding(start = Tokens.Space.s + if (iconColumn) Tokens.Size.iconS + Tokens.Space.l else Tokens.Space.flush,
                         end = Tokens.Space.s, top = MenuTokens.sectionPadding, bottom = MenuTokens.sectionPadding).semantics { heading() })
             }
+            val rowHeight = 52.dp.row.let { if (multilineActions) maxOf(it, Tokens.MinTouch.android) else it }
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 52.dp.row).clip(PersonaTheme.shapes.controlShape)
+                Modifier.fillMaxWidth().heightIn(min = rowHeight).clip(PersonaTheme.shapes.controlShape)
+                    .then(if (multilineActions) Modifier.semantics { selected = action.checked } else Modifier)
                     .clickable(enabled = action.enabled, role = Role.Button) { onDismiss(); action.onClick() }
                     .stableAlpha(if (action.enabled) 1f else 0.4f).padding(horizontal = 8.dp.dense),
                 verticalAlignment = Alignment.CenterVertically,
@@ -222,7 +254,11 @@ fun JActionSheet(
                 val icon = action.icon
                 if (icon != null) { JIcon(icon, null, size = 22.dp, tint = if (action.destructive) palette.danger.dot else palette.ink2); Spacer(Modifier.width(16.dp.dense)) }
                 else if (iconColumn) Spacer(Modifier.width(22.dp + 16.dp))
-                Text(action.label, style = PersonaTheme.type.body, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Text(
+                    action.label, style = PersonaTheme.type.body, color = color, modifier = Modifier.weight(1f),
+                    maxLines = if (multilineActions) Int.MAX_VALUE else 1,
+                    overflow = if (multilineActions) TextOverflow.Clip else TextOverflow.Ellipsis,
+                )
                 if (action.checked) JIcon(persona.core.designsystem.icons.PhIcons.Check, null, size = 18.dp, tint = palette.ink)
             }
         }

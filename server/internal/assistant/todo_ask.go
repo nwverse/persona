@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"context"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
@@ -17,7 +19,7 @@ import (
 // The ask a to-do waits on, on the to-do itself (#2056, docs/assistant/todos.md "Waiting for the owner"): the apps list
 // the to-dos, not the briefing, and a to-do whose conclusion needs the owner's decision is where they show the
 // recommendation and take it with one tap (POST /api/v1/todos/{id}/accept, todo_accept_route.go). It is the briefing's
-// `accept[]` row (modules/briefing/feed.go), read from the same book (awaitingAcceptance): a "Please verify" ask, or a supervised
+// `accept[]` row (briefingadapt/feed.go), read from the same book (awaitingAcceptance): a "Please verify" ask, or a supervised
 // task's conclusion (conclusion.go). A decision that recommends an option is also pushed with that option, and the
 // push's OK takes it the same way (pushDecision).
 
@@ -69,6 +71,7 @@ type listedTodo struct {
 	ActiveBlockers         []assistantwire.TodoActiveBlocker    `json:"active_blockers,omitempty"`
 	Ask                    *todoAsk                             `json:"ask,omitempty"`
 	DecisionReview         *decisionReview                      `json:"decision_review,omitempty"`
+	DecisionLater          *assistantwire.TodoDecisionLater     `json:"decision_later,omitempty"`
 	Orphaned               *TodoOrphan                          `json:"orphaned,omitempty"`
 	View                   *assistantwire.TodoSummary           `json:"view,omitempty"`
 	Wait                   *assistantwire.TodoWait              `json:"wait,omitempty"`
@@ -76,6 +79,7 @@ type listedTodo struct {
 	ItemType               string                               `json:"item_type,omitempty"`
 	ChildSummary           *assistantwire.TodoChildSummary      `json:"child_summary,omitempty"`
 	ParentTitle            string                               `json:"parent_title,omitempty"`
+	CoveredByTitle         string                               `json:"covered_by_title,omitempty"`
 	EffectiveDirectionID   string                               `json:"effective_direction_id,omitempty"`
 	EffectiveDirectionName string                               `json:"effective_direction_name,omitempty"`
 }
@@ -181,13 +185,13 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 					agents = task.Agents
 					for _, option := range w.ask.Options {
 						if target := decisionTerminal(task, option.Label, w.ask.AskedAt); target != nil {
-							a.ResumeTerminal, a.TerminalOption = decisionAskTerminal(*target), option.Label
+							a.ResumeTerminal, a.TerminalOption = boardview.DecisionTerminal(target.MachineID, target.SessionID), option.Label
 							break
 						}
 					}
 					if ref := w.ask.ResumeTerminal; a.ResumeTerminal == nil && ref != nil {
 						if ag, bound := findActiveLinkedAgent(task, ref.MachineID, ref.SessionID); bound && !ag.LinkedAt.After(w.ask.AskedAt) {
-							a.ResumeTerminal = decisionAskTerminal(*ref)
+							a.ResumeTerminal = boardview.DecisionTerminal(ref.MachineID, ref.SessionID)
 						}
 					}
 				}
@@ -201,6 +205,15 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 			}
 			if w.ask.VisualEvidence.HasAny() {
 				a.VisualEvidence = w.ask.VisualEvidence.ToTodoView()
+				if task, ok := s.todoNow(w.todo); a.VisualEvidence != nil && ok && !s.askPolicyBlocked(ctx, task, &w.ask) {
+					for i := range a.VisualEvidence.Screenshots {
+						shot := &a.VisualEvidence.Screenshots[i]
+						if shot.FileIndex > 0 {
+							shot.ImageURL = "/api/v1/todos/" + url.PathEscape(w.todo) + "/images/decision-" +
+								w.ask.AskedAt.UTC().Format(time.RFC3339Nano) + "-" + strconv.Itoa(shot.FileIndex-1)
+						}
+					}
+				}
 				if plain := formatVisualEvidencePlain(l, w.ask.VisualEvidence); plain != "" {
 					a.Question = strings.TrimPrefix(a.Question+"\n\n"+plain, "\n\n")
 				}
@@ -212,20 +225,20 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 				a.From, a.Stands, a.Outside = nil, w.ask.OutsideBackground, &assistantwire.TodoDecisionOutside{Kind: outsideKind(&w.ask), Name: w.ask.OutsideSource}
 			}
 			if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
-				a.Suggestion = decisionAskSuggestion(*suggestion)
+				a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 			}
 			switch {
-			case !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents):
+			case !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents) && !answerBlocked(&w.ask):
 				a.Deadline, a.Default = w.ask.Deadline, defaultTaken
 			case w.ask.WhyOwner != "" || !w.ask.Deadline.IsZero():
-				// Never taken: it cannot be undone, others will see it, the owner asked for the background first, or its
-				// default did not reach the agent.
+				// Never taken: it cannot be undone, others will see it, the owner asked for the background first, its
+				// default did not reach the agent, or its answer is recorded (blocked: no default and no deadline, #25490).
 				a.Default = defaultNever
 				// Kept once handled at or after it (the reminder, a default that failed there): the decision still waits and
 				// its row says by how long (#18758). One handled before it (the owner answered, asked for the background) has
 				// nothing more to happen at it and stays unlisted. By the record, not the clock, so the list stays the same
 				// bytes while nothing changes.
-				if d := w.ask.Deadline; !d.IsZero() && (w.ask.DueAt.IsZero() || !w.ask.DueAt.Before(d)) {
+				if d := w.ask.Deadline; !d.IsZero() && !answerBlocked(&w.ask) && (w.ask.DueAt.IsZero() || !w.ask.DueAt.Before(d)) {
 					a.Deadline = d
 				}
 			}

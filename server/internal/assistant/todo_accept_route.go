@@ -38,7 +38,7 @@ func (s *Service) todoAcceptRoute() {
 		}
 		ctx := withOwnerDecisionAnswer(r.Context())
 		if ownerFindingDropRequest(r) {
-			ctx = withOwnerFindingDrop(ctx)
+			ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
 		}
 		if strings.TrimSpace(r.Header.Get(ExtensionHeader)) != "" {
 			ctx = withoutCompositeOneShot(ctx)
@@ -129,6 +129,14 @@ func (s *Service) todoAcceptRoute() {
 			writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_accept_round_changed", i18n.Err("assistant-reports.accept_round_changed"))
 			return
 		}
+		if errors.Is(err, errAcceptDeliveryHost) {
+			writeTypedNothing(w, http.StatusUnprocessableEntity, "accept_not_taken", err)
+			return
+		}
+		if errors.Is(err, errAcceptDeliveryQuery) {
+			writeTypedNothing(w, http.StatusServiceUnavailable, "accept_not_taken", err)
+			return
+		}
 		if errors.Is(err, errAcceptStore) { // nothing accepted: the button works again once the store answers
 			s.logf("task %s: acceptance store failure: %v", r.PathValue("id"), err)
 			writeTypedNothing(w, http.StatusServiceUnavailable, "todo_accept_store_unavailable", i18n.Err("assistant-reports.accept_store_unavailable"))
@@ -174,7 +182,7 @@ func (s *Service) todoAcceptRoute() {
 			return
 		}
 		s.recordSecondOpinionDecisionOutcome(ctx, r.PathValue("id"), secondopinionadapt.ClassifyDecisionAcceptAction(in.Option, in.Response, preRec, in.Answers != nil), preHash)
-		reply := acceptRouteReply{OK: true}
+		reply := acceptRouteReply{OK: true, StillRunning: result.stillRunning.stillRunning()}
 		if result.delivery == "blocked" && result.undelivered != nil {
 			body := apierr.CallStatusBody(w, http.StatusLocked, result.undelivered)
 			body["recorded"], body["delivered"] = true, "none" // nothing typed; the answer kept (#25289)
@@ -183,7 +191,11 @@ func (s *Service) todoAcceptRoute() {
 		}
 		if result.delivery == "pending" {
 			reply.Delivered = "pending"
-			apierr.WriteBody(w, http.StatusAccepted, map[string]any{"ok": true, "delivered": "pending"})
+			body := map[string]any{"ok": true, "delivered": "pending"}
+			if reply.StillRunning != nil {
+				body["still_running"] = reply.StillRunning
+			}
+			apierr.WriteBody(w, http.StatusAccepted, body)
 			return
 		}
 		if result.undelivered != nil {
@@ -248,9 +260,10 @@ func decisionNotDeliveredReason(err error, l i18n.Lang) string {
 // acceptRouteReply is the accept route's answer to a decision taken. Delivered "none": it was recorded and handed to the
 // task's supervisor because no Agent could take it now, Reason saying why.
 type acceptRouteReply struct {
-	OK        bool   `json:"ok"`
-	Delivered string `json:"delivered,omitempty"` // pending: recorded, Agent delivery not confirmed
-	Reason    string `json:"reason,omitempty"`
+	OK           bool                            `json:"ok"`
+	Delivered    string                          `json:"delivered,omitempty"` // pending: recorded, Agent delivery not confirmed
+	Reason       string                          `json:"reason,omitempty"`
+	StillRunning *assistantwire.TodoStillRunning `json:"still_running,omitempty"` // what its Agent still runs (#25811)
 }
 
 const timeKeyLayout = time.RFC3339Nano

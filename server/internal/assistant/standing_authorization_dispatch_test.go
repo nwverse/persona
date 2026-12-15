@@ -110,7 +110,7 @@ func TestStandingAuthorizationTaskPlanReadsAtStart(t *testing.T) {
 			s, f := newQuietServiceOn(t, database)
 			t.Cleanup(func() { settleService(t, s) })
 			task := PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and test the change.", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions"}
-			if _, err := s.toolTaskPlan(t.Context(), "conv1", readonlyTaskArgs(t, task)); err != nil {
+			if _, err := s.toolTaskPlan(outsideDataTurn(t.Context()), "conv1", readonlyTaskArgs(t, task)); err != nil {
 				t.Fatal(err)
 			}
 			plans, err := s.conversationPlans(t.Context(), "conv1")
@@ -154,7 +154,7 @@ func TestStandingAuthorizationAgentSendTaskDispatch(t *testing.T) {
 	}
 }
 
-type dispatchAuthorizationReadFailure struct{ *db.DB }
+type dispatchAuthorizationReadFailure struct{ DB *db.DB }
 
 func (st dispatchAuthorizationReadFailure) Setting(ctx context.Context, key string, out any) (bool, error) {
 	if key == standingAuthorizationsKey {
@@ -165,7 +165,7 @@ func (st dispatchAuthorizationReadFailure) Setting(ctx context.Context, key stri
 
 func TestStandingAuthorizationReadFailureStopsDispatch(t *testing.T) {
 	database := taskRecoveryDatabase(t)
-	s, f := newQuietServiceOn(t, dispatchAuthorizationReadFailure{database})
+	s, f := newQuietServiceOn(t, overrideDB(database, dispatchAuthorizationReadFailure{database}))
 	t.Cleanup(func() { settleService(t, s) })
 	task := PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash.", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions"}
 	if _, _, err := s.startTaskAgent(t.Context(), &task, false); err == nil || !strings.Contains(err.Error(), "authorization registry unavailable") {

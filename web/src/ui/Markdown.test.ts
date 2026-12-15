@@ -7,10 +7,17 @@ const api = vi.hoisted(() => vi.fn(async (_url: string) => ({ stats: [] as { pat
 vi.mock("../lib/api", async (orig) => ({ ...(await orig<typeof import("../lib/api")>()), api: (url: string) => api(url) }));
 // How many blocks react-markdown parsed: its Markdown() runs once per parse, called by markdown-cache.ts or drawn as
 // <ReactMarkdown>.
-const parses = vi.hoisted(() => ({ n: 0 }));
+const parses = vi.hoisted(() => ({ n: 0, sizes: [] as number[] }));
 vi.mock("react-markdown", async (orig) => {
   const real = await orig<typeof import("react-markdown")>();
-  return { ...real, default: (options: Parameters<typeof real.default>[0]) => (parses.n++, real.default(options)) };
+  return {
+    ...real,
+    default: (options: Parameters<typeof real.default>[0]) => {
+      parses.n++;
+      parses.sizes.push(options.children?.length ?? 0);
+      return real.default(options);
+    },
+  };
 });
 
 describe("normalizeMath", () => {
@@ -236,7 +243,8 @@ describe("Mermaid blocks", () => {
   it("errors read in Chinese with the line, Mermaid's text kept", async () => {
     const { mermaidProblem } = await import("../lib/mermaid");
     const raw = "Parse error on line 3:\nflowchart TD A -->\n--------------^\nExpecting 'NODE', got 'EOF'";
-    expect(mermaidProblem(new Error(raw))).toEqual({ summary: "图表存在语法错误（第 3 行）", detail: raw });
+    const error = Object.assign(new Error(raw), { name: "MermaidSyntaxError" });
+    expect(mermaidProblem(error)).toEqual({ summary: "图表存在语法错误（第 3 行）", detail: raw, retryable: false });
     expect(mermaidProblem(new Error("No diagram type detected")).summary).toBe("无法渲染此图表");
   });
 });
@@ -252,7 +260,8 @@ describe("conversation links", () => {
     vi.stubGlobal("localStorage", { getItem: () => "test-token" });
     for (const text of ["[报告](/workspace/my%20report.md)", "[报告](./my%20report.md)"]) {
       const html = renderToStaticMarkup(createElement(Markdown, { text, mid: "desktop", cwd: "/workspace" }));
-      expect(html).toContain("/api/v1/machines/desktop/file/download?path=%2Fworkspace%2Fmy%20report.md");
+      expect(html).toContain("/file?machine=desktop&amp;path=%2Fworkspace%2Fmy+report.md");
+      expect(html).not.toContain("token=");
       expect(html).not.toContain('href="/workspace/');
     }
   });
@@ -287,7 +296,8 @@ describe("conversation links", () => {
     const text = "[报告](/workspace/report.md)";
     for (const props of [{ streaming: text }, { item: { id: "answer", seq: 1, role: "assistant" as const, kind: "text" as const, text } }]) {
       const html = renderToStaticMarkup(createElement(Answer, { ...props, mid: "desktop", sid: "session" }));
-      expect(html).toContain("/api/v1/machines/desktop/file/download?path=%2Fworkspace%2Freport.md");
+      expect(html).toContain("/file?machine=desktop&amp;path=%2Fworkspace%2Freport.md");
+      expect(html).not.toContain("token=");
     }
     // The first import of SegmentView pulls in the whole chat view graph; under the full suite's parallel load
     // that alone can pass the default 5 s, so this case gets room for the import, not for the rendering.
@@ -325,6 +335,19 @@ describe("Markdown tables (#5275)", () => {
     expect(css).toMatch(/\.prose-j > \.md-table:first-child > table\s*\{[^}]*margin-top:\s*0/);
     expect(css).toMatch(/\.prose-j > \.md-table:last-child > table\s*\{[^}]*margin-bottom:\s*0/);
   });
+});
+
+it("leaves room between linked code fragments in prose and in table cells", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const css = readFileSync(join(__dirname, "markdown-links.css"), "utf8");
+  // Streamed links may put the code inside a word-fade span.
+  const capsule = css.match(/\.prose-j :is\(a > code, a > \[data-wf-key\] > code\) \{([^}]+)\}/)?.[1];
+  expect(capsule).toContain("line-height: max(1lh, 1.9em);");
+  expect(capsule).toContain("padding: .08em .25em;");
+  expect(capsule).toContain("border-radius: var(--radius-chip);");
+  expect(capsule).toContain("box-decoration-break: clone;");
+  expect(css).toMatch(/\.prose-j td:has\(code\[data-wrap-code\]\) \{ min-width: 24ch; \}/);
 });
 
 // A table on a wide column (#9146): cells wrap at a reading length, not at a phone's 18em, and a short code chip in a
@@ -396,6 +419,9 @@ describe("Markdown table widths and the copy button (audit item 77)", () => {
     expect(rule(/\.prose-j td\[data-fit\]/)).toMatch(/min-width:\s*0;\s*white-space:\s*nowrap/);
     expect(rule(/\.prose-j th(?!,)/)).not.toContain("min-width");
     expect(rule(/\.prose-j \.md-table th:last-child/)).toMatch(/padding-right:\s*2\.25rem/);
+    expect(rule(/\.prose-j \.md-table:has\(\[data-table-share\]\) th:last-child/)).toMatch(/padding-right:\s*4\.25rem/);
+    expect(rule(/\.prose-j/)).toMatch(/min-width:\s*0/);
+    expect(rule(/\.prose-j/)).toMatch(/max-width:\s*100%/);
   });
 
   it("puts the copy button on a cap the header row's color, shown with it", async () => {
@@ -406,9 +432,20 @@ describe("Markdown table widths and the copy button (audit item 77)", () => {
     const cap = /<span data-table-copy="[^"]*" class="([^"]*)"><button[^>]*aria-label="复制表格"/.exec(html);
     expect(cap).not.toBeNull();
     expect(cap![1]).toContain("to-inset");
+    expect(cap![1]).toContain("dark:to-hover");
     expect(cap![1]).toContain("rounded-tr-card");
     expect(cap![1]).toContain("opacity-0");
     expect(cap![1]).toContain("[@media(hover:none)]:opacity-100");
+  });
+
+  it("lets code block bars wrap and grow under large text sizes without clipping buttons", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const html = renderToStaticMarkup(createElement(Markdown, { text: "```swift\nlet x = 1\n```" }));
+    expect(html).toContain("min-h-8 flex-wrap");
+    expect(html).toContain("min-h-6");
+    expect(html).not.toMatch(/class="[^"]*(?:^|\s)h-8(?:\s|")[^"]*"[^>]*data-code-bar/);
   });
 });
 
@@ -424,6 +461,85 @@ describe("Markdown cache (#2465)", () => {
     const html = renderToStaticMarkup(createElement(Markdown, { text, streaming }));
     expect(parses.n - before).toBe(0);
     expect(html.includes(text)).toBe(true);
+  });
+
+  it("keeps rich blocks immediately before and after an oversized paragraph and fence", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const paragraph = "**plain** " + "x".repeat(250_000);
+    const source = "const payload = " + "1".repeat(250_000);
+    const text = "### Before\n" + paragraph + "\n### Between\n~~~js\n" + source + "\n~~~\n### After\n\n- **Still rich**\n\n" + paragraph + "\n\n> Kept quote\n\n2. Kept list";
+    const before = parses.n;
+    const html = renderToStaticMarkup(createElement(Markdown, { text }));
+    expect(html).toContain("<h3>Before</h3>");
+    expect(html.includes(paragraph)).toBe(true);
+    expect(html).toContain("<h3>Between</h3>");
+    expect(html).toContain("data-code-copy");
+    expect(html).toContain("data-code-wrap");
+    expect(html.includes("<pre><code>" + source + "\n</code></pre>")).toBe(true);
+    expect(html).toContain("<h3>After</h3>");
+    expect(html).toContain("<li><strong>Still rich</strong></li>");
+    expect(html).toContain("Kept quote");
+    expect(html).toContain('<ol start="2">');
+    expect(html).toContain("<li>Kept list</li>");
+    expect(parses.n - before).toBe(4);
+  });
+
+  it("keeps a normal quote separate from an oversized quote above it", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const text = "> " + "x".repeat(250_000) + "\n\n> **Kept quote**";
+    const html = renderToStaticMarkup(createElement(Markdown, { text }));
+    expect(html.includes("<blockquote")).toBe(true);
+    expect(html.includes("<strong>Kept quote</strong>")).toBe(true);
+  });
+
+  it("keeps an indented top-level list that interrupts an oversized paragraph", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const text = "x".repeat(250_001) + "\n  - **Kept list**";
+    const html = renderToStaticMarkup(createElement(Markdown, { text }));
+    expect(html.includes("<li><strong>Kept list</strong></li>")).toBe(true);
+  });
+
+  it("carries the original link definitions across both prose cuts and card fences", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const text = [
+      "[first][ref], [second][other], and [third][multiline]",
+      "x".repeat(250_001),
+      "~~~persona-view\n" + "{broken".repeat(10_000) + "\n~~~",
+      "### References\n[ref]: https://example.com/first\n[other]: https://example.com/second\n[multiline]:\n  https://example.com/third",
+      "[ref]: https://example.com/ignored\n\n[still first][ref]",
+    ].join("\n\n");
+    const html = renderToStaticMarkup(createElement(Markdown, { text, sharePreview: false }));
+    const links = html.match(/<a [^>]+>[^<]+<\/a>/g) ?? [];
+    expect(links).toEqual([
+      expect.stringMatching(/href="https:\/\/example\.com\/first"[^>]*>first</),
+      expect.stringMatching(/href="https:\/\/example\.com\/second"[^>]*>second</),
+      expect.stringMatching(/href="https:\/\/example\.com\/third"[^>]*>third</),
+      expect.stringMatching(/href="https:\/\/example\.com\/first"[^>]*>still first</),
+    ]);
+    expect(html).not.toContain("https://example.com/ignored");
+  });
+
+  it("reserves parser space for cross-block link definitions near the prose budget", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const before = "[Read the guide][guide]\n\n" + "x".repeat(125_000) + "\n\n";
+    const text = before + "y".repeat(249_990 - before.length) +
+      "\n\n~~~persona-view\n{}\n~~~\n\n[guide]: https://example.com/guide";
+    const parsed = parses.sizes.length;
+    const html = renderToStaticMarkup(createElement(Markdown, { text }));
+    expect(html.match(/<a [^>]+>Read the guide<\/a>/g)).toEqual([
+      expect.stringContaining('href="https://example.com/guide"'),
+    ]);
+    expect(parses.sizes.slice(parsed).every((size) => size <= 250_000)).toBe(true);
   });
 
   const CORPUS = [
@@ -473,7 +589,7 @@ describe("Markdown cache (#2465)", () => {
         expect(html(props)).toBe(fresh); // drawn from the cache
       }
     }
-    expect(html({ text: CORPUS[3], mid: "mac", cwd: "/repo" })).toContain("file/download?path=%2Frepo%2Fsrc%2Fa.ts");
+    expect(html({ text: CORPUS[3], mid: "mac", cwd: "/repo" })).toContain("/file?machine=mac&amp;path=%2Frepo%2Fsrc%2Fa.ts");
     forget();
   });
 

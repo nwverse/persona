@@ -7,7 +7,7 @@ import { sessionTitle } from "../../lib/format";
 import { sameManager } from "../../lib/manager-choice";
 import { navigate, parse, useRoute, type Route } from "../../lib/router";
 import { useStore, type State } from "../../lib/store";
-import { useTodoDetail } from "../../features/todos/todo-reads";
+import { useTodoDetail } from "../../features/tasks/todo-reads";
 import { IconButton } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { conversationTitle } from "../assistant/conversations";
@@ -56,7 +56,7 @@ export function fromTitle(s: Pick<State, "assistant"> & Partial<Pick<State, "tod
 export function BackStrip({ label, dismissLabel, onBack, onDismiss, inbox = false }: { label: string; dismissLabel: string; onBack: () => void; onDismiss: () => void; inbox?: boolean }) {
   return (
     <div data-handoff-back={inbox ? undefined : ""} data-inbox-back={inbox ? "" : undefined} className="shrink-0 px-4 pt-3">
-      <div className="mx-auto flex h-10 w-full max-w-[880px] items-center rounded-xl border border-line bg-surface text-[13px] leading-none text-ink-2">
+      <div className="mx-auto flex h-10 w-full reading items-center rounded-xl border border-line bg-surface text-[13px] leading-none text-ink-2">
         <button
           type="button"
           onClick={onBack}

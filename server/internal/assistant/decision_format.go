@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 )
@@ -45,75 +44,14 @@ func decisionHeadlineAndDetail(a *acceptAsk) (headline, detail string) {
 	return head, appendDecisionDetail(overflow, a.EvidenceDetail)
 }
 
-// decisionFullQuestion returns the full question text for API/Web/mobile clients and supervisor signals
-// without losing explicit evidence_detail or duplicating headline/reason overflow.
 func decisionFullQuestion(a *acceptAsk) string {
 	if a == nil {
 		return ""
 	}
-	reason := strings.TrimSpace(a.Reason)
-	headline := strings.TrimSpace(a.Headline)
-	var out []string
-	switch {
-	case headline != "" && reason != "" && reason != headline:
-		prefix := strings.TrimSpace(strings.TrimSuffix(headline, "…"))
-		if prefix != "" && strings.Contains(oneLine(reason), prefix) {
-			out = append(out, reason)
-		} else {
-			out = append(out, headline, reason)
-		}
-	default:
-		if base := cmp.Or(reason, headline); base != "" {
-			out = append(out, base)
-		}
-	}
-	detail := strings.TrimSpace(a.EvidenceDetail)
-	if detail == "" {
-		return strings.Join(out, "\n\n")
-	}
-	paras := strings.Split(detail, "\n\n")
-	start := 0
-	if len(out) > 0 && headline != "" && out[0] == headline && strings.HasSuffix(headline, "…") && len(paras) > 0 {
-		first := strings.TrimSpace(paras[0])
-		prefix := strings.TrimSpace(strings.TrimSuffix(headline, "…"))
-		if prefix != "" && strings.Contains(first, prefix) && utf8.RuneCountInString(first) >= utf8.RuneCountInString(prefix) {
-			out[0] = first
-			start = 1
-		}
-	}
-	isCovered := func(p string) bool {
-		for _, existing := range out {
-			if p == existing || strings.Contains(existing, p) {
-				return true
-			}
-			if strings.HasSuffix(p, "…") {
-				trimmed := strings.TrimSpace(strings.TrimSuffix(p, "…"))
-				if utf8.RuneCountInString(trimmed) >= 12 && strings.Contains(existing, trimmed) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	for _, raw := range paras[start:] {
-		p := strings.TrimSpace(raw)
-		if p == "" || isCovered(p) {
-			continue
-		}
-		out = append(out, p)
-	}
-	return strings.Join(out, "\n\n")
+	return decisionformat.FullQuestion(a.Reason, a.Headline, a.EvidenceDetail)
 }
 
-func fullOptionLeadsToSlice(options []DecisionOption, full []string, idx int) string {
-	if idx >= 0 && idx < len(full) && full[idx] != "" {
-		return full[idx]
-	}
-	if idx >= 0 && idx < len(options) {
-		return options[idx].LeadsTo
-	}
-	return ""
-}
+var fullOptionLeadsToSlice = decisionformat.FullOptionLeadsToSlice
 
 func fullOptionLeadsTo(a *acceptAsk, idx int) string {
 	if a == nil {
@@ -123,30 +61,14 @@ func fullOptionLeadsTo(a *acceptAsk, idx int) string {
 }
 
 func hasOptionLeadsOverflow(a *acceptAsk) bool {
-	if a == nil {
-		return false
-	}
-	for _, f := range a.OptionLeadsFull {
-		if f != "" {
-			return true
-		}
-	}
-	return false
+	return a != nil && decisionformat.HasOptionLeadsOverflow(a.OptionLeadsFull)
 }
 
 func fullDecisionOptions(a *acceptAsk) []DecisionOption {
-	if a == nil || len(a.Options) == 0 {
+	if a == nil {
 		return nil
 	}
-	if !hasOptionLeadsOverflow(a) {
-		return a.Options
-	}
-	out := make([]DecisionOption, len(a.Options))
-	for i, o := range a.Options {
-		o.LeadsTo = fullOptionLeadsTo(a, i)
-		out[i] = o
-	}
-	return out
+	return decisionformat.FullDecisionOptions(a.Options, a.OptionLeadsFull)
 }
 
 func fullCostOfWaiting(a *acceptAsk) string {

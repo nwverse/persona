@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -27,12 +28,51 @@ func (c *Component) ApplyModelBinding(ctx context.Context, id string, params map
 	if err != nil {
 		return err
 	}
-	b, err := c.ResolveModel(ctx, id)
+	var record *ModelRecord
+	if id == PurposeSupervise || id == kb.PurposeMeetingRoom {
+		read, err := c.ModelRecord(ctx, id)
+		if err != nil {
+			return err
+		}
+		record = &read
+	}
+	b, err := c.ResolveModelRecord(ctx, id, record)
 	if err != nil {
 		return err
 	}
 	params["launch"] = p.LaunchForm() // a caller cannot override the purpose's execution form
 	launcher, _ := params["launcher"].(string)
+	if launcher == "" {
+		if poolBinding, ok := c.purposePoolBinding(ctx, p); ok {
+			b = poolBinding
+		}
+	}
+	if record != nil && record.Role != nil && launcher == "" {
+		speed := record.Role.Speed
+		if len(record.Role.Fallbacks) > 0 {
+			tier, err := c.supervisionTier(ctx, *record)
+			if err != nil {
+				return err
+			}
+			profile := &ModelProfile{Tiers: map[string]ModelTier{SuperviseRole: tier}}
+			pick, err := c.PickTierCandidate(ctx, SuperviseRole, TierFacts{Machine: p.MachineID, Profile: profile})
+			if err != nil {
+				return err
+			}
+			if pick.Candidate > 0 {
+				b = bindingForTierCandidate(pick.Tier.First())
+				speed = pick.Tier.Speed
+			}
+		}
+		// The runtime acknowledges the native tier before the first turn. Existing
+		// chats retain the speed their thread has already accepted.
+		if _, set := params["service_tier"]; !set && params["session_id"] == nil && proto.FasterSpeed(speed) {
+			name, _ := strings.CutPrefix(b.Provider, "launcher.")
+			if c.LauncherAgent(ctx, p.MachineID, name) == "codex" {
+				params["service_tier"] = proto.CodexServiceTier(speed)
+			}
+		}
+	}
 	if launcher != "" && LauncherProvider(launcher) != b.Provider {
 		b = assistantwire.ModelBinding{Provider: LauncherProvider(launcher)}
 	}
@@ -234,6 +274,28 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 	}
 	if _, done := params["exec"]; !done && !ExternalProvider(b.Provider) {
 		c.WithBindingTurn(ctx, params, name, b.Model, b.Effort)
+	}
+	// Project only the outgoing pair. Keep the requested spec intact for
+	// conversation picks, attribution and older clients. A missing machine id
+	// still allows the cold-catalog suffix fold (normalize skips the node probe
+	// without a machine), matching the pre-#32231 contract for direct sends.
+	if b.Model != "" && !ExternalProvider(b.Provider) {
+		machine, _ := params["machine_id"].(string)
+		turn, hasTurn := params["exec"].(proto.ExecTurn)
+		model, effort := c.normalizeAgyVariantOn(ctx, machine, name, turn.Spec.Runtime, b.Model, b.Effort)
+		if model != b.Model || effort != b.Effort {
+			b.Model, b.Effort = model, effort
+			params["model"] = model
+			if effort == "" {
+				delete(params, "effort")
+			} else {
+				params["effort"] = effort
+			}
+			if hasTurn {
+				turn.WireModel, turn.WireEffort = model, effort
+				params["exec"] = turn
+			}
+		}
 	}
 	c.stampBindingFingerprints(ctx, params, b)
 	return nil

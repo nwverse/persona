@@ -33,6 +33,9 @@ const (
 	auditBotAITaken = "bot_ai_taken"
 	// {chat_id}: the owner's "@bot /read …" was taken from a group chat (#11803). Never the words.
 	auditBotReadTaken = "bot_read_taken"
+	// {chat_id, group_id, new_group}: the owner's "@bot /roundtable …" opened a roundtable in the collab group bound to
+	// a Feishu topic (#24839). Never the words.
+	auditBotCollabRoundtable = "bot_collab_roundtable"
 
 	// {off, direct_chats, blocked_chats, launcher}: the proxy-reply policy, only when it changes. Never a message.
 	auditBotHandoffPolicy = "bot_handoff_policy"
@@ -60,6 +63,11 @@ const (
 	auditBotMeetingConfigure = "bot_meeting_configure"
 	// {meeting_id, inviter_open_id}: a non-owner tried to invite the bot to a meeting and was declined.
 	auditBotMeetingInviteDeclined = "bot_meeting_invite_declined"
+	// {state, reason?, calendar}: the owner sent the bot into a meeting they picked (bots_meeting_join.go); calendar says
+	// it was picked from their Feishu calendar rather than typed. Never the number, title or password.
+	auditBotMeetingJoin = "bot_meeting_join"
+	// {}: the owner asked to let the bot's app read their Feishu calendar (bots_meeting_join.go).
+	auditBotMeetingCalendarGrant = "bot_meeting_calendar_grant"
 )
 
 // botRecord is an audit record of the bot's, written once its lock is let go.

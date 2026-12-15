@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -32,6 +33,7 @@ func TestVersionAtLeast(t *testing.T) {
 
 // The agents Persona starts load its plugin for their session (--plugin-dir), with a claude that takes it; with an
 // older one, or one whose version is not known, they start as before. The plugin is written when the node starts.
+// Either way a new Agent starts with Persona's MCP only (--strict-mcp-config, #29962).
 func TestAgentPlugin(t *testing.T) {
 	for _, tc := range []struct {
 		version string
@@ -43,7 +45,8 @@ func TestAgentPlugin(t *testing.T) {
 			t.Fatal(err)
 		}
 		plugin := assistantskills.PluginPath(filepath.Join(personaDir(home), "agent-plugin"))
-		if st, err := os.Stat(filepath.Join(plugin, "skills", "persona-office", "scripts", "office.sh")); err != nil || st.Mode()&0o111 == 0 {
+		// Windows has no executable bit: Claude Code runs a skill's script with bash there.
+		if st, err := os.Stat(filepath.Join(plugin, "skills", "persona-office", "scripts", "office.sh")); err != nil || runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
 			t.Fatalf("the plugin's script: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(plugin, ".claude-plugin", "plugin.json")); err != nil {
@@ -58,13 +61,13 @@ func TestAgentPlugin(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitCalls(t, f, "pane.send_input", 1)
-		want := startCmd("claude", "--session-id "+startID, personaDir(home))
+		want := startCmd("claude", "--session-id "+startID, personaDir(home)) + " --strict-mcp-config"
 		if tc.flag { // the hooks go in a plugin too, and Persona passes no --settings (hooksplugin.go)
 			want = inAgentEnv(personaDir(home), "HERDR_AGENT=claude claude --session-id "+startID+" --mcp-config "+shellQuote(filepath.Join(personaDir(home), "mcp.json"))+
 				" --allowedTools "+shellQuote(pluginToolsRule(personaDir(home)))+
 				" --plugin-dir "+shellQuote(plugin)+
 				" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), "claude-hooks"))+
-				" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), liveRepliesDir)), shellQuote) // live replies: on by default
+				" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), liveRepliesDir)), shellQuote) + " --strict-mcp-config" // live replies: on by default
 		}
 		if typed := f.trace("pane.send_input"); !slices.Contains(typed, call("pane.send_input", map[string]any{"pane_id": "w1:p2", "keys": []string{"Enter"}, "text": want})) {
 			t.Errorf("claude %q: typed %v, want %s", tc.version, typed, want)
@@ -144,7 +147,7 @@ func TestAgentAllowsOnlyItsOwnPersonaTools(t *testing.T) {
 	n, home := testNode(t)
 	n.dir, n.bin = personaDir(home), "/usr/local/bin/personad"
 	var want []string
-	for _, tool := range []string{"report_to_supervisor", "todo_decisions", "todo_decision_add", "todo_bind_thread", "todo_visual", "task_plan", "task_review"} {
+	for _, tool := range []string{"report_to_supervisor", "todo_decisions", "todo_decision_add", "todo_bind_thread", "todo_visual", "task_plan", "task_review", "agent_communication"} {
 		want = append(want, "mcp__persona__"+tool, "mcp__"+compat.MCPServer+"__"+tool)
 	}
 	got := strings.Split(n.agentAllowedTools(false), ",")
@@ -157,7 +160,7 @@ func TestAgentAllowsOnlyItsOwnPersonaTools(t *testing.T) {
 		}
 	}
 	for _, asked := range []string{"dispatch_start", "dispatch_read", "phone_notify", "phone_messages_compose", "phone_calendar_create_event",
-		"mail_send", "mail_read", "iphone_do", "agent_start", "agent_send", "notify_user", "persona_settings"} {
+		"mail_send", "mail_read", "iphone_do", "agent_start", "agent_send", "message_send", "notify_user", "persona_settings"} {
 		for _, name := range compat.MCPToolNames([]string{asked}) {
 			if slices.Contains(got, name) {
 				t.Errorf("%s is allowed: it must keep its card", name)

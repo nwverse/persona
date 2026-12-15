@@ -18,6 +18,7 @@ export type InboxMode = "" | "worthy" | "every";
 
 /** The hub feature that says it takes Task.inbox; without it the editor leaves the setting out. */
 export const TASK_INBOX_FEATURE = "task_inbox";
+export const INBOX_SOURCE_LABELS_FEATURE = "inbox_source_labels";
 
 /** The hub feature that says it takes Task.push; without it the editor leaves the setting out. */
 export const TASK_PUSH_FEATURE = "task_push";
@@ -56,6 +57,7 @@ export interface TaskExecution {
 }
 
 export interface Task {
+  tags?: string[];
   id: string;
   title: string;
   prompt: string;
@@ -95,6 +97,8 @@ export interface Task {
   push?: Push;
   /** "When done, put it in the Inbox" (hubs with the task_inbox feature); independent of push (docs/assistant/assistant.md "Put it in the Inbox when done"). */
   inbox?: InboxMode;
+  inbox_source?: string;
+  inbox_folder?: string;
   /** Optional end time (RFC 3339). After it, a daily or interval task turns itself off. Ignored for once; omitted when unset. */
   until?: string;
   created_by?: string;
@@ -102,6 +106,8 @@ export interface Task {
   last_run?: string;
   last_session_id?: string;
   last_status?: string;
+  last_phase?: string;
+  last_phase_at?: string;
   last_error?: string;
   /** A briefing (the default morning and evening routines): the run's fixed part is Persona's `brief` (docs/protocol/protocol.md `/assistant/tasks`). */
   facts?: boolean;
@@ -150,7 +156,21 @@ export function grantKinds(task: Pick<Task, "start_grant">): GrantKind[] {
   });
 }
 
+export interface RunHistory {
+  runs?: Run[];
+  /** Complete, newest first. Older readers only understand the terminal rows in runs. */
+  run_states?: Run[];
+}
+
+export function historyRuns(reply: RunHistory): Run[] {
+  return reply.run_states ?? reply.runs ?? [];
+}
+
 export interface Run {
+  phase?: string;
+  delivery_unknown?: boolean;
+  origin_machine_id?: string;
+  origin_session_id?: string;
   conversation?: "source" | "resumed" | "new";
   conversation_reason?: string;
   compatibility_fallback?: "legacy_task_execution";
@@ -328,10 +348,10 @@ export function nextText(task: Task, now: Date): string {
 
 /** The last run in a few words, null when it never ran: "Last Today 09:03 · Ran". */
 export function lastRunText(task: Task, now: Date): { text: string; failed: boolean } | null {
-  const at = parseTime(task.last_run);
+  const at = parseTime(task.last_phase_at ?? task.last_run);
   if (!at) return null;
-  const word = task.last_status === "failed" ? t("lib-routines.status_failed") : task.last_status === "skipped" ? t("lib-routines.status_skipped") : t("lib-routines.status_ran");
-  return { text: t("lib-routines.last", { moment: momentLabel(at, now), status: word }), failed: task.last_status === "failed" };
+  const run = { status: task.last_status ?? "", phase: task.last_phase };
+  return { text: t("lib-routines.last", { moment: momentLabel(at, now), status: runStatusWord(run) }), failed: runPhase(run) === "failed" };
 }
 
 // ── what a run starts claude with ───────────────────────
@@ -343,29 +363,31 @@ export interface ModeOption {
 }
 
 /** Besides "Default" (""): the hub's permission modes (proto.PermissionModes). */
-export const PERMISSION_MODES: ModeOption[] = [
-  // the same names as the chat's ⋯ menu (session-actions.ts)
-  { id: "acceptEdits", title: t("lib-session-actions.mode_accept_edits"), detail: t("lib-session-actions.mode_accept_edits_detail") },
-  { id: "plan", title: t("lib-session-actions.mode_plan"), detail: t("lib-session-actions.mode_plan_detail") },
-  { id: "auto", title: t("lib-session-actions.mode_auto"), detail: t("lib-session-actions.mode_auto_detail") },
-  { id: "bypassPermissions", title: t("lib-session-actions.mode_bypass_permissions"), detail: t("lib-routines.bypass_detail") },
-];
+export function permissionModeOptions(): ModeOption[] {
+  // the same names as the chat's ⋯ menu (session-actions.ts); translate when read, after the catalog arrives
+  return [
+    { id: "acceptEdits", title: t("lib-session-actions.mode_accept_edits"), detail: t("lib-session-actions.mode_accept_edits_detail") },
+    { id: "plan", title: t("lib-session-actions.mode_plan"), detail: t("lib-session-actions.mode_plan_detail") },
+    { id: "auto", title: t("lib-session-actions.mode_auto"), detail: t("lib-session-actions.mode_auto_detail") },
+    { id: "bypassPermissions", title: t("lib-session-actions.mode_bypass_permissions"), detail: t("lib-routines.bypass_detail") },
+  ];
+}
 
-export const EFFORTS: ModeOption[] = [
-  ...["low", "medium", "high", "xhigh", "max"].map((id) => ({ id, title: t(`lib-session-actions.effort_${id}`), detail: t(`lib-session-actions.effort_${id}_detail`) })),
-];
+export function effortOptions(): ModeOption[] {
+  return ["low", "medium", "high", "xhigh", "max"].map((id) => ({ id, title: t(`lib-session-actions.effort_${id}`), detail: t(`lib-session-actions.effort_${id}_detail`) }));
+}
 
 export const BYPASS = "bypassPermissions";
 
 /** "Auto-edit" for a known mode, the raw value otherwise; "" for the default. */
 export function modeLabel(id?: string): string {
   if (!id || id === "default") return "";
-  return PERMISSION_MODES.find((m) => m.id === id)?.title ?? id;
+  return permissionModeOptions().find((m) => m.id === id)?.title ?? id;
 }
 
 export function effortLabel(id?: string): string {
   if (!id) return "";
-  return EFFORTS.find((e) => e.id === id)?.title ?? id;
+  return effortOptions().find((e) => e.id === id)?.title ?? id;
 }
 
 type TaskLauncherName = Named & { agent?: string; agent_type?: string };
@@ -459,6 +481,7 @@ export function validateTask(d: Task, now: Date, saved?: Task | null): string | 
 /** Whether two versions differ in anything the user edits (the hub's own fields and, outside its rule, the fields
  *  another rule uses don't count). */
 export function sameTask(a: Task, b: Task): boolean {
+  if (JSON.stringify(a.tags ?? []) !== JSON.stringify(b.tags ?? [])) return false;
   if (a.title.trim() !== b.title.trim() || a.prompt.trim() !== b.prompt.trim() || a.repeat !== b.repeat || a.enabled !== b.enabled) return false;
   if (Boolean(a.prompt_selections) !== Boolean(b.prompt_selections)) return false;
   if ((a.session_id ?? "") !== (b.session_id ?? "")) return false;
@@ -468,6 +491,8 @@ export function sameTask(a: Task, b: Task): boolean {
   if ((a.permission_mode ?? "") !== (b.permission_mode ?? "")) return false;
   if ((a.push ?? "") !== (b.push ?? "")) return false;
   if ((a.inbox ?? "") !== (b.inbox ?? "")) return false;
+  if ((a.inbox_source ?? "").trim() !== (b.inbox_source ?? "").trim() ||
+      (a.inbox_folder ?? "").trim() !== (b.inbox_folder ?? "").trim()) return false;
   if (a.repeat !== "once" && (
     !sameInstant(a.until, b.until) ||
     Boolean(a.fresh_each_run) !== Boolean(b.fresh_each_run) ||
@@ -532,6 +557,7 @@ export function taskBody(d: Task, saved?: Task | null): Record<string, unknown> 
   const body: Record<string, unknown> = {
     ...taskInputSettings(d, saved),
     title: d.title.trim(),
+    ...(d.tags !== undefined ? { tags: d.tags } : {}),
     [promptField]: prompt,
     enabled: d.enabled,
     time: d.repeat === "daily" ? d.time ?? "" : "",
@@ -545,6 +571,10 @@ export function taskBody(d: Task, saved?: Task | null): Record<string, unknown> 
   if (until !== undefined) body.until = until;
   // Only when changed: an older hub never receives the optional setting.
   if ((d.inbox ?? "") !== (saved?.inbox ?? "")) body.inbox = d.inbox ?? "";
+  for (const key of ["inbox_source", "inbox_folder"] as const) {
+    const value = (d[key] ?? "").trim();
+    if (value !== (saved?.[key] ?? "").trim()) body[key] = value;
+  }
   if (d.repeat !== "once") {
     if ((d.state_note?.text ?? "") !== (saved?.state_note?.text ?? "")) {
       body.state_text = d.state_note?.text ?? "";
@@ -689,16 +719,40 @@ export function upcoming(tasks: Task[], limit = 3): Upcoming[] {
 
 // ── runs ────────────────────────────────────────────────
 
-export function runStatusWord(r: Pick<Run, "status" | "owner_skipped" | "quiet">): string {
-  if (r.status === "skipped" && r.owner_skipped) return t("lib-routines.status_owner_skipped");
-  if (r.status === "ok" && r.quiet) return t("lib-routines.status_quiet");
-  return r.status === "ok" ? t("lib-routines.status_ran") : r.status === "skipped" ? t("lib-routines.status_skipped") : t("lib-routines.status_failed");
+export type RunPhase = "accepted" | "running" | "unconfirmed" | "succeeded" | "failed" | "skipped" | "legacy";
+type RunEvidence = Pick<Run, "status" | "phase" | "delivery_unknown" | "owner_skipped" | "quiet">;
+
+/** Old hubs use ok both at receipt and after completion. Keep their timing, without a success mark. */
+export function runPhase(r: RunEvidence): RunPhase {
+  if (r.delivery_unknown) return "unconfirmed";
+  switch (r.phase) {
+    case "accepted": case "running": case "succeeded": case "failed": case "skipped": case "unconfirmed": return r.phase;
+    case undefined:
+      if (r.status === "failed" || r.status === "skipped") return r.status;
+      if (r.status === "ok") return r.quiet ? "succeeded" : "legacy";
+      return "unconfirmed";
+    default: return "unconfirmed";
+  }
+}
+
+export function runStatusWord(r: RunEvidence): string {
+  switch (runPhase(r)) {
+    case "accepted": return t("lib-routines.status_accepted");
+    case "running": return t("lib-routines.status_running");
+    case "unconfirmed": return t("lib-routines.status_unconfirmed");
+    case "succeeded": return r.quiet ? t("lib-routines.status_quiet") : t("lib-routines.status_succeeded");
+    case "failed": return t("lib-routines.status_failed");
+    case "skipped": return r.owner_skipped ? t("lib-routines.status_owner_skipped") : t("lib-routines.status_skipped");
+    case "legacy": return t("lib-routines.status_ran");
+  }
 }
 
 /** "Run manually" / the error / "On time" / "21 seconds late" / "3 minutes late" / "2 hours late". */
 export function runDetail(r: Run): string {
   let detail: string;
-  if (r.status !== "ok") detail = r.owner_skipped ? runStatusWord(r) : r.error || runStatusWord(r);
+  const phase = runPhase(r);
+  if (phase === "accepted" || phase === "running" || phase === "unconfirmed") detail = runStatusWord(r);
+  else if (phase === "failed" || phase === "skipped") detail = r.owner_skipped ? runStatusWord(r) : r.error || runStatusWord(r);
   else if (r.quiet) detail = r.summary ? `${runStatusWord(r)} · ${r.summary}` : runStatusWord(r);
   else if (r.manual) detail = t("lib-routines.run_manual");
   else {

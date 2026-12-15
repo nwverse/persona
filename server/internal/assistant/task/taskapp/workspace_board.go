@@ -6,10 +6,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/modapi"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
+
+func WorkspaceBoardFilter(query modapi.WorkspaceBoardQuery) func(modapi.WorkspaceDirectionID, []repositorywire.TaskRepository) bool {
+	selected := WorkspaceRepositorySet(query.Repository, query.Repositories)
+	return func(direction modapi.WorkspaceDirectionID, repos []repositorywire.TaskRepository) bool {
+		return (query.Direction == "" || query.Direction == direction) && WorkspaceRepositoryMatches(repos, selected)
+	}
+}
 
 // WorkspaceRepositorySet combines the board's single and repeated repository selections.
 func WorkspaceRepositorySet(primary modapi.WorkspaceRepositoryID, repositories []modapi.WorkspaceRepositoryID) map[modapi.WorkspaceRepositoryID]struct{} {
@@ -38,10 +45,17 @@ func WorkspaceRepositoryLabel(repo repositorywire.TaskRepository) string {
 	return cmp.Or(repo.SourceSnapshot.Identity.Path, repo.DirectoryAlias, repo.RepoID)
 }
 
-// WorkspaceAgentProgressAt finds the latest report or visible activity of a linked Agent.
-func WorkspaceAgentProgressAt(last time.Time, sessions []proto.Session, linked func(proto.Session) bool) time.Time {
-	for _, session := range sessions {
-		if strings.TrimSpace(session.Activity) == "" && strings.TrimSpace(session.LastText) == "" || !linked(session) {
+// WorkspaceBoardProgressAt counts only activity from unreleased links. A parked interaction
+// can keep a released session in the projection even after it stopped working on this task.
+func WorkspaceBoardProgressAt(f *projection.Facts, reported time.Time, hasResponsibleNotes bool) time.Time {
+	last := reported
+	for _, session := range f.Sessions {
+		if strings.TrimSpace(session.Activity) == "" && strings.TrimSpace(session.LastText) == "" {
+			continue
+		}
+		if !slices.ContainsFunc(f.Agents, func(agent projection.Agent) bool {
+			return agent.MachineID == session.MachineID && agent.SessionID == session.SessionID && agent.ReleasedAt == nil
+		}) {
 			continue
 		}
 		at := cmp.Or(session.UpdatedAt, session.StateSince)
@@ -52,5 +66,8 @@ func WorkspaceAgentProgressAt(last time.Time, sessions []proto.Session, linked f
 			last = at
 		}
 	}
-	return last
+	if last.IsZero() && hasResponsibleNotes {
+		last = f.UpdatedAt
+	}
+	return cmp.Or(last, f.CreatedAt)
 }

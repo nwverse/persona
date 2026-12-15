@@ -19,7 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// guardedPool is DB.pool (#18578 PR-1): the pgxpool.Pool methods the package calls, with three guards in front of
+// guardedPool is DB.pool (#18578): the pgxpool.Pool methods the package calls, with three guards in front of
 // every connection it hands out.
 //
 //   - A bounded acquire: a ctx without a deadline waits at most acquireWait (10s) for a connection and gets
@@ -243,6 +243,7 @@ type openConfig struct {
 	logf                func(string, ...any)
 	pids                *pidSet
 	compatibility       CompatibilityPolicy
+	stepCatalog         func(MigrationTrack) []ControlledMigration
 }
 
 // WithMigrationCompatibility checks the given track before any schema changes, under the migration lock.
@@ -296,7 +297,7 @@ func WithHolderReportAfter(d time.Duration) OpenOption {
 func WithLogf(logf func(string, ...any)) OpenOption { return func(c *openConfig) { c.logf = logf } }
 
 func newOpenConfig(opts []OpenOption) *openConfig {
-	c := &openConfig{maxConns: 8, acquireWait: defaultAcquireWait, reportAfter: holderReportAfter}
+	c := &openConfig{maxConns: 8, acquireWait: defaultAcquireWait, reportAfter: holderReportAfter, stepCatalog: MigrationSteps}
 	for _, o := range opts {
 		if o != nil {
 			o(c)

@@ -11,12 +11,14 @@ import { translationLanguageName } from '../core/ReplyTranslation';
 import { resolveSettingsLabelKey } from '../core/ShellRouteState';
 import {
   modifiedSettingsV2Categories,
+  resolveSettingsV2AccessMode,
   resolveSettingsV2CategoryDestination,
   resolveSettingsV2HubBadge,
   searchSettingsV2,
   settingsV2CategoryMeta,
   settingsV2EntriesInCategory,
   settingsV2Sections,
+  type SettingsV2AccessMode,
   type SettingsV2CategoryId,
   type SettingsV2CategoryMeta,
   type SettingsV2DeviceState,
@@ -47,6 +49,12 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 import { phoneTextSize, PhoneTextSizePreference } from '../platform/PhoneTextSizePreference';
 import { ChecklistSettingsRow, OnboardingChecklist, saveOnboardingPersistence } from './OnboardingChecklist';
 import { SavedPromptsSheet } from './SavedPromptsSheet';
+import {
+  AutonomyAutomationSettingsSection,
+  OutboundSafetySettingsSection,
+  RepositoriesSettingsPage,
+  SkillsSettingsPage
+} from './SettingsV2Subpages';
 
 const AGENT_OPTIONS: string[] = [
   'phone_agent_followup',
@@ -81,6 +89,8 @@ function categoryIcon(id: SettingsV2CategoryId): Resource {
     case 'safety': return $r('sys.symbol.checkmark_shield');
     case 'models': return $r('sys.symbol.square_stack_3d');
     case 'agents': return Symbols.agent;
+    case 'repositories': return $r('sys.symbol.code');
+    case 'skills': return $r('sys.symbol.wand_and_stars');
     case 'integrations': return Symbols.apps;
     case 'modules': return $r('sys.symbol.square_grid_2x2');
     case 'devices': return Symbols.machine;
@@ -97,10 +107,12 @@ function categoryTint(id: SettingsV2CategoryId): ResourceColor {
     case 'knowledge':
     case 'safety':
     case 'models':
+    case 'repositories':
     case 'labs':
       return Colors.ai;
     case 'memory':
     case 'automation':
+    case 'skills':
       return Colors.working;
     case 'integrations':
     case 'hub':
@@ -120,10 +132,12 @@ function categoryWash(id: SettingsV2CategoryId): ResourceColor {
     case 'knowledge':
     case 'safety':
     case 'models':
+    case 'repositories':
     case 'labs':
       return Colors.aiWash;
     case 'memory':
     case 'automation':
+    case 'skills':
       return Colors.workingWash;
     case 'integrations':
     case 'hub':
@@ -140,9 +154,12 @@ function entryIcon(id: string): Resource {
   switch (id) {
     case 'models': return $r('sys.symbol.square_stack_3d');
     case 'assistant':
+    case 'about_me':
     case 'phone_xiaoyi':
     case 'phone_look_avatar':
       return Symbols.persona;
+    case 'repositories': return $r('sys.symbol.code');
+    case 'skills': return $r('sys.symbol.wand_and_stars');
     case 'labs':
     case 'triage':
     case 'phone_agent_options':
@@ -172,15 +189,11 @@ function entryIcon(id: string): Resource {
       return $r('sys.symbol.bell');
     case 'push_intercepts': return Symbols.muted;
     case 'urgent_calls': return $r('sys.symbol.waveform_circle');
-    case 'integrations':
-    case 'extensions':
-      return Symbols.apps;
-    case 'channels': return $r('sys.symbol.ellipsis_bubble');
-    case 'connectors':
+    case 'integrations': return Symbols.apps;
+    case 'sharing_links':
     case 'phone_hubs':
     case 'ssh':
       return $r('sys.symbol.link');
-    case 'phone_inbox_sources':
     case 'phone_agent_followup':
       return Symbols.inbox;
     case 'phone_live_screen':
@@ -230,6 +243,7 @@ function entryTint(id: string): ResourceColor {
     case 'phone_language_options':
       return Colors.indigo;
     case 'models':
+    case 'repositories':
     case 'assistant':
     case 'phone_look_avatar':
     case 'labs':
@@ -238,6 +252,7 @@ function entryTint(id: string): ResourceColor {
     case 'owner_approval':
     case 'saved_prompts':
     case 'weekly_review':
+    case 'skills':
     case 'privacy':
     case 'phone_xiaoyi':
     case 'phone_default_permissions':
@@ -247,15 +262,13 @@ function entryTint(id: string): ResourceColor {
     case 'ssh':
       return Colors.teal;
     case 'integrations':
-    case 'channels':
-    case 'phone_inbox_sources':
-    case 'connectors':
     case 'phone_hubs':
       return Colors.positive;
     case 'phone_meeting_options':
     case 'schedules':
     case 'phone_knowledge_selection':
     case 'memory':
+    case 'about_me':
     case 'phone_agent_layout':
     case 'navigation_order':
       return Colors.working;
@@ -268,8 +281,6 @@ function entryArtwork(id: string): Resource | undefined {
   switch (id) {
     case 'models': return $r('app.media.phone_settings_model');
     case 'assistant': return $r('app.media.phone_settings_profile');
-    case 'channels': return $r('app.media.phone_settings_channels');
-    case 'connectors': return $r('app.media.phone_settings_connectors');
     case 'phone_knowledge_selection': return $r('app.media.phone_settings_knowledge');
     case 'phone_meeting_options': return $r('app.media.phone_settings_meeting');
     case 'phone_language_options': return $r('app.media.phone_settings_language');
@@ -294,6 +305,9 @@ function entryLabel(id: string, labelResolver: (page: string) => string): string
   if (id === 'assistant') return tr('phone_settings_profile');
   if (id === 'labs') return tr('labs_title');
   if (id === 'integrations') return tr('integrations_v2_title');
+  if (id === 'repositories') return tr('repos_title');
+  if (id === 'skills') return tr('skills_title');
+  if (id === 'about_me') return tr('settings_v2_about_me_title');
   if (id === 'standing_authorizations') return tr('standing_auth_title');
   if (id === 'assistant_watches') return tr('assistant_watches_title');
   if (id === 'owner_approval') return tr('owner_approval_title');
@@ -325,8 +339,7 @@ function buildVisibilityContext(model: ClientModel): SettingsV2VisibilityContext
     pairedHub: !!model.profile.id && !model.demo,
     features: model.features,
     hasScreenSharing: screenSharing,
-    hasAlarms: canIUse('SystemCapability.Notification.ReminderAgent'),
-    useIntegrationsV2: model.useIntegrationsV2()
+    hasAlarms: canIUse('SystemCapability.Notification.ReminderAgent')
   };
 }
 
@@ -368,11 +381,6 @@ function entrySubtitle(
       : model.ssh.phase === 'connected'
         ? 'phone_hub_connected_ssh'
         : 'phone_hub_connected');
-  }
-  if (id === 'labs') {
-    const unseenTodos = model.labsSeen !== null && !model.labsSeen.includes('todos_v2');
-    const unseenIntegrations = model.integrationsV2Supported && model.labsSeen !== null && !model.labsSeen.includes('integrations_v2');
-    return (unseenTodos || unseenIntegrations) ? tr('labs_new_badge') : '';
   }
   if (id === 'hub_update') {
     const message = phoneHubUpdateMessage(
@@ -677,75 +685,117 @@ export struct SettingsV2CategoryView {
 
   build() {
     Stack() {
-      List({ space: Tokens.spaceM }) {
-        if (this.meta?.assistantScoped) {
-          ListItem() {
-            SettingsV2ScopeBanner({ model: this.model, elevated: this.elevated, showSwitcher: true })
-          }
+      if (this.category === 'repositories') {
+        Column({ space: 0 }) {
+          SettingsV2ScopeBanner({ model: this.model, elevated: this.elevated, showSwitcher: true })
+            .padding({ left: PhoneStyle.page, right: PhoneStyle.page, top: Tokens.spaceM })
+          RepositoriesSettingsPage({ model: this.model, elevated: this.elevated })
+            .layoutWeight(1)
         }
-
-        if (this.category === 'assistant' && !this.model.demo) {
-          ListItem() {
-            ChecklistSettingsRow({
-              model: this.model,
-              elevated: this.elevated,
-              refreshRevision: this.checklistRefreshRev,
-              onOpen: () => {
-                this.loadOnboardingPersistence();
-                this.checklistOpen = true;
-              }
-            })
-          }
-        }
-
-        if (this.meta?.hintKey) {
-          ListItem() {
-            Text(tr(this.meta.hintKey))
-              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
-              .fontColor(Colors.secondary)
-              .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
-              .width('100%')
-          }
-        }
-
-        ListItem() {
-          Column() {
-            ForEach(this.entries, (entry: SettingsV2EntryMeta, ix: number) => {
-              PhoneSettingsRow({
-                elevated: this.elevated,
-                label: entryLabel(entry.id, this.label),
-                detail: entrySubtitle(entry.id, this.model, this.meeting, this.translationStore, this.v2Store.hubUpdateRaw),
-                symbol: entryIcon(entry.id),
-                artwork: entryArtwork(entry.id),
-                tint: entryTint(entry.id),
-                identity: 'settings_v2.entry.' + entry.id,
-                last: ix === this.entries.length - 1,
-                action: () => this.openEntry(entry.routePage || entry.id)
-              })
-            }, (entry: SettingsV2EntryMeta) => entry.id + ':' + String(this.entries.length) + ':' +
-              entrySubtitle(entry.id, this.model, this.meeting, this.translationStore, this.v2Store.hubUpdateRaw))
-          }
-          .width('100%')
-          .clip(true)
-          .backgroundColor(Colors.card(this.elevated))
-          .borderRadius(PhoneStyle.cardRadius)
-          .border({
-            width: PhoneStyle.surfaceEdgeWidth(0.5),
-            color: PhoneStyle.cardBorder(this.env.dark),
-            radius: PhoneStyle.cardRadius
+        .width('100%')
+        .height('100%')
+        .backgroundColor(Colors.listGroup(this.elevated))
+        .id('settings_v2.category.repositories')
+      } else if (this.category === 'skills') {
+        Column({ space: 0 }) {
+          SettingsV2ScopeBanner({ model: this.model, elevated: this.elevated, showSwitcher: true })
+            .padding({ left: PhoneStyle.page, right: PhoneStyle.page, top: Tokens.spaceM })
+          SkillsSettingsPage({
+            model: this.model,
+            elevated: this.elevated,
+            onOpenSavedPrompts: () => {
+              this.savedPromptsOpen = true;
+            }
           })
-          .shadow(PhoneStyle.cardElevation(this.env.dark))
+            .layoutWeight(1)
         }
+        .width('100%')
+        .height('100%')
+        .backgroundColor(Colors.listGroup(this.elevated))
+        .id('settings_v2.category.skills')
+      } else {
+        List({ space: Tokens.spaceM }) {
+          if (this.meta?.assistantScoped) {
+            ListItem() {
+              SettingsV2ScopeBanner({ model: this.model, elevated: this.elevated, showSwitcher: true })
+            }
+          }
+
+          if (this.category === 'assistant' && !this.model.demo) {
+            ListItem() {
+              ChecklistSettingsRow({
+                model: this.model,
+                elevated: this.elevated,
+                refreshRevision: this.checklistRefreshRev,
+                onOpen: () => {
+                  this.loadOnboardingPersistence();
+                  this.checklistOpen = true;
+                }
+              })
+            }
+          }
+
+          if (this.meta?.hintKey) {
+            ListItem() {
+              Text(tr(this.meta.hintKey))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                .fontColor(Colors.secondary)
+                .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+                .width('100%')
+            }
+          }
+
+          ListItem() {
+            Column() {
+              ForEach(this.entries, (entry: SettingsV2EntryMeta, ix: number) => {
+                PhoneSettingsRow({
+                  elevated: this.elevated,
+                  label: entryLabel(entry.id, this.label),
+                  detail: entrySubtitle(entry.id, this.model, this.meeting, this.translationStore, this.v2Store.hubUpdateRaw),
+                  symbol: entryIcon(entry.id),
+                  artwork: entryArtwork(entry.id),
+                  tint: entryTint(entry.id),
+                  identity: 'settings_v2.entry.' + entry.id,
+                  last: ix === this.entries.length - 1,
+                  action: () => this.openEntry(entry.routePage || entry.id)
+                })
+              }, (entry: SettingsV2EntryMeta) => entry.id + ':' + String(this.entries.length) + ':' +
+                entrySubtitle(entry.id, this.model, this.meeting, this.translationStore, this.v2Store.hubUpdateRaw))
+            }
+            .width('100%')
+            .clip(true)
+            .backgroundColor(Colors.card(this.elevated))
+            .borderRadius(PhoneStyle.cardRadius)
+            .border({
+              width: PhoneStyle.surfaceEdgeWidth(0.5),
+              color: PhoneStyle.cardBorder(this.env.dark),
+              radius: PhoneStyle.cardRadius
+            })
+            .shadow(PhoneStyle.cardElevation(this.env.dark))
+          }
+
+          if (this.category === 'safety' && this.model.connected && !this.model.demo) {
+            ListItem() {
+              OutboundSafetySettingsSection({ model: this.model, elevated: this.elevated })
+            }
+          }
+
+          if (this.category === 'automation' && this.model.connected && !this.model.demo) {
+            ListItem() {
+              AutonomyAutomationSettingsSection({ model: this.model, elevated: this.elevated })
+            }
+          }
+        }
+        .cachedCount(5)
+        .width('100%')
+        .height('100%')
+        .padding({ left: PhoneStyle.page, right: PhoneStyle.page, top: Tokens.spaceM, bottom: Tokens.spaceXl })
+        .backgroundColor(Colors.listGroup(this.elevated))
+        .id('settings_v2.category.' + this.category)
       }
-      .cachedCount(5)
-      .width('100%')
-      .height('100%')
-      .padding({ left: PhoneStyle.page, right: PhoneStyle.page, top: Tokens.spaceM, bottom: Tokens.spaceXl })
-      .backgroundColor(Colors.listGroup(this.elevated))
-      .id('settings_v2.category.' + this.category)
 
       Column().width(0).height(0).bindSheet($$this.savedPromptsOpen, this.savedPromptsSheetBuilder(), {
         height: SheetSize.LARGE,
@@ -779,6 +829,9 @@ export struct SettingsV2Home {
   @Param label: (page: string) => string = resolveSettingsLabelKey;
   @Event onOpen: (page: string) => void = () => {};
   @Event onStartFirstChat: () => void = () => {};
+  @Event onPair: () => void = () => {};
+  @Event onDemo: () => void = () => {};
+  @Event onExitDemo: () => void = () => {};
   @Event onQueryChange: (query: string) => void = () => {};
   @Event onDismissSearch: () => void = () => {};
 
@@ -881,6 +934,10 @@ export struct SettingsV2Home {
   private openCategory(category: SettingsV2CategoryId): void {
     const target = resolveSettingsV2CategoryDestination(category, this.visibilityContext);
     this.openEntry(target.page);
+  }
+
+  @Computed get accessMode(): SettingsV2AccessMode {
+    return resolveSettingsV2AccessMode(!!this.model.profile.id, this.model.demo, this.model.connected);
   }
 
   @Computed get visibilityContext(): SettingsV2VisibilityContext {
@@ -1271,6 +1328,248 @@ export struct SettingsV2Home {
     }
   }
 
+  @Builder unpairedCard() {
+    Column({ space: Tokens.spaceM }) {
+      Row({ space: Tokens.spaceM }) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.qrcode'))
+            .fontSize('18vp')
+            .fontColor([Colors.ai])
+            .accessibilityLevel('no')
+        }
+        .width(34)
+        .height(34)
+        .borderRadius(Tokens.radiusControl)
+        .backgroundColor(Colors.aiWash)
+        .flexShrink(0)
+
+        Column({ space: Tokens.spaceXxs }) {
+          Text(tr('phone_connect_hub'))
+            .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .fontWeight(600)
+            .fontColor(Colors.ink)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(tr('settings_v2_unpaired_hint'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(Colors.secondary)
+            .maxLines(4)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+
+      if (this.env.fontScale >= 1.3 || this.env.isCompactSlab) {
+        Column({ space: Tokens.spaceS }) {
+          Button(tr('craft_onboarding_action_pair_hub'), { type: ButtonType.Capsule })
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.controlBar, minWidth: Tokens.controlBar })
+            .backgroundColor(Colors.action)
+            .fontColor(Colors.onAction)
+            .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+            .fontWeight(FontWeight.Medium)
+            .accessibilityText(tr('craft_onboarding_action_pair_hub'))
+            .onClick(() => {
+              Haptics.tap();
+              this.onPair();
+            })
+            .id('settings_v2.unpaired.pair')
+          Button(tr('phone_local_demo'), { type: ButtonType.Capsule })
+            .width('100%')
+            .attributeModifier(ButtonStyles.secondaryFor(this.env.isCompactSlab))
+            .constraintSize({ minHeight: Tokens.controlBar, minWidth: Tokens.controlBar })
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .accessibilityText(tr('phone_local_demo'))
+            .onClick(() => {
+              Haptics.tap();
+              this.onDemo();
+            })
+            .id('settings_v2.unpaired.demo')
+        }
+        .width('100%')
+      } else {
+        Row({ space: Tokens.spaceS }) {
+          Button(tr('craft_onboarding_action_pair_hub'), { type: ButtonType.Capsule })
+            .layoutWeight(1)
+            .constraintSize({ minHeight: Tokens.controlBar, minWidth: Tokens.controlBar })
+            .backgroundColor(Colors.action)
+            .fontColor(Colors.onAction)
+            .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+            .fontWeight(FontWeight.Medium)
+            .accessibilityText(tr('craft_onboarding_action_pair_hub'))
+            .onClick(() => {
+              Haptics.tap();
+              this.onPair();
+            })
+            .id('settings_v2.unpaired.pair')
+          Button(tr('phone_local_demo'), { type: ButtonType.Capsule })
+            .layoutWeight(1)
+            .attributeModifier(ButtonStyles.secondaryFor(this.env.isCompactSlab))
+            .constraintSize({ minHeight: Tokens.controlBar, minWidth: Tokens.controlBar })
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .accessibilityText(tr('phone_local_demo'))
+            .onClick(() => {
+              Haptics.tap();
+              this.onDemo();
+            })
+            .id('settings_v2.unpaired.demo')
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(Tokens.spaceM)
+    .backgroundColor(Colors.card(this.elevated))
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({
+      width: PhoneStyle.surfaceEdgeWidth(0.5),
+      color: PhoneStyle.cardBorder(this.env.dark),
+      radius: PhoneStyle.cardRadius
+    })
+    .shadow(PhoneStyle.cardElevation(this.env.dark))
+    .id('settings_v2.unpaired_card')
+  }
+
+  @Builder demoCard() {
+    Column({ space: Tokens.spaceM }) {
+      Row({ space: Tokens.spaceM }) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.wand_and_stars'))
+            .fontSize('18vp')
+            .fontColor([Colors.working])
+            .accessibilityLevel('no')
+        }
+        .width(34)
+        .height(34)
+        .borderRadius(Tokens.radiusControl)
+        .backgroundColor(Colors.workingWash)
+        .flexShrink(0)
+
+        Column({ space: Tokens.spaceXxs }) {
+          Row({ space: Tokens.spaceS }) {
+            Text(tr('local_demo'))
+              .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('cardTitle'))
+              .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+              .fontWeight(600)
+              .fontColor(Colors.ink)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            PersonaStatusPill({
+              tone: 'working',
+              label: tr('widget_demo_badge'),
+              showDot: false,
+              identity: 'settings_v2.demo_badge'
+            })
+          }
+          Text(tr('settings_v2_demo_hint'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(Colors.secondary)
+            .maxLines(4)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+
+      if (this.env.fontScale >= 1.3 || this.env.isCompactSlab) {
+        Column({ space: Tokens.spaceS }) {
+          Button(tr('leave_demo'), { type: ButtonType.Capsule })
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.controlBar, minWidth: Tokens.controlBar })
+            .backgroundColor(Colors.action)
+            .fontColor(Colors.onAction)
+            .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+            .fontWeight(FontWeight.Medium)
+            .accessibilityText(tr('leave_demo'))
+            .onClick(() => {
+              Haptics.tap();
+              this.onPair();
+            })
+            .id('settings_v2.demo.pair')
+          Button(tr('demo_mode_exit'), { type: ButtonType.Capsule })
+            .width('100%')
+            .attributeModifier(ButtonStyles.secondaryFor(this.env.isCompactSlab))
+            .constraintSize({ minHeight: Tokens.controlBar, minWidth: Tokens.controlBar })
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .accessibilityText(tr('demo_mode_exit'))
+            .onClick(() => {
+              Haptics.tap();
+              this.onExitDemo();
+            })
+            .id('settings_v2.demo.exit')
+        }
+        .width('100%')
+      } else {
+        Row({ space: Tokens.spaceS }) {
+          Button(tr('leave_demo'), { type: ButtonType.Capsule })
+            .layoutWeight(1)
+            .constraintSize({ minHeight: Tokens.controlBar, minWidth: Tokens.controlBar })
+            .backgroundColor(Colors.action)
+            .fontColor(Colors.onAction)
+            .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+            .fontWeight(FontWeight.Medium)
+            .accessibilityText(tr('leave_demo'))
+            .onClick(() => {
+              Haptics.tap();
+              this.onPair();
+            })
+            .id('settings_v2.demo.pair')
+          Button(tr('demo_mode_exit'), { type: ButtonType.Capsule })
+            .layoutWeight(1)
+            .attributeModifier(ButtonStyles.secondaryFor(this.env.isCompactSlab))
+            .constraintSize({ minHeight: Tokens.controlBar, minWidth: Tokens.controlBar })
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .accessibilityText(tr('demo_mode_exit'))
+            .onClick(() => {
+              Haptics.tap();
+              this.onExitDemo();
+            })
+            .id('settings_v2.demo.exit')
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(Tokens.spaceM)
+    .backgroundColor(Colors.card(this.elevated))
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({
+      width: PhoneStyle.surfaceEdgeWidth(0.5),
+      color: PhoneStyle.cardBorder(this.env.dark),
+      radius: PhoneStyle.cardRadius
+    })
+    .shadow(PhoneStyle.cardElevation(this.env.dark))
+    .id('settings_v2.demo_card')
+  }
+
   build() {
     Stack() {
       List({ space: Tokens.spaceM }) {
@@ -1282,16 +1581,26 @@ export struct SettingsV2Home {
           this.searchResultsView(this.searchResults)
         } else {
           if (!this.modifiedOnly) {
-            ListItem() {
-              ChecklistSettingsRow({
-                model: this.model,
-                elevated: this.elevated,
-                refreshRevision: this.checklistRefreshRev,
-                onOpen: () => {
-                  this.loadOnboardingPersistence();
-                  this.checklistOpen = true;
-                }
-              })
+            if (this.accessMode === 'unpaired') {
+              ListItem() {
+                this.unpairedCard()
+              }
+            } else if (this.accessMode === 'demo') {
+              ListItem() {
+                this.demoCard()
+              }
+            } else {
+              ListItem() {
+                ChecklistSettingsRow({
+                  model: this.model,
+                  elevated: this.elevated,
+                  refreshRevision: this.checklistRefreshRev,
+                  onOpen: () => {
+                    this.loadOnboardingPersistence();
+                    this.checklistOpen = true;
+                  }
+                })
+              }
             }
           }
 
@@ -1414,6 +1723,9 @@ export struct SettingsV2View {
   @Param label: (page: string) => string = resolveSettingsLabelKey;
   @Event onOpen: (page: string) => void = () => {};
   @Event onStartFirstChat: () => void = () => {};
+  @Event onPair: () => void = () => {};
+  @Event onDemo: () => void = () => {};
+  @Event onExitDemo: () => void = () => {};
   @Event onQueryChange: (query: string) => void = () => {};
   @Event onDismissSearch: () => void = () => {};
 
@@ -1435,6 +1747,9 @@ export struct SettingsV2View {
         showDismissSearch: this.showDismissSearch,
         label: this.label,
         onOpen: (page: string) => this.onOpen(page),
+        onPair: () => this.onPair(),
+        onDemo: () => this.onDemo(),
+        onExitDemo: () => this.onExitDemo(),
         onQueryChange: (q: string) => this.onQueryChange(q),
         onDismissSearch: () => this.onDismissSearch(),
         onStartFirstChat: () => this.onStartFirstChat()

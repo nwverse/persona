@@ -11,6 +11,21 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// IsRewindSnapshotUserItem reports whether it is a real, non-automated user text item
+// eligible as a conversation rewind/edit target or prompt-count boundary.
+func IsRewindSnapshotUserItem(it proto.Item) bool {
+	if it.Role != "user" || it.Kind != proto.KindText {
+		return false
+	}
+	if it.Queued || it.Wake || it.From != "" || it.Injected != nil || it.Task != nil {
+		return false
+	}
+	if it.Source != nil || prompts.ItemSource(it) != nil {
+		return false
+	}
+	return true
+}
+
 // IsSubagentNotice reports whether an item is a leading internal subagent notice from runtime adapters.
 func IsSubagentNotice(it proto.Item) bool {
 	if it.Role != "system" || it.Kind != proto.KindNotice {
@@ -87,6 +102,10 @@ const (
 	OriginTask      = "task"
 	OriginSpawned   = "spawned"
 	OriginLarkAgent = "lark_agent"
+	// OriginAside is a side chat opened beside another assistant conversation (internal/assistant/aside,
+	// docs/assistant/assistant.md "Side chats"), noted as it opens and never guessed; origin_ref is that conversation's
+	// public id.
+	OriginAside = "aside"
 )
 
 // Title markers used to identify which conversations the hub opened.

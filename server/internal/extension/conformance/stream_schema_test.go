@@ -18,8 +18,12 @@ func TestStreamContractsDoNotActivateRuntime(t *testing.T) {
 	// inbox_group_state is intentionally active: the manager accepts grouped read/replied state and fallback
 	// assignments to handled events. tool_images is too (#8484), and tool_views carries out-of-band views from
 	// connector tool answers (#14730). release_entities enables verified cross-source release correlation.
-	// Other runtime capabilities remain contract-only.
-	if !reflect.DeepEqual(extension.HubCapabilities(), []string{extension.HubInboxGroup, extension.HubInboxGroupState, extension.HubToolImages, extension.HubToolViews, extension.HubReleaseEntities}) {
+	// memory_applicability and memory_applicability_reincluded advertise the memory applicability wire contract.
+	// assistant_session_places advertises the bounded batch coordinate lookup. style_cards advertises the tone-card
+	// calls (style.resolve, style.current, style.propose, style.proposal).
+	// model_candidate_effort advertises per-candidate reasoning effort on model.complete.
+	// appointment_calls enables ringing and status for approved bookings. Other capabilities remain contract-only.
+	if !reflect.DeepEqual(extension.HubCapabilities(), []string{extension.HubInboxGroup, extension.HubInboxGroupState, extension.HubToolImages, extension.HubToolViews, extension.HubReleaseEntities, extension.HubMemoryApplicability, extension.HubMemoryApplicabilityReincluded, extension.HubAssistantSessionPlaces, extension.HubStyleCards, extension.HubAppointments, extension.HubModelCandidateEffort, extension.HubAppointmentCalls, extension.HubModelCacheSystem}) {
 		t.Fatalf("hub capabilities changed without an intentional runtime rollout: %v", extension.HubCapabilities())
 	}
 	for _, dir := range []string{"", "invalid"} {

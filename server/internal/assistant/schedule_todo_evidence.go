@@ -9,7 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -135,7 +137,7 @@ func (s *Service) scheduledTodoSnapshot(ctx context.Context, task schedule.Task,
 			out.Unreadable[key] = true
 			continue
 		}
-		_, answer := turnExchange(items)
+		_, answer := turnread.Exchange(items)
 		if answer != "" && !schedule.ApiErrorText(answer) {
 			// Hash the pair, not a NUL-delimited string that JSONB cannot store.
 			out.Answers[key] = evidenceHash(answer)
@@ -190,15 +192,17 @@ func (s *Service) raiseScheduledTodo(ctx context.Context, task schedule.Task, ru
 	}
 	// Never overwrite another question already waiting for the owner, and ask only once the task went without progress
 	// for as long as the no_progress signal waits (scheduleAskAfter): two short windows are no reason on a long task.
-	due := quiet > 0 && quiet >= s.scheduleAskAfter(t)
+	due := quiet > 0 && quiet >= s.scheduleAskAfter(t) && !autonomy.StallStaysWithSupervisor(s.settings(ctx).OrchestrationPolicy, task.StallPolicy, progress.Snapshot.Waiting)
 	if result.NoProgress >= 2 && due && !progress.Escalated && t.Supervision.State != reviewNeedsUser {
 		change := i18n.T(lang, "assistant-schedule.todo_change")
 		wait := i18n.T(lang, "assistant-schedule.todo_wait")
 		args, _ := json.Marshal(map[string]any{
 			"todo_id": t.ID, "verdict": reviewNeedsUser, "why_owner": whyPriority,
-			"note":      detail + "\n" + progress.EscalationRun,
-			"reason":    i18n.T(lang, "assistant-schedule.todo_decide", i18n.Args{"reason": result.Reason}),
-			"recommend": change, "cost_of_waiting": i18n.T(lang, "assistant-schedule.todo_wait_cost"),
+			"note":           detail + "\n" + progress.EscalationRun,
+			"reason":         i18n.T(lang, "assistant-schedule.todo_decide", i18n.Args{"reason": result.Reason}),
+			"prior_decision": i18n.T(lang, "assistant-decision_brief.none_recorded"),
+			"new_context":    detail,
+			"recommend":      change, "cost_of_waiting": i18n.T(lang, "assistant-schedule.todo_wait_cost"),
 			"options": []DecisionOption{
 				{Label: change, LeadsTo: i18n.T(lang, "assistant-schedule.todo_change_result")},
 				{Label: wait, LeadsTo: i18n.T(lang, "assistant-schedule.todo_wait_result")},

@@ -3,11 +3,11 @@ import { t } from "../../i18n";
 import { api, ApiError, credentialOwner, errorText, invalidateInFlightGets, subscribeCredentialOwner } from "../../lib/api";
 import { MANAGER_HEADER, onDefaultManager, onManagerChoice, useShownManager } from "../../lib/manager-choice";
 import { modelPurpose, providerAgent, type ModelConfigurationBody, type ModelProvider, type ModelPurpose } from "../../lib/model-config";
-import { modelConfiguration, permissionModesForLauncher, permissionModesForProvider, saveModelPurpose, supportsField } from "../../lib/model-config-execution";
-import { BYPASS_MODE, BYPASS_WARNING, listedModeOption, modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
+import { modelInheritanceConfiguration, permissionModesForLauncher, permissionModesForProvider, saveModelPurpose, supportsField } from "../../lib/model-config-execution";
+import { BYPASS_MODE, bypassWarning, listedModeOption, modeTitle, permissionModes } from "../../lib/session-actions";
 import { Button, Dialog, Loading, Switch, toast } from "../../ui/atoms";
 import { onDemand } from "../../lib/on-demand";
-import { getState, patchAssistant } from "../../lib/store";
+import { getState, onHubEvent, patchAssistant } from "../../lib/store";
 import { Group, Row } from "./SettingsParts";
 
 let managerGeneration = 0;
@@ -60,7 +60,7 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
     if (fresh) invalidateInFlightGets("/model-config");
     if (!current()) return false;
     try {
-      const next = await modelConfiguration(manager);
+      const next = await modelInheritanceConfiguration(manager);
       if (!current() || at !== loads.current) return false;
       setData(next);
       setError("");
@@ -156,14 +156,19 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
                 onChange={(event) => void saveGlobalDefault(event.target.value)}
               >
                 <option value="" disabled>{t("settings-modelconfiguration.global_default_unset")}</option>
-                {PERMISSION_MODES.map((mode) => (
+                {permissionModes().map((mode) => (
                   <option key={mode.id} value={mode.id}>{mode.title}</option>
                 ))}
               </select>
             </Row>
           </div>
         )}
-        {manager && <ApprovalExplanationSetting manager={manager} isCurrent={current} />}
+        {manager && <>
+          <ApprovalSwitch manager={manager} isCurrent={current} field="approval_plain_explain"
+            label={t("approval-action.setting_title")} hint={t("approval-action.setting_hint")} />
+          <ApprovalSwitch manager={manager} isCurrent={current} field="auto_approve_reversible_settings"
+            label={t("settings-modelconfiguration.reversible_settings_title")} hint={t("settings-modelconfiguration.reversible_settings_hint")} />
+        </>}
         {data && editable.length === 0 && (
           <p className="px-4 py-3 text-label text-ink-3">{t("settings-modelconfiguration.safety_approvals_empty")}</p>
         )}
@@ -216,45 +221,57 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
   );
 }
 
-type ApprovalPreference = { manager?: string; approval_plain_explain?: boolean };
+type ApprovalField = "approval_plain_explain" | "auto_approve_reversible_settings";
+type ApprovalPreference = { manager?: string } & Partial<Record<ApprovalField, boolean>>;
 
-function ApprovalExplanationSetting({ manager, isCurrent }: { manager: string; isCurrent: () => boolean }) {
+function ApprovalSwitch({ manager, isCurrent, field, label, hint }: {
+  manager: string; isCurrent: () => boolean; field: ApprovalField; label: string; hint: string;
+}) {
   const [on, setOn] = useState<boolean>();
-  const [busy, setBusy] = useState(false);
+  const [draft, setDraft] = useState<boolean>();
   const headers = { [MANAGER_HEADER]: manager };
   const confirmed = (value: boolean) => {
     setOn(value);
-    if (getState().assistant?.manager === manager) patchAssistant({ approval_plain_explain: value });
+    if (getState().assistant?.manager === manager) patchAssistant({ [field]: value });
   };
   useEffect(() => {
-    const controller = new AbortController();
-    void api<ApprovalPreference>("/assistant", { headers, signal: controller.signal }).then(profile => {
-      if (!controller.signal.aborted && isCurrent() && profile.manager === manager && typeof profile.approval_plain_explain === "boolean") {
-        confirmed(profile.approval_plain_explain);
-      }
-    }).catch(() => {});
-    return () => controller.abort();
-  }, [manager]);
+    let controller: AbortController | undefined;
+    const load = () => {
+      controller?.abort();
+      const request = new AbortController();
+      controller = request;
+      void api<ApprovalPreference>("/assistant", { headers, signal: request.signal }).then(profile => {
+        const value = profile[field];
+        if (!request.signal.aborted && isCurrent() && profile.manager === manager && typeof value === "boolean") {
+          confirmed(value);
+        }
+      }).catch(() => {});
+    };
+    load();
+    const stop = onHubEvent("assistant_settings", (event) => {
+      if (event.manager === manager) load();
+    });
+    return () => { stop(); controller?.abort(); };
+  }, [manager, field]);
   if (on === undefined) return null;
-  const label = t("approval-action.setting_title");
   const save = async (value: boolean) => {
-    if (busy || !isCurrent()) return;
-    setBusy(true);
+    if (draft !== undefined || !isCurrent()) return;
+    setDraft(value);
     try {
-      const result = await api<ApprovalPreference>("/assistant", { method: "PUT", headers, json: { approval_plain_explain: value } });
+      const result = await api<ApprovalPreference>("/assistant", { method: "PUT", headers, json: { [field]: value } });
       if (!isCurrent()) return;
-      if (result.manager !== manager || result.approval_plain_explain !== value) {
+      if (result.manager !== manager || result[field] !== value) {
         throw new Error(t("settings-assistantsettings.default_permissions_unconfirmed"));
       }
       confirmed(value);
     } catch (error) {
       if (isCurrent()) toast(errorText(error), "error");
     } finally {
-      setBusy(false);
+      setDraft(undefined);
     }
   };
-  return <Row label={label} hint={t("approval-action.setting_hint")} wrapHint>
-    <Switch on={on} onChange={value => void save(value)} disabled={busy} label={label} />
+  return <Row label={label} hint={hint} wrapHint>
+    <Switch on={draft ?? on} onChange={value => void save(value)} disabled={draft !== undefined} label={label} />
   </Row>;
 }
 
@@ -352,7 +369,7 @@ function SafetyPurposeEditor({ manager, purpose: p, purposes, providers, default
         </select>
         <span className={`mt-1 block text-submeta ${effectiveIsBypass ? "text-red" : "text-ink-3"}`}>
           {effectiveIsBypass
-            ? BYPASS_WARNING
+            ? bypassWarning()
             : modes.find((mode) => mode.id === draft)?.detail ?? t(p.id === "inbox.agent" ? "settings-modelconfiguration.permission_mode_hint_inbox" : "settings-modelconfiguration.permission_mode_hint")}
         </span>
       </label>

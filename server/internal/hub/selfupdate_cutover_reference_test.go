@@ -9,14 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"syscall"
@@ -27,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/hub/upgradetest"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,6 +38,7 @@ const (
 	cutoverNext     = "persona-cutover-drill-build-2"
 	cutoverToken    = "cutover-drill-access"
 	cutoverFixture  = "PERSONA_CUTOVER_DRILL_CANDIDATE"
+	cutoverPolicy   = "PERSONA_CUTOVER_DRILL_POLICY"
 )
 
 func referenceBuild(stamp string) update.Build {
@@ -66,7 +66,7 @@ func runCutoverFixture() (int, bool) {
 	var err error
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	hubCutoverRegistry = referenceSplitRegistry
+	hubCutoverRegistry, hubCutoverPolicy = referenceSplitRegistry, func() (json.RawMessage, error) { return []byte(os.Getenv(cutoverPolicy)), nil }
 	hubCutoverCompatibility = referenceSplitCompatibility
 	assistantCommand = func(ctx context.Context) (*exec.Cmd, error) {
 		program, err := os.Executable()
@@ -81,7 +81,8 @@ func runCutoverFixture() (int, bool) {
 	case "hub":
 		switch os.Args[2] {
 		case "preflight":
-			err = installupgrade.ServeHubPreflightWithRegistry(ctx, os.Stdin, os.Stdout, build.Number, referenceSplitRegistry(), referenceSplitCompatibility)
+			err = installupgrade.ServeHubPreflightWithRegistry(ctx, os.Stdin, os.Stdout, build.Number,
+				[]byte(os.Getenv(cutoverPolicy)), referenceSplitRegistry(), referenceSplitCompatibility)
 		case "run":
 			err = Serve(ctx, build)
 		case "slot":
@@ -133,15 +134,12 @@ func isDrillPreviousProgram() bool {
 func referenceSplitRegistry() installupgrade.Registry {
 	var registry installupgrade.Registry
 	for _, spec := range []struct {
-		track        db.MigrationTrack
-		prerequisite string
-	}{{db.HubMigrationTrack(), ""}, {db.ManagerMigrationTrack(), "0428_manager_moved.sql"}} {
-		var required []string
-		if spec.prerequisite != "" {
-			required = append(required, spec.prerequisite)
-		}
+		track         db.MigrationTrack
+		prerequisites []string
+	}{{db.HubMigrationTrack(), nil}, {db.ManagerMigrationTrack(), []string{"0428_manager_moved.sql"}}} {
 		unit := installupgrade.NewMigrationUnit(db.ControlledMigration{
-			Track: spec.track, ID: "split-drill-entries", FromGeneration: db.BaselineGeneration, RequiredMigrations: required,
+			Track: spec.track, ID: "split-drill-entries", FromGeneration: db.CurrentCompatibility(spec.track).Write.Max,
+			RequiredMigrations: spec.prerequisites,
 			Transform: func(ctx context.Context, sql db.MigrationSQL) error {
 				_, err := sql.Exec(ctx, `CREATE TABLE upgrade_drill_headers (id int PRIMARY KEY);
 					CREATE TABLE upgrade_drill_bodies (id int PRIMARY KEY REFERENCES upgrade_drill_headers, body text NOT NULL);
@@ -170,7 +168,7 @@ func referenceSplitRegistry() installupgrade.Registry {
 
 func referenceSplitCompatibility(track db.MigrationTrack) db.CompatibilityPolicy {
 	p := db.CurrentCompatibility(track)
-	p.Read.Max, p.Write.Max = 2, 2
+	p.Read.Max, p.Write.Max = p.Read.Max+1, p.Write.Max+1
 	if track == db.ManagerMigrationTrack() {
 		p.Read.Min, p.Write.Min = 2, 2
 	}
@@ -230,22 +228,6 @@ func runReferenceManager(ctx context.Context, stop context.CancelFunc, build upd
 	return nil
 }
 
-type drillManifest struct {
-	FromVersion string             `json:"from_version"`
-	ToVersion   string             `json:"to_version"`
-	Files       []backup.FileEntry `json:"files"`
-	Previous    []string           `json:"previous_programs"`
-	Databases   []struct {
-		Part     string `json:"part"`
-		Identity string `json:"identity"`
-		Parked   string `json:"parked_database"`
-		From     int64  `json:"from_generation"`
-		To       int64  `json:"to_generation"`
-		Park     string `json:"park_command"`
-		Restore  string `json:"restore_command"`
-	} `json:"databases"`
-}
-
 func TestReferenceHubBuiltinSplitTableCutover(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the process fixture stamps ELF executables")
@@ -266,11 +248,6 @@ func TestReferenceHubBuiltinSplitTableCutover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Publishing a launcher keeps the release fixture small even when the test program has race instrumentation.
-	// The launcher execs the candidate Hub in the same process that the real Edge or Watchdog starts.
-	launcher := []byte("#!/bin/sh\nexport " + cutoverFixture + "=" + cutoverNext + " GORACE=atexit_sleep_ms=0\nexec '" + strings.ReplaceAll(exe, "'", "'\"'\"'") + "' \"$@\"\n")
-	compressed := gz(launcher)
-	digest := fmt.Sprintf("%x", sha256.Sum256(launcher))
 	previous := append(binary, cutoverPrevious...)
 
 	for _, tc := range []struct {
@@ -284,7 +261,12 @@ func TestReferenceHubBuiltinSplitTableCutover(t *testing.T) {
 		{name: "committed_restore_starts_previous_program", hub: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runSplitTableDrill(t, base, previous, compressed, digest, tc.hub, tc.dumpFails, tc.assertFails, tc.noEdge)
+			// Publishing a launcher keeps the release fixture small even when the test program has race instrumentation.
+			// The launcher execs the candidate Hub in the same process that the real Edge or Watchdog starts.
+			launcher := []byte("#!/bin/sh\nexport " + cutoverFixture + "=" + cutoverNext + " GORACE=atexit_sleep_ms=0\nexport " +
+				cutoverPolicy + "='" + drillRequirements(tc.hub) + "'\nexec '" + strings.ReplaceAll(exe, "'", "'\"'\"'") + "' \"$@\"\n")
+			digest := fmt.Sprintf("%x", sha256.Sum256(launcher))
+			runSplitTableDrill(t, base, previous, gz(launcher), digest, tc.hub, tc.dumpFails, tc.assertFails, tc.noEdge)
 		})
 	}
 }
@@ -312,8 +294,10 @@ func requireDrillClients(t *testing.T, base string) {
 
 func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, digest string, includeHub, dumpFails, assertFails, noEdge bool) {
 	t.Helper()
-	hubURL, hubID := drillDatabase(t, base, db.HubSet)
-	managerURL, managerID := drillDatabase(t, base, db.ManagerSet)
+	policy := db.CurrentCompatibility(db.HubMigrationTrack())
+	policy.Write.Min = policy.Write.Max
+	hubURL, hubID := upgradetest.Database(t, base, db.HubSet, db.WithMigrationCompatibility(policy))
+	managerURL, managerID := upgradetest.Database(t, base, db.ManagerSet)
 	root, err := os.MkdirTemp("", "cutover-")
 	if err != nil {
 		t.Fatal(err)
@@ -326,12 +310,7 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 	if err := os.WriteFile(target, previous, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	listener.Close()
+	address := upgradetest.Address(t)
 	source := drillPublisher(t, includeHub, compressed, digest)
 	config, err := json.Marshal(map[string]any{
 		"listen": address, "public_url": "http://" + address, "token": cutoverToken, "database_url": hubURL,
@@ -368,7 +347,7 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 	}
 	client := &http.Client{Timeout: updateRequestLimit + 10*time.Second}
 	httpBase := "http://" + address
-	run := startDrillProgram(t, target, env)
+	run := upgradetest.StartProgram(t, target, env)
 	waitDrillBuild(t, client, httpBase, referenceBuild(cutoverPrevious).Number, true)
 	waitDrillFile(t, filepath.Join(root, "manager-v1.0.0"), "first")
 	drillRequest(t, client, httpBase+"/api/v1/hub/update/check", `{}`)
@@ -400,8 +379,8 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 		if status, err := state.Inspect(); err != nil || status.Phase() != installupgrade.NoAttempt() {
 			t.Fatalf("confirmation left an active intent: %s %v", status.Phase(), err)
 		}
-		manifest, _ := readDrillManifest(t, state.BackupRoot())
-		checkDrillDatabases(t, manifest, map[string]string{"manager": managerID})
+		manifest, _ := upgradetest.ReadManifest(t, state.BackupRoot())
+		upgradetest.CheckDatabases(t, manifest, map[string]string{"manager": managerID})
 		d, err := db.Attach(t.Context(), managerURL, db.ManagerSet)
 		if err != nil {
 			t.Fatal(err)
@@ -418,7 +397,7 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 		return
 	}
 
-	run.waitExit(t)
+	run.WaitExit(t)
 	status, err := state.Inspect()
 	wantPhase := installupgrade.Committed()
 	if assertFails {
@@ -430,14 +409,14 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 	if verdict, err := state.ClaimRollback(status.AttemptID()); err != nil || verdict != installupgrade.RollbackBlocked() {
 		t.Fatalf("old program rollback was permitted: %v %v", verdict, err)
 	}
-	manifest, destination := readDrillManifest(t, state.BackupRoot())
+	manifest, destination := upgradetest.ReadManifest(t, state.BackupRoot())
 	expected := map[string]string{"manager": managerID}
 	if includeHub {
 		expected["hub"] = hubID
 	}
-	checkDrillDatabases(t, manifest, expected)
+	upgradetest.CheckDatabases(t, manifest, expected)
 	if assertFails {
-		checkDrillOldRows(t, managerURL)
+		upgradetest.CheckOldRows(t, managerURL)
 		return
 	}
 
@@ -447,25 +426,28 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 	if out, err := refused.CombinedOutput(); err == nil || !bytes.Contains(out, []byte(installupgrade.ErrInstallState.Error())) {
 		t.Fatalf("previous program accepted before restore: %v %s", err, out)
 	}
-	restoreDrill(t, base, root, target, destination, manifest)
+	upgradetest.Restore(t, base, root, target, destination, manifest)
 	assertDrillShutdownEvent(t, hubURL)
-	checkDrillOldRows(t, managerURL)
+	upgradetest.CheckOldRows(t, managerURL)
 	if err := os.Remove(filepath.Join(root, "manager-v1.0.0")); err != nil {
 		t.Fatal(err)
 	}
-	startDrillProgram(t, target, env)
+	upgradetest.StartProgram(t, target, env)
 	waitDrillBuild(t, client, httpBase, referenceBuild(cutoverPrevious).Number, true)
 	waitDrillFile(t, filepath.Join(root, "manager-v1.0.0"), "first,last")
+}
+
+func drillRequirements(includeHub bool) string {
+	if includeHub {
+		return fmt.Sprintf(`{"format":1,"hub_from_generation":%d,"manager_from_generation":1}`, db.CurrentCompatibility(db.HubMigrationTrack()).Write.Max)
+	}
+	return `{"format":1,"manager_from_generation":1}`
 }
 
 func drillPublisher(t *testing.T, includeHub bool, compressed []byte, digest string) string {
 	t.Helper()
 	build := referenceBuild(cutoverNext)
-	requirements := `{"format":1,"manager_from_generation":1}`
-	if includeHub {
-		// This branch exercises failure after both receipts committed. The fixture's Hub still requires generation 1.
-		requirements = `{"format":1,"hub_from_generation":1,"manager_from_generation":1}`
-	}
+	requirements := drillRequirements(includeHub)
 	file := update.File{Name: "personad-linux-" + runtime.GOARCH + ".gz", Size: int64(len(compressed)),
 		SHA256: fmt.Sprintf("%x", sha256.Sum256(compressed)), BinarySHA256: digest}
 	file.Served = update.ThisEdition.Served(file.Name)
@@ -484,141 +466,6 @@ func drillPublisher(t *testing.T, includeHub bool, compressed []byte, digest str
 	}))
 	t.Cleanup(server.Close)
 	return server.URL
-}
-
-func drillDatabase(t *testing.T, base string, set db.Sets) (string, string) {
-	t.Helper()
-	dsn, drop, err := dbtest.Own(t.Context(), base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(drop)
-	if dsn == base {
-		t.Skip("the recovery drill requires permission to create and rename disposable databases")
-	}
-	d, err := db.Open(t.Context(), dsn, set)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	identity, err := d.Identity(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if set == db.ManagerSet {
-		if err := d.MarkMovedIn(t.Context(), "fresh install"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := d.Transaction(t.Context(), func(tx pgx.Tx) error {
-		_, err := tx.Exec(t.Context(), `CREATE TABLE upgrade_drill_entries (id int PRIMARY KEY, body text NOT NULL);
-			INSERT INTO upgrade_drill_entries VALUES (1, 'first')`)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return dsn, identity
-}
-
-func readDrillManifest(t *testing.T, root string) (drillManifest, string) {
-	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(root, "*", "manifest.json"))
-	if err != nil || len(matches) != 1 {
-		t.Fatalf("expected one complete manifest, got %v: %v", matches, err)
-	}
-	var m drillManifest
-	raw, err := os.ReadFile(matches[0])
-	if err != nil || json.Unmarshal(raw, &m) != nil {
-		t.Fatalf("read recovery manifest: %v", err)
-	}
-	destination := filepath.Dir(matches[0])
-	if info, err := os.Stat(matches[0]); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("manifest permissions: %v %v", info, err)
-	}
-	for _, dir := range []string{root, destination} {
-		if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
-			t.Fatalf("backup directory permissions: %v %v", info, err)
-		}
-	}
-	for _, file := range m.Files {
-		path := filepath.Join(destination, file.Path)
-		info, err := os.Stat(path)
-		mode := os.FileMode(0o600)
-		if strings.HasPrefix(file.Path, "programs/") {
-			mode = 0o700
-		}
-		if err != nil || info.Mode().Perm() != mode || file.Mode != uint32(mode) {
-			t.Fatalf("backup material permissions: %s: %v %v", file.Path, info, err)
-		}
-		data, err := os.ReadFile(path)
-		if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != file.SHA256 {
-			t.Fatalf("backup material checksum: %s %v", file.Path, err)
-		}
-	}
-	if m.FromVersion != "v1.0.0" || m.ToVersion != "v2.0.0" {
-		t.Fatalf("manifest versions = %s -> %s", m.FromVersion, m.ToVersion)
-	}
-	return m, destination
-}
-
-func checkDrillDatabases(t *testing.T, m drillManifest, want map[string]string) {
-	t.Helper()
-	got := make(map[string]string)
-	for _, d := range m.Databases {
-		if d.From != 1 || d.To != 2 {
-			t.Fatalf("bad generation transition for %s: %d -> %d", d.Part, d.From, d.To)
-		}
-		got[d.Part] = d.Identity
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("manifest covers %v, want %v", got, want)
-	}
-}
-
-func restoreDrill(t *testing.T, base, root, target, destination string, m drillManifest) {
-	t.Helper()
-	for _, d := range m.Databases {
-		for _, command := range []string{d.Park, d.Restore} {
-			out, err := exec.CommandContext(t.Context(), "sh", "-c", command).CombinedOutput()
-			if err != nil {
-				t.Fatalf("manifest restore for %s: %v\n%s", d.Part, err, out)
-			}
-		}
-		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			conn, err := pgx.Connect(ctx, base)
-			if err == nil {
-				_, err = conn.Exec(ctx, "DROP DATABASE "+pgx.Identifier{d.Parked}.Sanitize())
-				conn.Close(ctx)
-			}
-			if err != nil {
-				t.Errorf("clean up parked drill database: %v", err)
-			}
-		})
-	}
-	for _, f := range m.Files {
-		if runtimeFile, ok := strings.CutPrefix(f.Path, "runtime/"); ok {
-			data, err := os.ReadFile(filepath.Join(destination, f.Path))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(root, runtimeFile), data, 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if len(m.Previous) != 1 || filepath.Dir(m.Previous[0]) != filepath.Join(destination, "programs") {
-		t.Fatalf("unexpected previous program paths: %v", m.Previous)
-	}
-	if err := update.Restore(target, m.Previous[0]); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"controlled-upgrade/attempt.json", "update/pending.json"} {
-		if err := os.Rename(filepath.Join(root, name), filepath.Join(destination, filepath.Base(name))); err != nil {
-			t.Fatal(err)
-		}
-	}
 }
 
 func assertDrillShutdownEvent(t *testing.T, hubURL string) {
@@ -643,63 +490,6 @@ func assertDrillShutdownEvent(t *testing.T, hubURL string) {
 		}
 	}
 	t.Fatal("no controlled progress was saved before the old Hub stopped")
-}
-
-func checkDrillOldRows(t *testing.T, managerURL string) {
-	t.Helper()
-	d, err := db.Open(t.Context(), managerURL, db.ManagerSet)
-	if err != nil {
-		t.Fatalf("previous Manager compatibility gate: %v", err)
-	}
-	defer d.Close()
-	var data string
-	if err := d.QueryRow(t.Context(), `SELECT string_agg(body, ',' ORDER BY id) FROM upgrade_drill_entries`).Scan(&data); err != nil || data != "first,last" {
-		t.Fatalf("predecessor data = %q: %v", data, err)
-	}
-}
-
-type drillProgram struct {
-	stopped <-chan struct{}
-}
-
-func startDrillProgram(t *testing.T, program string, env []string) drillProgram {
-	t.Helper()
-	output, err := os.CreateTemp(t.TempDir(), "reference-hub-*.log")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(program, "hub", "run")
-	cmd.Env, cmd.Stdout, cmd.Stderr = env, output, output
-	err = cmd.Start()
-	output.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-done:
-		case <-time.After(12 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			log, _ := os.ReadFile(output.Name())
-			t.Logf("reference Hub log:\n%s", log)
-		}
-	})
-	return drillProgram{done}
-}
-
-func (p drillProgram) waitExit(t *testing.T) {
-	t.Helper()
-	select {
-	case <-p.stopped:
-	case <-time.After(20 * time.Second):
-		t.Fatal("Hub remained up after failing the committed cutover")
-	}
 }
 
 func waitDrill(t *testing.T, predicate func() bool) {

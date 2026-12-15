@@ -17,6 +17,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 )
@@ -173,10 +175,28 @@ func (h *Hub) setupPeerHTTP(l *peerLink) {
 			compat.SetHeader(pr.Out.Header, hdrPeerTTL, strconv.Itoa(meshTTLOf(pr.In.Context())-1))
 			pr.Out.Header.Del("X-Forwarded-For")
 		},
-		Transport:     l.transport,
-		FlushInterval: -1,
+		Transport:      l.transport,
+		FlushInterval:  -1,
+		ModifyResponse: finishUpgrade,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, publicSharePrefix) {
+				shareHeaders(w)
+				shareNotFound(w)
+				return
+			}
+			if isPublicArtifactStateRoute(r.URL.Path) {
+				h.artifactStateUnavailable(w, r) // the page retries; a 404 would say the page is gone
+				return
+			}
+			if isPublicArtifactRoute(r.URL.Path) {
+				artifactNotFound(w, r)
+				return
+			}
+			if isArtifactAPIRoute(r.URL.Path) {
+				h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
 				return
 			}
 			writeCode(w, http.StatusBadGateway, "hub_unreachable", i18n.T(h.requestLang(r), "hub-peer_http.forward_failed", i18n.Args{"err": err.Error()}), nil)
@@ -310,6 +330,9 @@ func (h *Hub) meshForwardTo(w http.ResponseWriter, r *http.Request, to string) b
 		h.meshLoopError(w, r)
 		return true
 	}
+	// Go's HTTP/1 server would close the body as the answer starts, while the proxy may still read it:
+	// docs/lessons/server.md, "A reverse proxy behind an HTTP/1 server enables full duplex".
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	l.proxy.ServeHTTP(w, r)
 	return true
 }
@@ -350,11 +373,6 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 		kind := "lan"
 		if public {
 			kind = "public"
-			if retry := h.devtok.failures.retry(authSourceKey(r), time.Now(), h.cfg.Security); retry > 0 {
-				retryAfter(w, retry)
-				h.securityError(w, r, http.StatusTooManyRequests, "rate_limited", 0)
-				return
-			}
 		}
 		ip := remoteIP(r)
 		if !ip.IsValid() {
@@ -378,6 +396,7 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 		forward := r.WithContext(ctx)
 		// Replace whole header entries before any proxy sees them. The proxy clones their values before writing.
 		forward.Header = maps.Clone(r.Header)
+		keepCredentials(forward.Header)
 		compat.DelHeader(forward.Header, hdrPeerNode)
 		compat.DelHeader(forward.Header, hdrPeerTunnel)
 		compat.DelHeader(forward.Header, hdrPeerClient)
@@ -385,17 +404,38 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 		compat.DelHeader(forward.Header, hdrPeerLocal)
 		compat.DelHeader(forward.Header, hdrPeerAuth)
 		compat.SetHeader(forward.Header, hdrPeerSource, kind+" "+ip.Unmap().String()+" "+tlsWord)
+		var to toClient
 		if h.fromThisMachine(r) {
 			// The primary can verify this member's mesh identity. The member keeps its own master token local.
 			compat.SetHeader(forward.Header, hdrPeerLocal, h.hubID())
 			forward.Header.Del("Authorization")
+		} else {
+			forward, to.protocol = httpauth.WSAuthForCenter(forward)
 		}
-		tok := requestToken(r)
-		cw := &codeWriter{
-			ResponseWriter: w,
-			onPeerAuth: func(p principal) {
-				h.cachePeerAuth(tok, p)
-			},
+		// What the center will read, after the member's own changes: only that decides how a blocked source is met.
+		cred := httpauth.PresentedCredential(forward)
+		ext := strings.HasPrefix(cred, extTokenPrefix)
+		if public && h.refuseBlockedSource(w, r, cred, ext) {
+			return
+		}
+		tok, _, _ := httpauth.Credential(r)
+		accepted := func(p principal) {
+			h.cachePeerAuth(tok, p)
+			h.devtok.vouched.add(cred, time.Now(), p.ExpiresAt)
+		}
+		cw := &codeWriter{ResponseWriter: w, onPeerAuth: accepted}
+		to.verdict = func(raw string) {
+			if p, ok := decodePeerAuth(raw); ok {
+				accepted(p)
+			}
+		}
+		forward = forward.WithContext(context.WithValue(forward.Context(), toClientKey{}, to))
+		// A published page's routes answer 401 to visitors with an ended sign-in: that is no device-token guess.
+		if public && !isPublicArtifactRoute(r.URL.Path) {
+			cw.onRefused = func() bool {
+				h.devtok.vouched.drop(cred)
+				return h.chargeRefusal(w, r, ext)
+			}
 		}
 		if extID, leaf, ok := isVoiceExtensionPath(r.URL.Path); ok {
 			h.serveMemberVoiceRoute(cw, r, forward, next, extID, leaf)
@@ -404,10 +444,132 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 		} else {
 			h.forwardToCenter(cw, forward)
 		}
-		if public && cw.code == http.StatusUnauthorized {
-			h.devtok.failures.fail(authSourceKey(r), time.Now(), h.cfg.Security)
-		}
 	})
+}
+
+// keepCredentials takes the headers that carry a credential out of the hop-by-hop list a client may give in
+// Connection. httputil.ReverseProxy drops the headers Connection names, so the center would see a request without the
+// credential the member read in it: a blocked source's guess would pass the member, the owner's token would not reach
+// the center (#28863).
+func keepCredentials(hd http.Header) {
+	var kept []string
+	dropped := false
+	for _, v := range hd.Values("Connection") {
+		for item := range strings.SplitSeq(v, ",") {
+			name := strings.TrimSpace(item)
+			switch {
+			case name == "":
+			case strings.EqualFold(name, "Authorization"), strings.EqualFold(name, "Sec-WebSocket-Protocol"),
+				strings.EqualFold(name, extwire.HeaderManagerProof):
+				dropped = true
+			default:
+				kept = append(kept, name)
+			}
+		}
+	}
+	switch {
+	case !dropped:
+	case len(kept) == 0:
+		hd.Del("Connection")
+	default:
+		hd.Set("Connection", strings.Join(kept, ", "))
+	}
+}
+
+// blockedCheckLimits: how many credentials it has not seen accepted a blocked source may still have the center check
+// (refuseBlockedSource), 6 a minute and then none for a minute.
+func blockedCheckLimits(s SecurityConfig) SecurityConfig {
+	s.AuthFailures, s.AuthWindowSeconds, s.AuthBlockSeconds = 6, 60, 60
+	return s
+}
+
+// sourceRetry is how long a public source is blocked for; an extension's token is also blocked by the extensions'
+// own failures, which block nothing else (http.go authRateLimited).
+func (h *Hub) sourceRetry(key string, now time.Time, ext bool) time.Duration {
+	retry := h.devtok.failures.retry(key, now, h.cfg.Security)
+	if ext {
+		retry = max(retry, h.devtok.extFailures.retry(key, now, h.cfg.Security))
+	}
+	return retry
+}
+
+// refuseBlockedSource answers 429 to a blocked public source (true: answered). Nothing without a credential is worth
+// the center's time. A credential the center accepted through this member lately (vouched) goes on as often as it
+// comes: a valid token next to whatever tripped the block is served, as the center serves its own (http.go
+// authFailure). Any other credential the center checks a few times a minute at most (blockedCheckLimits), so a
+// blocked address cannot have the center look credentials up without end.
+func (h *Hub) refuseBlockedSource(w http.ResponseWriter, r *http.Request, cred string, ext bool) bool {
+	key, now := authSourceKey(r), time.Now()
+	retry := h.sourceRetry(key, now, ext)
+	switch {
+	case retry <= 0:
+		return false
+	case cred == "":
+	case h.devtok.vouched.has(cred, now):
+		return false
+	default:
+		limits := blockedCheckLimits(h.cfg.Security)
+		if h.devtok.blockedChecks.retry(key, now, limits) <= 0 {
+			h.devtok.blockedChecks.fail(key, now, limits)
+			return false
+		}
+	}
+	retryAfter(w, retry)
+	h.securityError(w, r, http.StatusTooManyRequests, "rate_limited", 0)
+	return true
+}
+
+// chargeRefusal: the center refused the credential a public request presented (peerAuthRefused). A source blocked
+// already is answered 429 in the center's stead, as the center answers its own (authFailure), and true says the
+// center's answer is dropped; otherwise the failure counts against the source, an extension's in the extensions'
+// bucket.
+func (h *Hub) chargeRefusal(w http.ResponseWriter, r *http.Request, ext bool) bool {
+	key, now := authSourceKey(r), time.Now()
+	if retry := h.sourceRetry(key, now, ext); retry > 0 {
+		for _, name := range [...]string{"Content-Length", "Content-Encoding", "Content-Type", "Content-Range", "Etag", "Last-Modified", "Trailer"} {
+			w.Header().Del(name) // the center's body is not the one written
+		}
+		retryAfter(w, retry)
+		h.securityError(w, r, http.StatusTooManyRequests, "rate_limited", 0)
+		return true
+	}
+	failed := &h.devtok.failures
+	if ext {
+		failed = &h.devtok.extFailures
+	}
+	failed.fail(key, now, h.cfg.Security)
+	return false
+}
+
+// toClient marks a request memberForward passes on for a client of this hub (not one an intermediate hub relays):
+// protocol is the WebSocket subprotocol httpauth.WSAuthForCenter kept for the browser, which the 101 must name, and verdict
+// takes the center's hdrPeerAuth on the 101 before it comes off (finishUpgrade).
+type toClient struct {
+	protocol string
+	verdict  func(raw string)
+}
+
+type toClientKey struct{}
+
+// finishUpgrade completes a 101 on its way to a client of this hub. ReverseProxy writes an upgrade's answer without
+// WriteHeader, so codeWriter never sees it: the peer-only verdict comes off here, and the subprotocol httpauth.WSAuthForCenter
+// kept for the browser is named when the center named none.
+func finishUpgrade(res *http.Response) error {
+	if res.StatusCode != http.StatusSwitchingProtocols || res.Request == nil {
+		return nil
+	}
+	to, ok := res.Request.Context().Value(toClientKey{}).(toClient)
+	if !ok {
+		return nil // an intermediate hop: the hub that forwarded it for its client still reads the verdict
+	}
+	if raw := res.Header.Get(hdrPeerAuth); raw != "" && to.verdict != nil {
+		to.verdict(raw)
+	}
+	res.Header.Del(hdrPeerAuth)
+	if to.protocol != "" && res.Header.Get("Sec-WebSocket-Protocol") == "" {
+		res.Header.Set("Sec-WebSocket-Protocol", to.protocol)
+	}
+	return nil
 }
 
 // forwardToCenter passes a request on toward the center, or answers 503 center_unreachable.
@@ -416,23 +578,77 @@ func (h *Hub) forwardToCenter(w http.ResponseWriter, r *http.Request) {
 	if h.meshForwardTo(w, r, c) {
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, publicSharePrefix) {
+		shareHeaders(w)
+		shareNotFound(w)
+		return
+	}
+	if isPublicArtifactStateRoute(r.URL.Path) {
+		h.artifactStateUnavailable(w, r)
+		return
+	}
+	if isPublicArtifactRoute(r.URL.Path) {
+		artifactNotFound(w, r)
+		return
+	}
+	if isArtifactAPIRoute(r.URL.Path) {
+		h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
+		return
+	}
 	name := cmp.Or(h.hubNameOf(c), shortID(c))
 	writeCode(w, http.StatusServiceUnavailable, "center_unreachable", i18n.T(h.requestLang(r), "hub-peer_http.center_unreachable", i18n.Args{"name": name}),
 		map[string]any{"center": map[string]any{"hub_id": c, "name": name}})
 }
 
-// codeWriter remembers the status written (and lets WebSocket upgrades through), stripping the peer-only auth
+func isArtifactAPIRoute(path string) bool {
+	return path == "/api/v1/artifacts" ||
+		strings.HasPrefix(path, "/api/v1/artifacts/") ||
+		path == "/api/v1/artifact-drafts" ||
+		strings.HasPrefix(path, "/api/v1/artifact-drafts/")
+}
+
+func isPublicArtifactRoute(path string) bool {
+	return strings.HasPrefix(path, publicArtifactSitePrefix) ||
+		strings.HasPrefix(path, publicArtifactPreviewPrefix)
+}
+
+// isPublicArtifactStateRoute is a page's (or preview's) __state route as the dispatcher passes it on.
+func isPublicArtifactStateRoute(path string) bool {
+	rest, ok := strings.CutPrefix(path, publicArtifactSitePrefix)
+	if !ok {
+		rest, ok = strings.CutPrefix(path, publicArtifactPreviewPrefix)
+	}
+	_, rel, _ := strings.Cut(rest, "/")
+	return ok && strings.HasPrefix(rel, "__state/")
+}
+
+// codeWriter remembers the final status written (and lets WebSocket upgrades through), stripping the peer-only auth
 // verdict header before any response reaches a client.
 type codeWriter struct {
 	http.ResponseWriter
 	code       int
 	onPeerAuth func(principal)
+	// onRefused runs on a final answer whose verdict is peerAuthRefused (a 401, or 403 extension_token_local_only);
+	// true: it answered instead, and the center's answer is dropped.
+	onRefused func() bool
+	answered  bool
 }
 
 func (c *codeWriter) WriteHeader(code int) {
+	if c.answered {
+		return
+	}
+	if code < http.StatusOK && code != http.StatusSwitchingProtocols { // informational: the final answer follows
+		c.Header().Del(hdrPeerAuth)
+		c.ResponseWriter.WriteHeader(code)
+		return
+	}
+	refused := false
 	if raw := c.Header().Get(hdrPeerAuth); raw != "" {
 		c.Header().Del(hdrPeerAuth)
-		if c.onPeerAuth != nil {
+		if raw == peerAuthRefused {
+			refused = true
+		} else if c.onPeerAuth != nil {
 			if p, ok := decodePeerAuth(raw); ok {
 				c.onPeerAuth(p)
 			}
@@ -440,6 +656,10 @@ func (c *codeWriter) WriteHeader(code int) {
 	}
 	if c.code == 0 {
 		c.code = code
+		if refused && code >= http.StatusBadRequest && c.onRefused != nil && c.onRefused() {
+			c.answered = true
+			return
+		}
 	}
 	c.ResponseWriter.WriteHeader(code)
 }
@@ -447,6 +667,9 @@ func (c *codeWriter) WriteHeader(code int) {
 func (c *codeWriter) Write(b []byte) (int, error) {
 	if c.code == 0 {
 		c.WriteHeader(http.StatusOK)
+	}
+	if c.answered {
+		return len(b), nil
 	}
 	return c.ResponseWriter.Write(b)
 }

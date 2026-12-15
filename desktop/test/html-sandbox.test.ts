@@ -165,6 +165,7 @@ function createFakeMainWindow(hubUrl: string, hubSession: FakeSession) {
     mainFrame,
     session: hubSession,
     sent,
+    isDestroyed: () => false,
     getURL: () => mainFrame.url,
     send(channel: string, payload: unknown) { sent.push({ channel, payload }); },
   });
@@ -291,6 +292,49 @@ test("pure inline frame classification identifies srcdoc, marker, opaque origin,
   assert.equal(isSandboxedFrame(tracked, new Set([5])), true);
   assert.equal(isSandboxedFrame(nested), true, "descendant of sandboxed frame must stay classified as sandboxed");
   assert.equal(isSandboxedFrame(normalSub), false);
+});
+
+test("an inline extension Web bundle is isolated from the first navigation through a frame rename", () => {
+  const main: FrameLike = { parent: null, url: "https://hub.example/" };
+  const frame = { parent: main, name: "persona-html-sandbox:web-bundle", url: "about:blank" };
+  assert.equal(isSandboxedFrame(frame), true);
+  assert.equal(shouldBlockFrameNavigation({ isMainFrame: false, frame, initiator: main, url: "about:srcdoc" }), false);
+  assert.equal(allowHubSessionRequest({ frame, resourceType: "subFrame", url: "about:srcdoc" }, undefined), true);
+  assert.equal(isSandboxedWindowOpen({ frameName: frame.name }), true);
+  frame.url = "about:srcdoc";
+  frame.name = "";
+  for (const url of ["https://example.com/", "file:///example", "wss://example.com/"]) {
+    assert.equal(allowHubSessionRequest({ frame, resourceType: "xhr", url }, undefined), false);
+    assert.equal(shouldBlockFrameNavigation({ isMainFrame: false, frame, initiator: frame, url }), true);
+  }
+});
+
+test("only the opaque Web bundle frame can load its local module blobs as scripts", () => {
+  const main = { parent: null, url: "https://hub.example/" };
+  const frame = { parent: main, name: "persona-html-sandbox:web-bundle", url: "about:srcdoc", origin: "null" };
+  const id = "f0d92244-68be-4700-9b0e-ac37dc06d8cc";
+  const request = { frame, resourceType: "script", url: `blob:null/${id}`, initiatorOrigin: "null" };
+  for (const pin of [undefined, VALID_PIN]) {
+    assert.equal(allowHubSessionRequest(request, pin), true);
+    for (const url of [
+      `blob:https://hub.example/${id}`, `blob:http://example.com/${id}`, "blob:null/invalid", `${request.url}?extra`,
+      "data:text/javascript;base64,NDI=", "data:text/html,hello", "https://example.com/", "http://example.com/",
+      "ws://example.com/", "wss://example.com/", "ftp://example.com/", "file:///example",
+    ]) {
+      assert.equal(allowHubSessionRequest({ ...request, url }, pin), false, url);
+    }
+    for (const resourceType of ["xhr", "webSocket", "image", "font", "mainFrame", "subFrame", "other"]) {
+      for (const url of [request.url, "data:text/html,hello", "https://example.com/"]) {
+        assert.equal(allowHubSessionRequest({ ...request, resourceType, url }, pin), false, `${resourceType}: ${url}`);
+      }
+    }
+    for (const other of [null, { ...frame, parent: frame }, { ...frame, name: "persona-html-sandbox:card" },
+      { ...frame, origin: "https://hub.example" }, { ...frame, url: "about:blank" }]) {
+      assert.equal(allowHubSessionRequest({ ...request, frame: other }, pin), false);
+    }
+  }
+  assert.equal(allowDetachedSandboxRequest(request), false);
+  assert.equal(shouldBlockFrameNavigation({ ...request, initiator: frame, isMainFrame: false }), true);
 });
 
 test("will-frame-navigate policy blocks location escape, meta refresh, nested iframes and top navigation from sandboxed frames", () => {
@@ -668,4 +712,77 @@ test("preload.cts gates htmlSandbox strictly on verified === true and main.ts wi
   assert.match(main, /sandbox\.applySessionPin\(pin\)/);
   assert.match(main, /if \(isSandboxedWindowOpen\(details\)\) return \{ action: "deny" \};/);
   assert.match(main, /htmlSandbox\.dispose\(\)/);
+});
+
+test("prepareDetachedHtmlDocument always injects strict CSP into the real head despite permissive meta, comments, attributes, or body tags", () => {
+  const hostCspNeedle = `<meta http-equiv="Content-Security-Policy" content="default-src 'none';`;
+
+  // Permissive CSP meta must not suppress host CSP injection (browsers intersect multiple CSP metas).
+  const permissive = `<html><head><meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-eval'"><script>eval('1')</script></head><body>ok</body></html>`;
+  const preparedPermissive = prepareDetachedHtmlDocument(permissive);
+  assert.ok(
+    preparedPermissive.startsWith(`<html><head>${hostCspNeedle}`),
+    "host CSP must be injected at the start of <head> even when document has its own CSP meta",
+  );
+
+  // Literal text or comment containing http-equiv=content-security-policy must not suppress host CSP.
+  const literalText = `<p>http-equiv="content-security-policy"</p>`;
+  const preparedLiteral = prepareDetachedHtmlDocument(literalText);
+  assert.ok(preparedLiteral.includes(hostCspNeedle), "literal text must not suppress host CSP");
+
+  // Leading HTML comments containing <head> or <html> must not capture CSP injection inside the comment.
+  const commentHead = `<!doctype html><!-- <head> --><html><!-- <head> --><head><title>t</title></head><body>x</body></html>`;
+  const preparedCommentHead = prepareDetachedHtmlDocument(commentHead);
+  assert.ok(
+    preparedCommentHead.startsWith(`<!doctype html><!-- <head> --><html><!-- <head> --><head>${hostCspNeedle}`),
+    "CSP must be injected after the real <head>, not inside leading comments",
+  );
+
+  const commentHtml = `<!-- <html> --><html><body><p>x</p></body></html>`;
+  const preparedCommentHtml = prepareDetachedHtmlDocument(commentHtml);
+  assert.ok(
+    preparedCommentHtml.startsWith(`<!-- <html> --><html><head>${hostCspNeedle}`),
+    "CSP must be injected after the real <html>, not inside a leading comment",
+  );
+
+  const abruptComment = `<!-- <head> --!><html><head></head></html>`;
+  const preparedAbrupt = prepareDetachedHtmlDocument(abruptComment);
+  assert.ok(
+    preparedAbrupt.startsWith(`<!-- <head> --!><html><head>${hostCspNeedle}`),
+    "HTML5 abruptly-closed comment must not capture CSP injection",
+  );
+
+  // Quoted '>' and '<head>' inside <html> attributes, plus unquoted HTML5 attribute containing '"'.
+  const quotedAttr = `<html data-x="> <head>"><head><p>x</p></head></html>`;
+  assert.ok(
+    prepareDetachedHtmlDocument(quotedAttr).startsWith(`<html data-x="> <head>"><head>${hostCspNeedle}`),
+    "quoted attribute containing '>' and '<head>' must not split the tag or divert CSP",
+  );
+
+  const unquotedQuote = `<html a=foo"><head><p>x</p></head><x a=">">`;
+  assert.ok(
+    prepareDetachedHtmlDocument(unquotedQuote).startsWith(`<html a=foo"><head>${hostCspNeedle}`),
+    "quote inside an unquoted HTML5 attribute must not swallow the real closing '>'",
+  );
+
+  // A stray <head> inside <body> or after body text must not cause injection inside <body> where CSP is ignored.
+  const bodyHead = `<body><script>eval('1')</script><head></head></body>`;
+  const preparedBodyHead = prepareDetachedHtmlDocument(bodyHead);
+  assert.ok(
+    preparedBodyHead.startsWith(`<!doctype html><html><head><meta charset="utf-8">${hostCspNeedle}`),
+    "stray <head> inside <body> must fall back to a real wrapping <head>",
+  );
+
+  const fragmentWithLaterHead = `<p>hi</p><head></head>`;
+  assert.ok(
+    prepareDetachedHtmlDocument(fragmentWithLaterHead).startsWith(`<!doctype html><html><head><meta charset="utf-8">${hostCspNeedle}`),
+    "later <head> after body fragment must not receive CSP inside body",
+  );
+
+  // Leading UTF-8 BOM and DOCTYPE are preserved before real <head>.
+  const bomDoc = `\uFEFF<!DOCTYPE html><html lang="en"><head><title>ok</title></head><body>hi</body></html>`;
+  assert.ok(
+    prepareDetachedHtmlDocument(bomDoc).startsWith(`\uFEFF<!DOCTYPE html><html lang="en"><head>${hostCspNeedle}`),
+    "leading BOM + DOCTYPE must still inject CSP into real <head>",
+  );
 });

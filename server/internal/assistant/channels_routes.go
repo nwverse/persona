@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/integrationscompat"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -72,7 +73,7 @@ func (s *Service) channelRoutes() {
 		s.chans.routingMu.Lock()
 		err := s.appCall(ctx, AppChannels, ChannelsUnbind, map[string]any{"channel": v.ID}, nil)
 		if err == nil {
-			s.forgetChannelTurns(v.ID)
+			err = s.forgetChannelTurns(v.ID)
 			if v.ID == channel.Feishu {
 				s.larkModule().Unpaired()
 			}
@@ -139,7 +140,7 @@ func (s *Service) putChannel(w http.ResponseWriter, r *http.Request, snapshot ch
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	expected, err := channelExpectedRevision(in.ExpectedRevision, snapshot.Revision)
+	expected, err := integrationscompat.ChannelExpectedRevision(in.ExpectedRevision, snapshot.Revision)
 	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return

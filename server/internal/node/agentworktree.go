@@ -203,9 +203,19 @@ func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runti
 			st.MainBranch = strings.TrimSpace(b)
 		}
 	}
-	if st.Branch != "" && st.MainBranch != "" && st.Branch != st.MainBranch {
-		if out, err := git(ctx, st.Path, "rev-list", "--count", st.MainBranch+".."+st.Branch); err == nil {
-			st.Unmerged, _ = strconv.Atoi(strings.TrimSpace(out))
+	if st.Branch != "" {
+		if st.MainBranch != "" {
+			if st.Branch != st.MainBranch {
+				if out, err := git(ctx, st.Path, "rev-list", "--count", "refs/heads/"+st.MainBranch+"..refs/heads/"+st.Branch, "--"); err == nil {
+					st.Unmerged, _ = strconv.Atoi(strings.TrimSpace(out))
+				}
+			}
+		} else if st.Root != "" {
+			// When the main checkout has a detached HEAD, git branch -d checks reachability against st.Root's HEAD;
+			// count unmerged commits against that HEAD so worktreeRemove refuses before deleting the worktree folder.
+			if out, err := git(ctx, st.Root, "rev-list", "--count", "HEAD..refs/heads/"+st.Branch, "--"); err == nil {
+				st.Unmerged, _ = strconv.Atoi(strings.TrimSpace(out))
+			}
 		}
 	}
 	return st, nil
@@ -290,14 +300,27 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 			}
 		}
 	}
+	n.harvestWorktreeTargetCache(ctx, st.Path)
+	commonDir, _, _ := resolveWorktreeGitInfo(ctx, st.Path)
+	seeded := prepareSeededWorktreeRemoval(st.Path)
 	args := []string{"worktree", "remove"}
 	if force {
 		args = append(args, "--force")
 	}
-	if _, err := gitTimed(ctx, st.Root, time.Minute, append(args, "--", st.Path)...); err != nil {
-		return res, refusal("worktree_failed", gitFailure(err), nil)
+	runRemove := func() error {
+		_, err := gitTimed(ctx, st.Root, time.Minute, append(args, "--", st.Path)...)
+		return err
+	}
+	if err := runRemove(); err != nil {
+		if !removeSeededPaths(seeded) {
+			return res, refusal("worktree_failed", gitFailure(err), nil)
+		}
+		if retryErr := runRemove(); retryErr != nil {
+			return res, refusal("worktree_failed", gitFailure(retryErr), nil)
+		}
 	}
 	res.Removed = true
+	n.pruneOrphanWorktreeCacheByCommon(ctx, commonDir)
 	if forget != nil {
 		forget()
 	}
@@ -316,18 +339,24 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 
 // agentRunsIn: a live agent's folder is dir or inside it.
 func (n *Node) agentRunsIn(dir string) bool {
+	_, _, ok := n.agentRunningIn(dir)
+	return ok
+}
+
+// agentRunningIn returns a live agent's session id and directory when it runs in dir or inside it.
+func (n *Node) agentRunningIn(dir string) (string, string, bool) {
 	d := realPath(filepath.Clean(dir))
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for _, a := range n.agents {
+	for id, a := range n.agents {
 		if a.AgentStatus == proto.StatusOffline {
 			continue
 		}
 		for _, cwd := range []string{a.Cwd, a.ForegroundCwd} {
 			if cwd != "" && within(realPath(filepath.Clean(cwd)), d) {
-				return true
+				return id, cwd, true
 			}
 		}
 	}
-	return false
+	return "", "", false
 }

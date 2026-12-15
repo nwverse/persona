@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -169,13 +170,23 @@ func (s *Service) extensionHides(ctx context.Context, space string) bool {
 // extensionHidesConversation: the extension reading in ctx is not shown conversation c, by its categories as a whole
 // (its track's, as c says it, and what it was tagged with; not known while a turn of it waits to be tagged).
 func (s *Service) extensionHidesConversation(ctx context.Context, c proto.Session) bool {
+	return conversationReader{service: s}.hides(ctx, c)
+}
+
+type conversationReader struct {
+	service          *Service
+	excludeSensitive bool
+}
+
+func (reader conversationReader) hides(ctx context.Context, c proto.Session) bool {
+	s := reader.service
 	space, known := s.conversationRowSpace(ctx, c)
-	if !known {
+	if !known || reader.excludeSensitive && (space == SpaceHealth || runSpace(c) == SpaceHealth) {
 		return true
 	}
 	cats, _, ok := s.categoryStateIn(ctx, c.SessionID, space, true)
 	info := infoUse{Categories: cats, Known: ok && !s.infoTagWaiting.Has(c.SessionID), SourceTrack: space, Rules: s.trackRules(ctx, space)}
-	return usage(info, sceneExtension, readerGrant(ctx)) == usageDeny
+	return reader.excludeSensitive && info.sensitive() || usage(info, sceneExtension, readerGrant(ctx)) == usageDeny
 }
 
 // Hides says whether the usage rules deny an extension with grant g a sensitive document of this category: the
@@ -300,7 +311,7 @@ func (s *Service) extensionTrustSet(w http.ResponseWriter, r *http.Request) {
 			apierr.Write(w, http.StatusBadRequest, errors.New("a known category and a grant or revoke action are required"))
 			return
 		}
-		current, err = st.SetExtensionGrant(r.Context(), id, cats[0], in.Action == assistantwire.GrantExtensionCategory, infoTaggedByUser)
+		current, err = st.SetExtensionGrant(r.Context(), id, cats[0], in.Action == assistantwire.GrantExtensionCategory, infotag.ByUser)
 	} else {
 		var in assistantwire.ExtensionTrustChange
 		if err := decoder.Decode(&in); err != nil {
@@ -316,7 +327,7 @@ func (s *Service) extensionTrustSet(w http.ResponseWriter, r *http.Request) {
 			apierr.Write(w, http.StatusBadRequest, errors.New("unknown category"))
 			return
 		}
-		current, err = st.ReplaceExtensionTrust(r.Context(), id, in.Trust, cats, infoTaggedByUser, in.ExpectedRevision)
+		current, err = st.ReplaceExtensionTrust(r.Context(), id, in.Trust, cats, infotag.ByUser, in.ExpectedRevision)
 	}
 	if errors.Is(err, db.ErrExtensionTrustMoved) {
 		body := apierr.CodeBody(w, http.StatusConflict, "extension_trust_moved", errors.New(http.StatusText(http.StatusConflict)))
@@ -383,12 +394,12 @@ func (s *Service) conversationCategoriesSet(w http.ResponseWriter, r *http.Reque
 		apierr.Write(w, http.StatusConflict, errors.New("a track's own categories cannot be taken away"))
 		return
 	}
-	st, ok := s.store().(infoCategoryStore)
+	st, ok := s.store().(infotag.CategoryStore)
 	if !ok {
 		apierr.Write(w, http.StatusServiceUnavailable, errors.New("category store unavailable"))
 		return
 	}
-	if err := st.AddInfoCategories(r.Context(), db.InfoCategoryConversation, id, add, infoTaggedByUser, ""); err != nil {
+	if err := st.AddInfoCategories(r.Context(), db.InfoCategoryConversation, id, add, infotag.ByUser, ""); err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -411,7 +422,7 @@ func (s *Service) conversationCategoryView(ctx context.Context, sid string) (ass
 	floor, _ := s.trackFloor(ctx, space)
 	out.Floor = append(out.Floor, floor...)
 	cats := slices.Clone(floor)
-	if st, ok := s.store().(infoCategoryStore); ok {
+	if st, ok := s.store().(infotag.CategoryStore); ok {
 		rows, err := st.InfoCategories(ctx, db.InfoCategoryConversation, []string{sid})
 		if err != nil {
 			return out, err

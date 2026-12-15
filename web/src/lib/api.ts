@@ -11,10 +11,55 @@ import type { Item } from "./types";
 import { clearFeedCache } from "./feed-cache";
 import { credentialEpoch, renewCredentialEpoch } from "./credential-epoch";
 import { clientInstance } from "./device-id";
-import { CLIENT_FEATURES, CLIENT_HEADERS, CLIENT_PLATFORM, CLIENT_VERSION, READ_TIMEOUT_MS } from "./early-contract";
+import { CLIENT_FEATURES, CLIENT_HEADERS, READ_TIMEOUT_MS, setClientHeaders } from "./early-contract";
 import { thumbEpoch } from "./thumb-epoch";
 
-export { CLIENT_FEATURES, CLIENT_PLATFORM, CLIENT_VERSION, READ_TIMEOUT_MS } from "./early-contract";
+export { CLIENT_FEATURES, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, MIN_HUB_PROTOCOL, READ_TIMEOUT_MS } from "./early-contract";
+
+export type ClientCompatCode = "app_too_old" | "hub_too_old";
+export interface ClientCompatRefusal {
+  code: ClientCompatCode;
+  message: string;
+}
+
+let compatRefusal: ClientCompatRefusal | null = null;
+const compatListeners = new Set<(refusal: ClientCompatRefusal) => void>();
+
+export function clientCompatRefusal(): ClientCompatRefusal | null {
+  return compatRefusal;
+}
+
+/** True once the Hub has rejected this open tab with app_too_old; halts new business writes and auto-retries. */
+export function isWriteBlockedByCompat(): boolean {
+  return compatRefusal?.code === "app_too_old";
+}
+
+export function onClientCompatRefusal(listener: (refusal: ClientCompatRefusal) => void): () => void {
+  compatListeners.add(listener);
+  return () => { compatListeners.delete(listener); };
+}
+
+export function noteClientCompatRefusal(code: ClientCompatCode, message = ""): void {
+  const trimmed = message.trim();
+  if (compatRefusal && compatRefusal.code === code && (!trimmed || compatRefusal.message === trimmed)) return;
+  compatRefusal = { code, message: trimmed || compatRefusal?.message || "" };
+  compatListeners.forEach((l) => l(compatRefusal!));
+}
+
+/** Clears latched compatibility refusal (used on sign-out reset and in unit tests). */
+export function resetClientCompatRefusal(): void {
+  compatRefusal = null;
+}
+
+export function isCompatCode(v: unknown): v is ClientCompatCode {
+  return v === "app_too_old" || v === "hub_too_old";
+}
+
+function noteCompat409(status: number, data: Record<string, unknown>): void {
+  if (status === 409 && isCompatCode(data.code)) noteClientCompatRefusal(data.code, typeof data.error === "string" ? data.error : "");
+}
+
+const RECOVERY_WRITE_RE = /^\/(?:auth\/(?:tokens|browser-login\/approve)|hub\/(?:recovery\/bundles\/[^/]+\/(?:inspect|verify)|update\/backups\/[^/]+\/apply))(?:\?|$)/;
 
 let ownerToken: string | undefined;
 let ownerEpoch: string | undefined;
@@ -162,7 +207,9 @@ export class ApiError extends Error {
   requestId?: string;
   /** The seconds the answer's Retry-After asks to wait before asking again (a busy model, #20110); none without one. */
   retryAfter?: number;
-  constructor(status: number, message: string, body: Record<string, unknown>, isJson = true, requestId?: string, readonly requestPath?: string, retryAfter?: number) {
+  constructor(status: number, message: string, body: Record<string, unknown>, isJson = true, requestId?: string, readonly requestPath?: string, retryAfter?: number,
+    /** The status arrived but reading the body failed; distinct from a successfully read empty body. */
+    readonly bodyReadFailed = false) {
     super(message);
     this.status = status;
     this.body = body;
@@ -181,6 +228,10 @@ export class ApiError extends Error {
     return code;
   }
 }
+
+/** The reasons of a computer's history not_found that the hub words in a plain sentence of its own, in the reader's
+ *  language (server apierr notFoundKeys: proto.NotFoundNoTranscript, NotFoundUnknownSession, NotFoundSessionUnreadable). */
+const HUB_WORDED_HISTORY_REASONS = new Set(["no_transcript", "unknown_session", "session_unreadable"]);
 
 /** A computer's 404 not_found about a session's history (#11450): it carries the computer's `reason`, or its words in
  * `detail`. The hub's own 404 (an unknown computer, a missing route) carries neither, and may answer otherwise later. */
@@ -204,8 +255,8 @@ export function notifyUnauthorized(): void {
 
 /**
  * The pong timeout (seconds) this page asks the hub for in client_hello. The hub's default of 15 s is tight on a
- * high-latency public link whose outbound path changes now and then: a ping or its pong lost across a switch closed
- * the socket (pong_timeout) every 30-250 s. 45 s rides through a switch yet stays under the page's own 70 s quiet
+ * high-latency link: a ping or its pong lost during a brief interruption can close the socket
+ * (pong_timeout). 45 s rides through a switch yet stays under the page's own 70 s quiet
  * limit, so a dead link is still dropped. Only the timeout is asked for: the 20 s interval stays the hub's.
  */
 export const CLIENT_PONG_TIMEOUT = 45;
@@ -311,7 +362,7 @@ function buildHeaders(path: string, init: ApiOptions): Headers {
   headers.set("Authorization", `Bearer ${init.token ?? getToken()}`);
   // the hub writes its error and status text in the interface language (docs/protocol/i18n.md "Protocol")
   if (!headers.has("Accept-Language")) headers.set("Accept-Language", currentLanguage());
-  CLIENT_HEADERS.forEach(name => headers.set(name, `${CLIENT_PLATFORM}/${CLIENT_VERSION}`));
+  setClientHeaders(headers);
   // Match client_hello.instance so approval_mirrors cannot be borrowed from another tab.
   headers.set(CLIENT_HEADERS[0] + "-Instance", clientInstance);
   if (!headers.has("X-Persona-Features")) headers.set("X-Persona-Features", CLIENT_FEATURES.join(","));
@@ -359,6 +410,9 @@ async function call<T>(path: string, init: CallOptions, binary: boolean): Promis
   const { timeout, dedupe, lane, query, ...rest } = init;
   const requestPath = withQuery(path, query);
   const read = (init.method ?? "GET").toUpperCase() === "GET";
+  if (!read && isWriteBlockedByCompat() && !RECOVERY_WRITE_RE.test(requestPath)) {
+    return Promise.reject(new ApiError(409, compatRefusal?.message ?? "", { code: "app_too_old" }, true, undefined, requestPath));
+  }
   if (!read) inFlightGets.clear();
   const limit = timeout ?? (read ? READ_TIMEOUT_MS : 0);
   const canDedupe = !binary && read && dedupe !== false && init.body === undefined && init.json === undefined && !init.isAuthContextCurrent;
@@ -522,7 +576,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
           }
           throw new ApiError(res.status || 401, t("lib-api.hub_no_response"), {}, false);
         }
-        const text = await bodyText(res);
+        const { text, readFailed } = await bodyText(res);
         let data: Record<string, unknown> = {};
         let isJson = false;
         try {
@@ -538,7 +592,8 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
             onUnauthorized();
           }
           const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
-          throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path, retryAfterOf(res.headers));
+          noteCompat409(res.status, data);
+          throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path, retryAfterOf(res.headers), readFailed);
         }
         return { data: compatibleEnvelope(data), rawText: text, isJson, headers: res.headers, status: res.status };
       } catch (e) {
@@ -588,7 +643,7 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     onResponse?.(res.headers, res.status);
     return (await (readBlob ? readBlob(res, init.signal) : res.blob().catch((e: unknown) => { throw isAbort(e) ? e : unreachable(e); }))) as T;
   }
-  const text = await bodyText(res);
+  const { text, readFailed } = await bodyText(res);
   let data: Record<string, unknown> = {};
   let isJson = false;
   try {
@@ -604,7 +659,8 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     if (res.status === 401 && owner !== undefined && owner === credentialOwner() && (init.token === undefined || init.token === getToken())
       && (isAuthContextCurrent?.() ?? true)) onUnauthorized();
     const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
-    throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path, retryAfterOf(res.headers));
+    noteCompat409(res.status, data);
+    throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path, retryAfterOf(res.headers), readFailed);
   }
   onResponse?.(res.headers, res.status);
   return compatibleEnvelope(data) as T;
@@ -626,12 +682,12 @@ export function attachSession(mid: string, sid: string): Promise<unknown> {
   return api(`${sessionPath(mid, sid)}/attach`, { method: "POST" });
 }
 
-// An <img> can't send a header: the hub also takes the token as a query parameter (it never logs queries).
+// Tokenless session image URL: callers that fetch send Authorization headers; <img> elements sign via lib/url-sign.ts.
 export function imageURL(mid: string, sid: string, itemID: string, options?: { preview: number; version?: string }) {
-  const original = `${BASE}/api/v1${sessionPath(mid, sid)}/items/${enc(itemID)}/image?token=${enc(getToken())}`;
+  const original = `${BASE}/api/v1${sessionPath(mid, sid)}/items/${enc(itemID)}/image`;
   if (!options) return original;
   const version = options.version ? `&v=${enc(options.version)}` : "";
-  return `${original}&preview=${options.preview}${version}`;
+  return `${original}?preview=${options.preview}${version}`;
 }
 
 /** An item whole, when the page carries it cut (Item.full_size): `GET …/items/{id}/full`. */
@@ -646,20 +702,16 @@ export async function visualizationHTML(mid: string, sid: string, itemID: string
   return blob.text();
 }
 
-/** A machine file's bytes by Range (docs/protocol/protocol.md "File preview"): `<video>` / `<audio>` seek through it, a viewer
- * fetches it whole. `inline` lets the browser show it in place (images, media, PDF only; anything else downloads). */
+/** Tokenless machine file download route (docs/protocol/protocol.md "File preview"): fetch callers send Authorization
+ * headers, while browser links/media use short-lived single-file signed URLs (`lib/url-sign.ts`). */
 export function fileDownloadURL(mid: string, path: string, cwd?: string, opts: { inline?: boolean } = {}) {
-  return `${BASE}/api/v1/machines/${enc(mid)}/file/download?path=${enc(path)}&cwd=${enc(cwd ?? "")}${opts.inline ? "&inline=1" : ""}&token=${enc(getToken())}`;
+  return `${BASE}/api/v1/machines/${enc(mid)}/file/download?path=${enc(path)}&cwd=${enc(cwd ?? "")}${opts.inline ? "&inline=1" : ""}`;
 }
 
-/** A machine file's thumbnail, at most `size` px on its long side, or 404 `no_thumbnail`.
- * A caller that adds the file's version can reuse the URL across reloads with `thumb=v2-<node_version>`.
- * This bypasses legacy cache entries and changes after a node upgrade. Bump the prefix if web processing changes.
- * A path-only caller or an unknown node version uses a page-load epoch. A stored version can be corrected once by
- * the machine list. An epoch chosen from this page's list or from the page-load fallback stays fixed for the page.
- * A local node rebuild with the same version relies on the processing version in the ETag after the one-day cache expires. */
+/** Tokenless machine file thumbnail route, at most `size` px on its long side, or 404 `no_thumbnail`.
+ * Media elements sign this URL via `lib/url-sign.ts` instead of embedding the long-lived device token. */
 export function fileThumbURL(mid: string, path: string, cwd?: string, size = 256, opts?: { versioned?: boolean }) {
-  return `${BASE}/api/v1/machines/${enc(mid)}/file/thumb?path=${enc(path)}&cwd=${enc(cwd ?? "")}&size=${size}&token=${enc(getToken())}&thumb=${enc(thumbEpoch(mid, !!opts?.versioned))}`;
+  return `${BASE}/api/v1/machines/${enc(mid)}/file/thumb?path=${enc(path)}&cwd=${enc(cwd ?? "")}&size=${size}&thumb=${enc(thumbEpoch(mid, !!opts?.versioned))}`;
 }
 
 export function isAbort(e: unknown): e is DOMException {
@@ -690,6 +742,8 @@ function businessFailureText(e: ApiError): string | undefined {
   if (e.code === "dialog_open") return t("lib-api.dialog_open");
   // nothing the hub can call directly is set up for the request (an Inbox draft): where to set one up
   if (e.code === "model_unavailable") return t("lib-api.model_unavailable");
+  if (e.code === "app_too_old") return t("app.hub_updated_refresh");
+  if (e.code === "hub_too_old") return e.message || t("app.hub_too_old");
   return undefined;
 }
 
@@ -701,11 +755,12 @@ function unreachable(e: unknown): unknown {
   return e instanceof TypeError && !(e instanceof HubUnreachableError) ? new HubUnreachableError(e) : e;
 }
 
-/** The answer's body, a connection that drops partway through it counting as never reached (the hub logged its 200). */
-async function bodyText(res: Response): Promise<string> {
+/** Keep a received 4xx status even if its body was lost, without mistaking it for an empty reply. */
+async function bodyText(res: Response): Promise<{ text: string; readFailed: boolean }> {
   try {
-    return await res.text();
+    return { text: await res.text(), readFailed: false };
   } catch (e) {
+    if (res.status >= 400 && res.status < 500 && !isAbort(e)) return { text: "", readFailed: true };
     throw isAbort(e) ? e : unreachable(e);
   }
 }
@@ -729,6 +784,10 @@ export function errorText(e: unknown): string {
     const status = `HTTP ${e.status}`;
     const detail = e.code === "internal" && e.status >= 500 ? status
       : e.message && e.message !== status ? `${status}: ${e.message}` : status;
+    // A computer that can't find a session's history says why, worded by the hub in the reader's language (#11388): that
+    // sentence, not "it may be missing or unsupported here, refresh or update" (#28383). Only for the reasons the hub
+    // has its own plain sentence for (apierr notFoundKeys); any other reason keeps the line below.
+    if (sessionHistoryNotFound(e) && HUB_WORDED_HISTORY_REASONS.has(String(e.body.reason)) && e.message.trim()) return e.message.trim();
     if (e.status === 404 || e.code === "not_found" || /^not[ _]found$/i.test(e.message.trim())) {
       return t("lib-api.not_found", { detail });
     }

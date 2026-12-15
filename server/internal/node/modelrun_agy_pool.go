@@ -93,11 +93,14 @@ type agyWarmKey struct {
 	realDataRoot string
 }
 
-// agyWarmLaunch is how a worker for a key is started: its isolated settings.json and, for a managed launcher, the
-// channel environment its process gets (nil for a native launcher).
+// agyWarmLaunch is how a worker for a key is started: its isolated settings.json, source home (for macOS keychains),
+// and, for a managed launcher, the channel environment its process gets (nil for a native launcher).
 type agyWarmLaunch struct {
 	settingsJSON []byte
 	managedEnv   []string
+	sourceHome   string
+	profileID    string
+	profileBin   string
 }
 
 // agyWarmSlot is one process key's place in the pool: its worker (nil while one is starting), whether a request holds
@@ -445,7 +448,25 @@ func (n *Node) agyWarmKeyFor(ctx context.Context, p proto.ModelRunParams, builti
 	req = p
 	var proc agyProcKey
 	provider := ""
-	if l, env, prov, managed := n.agyManagedChannel(ctx, p.Launcher); managed {
+	realDataRoot, sourceHome := n.agyDataRoot(), n.home
+	profileStamp := ""
+	if id, profile := strings.CutPrefix(p.Launcher, agyProfilePrefix); profile {
+		env, err := enabledAgyProfileEnv(n.home, id)
+		if err != nil {
+			return agyWarmKey{}, agyWarmLaunch{}, p, false, err
+		}
+		bin := n.builtinAgyExecutable()
+		if bin == "" {
+			return agyWarmKey{}, agyWarmLaunch{}, p, false, nil
+		}
+		profileStamp, _, err = readAgyProfileSignIn(n.home, id)
+		if err != nil {
+			return agyWarmKey{}, agyWarmLaunch{}, p, false, err
+		}
+		proc = agyProcKey{launcherKey: agyProfileScope(id), channel: sha256.Sum256([]byte(bin))}
+		launch.profileID, launch.profileBin = id, bin
+		realDataRoot, sourceHome = env["ANTIGRAVITY_CLI_CONFIG_DIR"], ""
+	} else if l, env, prov, managed := n.agyManagedChannel(ctx, p.Launcher); managed {
 		// A launcher's extra arguments go before agy's subcommand in `personad launch`; with them its process is not
 		// the plain `agy acp` a worker runs, so it stays cold.
 		if len(l.Args) > 0 {
@@ -474,18 +495,23 @@ func (n *Node) agyWarmKeyFor(ctx context.Context, p proto.ModelRunParams, builti
 		proc = agyProcKey{launcherKey: "shell:" + n.launcherForScript(p.Launcher)}
 	}
 
-	launch.settingsJSON, err = n.agyModelRunSettings(provider, nil, nil)
+	if launch.managedEnv != nil {
+		realDataRoot, sourceHome = n.agyDataRootForEnv(launch.managedEnv)
+	}
+	launch.sourceHome = sourceHome
+	launch.settingsJSON, err = n.agyModelRunSettingsFrom(realDataRoot, provider, nil, nil)
 	if err != nil {
 		return agyWarmKey{}, agyWarmLaunch{}, p, false, err
 	}
-	realDataRoot := n.agyDataRoot()
 	key = agyWarmKey{
 		proc:         proc,
 		provider:     provider,
 		settingsHash: sha256.Sum256(launch.settingsJSON),
 		realDataRoot: realDataRoot,
 	}
-	if provider == "" {
+	if launch.profileID != "" {
+		key.signInStamp = profileStamp
+	} else if provider == "" {
 		// agy's own sign-in: another account replaces the worker; agy's hourly refresh of the same account's token or
 		// moving the same account between token file and keychain does not (#20670).
 		key.signInStamp = agyEffectiveSignInStamp(filepath.Join(realDataRoot, "antigravity-oauth-token"), launch.managedEnv)
@@ -623,9 +649,19 @@ func (c *agyTurnCollector) setSessionID(sid string) {
 	c.mu.Unlock()
 }
 
-func (c *agyTurnCollector) appendText(s string) {
+func (c *agyTurnCollector) matchesSessionLocked(sid string) bool {
+	if c.sessionID == "" {
+		return false
+	}
+	sid = strings.TrimSpace(sid)
+	return sid == "" || sid == c.sessionID
+}
+
+func (c *agyTurnCollector) appendTextFor(sid, s string) {
 	c.mu.Lock()
-	c.text.WriteString(s)
+	if c.matchesSessionLocked(sid) {
+		c.text.WriteString(s)
+	}
 	c.mu.Unlock()
 }
 
@@ -647,6 +683,19 @@ func (c *agyTurnCollector) beginModelSwitch(targetModel string) {
 
 func (c *agyTurnCollector) updateConfig(fallbackModel string, info agyConfigOptionsInfo) {
 	c.mu.Lock()
+	c.updateConfigLocked(fallbackModel, info)
+	c.mu.Unlock()
+}
+
+func (c *agyTurnCollector) updateConfigFor(sid, fallbackModel string, info agyConfigOptionsInfo) {
+	c.mu.Lock()
+	if c.matchesSessionLocked(sid) {
+		c.updateConfigLocked(fallbackModel, info)
+	}
+	c.mu.Unlock()
+}
+
+func (c *agyTurnCollector) updateConfigLocked(fallbackModel string, info agyConfigOptionsInfo) {
 	if info.model != "" {
 		c.activeModel = info.model
 	} else if fallbackModel != "" {
@@ -662,7 +711,6 @@ func (c *agyTurnCollector) updateConfig(fallbackModel string, info agyConfigOpti
 			c.thoughtLevel = ""
 		}
 	}
-	c.mu.Unlock()
 }
 
 func (c *agyTurnCollector) getModel() (model, effort string) {
@@ -1156,7 +1204,7 @@ func (w *agyWarmWorker) handleSessionUpdate(raw json.RawMessage) {
 			turn := w.turn
 			w.mu.Unlock()
 			if turn != nil {
-				turn.appendText(env.Update.Content.Text)
+				turn.appendTextFor(env.SessionID, env.Update.Content.Text)
 			}
 		}
 
@@ -1167,7 +1215,7 @@ func (w *agyWarmWorker) handleSessionUpdate(raw json.RawMessage) {
 			turn := w.turn
 			w.mu.Unlock()
 			if turn != nil {
-				turn.updateConfig("", info)
+				turn.updateConfigFor(env.SessionID, "", info)
 			}
 		}
 
@@ -1283,7 +1331,7 @@ func (n *Node) startAgyWarmWorker(
 		return nil, agyWarmStartError, err
 	}
 
-	isoHome, err := n.prepareAgyIsolatedHome(workerDir, false)
+	isoHome, err := n.prepareAgyIsolatedHomeFrom(workerDir, key.realDataRoot, launch.sourceHome, false)
 	if err != nil {
 		return nil, agyWarmStartError, err
 	}
@@ -1452,6 +1500,12 @@ func (n *Node) buildAgyWarmCmd(p proto.ModelRunParams, builtinAgyBacked bool, la
 		"--include-default-customizations=false",
 		"--disable-telemetry",
 	}
+	if launch.profileID != "" {
+		cmd := exec.Command(launch.profileBin, acpArgs...)
+		cmd.Dir = wsDir
+		cmd.Env = agyProfileRunEnv(cmd.Environ(), isoHome, launch.profileID)
+		return cmd, nil
+	}
 	if launch.managedEnv != nil {
 		// A managed launcher: the agy `personad launch` would exec, with the launcher's channel environment in this
 		// process only (what the launcher sets replaces the node's, as `personad launch` does). Its provider is in the
@@ -1494,6 +1548,12 @@ func (n *Node) buildAgyWarmCmd(p proto.ModelRunParams, builtinAgyBacked bool, la
 		n.launcherForScript(p.Launcher) +
 		" acp --agent " + shellQuote(agyModelRunAgentName) +
 		" --include-default-customizations=false --disable-telemetry"
+	if runtime.GOOS == "windows" {
+		script = n.launcherForScript(p.Launcher) + " acp --agent " + powerShellQuote(agyModelRunAgentName) + " --include-default-customizations=false --disable-telemetry"
+		script = localEnvironment("HOME", isoHome, localEnvironment("USERPROFILE", isoHome, localEnvironment("AGY_CLI_DISABLE_AUTO_UPDATE", "true", localUnset("ANTIGRAVITY_CLI_CONFIG_DIR", script))))
+		script = powerShellAgyFileSignIn(filepath.Join(isoHome, ".gemini", "antigravity-cli"), script)
+		script = localDirectoryCommand(wsDir, script)
+	}
 	cmd := loginShell(context.Background(), script)
 	return cmd, nil
 }
@@ -1508,7 +1568,7 @@ func agyWarmProcessEnv(base []string, isoHome string) []string {
 		if strings.EqualFold(k, "ANTIGRAVITY_CLI_CONFIG_DIR") ||
 			strings.EqualFold(k, "AGY_CLI_DISABLE_AUTO_UPDATE") ||
 			k == "HOME" ||
-			(runtime.GOOS == "windows" && strings.EqualFold(k, "USERPROFILE")) {
+			(runtime.GOOS == "windows" && (strings.EqualFold(k, "HOME") || strings.EqualFold(k, "USERPROFILE"))) {
 			continue
 		}
 		out = append(out, kv)
@@ -1990,11 +2050,57 @@ func isAgyACPAuthError(e *agyRPCError) bool {
 	return isAgyLoggedOut(e.Message) || isAgyLoggedOut(string(e.Data))
 }
 
+func agyRPCErrorDetail(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return strings.TrimSpace(str)
+	}
+	var obj struct {
+		Details string          `json:"details"`
+		Message string          `json:"message"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	if s := strings.TrimSpace(cmp.Or(obj.Details, obj.Message)); s != "" {
+		return s
+	}
+	if len(obj.Error) > 0 {
+		var errStr string
+		if json.Unmarshal(obj.Error, &errStr) == nil {
+			return strings.TrimSpace(errStr)
+		}
+		var nested struct {
+			Message string `json:"message"`
+			Details string `json:"details"`
+		}
+		if json.Unmarshal(obj.Error, &nested) == nil {
+			return strings.TrimSpace(cmp.Or(nested.Message, nested.Details))
+		}
+	}
+	return ""
+}
+
 func agyACPRPCError(launcher string, e *agyRPCError) error {
 	if isAgyACPAuthError(e) {
 		return &rpc.Error{Code: proto.CodeModelRunLoggedOut, Message: "model.run: " + launcher + " is not logged in here"}
 	}
-	msg := checkOutput(textfmt.StripTerminalEscapes(e.Error()))
+	rawMsg := e.Error()
+	if e != nil {
+		if detail := agyRPCErrorDetail(e.Data); detail != "" && !strings.Contains(strings.ToLower(rawMsg), strings.ToLower(detail)) {
+			if rawMsg == "" || strings.EqualFold(strings.TrimSpace(rawMsg), "internal error") {
+				rawMsg = detail
+			} else {
+				rawMsg = rawMsg + ": " + detail
+			}
+		}
+	}
+	msg := checkOutput(textfmt.StripTerminalEscapes(rawMsg))
 	if msg == "" {
 		msg = fmt.Sprintf("ACP error %d", e.Code)
 	}

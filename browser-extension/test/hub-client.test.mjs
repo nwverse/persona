@@ -6,6 +6,7 @@ import {
   confirmBrowserLogin,
   createClientMsgId,
   HubRequestError,
+  listAnnotationDestinations,
   normalizeHubUrl,
   pollBrowserLogin,
   resolveOpId,
@@ -20,6 +21,99 @@ function jsonResponse(body, status = 200) {
     headers: { "Content-Type": "application/json" },
   });
 }
+
+for (const [code, upgradeMessageKey] of [["app_too_old", "errorUpdateExtension"], ["hub_too_old", "errorUpdateServer"]]) {
+  test(`HTTP 409 ${code} takes precedence over uncertain delivery and survives credential revocation`, async () => {
+    const url = "https://hub.example.com";
+    const fetchFn = async (path) => path.endsWith("/assistant")
+      ? jsonResponse({ machine_id: "box", main: "chat" })
+      : jsonResponse({ code, state: "unknown" }, 409);
+    await assert.rejects(sendToMainConversation({ hubUrl: url, token: "tok", text: "a note", fetchFn }), {
+      name: "HubRequestError", status: 409, code, upgradeMessageKey, preserveOpId: false, needsAuth: false,
+    });
+    assert.deepEqual(await revokeDeviceCredential(url, "tok", "dev", { fetchFn }), { ok: false, upgradeMessageKey });
+  });
+
+  test(`optional destination metadata cannot hide ${code}`, async () => {
+    const fetchFn = async (url) => url.endsWith("/pins") ? jsonResponse({ code }, 409) : jsonResponse({});
+    await assert.rejects(listAnnotationDestinations({ hubUrl: "https://hub.example.com", token: "tok", fetchFn }),
+      { code, upgradeMessageKey, preserveOpId: false });
+  });
+}
+
+test("other conflicts and matching codes outside HTTP 409 keep their existing handling", async () => {
+  for (const [status, code, preserveOpId] of [
+    [409, "annotation_target_unavailable", false], [401, "app_too_old", false], [503, "hub_too_old", true],
+  ]) {
+    await assert.rejects(sendToMainConversation({
+      hubUrl: "https://hub.example.com", token: "tok", text: "a note",
+      fetchFn: async () => jsonResponse({ code }, status),
+    }), { status, code, upgradeMessageKey: "", preserveOpId, needsAuth: status === 401 });
+  }
+});
+
+test("annotation destinations use Hub directions, pins, machine names and activity to order sendable rows", async () => {
+  const row = (session_id, day, extra = {}) => ({
+    machine_id: "computer", session_id, title: session_id, status: "idle",
+    updated_at: `2026-11-${day}T12:00:00Z`, ...extra,
+  });
+  const direction = row("direction", "02", { assistant: true });
+  const routine = row("routine", "01", { assistant: true, state: "unread" });
+  const fetchFn = async (url, options) => {
+    assert.equal(options.method, "GET");
+    assert.equal(options.headers["X-Persona-Client-Protocol"], "2");
+    assert.equal(options.headers["X-Persona-Min-Hub-Protocol"], "1");
+    assert.equal(options.headers.Authorization, "Bearer fixture-token");
+    const path = new URL(url).pathname;
+    if (path === "/api/v1/assistant") return jsonResponse({
+      machine_id: "computer", main: "main", leaders: ["direction"],
+      conversations: [{ ...direction, title: "Team direction" }, { ...routine, origin: "task" }],
+    });
+    if (path === "/api/v1/pins") return jsonResponse({ sessions: ["computer/pinned-agent"] });
+    if (path === "/api/v1/machines") return jsonResponse({ machines: [{ id: "computer", name: "Studio PC" }] });
+    assert.equal(path, "/api/v1/sessions");
+    return jsonResponse({ sessions: [
+      row("older-agent", "05"), routine, direction,
+      row("pinned-chat", "03", { pinned: true, assistant: true }),
+      row("newer-agent", "06"), row("main", "04", { assistant: true }),
+      row("recent", "06", { assistant: true, origin: "user", status: "working" }),
+      row("pinned-agent", "04", { status: "blocked", state: "needs_you", space_name: "Website" }),
+    ] });
+  };
+  const targets = await listAnnotationDestinations({ hubUrl: "https://persona.example.com/", token: "fixture-token", fetchFn });
+  assert.deepEqual(targets.map(({ group, sessionId }) => [group, sessionId]), [
+    ["pinned", "pinned-agent"], ["pinned", "pinned-chat"], ["pinned", "direction"],
+    ["recent", "recent"], ["recent", "routine"], ["agents", "newer-agent"], ["agents", "older-agent"],
+  ]);
+  assert.deepEqual(targets[0], {
+    hubUrl: "https://persona.example.com", machineId: "computer", sessionId: "pinned-agent",
+    label: "pinned-agent", kind: "agent", pinned: true, direction: false,
+    group: "pinned", status: "blocked", state: "needs_you", origin: "", automated: false,
+    machineName: "Studio PC", spaceName: "Website", updatedAt: "2026-11-04T12:00:00Z",
+  });
+  assert.equal(targets[2].direction, true);
+  assert.equal(targets[2].label, "Team direction");
+  assert.equal(targets[3].automated, false);
+  assert.equal(targets[4].origin, "task");
+  assert.equal(targets[4].automated, true);
+});
+
+test("legacy destination reads survive absent metadata and identify the background conversation by route", async () => {
+  const fetchFn = async (url) => {
+    if (url.endsWith("/assistant")) return jsonResponse({
+      machine_id: "default", background_supervisor: "background", background_supervisor_machine_id: "other",
+    });
+    if (url.endsWith("/sessions")) return jsonResponse(["default", "other"].map((machine_id) => ({
+      machine_id, session_id: "background", title: "Background", assistant: true, status: "idle",
+      updated_at: "0001-01-01T00:00:00Z",
+    })));
+    return jsonResponse({ error: "unavailable" }, 403);
+  };
+  const targets = await listAnnotationDestinations({ hubUrl: "https://persona.example.com", token: "fixture-token", fetchFn });
+  assert.deepEqual(targets.map(({ machineId, automated, updatedAt, machineName }) => [machineId, automated, updatedAt, machineName]), [
+    ["default", false, "", ""], ["other", true, "", ""],
+  ]);
+});
 
 test("normalizeHubUrl validates http/https and strips trailing slash", () => {
   assert.equal(normalizeHubUrl("https://persona.example.com/"), "https://persona.example.com");
@@ -122,6 +216,10 @@ test("sendToMainConversation sends to existing main session with UUID idempotenc
   assert.equal(res.machineId, "box-main");
   assert.equal(res.sessionId, "sess-main");
   assert.equal(calls.length, 2);
+  for (const { headers } of calls) {
+    assert.equal(headers["X-Persona-Client-Protocol"], "2");
+    assert.equal(headers["X-Persona-Min-Hub-Protocol"], "1");
+  }
   assert.equal(calls[0].headers.Authorization, "Bearer web-tok");
   // The hub requires X-Persona-Op-Id to be a bare UUID (deployment real-hub 400 regression).
   assert.equal(calls[1].headers["X-Persona-Op-Id"], uuid);

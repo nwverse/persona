@@ -15,6 +15,9 @@ export type SettingsSection = CoreSettingsSection | ModuleSettingsSection;
 // The tab whose page opens one of its items, and the query parameter that names it.
 export const SUB: Partial<Record<Tab, string>> = { models: "purpose", channels: "channel", extensions: "extension", connectors: "connector", sources: "state", integrations: "integration", hub: "page" };
 
+/** The stable DOM anchor of the Collaboration roles editor on Settings › Models & engines › By use. */
+export const COLLABORATION_ROLES_SETTINGS_ANCHOR = "settings-collaboration-roles";
+
 /** The URL of a category (and its open item). "General" is plain /settings on a wide screen, where that opens it; on a
  *  phone /settings is the list, so it is named. */
 export function settingsHref(tab: Tab, id: string | null, phone: boolean, manager?: string | null, section?: SettingsSection | null): string {
@@ -33,7 +36,7 @@ export type IntegrationView =
   (
     | { kind: "list" | "catalog" | "markets" | "sent" | "unavailable" }
     | { kind: "data-flow"; tab?: DataFlowTab }
-    | { kind: "builtin" | "extension" | "channel" | "connector"; id: string }
+    | { kind: "builtin" | "builtin_module" | "extension" | "channel" | "connector"; id: string }
     | { kind: "page"; id: string; ui: string }
     | { kind: "source"; state: string }
     | { kind: "item"; market: string; id: string }
@@ -67,9 +70,7 @@ export function unifiedSub(view: IntegrationView, owner?: string): string | null
     case "data-flow": return withOwner("-sources", owner);
     case "source": return `${withOwner("-sources", owner)}/${encodeURIComponent(view.state)}`;
     case "extension": return `ext:${withOwner(view.id, owner)}`;
-    case "builtin":
-    case "channel":
-    case "connector": return `${view.kind}:${withOwner(view.id, owner)}`;
+    default: return `${view.kind}:${withOwner(view.id, owner)}`;
   }
 }
 
@@ -91,6 +92,6 @@ export function integrationHref(view: IntegrationView, manager?: string | null, 
 }
 
 export function isIntegrationDetailRoute(view: IntegrationView): boolean {
-  return view.kind === "builtin" || view.kind === "extension" || view.kind === "channel" ||
-    view.kind === "connector" || view.kind === "source";
+  return view.kind === "builtin" || view.kind === "builtin_module" || view.kind === "extension" ||
+    view.kind === "channel" || view.kind === "connector" || view.kind === "source";
 }

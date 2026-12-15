@@ -60,6 +60,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
+import persona.core.contracts.Machine
 import persona.core.contracts.SessionKey
 import persona.core.contracts.SessionReviewRequest
 import persona.core.contracts.api.TerminalSize
@@ -91,6 +92,7 @@ fun CompanionSubwindowContent(
     onClose: () -> Unit,
     onSwitchTab: (SubwindowTab) -> Unit,
     onPopOutAgent: (SessionKey) -> Unit,
+    onOpenRemoteScreen: ((Machine) -> Unit)? = null,
     onInterruptSession: (SessionKey) -> Unit,
     onSendTerminalKeys: (SessionKey, List<String>, String) -> Unit,
     onTerminalViewport: (SessionKey, TerminalPanelRole, TerminalSize) -> Unit = { _, _, _ -> },
@@ -106,6 +108,7 @@ fun CompanionSubwindowContent(
     onMarkPlanRead: (String) -> Unit,
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
     onRetryItems: ((SessionKey) -> Unit)? = null,
+    onLoadChatImage: (suspend (SessionKey, String) -> ByteArray?)? = null,
     onToggleSessionReviewPicker: ((SessionKey) -> Unit)? = null,
     onRefreshSessionReview: ((SessionKey) -> Unit)? = null,
     onStartSessionReview: ((SessionKey, SessionReviewRequest) -> Unit)? = null,
@@ -145,6 +148,7 @@ fun CompanionSubwindowContent(
                     Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                         if (onToggleSessionReviewPicker != null) {
                             SpatialSessionReviewHeaderAction(
+                                toolbar = AgentToolbar.Inspector,
                                 state = state,
                                 session = inspectedSession,
                                 onTogglePicker = { onToggleSessionReviewPicker(mode.sessionKey) },
@@ -163,7 +167,22 @@ fun CompanionSubwindowContent(
                                 )
                             }
                         }
-                        SpatialSecondaryIconButton(onClick = { onPopOutAgent(mode.sessionKey) }, modifier = Modifier.spatialIconTarget()) {
+                        val inspectedMachine = inspectedSession?.let { s ->
+                            state.machines.firstOrNull { it.id == s.machineId && it.online && AgentToolbar.Inspector.remoteScreen }
+                        }
+                        if (inspectedMachine != null && onOpenRemoteScreen != null) {
+                            SpatialSecondaryIconButton(
+                                onClick = { onOpenRemoteScreen(inspectedMachine) },
+                                modifier = Modifier.spatialIconTarget(),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_spacepro_screen),
+                                    contentDescription = stringResource(R.string.spacepro_open_remote_screen),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                        if (AgentToolbar.Inspector.popOut) SpatialSecondaryIconButton(onClick = { onPopOutAgent(mode.sessionKey) }, modifier = Modifier.spatialIconTarget()) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_spacepro_popout),
                                 contentDescription = stringResource(R.string.spacepro_popout_window),
@@ -194,6 +213,7 @@ fun CompanionSubwindowContent(
                 onMarkPlanRead = onMarkPlanRead,
                 onResolveInteraction = onResolveInteraction,
                 onRetryItems = onRetryItems,
+                onLoadChatImage = onLoadChatImage,
                 onRefreshSessionReview = onRefreshSessionReview,
                 onStartSessionReview = onStartSessionReview,
                 onCloseSessionReviewPicker = onCloseSessionReviewPicker,
@@ -230,6 +250,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
     onMarkPlanRead: (String) -> Unit,
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
     onRetryItems: ((SessionKey) -> Unit)? = null,
+    onLoadChatImage: (suspend (SessionKey, String) -> ByteArray?)? = null,
     onRefreshSessionReview: ((SessionKey) -> Unit)? = null,
     onStartSessionReview: ((SessionKey, SessionReviewRequest) -> Unit)? = null,
     onCloseSessionReviewPicker: ((SessionKey) -> Unit)? = null,
@@ -298,6 +319,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
                         onSendQuickPrompt = onSendQuickPrompt,
                         onToggleToolGroup = onToggleToolGroup,
                         onRetryItems = onRetryItems,
+                        onLoadChatImage = onLoadChatImage,
                         photoActions = photoActions,
                     )
                 } else {
@@ -313,6 +335,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
                         interactions = sessionCards,
                         reviewedPlanIds = state.reviewedPlanIds,
                         resolvingInteractionIds = state.resolvingInteractionIds,
+                        interactionAckResetGenerations = state.interactionAckResetGenerations,
                         onMarkPlanRead = onMarkPlanRead,
                         onResolve = onResolveInteraction,
                         onQuickReply = onSendQuickPrompt,
@@ -543,6 +566,7 @@ private fun NeedsYouSubwindow(
         interactions = ordered,
         reviewedPlanIds = state.reviewedPlanIds,
         resolvingInteractionIds = state.resolvingInteractionIds,
+        interactionAckResetGenerations = state.interactionAckResetGenerations,
         onMarkPlanRead = onMarkPlanRead,
         onResolve = onResolveInteraction,
         onQuickReply = onSendQuickPrompt,
@@ -557,6 +581,7 @@ fun PendingApprovalList(
     onResolve: (Interaction, AnswerAction, AnswerDraft) -> Unit,
     onQuickReply: ((SessionKey, String) -> Unit)? = null,
     resolvingInteractionIds: Set<String> = emptySet(),
+    interactionAckResetGenerations: Map<String, Int> = emptyMap(),
 ) {
     val confirmHaptic = rememberSpatialConfirmHaptic()
     if (interactions.isEmpty()) {
@@ -581,6 +606,7 @@ fun PendingApprovalList(
                 interaction = interaction,
                 planReviewed = interaction.id in reviewedPlanIds,
                 resolvingInteractionIds = resolvingInteractionIds,
+                ackResetGeneration = interactionAckResetGenerations[SessionReviewPresentation.occurrenceKey(interaction)] ?: 0,
                 isPrimaryCard = index == 0,
                 onMarkPlanRead = { onMarkPlanRead(interaction.id) },
                 onResolve = { action, draft ->
@@ -605,6 +631,7 @@ private fun ApprovalCard(
     onResolve: (AnswerAction, AnswerDraft) -> Unit,
     onQuickReply: ((String) -> Unit)? = null,
     resolvingInteractionIds: Set<String> = emptySet(),
+    ackResetGeneration: Int = 0,
 ) {
     val reviewModel = remember(interaction) { SessionReviewPresentation.cardOf(interaction) }
     if (reviewModel != null) {
@@ -617,8 +644,6 @@ private fun ApprovalCard(
         return
     }
     val palette = LocalSpatialPalette.current
-    val summarizeDiffText = stringResource(R.string.spacepro_quick_chip_summarize_diff)
-    val runTestsText = stringResource(R.string.spacepro_quick_chip_run_tests)
 
     Column(
         modifier = Modifier
@@ -684,21 +709,16 @@ private fun ApprovalCard(
                 horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
                 verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
             ) {
-                Button(
-                    onClick = { onQuickReply(summarizeDiffText) },
-                    size = ButtonDefaults.Regular,
-                    modifier = Modifier.spatialCompactHitTarget(),
-                    colors = secondaryColors,
-                ) {
-                    Text(text = summarizeDiffText, style = spatialMetaStyle(), maxLines = 1)
-                }
-                Button(
-                    onClick = { onQuickReply(runTestsText) },
-                    size = ButtonDefaults.Regular,
-                    modifier = Modifier.spatialCompactHitTarget(),
-                    colors = secondaryColors,
-                ) {
-                    Text(text = runTestsText, style = spatialMetaStyle(), maxLines = 1)
+                for (label in SpatialEntries.reviewPrompts) {
+                    val text = stringResource(label)
+                    Button(
+                        onClick = { onQuickReply(text) },
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialCompactHitTarget(),
+                        colors = secondaryColors,
+                    ) {
+                        Text(text = text, style = spatialMetaStyle(), maxLines = 1)
+                    }
                 }
             }
         }
@@ -707,6 +727,7 @@ private fun ApprovalCard(
             "permission" -> SpatialPermissionControls(
                 interaction = interaction,
                 isPrimaryCard = isPrimaryCard,
+                ackResetGeneration = ackResetGeneration,
                 onResolve = onResolve,
             )
 

@@ -198,6 +198,11 @@ func (s *Service) autoReviewBegin(ctx context.Context, t Todo, work time.Time, r
 	if a := t.Supervision.AutoReview; a != nil && (a.Work == key || a.State == autoRunning) {
 		return true, ""
 	}
+	if s.rolePipelineOn(ctx) {
+		if p, err := s.loadRolePipeline(ctx, t.ID); err == nil && rolePipelineHasVerdictStage(p) {
+			return false, "handled by collaboration role pipeline"
+		}
+	}
 	c, targetDir, skip := s.autoReviewTarget(ctx, t)
 	if skip != "" {
 		return false, skip
@@ -315,10 +320,11 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 			Machine: run.MachineID, Workdir: repoRoot, Launcher: target.Launcher,
 			Model: target.Model, Effort: target.Effort, Capability: "readonly", ReadonlyWork: true, Todo: todoID,
 		},
-		DraftFn:           launchadapt.DraftFromAutoReview,
-		Caller:            assistantwire.LaunchCallerInput{Ceiling: "readonly", Outbound: "denied"},
-		SkipModelDefaults: target.Launcher != "",
-		OutAgent:          &startAgent,
+		DraftFn:            launchadapt.DraftFromAutoReview,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "readonly", Outbound: "denied"},
+		SkipModelDefaults:  target.Launcher != "",
+		KeepLegacyDefaults: true,
+		OutAgent:           &startAgent,
 	})
 	rcancel()
 	if err == nil && !target.LegacyPermission {
@@ -404,7 +410,7 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 	resolved.Workdir = snap.Path
 	prompt := prompts.RenderAgentReview(prompts.AgentReview{Language: answerLanguage(s.hello(ctx).Locale), Title: t.Title,
 		Ask: clipMiddle(strings.TrimSpace(t.Notes), codereview.AskBudget), DoneWhen: t.Supervision.DoneWhen, Scope: scope, Diff: diff,
-		Omitted: omitted, Focus: s.settings(ctx).AutoReviewFocusPrompt})
+		Omitted: omitted, Focus: s.settings(ctx).AutoReviewFocusPrompt, DiffHealth: codereview.PromptDiffHealth(*rev, omitted)})
 	params := map[string]any{"cwd": snap.Path, "prompt": prompt,
 		"permission_mode": target.Permission, "tab_name": "review-" + short(todoID)}
 	sctx, cancel := context.WithTimeout(ctx, taskStartTimeout)
@@ -687,7 +693,7 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 				a.Outcome = assistantwire.AutoReviewOutcomeReworkCapReached
 				a.ReworkRound = reviewerRounds
 			}
-			v.State, v.Waits = reviewPending, nil
+			v.State, v.Waits, v.ResumedAt = reviewPending, nil, nil
 			pending = true
 		}
 		ended = *a
@@ -769,7 +775,7 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 			if !currentRework(v) {
 				return false
 			}
-			v.State, v.Waits = reviewPending, nil
+			v.State, v.Waits, v.ResumedAt = reviewPending, nil, nil
 			v.Round, v.StalledReworkRounds, v.Reviews = before.Round, before.StalledReworkRounds, before.Reviews
 			v.AutoReview.Error = skip
 			return true

@@ -32,14 +32,15 @@ type clock struct {
 
 func fakeClock(t *testing.T) *clock {
 	c := &clock{t: time.Date(2026, 11, 2, 19, 43, 0, 0, time.UTC)}
-	oldNow, oldLog := now, logf
+	oldNow, oldLog, oldRand := now, logf, busyJitterRand
 	now = func() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
 	logf = func(f string, a ...any) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.logs = append(c.logs, fmt.Sprintf(f, a...))
 	}
-	t.Cleanup(func() { now, logf = oldNow, oldLog })
+	busyJitterRand = zeroInt64N
+	t.Cleanup(func() { now, logf, busyJitterRand = oldNow, oldLog, oldRand })
 	return c
 }
 
@@ -208,6 +209,55 @@ func TestRetryAfterSetsThePause(t *testing.T) {
 	}
 	if p := Held(c.Config()); p == nil || !p.Until.Equal(now().Add(2*time.Minute)) {
 		t.Fatalf("held = %+v", p)
+	}
+}
+
+// fatals records what EndQuotaPauseForTest fails its test with.
+type fatals struct{ got []string }
+
+func (f *fatals) Helper() {}
+func (f *fatals) Fatalf(format string, args ...any) {
+	f.got = append(f.got, fmt.Sprintf(format, args...))
+}
+
+// EndQuotaPauseForTest runs a short quota pause out at once and nothing else: the next request still goes first to
+// find out. A longer pause fails the test and stays; a busy pause stays.
+func TestEndQuotaPauseForTestEndsOnlyAShortQuotaPause(t *testing.T) {
+	fakeClock(t)
+	u := newUpstream(t, answer(429, quotaBody, "Retry-After", "120"))
+	c := u.client("k")
+	if err := call(c); !IsPaused(err) {
+		t.Fatalf("err = %v", err)
+	}
+	var f fatals
+	EndQuotaPauseForTest(&f, c.Config(), time.Minute)
+	if p := Held(c.Config()); len(f.got) != 1 || p == nil || !p.Until.After(now()) {
+		t.Fatalf("a two-minute pause with a minute at most: failed %q, held %+v", f.got, p)
+	}
+	EndQuotaPauseForTest(t, c.Config(), 2*time.Minute)
+	if p := Held(c.Config()); p == nil || p.Reason != ReasonQuota || !p.Until.Equal(now()) {
+		t.Fatalf("held = %+v, want held until now", p)
+	}
+	u.set(ok)
+	if err := call(c); err != nil {
+		t.Fatalf("the request after the pause: %v", err)
+	}
+	if n := u.sent.Load(); n != 2 || Held(c.Config()) != nil {
+		t.Fatalf("sent %d, held %+v", n, Held(c.Config()))
+	}
+	EndQuotaPauseForTest(t, c.Config(), time.Minute) // not held: nothing
+	if Held(c.Config()) != nil {
+		t.Fatal("held again")
+	}
+
+	busy := newUpstream(t, answer(503, busyBody)).client("k2")
+	if err := call(busy); !IsPaused(err) {
+		t.Fatalf("busy err = %v", err)
+	}
+	before := Held(busy.Config())
+	EndQuotaPauseForTest(t, busy.Config(), time.Hour)
+	if p := Held(busy.Config()); before == nil || p == nil || !p.Until.Equal(before.Until) {
+		t.Fatalf("a busy pause: held %+v, then %+v", before, p)
 	}
 }
 
@@ -648,5 +698,61 @@ func TestTransient(t *testing.T) {
 		if got := Transient(c.err); got != c.want {
 			t.Errorf("%s: Transient(%v) = %v, want %v", c.name, c.err, got, c.want)
 		}
+	}
+}
+
+func TestBusyBackoffBoundedJitter(t *testing.T) {
+	// Deterministic bounds check with injectable RNG.
+	oldRand := busyJitterRand
+	t.Cleanup(func() { busyJitterRand = oldRand })
+
+	busyJitterRand = zeroInt64N
+	if got := applyBusyJitter(5*time.Second, busyMost); got != 5*time.Second {
+		t.Fatalf("min jitter = %v, want 5s", got)
+	}
+	busyJitterRand = func(n int64) int64 { return n - 1 }
+	if got := applyBusyJitter(5*time.Second, busyMost); got != 6*time.Second {
+		t.Fatalf("max jitter = %v, want 6s", got)
+	}
+	if got := applyBusyJitter(busyMost, busyMost); got != busyMost {
+		t.Fatalf("capped jitter = %v, want %v", got, busyMost)
+	}
+
+	// End-to-end gate test with real production jitter enabled: always in [5s, 6s] and varies.
+	clk := fakeClock(t)
+	busyJitterRand = nil // restore real rand.Int64N for this test
+	seen := map[time.Duration]bool{}
+	for i := range 20 {
+		u := newUpstream(t, answer(503, busyBody))
+		c := u.client(fmt.Sprintf("k-%d", i))
+		if err := call(c); !IsPaused(err) {
+			t.Fatalf("round %d: err = %v, want paused", i, err)
+		}
+		p := Held(c.Config())
+		if p == nil {
+			t.Fatalf("round %d: not held", i)
+		}
+		d := p.Until.Sub(clk.t)
+		if d < busyFirst || d > busyFirst+busyFirst/5 {
+			t.Fatalf("round %d: busy pause %v outside [%v, %v]", i, d, busyFirst, busyFirst+busyFirst/5)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 2 {
+		t.Fatal("busy backoff jitter did not vary across runs")
+	}
+
+	// Retry-After on a busy 429 is never shortened and stays capped at afterMost.
+	u := newUpstream(t, answer(429, `{"error":{"type":"rate_limit_error","message":"slow down"}}`, "Retry-After", "120"))
+	c := u.client("k-after")
+	if err := call(c); !IsPaused(err) {
+		t.Fatalf("err = %v, want paused", err)
+	}
+	p := Held(c.Config())
+	if p == nil {
+		t.Fatal("not held")
+	}
+	if d := p.Until.Sub(clk.t); d < 2*time.Minute || d > 2*time.Minute+2*time.Minute/5 {
+		t.Fatalf("busy Retry-After pause %v outside [2m, 2m24s]", d)
 	}
 }

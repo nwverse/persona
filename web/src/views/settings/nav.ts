@@ -38,6 +38,8 @@ const LEGACY_APPEARANCE_ANCHORS = new Set([
   "appearance",
   "theme",
   "text-size",
+  "chat-width",
+  "chat-composer-width",
   "surface-style",
   "glass-translucency",
   "theme-color",
@@ -54,6 +56,13 @@ const LEGACY_APPEARANCE_ANCHORS = new Set([
   "turn-loading-surface",
   "conversation-topics-bar",
   "nav-rail-side",
+]);
+
+// The Hub's update notes link to Settings v2. These controls live under Persona in the legacy layout.
+const PERSONA_CHAPTER_LINKS = new Set([
+  "/settings/automation#orchestration-policy",
+  "/settings/safety#outbound-messages",
+  "/settings/safety#standing-authorizations",
 ]);
 
 // `hint`: one short line under the category on the phone's list (#3636), so what it holds is clear without opening it.
@@ -80,7 +89,7 @@ export const TAB_INFO: Record<CoreTab, { label: string; icon: IconName; hint: st
   // #13398: the opt-in looks (theme color, extension theme, fonts, colored sidebar icons) live here, not in General.
   advanced: { label: t("settings-nav.tab_advanced"), icon: "sliders", hint: t("settings-nav.hint_advanced") },
   // Temporary trials with a stable default, lossless rollback and a tracked exit (docs/web/web.md "Labs").
-  // General owns permanent module switches. Put lasting advanced preferences in their owning category and
+  // Put lasting advanced preferences in their owning category and
   // keep debug controls, demos and irreversible changes out of Labs.
   labs: { label: t("settings-nav.tab_labs"), icon: "sparkles", hint: t("settings-nav.hint_labs") },
   devices: { label: t("settings-nav.tab_devices"), icon: "key", hint: t("settings-nav.hint_devices") },
@@ -175,7 +184,7 @@ export function redirectLegacySettings(
     if (pathRoute.manager && !q.get("manager")) {
       q.set("manager", pathRoute.manager);
     }
-  } else if (path === "/settings/persona" || path === "/settings/persona/") {
+  } else if (path === "/settings/persona" || path === "/settings/persona/" || PERSONA_CHAPTER_LINKS.has(path + hash)) {
     changed = true;
     q.set("tab", "persona");
   }
@@ -200,6 +209,9 @@ export function redirectLegacySettings(
   } else if (currentTab === "advanced" && hashAnchor === "outward-confirmation") {
     changed = true;
     q.set("tab", "general");
+  } else if (currentTab === "task-workspace" && (hashAnchor === "workspace-naming" || hashAnchor === "workspace-preference")) {
+    changed = true;
+    q.set("tab", "persona");
   }
 
   if (!changed) return null;

@@ -455,10 +455,10 @@ func TestUnconfirmedSupervisionHandsNoticeToAnotherConversation(t *testing.T) {
 	wantBody := func(s *Service) string {
 		return i18n.T(s.lang(context.Background()), "assistant-conversations.supervision_delivery_unconfirmed")
 	}
-	exhaust := func(t *testing.T, s *Service, f *fakeHub, to string) {
+	exhaust := func(t *testing.T, s *Service, f *fakeHub, to string, extra ...proto.Session) {
 		t.Helper()
 		idle := proto.Session{SessionID: to, MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-		f.setSessions("server", idle)
+		f.setSessions("server", append([]proto.Session{idle}, extra...)...)
 		advanceRelayLook(t, s, to, 1)
 		drainRelayTest(t, s, idle)
 		stopRelayTimer(s, to)
@@ -504,7 +504,8 @@ func TestUnconfirmedSupervisionHandsNoticeToAnotherConversation(t *testing.T) {
 			v.BackgroundSupervisor = "bg-supervisor"
 		})
 		conv2 := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-		f.setSessions("server", conv2)
+		bg := proto.Session{SessionID: "bg-supervisor", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+		f.setSessions("server", conv2, bg)
 		_, g := directSupervisionTask(t, s, f, "conv2", "Unconfirmed main supervision")
 		f.mu.Lock()
 		f.omitSentItems = true
@@ -513,7 +514,7 @@ func TestUnconfirmedSupervisionHandsNoticeToAnotherConversation(t *testing.T) {
 			t.Fatal("unconfirmed supervision was not queued")
 		}
 		stopRelayTimer(s, "conv2")
-		exhaust(t, s, f, "conv2")
+		exhaust(t, s, f, "conv2", bg)
 		if q := s.queuedFor("conv2"); q != 0 {
 			t.Fatalf("unconfirmed head stayed queued: %d", q)
 		}
@@ -696,39 +697,10 @@ func TestBusyMainChatDeliversNonDecisionSupervisionInTurnGap(t *testing.T) {
 	}
 }
 
-func TestRelayDeliveryQueuedGapSchedule(t *testing.T) {
-	oldMax := relayDeliveryQueuedMaxWait
-	relayDeliveryQueuedMaxWait = 10 * time.Minute
-	t.Cleanup(func() { relayDeliveryQueuedMaxWait = oldMax })
-
-	cases := []struct {
-		elapsed time.Duration
-		want    time.Duration
-	}{
-		{0, relayLookGap},
-		{59 * time.Second, relayLookGap},
-		{time.Minute, 30 * time.Second},
-		{4*time.Minute + 59*time.Second, 30 * time.Second},
-		{5 * time.Minute, time.Minute},
-		{9 * time.Minute, time.Minute},
-		{9*time.Minute + 30*time.Second, 30 * time.Second},
-		{9*time.Minute + 55*time.Second, relayLookGap},
-	}
-	for _, tc := range cases {
-		if got := relayDeliveryQueuedGap(tc.elapsed); got != tc.want {
-			t.Errorf("relayDeliveryQueuedGap(%s) = %s, want %s", tc.elapsed, got, tc.want)
-		}
-	}
-}
-
 // A persisted DeliveryQueued supervision head whose queued acceptance aged past relayDeliveryQueuedMaxWait
 // (e.g. lost across a restart or compaction) must self-heal on the very first drain after hub restart: if its
 // supervision signals are already stale, it retires silently without resending, alerting, or leaving a poll timer.
 func TestDeliveryQueuedExpiredRestartStaleRetiresQuietly(t *testing.T) {
-	oldDelays := supervisionConfirmDelays
-	supervisionConfirmDelays = nil
-	t.Cleanup(func() { supervisionConfirmDelays = oldDelays })
-
 	store := &memStore{}
 	s, f := newQuietServiceOn(t, store)
 	t.Cleanup(func() { stopRelayTimer(s, "conv2") })
@@ -820,6 +792,9 @@ func TestDeliveryQueuedExpiredRestartStaleRetiresQuietly(t *testing.T) {
 	if !restarted.deliverDigest(ctx, restarted.settings(ctx), "conv2", []superviseSignal{freshSig}, "", time.Now(), time.Time{}) {
 		t.Fatal("fresh supervision failed to deliver after zombie head retired")
 	}
+	waitFor(t, "fresh supervision relay to drain", func() bool {
+		return restarted.queuedFor("conv2") == 0 && drainFinished(restarted, "conv2")
+	})
 	if sent := f2.sentTo("conv2"); sent != 1 {
 		t.Fatalf("post-recovery sends = %d, want 1", sent)
 	}

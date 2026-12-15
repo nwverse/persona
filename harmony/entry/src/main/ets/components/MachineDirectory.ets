@@ -1,5 +1,5 @@
 import { i18n } from '@kit.LocalizationKit';
-import { relativeActivityDate } from '../core/PhoneDate';
+import { phoneWhenText } from '../core/PhoneDate';
 import { WorkingPeerOrder } from '../core/WorkingPeerOrder';
 import { LengthMetrics } from '@kit.ArkUI';
 import { Colors } from '../design/Colors';
@@ -22,9 +22,12 @@ import type { MachineGpuReading, MachineProblem } from '../models/MachineDashboa
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { MachineChart } from './MachineChart';
 import { MachineLimitSheet } from './MachineLimitSheet';
+import { BlockedCodexDirsSheet } from './BlockedCodexDirsSheet';
 import { MachineSubscriptionUsage,SubscriptionAccount } from '../models/MachineSubscriptionUsage';
 import { MachineSubscriptionCards } from './MachineSubscriptionCards';
 import { parseCoreUsages } from '../core/MachineOps';
+import { supportsTerminalsDirectory } from '../core/HomeTerminal';
+import { MachineRemoveSection } from './RemovalActions';
 import {
   MachineAlertChips,
   MachineClipboardSection,
@@ -174,6 +177,7 @@ export struct MachineDirectory {
   @Event onSession: (row: ResourceRow) => void = () => {};
   @Event onStorageMap: (row: ResourceRow) => void = () => {};
   @Event onTerminals: (row: ResourceRow) => void = () => {};
+  @Event onRemoved: (machineId: string) => void = (_machineId: string) => {};
   @Local private readings: Map<string,MachineReading> = new Map();
   @Local private subscriptionUsage: MachineSubscriptionUsage = new MachineSubscriptionUsage();
   @Local private detailSample: MachineReading | undefined = undefined;
@@ -190,6 +194,9 @@ export struct MachineDirectory {
   @Local private limitSheetMachineName: string = '';
   @Local private limitSheetKind: 'processes' | 'open_files' = 'processes';
   @Local private limitSheetFallback: MachineProblem | undefined = undefined;
+  @Local private codexDirsSheetOpen: boolean = false;
+  @Local private codexDirsMachineId: string = '';
+  @Local private codexDirsMachineName: string = '';
   private revision: number = 0;
   private timer: number = -1;
   private bound: string = '';
@@ -206,6 +213,7 @@ export struct MachineDirectory {
     this.revision++;
     if (this.timer !== -1) clearTimeout(this.timer);
     this.timer = -1; this.loading = false; this.refreshing = false;
+    this.codexDirsSheetOpen = false;
   }
   private sync(roster:boolean):void {
     this.stop();
@@ -520,7 +528,7 @@ export struct MachineDirectory {
 
   private ageLabel(stamp: number): string {
     const locale = this.model.language === 'default' ? i18n.getSystemLanguage() : this.model.language;
-    return relativeActivityDate(stamp, this.chartEnd * 1000, locale, tr('agent_time_just_now'), tr('kb_minutes_ago'), tr('kb_yesterday'));
+    return phoneWhenText(stamp, this.chartEnd * 1000, locale);
   }
   private historyTitle(key: string): string {
     if (key !== 'mem') return this.label(key);
@@ -1064,12 +1072,23 @@ export struct MachineDirectory {
             if (this.canViewScreen(row)) this.onComputer(row);
           }).id('machines.screen')
       }
-      if (c.online && !c.pending && this.model.features.includes('terminal_panes')) {
+      if (c.online && !c.pending && supportsTerminalsDirectory(this.model.features, this.model.demo)) {
         Button(tr('terminals_title')).attributeModifier(ButtonStyles.secondary)
           .constraintSize({ minWidth: Tokens.minimumInput }).flexGrow(1)
           .onClick(() => { if (this.active && this.selected?.key() === c.row.key()) { Haptics.tap(); this.onTerminals(c.row); } })
           .id('machines.terminals')
       }
+      Button(tr('codex_dirs_manage')).attributeModifier(ButtonStyles.secondary)
+        .constraintSize({ minWidth: Tokens.minimumInput }).flexGrow(1)
+        .onClick(() => {
+          if (this.active && this.selected?.key() === c.row.key()) {
+            Haptics.tap();
+            this.codexDirsMachineId = c.row.machine || c.row.id;
+            this.codexDirsMachineName = c.row.title || this.codexDirsMachineId;
+            this.codexDirsSheetOpen = true;
+          }
+        })
+        .id('machines.codex_dirs')
       Button(tr('phone_machine_manage')).attributeModifier(ButtonStyles.secondary)
         .constraintSize({ minWidth: Tokens.minimumInput }).flexGrow(1)
         .onClick(() => { if (this.active && this.selected?.key() === c.row.key()) { Haptics.tap(); this.onDetails(c.row); } })
@@ -1154,6 +1173,15 @@ export struct MachineDirectory {
                 onUpdated: (): void => this.sync(true)
               })
             }
+            ListItem() {
+              MachineRemoveSection({
+                model: this.model.directoryOwnerFor(this.cards[0].row) || this.model,
+                machine: this.cards[0].row,
+                onRemoved: (machineId: string): void => {
+                  this.onRemoved(machineId);
+                }
+              })
+            }
           } else if (this.loading) ListItem() { LoadingProgress().width(28).height(28) }
           else ListItem() { Text(tr('machine_time_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
         } else {
@@ -1217,6 +1245,25 @@ export struct MachineDirectory {
         backgroundColor: Colors.sheetBackground,
         onDisappear: () => { this.limitSheetOpen = false; }
       })
+    Column() {}.width(0).height(0)
+      .bindSheet($$this.codexDirsSheetOpen, this.codexDirsSheetBuilder(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => { this.codexDirsSheetOpen = false; }
+      })
     }.width('100%').height('100%')
+  }
+
+  @Builder codexDirsSheetBuilder() {
+    BlockedCodexDirsSheet({
+      model: this.model,
+      machineId: this.codexDirsMachineId || this.selected?.machine || this.selected?.id || '',
+      machineLabel: this.codexDirsMachineName || this.selected?.title || '',
+      canEdit: !this.model.demo,
+      onClose: () => { this.codexDirsSheetOpen = false; },
+      onUpdated: () => { this.sync(true); }
+    })
   }
 }

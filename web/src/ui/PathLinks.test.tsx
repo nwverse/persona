@@ -9,6 +9,8 @@ vi.mock("../lib/api", () => ({
   api: (...a: unknown[]) => api(...a),
   enc: encodeURIComponent, onCredentialChange: () => () => {}, credentialOwner: () => "test-owner",
   getToken: () => "tok", isTemporaryViewSession: () => false,
+  // lib/store.ts listens for the hub refusing this client (#30569) as it loads
+  onClientCompatRefusal: () => () => {},
   fileDownloadURL: (mid: string, path: string) => `/dl/${mid}?path=${encodeURIComponent(path)}`,
   ApiError: class extends Error {},
 }));
@@ -61,6 +63,8 @@ const there: Record<string, string> = {
   "/tmp/reports/daily.html": "file",
   "/tmp/reports/archive.htm": "dir",
   [String.raw`C:\Work Tree\source\index.ts`]: "file",
+  [String.raw`C:\workspace\src\example.cs`]: "file",
+  "C:/workspace/src/example.cs": "file",
 };
 
 beforeEach(() => {
@@ -123,6 +127,27 @@ describe("links in messages", () => {
     ]);
   });
 
+  it("keeps a device path like /dev/vda1 as written instead of a basename file chip (UX review D8)", async () => {
+    // Simulate an older node that classifies the block device as a regular file; the client guard must still refuse it.
+    api.mockImplementation(async (url: string) => {
+      const q = new URL(url, "http://x").searchParams;
+      return { stats: q.get("paths")!.split("\n").map((p) => ({ path: p, kind: p === "/dev/vda1" ? "file" : "missing", size: 0 })) };
+    });
+    const text = "| 检查项 | 结果 | 说明 |\n| --- | --- | --- |\n| 根分区设备 | `/dev/vda1` | 挂载点 / |\n";
+    askPaths("mac", "/repo", textPaths(text));
+    await settle();
+    for (const html of [
+      renderToStaticMarkup(<Markdown text={text} mid="mac" cwd="/repo" />),
+      renderToStaticMarkup(<PathText text={text} mid="mac" cwd="/repo" />),
+    ]) {
+      expect(linkLabels(html)).toEqual([]);
+      expect(html).not.toContain("<a ");
+      expect(html).toContain("/dev/vda1");
+      // the label must not be shortened to the basename "vda1" with a file glyph chip
+      expect(html).not.toMatch(/>\s*vda1\s*</);
+    }
+  });
+
   it("disambiguates actual Markdown links across prose and table cells, not hidden code or explicit links", async () => {
     const text = "See `~/项目/项目笔记.md` and /checkout/b/src/index.ts.\n\n" +
       "| File | Notes |\n| --- | --- |\n| `/tmp/other/项目笔记.md#L17` | `/tmp/My Notes/meeting notes.md:22` |\n\n" +
@@ -149,6 +174,55 @@ describe("links in messages", () => {
     ]) {
       expect(linkLabels(html)).toEqual(["a.ts", "/tmp/other/a.ts", "/tmp/output/result.log"]);
       expect(html).toContain("--file=<a ");
+    }
+  });
+
+  it("shortens verified citations in prose and tables while keeping ranges and punctuation", async () => {
+    const path = "/checkout/a/src/index.ts";
+    const citation = `${path}:10-20,30-40`;
+    const text = `See \`${citation}\` and (\`src/a.ts:12-14\`).\n\n| Source | Result |\n| --- | --- |\n| \`（${citation}）\`<br>\`readExample\` | \`${citation})\` |`;
+    askPaths("mac", "/repo", textPaths(text));
+    await settle();
+
+    const host = rendered(renderToStaticMarkup(<Markdown text={text} mid="mac" cwd="/repo" />));
+    const links = [...host.querySelectorAll("a.path-link")];
+    expect(links.map((a) => [a.textContent, a.getAttribute("aria-label")])).toEqual([
+      ["index.ts:10-20,30-40", citation],
+      ["a.ts:12-14", "src/a.ts:12-14"],
+      ["index.ts:10-20,30-40", citation],
+      ["index.ts:10-20,30-40", citation],
+    ]);
+    for (const a of links) {
+      expect(a.querySelector("code .path-link-glyph")).not.toBeNull();
+      expect(a.querySelector("code")?.hasAttribute("data-copy-code")).toBe(false);
+    }
+    expect(links[1].nextSibling?.textContent).toBe(").");
+    expect(links[2].previousSibling?.textContent).toBe("（");
+    expect(links[2].nextSibling?.textContent).toBe("）");
+    expect(links[3].nextSibling?.textContent).toBe(")");
+    expect(host.querySelector("td > code[data-copy-code]")?.textContent).toBe("readExample");
+  });
+
+  it("opens authored code links at the first cited line with the verified file glyph", async () => {
+    const path = "/checkout/a/src/index.ts";
+    const text = `[\`${path}:10-20,30-40\`](${path}:10-20,30-40)`;
+    askPaths("mac", "/repo", textPaths(text));
+    await settle();
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    try {
+      act(() => root.render(<Markdown text={text} mid="mac" cwd="/repo" />));
+      const link = host.querySelector<HTMLAnchorElement>("a.path-link")!;
+      expect(link.textContent).toBe(`${path}:10-20,30-40`);
+      expect(link.querySelector(".path-link-glyph")).not.toBeNull();
+      expect(link.querySelector("code wbr")).not.toBeNull();
+      act(() => link.click());
+      expect(getPanel()).toMatchObject({ kind: "file", path, line: 10 });
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+      closePanel();
     }
   });
 
@@ -311,6 +385,32 @@ describe("links in messages", () => {
     }
   });
 
+  it.each([String.raw`C:\workspace\src\example.cs:28`, "C:/workspace/src/example.cs:28:5"])(
+    "links detected Windows reference %s only after stat and retains its line", async (path) => {
+      const host = document.createElement("div");
+      const root = createRoot(host);
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      try {
+        for (const text of [`See ${path}`, `See \`${path}\``]) {
+          closePanel();
+          act(() => root.render(<Markdown text={text} mid="windows-node" cwd="C:/workspace/other" />));
+          await act(settle);
+          const link = host.querySelector<HTMLAnchorElement>("a")!;
+          expect(link).not.toBeNull();
+          act(() => link.click());
+          expect(getPanel()).toMatchObject({ mid: "windows-node", path: String.raw`C:\workspace\src\example.cs`, line: 28 });
+        }
+        const paths = api.mock.calls.flatMap(([url]) => new URL(url, "https://example.com").searchParams.get("paths")?.split("\n") ?? []);
+        expect(paths).not.toContain(path);
+        expect(paths).toContain(path.replace(/:28(?::5)?$/, ""));
+      } finally {
+        act(() => root.unmount());
+        vi.unstubAllGlobals();
+        closePanel();
+      }
+    },
+  );
+
   it("opens a path in the file panel at its line; a modified click is the browser's", () => {
     const click = (over: Partial<React.MouseEvent> = {}) => ({ button: 0, defaultPrevented: false, preventDefault: vi.fn(), ...over }) as unknown as React.MouseEvent;
     closePanel();
@@ -322,6 +422,8 @@ describe("links in messages", () => {
     openPathRef(e, "mac", "/repo", "src/a.ts", 12);
     expect(e.preventDefault).toHaveBeenCalled();
     expect(getPanel()).toEqual({ kind: "file", mid: "mac", path: "/repo/src/a.ts", cwd: "/repo", line: 12 });
+    openPathRef(click(), "mac", "/repo", "src/a.ts", 12, undefined, "conv-1");
+    expect(getPanel()).toEqual({ kind: "file", mid: "mac", path: "/repo/src/a.ts", cwd: "/repo", line: 12, sid: "conv-1" });
     openPathRef(click(), "mac", "/repo", "~/notes/");
     expect(getPanel()).toMatchObject({ path: "~/notes", line: undefined });
     closePanel();

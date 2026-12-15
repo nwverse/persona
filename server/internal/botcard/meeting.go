@@ -124,6 +124,7 @@ func buildMeetingCardWithLimits(lang i18n.Lang, data larkmeetingwire.MeetingCard
 		renderLiveMeetingBody(card, lang, data, recordingURL, lim)
 	}
 
+	addMeetingAttendanceControl(card, lang, data)
 	addMeetingOpenLink(card, lang, data)
 	return card
 }
@@ -505,6 +506,54 @@ func meetingRecordingURL(webBase, recordingID string) string {
 		return ""
 	}
 	return deeplink.Web(webBase, deeplink.Recording(id))
+}
+
+func addMeetingAttendanceControl(card *Card, lang i18n.Lang, data larkmeetingwire.MeetingCard) {
+	if data.State != larkmeetingwire.MeetingCardRecording || data.RecordingID == "" {
+		return
+	}
+	if !data.CanSpeak {
+		// Persona cannot speak in this meeting and knows why (#28501): say it can only listen, with no switch.
+		if data.SpeakUnavailable != "" {
+			card.Note(meetingListenOnlyNote(lang, data.SpeakUnavailable))
+		}
+		return
+	}
+	if data.Attendance == larkmeetingwire.MeetingCardAttendanceParticipant {
+		card.Note(i18n.T(lang, "botcard-meeting.mode_participant"))
+		card.Buttons(Btn(
+			i18n.T(lang, "botcard-meeting.switch_to_listener"),
+			Default,
+			map[string]any{
+				"a":   "meeting_attendance",
+				"rec": string(data.RecordingID),
+				"to":  string(larkmeetingwire.MeetingCardAttendanceListener),
+			},
+		))
+		return
+	}
+	card.Note(i18n.T(lang, "botcard-meeting.mode_listener"))
+	card.Buttons(Btn(
+		i18n.T(lang, "botcard-meeting.switch_to_participant"),
+		Primary,
+		map[string]any{
+			"a":   "meeting_attendance",
+			"rec": string(data.RecordingID),
+			"to":  string(larkmeetingwire.MeetingCardAttendanceParticipant),
+		},
+	))
+}
+
+// meetingListenOnlyNote is the live card's line for a meeting Persona can only listen to, for reason why (a reason
+// this build does not know reads as the plain listen-only line).
+func meetingListenOnlyNote(lang i18n.Lang, why recordingwire.SpeakUnavailable) string {
+	switch why {
+	case recordingwire.SpeakRealtimeRefused:
+		return i18n.T(lang, "botcard-meeting.listen_only_realtime_refused")
+	case recordingwire.SpeakVoiceOutdated:
+		return i18n.T(lang, "botcard-meeting.listen_only_voice_outdated")
+	}
+	return i18n.T(lang, "botcard-meeting.listen_only")
 }
 
 func addMeetingOpenLink(card *Card, lang i18n.Lang, data larkmeetingwire.MeetingCard) {

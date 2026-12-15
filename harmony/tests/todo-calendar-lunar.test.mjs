@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { testFixture } from './support/test-resources.mjs';
+import { resolveArkTSImport } from './support/arkts-import.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -12,14 +13,9 @@ registerHooks({
       return { url: 'persona-lunar-todo:repository', shortCircuit: true };
     if (specifier === '../platform/HubTransport' && context.parentURL?.endsWith('/TodoWorkspace.ets'))
       return { url: 'persona-lunar-todo:transport', shortCircuit: true };
-    if (specifier === '../core/TodoScopeFilter' && context.parentURL?.endsWith('/TodoWorkspace.ets'))
-      return { url: new URL('../core/TodoScopeFilter.ts', context.parentURL).href, shortCircuit: true };
-    if (specifier === '../core/TodoDueBuckets' && context.parentURL?.endsWith('/TodoWorkspace.ets'))
-      return { url: new URL('../core/TodoDueBuckets.ts', context.parentURL).href, shortCircuit: true };
-    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.'))
-      return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
-    if (context.parentURL?.endsWith('.ts') && specifier.startsWith('.'))
-      return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
+      return resolveArkTSImport(specifier, context.parentURL);
+    }
     return next(specifier, context);
   },
   load(url, context, next) {
@@ -312,6 +308,7 @@ test('TodoWorkspace supports year mode days and view persistence', async () => {
     machines: [],
     conversations: [],
     knowledge: [],
+    managers: [],
     profile: { id: 'p1', manager: 'work' },
     repo() { throw new Error('offline'); },
     scope() { return state.scope; },

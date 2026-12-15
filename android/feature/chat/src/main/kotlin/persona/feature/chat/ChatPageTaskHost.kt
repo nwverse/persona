@@ -60,6 +60,8 @@ internal fun rememberChatPageTaskHost(
     val taskCards = remember(allRequests, taps.resolved) { taps.shown(allRequests) }
     val currentOnNotice by rememberUpdatedState(onNotice)
     val currentOnOpenSession by rememberUpdatedState(chrome.onOpenSession)
+    val currentOnOpenTerminal by rememberUpdatedState(chrome.onOpenTerminal)
+    val hasOpenTerminal = chrome.onOpenTerminal != null
     val currentOnOpenSetup by rememberUpdatedState(chrome.onOpenSetup)
     val hasOpenSetup = chrome.onOpenSetup != null
     val namespace = GroupKeys.namespaceOf(key.machineId)
@@ -91,7 +93,8 @@ internal fun rememberChatPageTaskHost(
     val feedback = persona.core.designsystem.LocalAppFeedback.current
     val taskHost = remember(
         tasks, key, namespace, hostSessions, hostMachines, machineDisplayNames, hostPending,
-        manager, backgroundRecords, hasOpenSetup, scope, res, sender, taskSheet, backgroundOpenState, feedback, chrome.review,
+        manager, backgroundRecords, hasOpenSetup, hasOpenTerminal, scope, res, sender, taskSheet, backgroundOpenState, feedback, chrome.review,
+        chrome.collaborationRolesEnabled,
     ) {
         tasks?.let { store ->
             AssistantTaskHost(
@@ -124,6 +127,8 @@ internal fun rememberChatPageTaskHost(
                 backgroundRecords = backgroundRecords, onOpenBackground = { backgroundOpenState.value = true },
                 onOpenSetup = if (hasOpenSetup) { page: persona.core.contracts.BriefSetupPage -> currentOnOpenSetup?.invoke(page, manager) } else null,
                 review = chrome.review,
+                collaborationRolesEnabled = chrome.collaborationRolesEnabled,
+                onOpenTerminal = if (hasOpenTerminal) { k: SessionKey -> currentOnOpenTerminal?.invoke(GroupKeys.key(k, namespace)) } else null,
             )
         }
     }

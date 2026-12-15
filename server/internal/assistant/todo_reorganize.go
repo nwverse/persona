@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 const maxReorganizeIDs = 100
@@ -44,10 +43,6 @@ func (s *Service) todoReorganizeRoute() {
 	s.handle("POST /api/v1/todos/reorganize", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
-			return
-		}
-		if !s.settings(r.Context()).todosV2On() {
-			apierr.WriteCode(w, http.StatusConflict, "todos_v2_disabled", i18n.Err("assistant-todos.reorganize_requires_v2"))
 			return
 		}
 		if err := s.ensureTodosLoaded(r.Context()); err != nil {
@@ -100,24 +95,32 @@ func (s *Service) reorganizeTodos(ctx context.Context, in todoReorganizeRequest)
 		targetPartOf = &p
 	}
 	var targetDirection *string
+	lead := ""
 	if in.DirectionID != nil {
 		d := strings.TrimSpace(*in.DirectionID)
+		if in.TransferSupervision && d != "" {
+			cfg := s.settings(ctx)
+			if !s.supervises(ctx, d) {
+				return todoReorganizeResponse{}, reorganizeBadRequestError{s.checkTodoDirectionLabel(ctx, d)}
+			}
+			if err := s.transferTarget(ctx, cfg, d); err != nil {
+				return todoReorganizeResponse{}, reorganizeBadRequestError{err}
+			}
+			lead = d
+			if seat, _ := s.activeSupervisor(ctx, d); !seat.IsDirection() {
+				d = ""
+			}
+			s.supervise.routingMu.Lock()
+			defer s.supervise.routingMu.Unlock()
+		} else if err := s.checkTodoDirectionLabel(ctx, d); err != nil {
+			return todoReorganizeResponse{}, reorganizeBadRequestError{err}
+		}
 		targetDirection = &d
 	}
 
 	idSet := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		idSet[id] = true
-	}
-
-	lead := ""
-	if in.TransferSupervision && targetDirection != nil && *targetDirection != "" {
-		if s.isLeader(ctx, *targetDirection) && s.transferTarget(ctx, s.settings(ctx), *targetDirection) == nil {
-			lead = *targetDirection
-			// Keep the assignment and the ensuing routing changes ordered with ordinary transfers.
-			s.supervise.routingMu.Lock()
-			defer s.supervise.routingMu.Unlock()
-		}
 	}
 
 	var transferred []string

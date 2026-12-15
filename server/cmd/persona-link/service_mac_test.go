@@ -14,11 +14,14 @@ import (
 )
 
 func TestMacLinkPlist(t *testing.T) {
-	plist := linkPlist(`/Applications/Persona Link.app/Contents/Helpers/persona-link`, `/Users/me/Library/Application Support/Persona/link.log`)
+	// PERSONA_HOME is the log's directory. linkPlist takes it with filepath, as the macOS install builds every path for
+	// the host it runs on (a Mac), so the log path is spelled for this host and the test runs on Windows too (#32585).
+	home := filepath.FromSlash("/Users/me/Library/Application Support/Persona")
+	plist := linkPlist(`/Applications/Persona Link.app/Contents/Helpers/persona-link`, filepath.Join(home, "link.log"))
 	for _, want := range []string{
 		`<key>Label</key><string>com.persona.link</string>`,
 		`<string>/Applications/Persona Link.app/Contents/Helpers/persona-link</string><string>run</string><string>--log</string>`,
-		`<key>PERSONA_HOME</key><string>/Users/me/Library/Application Support/Persona</string>`,
+		`<key>PERSONA_HOME</key><string>` + home + `</string>`,
 		`<key>RunAtLoad</key><true/>`, `<key>KeepAlive</key><true/>`,
 		`<key>StandardOutPath</key><string>/dev/null</string>`,
 	} {
@@ -316,6 +319,66 @@ func TestInstallOnMacAcceptsStatusWrittenDuringBootstrapAndPrintsSMAppServiceInv
 		}
 		if !strings.Contains(f.out.String(), "persona://connector?addr=workstation.example.com%3A18663&fp=") {
 			t.Fatalf("expected passive pairing invite in output, got:\n%s", f.out)
+		}
+	})
+}
+
+func TestInstallOnMacRollsBackPlistOnBootstrapFailure(t *testing.T) {
+	t.Run("fresh_install_removes_plist", func(t *testing.T) {
+		f := newFakeEnv(t)
+		f.goos = "darwin"
+		f.pairHere(t)
+		f.onCommand = func(call string) (string, error) {
+			if strings.HasPrefix(call, "launchctl bootstrap") {
+				return "Bootstrap failed: 5: Input/output error", errors.New("exit status 5")
+			}
+			return "", nil
+		}
+		if err := installMac(f.env, false, "", false, nil); err == nil {
+			t.Fatal("expected installMac to fail when launchctl bootstrap fails")
+		}
+		if fileExists(f.linkPlistPath()) {
+			t.Fatalf("failed fresh install left plist on disk: %s", f.linkPlistPath())
+		}
+		if svc := gather(f.env).Service; svc == nil || svc.Installed {
+			t.Fatalf("service after failed fresh install = %+v, want Installed=false", svc)
+		}
+		release, err := link.LockRun(f.configPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if err := installMac(f.env, false, "", false, nil); err == nil || !strings.Contains(err.Error(), "another persona-link is running") {
+			t.Fatalf("unmanaged connector guard bypassed after failed fresh install: %v", err)
+		}
+	})
+
+	t.Run("reinstall_restores_previous_plist", func(t *testing.T) {
+		f := newFakeEnv(t)
+		f.goos = "darwin"
+		f.pairHere(t)
+		const oldPlist = "previous launchd plist"
+		if err := os.MkdirAll(filepath.Dir(f.linkPlistPath()), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.linkPlistPath(), []byte(oldPlist), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.onCommand = func(call string) (string, error) {
+			if strings.HasPrefix(call, "launchctl bootstrap") {
+				return "Bootstrap failed: 5: Input/output error", errors.New("exit status 5")
+			}
+			return "", nil
+		}
+		if err := installMac(f.env, false, "", false, nil); err == nil {
+			t.Fatal("expected installMac reinstall to fail when launchctl bootstrap fails")
+		}
+		got, err := os.ReadFile(f.linkPlistPath())
+		if err != nil {
+			t.Fatalf("previous plist missing after failed reinstall: %v", err)
+		}
+		if string(got) != oldPlist {
+			t.Fatalf("plist after failed reinstall = %q, want %q", string(got), oldPlist)
 		}
 	})
 }

@@ -178,7 +178,13 @@ const projectRefreshTimeout = 6 * time.Minute
 
 // refreshProjectCall rewrites p's summary; called: the model was asked (not for a project gone meanwhile).
 func (e *Engine) refreshProjectCall(ctx context.Context, p *Project) (called bool, err error) {
+	e.Store.lockArchive()
+	_, settleErr := e.Store.settleLogLocked(p.Slug)
 	current, ok := e.Store.Project(p.Slug)
+	e.Store.unlockArchive()
+	if settleErr != nil {
+		return false, settleErr
+	}
 	if !ok || current.referenceOnly() {
 		return false, nil
 	}
@@ -189,7 +195,7 @@ func (e *Engine) refreshProjectCall(ctx context.Context, p *Project) (called boo
 	var d projectDigest
 	cctx, cancel := context.WithTimeout(ctx, projectRefreshTimeout)
 	defer cancel()
-	if err := e.modelFor("kb.project").JSONMax(cctx, prompts.RenderKBProject(owner), prompts.RenderKBProjectInput(in.KBProjectInput), 8000, &d); err != nil {
+	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.project"), prompts.RenderKBProject(owner), prompts.RenderKBProjectInput(in.KBProjectInput), 8000, &d); err != nil {
 		return true, err
 	}
 	return true, e.commitProject(p, in, d)

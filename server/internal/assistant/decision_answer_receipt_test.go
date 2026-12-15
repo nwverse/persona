@@ -8,22 +8,29 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+func askRyokanDecision(t *testing.T, s *Service, f *fakeHub, id string) {
+	t.Helper()
+	waitsForReview(t, s, f, id, "Three ryokan fit the dates.")
+	reviewTask(t, s, id, ryokanDecision())
+}
 
 func recordedDecisionFixture(t *testing.T) (*Service, *fakeHub, Todo, *db.DB, acceptAsk) {
 	t.Helper()
 	database := todoTestDB(t)
 	s, f, todo := newDecisionAnswerServiceOn(t, database)
-	waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-	if _, err := reviewErr(s, todo.ID, ryokanDecision()); err != nil {
-		t.Fatal(err)
-	}
+	askRyokanDecision(t, s, f, todo.ID)
 	a := askOf(s, todo.ID)
 	if a == nil {
 		t.Fatal("no decision ask")
@@ -38,13 +45,7 @@ func decisionRowsForRound(t *testing.T, database *db.DB, id string, a acceptAsk)
 		t.Fatal(err)
 	}
 	askID := decisionReceiptKey(a.AskedAt)
-	var matched []db.TodoDecisionRow
-	for _, row := range rows {
-		if row.AskID == askID {
-			matched = append(matched, row)
-		}
-	}
-	return matched
+	return slices.DeleteFunc(rows, func(row db.TodoDecisionRow) bool { return row.AskID != askID })
 }
 
 func assertDecisionRecorded(t *testing.T, s *Service, database *db.DB, todoID string, a acceptAsk) {
@@ -64,10 +65,35 @@ func assertDecisionRecorded(t *testing.T, s *Service, database *db.DB, todoID st
 	}
 }
 
+func TestRecordedDecisionRetryKeepsOriginalChoice(t *testing.T) {
+	_, f, todo, database, a := recordedDecisionFixture(t)
+	key := decisionReceiptKey(a.AskedAt)
+	row := db.TodoDecisionRow{ID: "dec_first", TodoID: todo.ID, AskID: key, Question: a.Reason,
+		Choice: a.Recommend, Source: db.DecisionManual, SourceMessage: key, CreatedAt: decisionNow()}
+	if ok, err := database.InsertTodoDecision(t.Context(), row); err != nil || !ok {
+		t.Fatalf("decision fixture: %v, %v", ok, err)
+	}
+	s := newServiceOn(t, f, database)
+	s.replayPendingDecisionAnswers(t.Context(), 0)
+	for _, body := range []string{`{"option":"Kaede"}`, `{"text":"Choose another hotel"}`} {
+		rec := answerTodoAsk(s, todo.ID, key, body)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "answer_recorded") || len(sentToAgent(f)) != 0 || askOf(s, todo.ID).Answer != nil {
+			t.Fatalf("conflicting reply: HTTP %d, sends %q", rec.Code, sentToAgent(f))
+		}
+	}
+	if rec := answerAsk(s, todo.ID, map[string]string{}); rec.Code != http.StatusOK {
+		t.Fatalf("matching retry: %d %s", rec.Code, rec.Body)
+	}
+	assertDecisionRecorded(t, s, database, todo.ID, a)
+	got, sends := askOf(s, todo.ID).Answer, sentToAgent(f)
+	if got.Choice != row.Choice || got.Answer != row.Choice || len(sends) != 1 || sends[0] != got.RelayText || !strings.Contains(sends[0], row.Choice) {
+		t.Fatalf("receipt %+v, sends %q", got, sends)
+	}
+}
+
 func TestRecordedDecisionDeliverySuccess(t *testing.T) {
 	s, f, todo, database, a := recordedDecisionFixture(t)
-	rec := answerAsk(s, todo.ID, map[string]string{})
-	if rec.Code != http.StatusOK {
+	if rec := answerAsk(s, todo.ID, map[string]string{}); rec.Code != http.StatusOK {
 		t.Fatalf("accept: %d %s", rec.Code, rec.Body)
 	}
 	assertDecisionRecorded(t, s, database, todo.ID, a)
@@ -101,9 +127,7 @@ func TestRecordedDecisionUnknownKeepsReceiptAndRetryIsIdempotent(t *testing.T) {
 	if again.Code != http.StatusAccepted {
 		t.Fatalf("repeat accept: %d %s", again.Code, again.Body)
 	}
-	if rows := decisionRowsForRound(t, database, todo.ID, a); len(rows) != 1 {
-		t.Fatalf("duplicate decisions: %+v", rows)
-	}
+	assertDecisionRecorded(t, s, database, todo.ID, a)
 	if sends := len(sentToAgent(f)); sends != before {
 		t.Fatalf("repeat caused a send: %d -> %d", before, sends)
 	}
@@ -134,9 +158,7 @@ func TestRecordedDecisionUnknownKeepsReceiptAndRetryIsIdempotent(t *testing.T) {
 	if third.Code != http.StatusOK {
 		t.Fatalf("sent replay: %d %s", third.Code, third.Body)
 	}
-	if rows := decisionRowsForRound(t, database, todo.ID, a); len(rows) != 1 {
-		t.Fatalf("third click duplicated decision: %+v", rows)
-	}
+	assertDecisionRecorded(t, s, database, todo.ID, a)
 }
 
 func TestRecordedDecisionRecoveryAfterRestart(t *testing.T) {
@@ -176,8 +198,7 @@ func TestRecordedFreeTextRecoveryStaysADirectOwnerMessage(t *testing.T) {
 	s, f, todo, database, a := recordedDecisionFixture(t)
 	text := "Use the smaller rollout and watch the error budget"
 	round := viewRound(t, s, todo.ID, askDecisionPrefix)
-	body := map[string]string{"text": text}
-	raw, _ := json.Marshal(body)
+	raw, _ := json.Marshal(map[string]string{"text": text})
 	failSends(f, errors.New("temporary network break"))
 	rec := answerTodoAsk(s, todo.ID, askDecisionPrefix+round, string(raw))
 	if rec.Code != http.StatusOK {
@@ -254,11 +275,8 @@ func TestBlockedAsksRouteAnswerIsARecordedRefusal(t *testing.T) {
 
 func TestRecordedDecisionConfirmedWriteNeverRedelivers(t *testing.T) {
 	st := &writeFailStore{DB: todoTestDB(t)}
-	s, f, todo := newDecisionAnswerServiceOn(t, st)
-	waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-	if _, err := reviewErr(s, todo.ID, ryokanDecision()); err != nil {
-		t.Fatal(err)
-	}
+	s, f, todo := newDecisionAnswerServiceOn(t, overrideDB(st.DB, st))
+	askRyokanDecision(t, s, f, todo.ID)
 	a := askOf(s, todo.ID)
 	st.failRouted.Store(true)
 	rec := answerTodoAsk(s, todo.ID, askDecisionPrefix+a.AskedAt.Format(timeKeyLayout), `{"text":"Ryokan Hanami, please"}`)
@@ -283,4 +301,51 @@ func TestRecordedDecisionConfirmedWriteNeverRedelivers(t *testing.T) {
 		t.Fatalf("recovery resent confirmed answer: %d sends", sends)
 	}
 	s.waitWorkEvents()
+}
+
+// releaseTodoAgent releases the one agent link task id has: taskAgents then resolves none of its agents, while the
+// stored link stays in t.Agents (a released link is kept, the task's history).
+func releaseTodoAgent(t *testing.T, s *Service, id string) {
+	t.Helper()
+	s.todos.mu.Lock()
+	defer s.todos.mu.Unlock()
+	cur, ok := s.todos.todos[id]
+	if !ok || len(cur.Agents) != 1 {
+		t.Fatalf("task %s's links: %+v", id, cur)
+	}
+	released := time.Now()
+	cur.Agents[0].ReleasedAt = &released
+	delete(s.todos.activeBySession, [2]string{cur.Agents[0].MachineID, cur.Agents[0].SessionID})
+}
+
+// A receipt may have reached the Agent and needs reconciling before another send. Its task's only agent was released
+// meanwhile: t.Agents still names it, taskAgents no longer lists it. The echo then asked that released agent's
+// session with the empty list its guard had just approved, and the index past the end of pickTaskAgent took the whole
+// manager process down — a background goroutine, no recover (#27079). With no agent left to ask there is no answer
+// either way, so the receipt stays pending, never a claim of delivery.
+func TestRecordedDecisionEchoWithoutALiveAgentKeepsTheReceiptPending(t *testing.T) {
+	s, f, todo, _, a := recordedDecisionFixture(t)
+	// An answer whose transport result is in doubt: it may have reached the Agent, so it must reconcile first.
+	failSends(f, &rpc.Error{Code: devicewire.CodeDeadline, Message: "the node did not answer in time"})
+	if rec := answerAsk(s, todo.ID, map[string]string{}); rec.Code != http.StatusAccepted {
+		t.Fatalf("uncertain accept: %d %s", rec.Code, rec.Body)
+	}
+	if got := askOf(s, todo.ID).Answer; got == nil || got.Delivery != decisionAnswerPending || !got.NeedsReconcile {
+		t.Fatalf("receipt after an uncertain send: %+v", got)
+	}
+	sent := len(sentToAgent(f))
+
+	releaseTodoAgent(t, s, todo.ID)
+	if agents := s.taskAgents(context.Background(), todoNow(s, todo.ID)); len(agents) != 0 {
+		t.Fatalf("the released agent is still resolved: %+v", agents)
+	}
+	if err := s.deliverRecordedDecision(context.Background(), todo.ID, a.AskedAt); err != nil {
+		t.Fatalf("delivery with no agent to ask: %v", err)
+	}
+	if got := askOf(s, todo.ID).Answer; got == nil || got.Delivery != decisionAnswerPending || !got.NeedsReconcile {
+		t.Fatalf("receipt after an unanswerable echo: %+v", got)
+	}
+	if got := len(sentToAgent(f)); got != sent {
+		t.Fatalf("an unanswerable echo sent the answer anyway: %d -> %d sends", sent, got)
+	}
 }

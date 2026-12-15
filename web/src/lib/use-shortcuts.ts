@@ -7,12 +7,13 @@ import { AGENT_GROUPINGS, type AgentGrouping } from "./agent-groups";
 import { adjacentTab, machineAt, panelToggle, terminalChat, type PaneRef } from "./shortcut-nav";
 import { closeHelp, toggleHelp } from "./shortcut-help";
 import { focusInColumn, toggleMaximized, toggleSidebarColumn } from "./layout";
+import { workspaceLab } from "./labs";
 import { closePalette, getPalette, togglePalette, type PaletteMode } from "./palette";
 import { closePanel, getPanel, openPanel, type Panel } from "./panel";
 import { splitSubagentLink } from "./subagent-link";
 import { inWorkView, navigate, withWorkView, type Route } from "./router";
 import { canShowTerminal, readView, rememberView, resolveView } from "./session-view";
-import { cycleGrouping, groupingLabel, setAllFolded, stepSidebarRow } from "./sidebar-api";
+import { cycleGrouping, groupingLabel, locateInSidebar, setAllFolded, stepSidebarRow, type SidebarLocateTarget } from "./sidebar-api";
 import { focusWaitingCard } from "./card-keys";
 import { COMPOSER_INPUT } from "./dock-focus";
 import { dispatchKey, registerShortcut } from "./shortcuts";
@@ -23,6 +24,7 @@ export interface ShortcutContext {
   route: Route;
   /** The conversation on the page. */
   pane?: PaneRef;
+  locateTarget?: SidebarLocateTarget | null;
   workPaneAvailable?: (pane: PaneRef) => boolean;
   /** A phone-width screen: the sidebar is a drawer, there is no column to hide. */
   narrow: boolean;
@@ -146,7 +148,8 @@ export function useShortcuts(ctx: ShortcutContext) {
       registerShortcut("right-panel", () => {
         const current = getPanel();
         const pane = at.current.pane;
-        const to = panelToggle(current, lastPanel, pane, pane ? getSession(pane.mid, pane.sid)?.cwd : undefined);
+        const session = pane ? getSession(pane.mid, pane.sid) : undefined;
+        const to = panelToggle(current, lastPanel, pane, session?.cwd, Boolean(session && !session.assistant) && workspaceLab());
         if (!to) return false;
         if ("close" in to) {
           lastPanel = current;
@@ -158,6 +161,11 @@ export function useShortcuts(ctx: ShortcutContext) {
       registerShortcut("focus-card", () => focusWaitingCard()),
       registerShortcut("prev-tab", () => step(-1)),
       registerShortcut("next-tab", () => step(1)),
+      registerShortcut("locate-in-sidebar", () => {
+        const target = at.current.locateTarget;
+        if (!target) return false;
+        locateInSidebar(target);
+      }),
       registerShortcut("sidebar-grouping", () => {
         const st = getState();
         const offered: AgentGrouping[] = [

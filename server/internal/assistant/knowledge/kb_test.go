@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,10 +341,10 @@ func TestKBRouteProjectAgents(t *testing.T) {
 // retention and the user's other notes; a change opens it again with the new one; off, it is off.
 func TestKBKeptAsTheHubSays(t *testing.T) {
 	f := newFakeHub()
-	f.hello.KB = &assistantwire.KBSettings{TextDays: 30, AttachmentDays: 7, ExtraDirs: []string{"/notes"}}
+	f.hello.KB = &assistantwire.KBSettings{TextDays: 30, AttachmentDays: 7, TrashDays: 15, SelectDays: 5, ExtraDirs: []string{"/notes"}}
 	s := newKBService(t, f)
 	e := kbEng(t, s)
-	if e.TextDays != 30 || e.AttachmentDays != 7 || len(e.ExtraDirs) != 1 || e.ExtraDirs[0] != "/notes" {
+	if e.TextDays != 30 || e.AttachmentDays != 7 || e.TrashDays != 15 || e.SelectDays != 5 || len(e.ExtraDirs) != 1 || e.ExtraDirs[0] != "/notes" {
 		t.Fatalf("engine %+v", e)
 	}
 	if d := s.ExtraDirs(context.Background()); len(d) != 1 {
@@ -363,13 +365,58 @@ func TestKBKeptAsTheHubSays(t *testing.T) {
 		t.Fatalf("attachment days by source %+v", e3)
 	}
 	if !sameKBSettings(assistantwire.KBSettings{}, assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{}}) ||
-		sameKBSettings(assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 1}}, assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 2}}) {
-		t.Fatal("sameKBSettings and attachment days by source")
+		sameKBSettings(assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 1}}, assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 2}}) ||
+		sameKBSettings(assistantwire.KBSettings{TrashDays: 10}, assistantwire.KBSettings{TrashDays: 20}) ||
+		sameKBSettings(assistantwire.KBSettings{SelectDays: 7}, assistantwire.KBSettings{SelectDays: 14}) {
+		t.Fatal("sameKBSettings and attachment/gc days")
 	}
 	f.mu.Lock()
 	f.hello.KB = &assistantwire.KBSettings{Off: true}
 	f.mu.Unlock()
 	if _, err := s.Get(context.Background()); !errors.Is(err, ErrKBOff) {
 		t.Fatalf("off at the hub: %v", err)
+	}
+}
+
+func TestKBOpenNotOpenRateLimitConcurrent(t *testing.T) {
+	st := newKBStore()
+	st.setDown(true)
+	f := newFakeHub()
+	var logged atomic.Int32
+	f.logf = func(format string, _ ...any) {
+		if strings.HasPrefix(format, "kb: not open:") {
+			logged.Add(1)
+		}
+	}
+	s := kbServiceOn(t, f, st, t.TempDir(), nil)
+
+	const callers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			for range 8 {
+				_, err := s.Get(context.Background())
+				if !errors.Is(err, ErrKBNotOpen) {
+					errs[idx] = err
+					return
+				}
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d got unexpected error %v, want %v", i, err, ErrKBNotOpen)
+		}
+	}
+	if got := logged.Load(); got != 1 {
+		t.Fatalf("kb: not open log count = %d, want 1", got)
 	}
 }

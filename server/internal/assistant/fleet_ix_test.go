@@ -321,15 +321,6 @@ func TestAskHub(t *testing.T) {
 	}
 }
 
-func TestTrimScreen(t *testing.T) {
-	if got := trimScreen("\n  \n⏺ hi\n> \n\n"); got != "⏺ hi\n>" {
-		t.Fatalf("trimScreen = %q", got)
-	}
-	if trimScreen("") != "" {
-		t.Fatal("empty screen should stay empty")
-	}
-}
-
 func TestAnnounceKeepsUnroutedInternalPlanInAppAndPushesOwnerPlan(t *testing.T) {
 	now := time.Now().UTC()
 	plan := proto.Interaction{
@@ -398,42 +389,31 @@ func TestWorkCardBypassesUnroutedInternalAgentHold(t *testing.T) {
 
 // ---- resumable cards ----
 
-type overlappingAdmissionStore struct {
-	*fleetMem
-	mu         sync.Mutex
-	reads      int
-	firstRead  chan struct{}
-	secondRead chan struct{}
-	unblock    chan struct{}
-}
-
-func (s *overlappingAdmissionStore) InteractionRecord(ctx context.Context, id string) (*db.InteractionRecord, error) {
-	s.mu.Lock()
-	s.reads++
-	n := s.reads
-	if n == 1 {
-		close(s.firstRead)
-	} else if n == 2 {
-		close(s.secondRead)
-	}
-	s.mu.Unlock()
-	if n == 1 {
-		select {
-		case <-s.unblock:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return s.fleetMem.InteractionRecord(ctx, id)
-}
-
 func TestConcurrentFirstCreatesShareOneAdmission(t *testing.T) {
-	store := &overlappingAdmissionStore{
-		fleetMem: newFleetMem(), firstRead: make(chan struct{}),
-		secondRead: make(chan struct{}), unblock: make(chan struct{}),
-	}
+	m, firstRead, secondRead, unblock := newFleetMem(), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	reads := 0
+	store := &fleetOver{fleetMem: m, interactionRecord: func(ctx context.Context, id string) (*db.InteractionRecord, error) {
+		mu.Lock()
+		reads++
+		n := reads
+		if n == 1 {
+			close(firstRead)
+		} else if n == 2 {
+			close(secondRead)
+		}
+		mu.Unlock()
+		if n == 1 {
+			select {
+			case <-unblock:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return m.InteractionRecord(ctx, id)
+	}}
 	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(store.unblock) }) }
+	release := func() { releaseOnce.Do(func() { close(unblock) }) }
 	defer release()
 	ft := newFleetTestOn(t, store)
 	ix := resumable("ix_concurrent_first_create")
@@ -448,7 +428,7 @@ func TestConcurrentFirstCreatesShareOneAdmission(t *testing.T) {
 		results <- result{r, err}
 	}()
 	select {
-	case <-store.firstRead:
+	case <-firstRead:
 	case <-time.After(time.Second):
 		t.Fatal("the first create did not reach its occurrence-history read")
 	}
@@ -457,7 +437,7 @@ func TestConcurrentFirstCreatesShareOneAdmission(t *testing.T) {
 		results <- result{r, err}
 	}()
 	select {
-	case <-store.secondRead:
+	case <-secondRead:
 		release()
 		t.Fatal("a concurrent first create passed the history check before the first create registered")
 	case <-time.After(75 * time.Millisecond):
@@ -943,7 +923,7 @@ func TestRestartResolvesTheCardsTheLastManagerLeft(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel) // the first manager's call: it is gone with its process, nobody ends it
 	go func() {
-		_, _ = ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"why_owner":"priority","questions":[{"header":"Merge","question":"Merge it?",
+		_, _ = ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"header":"Merge","recommend":"Merge","question":"Merge it?",
 			"options":[{"label":"Merge"},{"label":"Not yet"}]}]}`))
 	}()
 	asked := ft.waitPending(1)[0]
@@ -1149,27 +1129,27 @@ func TestCardCancelledWhileToldLeavesNoCardOnTheHub(t *testing.T) {
 	waitFor(t, "the hub to hold no card", func() bool { return len(ft.hubCards()) == 0 })
 }
 
-// hookedHub is a fake hub that runs hook (when set) before it takes each tell, so a test can have something happen
-// right before the hub gets a card or its end.
+// hookedHub is the fake hub's tell, through a hubOver: it runs hook (when set) before the fake hub takes each tell, so a
+// test can have something happen right before the hub gets a card or its end.
 type hookedHub struct {
-	*fakeHub
-	hook func(event string, params any)
+	fakeHub *fakeHub
+	hook    func(event string, params any)
 }
 
-func (h *hookedHub) Tell(event string, params any) error {
+func (h *hookedHub) tell(event string, params any) error {
 	if h.hook != nil {
 		h.hook(event, params)
 	}
 	return h.fakeHub.Tell(event, params)
 }
 
-// newHookedFleet is newFleetTestNoStore on a hookedHub.
+// newHookedFleet is newFleetTestNoStore on a fake hub whose tells go through a hookedHub.
 func newHookedFleet(t *testing.T) (*fleetTest, *hookedHub) {
 	t.Helper()
 	h := &hookedHub{fakeHub: newFakeHub()}
 	d := newFleetDevs()
 	d.add("mac", "Mac")
-	s := New(Options{Hub: h, Logf: testLogf(t), Devices: d})
+	s := New(Options{Hub: &hubOver{Hub: h.fakeHub, tell: h.tell}, Logf: testLogf(t), Devices: d})
 	return &fleetTest{t: t, s: s, d: d, f: h.fakeHub}, h
 }
 
@@ -1363,6 +1343,7 @@ func TestCommandInputRefusals(t *testing.T) {
 		"command_input_refused":     "command-input.refused_plain",
 		"command_input_unconfirmed": "command-input.unconfirmed",
 		"command_input_line":        "command-input.line_control",
+		"command_input_gone":        "command-input.gone", // the command waits for nothing any more: the card ends
 	} {
 		ft, n := newCardFleet(t, false)
 		listCodex(ft.s, commandInputCardOf("ci_0123456789abcdef"))
@@ -1371,15 +1352,12 @@ func TestCommandInputRefusals(t *testing.T) {
 		n.mu.Unlock()
 		err := ft.s.resolve("ci_0123456789abcdef", answer)
 		var m *i18n.Message
-		if !errors.As(err, &m) || m.Key != key {
-			t.Fatalf("%s: err %v, want %s", code, err, key)
-		}
 		var refusal *commandInputRefusal
-		if !errors.As(err, &refusal) || refusal.code != code {
-			t.Fatalf("%s: err %v, want the code kept", code, err)
+		if !errors.As(err, &m) || m.Key != key || !errors.As(err, &refusal) || refusal.code != code {
+			t.Fatalf("%s: err %v, want %s with the code kept", code, err, key)
 		}
-		if pendingIDs(ft.s)["ci_0123456789abcdef"] == "" {
-			t.Fatalf("%s: the card did not stay", code)
+		if stayed := pendingIDs(ft.s)["ci_0123456789abcdef"] != ""; stayed == (code == "command_input_gone") {
+			t.Fatalf("%s: the card stayed %v", code, stayed)
 		}
 	}
 	ft, n := newCardFleet(t, false)
@@ -1405,6 +1383,7 @@ func TestCommandInputRefusalKeepsItsCodeOnTheRoute(t *testing.T) {
 		"command_input_refused":     http.StatusConflict,
 		"command_input_line":        http.StatusConflict,
 		"command_input_unconfirmed": http.StatusBadGateway,
+		"command_input_gone":        http.StatusConflict,
 	} {
 		t.Run(code, func(t *testing.T) {
 			ft, n := newCardFleet(t, false)

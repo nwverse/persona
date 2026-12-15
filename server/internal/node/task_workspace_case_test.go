@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
@@ -49,7 +50,7 @@ func workspaceJournalAt(t *testing.T, n *Node, workspaceID string) (string, work
 
 func workspaceBranchExists(t *testing.T, common, branch string) bool {
 	t.Helper()
-	tip, err := workspaceBranchTip(t.Context(), common, "refs/heads/"+branch)
+	tip, err := managedworkspace.RefTip(t.Context(), common, "refs/heads/"+branch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,33 +59,106 @@ func workspaceBranchExists(t *testing.T, common, branch string) bool {
 
 func TestWorkspaceDiskCaseSpellsStoredComponents(t *testing.T) {
 	dir := workspaceTemp(t)
-	if err := os.MkdirAll(filepath.Join(dir, "Workspace", "Project"), 0700); err != nil {
-		t.Fatal(err)
+	exact := mkdir(t, filepath.Join(dir, "Workspace", "Project"))
+	pass := newCodexListPass()
+	nilPassResults := make(map[string]string)
+	check := func(path, want string) {
+		t.Helper()
+		withoutPass := workspaceDiskCase(path)
+		nilPassResults[path] = withoutPass
+		if withoutPass != want {
+			t.Errorf("workspaceDiskCase(%q) = %q, want %q", path, withoutPass, want)
+		}
+		if withPass := workspaceDiskCaseIn(path, pass); withPass != withoutPass {
+			t.Errorf("workspaceDiskCaseIn(%q) = %q, without pass = %q", path, withPass, withoutPass)
+		}
 	}
 	typed := filepath.Join(dir, "workspace", "project", "task-1")
-	got := workspaceDiskCase(typed)
+	want := typed
 	if workspaceCaseInsensitive(t, dir) {
 		// Existing components take the stored spelling; the missing task directory stays as planned.
-		if want := filepath.Join(dir, "Workspace", "Project", "task-1"); got != want {
-			t.Fatalf("workspaceDiskCase(%q) = %q, want %q", typed, got, want)
-		}
-	} else if got != typed {
-		t.Fatalf("a case-sensitive volume changed %q to %q", typed, got)
+		want = filepath.Join(exact, "task-1")
 	}
-	exact := filepath.Join(dir, "Workspace", "Project")
-	if got := workspaceDiskCase(exact); got != exact {
-		t.Fatalf("an exact path changed to %q", got)
-	}
-	if got := workspaceDiskCase("relative/path"); got != "relative/path" {
-		t.Fatalf("a relative path changed to %q", got)
-	}
+	check(typed, want)
+	check(exact, exact)
+	missing := filepath.Join(exact, "missing", "Tail")
+	check(missing, missing)
+	check("relative/path", "relative/path")
 	// Nothing behind a symbolic link is respelled: the path checks must see the link.
 	if err := os.Symlink(filepath.Join(dir, "Workspace"), filepath.Join(dir, "Alias")); err != nil {
 		t.Skip(err)
 	}
 	linked := filepath.Join(dir, "Alias", "project")
-	if got := workspaceDiskCase(linked); got != linked {
-		t.Fatalf("a path through a link changed to %q", got)
+	check(linked, linked)
+
+	// Every component lookup now hits the memo, including cached misses.
+	for path, withoutPass := range nilPassResults {
+		if withPass := workspaceDiskCaseIn(path, pass); withPass != withoutPass {
+			t.Errorf("workspaceDiskCaseIn(%q) on replay = %q, without pass = %q", path, withPass, withoutPass)
+		}
+	}
+}
+
+func TestWorkspaceDiskCaseMemoLifetime(t *testing.T) {
+	dir := workspaceTemp(t)
+	workspace := filepath.Join(dir, "Workspace")
+	mkdir(t, filepath.Join(workspace, "Project"))
+	path := filepath.Join(workspace, "project")
+	missing := filepath.Join(dir, "Missing", "Tail")
+	pass := newCodexListPass()
+	before := workspaceDiskCaseIn(path, pass)
+	workspaceDiskCaseIn(missing, pass)
+
+	// Replace the directory with a symlink so the new walk stops at Workspace.
+	moved := filepath.Join(dir, "Moved")
+	if err := os.Rename(workspace, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, workspace); err != nil {
+		t.Skip(err)
+	}
+	mkdir(t, missing)
+
+	next := newCodexListPass()
+	if got := workspaceDiskCaseIn(path, pass); got != before {
+		t.Errorf("same pass returned %q after the swap, want %q", got, before)
+	}
+	if got, live := workspaceDiskCaseIn(path, next), workspaceDiskCase(path); got != path || live != path {
+		t.Errorf("new pass = %q, without pass = %q, want %q", got, live, path)
+	}
+	// On a case-sensitive volume the path strings can be identical, but the lookup results differ.
+	var noPass *codexListPass
+	for _, tc := range []struct {
+		part          string
+		before, after storedName
+	}{
+		{"Workspace", storedName{name: "Workspace", exists: true}, storedName{name: "Workspace", symlink: true, exists: true}},
+		{"Missing", storedName{}, storedName{name: "Missing", exists: true}},
+	} {
+		if got := pass.storedName(dir, tc.part); got != tc.before {
+			t.Errorf("%q in same pass = %+v, want %+v", tc.part, got, tc.before)
+		}
+		if got, live := next.storedName(dir, tc.part), noPass.storedName(dir, tc.part); got != tc.after || live != tc.after {
+			t.Errorf("%q in new pass = %+v, without pass = %+v, want %+v", tc.part, got, live, tc.after)
+		}
+	}
+}
+
+func TestWorkspaceDiskCaseMemoKeysUseStoredParent(t *testing.T) {
+	dir := workspaceTemp(t)
+	exact := mkdir(t, filepath.Join(dir, "Workspace", "Project"))
+	pass := newCodexListPass()
+	// Seed the parent's case correction so this also exercises the rewritten prefix on case-sensitive volumes.
+	pass.storedNames = map[storedNameKey]storedName{
+		{dir, "workspace"}: {name: "Workspace", exists: true},
+	}
+	typed := filepath.Join(dir, "workspace", "Project")
+	if got := workspaceDiskCaseIn(typed, pass); got != exact {
+		t.Fatalf("workspaceDiskCaseIn(%q) = %q, want %q", typed, got, exact)
+	}
+	key := storedNameKey{filepath.Dir(exact), "Project"}
+	if got := pass.storedNames[key]; got != (storedName{name: "Project", exists: true}) {
+		t.Fatalf("stored parent lookup %+v = %+v, want the existing Project directory", key, got)
 	}
 }
 
@@ -97,19 +171,19 @@ func TestWorkspaceSamePathOnlyRelaxesLetterCase(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !workspaceSamePath(upper, upper) {
+	if !managedworkspace.SamePath(upper, upper) {
 		t.Fatal("a path is not the same as itself")
 	}
-	if workspaceSamePath(upper, other) {
+	if managedworkspace.SamePath(upper, other) {
 		t.Fatal("different directories compared the same")
 	}
 	// A link to the same directory is a different path to the layout checks.
-	if err := os.Symlink(upper, filepath.Join(dir, "WorkspaceLink")); err == nil && workspaceSamePath(upper, filepath.Join(dir, "WorkspaceLink")) {
+	if err := os.Symlink(upper, filepath.Join(dir, "WorkspaceLink")); err == nil && managedworkspace.SamePath(upper, filepath.Join(dir, "WorkspaceLink")) {
 		t.Fatal("a symbolic link compared the same as its target")
 	}
 	lower := filepath.Join(dir, "workspace")
 	if workspaceCaseInsensitive(t, dir) {
-		if !workspaceSamePath(upper, lower) || !workspaceSamePath(lower, upper) {
+		if !managedworkspace.SamePath(upper, lower) || !managedworkspace.SamePath(lower, upper) {
 			t.Fatal("two spellings of one directory compared different")
 		}
 		return
@@ -117,7 +191,7 @@ func TestWorkspaceSamePathOnlyRelaxesLetterCase(t *testing.T) {
 	if err := os.Mkdir(lower, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if workspaceSamePath(upper, lower) {
+	if managedworkspace.SamePath(upper, lower) {
 		t.Fatal("two directories on a case-sensitive volume compared the same")
 	}
 }

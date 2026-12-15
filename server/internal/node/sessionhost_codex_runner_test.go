@@ -18,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
-const codexHandoverTestThread = "019a1930-7e92-7073-9bb8-d2ad3126f340"
+const codexHandoverTestThread = "01a10000-0000-7000-8000-000000000340"
 
 // codexHandoverWire is one JSON-RPC line the fake app-server read from the node, in the order it read them.
 type codexHandoverWire struct {
@@ -142,6 +142,7 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 	a.dir = dir
 	a.logger = log.New(logs, "A ", 0)
 	fhA := withFakeHub(t, a)
+	fhA.setCatalog("launch", nil)
 	held := make(chan struct{})
 	t.Cleanup(func() { close(held) })
 	fhA.mu.Lock()
@@ -253,7 +254,7 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 		case <-time.After(15 * time.Second):
 		}
 	})
-	if q.id != codexHandoverTestThread || q.cx.key != key || q.runner.conv != key {
+	if q.startupCatalog() != "launch" || q.id != codexHandoverTestThread || q.cx.key != key || q.runner.conv != key {
 		t.Fatalf("restored session %q key %q runner %q", q.id, q.cx.key, q.runner.conv)
 	}
 

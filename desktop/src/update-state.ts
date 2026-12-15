@@ -53,7 +53,9 @@ export function reduceUpdate(state: UpdateState, event: UpdateEvent): UpdateStat
   }
 }
 
-export type UpdateAction = "check" | "restart";
+// These are core actions. Only the updater phase determines which one is available.
+const UPDATE_ACTIONS = { check: "update_check", restart: "update_restart" } as const;
+export type UpdateAction = keyof typeof UPDATE_ACTIONS;
 export interface UpdateMenuItem {
   readonly label: string;
   /** Absent for a status line, which is shown disabled. */
@@ -61,7 +63,7 @@ export interface UpdateMenuItem {
 }
 
 /** The locale keys the tray's update section reads (`desktop/src/locales`). */
-export const UPDATE_STRING_KEYS = ["update_check", "update_checking", "update_downloading", "update_restart", "update_current", "update_failed"] as const;
+export const UPDATE_STRING_KEYS = [UPDATE_ACTIONS.check, "update_checking", "update_downloading", UPDATE_ACTIONS.restart, "update_current", "update_failed"] as const;
 export type UpdateStringKey = typeof UPDATE_STRING_KEYS[number];
 
 /** The tray's update section: at most one status line and one action. */
@@ -70,9 +72,9 @@ export function updateMenu(state: UpdateState, strings: Readonly<Record<string, 
   switch (state.phase) {
     case "checking": return [{ label: text("update_checking") }];
     case "downloading": return [{ label: text("update_downloading") }];
-    case "ready": return [{ label: text("update_restart"), action: "restart" }];
+    case "ready": return [{ label: text(UPDATE_ACTIONS.restart), action: "restart" }];
     case "idle": {
-      const check: UpdateMenuItem = { label: text("update_check"), action: "check" };
+      const check: UpdateMenuItem = { label: text(UPDATE_ACTIONS.check), action: "check" };
       if (state.notice === "current") return [{ label: text("update_current") }, check];
       if (state.notice === "failed") return [{ label: text("update_failed") }, check];
       return [check];
@@ -114,6 +116,7 @@ export class UpdateController {
 
   stop(): void {
     this.started = false;
+    this.checkGeneration += 1;
     if (this.timer !== undefined) this.deps.clearTimer(this.timer);
     this.timer = undefined;
   }
@@ -133,19 +136,27 @@ export class UpdateController {
     this.deps.changed(next);
   }
 
+  private canSchedule(): boolean {
+    return this.started && this.current.phase !== "ready";
+  }
+
   private tick(): void {
     this.timer = undefined;
-    if (!this.started || this.current.phase === "ready") return;
+    if (!this.canSchedule()) return;
     this.request(false);
+    if (!this.canSchedule()) return;
     this.timer = this.deps.setTimer(() => this.tick(), this.interval);
   }
 
   private request(manual: boolean): void {
     const idle = this.current.phase === "idle";
+    const generation = idle ? ++this.checkGeneration : this.checkGeneration;
     this.dispatch({ type: "check", manual });
-    if (!idle) return;
-    const generation = ++this.checkGeneration;
-    void Promise.resolve().then(() => this.deps.check()).then(
+    if (!idle || this.checkGeneration !== generation || this.current.phase !== "checking") return;
+    void Promise.resolve().then(() => {
+      if (this.checkGeneration !== generation) return;
+      return this.deps.check();
+    }).then(
       // A check that settles without saying "current" or "available" gave no answer.
       () => { if (this.checkGeneration === generation && this.current.phase === "checking") this.dispatch({ type: "failed" }); },
       () => { if (this.checkGeneration === generation) this.dispatch({ type: "failed" }); },

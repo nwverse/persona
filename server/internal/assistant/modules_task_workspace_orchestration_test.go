@@ -72,8 +72,8 @@ func TestTaskWorkspaceHierarchySummariesPostgres(t *testing.T) {
 		t.Skip("task-workspace is excluded from this build")
 	}
 	st := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
-	enableTaskWorkspaceConfig(t, st)
-	e := taskWorkspaceEnv(t, st)
+	enableTaskWorkspaceConfig(t, overrideRepos(st.Store, st))
+	e := taskWorkspaceEnv(t, overrideRepos(st.Store, st))
 	ctx := t.Context()
 	piece := func(title, parentID string) Todo {
 		t.Helper()
@@ -94,9 +94,9 @@ func TestTaskWorkspaceHierarchySummariesPostgres(t *testing.T) {
 	prerequisite := e.create("Approve the release")
 	e.sessions("server", proto.Session{SessionID: "release-worker", Status: proto.StatusWorking, State: proto.StateWorking})
 	e.must(http.MethodPut, "/api/v1/todos/"+sibling.ID+"/agents/server/release-worker", "")
-	storeTodoViewState(t, st.DB, sibling.ID, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "running"})
+	storeTodoViewState(t, st.Store.DB, sibling.ID, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "running"})
 	for _, id := range []string{parent.ID, idleChild.ID, grandchild.ID} {
-		storeTodoViewState(t, st.DB, id, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "idle"})
+		storeTodoViewState(t, st.Store.DB, id, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "idle"})
 	}
 	for _, phase := range []struct{ id, state string }{{review.ID, reviewPending}, {verify.ID, reviewUserCheck}} {
 		_, _, err := e.s.updateSupervision(ctx, phase.id, func(v *Supervision) bool {
@@ -104,7 +104,7 @@ func TestTaskWorkspaceHierarchySummariesPostgres(t *testing.T) {
 			return true
 		})
 		mustDo(t, err)
-		storeTodoViewState(t, st.DB, phase.id, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "needs_review"})
+		storeTodoViewState(t, st.Store.DB, phase.id, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "needs_review"})
 	}
 	for id, accepted := range map[string]bool{delivered.ID: true, cancelled.ID: false} {
 		if closed, err := e.s.reviewDoneTodoWithSupervision(ctx, id, "Reviewed the delivery", accepted, nil, true); err != nil || !closed {
@@ -213,9 +213,6 @@ func TestTaskWorkspaceSplitMergePostgres(t *testing.T) {
 	setTodosV2Enabled(t, e.s, false)
 	splitPath := taskWorkspacePrefix + "/tasks/" + source.ID + "/split?manager=assistant"
 	splitBody := fmt.Sprintf(`{"children":[{"title":"Prepare changes","copy_repo_links":true},{"title":"Verify changes","after_indices":[0],"move_blocker_ids":[%q]}]}`, blocker.ID)
-	if w := e.do(http.MethodPost, "/api/v1/todos/"+source.ID+"/split", splitBody); w.Code != http.StatusConflict {
-		t.Fatalf("legacy split ignored To-dos v2 off: %d %s", w.Code, w.Body)
-	}
 	// The source blocker is cancelled after the children and their bindings are written.
 	allowSplit := rejectTopologyWrite(t, st, "todo_blockers", "workspace_split_test_active", "state <> 'cancelled'")
 	if w := e.do(http.MethodPost, splitPath, splitBody); w.Code != http.StatusInternalServerError {

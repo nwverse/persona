@@ -197,6 +197,21 @@ function hasOwnerApprovalPhraseFlag(map: Record<string, Object>): boolean {
     hasNonEmptyStringArray(map['owner_approval_phrases']);
 }
 
+function hasVoiceLintHardBlocksFlag(map: Record<string, Object>): boolean {
+  if (readBool(map, 'hasVoiceLintHardBlocks') || readBool(map, 'has_voice_lint_hard_blocks')) {
+    return true;
+  }
+  const reportObj = map['lint_report'] !== undefined ? map['lint_report'] : map['lintReport'];
+  if (reportObj && typeof reportObj === 'object' && !Array.isArray(reportObj)) {
+    const rec = reportObj as Record<string, Object>;
+    const blocks = rec['hard_blocks'] !== undefined ? rec['hard_blocks'] : rec['hardBlocks'];
+    if (Array.isArray(blocks) && (blocks as Object[]).length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Strictest fail-closed safety guard for inline approval inside AgentUIExtensionAbility.
  * NEVER allows inline approval for bypassPermissions, root escalation, secret/keychain handoffs,
@@ -226,7 +241,8 @@ export function evaluateInteractiveApprovalSafety(
   if (hasOwnerApprovalPhraseFlag(map)) {
     return { canApproveInline: false, blockedReason: 'owner_approval_phrase', requiresAppHandoff: true };
   }
-  if (readBool(map, 'hasSenderOptions') || readBool(map, 'hasEditableText') || readBool(map, 'requiresCardInput')) {
+  if (readBool(map, 'hasSenderOptions') || readBool(map, 'hasEditableText') ||
+    readBool(map, 'requiresCardInput') || hasVoiceLintHardBlocksFlag(map)) {
     return { canApproveInline: false, blockedReason: 'requires_review', requiresAppHandoff: true };
   }
   if (variant !== 'approval' && variant !== 'permission_diff' && variant !== 'plan') {
@@ -326,11 +342,25 @@ export function parsePlanSteps(map: Record<string, Object>): XiaoYiCardPlanStep[
   return out;
 }
 
+function hasOptionPreview(options: Object | undefined): boolean {
+  return Array.isArray(options) && (options as Object[]).some((opt: Object) =>
+    !!opt && typeof opt === 'object' && !!readStr(opt as Record<string, Object>, 'preview').trim());
+}
+
+// Like OneTapQuestion, check the entire question before the four-choice display limit.
+// A notification may include both the shortcut labels and the original questions.
+function requiresOptionPreview(map: Record<string, Object>): boolean {
+  if (hasOptionPreview(map['options']) || hasOptionPreview(map['choices'])) return true;
+  const questions = map['questions'];
+  return Array.isArray(questions) && (questions as Object[]).some((item: Object) =>
+    !!item && typeof item === 'object' && hasOptionPreview((item as Record<string, Object>)['options']));
+}
+
 /** Parse bounded quick-choice options (`<= 4`) for the `question` card variant. */
 export function parseQuestionOptions(map: Record<string, Object>): XiaoYiCardQuestionOption[] {
   const out: XiaoYiCardQuestionOption[] = [];
   const raw = map['options'] || map['choices'];
-  if (!Array.isArray(raw)) return out;
+  if (!Array.isArray(raw) || requiresOptionPreview(map)) return out;
   const items = raw as Object[];
   for (let i = 0; i < items.length && out.length < MAX_QUESTION_OPTIONS; i++) {
     const item = items[i];

@@ -8,7 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -33,7 +33,7 @@ func (s *Service) logicalBlockedInput(ctx context.Context, st logicalSwitchStore
 	return input
 }
 
-func (s *Service) reconcileLogicalInput(ctx context.Context, st logicalSwitchStore, c *db.LogicalConversation, active conversationlog.Segment, input db.ConversationInput) error {
+func (s *Service) reconcileLogicalInput(ctx context.Context, st logicalSwitchStore, c *db.LogicalConversation, active logwire.Segment, input db.ConversationInput) error {
 	delivery, ok := st.(logicalDeliveryStore)
 	if !ok {
 		return logicalRefusal(ctx, "unavailable")
@@ -92,6 +92,9 @@ func (s *Service) reconcileLogicalInput(ctx context.Context, st logicalSwitchSto
 	s.logicalChanged()
 	s.publishSoon()
 	s.historyWake()
+	if receipt.Rejected {
+		s.logicalInputFailed(ctx, st, c.MachineID, c.SessionID, input.ClientMsgID)
+	}
 	return nil
 }
 
@@ -126,7 +129,7 @@ func (s *Service) logicalDeliveryRoutes() {
 		}
 		actor, _ := json.Marshal(models.RequestActor(r))
 		if err := delivery.ResolveConversationInputManually(r.Context(), machine, session, string(actor), p); err != nil {
-			if err == db.ErrConversationEpoch || err == db.ErrConversationSwitchBusy {
+			if err == db.ErrConversationEpoch || err == db.ErrConversationSwitchBusy || err == db.ErrConversationRowLocked {
 				apierr.Write(w, 409, err)
 			} else {
 				apierr.Write(w, 400, err)

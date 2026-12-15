@@ -5,29 +5,72 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/kbwire"
-	"github.com/nwverse/persona/server/internal/modules/recording/writers"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // The meeting tools a room conversation has (docs/assistant/meeting-minutes.md "Meeting tools"), served by the hub and
 // each bound to the room's own recording: they take no recording id. The room is listed and may call these only;
 // every other tool call is refused (guestRefuses).
 
-// meetingRoomToolNames are the meeting tools a room starts with: phase 1's, meeting_photo_note (phase 3),
-// meeting_topics_set (phase 2) and meeting_highlights_set (phase 2b). A room started before a tool was added keeps the
-// list it started with (the guest book's, the node's allowed tools).
+// meetingRoomToolNames are the meeting-scoped tools a room owns (served directly by the recording module):
+// phase 1's, meeting_photo_note (phase 3), meeting_topics_set (phase 2), meeting_highlights_set (phase 2b),
+// meeting_artifacts, and meeting_read_doc. A room started before a tool was added keeps the list it started
+// with (the guest book's, the node's allowed tools).
 func meetingRoomToolNames() []string {
-	return []string{"meeting_lines", "meeting_earlier", "meeting_photo_note", toolTopicsSet, toolHighlightsSet}
+	return []string{"meeting_lines", "meeting_earlier", "meeting_photo_note", toolTopicsSet, toolHighlightsSet, toolMeetingArtifacts, toolMeetingReadDoc}
+}
+
+// meetingRoomLegacyMaxTools is the pre-expansion node guest tool limit (node/assistant_guest.go maxGuestTools).
+const meetingRoomLegacyMaxTools = 8
+
+// meetingRoomStartToolNames chooses the tool allowlist for a new meeting room based on maxTools advertised
+// by the node's assistant.guest_prepare (0 on older nodes still capped at 8 tools) and the authoritative
+// workTools list provided by the assistant host.
+func meetingRoomStartToolNames(maxTools int, workTools []recordingwire.RoomWorkTool) []string {
+	if maxTools <= 0 {
+		// Older node enforcing maxGuestTools=8: keep the core meeting tools plus legacy-flagged work tools
+		// from the host list so rolling upgrades never fail guest tool validation.
+		out := []string{"meeting_lines", "meeting_earlier", "meeting_photo_note", toolTopicsSet, toolHighlightsSet, toolMeetingArtifacts}
+		for _, wt := range workTools {
+			if wt.Legacy && len(out) < meetingRoomLegacyMaxTools {
+				out = append(out, wt.Name)
+			}
+		}
+		return out
+	}
+	full := meetingRoomToolNames()
+	writeSet := make(map[string]bool, len(workTools))
+	for _, wt := range workTools {
+		full = append(full, wt.Name)
+		if wt.Write {
+			writeSet[wt.Name] = true
+		}
+	}
+	if len(full) <= maxTools {
+		return full
+	}
+	// Drop write tools first before trimming read-only tools.
+	trimmed := make([]string, 0, len(full))
+	for _, name := range full {
+		if writeSet[name] {
+			continue
+		}
+		trimmed = append(trimmed, name)
+	}
+	if len(trimmed) > maxTools {
+		return trimmed[:maxTools]
+	}
+	return trimmed
 }
 
 // toolTopicsSet is the room's tool that replaces its meeting's topics (docs/assistant/meeting-minutes.md "Phase 2:
@@ -86,7 +129,7 @@ func (s *Recordings) roomToolCall(ctx context.Context, recording, name string, a
 		for _, em := range earlier {
 			srcs = append(srcs, recordingwire.AskSource{Kind: recordingwire.KindRecording, ID: em.ID, Name: em.Name, When: em.When})
 			for _, p := range em.Projects {
-				srcs = append(srcs, recordingwire.AskSource{Kind: kb.KindProject, ID: p.Slug, Name: p.Name})
+				srcs = append(srcs, recordingwire.AskSource{Kind: recordingwire.KindProject, ID: p.Slug, Name: p.Name})
 			}
 		}
 		s.room.noteSources(recording, srcs)
@@ -97,11 +140,15 @@ func (s *Recordings) roomToolCall(ctx context.Context, recording, name string, a
 		}
 		return proto.TextResult(string(out), false)
 	case "meeting_photo_note":
-		return photoNoteTool(e, recording, args) // meeting_photos.go
+		return photoNoteTool(writersOf(e), recording, args) // meeting_photos.go
 	case toolTopicsSet:
-		return topicsSetTool(e, recording, args, s.attendNow())
+		return topicsSetTool(writersOf(e), recording, args, s.attendNow())
 	case toolHighlightsSet:
-		return highlightsSetTool(e, recording, args, s.location(ctx), s.attendNow())
+		return highlightsSetTool(writersOf(e), recording, args, s.location(ctx), s.attendNow())
+	case toolMeetingArtifacts:
+		return artifactsTool(writersOf(e), recording, args, string(s.lang(ctx))) // meeting_artifacts.go
+	case toolMeetingReadDoc:
+		return s.readDocTool(ctx, writersOf(e), e.FilterMeetingDocument, recording, args) // meeting_artifacts.go
 	}
 	return proto.TextResult("unknown tool "+name, true)
 }
@@ -223,7 +270,7 @@ func (r *roomState) takeSources(recording string) []recordingwire.AskSource {
 
 // topicsSetTool is the room's meeting_topics_set {topics} for recording, its own meeting: the whole list replaces the
 // topics at now. A list that breaks a limit is refused saying which (writers.CleanTopics), and nothing changes.
-func topicsSetTool(e *kb.Engine, recording string, args json.RawMessage, now time.Time) proto.ToolResult {
+func topicsSetTool(w *writers.Writers, recording string, args json.RawMessage, now time.Time) proto.ToolResult {
 	var a struct {
 		Topics *[]recordingwire.LiveTopic `json:"topics"`
 	}
@@ -231,7 +278,7 @@ func topicsSetTool(e *kb.Engine, recording string, args json.RawMessage, now tim
 		return proto.TextResult("topics is required, and is the whole list of the meeting's topics: each {title, state, at?, note?}, "+
 			"title and note text, state done, current or open, at a number of seconds from the meeting's start", true)
 	}
-	changed, err := writersOf(e).TopicsSet(recording, *a.Topics, now)
+	changed, err := w.TopicsSet(recording, *a.Topics, now)
 	switch {
 	case err == nil && changed:
 		return proto.TextResult("Topics saved.", false)
@@ -248,7 +295,7 @@ func topicsSetTool(e *kb.Engine, recording string, args json.RawMessage, now tim
 // highlightsSetTool is the room's meeting_highlights_set {highlights} for recording, its own meeting: the whole list of
 // {text, said_at} replaces the highlights at now, each said_at resolved in loc, the zone the batches are written in
 // (writers.HighlightsSet). A list that is not one, or breaks a limit, is refused saying which, and nothing changes.
-func highlightsSetTool(e *kb.Engine, recording string, args json.RawMessage, loc *time.Location, now time.Time) proto.ToolResult {
+func highlightsSetTool(w *writers.Writers, recording string, args json.RawMessage, loc *time.Location, now time.Time) proto.ToolResult {
 	var a struct {
 		Highlights *[]json.RawMessage `json:"highlights"` // nil when absent or null
 	}
@@ -268,7 +315,7 @@ func highlightsSetTool(e *kb.Engine, recording string, args json.RawMessage, loc
 		}
 		said[i] = recordingwire.HighlightSaid{Text: *h.Text, SaidAt: *h.SaidAt}
 	}
-	changed, err := writersOf(e).HighlightsSet(recording, said, loc, now)
+	changed, err := w.HighlightsSet(recording, said, loc, now)
 	switch {
 	case err == nil && changed:
 		return proto.TextResult("Highlights saved.", false)

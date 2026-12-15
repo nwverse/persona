@@ -150,8 +150,6 @@ func (ph *pluginHost) run(s proto.PluginNodeStart, sum string) (*pluginRun, erro
 	}
 	spec.Init = func(context.Context) (extension.InitializeParams, error) { return params, nil }
 	r := &pluginRun{spec: s, sum: sum, leaseUntil: ph.lease(s)}
-	// A program on a computer has no hub_api: it reaches the hub only through this connection, for the methods
-	// proto.PluginNodeHubMethod lists, which the hub answers with its extension's own scopes (plugin.node.hub_call).
 	spec.Handle = ph.programCalls(r)
 	spec.OnEvent = func(event string, params json.RawMessage) {
 		ph.sendRun(r, "plugin.node.event", proto.PluginNodeEvent{ID: s.ID, Revision: s.Revision, Event: event, Params: proto.PluginNodeEventParams(params)})
@@ -176,21 +174,23 @@ func (ph *pluginHost) sendRun(r *pluginRun, event string, params any) {
 	}
 }
 
-// programCalls answers r's program's calls: the methods proto.PluginNodeHubMethod lists go to the hub, the rest are
-// unknown here.
+// programCalls relays closed-set NodeSafe methods to the hub and rejects the rest as unknown.
 func (ph *pluginHost) programCalls(r *pluginRun) func(context.Context, string, json.RawMessage) (any, error) {
 	return func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-		if !proto.PluginNodeHubMethod(method) {
+		if !proto.PluginNodeRelayAllowed(method, r.spec.CallbackMethods) {
 			return nil, &rpc.Error{Code: extension.CodeUnknownMethod, Message: "unknown method " + method + " (not one a program on a computer may call)"}
 		}
-		return ph.hubCall(ctx, r, proto.PluginNodeHubCall{ID: r.spec.ID, Revision: r.spec.Revision, Method: method, Params: proto.PluginNodeHubCallParams(params)})
+		req, ok := proto.NewPluginNodeHubCall(r.spec.ID, r.spec.Revision, method, params, host.InvocationRun(ctx))
+		if !ok {
+			return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: method + ": missing host process run"}
+		}
+		return ph.hubCall(ctx, r, req)
 	}
 }
 
-// hubCall asks the hub on behalf of r's program, while it is the one running and its lease holds.
 func (ph *pluginHost) hubCall(ctx context.Context, r *pluginRun, p proto.PluginNodeHubCall) (any, error) {
 	ph.mu.Lock()
-	active := ph.running[r.spec.ID.String()] == r && !r.expired
+	active := ph.running[r.spec.ID.String()] == r && !r.expired && (r.spec.Keep == extension.KeepAlways || r.leaseUntil.IsZero() || ph.now == nil || !ph.now().After(r.leaseUntil))
 	call := ph.hubCaller
 	ph.mu.Unlock()
 	if !active {
@@ -253,11 +253,26 @@ func (ph *pluginHost) status() proto.PluginNodeStates {
 	return out
 }
 
+// pluginCallRevisionCurrent enforces the optional release fence on plugin.node.call. The Hub sends Version and
+// Revision only for a method whose behavior changed across package releases (op.authorize); empty fields keep every
+// older call and older Hub unchanged. A mismatch is explicit: the old program must not silently answer with the old
+// behavior while the Hub already speaks the new contract.
+func pluginCallRevisionCurrent(r *pluginRun, p proto.PluginNodeCall) error {
+	if r == nil || p.ProgramMatches(r.spec.Version, r.spec.Revision) {
+		return nil
+	}
+	return &rpc.Error{
+		Code:    proto.CodeExtensionUpdateRequired,
+		Message: "extension update required: the extension program on this computer is not the release the Hub requested; wait for its update to finish and try again",
+	}
+}
+
 // callHandoff asks an installed package that has taken over a built-in program's id (#16271). ok is false when no
 // package of that id is running with a live lease, so the caller falls back to the built-in answer. When a package
 // is running, its raw answer and its error are returned exactly as the ordinary package path does, including RPC
 // error codes the package produced.
-func (ph *pluginHost) callHandoff(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, bool, error) {
+func (ph *pluginHost) callHandoff(ctx context.Context, p proto.PluginNodeCall) (json.RawMessage, bool, error) {
+	id := p.ID.String()
 	ph.mu.Lock()
 	r := ph.running[id]
 	// Snapshot the expiration flag under the same lock expireLeases writes it under; reading it after unlocking is a
@@ -268,12 +283,15 @@ func (ph *pluginHost) callHandoff(ctx context.Context, id, method string, params
 	if expired {
 		return nil, false, nil
 	}
+	if err := pluginCallRevisionCurrent(r, p); err != nil {
+		return nil, true, err
+	}
 	var out json.RawMessage
 	var callParams any
-	if len(params) > 0 {
-		callParams = params
+	if len(p.Params) > 0 {
+		callParams = json.RawMessage(p.Params)
 	}
-	if err := r.proc.Call(ctx, method, callParams, &out); err != nil {
+	if err := r.proc.Call(ctx, p.Method, callParams, &out); err != nil {
 		return nil, true, err
 	}
 	return out, true, nil
@@ -282,7 +300,7 @@ func (ph *pluginHost) callHandoff(ctx context.Context, id, method string, params
 func (ph *pluginHost) call(ctx context.Context, p proto.PluginNodeCall) (json.RawMessage, error) {
 	id := p.ID.String()
 	if builtinHandoffs[id] { // an installed package may take over this built-in id while it runs (#16271)
-		if out, ok, err := ph.callHandoff(ctx, id, p.Method, json.RawMessage(p.Params)); ok {
+		if out, ok, err := ph.callHandoff(ctx, p); ok {
 			return out, err
 		}
 	}
@@ -297,6 +315,9 @@ func (ph *pluginHost) call(ctx context.Context, p proto.PluginNodeCall) (json.Ra
 	ph.mu.Unlock()
 	if r == nil || r.expired {
 		return nil, &rpc.Error{Code: pluginNotRunning, Message: "plugin " + id + " is not running on this computer"}
+	}
+	if err := pluginCallRevisionCurrent(r, p); err != nil {
+		return nil, err
 	}
 	var out json.RawMessage
 	var params any

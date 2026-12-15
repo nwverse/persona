@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,17 +18,77 @@ import (
 
 type a2aIdleKey struct{}
 
+type a2aPriorityKey struct{}
+
+type a2aPriorityOpts struct {
+	Priority  string
+	Interrupt bool
+}
+
+func (o a2aPriorityOpts) urgent() bool {
+	return o.Priority == "urgent" || o.Priority == "p0"
+}
+
+func withA2APriority(ctx context.Context, o a2aPriorityOpts) context.Context {
+	return context.WithValue(ctx, a2aPriorityKey{}, o)
+}
+
+func a2aPriorityFrom(ctx context.Context) a2aPriorityOpts {
+	o, _ := ctx.Value(a2aPriorityKey{}).(a2aPriorityOpts)
+	return o
+}
+
 func a2aBusy() error {
 	return refusal("a2a_session_busy", "A2A delivery is waiting for a live, idle session", nil)
 }
 
+func a2aTurnInterrupted() error {
+	return refusal("a2a_turn_interrupted", "interrupted active non-urgent turn for urgent A2A delivery", map[string]any{
+		"delivered": "none",
+		"retryable": true,
+	})
+}
+
 func (n *Node) a2aSessionReady(ctx context.Context, id string, wake, refresh bool) error {
+	return n.a2aSessionReadyFor(ctx, id, wake, refresh, a2aPriorityOpts{})
+}
+
+func (n *Node) a2aSessionReadyFor(ctx context.Context, id string, wake, refresh bool, opt a2aPriorityOpts) error {
 	for _, sess := range n.sessionList(ctx, refresh) {
-		if sess.SessionID != id || sess.Archived || sess.Starting || len(sess.Queued) != 0 {
+		if sess.SessionID != id || sess.Archived || sess.Starting {
 			continue
 		}
-		if sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone {
+		if len(sess.Queued) == 0 && (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone) {
 			return nil
+		}
+		if sess.Status == proto.StatusWorking {
+			// Opt-in urgent priority on a busy headless Claude assistant conversation may front-queue
+			// ahead of normal queued inputs (and optionally interject/send_now) without losing them.
+			if opt.urgent() && n.isLiveHeadlessClaudeAssistant(id) {
+				return nil
+			}
+			// Opt-in urgent interrupt on a busy Antigravity runtime assistant cleanly reuses native
+			// runtime Interject preemption (steer: true + wrapped interject context, #22534).
+			if opt.Interrupt && n.runtimeAssistant(id) {
+				if h, _, ok := n.runtimes.belongs(id); ok && h != nil && h.agent() == agyAgent {
+					return nil
+				}
+			}
+			// Other busy sessions (Codex, generic runtime, terminal) receive one non-StopUser turn
+			// interrupt and ask the manager to retry delivery once the session settles.
+			if opt.Interrupt {
+				if err := n.a2aInterruptBusy(ctx, id); err != nil {
+					return a2aBusy()
+				}
+				return a2aTurnInterrupted()
+			}
+			return a2aBusy()
+		}
+		if len(sess.Queued) != 0 {
+			if opt.urgent() && n.isLiveHeadlessClaudeAssistant(id) {
+				return nil
+			}
+			return a2aBusy()
 		}
 		if !wake || sess.Status != proto.StatusOffline {
 			return a2aBusy()
@@ -55,13 +116,40 @@ func (n *Node) a2aSessionReady(ctx context.Context, id string, wake, refresh boo
 	return a2aBusy()
 }
 
+func (n *Node) isLiveHeadlessClaudeAssistant(id string) bool {
+	n.mu.Lock()
+	p := n.procs[id]
+	n.mu.Unlock()
+	return p != nil && p.alive() && p.agent == "claude"
+}
+
+// a2aInterruptBusy interrupts an active non-urgent turn without recording StopUser so the
+// session stays eligible for immediate urgent A2A delivery once it settles.
+func (n *Node) a2aInterruptBusy(ctx context.Context, id string) error {
+	if h, _, ok := n.runtimes.belongs(id); ok && h != nil {
+		return n.assistantInterruptRuntime(ctx, id)
+	}
+	if n.codexJoined(id) || n.externalCodex(id) {
+		return n.interruptCodex(ctx, id)
+	}
+	if n.isAssistantSession(id) {
+		return n.assistantInterrupt(id)
+	}
+	if _, live := n.agent(id); !live {
+		if handled, err := n.interruptOutside(ctx, id); handled {
+			return err
+		}
+	}
+	return n.keys(ctx, id, []string{"esc"}, "")
+}
+
 func (n *Node) a2aIdleSession(ctx context.Context, id string, wake, refresh bool) bool {
 	return n.a2aSessionReady(ctx, id, wake, refresh) == nil
 }
 
 func (n *Node) a2aSendReady(ctx context.Context, id string) error {
 	if wake, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a {
-		return n.a2aSessionReady(ctx, id, wake, false)
+		return n.a2aSessionReadyFor(ctx, id, wake, false, a2aPriorityFrom(ctx))
 	}
 	return nil
 }
@@ -116,7 +204,7 @@ func (n *Node) send(ctx context.Context, id, text string, images []proto.Image, 
 		return err
 	}
 	defer unlock()
-	return n.sendLocked(ctx, id, text, images, opts)
+	return n.namedSendRefusal(ctx, id, n.sendLocked(ctx, id, text, images, opts))
 }
 
 // sendLocked sends to the agent with its input lock held.
@@ -152,10 +240,13 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 		opts.ApplySwitch = true
 	}
-	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteAppServer {
-		return n.sendCodex(ctx, id, text, images)
+	sendCodex := func() error {
+		return n.sendCodexInput(ctx, id, text, images, codexInputOptions{steer: opts.Steer})
 	}
-	if handled, err := n.sendCreatedCodexApp(ctx, id, text, images); handled {
+	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteAppServer {
+		return sendCodex()
+	}
+	if handled, err := n.sendCreatedCodexApp(ctx, id, text, images, opts.Steer); handled {
 		return err
 	}
 	if route, ok := sessionRouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
@@ -163,7 +254,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 			if n.codexResumable(ctx, id) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
 				return n.stoppedRefusal(id)
 			}
-			return n.sendCodex(ctx, id, text, images)
+			return sendCodex()
 		}
 	}
 	selected, err := n.sessionSelectedSkills(ctx, id, text)
@@ -178,6 +269,11 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		// resumed. One outside Persona's panes (the desktop app, another terminal) uses its peer inbox, or a
 		// refusal saying why not; never a second claude on the same transcript (claudebg.go).
 		if _, driven := n.drivenClaudePane(id); !driven {
+			if opts.Steer {
+				if err := n.steerOutside(ctx, id); err != nil {
+					return err
+				}
+			}
 			if handled, err := n.sendOutside(ctx, id, text, images); handled {
 				return err
 			}
@@ -217,8 +313,8 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 		if kind == "codex" {
 			// On the default terminal route a modern Codex still runs its thread on the shared
-			// app-server daemon (codex_daemon.go). While a turn is active, queue the follow-up
-			// through thread/queue/add so session.send answers {queued:true} at once and the
+			// app-server daemon (codex_daemon.go). While a turn is active, steer there or
+			// use thread/queue/add so session.send answers {queued:true} at once and the
 			// projected queue renders the row + Send now; typing it into the TUI would block the
 			// echo until turn end (#21867 real-UI acceptance). An idle session keeps the terminal
 			// path below, and a route whose pane lease is gone stays route_unavailable (#18551).
@@ -227,19 +323,18 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 				return derr
 			}
 			if useQueue {
-				return n.sendCodexQueuedAppServer(ctx, id, text, images)
+				return sendCodex()
 			}
 		}
 		if route, ok := sessionRouteFrom(ctx); (!ok || route.Kind != proto.SessionRouteTerminal) && kind == "codex" && n.codexJoined(id) {
 			// On its app-server (codex_daemon.go): a turn or a steer, nothing typed — a draft in its box stays as it is.
-			return n.sendCodex(ctx, id, text, images)
+			return sendCodex()
 		}
 		if kind == "claude" && ps != nil && ps.Agent == "" {
 			n.leaveLimitQuestion(ctx, id, pane) // the switch moves it off its usage limit: Claude Code's question about it goes
 		}
-		if kind == "claude" && host.ParsePane(pane).Kind == host.Tmux && ownerDeliveryOf(ctx) != nil {
-			// An outside Claude's unseen dialog must never take the owner's go-ahead: unlike an ordinary pane's legacy
-			// best-effort read, this route may type only after a successful screen read (#5965).
+		if opts.Steer || (kind == "claude" && host.ParsePane(pane).Kind == host.Tmux && ownerDeliveryOf(ctx) != nil) {
+			// Never press Escape or send an outside owner's go-ahead into an unseen dialog (#5965).
 			opts.readBox = true
 		}
 		if err := n.checkPaneFor(ctx, pane, kind, opts); err != nil {
@@ -247,6 +342,11 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 				n.dropSwitchNow(id, err) // a draft or a dialog: nothing typed, and no switch left waiting for the user
 			}
 			return err
+		}
+		if opts.Steer {
+			if err := n.steerPane(ctx, id, pane, kind); err != nil {
+				return err
+			}
 		}
 		switched := false
 		if kind == "claude" && ps != nil && ps.Agent == "" { // one to the other engine waits, above
@@ -402,14 +502,12 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		n.lostFirst.clear(id) // the message the start could not deliver went in now, or another one
 		if kind == "claude" {
 			confirmed, err := n.afterPrompt(ctx, id, pane, text, typedAt, watch) // sendsafe_submit.go
-			if err == nil && confirmed && wasWorking && strings.TrimSpace(text) != "" && len(images) == 0 && host.ParsePane(pane).Kind != host.Botmux {
-				if sendErr := n.sendQueuedNowAt(ctx, id, text); sendErr != nil {
-					if maybeDelivered(sendErr) {
-						return uncertain(sendErr)
-					}
-					if rpcCode(sendErr) != "nothing_queued" {
-						markSendQueued(ctx)
-					}
+			if err == nil && confirmed && wasWorking {
+				// A queue receipt belongs to this follow-up. Only the explicit
+				// queue action may press the CLI's send-now keys.
+				path := n.transcriptPath(id)
+				if st, err := os.Stat(path); err == nil && slices.Contains(n.metaNow(path, st).queue, text) {
+					markSendQueued(ctx)
 				}
 			}
 			if owner := ownerDeliveryOf(ctx); owner != nil && host.ParsePane(pane).Kind == host.Tmux {

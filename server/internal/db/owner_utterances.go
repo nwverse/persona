@@ -33,7 +33,8 @@ var (
 )
 
 // OwnerUtteranceRow is one row of owner_utterances: a line the owner wrote, where it is (MachineID, SessionID, ItemID:
-// unique together), the context a triage reads, the words (secrets masked), what says they are the owner's (Source and
+// unique together), the context a triage reads (for a terminal line, Reply: the end of the Agent's reply before it), the
+// words (secrets masked), what says they are the owner's (Source and
 // its Evidence, a JSON object), and how a triage sorted it. Triage is task:<id>, new:<id>, not_task or unsure ("" while
 // pending and for not_owner); Corrected is the owner's own correction in the same form ("" for none).
 type OwnerUtteranceRow struct {
@@ -43,6 +44,7 @@ type OwnerUtteranceRow struct {
 	MachineID, SessionID, ItemID           string
 	TabTitle, Directory, ConversationTitle string
 	Text                                   string
+	Reply                                  string
 	Source                                 string
 	Evidence                               json.RawMessage
 	TriageState                            string
@@ -54,13 +56,13 @@ type OwnerUtteranceRow struct {
 }
 
 const ownerUtteranceColumns = `id, at, channel, machine_id, session_id, item_id, tab_title, directory, conversation_title, text,
-	source, evidence, triage_state, triage, triage_reason, triage_model, triage_prompt_version, triaged_at, corrected, corrected_at`
+	reply, source, evidence, triage_state, triage, triage_reason, triage_model, triage_prompt_version, triaged_at, corrected, corrected_at`
 
 func scanOwnerUtterance(row pgx.Row) (OwnerUtteranceRow, error) {
 	var r OwnerUtteranceRow
 	var triaged, corrected *time.Time
 	if err := row.Scan(&r.ID, &r.At, &r.Channel, &r.MachineID, &r.SessionID, &r.ItemID, &r.TabTitle, &r.Directory,
-		&r.ConversationTitle, &r.Text, &r.Source, &r.Evidence, &r.TriageState, &r.Triage, &r.TriageReason, &r.TriageModel,
+		&r.ConversationTitle, &r.Text, &r.Reply, &r.Source, &r.Evidence, &r.TriageState, &r.Triage, &r.TriageReason, &r.TriageModel,
 		&r.TriagePromptVersion, &triaged, &r.Corrected, &corrected); err != nil {
 		return OwnerUtteranceRow{}, err
 	}
@@ -74,20 +76,58 @@ func scanOwnerUtterance(row pgx.Row) (OwnerUtteranceRow, error) {
 	return r, nil
 }
 
+// utteranceRuleChatSearch is the evidence rule of a line the chat search index keeps (modapi.OwnerUtteranceRuleChatSearch).
+const utteranceRuleChatSearch = "chat_search_index"
+
 // PutOwnerUtterance stores r as a pending line unless a line at its place is stored already, whatever that one holds:
-// true when it stored r. Its ID and triage fields are not read.
+// true when it stored r. Its ID and triage fields are not read. A chat search line whose client message id a chat
+// search line of the same conversation already holds at another place moves that line to r's place instead (false): a
+// runtime can show a message first as a live projection and then as its exported line under a new item id, and the
+// owner wrote it once. The moved line keeps its time, words and sorting.
 func (d *DB) PutOwnerUtterance(ctx context.Context, r OwnerUtteranceRow) (bool, error) {
+	// A page or backfill can outlive its source. Take the same deletion
+	// fence as the search index, through both moves and new inserts.
+	var stored bool
+	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := conversationAvailableTx(ctx, tx, r.MachineID, r.SessionID); err != nil {
+			return err
+		}
+		var err error
+		stored, err = putOwnerUtteranceTx(ctx, tx, r)
+		return err
+	})
+	return stored && err == nil, err
+}
+
+func putOwnerUtteranceTx(ctx context.Context, tx pgx.Tx, r OwnerUtteranceRow) (bool, error) {
 	evidence := r.Evidence
 	if len(evidence) == 0 {
 		evidence = json.RawMessage(`{}`)
 	}
+	var ev struct {
+		Rule        string `json:"rule"`
+		ClientMsgID string `json:"client_msg_id"`
+	}
+	_ = json.Unmarshal(evidence, &ev) // the table's check refuses what is not an object
+	sent := ""
+	if ev.Rule == utteranceRuleChatSearch {
+		sent = ev.ClientMsgID
+	}
 	var id int64
-	err := d.pool.QueryRow(ctx, `INSERT INTO owner_utterances (at, channel, machine_id, session_id, item_id, tab_title,
-			directory, conversation_title, text, source, evidence)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+	err := tx.QueryRow(ctx, `WITH moved AS (
+			UPDATE owner_utterances SET item_id = $5
+			WHERE id = (SELECT id FROM owner_utterances
+				WHERE $12 <> '' AND machine_id = $3 AND session_id = $4 AND item_id <> $5
+				  AND evidence->>'rule' = $13 AND evidence->>'client_msg_id' = $12
+				ORDER BY id LIMIT 1)
+			  AND NOT EXISTS (SELECT 1 FROM owner_utterances WHERE machine_id = $3 AND session_id = $4 AND item_id = $5)
+			RETURNING id)
+		INSERT INTO owner_utterances (at, channel, machine_id, session_id, item_id, tab_title,
+			directory, conversation_title, text, source, evidence, reply)
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $14 WHERE NOT EXISTS (SELECT 1 FROM moved)
 		ON CONFLICT (machine_id, session_id, item_id) DO NOTHING RETURNING id`,
 		r.At.UTC(), r.Channel, r.MachineID, r.SessionID, r.ItemID, r.TabTitle, r.Directory, r.ConversationTitle, r.Text,
-		r.Source, string(evidence)).Scan(&id)
+		r.Source, string(evidence), sent, utteranceRuleChatSearch, r.Reply).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -167,10 +207,12 @@ func (d *DB) SortOwnerUtterance(ctx context.Context, t OwnerUtteranceTriage) err
 	return nil
 }
 
+const dropOwnerUtterancesSQL = `DELETE FROM owner_utterances WHERE machine_id = $1 AND session_id = $2`
+
 // DropOwnerUtterances deletes the lines of the session machine/session: a conversation the owner deleted takes their
 // words with it.
 func (d *DB) DropOwnerUtterances(ctx context.Context, machine, session string) error {
-	_, err := d.pool.Exec(ctx, `DELETE FROM owner_utterances WHERE machine_id = $1 AND session_id = $2`, machine, session)
+	_, err := d.pool.Exec(ctx, dropOwnerUtterancesSQL, machine, session)
 	return err
 }
 
@@ -184,6 +226,12 @@ func (d *DB) PruneOwnerUtterances(ctx context.Context, before time.Time) error {
 // OwnerInputEventsBetween are the session_work_events of kind in [from, to), oldest first: the owner-input record's
 // events the backfill of owner_utterances reads (WorkEvents reads every kind, up to now).
 func (d *DB) OwnerInputEventsBetween(ctx context.Context, kind string, from, to time.Time) ([]WorkEvent, error) {
+	// Work events survive until age pruning. Exclude deleted sources here
+	// so read-only samples and triage previews never receive their words.
+	var deleted map[string]struct{}
+	if _, err := d.Setting(ctx, ConversationDeletionsKey, &deleted); err != nil {
+		return nil, err
+	}
 	rows, err := d.pool.Query(ctx, `SELECT at, machine_id, session_id, kind, detail FROM session_work_events
 		WHERE kind = $1 AND at >= $2 AND at < $3 ORDER BY at, id`, kind, from.UTC(), to.UTC())
 	if err != nil {
@@ -197,8 +245,31 @@ func (d *DB) OwnerInputEventsBetween(ctx context.Context, kind string, from, to 
 		if err := rows.Scan(&e.At, &e.MachineID, &e.SessionID, &e.Kind, &b); err != nil {
 			return nil, err
 		}
+		if _, gone := deleted[conversationDeletionKey(e.MachineID, e.SessionID)]; gone {
+			continue
+		}
 		_ = json.Unmarshal(b, &e.Detail)
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// RetainedOwnerUtterances checks a snapshot's line IDs without reading their
+// text. For task progress the lines must still be attached to that task too.
+func (d *DB) RetainedOwnerUtterances(ctx context.Context, ids []int64, task string) (map[int64]bool, error) {
+	rows, err := d.pool.Query(ctx, `SELECT u.id FROM owner_utterances u WHERE u.id = ANY($1)
+		AND ($2 = '' OR EXISTS (SELECT 1 FROM task_workspace_utterances WHERE utterance_id = u.id AND task_id = $2))`, ids, task)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	kept := make(map[int64]bool, len(ids))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		kept[id] = true
+	}
+	return kept, rows.Err()
 }

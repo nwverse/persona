@@ -8,12 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agypanebind"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
@@ -299,25 +301,80 @@ type agyHookReport struct {
 	promptDigest    string
 	invocationSteps int
 	settled         bool
-	loopbackAddr    string
-	pid             int
+	// toolReports counts this conversation's PostToolUse reports: each is a step that just landed, and the list is
+	// rebuilt so the row's activity follows it without any polling of the node's own (#26900).
+	toolReports  int
+	loopbackAddr string
+	pid          int
 }
 
 // agyReportBytes bounds one report's input; the fields are a few hundred bytes.
 const agyReportBytes = 8 << 10
 
-// pathUnder says path is inside dir (both made real where they exist, as macOS /var and /private/var differ).
+// pathUnder says path is inside dir (both made real via their deepest existing ancestor, so macOS /var vs /private/var
+// or a symlinked data directory still matches when path's leaf file does not exist yet).
 func pathUnder(dir, path string) bool {
+	if dir == "" || path == "" {
+		return false
+	}
 	real := func(p string) string {
 		p = filepath.Clean(p)
 		if r, err := filepath.EvalSymlinks(p); err == nil {
 			return r
 		}
-		return p
+		cur := p
+		var tail []string
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return p
+			}
+			tail = append(tail, filepath.Base(cur))
+			cur = parent
+			if r, err := filepath.EvalSymlinks(cur); err == nil {
+				slices.Reverse(tail)
+				return filepath.Join(append([]string{r}, tail...)...)
+			}
+		}
 	}
 	d, p := real(dir), real(path)
 	rel, err := filepath.Rel(d, p)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// agyHookClearedLocked checks whether conversation (or extraParent) is excluded by session.clear on pane,
+// temporarily dropping n.mu only to probe unchecked cleared parents' subagent chains. Returns with n.mu held.
+func (n *Node) agyHookClearedLocked(pane, conversation, extraParent string, checked *map[string]bool) bool {
+	for {
+		if n.agyIsClearedLocked(pane, conversation) || (extraParent != "" && n.agyIsClearedLocked(pane, extraParent)) {
+			return true
+		}
+		var unchecked map[string]bool
+		for parent := range n.agyCleared[pane] {
+			if !(*checked)[parent] {
+				if unchecked == nil {
+					unchecked = map[string]bool{}
+				}
+				unchecked[parent] = true
+			}
+		}
+		if len(unchecked) == 0 {
+			return false
+		}
+		n.mu.Unlock()
+		sub := n.agyBindEnv(n.agyRootKnownFor).IsSubagentOfCleared(conversation, unchecked)
+		if sub {
+			n.mu.Lock()
+			return true
+		}
+		if *checked == nil {
+			*checked = map[string]bool{}
+		}
+		for parent := range unchecked {
+			(*checked)[parent] = true
+		}
+		n.mu.Lock()
+	}
 }
 
 // agyHookKind handles an agy.hook request: it records which conversation the pane is in. A report without a pane or a
@@ -328,44 +385,52 @@ func (n *Node) agyHookKind(req sockRequest) map[string]any {
 		return map[string]any{"ok": false}
 	}
 	identity, ok := nodeclient.ParseAgyReport(rep.Event, agyReportInput(rep))
-	if !ok || identity.TranscriptPath != "" && !pathUnder(n.agyDataRoot(), identity.TranscriptPath) {
+	if !ok || !n.agyValidTranscriptPath(req.Pane, identity.TranscriptPath) {
 		return map[string]any{"ok": false}
 	}
-	n.mu.Lock()
 	var checked map[string]bool
-	for {
-		if n.agyIsClearedLocked(req.Pane, identity.Conversation) {
-			n.mu.Unlock()
-			return map[string]any{"ok": true}
-		}
-		var unchecked map[string]bool
-		for parent := range n.agyCleared[req.Pane] {
-			if !checked[parent] {
-				if unchecked == nil {
-					unchecked = map[string]bool{}
-				}
-				unchecked[parent] = true
-			}
-		}
-		if len(unchecked) == 0 {
-			break
-		}
+	n.mu.Lock()
+	if n.agyHookClearedLocked(req.Pane, identity.Conversation, "", &checked) {
 		n.mu.Unlock()
-		if n.agyIsSubagentOfCleared(identity.Conversation, unchecked) {
-			return map[string]any{"ok": true}
-		}
-		if checked == nil {
-			checked = map[string]bool{}
-		}
-		for parent := range unchecked {
-			checked[parent] = true
-		}
-		n.mu.Lock()
+		return map[string]any{"ok": true}
+	}
+	prevAtProbe := n.agyReports[req.Pane].conversation
+	boundAtProbe := n.agyBound[req.Pane].conversation
+	n.mu.Unlock()
+
+	probe := n.agyBindEnv(n.agyRootKnownFor).InspectHookSubagent(identity.Conversation, boundAtProbe, prevAtProbe)
+
+	n.mu.Lock()
+	if n.agyHookClearedLocked(req.Pane, identity.Conversation, probe.Parent(), &checked) {
+		n.mu.Unlock()
+		return map[string]any{"ok": true}
 	}
 	if n.agyReports == nil {
 		n.agyReports = map[string]agyHookReport{}
 	}
 	prev := n.agyReports[req.Pane]
+	switch act, parent := agypanebind.DecideSubagentHook(probe, identity.Conversation, prev.conversation, prevAtProbe); act {
+	case agypanebind.HookDrop:
+		n.mu.Unlock()
+		return map[string]any{"ok": true}
+	case agypanebind.HookSeedParent:
+		next := agyHookReport{
+			conversation: parent, event: "PostToolUse", at: time.Now(),
+			loopbackAddr: prev.loopbackAddr, pid: prev.pid,
+		}
+		if addr := nodeclient.AgyLoopbackAddr(rep.LoopbackAddr); addr != "" {
+			next.loopbackAddr = addr
+		}
+		if rep.PID > 0 {
+			next.pid = rep.PID
+		}
+		n.agyReports[req.Pane] = next
+		n.mu.Unlock()
+		if sig, ok := n.watcherSignal(host.ParsePane(req.Pane).Kind); ok {
+			sig.poke(false)
+		}
+		return map[string]any{"ok": true}
+	}
 	next := agyHookReport{conversation: identity.Conversation, path: identity.TranscriptPath, event: identity.Event, at: time.Now(),
 		promptDigest: rep.PromptDigest}
 	if next.conversation == prev.conversation {
@@ -380,17 +445,19 @@ func (n *Node) agyHookKind(req sockRequest) map[string]any {
 	if next.event == "PostToolUse" && next.conversation == prev.conversation {
 		next.path, next.event, next.promptDigest = prev.path, prev.event, prev.promptDigest
 		next.invocationSteps, next.settled = prev.invocationSteps, prev.settled
+		next.toolReports = prev.toolReports + 1
 	} else if next.event == "PreInvocation" {
 		next.invocationSteps = rep.InvocationSteps
 	} else if next.conversation == prev.conversation && next.promptDigest != "" && next.promptDigest == prev.promptDigest {
 		// Stop carries no step count. Keep the current invocation's position so a later repetition of the same
 		// prompt cannot inherit this completion.
 		next.invocationSteps, next.settled = prev.invocationSteps, rep.Settled
+		next.toolReports = prev.toolReports
 	}
 	n.agyReports[req.Pane] = next
 	n.mu.Unlock()
 	if prev.conversation != next.conversation || prev.event != next.event || prev.promptDigest != next.promptDigest ||
-		prev.invocationSteps != next.invocationSteps || prev.settled != next.settled {
+		prev.invocationSteps != next.invocationSteps || prev.settled != next.settled || prev.toolReports != next.toolReports {
 		if sig, ok := n.watcherSignal(host.ParsePane(req.Pane).Kind); ok {
 			sig.poke(false)
 		}

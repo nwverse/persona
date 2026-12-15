@@ -1,4 +1,9 @@
 /** Pure client behavior shared by the Harmony models. This module has no platform calls. */
+import { isModelSwitch, ReplyModelHistory, sameReplySource } from './ReplyModels.ts';
+import type { ReplySource } from './ReplyModels';
+import { collaborationHandle, standaloneCollaborationStep } from './CollaborationTranscript.ts';
+import { supervisionInput, supervisionRun } from './SupervisionActivity.ts';
+import type { SupervisionActivity } from './SupervisionActivity.ts';
 
 export interface ScopeKey {
   readonly groupId: string;
@@ -171,6 +176,7 @@ export interface TranscriptFold extends JsonObject {
 }
 
 export interface TranscriptItem extends JsonObject {
+  readonly model_switch?: string;
   readonly id: string;
   readonly seq: number;
   readonly kind: string;
@@ -885,7 +891,7 @@ export function transcriptExchanges(items: readonly TranscriptItem[]): Transcrip
     }
     const input = inputBlock(item), entry = entryId(item.id);
     const newInput = input && entry !== previousInput && !steers.has(entry);
-    if (group.length && (ended || newInput || item.wake === true || item.kind === 'recap')) {
+    if (group.length && (ended || isModelSwitch(item) || newInput || item.wake === true || item.kind === 'recap')) {
       group = [];
       // A queued addition starts a display segment. Its duration can still name the original prompt.
       if (newInput && item.queued === true && !ended && item.supervision_user !== true) exchange.tail = group;
@@ -896,7 +902,7 @@ export function transcriptExchanges(items: readonly TranscriptItem[]): Transcrip
     entries.set(entry, exchange);
     if (call && item.kind === 'tool_use') calls.set(call, group);
     previousInput = input ? entry : '';
-    ended = item.kind === 'recap' || item.kind === 'turn_duration';
+    ended = isModelSwitch(item) || item.kind === 'recap' || item.kind === 'turn_duration';
   }
   return groups;
 }
@@ -1153,9 +1159,10 @@ function nextStepProposal(step: ToolInspectionStep): NextStepProposal | undefine
 
 export type TranscriptDisplayRow =
   | { kind: 'work'; id: string; work: ToolTurnProjection }
-  | { kind: 'input' | 'narration' | 'reply' | 'image' | 'event' | 'next_step'; id: string; item: TranscriptItem; proposal?: NextStepProposal; duration?: TranscriptItem; processIds?: string[]; leadIds?: string[]; partialProcess?: boolean };
+  | { kind: 'collaboration'; id: string; step: ToolInspectionStep; handle: string }
+  | { kind: 'input' | 'narration' | 'reply' | 'image' | 'event' | 'next_step'; id: string; item: TranscriptItem; proposal?: NextStepProposal; duration?: TranscriptItem; processIds?: string[]; leadIds?: string[]; partialProcess?: boolean; supervisionActivity?: SupervisionActivity };
 
-/** A viewed image forms its own disclosure when it interrupts a run of file or command activity. */
+/** A viewed image forms its own disclosure when it interrupts a run of file or command activity (not in Claude sessions, whose desktop transcript keeps it in the group). */
 export function isImageInspection(step: ToolInspectionStep): boolean {
   const name = String(step.use.tool_name ?? step.use.tool ?? step.use.name ?? '').toLowerCase().replace(/^functions\./, '');
   return name === 'view_image' || name === 'imageview' || ((name === 'read' || name === 'read_file') && step.images.length > 0);
@@ -1248,6 +1255,7 @@ function completedWorkSections(steps: WorkInspectionStep[], claude: boolean): Wo
 
 interface ProjectedExchange {
   readonly agent: string;
+  readonly collaborationRoles: boolean;
   readonly items: readonly TranscriptItem[];
   readonly atPageStart: boolean;
   readonly rows: TranscriptDisplayRow[];
@@ -1256,10 +1264,13 @@ interface ProjectedExchange {
 /** Owned by one visible transcript. Only completed exchanges from the last projection survive. */
 export interface TranscriptProjectionMemory {
   exchanges: Map<string, ProjectedExchange>;
+  replySources?: Map<string, ReplySource>;
 }
 
 /** Put each public update at its original position and keep receipts, images and reports attached to their call. */
-export function projectTranscriptRows(input: readonly TranscriptItem[], live: boolean, liveTools: readonly LiveToolCall[] = [], agent: string = '', actionLabel?: (action: string) => string, turnBeforePage?: () => number, memory?: TranscriptProjectionMemory): TranscriptDisplayRow[] {
+export function projectTranscriptRows(input: readonly TranscriptItem[], live: boolean, liveTools: readonly LiveToolCall[] = [], agent: string = '', actionLabel?: (action: string) => string, turnBeforePage?: () => number, memory?: TranscriptProjectionMemory, collaborationRoles: boolean = false,
+  replySources?: Map<string, ReplySource>): TranscriptDisplayRow[] {
+  const history = replySources ? new ReplyModelHistory() : undefined;
   const rows: TranscriptDisplayRow[] = [];
   const previous = memory?.exchanges;
   if (memory) memory.exchanges = new Map<string, ProjectedExchange>();
@@ -1267,11 +1278,18 @@ export function projectTranscriptRows(input: readonly TranscriptItem[], live: bo
   groups.forEach((items, index) => {
     const start = rows.length;
     const first = items[0], latestExchange = index === groups.length - 1;
+    // Only an explicit, typed system notice is structural. Legacy /model input remains rewindable.
+    if (isModelSwitch(first)) {
+      history?.switchTo(first.model_switch || '');
+      return;
+    }
     const cached = !latestExchange ? previous?.get(first.id) : undefined;
-    if (cached && cached.agent === agent && cached.atPageStart === (index === 0) && cached.items.length === items.length &&
+    if (cached && cached.agent === agent && cached.collaborationRoles === collaborationRoles &&
+      cached.atPageStart === (index === 0) && cached.items.length === items.length &&
       items.every((item, i) => item === cached.items[i])) {
       for (const row of cached.rows) rows.push(row);
       memory!.exchanges.set(first.id, cached);
+      history?.capture(items, rows, start, false, agent);
       return;
     }
     const running = live && latestExchange && first.kind !== 'recap' && !items.some(item => item.kind === 'turn_duration');
@@ -1305,6 +1323,8 @@ export function projectTranscriptRows(input: readonly TranscriptItem[], live: bo
       }
     }
     let section: WorkInspectionStep[] = [], sections = 0;
+    let collaborations = 0;
+    const afterSection: TranscriptDisplayRow[] = [];
     let family = '', phaseTitle = '';
     const emit = (steps: WorkInspectionStep[]): void => {
       const batch = steps.filter(step => {
@@ -1348,6 +1368,8 @@ export function projectTranscriptRows(input: readonly TranscriptItem[], live: bo
       if (!section.length) return;
       if (running) emit(section);
       else for (const batch of completedWorkSections(section, claude)) emit(batch);
+      for (const role of afterSection) rows.push(role);
+      afterSection.length = 0;
       section = []; family = '';
     };
     for (const item of items) {
@@ -1359,7 +1381,11 @@ export function projectTranscriptRows(input: readonly TranscriptItem[], live: bo
           reply = { kind:'reply', id:'visible-' + first.id, item }; rows.push(reply);
         } else rows.push({ kind:'narration', id:item.id, item });
       } else if (inputBlock(item)) {
-        flush(); phaseTitle = ''; rows.push({ kind:item.kind === 'image' ? 'image' : 'input', id:item.id, item });
+        flush();
+        phaseTitle = '';
+        const supervision = supervisionInput(item, collaborationRoles);
+        rows.push({ kind: item.kind === 'image' ? 'image' : 'input', id: item.id, item,
+          ...(supervision ? { supervisionActivity: { ...supervision, ...supervisionRun(items, running) } } : {}) });
       } else if (events.has(item.id) || (step?.kind === 'narration' && !!item.compact)) {
         flush();
         if (item.kind === 'turn_duration' && reply && !reply.duration) reply.duration = item;
@@ -1367,9 +1393,21 @@ export function projectTranscriptRows(input: readonly TranscriptItem[], live: bo
       } else if (step) {
         if (proposal && step === wrap) continue;
         if (step.kind === 'tool') {
+          // Only a successful spawn has a standalone child card; attempts stay in the work summary with their
+          // input and result, including a failed retry, so one turn keeps one durable hand-off below its reply.
+          if (collaborationRoles && standaloneCollaborationStep(step.use, step.result)) {
+            const role: TranscriptDisplayRow = {
+              kind: 'collaboration', id: 'collaboration:' + step.id, step,
+              handle: collaborationHandle(step.use) ?? ''
+            };
+            if (section.length) afterSection.push(role);
+            else rows.push(role);
+            collaborations++;
+            continue;
+          }
           const name = String(step.use.tool_name ?? step.use.tool ?? step.use.name ?? '').toLowerCase().replace(/^functions\./, '');
           const next = ['todowrite', 'update_plan', 'mcp__ccd_turn__update_plan', 'taskcreate', 'taskupdate', 'tasklist'].includes(name) ? 'plan' :
-            isImageInspection(step) ? 'image' : 'activity';
+            isImageInspection(step) && !claude ? 'image' : 'activity';
           if (family && family !== next) flush();
           family = next;
         }
@@ -1406,16 +1444,26 @@ export function projectTranscriptRows(input: readonly TranscriptItem[], live: bo
       }
     }
     if (proposal && wrap) rows.push({kind:'next_step',id:'next-step:' + wrap.id,item:wrap.use,proposal});
-    if (!sections && running && !items.some(item => item.kind === 'thinking' || item.kind === 'fold')) {
+    if (!sections && !collaborations && running && !items.some(item => item.kind === 'thinking' || item.kind === 'fold')) {
       const position = reply ? rows.indexOf(reply, start) : rows.length;
       rows.splice(position, 0, {kind:'work', id:work.workKey, work:{...work,latestExchange,inspectionSteps:[]}});
     }
+    history?.capture(items, rows, start, running, agent);
     // A wrap-up depends on the following prompt and the localized action label.
     // The live tail also depends on provider hints and the earlier-page clock.
     if (memory && !latestExchange && !wrap) {
-      memory.exchanges.set(first.id, { agent, items, atPageStart: index === 0, rows: rows.slice(start) });
+      memory.exchanges.set(first.id, { agent, collaborationRoles, items, atPageStart: index === 0, rows: rows.slice(start) });
     }
   });
+  if (history && replySources) {
+    history.finish();
+    // Preserve message identity across live updates while allowing older pages to supply a switch.
+    history.sources.forEach((source: ReplySource, id: string) => {
+      const old = memory?.replySources?.get(id);
+      replySources.set(id, old && sameReplySource(old, source) ? old : source);
+    });
+    if (memory) memory.replySources = replySources;
+  }
   return rows;
 }
 

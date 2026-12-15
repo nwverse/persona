@@ -826,16 +826,19 @@ func (d *Devices) shareIssueLink(w http.ResponseWriter, r *http.Request) error {
 		if _, err = d.requireAuthority(r.Context(), s.Owner); err != nil {
 			return err
 		}
-		origin, handle := d.sharingOrigin()
-		if origin == "" || len(handle) != 16 {
-			return shareFail("public_origin_unavailable")
-		}
 		if existingURL := d.recoverShareURL(row, s.Meta); existingURL != "" {
 			metaOut := s.Meta
 			metaOut.PublicURL = existingURL
 			body = map[string]any{"share": metaOut, "public_url": existingURL, "preserved_previous": row.SecondaryHash != ""}
 			shareReport(w, s.Authority)
 			return nil
+		}
+		if row.SecondaryHash != "" {
+			return shareFail("share_link_unrecoverable")
+		}
+		origin, handle := d.sharingOrigin()
+		if origin == "" || len(handle) != 16 {
+			return shareFail("public_origin_unavailable")
 		}
 		token, err := d.mintShareToken(handle)
 		if err != nil {
@@ -1141,6 +1144,7 @@ func (d *Devices) shareInspect(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	o.Incarnation = p.Frontier.Incarnation
+	assignShareMessageIDs(p.Messages)
 	id := rand.Text()
 	snap := shareSnapshot{Machine: machine, Session: session, Owner: o, Authority: a, Projection: p, Expires: time.Now().UTC().Add(5 * time.Minute)}
 	snap.Version = shareValueHash(snap)
@@ -1216,7 +1220,7 @@ func (d *Devices) shareAttribute(w http.ResponseWriter, r *http.Request) error {
 		}
 		return shareFail("inspection_changed")
 	}
-	if shareValueHash(p) != shareValueHash(snap.Projection) {
+	if shareProjectionContentHash(p) != shareProjectionContentHash(snap.Projection) {
 		return shareFail("inspection_changed")
 	}
 	o := snap.Owner

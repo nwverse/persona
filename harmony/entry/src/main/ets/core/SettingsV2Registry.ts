@@ -9,6 +9,8 @@ import { isHubModuleAllowed, RECORDING_MODULE_FEATURE } from './HubModules.ts';
 
 export type SettingsV2GroupId = 'preferences' | 'intelligence' | 'capabilities' | 'system';
 
+export type SettingsV2AccessMode = 'unpaired' | 'demo' | 'offline' | 'paired';
+
 export type SettingsV2CategoryId =
   | 'general'
   | 'appearance'
@@ -20,6 +22,8 @@ export type SettingsV2CategoryId =
   | 'safety'
   | 'models'
   | 'agents'
+  | 'repositories'
+  | 'skills'
   | 'integrations'
   | 'modules'
   | 'devices'
@@ -57,11 +61,9 @@ export interface SettingsV2EntryMeta {
   titleKey: string;
   assistantScoped: boolean;
   requiresPairedHub: boolean;
-  requiredAnyFeature?: string[];
   requiresRecordingModule?: boolean;
   requiresScreenSharing?: boolean;
   requiresAlarms?: boolean;
-  integrationsV2Variant?: 'only' | 'legacy';
   /** Direct native navigation page identifier (normally same as `id`). */
   routePage?: string;
   /** Non-empty cross-locale keywords to improve search discoverability across en/zh-Hans/ja. */
@@ -75,7 +77,6 @@ export interface SettingsV2VisibilityContext {
   features: string[];
   hasScreenSharing: boolean;
   hasAlarms: boolean;
-  useIntegrationsV2: boolean;
   advanced?: boolean;
 }
 
@@ -95,13 +96,9 @@ export interface SettingsV2SearchResults {
 }
 
 export interface SettingsV2AssistantSnapshot {
-  settings_v2?: boolean;
-  todos_v2?: boolean;
-  integrations_v2?: boolean;
   memory_dreaming?: boolean;
   agents_highlights?: boolean;
   timeline_highlights?: boolean;
-  tasks_kernel?: boolean;
   intelligent_ui_v1?: boolean;
   owner_words_triage_enabled?: boolean;
   owner_reply_approval?: boolean;
@@ -179,6 +176,8 @@ const CATEGORY_LIST: SettingsV2CategoryMeta[] = [
   // Capabilities
   { id: 'models', group: 'capabilities', titleKey: 'settings_v2_cat_models', hintKey: 'settings_v2_hint_models', assistantScoped: true },
   { id: 'agents', group: 'capabilities', titleKey: 'settings_v2_cat_agents', hintKey: 'settings_v2_hint_agents', assistantScoped: true },
+  { id: 'repositories', group: 'capabilities', titleKey: 'settings_v2_cat_repositories', hintKey: 'settings_v2_hint_repositories', assistantScoped: true },
+  { id: 'skills', group: 'capabilities', titleKey: 'settings_v2_cat_skills', hintKey: 'settings_v2_hint_skills', assistantScoped: true },
   { id: 'integrations', group: 'capabilities', titleKey: 'settings_v2_cat_integrations', hintKey: 'settings_v2_hint_integrations', assistantScoped: true },
   // System
   { id: 'modules', group: 'system', titleKey: 'settings_v2_cat_modules', hintKey: 'settings_v2_hint_modules', assistantScoped: false },
@@ -193,12 +192,14 @@ function categoryMultilingualTerms(id: SettingsV2CategoryId): string[] {
     case 'appearance': return ['appearance', '外观', '外観', 'theme', 'display', '主题', '界面风格', 'テーマ'];
     case 'notifications': return ['notifications', '通知', 'alerts', 'quiet hours', 'urgent', '加急', '緊急', '免打扰'];
     case 'assistant': return ['assistant', '助手', 'アシスタント', 'profile', 'avatar', '头像', 'アバター', 'managers', '多助手'];
-    case 'memory': return ['memory', '记忆', 'メモリ', 'saved prompts', '提示词', 'プロンプト', 'weekly review', '每周回顾'];
+    case 'memory': return ['memory', '记忆', 'メモリ', 'about me', 'notes', '关于我', '私について', 'weekly review', '每周回顾'];
     case 'knowledge': return ['knowledge', '知识库', 'ナレッジ', 'topics', 'documents', '主题'];
-    case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up'];
+    case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up', 'orchestration', 'autonomous', '自主'];
     case 'safety': return ['safety', 'permissions', '安全', '权限', '権限', 'approval', 'privacy', '隐私', 'ledger', 'authorizations'];
     case 'models': return ['models', '模型', 'モデル', 'launchers', 'providers', '启动器', 'ランチャー'];
     case 'agents': return ['agents', 'agent', 'エージェント', 'claude', 'codex', 'agy', 'antigravity', 'folders', 'cli'];
+    case 'repositories': return ['repositories', 'repo', 'repos', 'git', 'github', 'gitlab', '代码库', '仓库', 'リポジトリ'];
+    case 'skills': return ['skills', 'skill', 'cli', 'shared', 'saved prompts', '技能', '提示词', 'スキル', 'プロンプト'];
     case 'integrations': return ['integrations', '集成', '連携', 'channels', 'connectors', 'inbox sources', 'extensions', '频道', '连接器'];
     case 'modules': return ['modules', '模块', 'モジュール', 'meetings', '会议', '会議', 'live screen', 'health', 'alarms', 'xiaoyi'];
     case 'devices': return ['devices', '设备', 'デバイス', 'machines', 'computers', '电脑', 'pairing', 'diagnostics', 'node', 'engine'];
@@ -231,6 +232,8 @@ const ENTRIES: SettingsV2EntryMeta[] = [
     searchTerms: ['light', 'dark', 'scheme', '浅色', '深色', 'ダーク', 'ライト'] },
   { id: 'phone_agent_layout', category: 'appearance', titleKey: 'phone_agent_layout', assistantScoped: false, requiresPairedHub: false,
     searchTerms: ['agents list layout', 'list display', '列表样式', 'レイアウト'] },
+  { id: 'phone_look_conversation_layout', category: 'appearance', titleKey: 'phone_look_conversation_layout', assistantScoped: false,
+    requiresPairedHub: false, searchOnly: true, searchTerms: ['conversation layout', 'topics', 'more menu', '会话布局', '话题', '会話レイアウト', 'トピック'] },
 
   // Preferences > Notifications (single-entry category routing directly to 'notifications')
   { id: 'notifications', category: 'notifications', titleKey: 'notifications', assistantScoped: false, requiresPairedHub: false,
@@ -251,8 +254,8 @@ const ENTRIES: SettingsV2EntryMeta[] = [
   // Intelligence > Memory
   { id: 'memory', category: 'memory', titleKey: 'admin_memory', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['memory', '记忆', 'メモリ'] },
-  { id: 'saved_prompts', category: 'memory', titleKey: 'saved_prompts_title', assistantScoped: true, requiresPairedHub: true,
-    searchTerms: ['saved prompts', 'slash prompts', '常用提示词', '提示词', 'プロンプト'] },
+  { id: 'about_me', category: 'memory', titleKey: 'settings_v2_about_me_title', assistantScoped: true, requiresPairedHub: true, routePage: 'assistant',
+    searchTerms: ['about me', 'notes', 'persona notes', '关于我', '说明', '私について'] },
   { id: 'weekly_review', category: 'memory', titleKey: 'weekly_review_title', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['weekly review', '每周回顾', '週間レビュー'] },
 
@@ -266,7 +269,7 @@ const ENTRIES: SettingsV2EntryMeta[] = [
   { id: 'triage', category: 'automation', titleKey: 'triage', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['triage', 'session triage', '会话分流', 'トリアージ'] },
   { id: 'phone_agent_followup', category: 'automation', titleKey: 'phone_agent_followup', assistantScoped: true, requiresPairedHub: true,
-    searchTerms: ['follow-up', 'followup', '跟进', 'フォローアップ'] },
+    searchTerms: ['follow-up', 'followup', 'orchestration', 'autonomous', 'manual mark as read', '跟进', '编排', '全自主', '手动标为已读', 'フォローアップ', 'オーケストレーション'] },
   { id: 'assistant_watches', category: 'automation', titleKey: 'assistant_watches_title', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['watches', 'watching for you', '盯事', '持续关注', '監視'] },
 
@@ -302,17 +305,19 @@ const ENTRIES: SettingsV2EntryMeta[] = [
   { id: 'phone_agy_config', category: 'agents', titleKey: 'phone_agy_config', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['agy', 'antigravity', 'cli'] },
 
+  // Capabilities > Repositories
+  { id: 'repositories', category: 'repositories', titleKey: 'repos_title', assistantScoped: true, requiresPairedHub: true, routePage: 'v2_category:repositories',
+    searchTerms: ['repositories', 'repo', 'repos', 'git', 'github', 'gitlab', '代码仓库', '仓库', 'リポジトリ'] },
+
+  // Capabilities > Skills
+  { id: 'skills', category: 'skills', titleKey: 'skills_title', assistantScoped: true, requiresPairedHub: true, routePage: 'v2_category:skills',
+    searchTerms: ['skills', 'cli skills', 'shared skills', '技能', 'スキル'] },
+  { id: 'saved_prompts', category: 'skills', titleKey: 'saved_prompts_title', assistantScoped: true, requiresPairedHub: true,
+    searchTerms: ['saved prompts', 'slash prompts', '常用提示词', '提示词', 'プロンプト'] },
+
   // Capabilities > Integrations
-  { id: 'integrations', category: 'integrations', titleKey: 'integrations_v2_title', assistantScoped: true, requiresPairedHub: true, integrationsV2Variant: 'only',
-    searchTerms: ['integrations', '集成', '連携'] },
-  { id: 'channels', category: 'integrations', titleKey: 'channels', assistantScoped: true, requiresPairedHub: true,
-    searchTerms: ['channels', '频道', 'チャネル'] },
-  { id: 'connectors', category: 'integrations', titleKey: 'connectors', assistantScoped: true, requiresPairedHub: true,
-    searchTerms: ['connectors', '连接器', 'コネクタ'] },
-  { id: 'phone_inbox_sources', category: 'integrations', titleKey: 'phone_inbox_sources', assistantScoped: true, requiresPairedHub: true, requiredAnyFeature: ['inbox_sources'],
-    searchTerms: ['inbox sources', '收件箱来源', '受信箱ソース'] },
-  { id: 'extensions', category: 'integrations', titleKey: 'extensions', assistantScoped: true, requiresPairedHub: true, requiredAnyFeature: ['extension_manager', 'plugin_manager'],
-    searchTerms: ['extensions', 'plugins', '扩展', '拡張機能'] },
+  { id: 'integrations', category: 'integrations', titleKey: 'integrations_v2_title', assistantScoped: true, requiresPairedHub: true,
+    searchTerms: categoryMultilingualTerms('integrations') },
 
   // System > Modules
   { id: 'phone_meeting_options', category: 'modules', titleKey: 'meetings', assistantScoped: false, requiresPairedHub: true, requiresRecordingModule: true,
@@ -334,7 +339,7 @@ const ENTRIES: SettingsV2EntryMeta[] = [
   { id: 'phone', category: 'devices', titleKey: 'phone', assistantScoped: false, requiresPairedHub: true,
     searchTerms: ['this phone', 'phone data', '本机', 'この端末'] },
   { id: 'phone_pairing', category: 'devices', titleKey: 'phone_pairing', assistantScoped: false, requiresPairedHub: false,
-    searchTerms: ['pairing', 'pair', '配对', 'ペアリング'] },
+    searchTerms: ['pairing', 'pair', 'hub', 'connect', '配对', '连接', 'ペアリング', '接続'] },
   { id: 'diagnostics', category: 'devices', titleKey: 'diagnostics', assistantScoped: false, requiresPairedHub: false,
     searchTerms: ['diagnostics', 'connection diagnostics', '诊断', '診断'] },
   { id: 'node_update', category: 'devices', titleKey: 'admin_node_update', assistantScoped: false, requiresPairedHub: true,
@@ -345,6 +350,8 @@ const ENTRIES: SettingsV2EntryMeta[] = [
   // System > Hub
   { id: 'phone_hubs', category: 'hub', titleKey: 'phone_hubs', assistantScoped: false, requiresPairedHub: true,
     searchTerms: ['hub connection', 'saved hubs', 'hub', '连接', '接続'] },
+  { id: 'sharing_links', category: 'hub', titleKey: 'sharing_links', assistantScoped: false, requiresPairedHub: true,
+    searchTerms: ['share', 'sharing address', 'share links', '分享链接', '分享地址', '共有リンク', '共有アドレス'] },
   { id: 'hub_update', category: 'hub', titleKey: 'admin_hub_update', assistantScoped: false, requiresPairedHub: true,
     searchTerms: ['hub update', 'update hub', 'hub 更新', 'アップデート'] },
   { id: 'ssh', category: 'hub', titleKey: 'ssh_settings', assistantScoped: false, requiresPairedHub: true,
@@ -373,13 +380,9 @@ function readRecordString(raw: Record<string, Object>, key: string): string | un
 export function assistantSnapshotFromRecord(raw?: Record<string, Object> | null): SettingsV2AssistantSnapshot {
   if (!raw) return {};
   return {
-    settings_v2: readRecordBool(raw, 'settings_v2'),
-    todos_v2: readRecordBool(raw, 'todos_v2'),
-    integrations_v2: readRecordBool(raw, 'integrations_v2'),
     memory_dreaming: readRecordBool(raw, 'memory_dreaming'),
     agents_highlights: readRecordBool(raw, 'agents_highlights'),
     timeline_highlights: readRecordBool(raw, 'timeline_highlights'),
-    tasks_kernel: readRecordBool(raw, 'tasks_kernel'),
     intelligent_ui_v1: readRecordBool(raw, 'intelligent_ui_v1'),
     owner_words_triage_enabled: readRecordBool(raw, 'owner_words_triage_enabled'),
     owner_reply_approval: readRecordBool(raw, 'owner_reply_approval'),
@@ -420,18 +423,20 @@ export function hubUpdatePayloadFromRecord(raw?: Record<string, Object> | null):
 }
 
 /**
- * Returns `true` only when `assistant.settings_v2` is strictly `true`.
- * False, null, or undefined preserves legacy Settings UI unchanged.
+ * Classifies the active Settings connection state into a closed set across all four client states:
+ * - `demo`: local interactive demo workspace
+ * - `unpaired`: no paired Hub profile yet
+ * - `offline`: paired Hub currently unreachable
+ * - `paired`: paired Hub connected
  */
-export function isSettingsV2Enabled(assistantState?: SettingsV2AssistantSnapshot | null): boolean {
-  return assistantState?.settings_v2 === true;
-}
-
-/**
- * Raw record convenience helper matching `LabsSettings.ts` wire payloads.
- */
-export function isSettingsV2RecordEnabled(raw?: Record<string, Object> | null): boolean {
-  return !!raw && raw['settings_v2'] === true;
+export function resolveSettingsV2AccessMode(
+  hasProfile: boolean,
+  isDemo: boolean,
+  connected: boolean
+): SettingsV2AccessMode {
+  if (isDemo) return 'demo';
+  if (!hasProfile) return 'unpaired';
+  return connected ? 'paired' : 'offline';
 }
 
 export function settingsV2Groups(): SettingsV2GroupMeta[] {
@@ -461,17 +466,11 @@ export function formatSettingsV2CategoryPage(category: SettingsV2CategoryId): st
 
 function entryVisible(entry: SettingsV2EntryMeta, ctx: SettingsV2VisibilityContext): boolean {
   if (entry.requiresPairedHub && !ctx.pairedHub) return false;
-  if (entry.requiredAnyFeature && entry.requiredAnyFeature.length > 0) {
-    if (!ctx.pairedHub) return false;
-    const matched = entry.requiredAnyFeature.some((feature: string) => ctx.features.includes(feature));
-    if (!matched) return false;
-  }
   if (entry.requiresRecordingModule) {
     if (!isHubModuleAllowed(RECORDING_MODULE_FEATURE, ctx.features)) return false;
   }
   if (entry.requiresScreenSharing && !ctx.hasScreenSharing) return false;
   if (entry.requiresAlarms && !ctx.hasAlarms) return false;
-  if (entry.integrationsV2Variant === 'only' && !ctx.useIntegrationsV2) return false;
   return true;
 }
 
@@ -517,7 +516,7 @@ export function settingsV2Sections(
 }
 
 /**
- * Resolves single-entry categories (`notifications`, `knowledge`, `labs`) directly to their native page
+ * Resolves single-entry categories directly to their native page
  * and multi-entry categories to `v2_category:<id>` (`SettingsV2CategoryView`).
  */
 export function resolveSettingsV2CategoryDestination(
@@ -650,12 +649,12 @@ export function modifiedSettingsV2Categories(
   if (!ast) {
     return result;
   }
-  if ((ast.notes && ast.notes.length > 0) ||
-      (ast.notes_effective && ast.notes_effective.length > 0) ||
-      ast.main_tasks_quiet === false) {
+  if (ast.main_tasks_quiet === false) {
     result.add('assistant');
   }
-  if (ast.memory_dreaming === true) {
+  if ((ast.notes && ast.notes.length > 0) ||
+      (ast.notes_effective && ast.notes_effective.length > 0) ||
+      ast.memory_dreaming === true) {
     result.add('memory');
   }
   if (ast.kb_topics === false) {
@@ -664,7 +663,7 @@ export function modifiedSettingsV2Categories(
   if (ast.start_requested_tasks === false ||
       ast.main_supervises_own_tasks === true ||
       ast.agent_tasks === true ||
-      ast.orchestration_policy === 'model_led' ||
+      ast.orchestration_policy === 'autonomous' ||
       ast.next_suggestions === true) {
     result.add('automation');
   }
@@ -680,13 +679,10 @@ export function modifiedSettingsV2Categories(
   if (ast.visual_answers_density && ast.visual_answers_density !== 'auto') {
     result.add('appearance');
   }
-  if (ast.settings_v2 === true ||
-      ast.agents_highlights === true ||
+  if (ast.agents_highlights === true ||
       ast.timeline_highlights === true ||
-      ast.tasks_kernel === true ||
       ast.intelligent_ui_v1 === true ||
-      ast.owner_words_triage_enabled === true ||
-      ast.todos_v2 === false) {
+      ast.owner_words_triage_enabled === true) {
     result.add('labs');
   }
 

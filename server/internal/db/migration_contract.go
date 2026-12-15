@@ -79,6 +79,19 @@ var (
 	reAddPK          = lazyre.New(`(?i)^add\s+(?:constraint\s+` + sqlIdentPat + `\s+)?primary\s+key\b`)
 	reAddOtherConstr = lazyre.New(`(?i)^add\s+(?:constraint|unique|foreign|exclude)\b`)
 	reAddColumn      = lazyre.New(`(?is)^add\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?(.*)$`)
+	// Gap rules (see checkMigrationSourcesAgainst).
+	reCreateTrigger   = lazyre.New(`(?is)^\s*create\s+(?:or\s+replace\s+)?(?:constraint\s+)?trigger\s+` + sqlIdentPat + `\s+.*?\bon\s+(?:only\s+)?` + sqlTableNamePat)
+	reCreateUniqueIdx = lazyre.New(`(?i)^\s*create\s+unique\s+index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?(?:(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+)?on\s+(?:only\s+)?` + sqlTableNamePat)
+	reReplaceFunc     = lazyre.New(`(?i)^\s*create\s+or\s+replace\s+(?:function|procedure)\b`)
+	reDropFuncTrigger = lazyre.New(`(?i)^\s*drop\s+(?:function|procedure|trigger)\b`)
+	reCreateRoutine   = lazyre.New(`(?i)^\s*create\s+(?:or\s+replace\s+)?(?:function|procedure)\s+` + sqlTableNamePat + `\s*\(`)
+	reDropRoutines    = lazyre.New(`(?is)^\s*drop\s+(?:function|procedure)\s+(?:if\s+exists\s+)?(.*?)(?:\s+(?:cascade|restrict))?\s*$`)
+	reRoutineRef      = lazyre.New(`(?s)^\s*` + sqlTableNamePat + `\s*(?:\(.*\))?\s*$`)
+	reDropTrigger     = lazyre.New(`(?is)^\s*drop\s+trigger\s+(?:if\s+exists\s+)?` + sqlIdentPat + `\s+on\s+(?:only\s+)?` + sqlTableNamePat + `(?:\s+(?:cascade|restrict))?\s*$`)
+	reDeleteFrom      = lazyre.New(`(?is)^\s*delete\s+from\s+(?:only\s+)?` + sqlTableNamePat)
+	reUpdateStmt      = lazyre.New(`(?is)^\s*update\s+(?:only\s+)?` + sqlTableNamePat + `\s+set\s+(.*)$`)
+	reUpdateClauseEnd = lazyre.New(`(?i)\b(?:where|from|returning)\b`)
+	reAssignColumn    = lazyre.New(`(?s)^\s*` + sqlIdentPat + `\s*=`)
 )
 
 // CheckEmbeddedMigrations inspects every embedded migration in sets against the expand-only SQL contract rules.
@@ -124,12 +137,20 @@ func CheckTrackMigrations(track MigrationTrack) ([]MigrationContractViolation, e
 	}
 }
 
-// CheckMigrationSources replays ordered SQL migrations for one part and returns any non-expand-only violations.
+// CheckMigrationSources replays ordered SQL migrations for one part and returns any non-expand-only violations. A
+// migration the gap rules check is one not in migrationGrandfathered (the migrations that had shipped).
 func CheckMigrationSources(part string, sources []MigrationSource) []MigrationContractViolation {
-	checker := &sqlContractChecker{tables: map[string]*sqlTableState{}}
+	return checkMigrationSourcesAgainst(part, sources, migrationGrandfathered)
+}
+
+// checkMigrationSourcesAgainst is CheckMigrationSources with the shipped set given: the gap rules check every source
+// whose "part/name" key is not in shipped.
+func checkMigrationSourcesAgainst(part string, sources []MigrationSource, shipped map[string]bool) []MigrationContractViolation {
+	checker := &sqlContractChecker{tables: map[string]*sqlTableState{}, objects: map[string]bool{}}
 	var violations []MigrationContractViolation
 	for _, src := range sources {
-		violations = append(violations, checker.checkFile(part, src.Name, src.SQL)...)
+		gap := !shipped[part+"/"+src.Name]
+		violations = append(violations, checker.checkFile(part, src.Name, src.SQL, gap)...)
 	}
 	return violations
 }
@@ -144,6 +165,7 @@ type sqlTableState struct {
 	defaults map[string]bool
 	pkNames  map[string]bool
 	checkIns map[string]sqlCheckIn
+	fresh    bool // created by a gap-checked migration: N-1 has never seen the table
 }
 
 func newSQLTableState(name string) *sqlTableState {
@@ -168,6 +190,9 @@ func (t *sqlTableState) defaultCheckName(col string) string {
 
 type sqlContractChecker struct {
 	tables map[string]*sqlTableState
+	// objects are the functions ("routine:<name>") and triggers ("trigger:<table>.<name>") the migrations so far have
+	// created. N-1 has only these, so replacing or dropping anything else changes nothing it depends on.
+	objects map[string]bool
 }
 
 func (c *sqlContractChecker) table(name string) *sqlTableState {
@@ -179,7 +204,8 @@ func (c *sqlContractChecker) table(name string) *sqlTableState {
 	return t
 }
 
-func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationContractViolation {
+// checkFile checks one migration. gap: the gap rules apply (the migration has not shipped).
+func (c *sqlContractChecker) checkFile(part, name, sqlText string, gap bool) []MigrationContractViolation {
 	var findings []MigrationContractViolation
 	tempTables := map[string]bool{}
 	type tableCol struct{ table, col string }
@@ -193,6 +219,40 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 			Part: part, Migration: name, Rule: rule, Detail: detail,
 		})
 	}
+	addedCols := map[tableCol]bool{} // (table, col) added by ADD COLUMN in this file: an UPDATE may set them
+	// oldTable: gap rules apply and N-1 may already read the table (it is not created by a gap-checked migration).
+	oldTable := func(table string) bool {
+		t := c.tables[table]
+		return gap && (t == nil || !t.fresh)
+	}
+	// A function or trigger no earlier migration created is new to N-1, as a table is. Replacing or dropping it in
+	// this file (a DROP ... IF EXISTS ahead of its CREATE included) changes nothing N-1 depends on. One an earlier
+	// migration created is checked, since that migration may have shipped.
+	newHere := map[string]bool{}
+	created := func(key string) {
+		if !c.objects[key] {
+			c.objects[key], newHere[key] = true, true
+		}
+	}
+	hadBefore := func(key string) bool { return c.objects[key] && !newHere[key] }
+	// dropsOld: the DROP FUNCTION / PROCEDURE / TRIGGER removes one an earlier migration created, or names one in a
+	// form this checker cannot read.
+	dropsOld := func(code string) bool {
+		if m := reDropTrigger.FindStringSubmatch(code); m != nil {
+			return hadBefore("trigger:" + sqlBare(m[2]) + "." + sqlIdent(m[1]))
+		}
+		m := reDropRoutines.FindStringSubmatch(code)
+		if m == nil {
+			return true
+		}
+		for _, item := range sqlSplitTop(m[1]) {
+			ref := reRoutineRef.FindStringSubmatch(item)
+			if ref == nil || hadBefore("routine:"+sqlBare(ref[1])) {
+				return true
+			}
+		}
+		return false
+	}
 
 	recordColumn := func(table *sqlTableState, def string, checkNotNull bool) {
 		m := reColDef.FindStringSubmatch(def)
@@ -205,6 +265,13 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 		hasGen := reHasGenerated.MatchString(unquoted)
 		hasNN := reHasNotNull.MatchString(unquoted)
 		table.defaults[col] = hasDef || hasGen
+		if checkNotNull {
+			addedCols[tableCol{table.name, col}] = true
+			if gap && !table.fresh && reInlineCheck.MatchString(unquoted) {
+				add("add_check_constraint",
+					fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s with a CHECK can reject N-1 writes", table.name, col))
+			}
+		}
 		if checkNotNull && hasNN && !hasDef && !hasGen {
 			add("add_not_null_no_default",
 				fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s NOT NULL without DEFAULT breaks N-1 inserts", table.name, col))
@@ -227,6 +294,18 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 	var handleStatement func(raw string)
 	handleStatement = func(raw string) {
 		code := strings.TrimSpace(sqlStripComments(raw))
+		if m := reCreateRoutine.FindStringSubmatch(code); m != nil {
+			key := "routine:" + sqlBare(m[1])
+			if gap && reReplaceFunc.MatchString(code) && hadBefore(key) {
+				add("replace_function", "CREATE OR REPLACE FUNCTION changes behaviour N-1 depends on")
+			}
+			created(key)
+		} else if gap && reReplaceFunc.MatchString(code) {
+			add("replace_function", "CREATE OR REPLACE FUNCTION changes behaviour N-1 depends on")
+		}
+		if gap && reDropFuncTrigger.MatchString(code) && dropsOld(code) {
+			add("drop_function_or_trigger", "DROP FUNCTION / TRIGGER removes behaviour N-1 depends on")
+		}
 		if code == "" || reCreateFunc.MatchString(code) {
 			return
 		}
@@ -251,7 +330,11 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 			if qual == "temp" || qual == "temporary" {
 				tempTables[tname] = true
 			}
+			isNew := c.tables[tname] == nil
 			table := c.table(tname)
+			if gap && isNew {
+				table.fresh = true
+			}
 			openIdx := strings.IndexByte(code[m[1]-1:], '(')
 			if openIdx >= 0 {
 				openIdx += m[1] - 1
@@ -280,6 +363,47 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 							recordColumn(table, item, false)
 						}
 					}
+				}
+			}
+			return
+		}
+
+		if m := reCreateTrigger.FindStringSubmatch(code); m != nil {
+			created("trigger:" + sqlBare(m[2]) + "." + sqlIdent(m[1]))
+			if oldTable(sqlBare(m[2])) {
+				add("create_trigger", fmt.Sprintf("CREATE TRIGGER on %s changes writes N-1 makes", sqlBare(m[2])))
+				return
+			}
+		}
+		if m := reCreateUniqueIdx.FindStringSubmatch(code); m != nil {
+			if oldTable(sqlBare(m[1])) {
+				add("create_unique_index", fmt.Sprintf("CREATE UNIQUE INDEX on %s can reject N-1 writes", sqlBare(m[1])))
+				return
+			}
+		}
+		if m := reDeleteFrom.FindStringSubmatch(code); m != nil {
+			if oldTable(sqlBare(m[1])) {
+				add("data_delete", fmt.Sprintf("DELETE FROM %s removes rows N-1 reads", sqlBare(m[1])))
+			}
+			return
+		}
+		if m := reUpdateStmt.FindStringSubmatch(code); m != nil {
+			updTable := sqlBare(m[1])
+			clause := m[2]
+			if end := reUpdateClauseEnd.FindStringIndex(sqlBlankQuotes(clause)); end != nil {
+				clause = clause[:end[0]]
+			}
+			for _, part := range sqlSplitTop(clause) {
+				assign := reAssignColumn.FindStringSubmatch(part)
+				if assign == nil {
+					if gap {
+						add("data_update", fmt.Sprintf("UPDATE %s has an assignment that cannot be checked", updTable))
+					}
+					continue
+				}
+				col := sqlIdent(assign[1])
+				if oldTable(updTable) && !addedCols[tableCol{updTable, col}] {
+					add("data_update", fmt.Sprintf("UPDATE %s SET %s rewrites a column N-1 reads", updTable, col))
 				}
 			}
 			return
@@ -387,6 +511,7 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 				continue
 			}
 			if m := reAddCheck.FindStringSubmatchIndex(action); m != nil {
+				replacedCheckIn := false
 				op := m[1] - 1
 				cl := sqlMatchingParen(action, op)
 				if cl > op {
@@ -396,12 +521,13 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 							cname = sqlIdent(action[m[2]:m[3]])
 						}
 						var prevVals map[string]bool
-						if prev, ok := droppedChecks[tableCol{tname, cname}]; ok {
+						if prev, ok := droppedChecks[tableCol{tname, cname}]; ok && prev.col == parsed.col {
 							prevVals = prev.values
 						} else if vals, ok := droppedChecksByCol[tableCol{tname, parsed.col}]; ok {
 							prevVals = vals
 						}
 						if len(prevVals) > 0 {
+							replacedCheckIn = true
 							var removed []string
 							for v := range prevVals {
 								if !parsed.values[v] {
@@ -418,6 +544,9 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 						table.checkIns[cname] = parsed
 					}
 				}
+				if oldTable(tname) && !replacedCheckIn {
+					add("add_check_constraint", fmt.Sprintf("ALTER TABLE %s ADD CHECK can reject N-1 writes", tname))
+				}
 				continue
 			}
 			if m := reAddPK.FindStringSubmatch(action); m != nil {
@@ -427,6 +556,14 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 				continue
 			}
 			if reAddOtherConstr.MatchString(unquoted) {
+				if oldTable(tname) {
+					words := strings.Fields(action)
+					if len(words) > 4 {
+						words = words[:4]
+					}
+					add("add_constraint_unique_fk_exclude",
+						fmt.Sprintf("ALTER TABLE %s %s can reject N-1 writes", tname, strings.Join(words, " ")))
+				}
 				continue
 			}
 			if m := reAddColumn.FindStringSubmatch(action); m != nil {
@@ -443,6 +580,11 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 			add("set_not_null_no_default",
 				fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET NOT NULL without DEFAULT breaks N-1 inserts", tc.table, tc.col))
 		}
+	}
+	// A table is new to N-1 only in the migration that creates it: freshness does not outlive this file (see the
+	// Python checker's note), so a later migration altering the table is checked as an ALTER of an existing table.
+	for _, t := range c.tables {
+		t.fresh = false
 	}
 	if historicalContractAllowlist[part+"/"+name] {
 		return nil

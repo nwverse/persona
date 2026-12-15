@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension/hubrelay"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -338,7 +339,9 @@ func TestProofNonceCapIsEachManagers(t *testing.T) {
 	}
 }
 
-// A token without a good proof from the internet counts against the source, as a bad token does.
+// A token without a good proof from the internet counts against the source, as a bad token does: once the source's
+// failures are used up, the next call without a good proof is refused 429. Failure blocks apply only once
+// credentials fail (#25557), so the same token with a good proof still goes through.
 func TestBadProofsCountAgainstTheSource(t *testing.T) {
 	f := newProofTestHub(t)
 	f.h.cfg.Security.AuthFailures = 3
@@ -347,9 +350,12 @@ func TestBadProofsCountAgainstTheSource(t *testing.T) {
 			t.Fatalf("refused %d: %d", i, code)
 		}
 	}
-	good := extwire.SignProof(extwire.ProofKey(f.b.token), "m-0b0b0b", "GET", "/api/v1/machines", f.bTok, time.Now())
-	if code, body := proofDo(t, f.front.URL, "/api/v1/machines", f.bTok, good); code != http.StatusTooManyRequests {
+	if code, body := proofDo(t, f.front.URL, "/api/v1/machines", f.bTok, ""); code != http.StatusTooManyRequests {
 		t.Fatalf("after the source's failures: %d %s", code, body)
+	}
+	good := extwire.SignProof(extwire.ProofKey(f.b.token), "m-0b0b0b", "GET", "/api/v1/machines", f.bTok, time.Now())
+	if code, body := proofDo(t, f.front.URL, "/api/v1/machines", f.bTok, good); code != 200 {
+		t.Fatalf("a good proof after the source's failures: %d %s", code, body)
 	}
 }
 
@@ -408,18 +414,33 @@ func TestRelayedExtensionsDoNotLockOutTheirManagersBus(t *testing.T) {
 }
 
 // The other way round, the ordinary bucket still holds an address that failed with other credentials, extensions'
-// tokens included: the extensions' bucket only takes their own failures out of it.
+// tokens included: the extensions' bucket only takes their own failures out of it. Failure blocks apply only once
+// credentials fail (#25557): an extension's call that fails from a locked-out address is refused 429, while a
+// verified one (its token with a good proof) goes through, as a valid device's does.
 func TestAnAddressLockedOutLocksOutItsExtensionsToo(t *testing.T) {
 	f := newProofTestHub(t)
 	f.h.cfg.Security.AuthFailures = 2
+	const path = "/api/v1/machines"
 	for i := 0; i < 2; i++ {
-		if code, _ := proofDo(t, f.front.URL, "/api/v1/machines", "not-a-token", ""); code != 401 {
+		if code, _ := proofDo(t, f.front.URL, path, "not-a-token", ""); code != 401 {
 			t.Fatalf("bad token %d: %d", i, code)
 		}
 	}
-	good := extwire.SignProof(extwire.ProofKey(f.b.token), "m-0b0b0b", "GET", "/api/v1/machines", f.bTok, time.Now())
-	if code, body := proofDo(t, f.front.URL, "/api/v1/machines", f.bTok, good); code != http.StatusTooManyRequests {
-		t.Fatalf("an extension's token from a locked-out address: %d %s", code, body)
+	if retry := f.h.devtok.extFailures.retry("198.51.100.7", time.Now(), f.h.cfg.Security); retry > 0 {
+		t.Fatalf("the extensions' bucket counted device tokens' failures (retry in %s)", retry)
+	}
+	key := extwire.ProofKey(f.b.token)
+	for _, c := range []struct{ what, tok, proof string }{
+		{"an extension's token without a proof", f.bTok, ""},
+		{"an extension's token nobody issued", extTokenPrefix + "of-b-" + randomToken(), extwire.SignProof(key, "m-0b0b0b", "GET", path, f.bTok, time.Now())},
+	} {
+		if code, body := proofDo(t, f.front.URL, path, c.tok, c.proof); code != http.StatusTooManyRequests {
+			t.Fatalf("%s from a locked-out address: %d %s", c.what, code, body)
+		}
+	}
+	good := extwire.SignProof(key, "m-0b0b0b", "GET", path, f.bTok, time.Now())
+	if code, body := proofDo(t, f.front.URL, path, f.bTok, good); code != 200 {
+		t.Fatalf("an extension's verified call from a locked-out address: %d %s", code, body)
 	}
 }
 
@@ -792,7 +813,7 @@ func TestAuthRefusedIsTakenOffAsTheHeadLeaves(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if c.marked {
-					authRefused(w, r, extwire.RefusedToken)
+					httpauth.MarkRefused(w, r, extwire.RefusedToken)
 				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusUnauthorized)

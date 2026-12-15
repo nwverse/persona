@@ -4,13 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func checkReservedWebBundleSessions(ids ...string) error {
+	if slices.ContainsFunc(ids, extwire.IsWebBundleReviewSession) {
+		return i18n.Err("web-bundle.restricted_session")
+	}
+	return nil
+}
 
 type logicalAuthenticatedKey struct{}
 
@@ -40,7 +50,7 @@ func (s *Service) Tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	if extwire.IsWebBundleReviewSession(call.SessionID) {
 		return proto.TextResult(i18n.T(s.lang(ctx), "web-bundle.restricted_session"), true)
 	}
-	ctx = asToolCall(ctx) // a model waits on it: its node calls are bounded (tool_node_wait.go)
+	ctx = toolnodewait.AsToolCall(s.moduleRuntime.Capture(ctx)) // a model waits on it: its node calls are bounded
 	if caller, ok := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated); ok && caller.Machine == call.MachineID && caller.Session == call.SessionID {
 		if caller.current() {
 			return s.tool(ctx, call)
@@ -121,7 +131,9 @@ func (s *Service) logicalNodeRequest(ctx context.Context, machine, method string
 		if err == nil {
 			authorized := context.WithValue(ctx, logicalAuthenticatedKey{}, verified)
 			if method == "assistant.context" && current.ClearFloorSeq != nil {
-				authorized, err = directionClearContext(authorized, st, current)
+				if seat, _ := s.activeSupervisor(ctx, rootSession); !seat.IsSpace() {
+					authorized, err = directionClearContext(authorized, st, current)
+				}
 			}
 			if err == nil {
 				out, handled, err = next(authorized, rootMachine, method, projected)
@@ -257,6 +269,9 @@ func (s *Service) NodeAnswer(ctx context.Context, machine, method string, params
 }
 
 func (s *Service) NodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
+	if method == assistantwire.NodeTerminalReclaim {
+		return s.nodeRequest(ctx, machine, method, params)
+	}
 	// A direction or quiet-send request's session_id names the outside coding Agent it reports for (#8236) or files
 	// (#22440) or references (#22439), never the calling conversation, so it is not remapped or refused as a logical
 	// caller.

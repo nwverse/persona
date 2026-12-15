@@ -104,10 +104,14 @@ func newDirEnt(dir, rel, name string, isDir bool) dirEnt {
 	if isDir {
 		return d
 	}
-	// A file under messages/ is a day unless it is bookkeeping (searchable): a chat's messages/.zone names its zone.
-	d.day, d.moment = under(d.rel, "/messages/") && searchable(d.rel), under(d.rel, "/moments/posts/")
+	if strings.HasPrefix(name, ".") {
+		return d
+	}
+	// A file under messages/ is a day only when allowlisted by searchable (chats/<id>/messages/<day>.md).
+	d.day = under(d.rel, "/messages/") && searchable(d.rel)
+	d.moment = under(d.rel, "/moments/posts/")
 	md := strings.HasSuffix(name, ".md")
-	d.file = !d.day && (d.moment && md || name != "segments.json" && searchable(d.rel) && (md || strings.HasSuffix(name, ".json")))
+	d.file = !d.day && searchable(d.rel) && (md || strings.HasSuffix(name, ".json"))
 	if kind, id, ok := entryOf(d.rel); ok && shown(kind, d.rel) {
 		d.kind, d.id = kind, id
 	}
@@ -165,7 +169,7 @@ func (e *Engine) searchText(p string, gen uint64, recording map[string]map[strin
 				return nil, fileStat{}, false
 			}
 			st := fileStat{path: p, size: int64(len(raw)), content: sha256.Sum256(raw)}
-			text := string(raw)
+			text := string(searchableReplayText(p, raw))
 			t := &findText{stat: st, raw: text, lower: fold(text)}
 			t.same = t.lower == t.raw
 			return t, st, true
@@ -197,7 +201,7 @@ func (c *findCache) text(p string, gen uint64) (*findText, fileStat, bool) {
 		return nil, st, false
 	}
 	st = read
-	s := string(raw)
+	s := string(searchableReplayText(p, raw))
 	t = &findText{stat: st, raw: s, lower: fold(s), gen: gen}
 	t.same = t.lower == t.raw
 	if !kept || settling(st) {

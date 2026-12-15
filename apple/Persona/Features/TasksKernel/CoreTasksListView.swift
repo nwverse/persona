@@ -1,7 +1,9 @@
 #if os(iOS)
+import PersonaModuleAPI
 import PersonaWire
 import SwiftUI
 import TasksKernel
+import TaskWorkspace
 
 /// Independent SwiftUI slice for Core Tasks (`CoreTasksStore`).
 /// Consumes server-ordered rows, server-computed counts, cursor pagination (including `requiresRefresh`),
@@ -11,6 +13,30 @@ struct CoreTasksListView: View {
     let session: TasksKernelSession
     let openDetail: (TaskAddress) -> Void
     @Binding var showCreate: Bool
+    @Environment(AppModel.self) private var model
+    /// The list's search (#24893): kept on this page only, never saved, gone when the page goes.
+    @State private var query = ""
+    @State private var searchPresented = false
+    /// List vs Direction Board when the active manager announces `module.task-workspace` (#27130).
+    /// Always defaults to `.list` so initial open never changes and never triggers an eager `/board` read.
+    @State private var viewMode: CoreTasksViewMode = .list
+
+    private var layout: SecondaryLayout<TaskBoardPlacement> { SecondaryLayout(model.hub) }
+    private var activeQuery: String {
+        if layout.shows(.find) || (layout.choice(.find) == .more && searchPresented) { return query }
+        return ""
+    }
+
+    private var workspaceAvailable: Bool {
+        TasksKernelRouting.showsWorkspaceBoard(
+            workspaceAccess: session.workspaceAccess,
+            hasWorkspaceStore: session.workspaceStore != nil
+        )
+    }
+
+    private var effectiveViewMode: CoreTasksViewMode {
+        TasksKernelRouting.effectiveCoreViewMode(viewMode, workspaceAvailable: workspaceAvailable)
+    }
 
     private var showManagerBadge: Bool {
         if case .all = store.scope {
@@ -21,16 +47,95 @@ struct CoreTasksListView: View {
 
     var body: some View {
         VStack(spacing: Theme.Space.flush) {
-            CoreTasksFilterStrip(store: store)
+            if workspaceAvailable {
+                SegmentedChoice(
+                    String(localized: "View"),
+                    [
+                        (value: CoreTasksViewMode.list, label: String(localized: "List")),
+                        (value: CoreTasksViewMode.board, label: String(localized: "Board [Tasks Kernel]")),
+                    ],
+                    selection: $viewMode
+                )
+                .labelsHidden()
                 .padding(.horizontal, Theme.Space.page)
-                .padding(.vertical, Theme.Space.s)
+                .padding(.top, Theme.Space.s)
+                .accessibilityIdentifier("tasksKernel.core.viewMode")
+            }
 
-            content
+            if effectiveViewMode == .board, let workspaceStore = session.workspaceStore {
+                TaskWorkspaceBoardView(
+                    store: workspaceStore,
+                    coreStore: store,
+                    session: session,
+                    openDetail: openDetail,
+                    showCreate: $showCreate
+                )
+            } else {
+                CoreTasksFilterStrip(store: store)
+                    .padding(.horizontal, Theme.Space.page)
+                    .padding(.vertical, Theme.Space.s)
+
+                searchableContent
+            }
         }
+        .pageToolbar {
+            if effectiveViewMode == .list, layout.choice(.find) == .more {
+                ToolbarItem(placement: .primaryAction) {
+                    LayoutMore {
+                        Toggle(isOn: $searchPresented) {
+                            Label("Find Tasks", systemImage: Theme.Icon.search)
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: workspaceAvailable) { _, available in
+            if !available && viewMode != .list {
+                viewMode = .list
+            }
+        }
+        // The managers search the whole list once typing pauses; "" (and a page opened again) reads it whole. A search
+        // the hub refused stays on the loaded rows until the words are cleared.
+        .task(id: effectiveViewMode == .list && session.coreSearches ? TodoSearch.words(activeQuery) : "") {
+            guard effectiveViewMode == .list else { return }
+            let words = session.coreSearches ? TodoSearch.words(activeQuery) : ""
+            if words.isEmpty {
+                if !store.search.isEmpty || store.searchRefused { await store.send(.setSearch("")) }
+                return
+            }
+            guard !store.searchRefused, words != store.search else { return }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            await store.send(.setSearch(words))
+        }
+        #if DEBUG
+        // `-searchTasks <words>`: the list opens searched (screenshots).
+        .onAppear { if let words = UserDefaults.standard.string(forKey: "searchTasks") { query = words } }
+        #endif
         .sheet(isPresented: $showCreate) {
             CoreTaskComposerSheet(session: session) { createdAddress in
                 openDetail(createdAddress)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var searchableContent: some View {
+        let prompt = String(localized: "Search Tasks [Tasks Kernel]")
+        switch layout.choice(.find) {
+        case .hidden: content
+        case .more:
+            // The field sits behind the toolbar command until requested.
+            content
+                .safeAreaInset(edge: .top, spacing: Theme.Space.flush) {
+                    if searchPresented {
+                        TextField(prompt, text: $query)
+                            .textFieldStyle(.roundedBorder)
+                            .padding(.horizontal, Theme.Space.page)
+                    }
+                }
+        default:
+            content.pageSearchable(text: $query, placement: TodoListView.searchPlacement, prompt: prompt)
         }
     }
 
@@ -90,7 +195,11 @@ struct CoreTasksListView: View {
     }
 
     private func taskList(_ list: CoreTasksStore.List, error: (any Error)?, loadingMore: Bool) -> some View {
-        List {
+        // Searched on the managers, the rows are their answer; on an older hub, the titles of the rows loaded so far.
+        let words = TodoSearch.words(activeQuery)
+        let localSearch = !(session.coreSearches && !store.searchRefused) && !words.isEmpty
+        let rows = localSearch ? list.rows.filter { $0.title.rawValue.localizedStandardContains(words) } : list.rows
+        return List {
             if list.requiresRefresh {
                 Section {
                     NoticeBanner(
@@ -146,7 +255,15 @@ struct CoreTasksListView: View {
                 }
             }
 
-            if list.rows.isEmpty {
+            if rows.isEmpty, !words.isEmpty {
+                Section {
+                    searchEmptyState(words: words, loaded: localSearch ? list.rows.count : nil, canLoadMore: list.canLoadMore)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, Theme.Space.xl)
+                        .listRowBackground(Color.clear)
+                        .accessibilityIdentifier("tasksKernel.core.searchEmpty")
+                }
+            } else if rows.isEmpty {
                 Section {
                     EmptyStateView(
                         symbol: emptySymbol,
@@ -163,19 +280,18 @@ struct CoreTasksListView: View {
                 }
             } else {
                 Section {
-                    ForEach(list.rows, id: \.taskAddress) { row in
-                        Button {
-                            Haptics.tap()
-                            openDetail(row.taskAddress)
-                        } label: {
-                            CoreTaskRow(
-                                row: row,
-                                managerLabel: showManagerBadge ? session.displayName(for: row.manager) : nil
-                            )
-                        }
-                        .buttonStyle(.plain)
+                    ForEach(rows, id: \.taskAddress) { row in
+                        taskRow(row, placement: layout.choice(.openDetail) ?? .pinned)
                         .themedRow()
                         .accessibilityIdentifier("tasksKernel.core.row.\(row.id.rawValue)")
+                    }
+                } footer: {
+                    if localSearch {
+                        // This hub cannot search its managers: say what was searched (Load More below reads on).
+                        Text("Only the titles of tasks loaded so far were searched (\(list.rows.count)). [Tasks Kernel]")
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("tasksKernel.core.searchLoadedOnly")
                     }
                 }
 
@@ -191,6 +307,25 @@ struct CoreTasksListView: View {
         .contentMargins(.top, Theme.Space.xs, for: .scrollContent)
         .refreshable { await store.send(.refresh) }
         .accessibilityIdentifier("tasksKernel.core.list")
+    }
+
+    @ViewBuilder
+    private func taskRow(_ row: TaskSummary, placement: UIPlacementVisibility) -> some View {
+        let label = CoreTaskRow(row: row, managerLabel: showManagerBadge ? session.displayName(for: row.manager) : nil,
+                                showsDisclosure: placement == .pinned)
+        let open = { Haptics.tap(); openDetail(row.taskAddress) }
+        if placement == .more {
+            HStack {
+                Button(action: open) { label }.buttonStyle(.plain)
+                LayoutMore {
+                    Button(action: open) { Label("Open Task [Tasks Kernel]", systemImage: Theme.Icon.open) }
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("tasksKernel.core.openDetail")
+            }
+        } else {
+            Button(action: open) { label }.buttonStyle(.plain)
+        }
     }
 
     @ViewBuilder
@@ -220,6 +355,32 @@ struct CoreTasksListView: View {
             Spacer()
         }
         .padding(.vertical, Theme.Space.s)
+    }
+
+    private func loadMore() {
+        Task { await store.send(.loadNextPage) }
+    }
+
+    /// Nothing found: what was searched, then Clear Search; on an older hub, only the rows loaded so far (`loaded`),
+    /// with Load More while there are more.
+    private func searchEmptyState(words: String, loaded: Int?, canLoadMore: Bool) -> some View {
+        let clear = (title: String(localized: "Clear Search"), run: { query = "" })
+        let filter = TasksKernelFormat.filterTitle(store.filter)
+        if let loaded {
+            return EmptyStateView(
+                symbol: Theme.Icon.search,
+                title: String(localized: "No Results for “\(words)”"),
+                message: String(localized: "Only the titles of tasks loaded so far in \(filter) were searched (\(loaded)). [Tasks Kernel]"),
+                action: canLoadMore ? (title: String(localized: "Load More [Tasks Kernel]"), run: loadMore) : clear,
+                secondaryAction: canLoadMore ? clear : nil
+            )
+        }
+        return EmptyStateView(
+            symbol: Theme.Icon.search,
+            title: String(localized: "No Results for “\(words)”"),
+            message: String(localized: "Searched the titles and notes of every task in \(filter). [Tasks Kernel]"),
+            action: clear
+        )
     }
 
     private var emptySymbol: String {
@@ -285,6 +446,7 @@ private struct CoreTasksFilterStrip: View {
             choose: { chosen in
                 guard let next = Self.order.first(where: { $0.filterID == chosen }) else { return }
                 Haptics.tap()
+                TasksKernelFormat.rememberTaskFilter(next)
                 Task { await store.send(.setFilter(next)) }
             },
             scrollID: "tasksKernel.core.filters",
@@ -312,6 +474,7 @@ private extension CoreTaskFilter {
 private struct CoreTaskRow: View, Equatable {
     let row: TaskSummary
     let managerLabel: String?
+    let showsDisclosure: Bool
 
     var body: some View {
         let tone = TasksKernelFormat.phaseTone(row.phase)
@@ -357,11 +520,13 @@ private struct CoreTaskRow: View, Equatable {
                 }
             }
 
-            ThemedIcon(Theme.Icon.disclosure)
-                .font(Theme.Font.label)
-                .foregroundStyle(.tertiary)
-                .padding(.top, Theme.Space.xs)
-                .accessibilityHidden(true)
+            if showsDisclosure {
+                ThemedIcon(Theme.Icon.disclosure)
+                    .font(Theme.Font.label)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, Theme.Space.xs)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.vertical, Theme.Space.xs)
         .contentShape(.rect)

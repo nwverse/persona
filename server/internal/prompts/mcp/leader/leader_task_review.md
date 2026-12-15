@@ -9,6 +9,7 @@ Review only your direct task_plan workers. accepted closes after evidence checks
   ],
   "additionalProperties": false,
   "properties": {
+    "delivery_review_key": {"type":"string","description":"Latest changed-delivery re-review request key"},
     "links": {
       "type": "array",
       "maxItems": 4,
@@ -32,7 +33,8 @@ Review only your direct task_plan workers. accepted closes after evidence checks
     "todo_id": {
       "type": "string",
       "description": "the worker's task id, as the supervision message and task_plan's answer give it"
-    },
+    },{{if .CoveredByTask}}
+    "covered_by_todo_id": {"type":"string","description":"Optional: another open task already actively carrying the remaining work. Works with accepted or parked; records the worker as covered by it, sends no postponement card, and wakes you for a look-back when the covering task closes or is cancelled."},{{end}}
     "verdict": {
       "type": "string",
       "enum": ["accepted", "rework", "needs_user", "cancelled", "findings"]
@@ -55,7 +57,7 @@ Review only your direct task_plan workers. accepted closes after evidence checks
               "needs_user_todo_id":{"type":"string","description":"Child to-do whose needs_user card reason is the exact next action."},
               "wait_target":{"type":"string","description":"May match one park evidence target."},
               "done_evidence":{"type":"string","description":"Resolution evidence; the exact next action must be in done_when or a completed bound follow-up. Becomes the supervisor check."},
-              "owner_drop_decision_id":{"type":"string","description":"Owner's manual 'Drop investigation finding <id>?' decision with reason."}
+              "owner_drop_decision_id":{"type":"string","description":"Owner's manual 'Drop investigation finding <id>?' or 'Drop investigation findings <id>, <id>?' decision with reason."}
             }
           }
         }

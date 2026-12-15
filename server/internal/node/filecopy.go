@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -34,10 +35,7 @@ func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict
 	if err != nil {
 		return nil, err
 	}
-	shownDir := strings.TrimSpace(dir)
-	if s := strings.TrimRight(shownDir, "/"); s != "" {
-		shownDir = s
-	}
+	shownDir := nodekit.TrimTrailingSlashKeepSpace(dir)
 	type source struct {
 		shown, real string
 		info        os.FileInfo
@@ -56,7 +54,7 @@ func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict
 		if !info.IsDir() && info.Mode()&fs.ModeSymlink == 0 && !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("%s can't be copied", filepath.Base(real))
 		}
-		if info.IsDir() && (realDir == real || strings.HasPrefix(realDir, real+string(filepath.Separator))) {
+		if info.IsDir() && dirIsSameOrSubdir(realDir, real, info) {
 			return nil, fmt.Errorf("%s can't be copied into itself", p)
 		}
 		name := filepath.Base(real)
@@ -70,7 +68,7 @@ func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict
 		if _, err := os.Lstat(filepath.Join(realDir, name)); err == nil && conflict == "" {
 			return nil, errExists(name)
 		}
-		sources = append(sources, source{shown: strings.TrimSpace(p), real: real, info: info})
+		sources = append(sources, source{shown: p, real: real, info: info})
 	}
 	// Everything counted first: a copy too big is refused before a byte is written.
 	files, total := 0, int64(0)
@@ -165,7 +163,7 @@ func (n *Node) copyOne(ctx context.Context, real string, info os.FileInfo, dir, 
 	if st, err := dstParent.Lstat(name); err == nil {
 		switch conflict {
 		case proto.UploadConflictReplace:
-			if st.IsDir() || info.IsDir() || to == real {
+			if st.IsDir() || info.IsDir() || to == real || (sameRealDir(filepath.Dir(real), dir) && os.SameFile(st, info)) {
 				return "", errExists(name)
 			}
 			replaced, err = n.toTrash(to, to)

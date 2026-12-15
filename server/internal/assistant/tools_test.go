@@ -323,8 +323,8 @@ func TestWatchTurnKeepsStartUnknownUntilExactCreationConfirmation(t *testing.T) 
 func TestAgentStartConfirmationRetriesIncompleteLedgerRetraction(t *testing.T) {
 	for _, mode := range []string{"read", "write"} {
 		t.Run(mode, func(t *testing.T) {
-			st := &turnsFailureStore{Store: &memStore{}}
-			s, _ := newQuietServiceOn(t, st)
+			st := &turnsFailureStore{}
+			s, _ := newQuietServiceOn(t, st.over(&memStore{}))
 			ctx := context.Background()
 			todo, err := s.createTodo(ctx, "Retry incomplete start retraction", "", "conv1", "")
 			if err != nil {
@@ -408,8 +408,8 @@ func TestAgentStartConfirmationCleansOutboxWhenToldPredatesRestart(t *testing.T)
 // leave the told receipt and the queued notice behind together; a later ledger failure must hold the drain for a retry,
 // not let the stale start result escape first (#5732).
 func TestSessionsChangedRetractsToldStartUnknownBeforeRelayDrain(t *testing.T) {
-	st := &turnsFailureStore{Store: &memStore{}}
-	s, f := newQuietServiceOn(t, st)
+	st := &turnsFailureStore{}
+	s, f := newQuietServiceOn(t, st.over(&memStore{}))
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	presenceTimes(t, 0, 0)
 	ownerTurnTimes(t, 0, 0)
@@ -451,9 +451,8 @@ func TestSessionsChangedRetractsToldStartUnknownBeforeRelayDrain(t *testing.T) {
 // A failed first relay read cannot be treated as an empty queue: the drain's second read may succeed and expose the
 // stale head. The session-list entry must hold that drain until both relay and ledger reads succeed (#5732).
 func TestSessionsChangedDoesNotDrainAfterARelayReadFailure(t *testing.T) {
-	turns := &turnsFailureStore{Store: &memStore{}}
-	st := &relayFirstReadFailureStore{turnsFailureStore: turns}
-	s, f := newQuietServiceOn(t, st)
+	st := &turnsFailureStore{}
+	s, f := newQuietServiceOn(t, st.over(&memStore{}))
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	presenceTimes(t, 0, 0)
 	ownerTurnTimes(t, 0, 0)
@@ -480,10 +479,10 @@ func TestSessionsChangedDoesNotDrainAfterARelayReadFailure(t *testing.T) {
 	confirmed := proto.Session{SessionID: "s-confirmed", MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Hierarchy: &proto.SessionHierarchy{CreationID: todo.ID}, StartedByPersona: true, Status: proto.StatusDone, UpdatedAt: time.Now()}
 	d := DeviceSessions{MachineID: "box", Sessions: []proto.Session{idle, confirmed}}
-	hub := &stalledAssistantSendHub{fakeHub: f, started: make(chan struct{}), release: make(chan struct{}), attempts: make(chan string, 2)}
-	setHub(s, hub)
+	hub := &stalledAssistantSendHub{Hub: f, started: make(chan struct{}), release: make(chan struct{}), attempts: make(chan string, 2)}
+	setHub(s, &hubOver{Hub: f, deviceCall: hub.deviceCall})
 
-	turns.readFailure.Store(true)
+	st.readFailure.Store(true)
 	st.failRelayRead.Store(true)
 	s.relays.mu.Lock()
 	s.relays.loaded = false
@@ -495,7 +494,7 @@ func TestSessionsChangedDoesNotDrainAfterARelayReadFailure(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	close(hub.release)
-	turns.readFailure.Store(false)
+	st.readFailure.Store(false)
 	s.SessionsChanged(ctx, d)
 	waitFor(t, "the confirmed queue head to be withdrawn", func() bool { return s.queuedFor("conv1") == 0 })
 	if text := strings.Join(f.noticesTo("conv1"), "\n"); strings.Contains(text, "stale unknown start") {
@@ -573,37 +572,27 @@ func TestToldOutboxRetractedBeforeDigest(t *testing.T) {
 	}
 }
 
-// turnsFailureStore injects a task-ledger failure only after the fixture has been persisted.
+// turnsFailureStore injects a task-ledger failure only after the fixture has been persisted, into the store over gives.
+// failRelayRead fails only the next relay-state read, leaving the drain's immediate second read healthy.
 type turnsFailureStore struct {
-	Store
-	readFailure, writeFailure atomic.Bool
+	readFailure, writeFailure, failRelayRead atomic.Bool
 }
 
-func (s *turnsFailureStore) Setting(ctx context.Context, key string, v any) (bool, error) {
-	if key == taskTurnsKey && s.readFailure.Load() {
-		return false, errors.New("injected task-ledger read failure")
-	}
-	return s.Store.Setting(ctx, key, v)
-}
-
-func (s *turnsFailureStore) PutSetting(ctx context.Context, key string, v any) error {
-	if key == taskTurnsKey && s.writeFailure.Load() {
-		return errors.New("injected task-ledger write failure")
-	}
-	return s.Store.PutSetting(ctx, key, v)
-}
-
-// relayFirstReadFailureStore fails only the next relay-state read, leaving the drain's immediate second read healthy.
-type relayFirstReadFailureStore struct {
-	*turnsFailureStore
-	failRelayRead atomic.Bool
-}
-
-func (s *relayFirstReadFailureStore) Setting(ctx context.Context, key string, v any) (bool, error) {
-	if key == relayKey && s.failRelayRead.CompareAndSwap(true, false) {
-		return false, errors.New("injected first relay read failure")
-	}
-	return s.turnsFailureStore.Setting(ctx, key, v)
+func (s *turnsFailureStore) over(base Store) *storeOver {
+	return &storeOver{Store: base, setting: func(ctx context.Context, key string, v any) (bool, error) {
+		if key == relayKey && s.failRelayRead.CompareAndSwap(true, false) {
+			return false, errors.New("injected first relay read failure")
+		}
+		if key == taskTurnsKey && s.readFailure.Load() {
+			return false, errors.New("injected task-ledger read failure")
+		}
+		return base.Setting(ctx, key, v)
+	}, putSetting: func(ctx context.Context, key string, v any) error {
+		if key == taskTurnsKey && s.writeFailure.Load() {
+			return errors.New("injected task-ledger write failure")
+		}
+		return base.PutSetting(ctx, key, v)
+	}}
 }
 
 func TestDelayedCreationRecognitionWithoutUnknownDoesNotWrite(t *testing.T) {
@@ -636,7 +625,7 @@ func TestDelayedCreationRecognitionWithoutUnknownDoesNotWrite(t *testing.T) {
 // stalledAssistantSendHub blocks a relay send without fakeHub's mutex held, so the test can link the confirmed session
 // while that send is genuinely in flight.
 type stalledAssistantSendHub struct {
-	*fakeHub
+	Hub      Hub
 	started  chan struct{}
 	release  chan struct{}
 	attempts chan string
@@ -645,9 +634,9 @@ type stalledAssistantSendHub struct {
 	inDoubt  bool
 }
 
-func (h *stalledAssistantSendHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *stalledAssistantSendHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method != DeviceAssistantSend {
-		return h.fakeHub.DeviceCall(ctx, p)
+		return h.Hub.DeviceCall(ctx, p)
 	}
 	var params map[string]any
 	_ = json.Unmarshal(p.Params, &params)
@@ -856,6 +845,7 @@ func TestAgentStartUnknownLinksDelayedCreationIDAfterTaskClosed(t *testing.T) {
 func TestAgentStartDelayedCreationKeepsOriginalRun(t *testing.T) {
 	for _, retry := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retried=%t", retry), func(t *testing.T) {
+			agentStartTimeoutOf(t, agentStartTimeout) // the start's own wait; the pause before adopting's second list 5 ms
 			ctx := t.Context()
 			database := taskRecoveryDatabase(t)
 			s, f := newQuietServiceOn(t, database)
@@ -879,7 +869,7 @@ func TestAgentStartDelayedCreationKeepsOriginalRun(t *testing.T) {
 			}
 			store := &slowAutoLink{DB: database, started: make(chan struct{}, 1), release: make(chan struct{}), finished: make(chan bool, 1)}
 			close(store.release)
-			again, _ := restartedOn(t, store)
+			again, _ := restartedOn(t, overrideDB(store.DB, store))
 			if err := again.ensureTodosLoaded(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -1040,6 +1030,7 @@ func TestAgentStartConfirmationWithdrawsDrainingStartUnknown(t *testing.T) {
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	presenceTimes(t, 0, 0)
 	ownerTurnTimes(t, 0, 0)
+	quiesceRelaysBeforeRestore(t, s)
 	todo, err := s.createTodo(context.Background(), "Confirm during a send", "", "conv1", "")
 	if err != nil {
 		t.Fatal(err)
@@ -1053,15 +1044,11 @@ func TestAgentStartConfirmationWithdrawsDrainingStartUnknown(t *testing.T) {
 		t.Fatal("the unknown start was not admitted to the durable relay queue")
 	}
 	started, release := make(chan struct{}), make(chan struct{})
-	hub := &stalledAssistantSendHub{fakeHub: f, started: started, release: release, attempts: make(chan string, 4)}
-	setHub(s, hub)
+	hub := &stalledAssistantSendHub{Hub: f, started: started, release: release, attempts: make(chan string, 4)}
+	setHub(s, &hubOver{Hub: f, deviceCall: hub.deviceCall})
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	s.drainRelays("server", []proto.Session{idle})
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("the queue head did not enter its first send")
-	}
+	recvWithin(t, started, time.Second, "the queue head did not enter its first send")
 	if text := <-hub.attempts; !strings.Contains(text, "stale unknown start") {
 		t.Fatalf("the first send fixture = %q", text)
 	}
@@ -1072,7 +1059,7 @@ func TestAgentStartConfirmationWithdrawsDrainingStartUnknown(t *testing.T) {
 	waitFor(t, "the failed first send to settle", func() bool { return !drainingNow(s, "conv1") })
 	simulateSupervisionRestart(t, s)
 	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the withdrawn head to leave the queue", func() bool { return s.queuedFor("conv1") == 0 })
+	waitFor(t, "the withdrawn head to leave the queue", func() bool { return s.queuedFor("conv1") == 0 && drainFinished(s, "conv1") })
 	s.superviseTimes = superviseTimings{gather: 1, every: 1, urgent: 1}
 	s.sendDigest(context.Background())
 	select {
@@ -1116,8 +1103,8 @@ func TestAgentStartConfirmationAcknowledgesOtherSignalsAfterSuccessfulHead(t *te
 			if !s.queueDigest("conv1", relayMsg{Tool: superviseTool, Text: "mixed supervision", At: time.Now()}, signals, time.Now(), time.Time{}) {
 				t.Fatal("the mixed digest was not admitted to the durable relay queue")
 			}
-			hub := &stalledAssistantSendHub{fakeHub: f, started: make(chan struct{}), release: make(chan struct{}), attempts: make(chan string, 2), succeed: !inDoubt, inDoubt: inDoubt}
-			setHub(s, hub)
+			hub := &stalledAssistantSendHub{Hub: f, started: make(chan struct{}), release: make(chan struct{}), attempts: make(chan string, 2), succeed: !inDoubt, inDoubt: inDoubt}
+			setHub(s, &hubOver{Hub: f, deviceCall: hub.deviceCall})
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 			s.drainRelays("server", []proto.Session{idle})
 			select {
@@ -1148,9 +1135,7 @@ func TestAgentStartConfirmationAcknowledgesOtherSignalsAfterSuccessfulHead(t *te
 					s.relays.doubted = nil // a real process restart loses the in-memory doubt book too
 					s.relays.mu.Unlock()
 				}
-				f.mu.Lock()
-				f.items = append(f.items, proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: sent, TS: time.Now()})
-				f.mu.Unlock()
+				f.setItems(append(f.items, proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: sent, TS: time.Now()})...)
 				s.drainRelays("server", []proto.Session{idle})
 				waitFor(t, "the landed withdrawn head to leave the queue", func() bool { return s.queuedFor("conv1") == 0 })
 			}
@@ -1194,12 +1179,12 @@ func TestAgentStartDefiniteFailuresStayErrors(t *testing.T) {
 // definite failure. This is the release-side control for the detached failure write above.
 func TestAgentStartCallerCancellationKeepsUnknownResultNeutral(t *testing.T) {
 	s, f := newQuietServiceOn(t, todoTestDB(t))
-	// The bound running out is what makes the start unknown here (the fake never answers, and the detached start
-	// outlives the caller's cancel). It also covers the reads before the node is asked, the model configuration from
-	// Postgres among them: one second was not always enough for those on a loaded machine (#14159).
+	// The bound covers the reads before the node is asked, the model configuration from Postgres among them (one second
+	// was not always enough on a loaded machine, #14159). Nothing waits it out: the node's answer, after the caller's
+	// cancel, is the bound running out (DeadlineExceeded), as for a detached start that outlived the cancel.
 	agentStartTimeoutOf(t, 3*time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
-	f.slowStart = true
+	f.failStart = context.DeadlineExceeded
 	f.onStart = func(*fakeHub, map[string]any) { cancel() }
 	res, err := s.runTool(ctx, "server", "conv1", "agent_start",
 		json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"check CI"}`))
@@ -1340,6 +1325,7 @@ func TestSendDeadlineBeforeDispatch(t *testing.T) {
 
 // The adoption filter: new, hub-started, non-assistant, same launcher and directory, fresh sign of life.
 func TestAdoptStartedSessionFilters(t *testing.T) {
+	shortAgentStartTimeout(t) // each session it does not adopt waits out the pause before a second list
 	s, f := newTaskService(t)
 	now := time.Now().UTC()
 	mk := func(id string, fn func(*proto.Session)) proto.Session {
@@ -1434,19 +1420,28 @@ func TestParseAskUserQuestionBody(t *testing.T) {
 	}
 }
 
-// ask_user's answers come back keyed by question text: two questions worded alike (after trimming) are refused before
-// any card goes on the phone, instead of one answer silently overwriting the other (#4517). Distinct wording still asks.
+func TestOwnerAskUserRefusesMissingDecisionBrief(t *testing.T) {
+	raw := []byte(`{"why_owner":"priority","questions":[{"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]}`)
+	_, err := (&Service{}).toolAskUser(context.Background(), "server", "s", raw)
+	for _, want := range []string{"prior_decision", "new_context", "questions[0].recommend"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want %s", err, want)
+		}
+	}
+}
+
+// Duplicate question text is refused before a card reaches the phone because answers are keyed by that text (#4517).
 func TestAskUserRefusesDuplicateQuestionText(t *testing.T) {
 	s := newTestService(t, newFakeHub())
 	q := func(text string) map[string]any {
-		return map[string]any{"question": text, "options": []map[string]any{{"label": "好"}, {"label": "不好"}}}
+		return map[string]any{"question": text, "recommend": "好", "options": []map[string]any{{"label": "好"}, {"label": "不好"}}}
 	}
 	call := func(texts ...string) (proto.ToolResult, bool) {
 		var qs []map[string]any
 		for _, x := range texts {
 			qs = append(qs, q(x))
 		}
-		raw, _ := json.Marshal(map[string]any{"why_owner": "priority", "questions": qs})
+		raw, _ := json.Marshal(map[string]any{"why_owner": "priority", "prior_decision": "none", "new_context": "new case", "questions": qs})
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		carded := make(chan bool, 1)

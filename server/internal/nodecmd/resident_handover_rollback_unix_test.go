@@ -153,6 +153,7 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 		wantStop       bool
 		wantEvent      bool
 		wantReasonPart string
+		wantLogPart    string
 		setupPlan      func(t *testing.T, ctx context.Context, cancel context.CancelFunc, p *residentHandoverPlan, hangBarrier chan struct{})
 	}{
 		{
@@ -183,12 +184,13 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 			name:           "prepare-exec-fails",
 			wantEvent:      true,
 			wantReasonPart: "prepare exec boom",
+			wantLogPart:    "resident reload: cannot retain the attach listener; keeping the current node: prepare exec boom",
 			setupPlan: func(_ *testing.T, _ context.Context, _ context.CancelFunc, p *residentHandoverPlan, _ chan struct{}) {
 				p.preflight = func(context.Context, *log.Logger, string, string) (*nodeupdate.Check, error) {
 					return &nodeupdate.Check{Version: "next", OS: runtime.GOOS, Arch: runtime.GOARCH, ResidentHandover: true}, nil
 				}
 				p.prepare = func(context.Context) error { return nil }
-				p.prepareExec = func(bool) (*node.ResidentFiles, error) {
+				p.prepareExec = func(nodeupdate.Check) (*node.ResidentFiles, error) {
 					return nil, errors.New("prepare exec boom")
 				}
 			},
@@ -238,7 +240,7 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 			exe := filepath.Join(binDir, "persona-node")
 			copyFixtureExe(t, oldBin, exe)
 
-			transport, err := node.OpenResidentTransport()
+			transport, err := node.OpenResidentTransport(t.Context(), node.DefaultLocalConfig())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -248,8 +250,9 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 			defer cancel()
 
 			reload := &node.ResidentReload{}
+			var logMu sync.Mutex
 			var logs strings.Builder
-			logger := log.New(&logs, "", 0)
+			logger := log.New(&syncLogWriter{mu: &logMu, b: &logs}, "", 0)
 			reload.SetLogger(logger)
 
 			restartTriggered := make(chan string, 1)
@@ -272,7 +275,7 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 						n.SetResidentReload(reload)
 					}
 					return n, err
-				}, nil, nil, transport)
+				}, nil, node.NewRuntimeHost("old", node.DefaultLocalConfig().DataDir, node.RuntimeSocketPath()), transport)
 			}()
 			t.Cleanup(func() {
 				cancel()
@@ -371,6 +374,14 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 			}
 			waitWatchExited(t, watchPID)
 
+			if tc.wantLogPart != "" {
+				logMu.Lock()
+				gotLogs := logs.String()
+				logMu.Unlock()
+				if !strings.Contains(gotLogs, tc.wantLogPart) {
+					t.Fatalf("logs = %q, want substring %q", gotLogs, tc.wantLogPart)
+				}
+			}
 			if tc.wantEvent {
 				select {
 				case got := <-failures:
@@ -431,7 +442,7 @@ func TestUnmanagedResidentManualReloadPreflightAndHandover(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	transport, err := node.OpenResidentTransport()
+	transport, err := node.OpenResidentTransport(t.Context(), node.DefaultLocalConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +475,7 @@ func TestUnmanagedResidentManualReloadPreflightAndHandover(t *testing.T) {
 				n.SetResidentReload(reload)
 			}
 			return n, err
-		}, nil, nil, transport)
+		}, nil, node.NewRuntimeHost("old", node.DefaultLocalConfig().DataDir, node.RuntimeSocketPath()), transport)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -569,4 +580,15 @@ func TestUnmanagedResidentManualReloadPreflightAndHandover(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("connected peer did not receive node.restarting during handover")
 	}
+}
+
+type syncLogWriter struct {
+	mu *sync.Mutex
+	b  *strings.Builder
+}
+
+func (w *syncLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -41,55 +42,57 @@ func hookSettingsForOS(goos, bin, dir string, assistant bool) map[string]any {
 	if dir != "" {
 		cmd = rootAssign(dir, shellQuote) + cmd
 	}
-	hook := func(timeout int) map[string]any {
-		h := map[string]any{"type": "command", "command": cmd, "timeout": timeout}
-		if goos == "windows" {
-			// Native hook argv avoids Git Bash consuming the quotes around Windows paths.
-			// Keep the same node and gates, with its data directory passed explicitly.
-			args := []string{"hook"}
-			if dir != "" {
-				args = append(args, nodeclient.HomeFlag, dir)
-			}
-			h["command"], h["args"] = bin, args
-		}
-		return h
-	}
+	hook := func(timeout int) map[string]any { return claudeNodeHook(goos, bin, dir, cmd, timeout) }
 	blocking := func(matcher string) map[string]any {
-		return map[string]any{"matcher": matcher, "hooks": []any{hook(86400)}}
+		h := hook(86400)
+		return map[string]any{"matcher": matcher, "hooks": []any{h}}
 	}
 	notify := map[string]any{"hooks": []any{hook(10)}}
-	postQuestion := map[string]any{"matcher": "AskUserQuestion", "hooks": notify["hooks"]}
-	pre := []any{blocking("AskUserQuestion")}
-	if assistant {
-		pre = append(pre, blocking("Bash"))
+	permission := hook(86400)
+	if args, ok := permission["args"].([]string); ok {
+		permission["args"] = append(args, nodeclient.ResultContextFlag)
+	} else {
+		permission["command"] = cmd + " " + nodeclient.ResultContextFlag
 	}
+	// Route every Bash call and mutating built-ins through PreToolUse for readonly pre-execution enforcement (Y1).
+	pre := []any{blocking("AskUserQuestion"), blocking("Bash"), blocking(readonlyguard.ToolMatcher)}
 	if goos == "darwin" {
-		// An Agent's own Cua Driver never operates System Settings or a permission prompt (cua_gate.go, #4349), and its
-		// own `op` calls never ask 1Password for a per-process approval nobody may be able to answer (op_gate.go,
-		// #17679): its MCP tools, and Bash commands running cua-driver or op. Decided at once, so a short timeout. The
-		// assistant's Bash hook above takes its commands to the gates too; an Agent's goes to the node only when the
-		// command mentions one of the gate's words (nodeclient.GateWordsFlag), so other Bash commands cost a process
-		// start and nothing else.
 		quick := func(matcher, command string) map[string]any {
 			h := hook(60)
 			h["command"] = command
 			return map[string]any{"matcher": matcher, "hooks": []any{h}}
 		}
 		pre = append(pre, quick(cuaMCPMatcher, cmd))
-		if !assistant {
-			pre = append(pre, quick("Bash", cmd+" "+nodeclient.GateWordsFlag+" cua-driver,op"))
-		}
 	}
-	return map[string]any{"hooks": map[string]any{
-		"PreToolUse":        pre,
-		"PostToolUse":       []any{postQuestion},
-		"PermissionRequest": []any{blocking("*")},
-		"Elicitation":       []any{blocking("*")},
-		"Notification":      []any{notify},
-		"Stop":              []any{notify},
-		"UserPromptSubmit":  []any{notify},
-		"SessionStart":      []any{notify},
+	settings := map[string]any{"hooks": map[string]any{
+		"PreToolUse":         pre,
+		"PostToolUse":        []any{notify},
+		"PostToolUseFailure": []any{notify},
+		"PermissionRequest":  []any{map[string]any{"matcher": "*", "hooks": []any{permission}}},
+		"Elicitation":        []any{blocking("*")},
+		"Notification":       []any{notify},
+		"Stop":               []any{notify},
+		"UserPromptSubmit":   []any{notify},
+		"SessionStart":       []any{notify},
 	}}
+	if goos == "windows" {
+		settings["env"] = map[string]any{claudePowerShellToolEnv: "1"}
+		settings["defaultShell"] = "powershell"
+	}
+	return settings
+}
+
+func claudeNodeHook(goos, bin, dir, command string, timeout int) map[string]any {
+	h := map[string]any{"type": "command", "command": command, "timeout": timeout}
+	if goos == "windows" {
+		// Native hook argv keeps Git Bash from consuming the quotes around Windows paths.
+		args := []string{"hook"}
+		if dir != "" {
+			args = append(args, nodeclient.HomeFlag, dir)
+		}
+		h["command"], h["args"] = bin, args
+	}
+	return h
 }
 
 // displayHooks is the MessageDisplay hook of the Agents Persona starts, the live replies plugin's (hooksplugin.go,
@@ -120,7 +123,7 @@ func displayHooks(bin, dir string) []any {
 // the historical compat.MCPServer alias (an old hub, an unknown hub, or a connection whose hub capabilities have not arrived
 // yet); false registers only "persona" after the hub announced persona_contracts_v1. Callers pass the same
 // connection snapshot Node.hubSupportsPersonaContracts uses for the Agent --allowedTools list, so the registered
-// namespaces and the permission list never diverge (MCP tool folding, ST3a; issue #23568).
+// namespaces and the permission list never diverge (MCP tool folding; issue #23568).
 func generatedFiles(bin, dir string, legacy bool) ([]generatedFile, error) {
 	var out []generatedFile
 	for _, kind := range []string{"claude", "assistant"} {
@@ -160,7 +163,7 @@ func generatedFiles(bin, dir string, legacy bool) ([]generatedFile, error) {
 // namespace set follows the negotiated snapshot: a capable hub gets the single canonical persona registration;
 // the legacy policy keeps the same built-in handler under both persona and compat.MCPServer so old hubs and automatic
 // resumes stay compatible, and the alias entry's env carries PERSONA_MCP_ALIAS=1 so that process advertises only the
-// two fold meta-tools instead of duplicating the catalog (ST3c, #23568). The file path is unchanged by the policy.
+// two fold meta-tools instead of duplicating the catalog (#23568). The file path is unchanged by the policy.
 func agentMCPGeneratedFile(bin, dir string, legacy bool) (generatedFile, error) {
 	server := map[string]any{"command": bin, "args": []string{"mcp"}}
 	if dir != "" {

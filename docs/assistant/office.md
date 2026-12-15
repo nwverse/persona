@@ -8,13 +8,13 @@ The assistant and Agents started by Persona use it through the skill `persona-of
 
 The hub machine that runs the assistant does not necessarily have Node, pip / venv or LibreOffice (observed: Ubuntu lacks `ensurepip`, and Claude Code is a native binary).
 Approaches that depend on python-docx / python-pptx (lxml, which needs compiling) or Node's docx / pptxgenjs do not run there, and the environments on the various computers are not complete either.
-Every machine has `personad`, so the generator lives in it (`server/internal/modules/office/office`, a module the node's composition root provides; `docs/architecture/core-and-modules.md` "The node's modules"). Go has no mature docx / pptx library with a suitable license, so we write minimal valid Office Open XML ourselves;
-Markdown is parsed with goldmark (MIT). We borrowed ideas from Anthropic's official docx / xlsx / pptx skills (self-check after writing, formulas in tables, consistent layout): only the ideas, no content was copied.
+The node's composition root registers the local command from `server/extensions/office`. The official skill builds its own executable from the same source.
+The generator writes Office Open XML directly and parses Markdown with goldmark (MIT). Anthropic's docx, pptx and xlsx skills inspired the self-check after writing, formulas in tables and consistent layout. No content was copied.
 
 ## skill (persona-office)
 
 Built-in skill `server/internal/assistantskills/builtin/persona-office`: SKILL.md says when to use it, how to write the source file, to look at `check` after generating, and to write the file's absolute path in the reply.
-The skill's own `office.sh` finds the local personad (first `PERSONA_BIN`, then `~/.persona/bin`, `~/.persona/bin`, `/opt/persona/bin`, finally PATH; if none, exit code 3).
+The skill's own `office.sh` finds the local Persona program (first `PERSONA_BIN`, then `~/.persona/bin/personad`, `~/.persona/bin/persona-node`, `/opt/persona/bin/personad`, then `personad`/`persona-node` on PATH; if none is executable, exit code 3).
 
 Who gets it (decided by the user 2026-11-04): **only the assistant and Agents started by Persona**. It is not written into the machine's user-level Claude / Codex skills directories, so sessions the user opens themselves are unaffected.
 
@@ -74,11 +74,13 @@ the Agents Persona starts on every computer; nothing else changes for the user.
   no skill of the user's takes `persona-office` (names are compared with case and Unicode form folded). The manager
   leaves such a skill out and logs it once; with the grant, the office package's skill replaces a user's skill of the
   name too.
-- **Going back**: switching the package off, switching its skill off or uninstalling it stops the grant, and the next
-  sync of the assistant's directory or the next round for the Agents puts the built-in back. A manager or node from
+- **Going back**. Switching the package off, switching its skill off or uninstalling it stops the grant. The next
+  sync restores the built-in script only where the binary provides the command. On `persona_without_office` and
+  `persona_core_only` nodes the skill disappears until an official program is available again. A manager or node from
   before the grant keeps the built-in: an older manager sends no `granted`, and an older node ignores it.
-- **During the cutover** `personad office` stays as it is, so the built-in skill keeps working wherever the grant has
-  not reached.
+- **During the cutover** the built-in CLI remains available to existing scripts on full builds. The official package
+  can supply `module.office` independently through the host's module list. While installed, its enabled state, skill
+  switch and module setting decide the flag. Uninstalling returns the flag to the built-in module where present.
 - **Not verified yet**: the Windows rule (`bin\office.exe`) has not been tried on a Windows machine. If Claude Code does
   not match it, the command shows the approval card as any other would.
 - **Open defaults** (the maintainer's to decide in #16265): existing hubs do not install the office package

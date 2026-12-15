@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"runtime"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func TestMCPCallerCwdFromProcessRecord(t *testing.T) {
@@ -38,6 +40,29 @@ func TestMCPCallerCwdFromProcessRecord(t *testing.T) {
 				t.Fatalf("cwd = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMCPCallRelayPreservesDiscoveryAttribution(t *testing.T) {
+	n, hub := runtimeNode(t)
+	ask := mcpRelay(t, n, hub)
+	for _, via := range []assistantwire.MCPCallVia{"", assistantwire.MCPCallViaFold, assistantwire.MCPCallViaDiscovered, "unknown"} {
+		req := mcpCall(true, "chat")
+		req["via"] = via
+		req["client_schema_hash"] = "example-digest"
+		req["client_schema_compact"] = true
+		req["client_schema_sota"] = true
+		got := ask(req)
+		if got["client_schema_hash"] != "example-digest" || got["client_schema_compact"] != true || got["client_schema_sota"] != true {
+			t.Fatalf("missing schema metadata: %v", got)
+		}
+		if via.Valid() {
+			if got["via"] != string(via) {
+				t.Fatalf("mcp.call lost %s attribution: %v", via, got)
+			}
+		} else if _, exists := got["via"]; exists {
+			t.Fatalf("unexpected attribution for %q: %v", via, got)
+		}
 	}
 }
 

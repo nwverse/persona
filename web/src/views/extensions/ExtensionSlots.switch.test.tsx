@@ -113,7 +113,7 @@ describe("ExtensionNavPage assistant-switch isolation", () => {
       if (path.endsWith("/-/web-bundles/custom")) {
         return json({ identity: { extension_id: "example-app", page_id: "custom" }, extension_name: "Fixture extension",
           page_title: "Custom subpage", activation_id: "current", digest: "a".repeat(64), page_revision: "first",
-          entry: "index.html", tier: "static", state: "unreviewed", files: [], action_contract: [] });
+          entry: "index.html", tier: "static", state: "reviewed_pending_owner", provenance: "unsigned", files: [], action_contract: [] });
       }
       if (path.endsWith("/-/ui/home")) {
         return json({ view: { sections: [{ items: [
@@ -165,11 +165,13 @@ describe("ExtensionNavPage assistant-switch isolation", () => {
     handler = (path) => path.endsWith("/-/web-bundles/detail")
       ? json({ identity: { extension_id: "example-app", page_id: "detail" }, extension_name: "Fixture extension",
         page_title: "Custom page", activation_id: "current", digest: "a".repeat(64), page_revision: "first",
-        entry: "index.html", tier: "static", state: "unreviewed", files: [], action_contract: [] })
+        entry: "index.html", tier: "static", state: "reviewed_pending_owner", provenance: "unsigned", files: [], action_contract: [] })
       : json({ view: { sections: [{ items: [{ type: "text", text: "Standard declarative view" }] }] } });
     await act(async () => root.render(<ExtensionNavPage extension="example-app" ui="detail" onToggleSidebar={() => {}} />));
     await flush();
     expect(host.querySelector("[data-extension-web-risk-card]")).toBeTruthy();
+    expect(host.querySelector("[data-extension-page-container]")!.className).toContain("max-w-[880px]");
+    expect(host.querySelector("[data-extension-page-container]")!.getAttribute("data-extension-page-layout")).toBe("reading");
     expect(calls.map((c) => c.path)).not.toContain("/api/v1/extensions/example-app/-/ui/detail");
     act(() => (host.querySelector('[data-testid="ext-web-fallback-btn"]') as HTMLButtonElement).click());
     expect(location.pathname).toBe("/extension/example-app/standard");

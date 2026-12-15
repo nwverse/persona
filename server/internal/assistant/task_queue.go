@@ -3,13 +3,18 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/todo/queuedplans"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -139,7 +144,8 @@ func admissionQueueEntry(now time.Time, reason, key string, retry bool, before *
 
 func admissionResourceRefusal(key string) bool {
 	switch key {
-	case "assistant-tasks.admission_memory", "assistant-tasks.admission_swap", "assistant-tasks.admission_swap_memory", "assistant-tasks.admission_load":
+	case "assistant-tasks.admission_memory", "assistant-tasks.admission_swap", "assistant-tasks.admission_swap_memory", "assistant-tasks.admission_load",
+		admissionline.FreeDiskKey, admissionline.FreeDiskUnknownKey:
 		return true
 	}
 	return false
@@ -158,6 +164,46 @@ func (s *Service) noticeAdmissionWait(ctx context.Context, planID string, t Plan
 		Key: admissionWaitKey(planID, &q), At: at,
 		Detail: i18n.T(s.lang(ctx), "assistant-tasks.admission_queue_supervision", i18n.Args{"reason": q.Reason}),
 	})
+}
+
+// noticeLongPrerequisiteQueue alerts once for an after/request-prerequisite episode queued for over fifteen minutes.
+func (s *Service) noticeLongPrerequisiteQueue(ctx context.Context, p *TaskPlan, t PlanTask, now time.Time) {
+	if t.Queue == nil || len(t.Queue.Blockers) == 0 || !dispatchguard.QueueReminderDue(t.Queue.QueuedAt, now) {
+		return
+	}
+	todo, ok := s.todoNow(t.TodoID)
+	if !ok || todo.DoneAt != nil || todo.Cancelled() || todo.Supervision == nil {
+		return
+	}
+	reason, labels := s.queuedPlanDetails(t)
+	detail := dispatchguard.QueuedReceipt(t.Title, reason, labels)
+	key := "prerequisite-wait:" + p.ID + "@" + t.Queue.QueuedAt.UTC().Format(time.RFC3339Nano)
+	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigAdmissionWait, Key: key, At: now, Detail: detail})
+}
+
+func (s *Service) queuedPlanDetails(t PlanTask) (reason string, labels []string) {
+	if t.Queue == nil {
+		return "", nil
+	}
+	labels = make([]string, 0, len(t.Queue.Blockers))
+	for _, id := range t.Queue.Blockers {
+		title := ""
+		if dep, ok := s.todoNow(id); ok {
+			title = dep.Title
+		}
+		labels = append(labels, dispatchguard.BlockerLabel(id, title))
+	}
+	return t.Queue.Reason, labels
+}
+
+// prerequisiteQueueSignalHolds verifies that the exact queue episode and blockers remain before delivery.
+func (s *Service) prerequisiteQueueSignalHolds(ctx context.Context, t Todo, g superviseSignal) bool {
+	p, i, err := s.currentPlanAssignment(ctx, t)
+	if err != nil || p.State != planStarted || i < 0 || i >= len(p.Tasks) {
+		return false
+	}
+	q := p.Tasks[i].Queue
+	return q != nil && len(q.Blockers) > 0 && g.Key == "prerequisite-wait:"+p.ID+"@"+q.QueuedAt.UTC().Format(time.RFC3339Nano)
 }
 
 func (s *Service) admissionWaitSignalHolds(ctx context.Context, t Todo, g superviseSignal) (holds bool, err error) {
@@ -307,68 +353,81 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 		return
 	}
 	now := time.Now().UTC()
+	boostOn := prioritizeOwnerRequestsOf(s.settings(cctx))
+	type queuedEntry struct {
+		plan *TaskPlan
+		idx  int
+		pt   PlanTask
+		todo Todo
+	}
+	var entries []queuedEntry
 	for _, p := range s.queueCandidatePlans(cctx) {
 		if p.State != planStarted {
 			continue
 		}
 		for i := range p.Tasks {
-			pt := p.Tasks[i]
-			q := pt.Queue
-			if q == nil {
-				continue
+			if p.Tasks[i].Queue != nil {
+				td, _ := s.todoNow(p.Tasks[i].TodoID)
+				entries = append(entries, queuedEntry{plan: p, idx: i, pt: p.Tasks[i], todo: td})
 			}
-			if pt.reconnectQueued() {
-				s.sweepReconnectStart(cctx, p, i, pt, now)
-				continue
-			}
-			if q.Key == workspaceQueueKey || q.Key == pendingPlacementQueueKey {
-				continue
-			}
-			if q.Gateway != nil {
-				s.retryGatewayWait(cctx, p, i, pt, now)
-				continue
-			}
-			if q.Claimed {
-				continue
-			}
-			// A task parked on a gate line may start before NextAt once that exact line passes: the sweep is the only
-			// timer, so an early retry still happens at most once per sweep, retryQueuedStart claims the entry while
-			// the attempt is in flight, and the retry goes back through the same atomic gate, preserving ordinary
-			// refusal, attempt and no-double-start semantics.
-			if q.NextAt.After(now) && !s.admissionLineClear(cctx, pt, q) {
-				continue
-			}
-			todo, ok := s.todoNow(pt.TodoID)
-			if !ok || todo.DoneAt != nil || todo.Cancelled() || pt.RequestGate != "" && todo.ReopenedAt != nil && todo.ReopenedAt.After(q.QueuedAt) {
-				if err := s.patchPlanTask(cctx, p.ID, i, func(t *PlanTask) { t.Queue = nil }); err != nil {
-					s.logf("task %s: admission queue: clear ended task: %v", pt.TodoID, err)
-				}
-				continue
-			}
-			// A busy runtime's wait has its own budget whatever holds the task, a request gate included: the gate's
-			// branch below retries without ever reaching the bounds check.
-			if s.runtimeBusyExpired(cctx, q, now) {
-				s.failQueuedStart(cctx, p, i, pt, q)
-				continue
-			}
-			readiness, err := s.taskTodoReadiness(cctx, todo, pt)
-			if err != nil {
-				s.logf("task %s: admission queue: read prerequisites: %v", pt.TodoID, err)
-				continue
-			}
-			if pt.RequestGate != "" {
-				s.startPlanTaskAsync(p.ID, p.Conversation, i, pt, q.Retry, nil)
-				continue
-			}
-			if !readiness.ready() {
-				continue
-			}
-			if queueExpired(q, now) {
-				s.failQueuedStart(cctx, p, i, pt, q)
-				continue
-			}
-			s.retryQueuedStart(cctx, p, i, pt)
 		}
+	}
+	if boostOn && len(entries) > 1 {
+		slices.SortStableFunc(entries, func(a, b queuedEntry) int {
+			return autonomy.CompareAdmissionQueueEntry(true,
+				a.todo.OwnerRequested, a.todo.OwnerPriorityOverride, a.todo.Priority, a.pt.Queue.QueuedAt, a.plan.CreatedAt, a.plan.ID, a.idx, a.pt.TodoID,
+				b.todo.OwnerRequested, b.todo.OwnerPriorityOverride, b.todo.Priority, b.pt.Queue.QueuedAt, b.plan.CreatedAt, b.plan.ID, b.idx, b.pt.TodoID)
+		})
+	}
+	for _, e := range entries {
+		p, i, pt := e.plan, e.idx, e.pt
+		q := pt.Queue
+		s.noticeLongPrerequisiteQueue(cctx, p, pt, now)
+		if pt.reconnectQueued() {
+			s.sweepReconnectStart(cctx, p, i, pt, now)
+			continue
+		}
+		if q.Key == workspaceQueueKey || q.Key == pendingPlacementQueueKey {
+			continue
+		}
+		if q.Gateway != nil {
+			s.retryGatewayWait(cctx, p, i, pt, now)
+			continue
+		}
+		if q.Claimed {
+			continue
+		}
+		if q.NextAt.After(now) && !s.admissionLineClear(cctx, now, pt, q) {
+			continue
+		}
+		todo, ok := s.todoNow(pt.TodoID)
+		if !ok || todo.DoneAt != nil || todo.Cancelled() || pt.RequestGate != "" && todo.ReopenedAt != nil && todo.ReopenedAt.After(q.QueuedAt) {
+			if err := s.patchPlanTask(cctx, p.ID, i, func(t *PlanTask) { t.Queue = nil }); err != nil {
+				s.logf("task %s: admission queue: clear ended task: %v", pt.TodoID, err)
+			}
+			continue
+		}
+		if s.runtimeBusyExpired(cctx, q, now) {
+			s.failQueuedStart(cctx, p, i, pt, q)
+			continue
+		}
+		readiness, err := s.taskTodoReadiness(cctx, todo, pt)
+		if err != nil {
+			s.logf("task %s: admission queue: read prerequisites: %v", pt.TodoID, err)
+			continue
+		}
+		if pt.RequestGate != "" {
+			s.startPlanTaskAsync(p.ID, p.Conversation, i, pt, q.Retry, nil)
+			continue
+		}
+		if !readiness.ready() {
+			continue
+		}
+		if queueExpired(q, now) {
+			s.failQueuedStart(cctx, p, i, pt, q)
+			continue
+		}
+		s.retryQueuedStart(cctx, p, i, pt)
 	}
 	s.sweepWorkspaceQueues(cctx)
 }
@@ -382,7 +441,7 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 // still over its line while another computer is free keeps waiting for NextAt rather than probing reroute targets
 // here, so this read-only check makes no node RPCs and cannot misfire. The check is advisory only; the retry still
 // goes through the atomic gate, so a stale "clear" answer cannot admit a start the gate would refuse.
-func (s *Service) admissionLineClear(ctx context.Context, pt PlanTask, q *TaskQueue) bool {
+func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt PlanTask, q *TaskQueue) bool {
 	// Resolve limits the same way placeStart does for this start (settings, tier/default launcher, pool),
 	// so the line checked here matches the line the retry's gate enforces.
 	cfg := s.admissionSettings(ctx)
@@ -406,7 +465,7 @@ func (s *Service) admissionLineClear(ctx context.Context, pt PlanTask, q *TaskQu
 		}
 		launcher = s.models().StartLauncher(ctx, launcher)
 		lim := s.withPoolLimit(ctx,
-			s.limitsFor(ctx, pt.Machine, direction, pt.Project, cfg).withLauncher(cfg, launcher),
+			s.limitsForAt(ctx, now, pt.Machine, direction, pt.Project, cfg).withLauncher(cfg, launcher),
 			pt.Pool, launcher)
 		return s.groupViolation(lim) == nil
 	case admissionRuntimePoolFullKey:
@@ -417,13 +476,13 @@ func (s *Service) admissionLineClear(ctx context.Context, pt PlanTask, q *TaskQu
 		if err != nil {
 			return false
 		}
-		lim := s.limitsFor(ctx, pt.Machine, direction, pt.Project, cfg).withLauncher(cfg, s.models().StartLauncher(ctx, launcher))
+		lim := s.limitsForAt(ctx, now, pt.Machine, direction, pt.Project, cfg).withLauncher(cfg, s.models().StartLauncher(ctx, launcher))
 		return s.machineViolation(ctx, pt.Machine, lim) == nil
 	case "assistant-tasks.admission_direction_full":
 		if gateOff || direction == "" {
 			return true
 		}
-		lim := s.limitsFor(ctx, pt.Machine, direction, pt.Project, cfg)
+		lim := s.limitsForAt(ctx, now, pt.Machine, direction, pt.Project, cfg)
 		return directionLineClear(s.directionInFlight(ctx, direction), lim.directionCap)
 	// Every reason machineViolationWith can produce, machine facts, swap and process lines included.
 	case "assistant-tasks.admission_procs",
@@ -431,6 +490,7 @@ func (s *Service) admissionLineClear(ctx context.Context, pt PlanTask, q *TaskQu
 		"assistant-tasks.admission_memory",
 		"assistant-tasks.admission_swap",
 		"assistant-tasks.admission_swap_memory",
+		admissionline.FreeDiskKey, admissionline.FreeDiskUnknownKey,
 		"assistant-tasks.admission_stale",
 		"assistant-tasks.admission_no_metrics",
 		"assistant-tasks.admission_no_cores",
@@ -438,7 +498,7 @@ func (s *Service) admissionLineClear(ctx context.Context, pt PlanTask, q *TaskQu
 		if gateOff {
 			return true
 		}
-		lim := s.limitsFor(ctx, pt.Machine, direction, pt.Project, cfg)
+		lim := s.limitsForAt(ctx, now, pt.Machine, direction, pt.Project, cfg)
 		return s.machineViolation(ctx, pt.Machine, lim) == nil
 	}
 	return false
@@ -662,4 +722,22 @@ func (s *Service) queuedTodoTasks(ctx context.Context) (map[string]*PlanTask, er
 		}
 	}
 	return tasks, nil
+}
+
+// queuedTodoTasksForIDs batch-reads bounded queue assignments. As in the single-id path, more than one matching plan
+// makes a to-do ambiguous (nil); repeated queue tasks in one plan keep the first in plan order.
+func (s *Service) queuedTodoTasksForIDs(ctx context.Context, ids []string) (map[string]*PlanTask, error) {
+	st, ok := s.store().(interface {
+		TaskPlansQueuedForTodos(context.Context, []string) ([]db.TaskPlanRow, error)
+	})
+	if !ok || len(ids) == 0 {
+		return map[string]*PlanTask{}, nil
+	}
+	rows, err := st.TaskPlansQueuedForTodos(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return queuedplans.Unique(rows, ids,
+		func(row db.TaskPlanRow) json.RawMessage { return row.Tasks },
+		func(row db.TaskPlanRow) []PlanTask { return planFromRow(row).Tasks }), nil
 }

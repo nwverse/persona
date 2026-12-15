@@ -245,9 +245,7 @@ func TestFixedTaskExplicitRetryRechecksTheOriginalTerminal(t *testing.T) {
 	}
 	// A login-shell check cannot establish that the terminal shell was fixed.
 	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Ok: true, Source: models.HealthSourceCheck})
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	if _, err := s.retryTask(ctx, onlyTodo(s).ID); err != nil {
 		t.Fatal(err)
 	}
@@ -299,6 +297,63 @@ func TestTaskPlanReportsQueuedDispatchBeforeAnAgentExists(t *testing.T) {
 	}
 	if !strings.Contains(res, "Queued 1 task(s)") || strings.Contains(res, "Started 1 task(s)") || !strings.Contains(res, "not confirmation") {
 		t.Fatalf("dispatch was reported as an actual start: %s", res)
+	}
+}
+
+func TestTaskPlanDefaultRolePicksAvailableCandidate(t *testing.T) {
+	s, f, st := newProfileTaskService(t)
+	ctx := t.Context()
+	f.mu.Lock()
+	f.launcherList = []proto.Launcher{
+		{Name: "claude", Agent: "claude", Source: "zshrc"},
+		{Name: "codex", Agent: "codex", Source: "zshrc"},
+	}
+	f.mu.Unlock()
+	profile := models.ModelProfile{ID: "economy", Name: "Economy", DefaultRole: "review", Tiers: map[string]models.ModelTier{
+		"dev": {Launcher: "claude", Model: "development-model"},
+		"review": {Launcher: "missing", DisplayName: "Review", CandidatePolicy: models.CandidatePolicyOrdered,
+			Candidates: []models.TierCandidate{{Launcher: "missing"}, {Launcher: "codex", Model: "review-model"}}},
+	}}
+	if err := st.PutSetting(ctx, models.ModelProfilesKey, models.ModelProfiles{Profiles: []models.ModelProfile{profile}}); err != nil {
+		t.Fatal(err)
+	}
+	setCollaborationRoles(t, s, true)
+	input := profilePlanTask()
+	input.Tier = ""
+	plan := dispatchProfilePlan(t, s, st, input)
+	if task := plan.Tasks[0]; task.Tier != "" || task.Resolved == nil || task.Resolved.Preset != "review" ||
+		task.Resolved.RequestedPreset != "review" || task.Resolved.PresetDisplayName != "Review" ||
+		task.Resolved.LegacyLauncher != "codex" || task.Resolved.Agent != "codex" {
+		t.Fatalf("unexpected task plan preview: %+v, launch %+v", task, task.Resolved)
+	}
+	if w := request(s, "POST", "/api/v1/task-plans/"+plan.ID+"/start", ""); w.Code != 200 {
+		t.Fatalf("start plan: %d %s", w.Code, w.Body)
+	}
+	var actual PlanTask
+	waitFor(t, "dispatch persisted", func() bool {
+		stored, err := s.loadPlan(ctx, plan.ID)
+		if err != nil || stored.Tasks[0].Dispatch == nil {
+			return false
+		}
+		actual = stored.Tasks[0]
+		return true
+	})
+	if d := actual.Dispatch; d.Tier != "review" || d.Candidate != 1 || d.Launcher != "codex" || actual.Tier != "" {
+		t.Fatalf("task did not dispatch on the resolved role without storing it as caller intent: %+v", actual)
+	}
+	if starts := f.started(); len(starts) != 1 || starts[0]["launcher"] != "codex" || starts[0]["model"] != "review-model" {
+		t.Fatalf("unexpected node start: %+v", starts)
+	}
+
+	role := profile.Tiers["review"]
+	role.Candidates = nil
+	profile.Tiers["review"] = role
+	if err := st.PutSetting(ctx, models.ModelProfilesKey, models.ModelProfiles{Profiles: []models.ModelProfile{profile}}); err != nil {
+		t.Fatal(err)
+	}
+	input.Title, input.Prompt, input.Cwd = "Review another project", "Review the changes in the second project", "/code/other"
+	if res := profileMCPCall(t, s, "main", "task_plan", map[string]any{"tasks": []PlanTask{input}}, true, false); !res.IsError || !strings.Contains(resultText(res), "missing") {
+		t.Fatalf("task_plan accepted an unavailable sole candidate: %+v", res)
 	}
 }
 

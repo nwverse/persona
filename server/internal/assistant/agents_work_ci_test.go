@@ -388,22 +388,22 @@ func TestCIWatchPullRequestReferences(t *testing.T) {
 
 // ciSwapHub can move the session exactly while the manager is outside its lock.
 type ciSwapHub struct {
-	*fakeHub
+	Hub      Hub
 	onHello  func()
 	onDevice func(DeviceCall)
 }
 
-func (h *ciSwapHub) Hello(ctx context.Context) (Hello, error) {
+func (h *ciSwapHub) hello(ctx context.Context) (Hello, error) {
 	if h.onHello != nil {
 		h.onHello()
 	}
-	return h.fakeHub.Hello(ctx)
+	return h.Hub.Hello(ctx)
 }
-func (h *ciSwapHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *ciSwapHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if h.onDevice != nil {
 		h.onDevice(p)
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 func TestCIWatchOldResultCannotWakeNewTurn(t *testing.T) {
@@ -415,7 +415,7 @@ func TestCIWatchOldResultCannotWakeNewTurn(t *testing.T) {
 	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: &proto.WorkCI{Number: 12, Repo: "example/repo", Observed: "old", ObservedAt: turnEnd}}}
 	s.putWork(ctx, e)
 	armed, hellos, swapped := false, 0, false
-	h := &ciSwapHub{fakeHub: f}
+	h := &ciSwapHub{Hub: f}
 	h.onHello = func() {
 		if !armed || swapped {
 			return
@@ -440,7 +440,7 @@ func TestCIWatchOldResultCannotWakeNewTurn(t *testing.T) {
 		f.sessions["box"] = []proto.Session{c}
 		f.mu.Unlock()
 	}
-	setHub(s, h)
+	setHub(s, &hubOver{Hub: h.Hub, hello: h.hello, deviceCall: h.deviceCall})
 	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 		armed = true
 		return githubwire.PRCheckSnapshot{Count: 1, Fingerprint: "old", Failures: []string{"old failure"}}, time.Time{}, true, nil
@@ -475,7 +475,7 @@ func TestCIWatchGuardCannotOverwriteNewTurn(t *testing.T) {
 				swapOn = DeviceDevicesList
 			}
 			swapped := false
-			h := &ciSwapHub{fakeHub: f}
+			h := &ciSwapHub{Hub: f}
 			h.onDevice = func(p DeviceCall) {
 				if swapped || p.Method != swapOn {
 					return
@@ -495,7 +495,7 @@ func TestCIWatchGuardCannotOverwriteNewTurn(t *testing.T) {
 				}
 				s.work.mu.Unlock()
 			}
-			setHub(s, h)
+			setHub(s, &hubOver{Hub: h.Hub, hello: h.hello, deviceCall: h.deviceCall})
 			s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, at)
 			got := entryOf(t, s, "ci")
 			if !swapped || got.Work.CI == nil || got.Work.CI.Number != 13 || !got.TurnAt.Equal(turnEnd.Add(time.Minute)) {
@@ -672,7 +672,7 @@ func TestCIWatchTriageDoesNotReviveAfterTurnStarts(t *testing.T) {
 	f.sessions["box"] = []proto.Session{c}
 	f.triage = `{"phase":"blocked","on":"external","line":"CI","wait":{"what":"PR #12 CI","check_minutes":10}}`
 	calls := 0
-	h := &ciSwapHub{fakeHub: f}
+	h := &ciSwapHub{Hub: f}
 	h.onDevice = func(p DeviceCall) {
 		if p.Method == DeviceSessionItems {
 			calls++
@@ -681,7 +681,7 @@ func TestCIWatchTriageDoesNotReviveAfterTurnStarts(t *testing.T) {
 			}
 		}
 	}
-	setHub(s, h)
+	setHub(s, &hubOver{Hub: h.Hub, hello: h.hello, deviceCall: h.deviceCall})
 	triage(t, s, "ci")
 	if calls < 2 {
 		t.Fatalf("only %d transcript reads", calls)
@@ -834,7 +834,7 @@ func TestCIWatchRetiredWhileTranscriptReadIsBlocked(t *testing.T) {
 			}
 			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			calls := 0
-			h := &ciSwapHub{fakeHub: f}
+			h := &ciSwapHub{Hub: f}
 			h.onDevice = func(p DeviceCall) {
 				if p.Method == DeviceSessionItems {
 					calls++
@@ -847,7 +847,7 @@ func TestCIWatchRetiredWhileTranscriptReadIsBlocked(t *testing.T) {
 					}
 				}
 			}
-			setHub(s, h)
+			setHub(s, &hubOver{Hub: h.Hub, hello: h.hello, deviceCall: h.deviceCall})
 			go func() { defer close(done); s.triageTurn(ctx, s.newWorkView(ctx), "box", c) }()
 			select {
 			case <-entered:
@@ -1455,7 +1455,7 @@ func TestNonCIWaitStillRejectsActivityDuringTriage(t *testing.T) {
 	f.sessions["box"] = []proto.Session{c}
 	f.triage = `{"phase":"blocked","on":"external","line":"Waiting for feedback","wait":{"what":"customer feedback","check_minutes":10}}`
 	gets := 0
-	h := &ciSwapHub{fakeHub: f}
+	h := &ciSwapHub{Hub: f}
 	h.onDevice = func(p DeviceCall) {
 		if p.Method == DeviceSessionGet {
 			gets++
@@ -1464,7 +1464,7 @@ func TestNonCIWaitStillRejectsActivityDuringTriage(t *testing.T) {
 			}
 		}
 	}
-	setHub(s, h)
+	setHub(s, &hubOver{Hub: h.Hub, hello: h.hello, deviceCall: h.deviceCall})
 	triage(t, s, "ci")
 	if gets != 2 {
 		t.Fatalf("session reads %d", gets)

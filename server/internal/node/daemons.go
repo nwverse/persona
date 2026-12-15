@@ -43,6 +43,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -216,7 +217,7 @@ type daemonRun struct {
 
 // daemonsPath is the config beside the runtime socket: ~/.persona/daemons.json for the node's own socket.
 func (rh *RuntimeHost) daemonsPath() string {
-	return filepath.Join(filepath.Dir(rh.path), "daemons.json")
+	return filepath.Join(rh.dataDir, "daemons.json")
 }
 
 // reservedID: id belongs to a daemon in the config (a runtime on the socket may not use it).
@@ -273,7 +274,7 @@ func (rh *RuntimeHost) syncDaemons(ctx context.Context) {
 		if want == nil {
 			want = map[string]daemonConfig{}
 		}
-		if st, err := os.Stat(path); err == nil && st.Mode().Perm()&0o077 != 0 {
+		if st, err := os.Stat(path); err == nil && osproc.PosixFileMode && st.Mode().Perm()&0o077 != 0 {
 			for _, c := range want {
 				if c.Token != "" {
 					rh.logger.Printf("daemons: %s holds a token and others can read it; chmod 600 it", path)
@@ -580,7 +581,7 @@ func (l *daemonLink) fromDaemon(ctx context.Context, method string, params json.
 		if f, ok := res["features"].([]any); ok {
 			kept := []any{}
 			for _, x := range f {
-				if !slices.Contains([]any{"resume_argv", runtimeHandover, "transcript", "launchers", "modes", "resume", "codex_thread", "unlisted_transcripts", "workspaces"}, x) {
+				if !slices.Contains([]any{"resume_argv", runtimeHandover, "transcript", "launchers", "modes", "resume", "codex_thread", "agy_conversation", "unlisted_transcripts", "workspaces"}, x) {
 					kept = append(kept, x)
 				}
 			}
@@ -702,7 +703,7 @@ func (l *daemonLink) row(s map[string]json.RawMessage) (map[string]json.RawMessa
 	}
 	s["session_id"] = rawJSON(outer)
 	// No terminal of this machine's, and no name but the config's (the node labels its sessions).
-	for _, k := range []string{"pane_id", "resume_argv", "transcript", "codex_thread", "tab_id", "workspace_id", "agent_label"} {
+	for _, k := range []string{"pane_id", "resume_argv", "transcript", "codex_thread", "agy_conversation", "tab_id", "workspace_id", "agent_label"} {
 		delete(s, k)
 	}
 	var space string

@@ -27,16 +27,17 @@ The Inbox belongs to the **manager** (assistant process `personad assistant`; `d
 per-source rules and fallback tiers, `triage` status, event grouping, muting, done state, bulk actions), the AI twin (judgment, starting its chat, drafts, message cards), item translation,
 and generic App translation (`docs/apple/ios.md`, "Translation"), plus every endpoint under `/api/v1/inbox…`, `/api/v1/translate`, and `/api/v1/translate/mail`
 (hub forwards unchanged through `assistantwire.InboxRoutes`, with the same fields as before). Code: `server/internal/assistant/inbox*.go`.
-Table `inbox_items` and setting `inbox_mutes` are unchanged; no data migration, and only the manager reads / writes them. All models (triage, judgment, drafting, translation) are called by the manager
-through hub's model configuration (`app.call models.*`, centralized on the manager side in `assistant/inbox_hub.go`). Every call has a deadline (`timeout_ms`);
-when the manager stops waiting, hub stops too, leaving no queued request. Inbox and translation no longer call models inside hub.
+Table `inbox_items` and setting `inbox_mutes` are unchanged; no data migration, and only the manager reads / writes them. All models (triage, judgment, drafting, translation) are the manager's own
+(its model configuration, `docs/assistant/model-config.md` "Who owns models"), reached through `assistant/inbox_hub.go` (`inboxModelJSON`, `inboxModelComplete`); every call has a deadline.
+Inbox and translation no longer call models inside hub.
 
 **Sources also belong to the manager** (2026-11-05, moved with connectors; `server/internal/extmgr/inbox.go`, `docs/extensions/extensions.md`, "Who owns what"). Source-related mentions of "hub" below now live in the manager, in the same process as the Inbox, without bus handoff. Connectors and plugins collect through `inbox.collect` on a schedule
 (every 2 minutes, connector `changed`, Lark events, mail every 3 minutes) and deliver raw collected data to the manager (bus call `inbox.collected`, once per round: each source's items and capabilities,
 each mail account's latest page, reading at most 4 accounts concurrently and delivering in account order. Failed connector reads still appear in the round with empty `things` and a short `read_error` code (see "Triage status" below); the manager retains their existing items. A mail account that fails to read is left out of `mail.accounts` as before and named in `mail.failed: [{id, email, read_error}]` instead (#1849), so the manager keeps its mail and says it is behind. Each round carries the hub run's `epoch` and round `seq`; delayed rounds older than one already used are discarded). Source operations requested by the manager use
 `app.call inbox.*` through hub: read a mail's full body (translation needs text preserving paragraphs and links), send replies (mail, connectors, or the Lark plugin),
 `settle`, event grouping's `group.tool` / `group.fallback` / `group.append`, read hub triage rules, AI twin configuration, and plugin-provided connectors
-(`inbox.config`), and current translation model (`inbox.translate_fingerprint`). On item changes, the manager emits `inbox.changed`; outside the bus read loop, hub
+(`inbox.config`). The translation model fingerprint is resolved locally by the manager from its model configuration
+(`inboxtranslate.Component.Fingerprint` → `Models().ModelFingerprint`), not as a hub source operation. On item changes, the manager emits `inbox.changed`; outside the bus read loop, hub
 sends plugins the `inbox.changed` event and Apps `{"type":"inbox"}` (one slow plugin reader does not block others). Hub asks the manager for items needed by plugin detail slot `inbox_item`,
 items when deleting a source's data, and GitHub Settings' muted repositories (`inbox.item`, `inbox.forget`, `inbox.repo_mutes`). The Inbox Sources
 pages (#5278, `docs/extensions/subscriptions.md` "Pages") list and remove a source's mutes (`inbox.mutes`, `inbox.unmute`) and have the triage model try a
@@ -292,7 +293,9 @@ Handled by the Lark plugin (formerly hub `inbox_docs.go`). Mentions / comments t
 (Lark gateway `GET /documents/notifications`). Each document has one card with only its latest activity (`summary`, such as "A colleague mentioned you"), `atMe`, `url`, `type`
 (drive object types: 3 sheet, 8 base, 22 docx, 2 legacy document, 16 wiki). Read once per Lark collection.
 
-- Included: `atMe` or kind mention / comment / reply, within 7 days, not muted. Shares and likes do not count. `kind = "doc"`, fallback Needs you, included in the Mentions filter.
+- Included: `atMe` or kind mention / comment / reply, within 7 days, not muted. Shares and likes do not count. `kind = "doc"`,
+  fallback Needs you only when the notice is `mention` (comment / reply / share fall back to FYI: a comment thread or a
+  share may never be about the user), included in the Mentions filter.
 - Cards do not identify the row mentioning me, so hub reads the document to find it (wiki links first use `documents/header` to resolve the underlying sheet / base / docx):
   - **Sheets**: on each tab (at most 6), the first nonempty row is the header. A row containing "@<my name>" in any cell is a mentioning row.
     Columns with state-like headers (状态 / 进度 / 进展 / 阶段—status / progress / progress / stage—or status / stage, etc.) are **status columns**. Allowed values come from the cell's dropdown (data validation), or existing column values if no dropdown exists.
@@ -361,13 +364,17 @@ a summary up to 40 characters, and a short reason:
   else or a bot / on-call assistant / agent, group discussions that neither @ nor name the owner, automated alerts, monitoring
   and capacity reports, on-call and ticket notices (unless one assigns the owner to act now), @all notices, small talk, threads
   already answered or closed (or answered by the owner), and Persona's own Lark bot pushes and cards ("要你批准", "在问你",
-  "请验收", "任务进展" and the like, which the app handles). When unsure, the question is whether someone waits on the owner or
-  the owner's own work slips (it used to be "choose action"). @me no longer makes something Needs you by itself.
+  "请验收", "任务进展" and the like, which the app handles). When unsure, Needs you requires naming specifically who is
+  waiting and for what; "maybe relevant" is FYI (it used to be "will someone wait or something slip" — too easy to answer
+  yes to anything). @me no longer makes something Needs you by itself.
   A real person's direct message stays Needs you by default, even without a question, unless it is plainly small talk.
   The tier criteria (`tiers.md`, shared by triage and grouping) spell out what the `（@了我）` / `（@所有人）` markers mean:
   a message marked with both counts as @-ing the owner; a Lark group message (the Feishu plugin's batches and the `larkcli`
-  connector's context) without them did not @ the owner, and a name @'d in the text is someone else. Other sources write
-  no markers, so their absence there says nothing and the kind and text decide (#9124). Grouping's input names the other side of a direct chat in
+  connector's context) without them did not @ the owner, and a name @'d in the text is someone else. Only this marker, or an
+  explicit line stating the owner themselves is the one named, counts as an @mention; other sources write no markers at all,
+  so their absence there defaults to FYI rather than assuming a personal mention (#9124). A reply that directly answers the
+  owner, quotes them or names them is addressed to them; merely continuing the same topic or thread the owner took part in
+  earlier is not, and defaults to FYI on its own. Grouping's input names the other side of a direct chat in
   the connector's kind words (`group_input.md`: a person, a bot or an app), so a bot's "在问你" isn't read as a person asking.
   The user's own rules are unchanged and still come last and win.
   For a `larkcli` human DM, the triage input also names the newest message's preview separately from the conversation.
@@ -385,7 +392,7 @@ a summary up to 40 characters, and a short reason:
   usual (an FYI one the owner already read elsewhere is then filed as read, like any FYI item). A model error leaves the item as it
   was (no rule tier replaces the model's) and it is tried once a run; a model that is held, missing or too slow gives the try
   back for a later pass.
-- If the model cannot triage (unconfigured, no quota / concurrency full, error, timeout), use fallback rules (private chat / mention of me → action; everyone-only mention without me → fyi, an announcement; group → fyi; direct mail → fyi; others → noise), with reason "Rule-based."
+- If the model cannot triage (unconfigured, no quota / concurrency full, error, timeout), use fallback rules (private chat → action; a Lark group mention → action only with an actual @me, else fyi — including an everyone-only mention; a document notice → action only when it is a mention of the owner, else fyi — a reply, a comment or a share may not even be about them; group → fyi; direct mail → fyi; others → noise), with reason "Rule-based."
   **A rule tier given because the model failed (an error such as a 404 for a removed model, or a timeout) is provisional**
   (#8298): the item keeps `triaged_at` behind and records `rule_of` (its `last` then; kept, not listed), and later
   passes ask the model again until it answers, then take its tier as for any triage. The retries are capped: up to 8 a
@@ -548,8 +555,11 @@ after handling, new activity opens another. A thing whose `at` is older than its
 A new item never takes the id of an existing one (`sha1(thread, last)`): that step already made an item, perhaps handled since. If the connector says an item ended (merged, closed, replied by me), automatically handle it (`done_by` = read / replied); read elsewhere and not Needs you means `read`.
 Triage, drafting, AI twin, done state, and retention use hub's generic logic.
 
-- **GitHub** (`server/internal/modules/github/inbox.go`): with no public hub endpoint for webhooks, poll `/notifications` (unread only), following `X-Poll-Interval` (usually 60 seconds),
-  with `If-Modified-Since`; 304 fetches no details. Every 10 minutes, fetch unconditionally (reading notifications on GitHub may not change Last-Modified). Fetch PR / issue, comments, and reviews only for changed threads, up to 30 per round.
+- **GitHub** (`server/extensions/github/inbox.go`) polls `/notifications` for unread threads at the interval in `X-Poll-Interval` (usually 60 seconds).
+  A 304 skips detail reads. Every 10 minutes the poll omits `If-Modified-Since` because reading notifications on GitHub may leave `Last-Modified` unchanged.
+  Each round fetches details for up to 30 changed threads. If a page fails, details remain unread or a cursor save fails, the next poll also omits the validator.
+  The poll saves message cursors together before publishing rows. Both the direct Inbox and the default subscription read those rows through `Collect`.
+  The subscription store commits its cursor, deduplication keys and items in one transaction.
   Read up to 5 pages of 50 (only the first page sends `If-Modified-Since`). A thing counts as read elsewhere when it is missing from two list reads in a row that would have had its notification: the whole list was read (it ended on a short page),
   or, with 250 or more unread or when a later page fails, its own newest notification is newer than the oldest notification read (the list comes newest first, so it would have been there).
   GitHub pages by offset, not from a snapshot: a notification read, or moved to the top by new activity, while the poll is between pages shifts the rest, so one still unread can be on no page once. A thing missing once makes the next poll read the list in full (no `If-Modified-Since`) to settle it.
@@ -586,14 +596,14 @@ Triage, drafting, AI twin, done state, and retention use hub's generic logic.
     4 CI failures on default branch / my open PRs, 1 PR comment). Seven feature-branch CI items and one bot-PR review request became FYI.
 - Ended: merged / closed → read; latest thread entry is mine → replied; review request withdrawn (I am no longer a reviewer) → replied if I reviewed, otherwise read. Done state **does not write back** GitHub read state.
 - Context: title, state, author, requested reviewers, description (1500 characters), latest 8 comments / reviews oldest first (600 characters each). Prompt kind line: `prompts/inbox/kinds/github.md`.
-- **One account at a time (#7832)** (`server/internal/modules/github/account.go`): the things, the notifications cursor and the thread page's kept answers belong to the account they were read as. The connector asks GitHub whose a token is (`/user`) before it reads or answers anything as an account with it, and counts the accounts it has read as (the epoch). A login that differs from the last one, however it arrives (another sign-in source chosen, a token a computer hands over after GitHub refused the last, a device-code sign-in, a login that changed while the manager was down), retires the old account's state in the same step: its things leave `Collect`, the cursor and the caches start again, and the change wakes Watch, which reads the new account's inbox and says the inbox changed without waiting a poll. A `/user` answer to a credential since replaced is dropped, so answers arriving out of order never put the old account back. A poll, a thread page or a reply that began under the old account is refused before its next request and writes nothing back. The same login again (a refreshed token, the same account from another computer) keeps everything.
-  - **Kept across restarts**: the login, the epoch and whether the old account's items are still to be closed are kept with the connector's sign-in (the manager's sealed store for `github`), so a restart neither forgets the account nor takes the next login for the first. It is read again after the hub gives the connector back from an extension that held its id, and written back if that extension saved over it. A store that cannot be read stops nothing: the connector goes on with what it has in memory until it can, and a device sign-in writes over a secret that no longer opens.
+- **One account at a time (#7832)** (`server/extensions/github/account.go`): the things, the notifications cursor and the thread page's kept answers belong to the account they were read as. The connector asks GitHub whose a token is (`/user`) before it reads or answers anything as an account with it, and counts the accounts it has read as (the epoch). A login that differs from the last one, however it arrives (another sign-in source chosen, a token a computer hands over after GitHub refused the last, a device-code sign-in, a login that changed while the manager was down), retires the old account's state in the same step: its things leave `Collect`, the cursor and the caches start again, and the change wakes Watch, which reads the new account's inbox and says the inbox changed without waiting a poll. A `/user` answer to a credential since replaced is dropped, so answers arriving out of order never put the old account back. A poll, a thread page or a reply that began under the old account is refused before its next request and writes nothing back. The same login again (a refreshed token, the same account from another computer) keeps everything.
+  - **Kept across restarts**: the login, the epoch and whether the old account's items are still to be closed are kept with the connector's sign-in (the manager's sealed store for `github`), so a restart neither forgets the account nor takes the next login for the first. The next program loads this checkpoint before polling. A failed load does not authorize a default login. A failed cursor save leaves the previous checkpoint intact and the batch unpublished until retry.
   - **Replies** are checked before anything is sent. From the first change of account on, every move's `last` carries the epoch it was read under (`<time>#<epoch>`; a hub that has only ever read as one account keeps plain times, so nothing changes for it), and the hub hands a reply the `last` its item holds: a reply to a move of another epoch is refused, whether or not the connector still holds the thing. The thread alone is never enough, since both accounts may have it.
   - **Closing the old account's items**: after a change, once the account in use has tried to read its inbox, the next `Settle` answers "over" ("GitHub: the account changed") for every open item the connector holds no thing of, once. The hub's items come only from the things it was handed, and it asks in the round it takes them, so whatever has no thing here was read as the account before, including items answered through Persona, items older than things are kept, and items from before a restart. A thread both accounts have unread is held: its item stays and the new account's thing, a new move to the hub, takes it over. That the closing is done is saved before the hub is told, so a save that fails, a manager that stops or an answer that is lost leaves old items open (they cannot be answered) and never closes one of the account in use.
   - Limits, all from the hub starting an item only for a move later than the thread's closed one: going to another account and back leaves the first account's still-unread notifications out of the inbox until their threads move (their items were closed when the account changed); so does a shared thread whose item was closed before the new account's thing was read (past the 30 threads of the first poll, a detail read that failed, or a first poll that failed or ran with few requests left). Where the old account's move on a shared thread is later than the new account's notification, the old item stays open and cannot be answered. An item taken over keeps a reply suggested for it while it was the old account's until the new move replaces it. A renamed login counts as another account. The knowledge base's GitHub cursor is the hub's and is not reset. Items a hub collected under another account before this change carry no mark and are not told apart. Without a store that can be written the account is not kept, and a login that changes across a restart is not noticed.
 - **Send** = PR / issue comment (`POST /repos/{o}/{r}/issues/{n}/comments`); tapping Send is confirmation. `reply_to` says "Comment on … (visible to everyone with repository access)." CI failures cannot be replied to (Hand to AI only).
 - App (only iOS passes `?sources=all`; Mac, Watch, Android do not see this step):
-  - Row: the picture of the latest actor other than the user (a comment, a review or a line comment, else whoever opened the thread); when every move is the user's own, the repository owner's picture (the organisation's or the person's); a CI failure (GitHub Actions) also shows the repository owner's (#10931). Both GitHub connectors send it as their avatar media ref (`avatar:<login>:<version>`), which `Media` serves without the conversation page having been read (`server/internal/modules/github/inbox_avatar.go`); the initial shows while it loads or without one. GitHub badge, `label` (Review requested / Mentions / CI failed…), second line "repository#number · who: content."
+  - Row: the picture of the latest actor other than the user (a comment, a review or a line comment, else whoever opened the thread); when every move is the user's own, the repository owner's picture (the organisation's or the person's); a CI failure (GitHub Actions) also shows the repository owner's (#10931). The GitHub program sends it as an avatar media ref (`avatar:<login>:<version>`), which `Media` serves without the conversation page having been read (`server/extensions/github/inbox_avatar.go`); the initial shows while it loads or without one. GitHub badge, `label` (Review requested / Mentions / CI failed…), second line "repository#number · who: content."
   - GitHub filter appears only when items exist.
   - Generic `InboxConnectorDetailView`: title, thread, Open in GitHub (in-App web card), hub-read content. No PR page or diff page.
   - With no GitHub items, the UI is unchanged.
@@ -648,6 +658,7 @@ On owner Inbox reads, the manager supplies optional projections for clients that
 
 - `linked_tasks` contains the Core Task ID, title and phase. The manager picks the most specific open entity binding first, then a saved item link, a forwarding receipt, an Agent association or a to-do backlink. An open entity binding includes `binding_id` and `following: true`. A closed task can still appear through an item-level association.
 - `linked_personal_todos` contains the ID, title and completion of each personal to-do with a backlink to this row. Historical rows shared by both views keep their existing IDs.
+  While the Personal To-dos module is not loaded, Tasks lists every owner to-do (`docs/assistant/todos.md` "Core Task read API", #26743), so every linked to-do is in `linked_tasks`, once, and `linked_personal_todos` is empty: the owner opens them where the Tasks page lists them, never on a page that only offers to turn the module on.
 - `external_entities` lists bindable references from the most specific source entity outward. GitHub and GitLab pull requests and issues offer binding by default and `agent_if_live` delivery. Feishu threads and chats and email threads offer `supervisor_first` delivery with binding opt-in.
 
 The manager reads links in batches and attaches the projection at response time, before computing the Inbox delta. Task-only changes can therefore update a row on the next delta read.
@@ -671,8 +682,10 @@ Settings › Inbox Sources (#5278) shows the same mutes per source on each built
   their newest item's `sender`, #5306, by its `sender_id` when the recipe maps one, and its `chat`, #6165); Lark chat (`lark.feed_id`) and latest group speaker (`lark.sender_id`); lowercase mail sender address.
   Lark Docs and Moments items have none.
 - **GitHub muted repositories**: formerly GitHub connector setting `muted_repos`, now source `github`, tag `repo` mutes. On manager connection,
-  hub migrates old entries through `inbox.repo_mutes` and clears them from GitHub settings. Settings › Connectors › GitHub (and old Apps) still read / write `muted_repos`;
-  hub translates through the manager, so both entry points share the same data.
+  the manager moves old entries through `inbox.repo_mutes`. GitHub Settings reads the current Inbox list as `muted_repos`.
+  Web saves CI options without that field. To edit one repository it sends `{"repo_mute":{"repo":"owner/name","muted":true}}`
+  (or `false`) alone to `PUT /api/v1/connectors/github/settings`. Inbox adds that repository or removes its mute by ID.
+  For older clients, an explicit `options.muted_repos` list still replaces the repository mutes after the connector settings commit.
 
 ## Policies (2026-11-06, #5747)
 
@@ -880,7 +893,7 @@ With a processing conversation, a replied report records `self_replied` with `vi
 
 For an item already in `handling.state = agent`, the same reply record, `checks` / `due` reset and superseded-suggestion cleanup apply, and the twin-on wake still runs, but its handling state remains `agent` rather than changing to `waiting` or `looking`.
 
-Read-only on an item already `waiting` or `agent` only sets `Read`: it adds no chain entry, changes no handling state, and queues no note or wake. Otherwise, with a processing conversation, read-only sets `Read`, adds no chain entry, returns handling to `looking`, records the interrupted state in `Agent.Back`, and queues a waking `self_read` note; an already-read item at the same `last` is skipped. Without a processing conversation, a reply records the same `self_replied` step and archives the item with `done_by: "replied"`; read-only sets `Read` and archives FYI or folded items with `done_by: "read"`, while Needs you stays open. For an item with a processing conversation, turning the AI twin off does not undo these reply transitions: a replied report still leaves the item `waiting` (or `agent` when it was already working with an Agent), with the same follow changes and suggestion cleanup, but queues no note, requests no wake and does not force handling to `looking`. Read-only reports only set `Read` in this case. The usual disabled-twin release on the next handling pass is unchanged, so an open `agent` state can then be released as described below. Ordinary non-empty batches still go through the existing association path. State changes join the collection round's normal changed-item save and notification path.
+Read-only on an item with a pending suggestion (any kind, including a legacy draft or an FYI conclusion), active handling (`looking`, `waiting`, or `agent`), Persona's own send, or a prior self-reply at the same `last` only sets `Read`: it adds no chain entry, changes no handling state, and queues no note or wake. For a non-active FYI or noise item without a pending suggestion, follow-up, or pending wake, read-only sets `Read` and archives the item with `done_by: "read"` whether or not a processing conversation exists (even when the AI twin is off). Otherwise, for a non-active open Needs you or untriaged item with a processing conversation, no pending suggestion, and the AI twin on, read-only sets `Read`, adds no chain entry, returns handling to `looking`, records the interrupted state in `Agent.Back`, and queues a waking `self_read` note; an already-read item at the same `last` is skipped. Without a processing conversation, a reply records the same `self_replied` step and archives the item with `done_by: "replied"`, while read-only on Needs you or untriaged items only sets `Read`. For an item with a processing conversation, turning the AI twin off does not undo these reply transitions: a replied report still leaves the item `waiting` (or `agent` when it was already working with an Agent), with the same follow changes and suggestion cleanup, but queues no note, requests no wake and does not force handling to `looking`. With the twin off, read-only still archives non-active FYI or noise items without a pending suggestion, follow-up, or pending wake, and otherwise only sets `Read`. The usual disabled-twin release on the next handling pass is unchanged, so an open `agent` state can then be released as described below. Ordinary non-empty batches still go through the existing association path. State changes join the collection round's normal changed-item save and notification path.
 
 ## AI twin: handling chats and suggestions (from phase 1, 2026-11-05)
 
@@ -1008,6 +1021,18 @@ confirmable in new Apps. With reply policy absent or disabled, `/reply`, `/done`
 - Local model 1 verification: `PERSONA_LIVE_AI='{"base_url":"…","api_key_file":"…","model":"…"}'` runs `TestInboxModelsLive`
   in the manager package: `go test -run InboxModelsLive ./internal/assistant`, on the hub machine, with the key file there.
 
+### Wording of drafts: tone cards
+
+Reply drafts and the AI twin write as the owner, so the owner's tone card for the place joins the owner-style chain
+(`server/internal/assistant/ownerstyle`) without replacing it: a binding for this conversation or contact wins
+outright; otherwise the owner's own recent lines and the knowledge base's communication style come first, and a card
+bound by setting, channel, surface or audience fills in only when both are missing, ahead of the built-in English
+skeleton. The setting (familiar, large group, or public and professional) is derived from the item without a model,
+and a missing signal never makes it more casual: an Inbox item carries no member count, and its reach is known only
+for mail (internal when both addresses share the owner's organisation's domain), so everything but internal mail is
+`public_professional`. The draft prompt carries the card in its system prompt and the twin in its system layer; with no
+cards both are byte-identical to before. Details: `docs/assistant/tone-cards.md` ("Outward drafting").
+
 ## Relationships: parents and children (#2128)
 
 A parent is another Inbox item (`inbox`), a to-do (`todo`), a coding Agent's session (`session`, ID `<machine>/<session>`), or a
@@ -1122,6 +1147,11 @@ The user's "Mark all read." Inbox read means done, recorded only in Persona, **n
 - **One request**: `POST /api/v1/inbox/done` (`docs/protocol/protocol.md`), with each listed item's `version`. Hub checks versions and marks within one lock. Items with new messages merged after listing remain unhandled,
   with toast "N items have new messages and remain in the Inbox," then App refetch. Already-done items do not change `done_at` (idempotent); one database write and one Inbox push for the batch.
   `version` is a short hash of `Last` (latest message position / uid / notification), unchanged by triage, reading elsewhere, or marking done.
+- **Thousands at once (#31188)**: the hub takes any number of items in one request; only a body over 8 MiB (about 70,000 ids) is refused (413 `bulk_limit`).
+  Hubs before #31188 refuse more than 1,000, so every client sends a manager's items in batches of at most 1,000, one after another (web `BULK_BATCH`,
+  Apple `InboxBulk.batchSize`, Android `INBOX_BULK_BATCH_SIZE`, HarmonyOS `INBOX_BULK_BATCH`). A failed batch keeps its own items and the toast says how many
+  weren't changed, as when one manager fails; Undo goes through the same batches. The installed apps from before #31188 send a section in one request, so they
+  need a hub from #31188 on for more than 1,000.
 - **Undo**: update locally first (badges and sidebar counts immediately), then show a toast ("Cleaned up N items" for Clean up all) with Undo after hub responds. Within 5 seconds, Undo reopens `changed` items through the same endpoint.
   Undo rather than prior confirmation matches existing Mark All Seen / swipe-to-done behavior and is smoother. Failure restores everything and shows an error.
 - FYI · Mark All Seen, Collapsed · Clear All, and Mac multi-select E use this endpoint too (previously per-item requests), with Undo.
@@ -1385,7 +1415,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   every item the group or section shows under the current filters, folder and search, the number on its title. With any of
   them on, each choice says under it what it covers in Clean up all's words ("Lark · @Me", "Search “report”"). The request is
   the section button's own (Apple `POST /api/v1/inbox/done`; the web `/bulk` with `action: done`, falling back to `/done`):
-  ids and versions, one request per manager. Items that took new messages after the list was read stay open, and the toast
+  ids and versions, one request per manager (per 1,000 items for more, "Mark All as Done"). Items that took new messages after the list was read stay open, and the toast
   says how many.
 - **Undo**: the rows leave at once and the toast's Undo reopens what moved; a failure puts them back ("Mark All as Done").
 - **Look**: the section's own words and a small chevron (iOS `Theme.Icon.pullDown`, the web's `chevron`) at the right of the
@@ -1482,7 +1512,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
     on the item's page, which a hand-off starts from, rather than the list, which is not read again when an Agent
     changes.
 
-- **AI Draft Reply**: `POST /api/v1/inbox/{id}/draft {instruction}`. The manager uses the Draft reply model in the user's voice (Lark short and conversational; mail matches the incoming language and formality). With nothing the hub can call directly for it (only launchers such as Claude Code default, no Direct API provider or keyed Messages launcher) it answers `503 model_unavailable`, localized and naming Settings › Model providers and Model configuration; the web shows where to set one up instead of a bare HTTP error. Other failures stay `502`.
+- **AI Draft Reply**: `POST /api/v1/inbox/{id}/draft {instruction}`. The manager uses the Draft reply model in the user's voice (Lark short and conversational; mail matches the incoming language and formality). With nothing the hub can call directly for it (only launchers such as Claude Code default, no Direct API provider or keyed Messages launcher) it answers `503 model_unavailable`, localized and naming Settings › Model providers and Model configuration; the web shows where to set one up instead of a bare HTTP error. Other failures stay `502`. A transient draft (reply policy absent or not applying) is kept on the item (`handed_drafts`, the last three, never listed), so that a "Send" of it, as it was or edited, is recorded as the model's in the sent-as-user ledger (#28305; `docs/extensions/connectors.md`, "Sent as the user").
   The draft knows "About me" as the user last edited it in the app (else `assistant.notes` of the manager's config; #5769).
 - **Extension context** (#5771): extensions with an `inbox_context` contribution add a short block (1 KB each) to both the triage and the
   draft prompts (`prompts/inbox/extension_context.md`), read through the extension manager at most once a minute. Its optional

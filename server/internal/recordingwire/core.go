@@ -21,15 +21,50 @@ type Core interface {
 	Writer
 }
 
+// UploadStore binds an upload and its transcription to the same open store.
+// RecordingCore supplies the existing writers' storage port, including for read-only requests.
+type UploadStore interface {
+	RecordingCore() Core
+	RecordingProvider() Provider
+	HubTranscript(rawID string) (HubTranscript, error)
+}
+
+// SyncStore adds retention, deletion and day recaps for authorized recording sync requests.
+// The host owns deletion, including tombstones for uploads that arrive late.
+type SyncStore interface {
+	UploadStore
+	AudioDays() int
+	RecordingDays() int
+	DeleteRecording(rawID string, now time.Time) (bool, error)
+	ReadDayRecap(rawID string) (*DayRecap, error)
+}
+
+// MeetingStore supplies the material for a meeting, including when the store is read-only.
+type MeetingStore interface {
+	UploadStore
+	RecordingSegments(id ID) []kbwire.RecordingSegment
+	PhotoTexts(rawID string) []PhotoText
+	PhotoImage(rawID string, n int) (string, []byte, error)
+	ArtifactImage(rawID string, n int) (string, []byte, error)
+	SpeakerDetail(rawID string) (*DetailSpeakers, error)
+	FilterMeetingDocument(content string, urls ...string) (filtered string, sensitive bool)
+}
+
+// RecordingLookup reads one committed recording and its deletion marker, even without a provider.
+type RecordingLookup interface {
+	Recording(id ID) (*Recording, bool)
+	Tombstoned(id ID) bool
+}
+
 // Reader is the read group: what the writers read of the knowledge base. Every method is a reader the knowledge base
 // has with or without the module; none of them writes.
 type Reader interface {
+	RecordingLookup
 	// ReadOnly: the knowledge base was opened read-only; nothing is written.
 	ReadOnly() bool
 	// Zone is the knowledge base's zone (the user's).
 	Zone() *time.Location
-	// Recording is recording id as committed; Recordings every recording.
-	Recording(id ID) (*Recording, bool)
+	// Recordings lists every recording.
 	Recordings() []*Recording
 	// RecordingName is r's name in lists as it stands now (a day recording's from the day).
 	RecordingName(r *Recording) string
@@ -46,9 +81,7 @@ type Reader interface {
 	PhotoBook(id ID) (PhotoBook, error)
 	ArtifactWords(a ArtifactText, clipped bool) string
 	ArtifactBook(id ID) (ArtifactBook, error)
-	// Tombstoned: recording id was deleted (its tombstone is there). Deleted is every recording deleted on purpose
-	// (the phone is told of them and drops its copies).
-	Tombstoned(id ID) bool
+	// Deleted lists recordings deleted on purpose so the phone can drop its copies.
 	Deleted() []ID
 	// RecordingFile is file f of recording id as committed (read through a pending undo journal, like every read);
 	// nil when it has none. A day's append reads the stored segments with it, not the whole snapshot.
@@ -98,6 +131,10 @@ type Writer interface {
 	// Locks().Files or its read side.
 	WriteFile(path string, data []byte) error
 	WriteDurable(path string, data []byte) error
+	// Day audio has a fixed deadline from the first upload. Zero means never staged.
+	// Hold the recording files lock and serialize uploads by recording.
+	DayAudioDeadlineLocked(id ID) (time.Time, error)
+	CloseDayAudioLocked(id ID) error
 	// CommitRecording writes upload r with its segments segs (meta.json, segments.json, transcript.md) under the undo
 	// journal, so that a reader sees the old upload or the new one and a crash between leaves either; the caller holds
 	// Locks().Recordings. It takes Locks().Files and Locks().Meta itself.
@@ -257,12 +294,15 @@ type ProjectSlug string
 // ItemID is a calendar entry's id in the knowledge base.
 type ItemID string
 
-// CalendarItem is a calendar entry of the knowledge base as a recording is matched to it.
+// CalendarItem is a calendar entry of the knowledge base as a recording is matched to it. Folded: an imported meeting's
+// other join entry, which the knowledge base shows as a recording's row (#28748): matched as any other, left out where
+// the day's meetings are listed.
 type CalendarItem struct {
-	Kind  CalendarKind
-	ID    ItemID
-	Title string
-	At    time.Time
+	Kind   CalendarKind
+	ID     ItemID
+	Title  string
+	At     time.Time
+	Folded bool
 }
 
 // IndexEntry is a recording as the entry index lists it.

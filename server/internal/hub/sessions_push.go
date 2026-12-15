@@ -13,6 +13,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 // The session lists the apps get (docs/protocol/protocol.md "Session deltas", docs/server/server.md "Traffic pushed to the app"). An app that asks for
@@ -40,7 +41,8 @@ func urlFeatures(r *http.Request) map[string]bool {
 
 // sentSession is one session of a list, as sent.
 type sentSession struct {
-	id string
+	id     string
+	status string
 	// history: a Codex session known only from its rollout (codex_history). Not pushed to a delta app unless it has the
 	// session already (a live one that ended): the app fetches the history when it wants it (GET /api/v1/sessions).
 	history bool
@@ -118,7 +120,7 @@ func encodeRows(list []proto.Session, stamp bool, manager string, size int) []se
 
 // sentRow is session s sent as row.
 func sentRow(s *proto.Session, row []byte) sentSession {
-	return sentSession{id: s.SessionID, history: s.SourceKind == "codex_history", raw: row}
+	return sentSession{id: s.SessionID, status: s.Status, history: s.SourceKind == "codex_history", raw: row}
 }
 
 // rowWriter writes sessions as rows into one buffer: each what json.Marshal gives for it, written by
@@ -321,7 +323,7 @@ func sessionsDelta(machine string, list []sentSession, have map[string][]byte) (
 		return nil, next
 	}
 	slices.Sort(remove)
-	return deltaMessage(machine, upsert, remove), next
+	return sessionlist.DeltaMessage(machine, upsert, remove), next
 }
 
 // unchanged: an app with have needs nothing for list (what forDelta shows of it is have, byte for byte).
@@ -338,38 +340,6 @@ func unchanged(list []sentSession, have map[string][]byte) bool {
 		n++
 	}
 	return n == len(have)
-}
-
-// deltaMessage is the sessions_delta message, the same bytes as marshalling a map of it (its keys sorted, empty
-// arrays as []) but put together from the encoded sessions, as sessionsMessage is.
-func deltaMessage(machine string, upsert []json.RawMessage, remove []string) []byte {
-	id, _ := json.Marshal(machine)
-	size := len(`{"machine_id":,"remove":[],"type":"sessions_delta","upsert":[]}`) + len(id) + len(upsert)
-	for _, raw := range upsert {
-		size += len(raw)
-	}
-	for _, r := range remove {
-		size += len(r) + 3 // quotes and comma; escapes grow the slice
-	}
-	b := make([]byte, 0, size)
-	b = append(b, `{"machine_id":`...)
-	b = append(b, id...)
-	b = append(b, `,"remove":[`...)
-	for i, r := range remove {
-		if i > 0 {
-			b = append(b, ',')
-		}
-		q, _ := json.Marshal(r)
-		b = append(b, q...)
-	}
-	b = append(b, `],"type":"sessions_delta","upsert":[`...)
-	for i, raw := range upsert {
-		if i > 0 {
-			b = append(b, ',')
-		}
-		b = append(b, raw...)
-	}
-	return append(b, `]}`...)
 }
 
 // sameSessions: a and b are the same list, session for session in the same order (what the apps read of it).
@@ -406,63 +376,98 @@ func (h *Hub) broadcastSessions(m *Machine, list []proto.Session) {
 	// The extensions' agent.changed, of the sessions whose state changed (agent_changed.go): under sessionsMu, so the
 	// lists are compared in the order the apps get them. Nothing is sent here: the changes are queued.
 	h.agentRowsChanged(owner, m, shown)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	var full []byte
-	var projected [2][]byte // full as compat.ProjectJSON leaves it for apps without and with the canonical contracts
-	// Delta apps that have the same map (snapshotSessions hands an app the map another has when they are equal, and the
-	// apps with one map get the same next) get the same message and the same next: worked out once for them all.
-	type delta struct {
-		msg  []byte
-		next map[string][]byte
+	type target struct {
+		c                    *client
+		listMode, delta, can bool
+		have, next           map[string][]byte
+		out                  []byte
 	}
-	var deltas map[uintptr]delta
-	var hint *listHint
+	h.mu.Lock()
+	targets := make([]target, 0, len(h.clients))
 	for c := range h.clients {
-		var b []byte
-		if c.listMode {
-			if before != revision {
-				if hint == nil {
-					x := h.sessionListHint(before, revision)
-					hint = &x
-				}
-				hint.send(c)
+		targets = append(targets, target{c: c, listMode: c.listMode, delta: c.delta, can: c.canonical(), have: c.have[m.cfg.ID]})
+	}
+	h.mu.Unlock()
+	type delta struct {
+		msg       []byte
+		projected [2][]byte
+		next      map[string][]byte
+	}
+	var full []byte
+	var projected [2][]byte
+	var deltas map[uintptr]*delta
+	var hint *listHint
+	for i := range targets {
+		t := &targets[i]
+		if t.listMode {
+			if before != revision && hint == nil {
+				x := h.sessionListHint(before, revision)
+				hint = &x
 			}
 			continue
 		}
-		if c.delta {
-			have := c.have[m.cfg.ID]
-			key := mapIdentity(have)
+		k := 0
+		if t.can {
+			k = 1
+		}
+		if t.delta {
+			key := mapIdentity(t.have)
 			d, done := deltas[key]
 			if !done {
-				d.msg, d.next = sessionsDelta(m.cfg.ID, enc, have)
+				msg, next := sessionsDelta(m.cfg.ID, enc, t.have)
+				d = &delta{msg: msg, next: next}
 				if deltas == nil {
-					deltas = map[uintptr]delta{}
+					deltas = map[uintptr]*delta{}
 				}
 				deltas[key] = d
 			}
-			b, c.have[m.cfg.ID] = d.msg, d.next
+			if d.msg != nil && d.projected[k] == nil {
+				d.projected[k] = compat.ProjectJSON(d.msg, t.can)
+			}
+			t.next, t.out = d.next, d.projected[k]
 		} else if changed {
 			if full == nil {
 				full = sessionsMessage(m.cfg.ID, enc)
 			}
-			canonical, k := c.canonical(), 0
-			if canonical {
-				k = 1
-			}
 			if projected[k] == nil {
-				// The message's own members (machine_id, sessions, type) are never projected, so it is projected exactly when
-				// one of its rows is (compat.Projects): with every row known to stay as it is, so does the message.
 				projected[k] = full
-				if !canonical && !allAsIs(enc) {
+				if !t.can && !allAsIs(enc) {
 					projected[k] = compat.ProjectJSON(full, false)
 				}
 			}
-			c.queueProjected(projected[k])
+			t.out = projected[k]
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := range targets {
+		t := &targets[i]
+		if _, alive := h.clients[t.c]; !alive {
 			continue
 		}
-		if b != nil {
-			c.queue(b)
+		if t.listMode && hint != nil {
+			hint.send(t.c)
+		} else if t.delta {
+			t.c.have[m.cfg.ID] = t.next
+		}
+		if t.out != nil {
+			t.c.queueProjected(t.out)
+		}
+	}
+	if changed {
+		working := make(map[string]bool)
+		for _, s := range prev {
+			if s.status == "working" {
+				working[s.id] = true
+			}
+		}
+		for _, s := range enc {
+			if working[s.id] && (s.status == "done" || s.status == "idle") {
+				delete(working, s.id)
+				// The node may have lost its watch: clear the retained preview and its subscribers after the row.
+				delete(h.deltas, [2]string{m.cfg.ID, s.id})
+				h.toSubscribersLocked(m.cfg.ID, s.id, "", deltaPush{Type: "delta", MachineID: m.cfg.ID, SessionID: s.id, Text: ""})
+			}
 		}
 	}
 }

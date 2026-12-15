@@ -33,6 +33,20 @@ type resolvedBinding struct {
 	SuggestedModel string                    `json:"suggested_model,omitempty"`
 	ModelEfforts   []string                  `json:"model_efforts,omitempty"`
 	Orchestrator   *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
+	// Candidates carries the concrete resolved binding for each candidate of a tier, in order.
+	Candidates []resolvedTierCandidate `json:"candidates,omitempty"`
+}
+
+// resolvedTierCandidate is one concrete resolved entry in a tier's candidate chain.
+type resolvedTierCandidate struct {
+	Launcher     string `json:"launcher"`
+	Provider     string `json:"provider,omitempty"`
+	ProviderName string `json:"provider_name,omitempty"`
+	Model        string `json:"model,omitempty"`
+	ModelName    string `json:"model_name,omitempty"`
+	Effort       string `json:"effort,omitempty"`
+	Speed        string `json:"speed,omitempty"`
+	OriginKind   string `json:"origin_kind,omitempty"`
 }
 
 // resolvedPermission describes what permission mode a launcher-backed purpose actually resolves to and why,
@@ -204,6 +218,9 @@ func (c *Component) launcherLocalDefault(ctx context.Context, machine, launcherN
 	}
 	if hit, ok := c.cachedLocalDefault(machine, launcherName, agent); ok {
 		return hit
+	}
+	if _, snapshot := inheritanceSnapshotFrom(ctx); snapshot {
+		return nil
 	}
 	memo, probeEnabled := ctx.Value(localDefaultMemoKey{}).(*localDefaultMemo)
 	if !probeEnabled || machine == "" {
@@ -393,7 +410,7 @@ func (c *Component) pickOnlineMachineForProvider(ctx context.Context, eff *Model
 	if fallbackMachine != "" {
 		return fallbackMachine
 	}
-	devices := c.host.Devices(ctx)
+	devices := c.host.DeviceList(ctx)
 	var online []string
 	for _, d := range devices {
 		if d.Online {
@@ -575,9 +592,9 @@ func (c *Component) resolveBindingFacts(
 	}
 
 	effort := effective.Effort
-	if kind == "api" && !supportsEffort {
+	if noEffort || (kind == "api" && !supportsEffort) {
 		effort = ""
-	} else if effort == "" && !noEffort {
+	} else if effort == "" {
 		switch {
 		case effProvider != nil && effortAllowedForModel(effProvider.Effort, modelEfforts):
 			effort = effProvider.Effort
@@ -629,19 +646,18 @@ func (c *Component) resolveBindingFacts(
 		Orchestrator: orchestrator,
 	}
 
-	parentID := parent
-	if parentID == "" && (id == "agent.delegate" || id == PurposeTranslate) {
-		parentID = "inbox.triage"
-	}
 	switch {
 	case override.Model != "":
 		out.OriginKind = "explicit"
 		out.OriginLabel = Mc(l, "origin_explicit", i18n.Args{"purpose": cmp.Or(name, id)})
+		if backgroundModelChild(id) && inheritedFrom != "" {
+			out.JumpTarget = "purpose:" + parent
+		}
 	case inheritedFrom != "" && override.Provider == "":
 		out.OriginKind = "purpose"
 		out.OriginLabel = inheritedFrom
-		if parentID != "" {
-			out.JumpTarget = "purpose:" + parentID
+		if parent != "" {
+			out.JumpTarget = "purpose:" + parent
 		}
 	case local != nil && !fromProvider:
 		out.OriginKind = "local_cli"
@@ -659,7 +675,7 @@ func (c *Component) resolveBindingFacts(
 		out.OriginLabel = Mc(l, "source_hub_config")
 	default:
 		out.OriginKind = "native_default"
-		out.OriginLabel = Mc(l, "origin_native_default", i18n.Args{"provider": providerName})
+		out.OriginLabel = nativeDefaultOrigin(l, effective.Provider, providerName)
 	}
 
 	if local != nil && local.Warning != "" {
@@ -689,12 +705,21 @@ func (c *Component) resolveBindingFacts(
 	return out
 }
 
-func (c *Component) resolvePurposeBinding(ctx context.Context, l i18n.Lang, p ModelPurpose, base assistantwire.ModelBinding, from string, providers []ModelProvider) *resolvedBinding {
+// nativeDefaultOrigin names a launcher's own default as the origin of a binding. The plain claude launcher is already
+// named for its default ("Claude Code default"), so it stands as its own origin instead of reading "… default default".
+func nativeDefaultOrigin(l i18n.Lang, provider, providerName string) string {
+	if provider == "launcher.claude" && providerName == Mc(l, "provider_claude_default") {
+		return providerName
+	}
+	return Mc(l, "origin_native_default", i18n.Args{"provider": providerName})
+}
+
+func (c *Component) resolvePurposeBinding(ctx context.Context, l i18n.Lang, p ModelPurpose, providers []ModelProvider, stored []StoredLauncher) *resolvedBinding {
 	return c.resolveBindingFacts(
 		ctx, l,
-		p.ID, p.Name, p.Kind, p.Parent, p.MachineID,
+		p.ID, p.Name, p.Kind, p.modelParent, p.MachineID,
 		p.Override, p.Effective, p.InheritedFrom,
-		slices.Contains(p.Fields, "effort"), providers, c.StoredLaunchers(ctx),
+		slices.Contains(p.Fields, "effort"), providers, stored,
 	)
 }
 
@@ -740,11 +765,12 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 		}
 	}
 	purposeDisplay := cmp.Or(p.Name, PurposeName(l, p.ID), p.ID)
-	parentBroken := p.ID != PurposeAgent && p.Parent != "" && base.PermissionMode != "" && p.Override.Provider != "" && p.Override.Provider != base.Provider
+	parent := PermissionParent(p)
+	parentBroken := p.ID != PurposeAgent && parent != "" && base.PermissionMode != "" && p.Override.Provider != "" && p.Override.Provider != base.Provider
 	var brokenParentID, brokenParentName string
 	if parentBroken {
-		brokenParentID = p.Parent
-		brokenParentName = cmp.Or(PurposeName(l, p.Parent), p.Parent)
+		brokenParentID = parent
+		brokenParentName = cmp.Or(PurposeName(l, parent), parent)
 	}
 	resolveUnpinned := func() resolvedPermission {
 		if p.ID == PurposeAgent {
@@ -762,14 +788,14 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 				SourceLabel: Mc(l, "perm_source_launcher_default"),
 			}
 		}
-		if p.Parent != "" && base.PermissionMode != "" && (p.Override.Provider == "" || p.Override.Provider == base.Provider) {
+		if parent != "" && base.PermissionMode != "" && (p.Override.Provider == "" || p.Override.Provider == base.Provider) {
 			if PermissionModeSupportedForPurpose(p.ID, agent, listed, base.PermissionMode) {
-				parentName := cmp.Or(PurposeName(l, p.Parent), p.Parent)
+				parentName := cmp.Or(PurposeName(l, parent), parent)
 				return resolvedPermission{
 					Mode:            base.PermissionMode,
 					SourceKind:      "parent",
 					SourceLabel:     Mc(l, "perm_source_parent", i18n.Args{"parent": parentName}),
-					SourcePurposeID: p.Parent,
+					SourcePurposeID: parent,
 				}
 			}
 		}
@@ -866,75 +892,33 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 	return &unpinned
 }
 
-func (c *Component) resolveProfilePurposeBinding(
-	ctx context.Context,
-	l i18n.Lang,
-	id string,
-	override assistantwire.ModelBinding,
-	profilePurposes map[string]assistantwire.ModelBinding,
-	recordCache map[string]ModelRecord,
-	providers []ModelProvider,
-	stored []StoredLauncher,
-) (resolvedBinding, bool) {
-	p, err := c.ModelPurposeDef(ctx, id)
+func (e modelEvaluator) resolveProfilePurposeBinding(l i18n.Lang, id string, providers []ModelProvider, stored []StoredLauncher) *resolvedBinding {
+	p, err := e.definition(id)
 	if err != nil {
-		return resolvedBinding{}, false
+		return nil
 	}
-	resolveDep := func(srv *Component, depCtx context.Context, depID string) (assistantwire.ModelBinding, error) {
-		depPurpose, err := srv.ModelPurposeDef(depCtx, depID)
-		if err != nil {
-			return assistantwire.ModelBinding{}, err
-		}
-		if recID := ModelRecordID(depPurpose); recID != depID {
-			depID = recID
-			depPurpose, err = srv.ModelPurposeDef(depCtx, depID)
-			if err != nil {
-				return assistantwire.ModelBinding{}, err
-			}
-		}
-		depBase, _, err := srv.ModelBaseline(depCtx, depPurpose)
-		if err != nil {
-			return depBase, err
-		}
-		if profBinding, inProfile := profilePurposes[depID]; inProfile {
-			return EffectiveModel(depPurpose, depBase, profBinding), nil
-		}
-		rec, ok := recordCache[depID]
-		if !ok {
-			rec, err = srv.ModelRecord(depCtx, depID)
-			if err != nil {
-				return depBase, err
-			}
-			recordCache[depID] = rec
-		}
-		return EffectiveModel(depPurpose, depBase, rec.Binding), nil
-	}
-	base, from, err := c.modelBaselineWith(ctx, p, resolveDep)
+	result, err := e.evaluate(p, nil, nil)
 	if err != nil {
-		return resolvedBinding{}, false
+		return nil
 	}
-	effective := EffectiveModel(p, base, override)
-	inherited := inheritedLabel(l, p, base, from, providers)
+	p.Override, p.Effective = result.record.Binding, result.effective
+	p.InheritedFrom = inheritedLabel(l, p, result, providers)
 	supportsEffort := p.Kind == "launcher"
 	if p.Kind == "api" {
+		p.MachineID = e.c.host.Settings(e.ctx).machineID
 		for _, v := range providers {
-			if v.ID == effective.Provider && (v.API == "responses" || v.API == "messages" || v.API == "chat" || v.API == "") {
+			if v.ID == p.Effective.Provider && providerOffersAPIEffort(v) {
 				supportsEffort = true
 				break
 			}
 		}
 	}
-	p.Override, p.Effective, p.InheritedFrom = override, effective, inherited
-	res := c.resolveBindingFacts(
-		ctx, l,
-		p.ID, p.Name, p.Kind, p.Parent, p.MachineID,
-		override, effective, inherited,
+	return e.c.resolveBindingFacts(
+		e.ctx, l,
+		p.ID, p.Name, p.Kind, p.modelParent, p.MachineID,
+		p.Override, p.Effective, p.InheritedFrom,
 		supportsEffort, providers, stored,
 	)
-	if res == nil {
-		return resolvedBinding{}, false
-	}
-	return *res, true
 }
 
 func (c *Component) resolveProfileTierBinding(
@@ -945,26 +929,156 @@ func (c *Component) resolveProfileTierBinding(
 	providers []ModelProvider,
 	stored []StoredLauncher,
 ) resolvedBinding {
-	cand := tier.First()
-	binding := assistantwire.ModelBinding{
-		Provider:     LauncherProvider(cand.Launcher),
-		Model:        cand.Model,
-		Effort:       cand.Effort,
-		Orchestrator: cand.Orchestrator,
-	}
-	res := c.resolveBindingFacts(
-		ctx, l,
-		"", name, "launcher", "", "",
-		binding, binding, "",
-		true, providers, stored,
-	)
-	if res == nil {
+	list := tier.List()
+	if len(list) == 0 {
 		return resolvedBinding{}
 	}
-	return *res
+	resolveOne := func(cand TierCandidate) resolvedBinding {
+		binding := assistantwire.ModelBinding{
+			Provider:     LauncherProvider(cand.Launcher),
+			Model:        cand.Model,
+			Effort:       cand.Effort,
+			Orchestrator: cand.Orchestrator,
+		}
+		res := c.resolveBindingFacts(
+			ctx, l,
+			"", name, "launcher", "", "",
+			binding, binding, "",
+			true, providers, stored,
+		)
+		if res == nil {
+			return resolvedBinding{}
+		}
+		return *res
+	}
+	out := resolveOne(list[0])
+	cands := make([]resolvedTierCandidate, 0, len(list))
+	for i, cand := range list {
+		rb := out
+		if i > 0 {
+			rb = resolveOne(cand)
+		}
+		cands = append(cands, resolvedTierCandidate{
+			Launcher:     cand.Launcher,
+			Provider:     rb.Provider,
+			ProviderName: rb.ProviderName,
+			Model:        rb.Model,
+			ModelName:    rb.ModelName,
+			Effort:       rb.Effort,
+			Speed:        cand.Speed,
+			OriginKind:   rb.OriginKind,
+		})
+	}
+	out.Candidates = cands
+	return out
+}
+
+// ActiveModelProfileResolved returns the active model profile cloned with each tier candidate's
+// concrete resolved model and effort filled from managed launcher config and cached defaults
+// (never probing nodes). Stored profile bindings are never mutated.
+func (c *Component) ActiveModelProfileResolved(ctx context.Context) (*ModelProfile, string, error) {
+	c.models.Mu.Lock()
+	p, active, err := c.ActiveModelProfile(ctx)
+	var cloned *ModelProfile
+	if p != nil {
+		cp := CloneModelProfile(*p)
+		cloned = &cp
+	}
+	c.models.Mu.Unlock()
+	if err != nil || cloned == nil {
+		return cloned, active, err
+	}
+	stored := c.StoredLaunchers(ctx)
+	decl := c.ExecDecl(ctx)
+	for name, tier := range cloned.Tiers {
+		cloned.Tiers[name] = c.resolveTierCandidatesDisplay(ctx, "", tier, stored, decl)
+	}
+	return cloned, active, nil
+}
+
+func (c *Component) resolveTierCandidatesDisplay(ctx context.Context, machine string, tier ModelTier, stored []StoredLauncher, decl ExecDecl) ModelTier {
+	list := tier.List()
+	if len(list) == 0 {
+		return tier
+	}
+	resolveCand := func(cand TierCandidate) TierCandidate {
+		if alias, ok := decl.Alias(cand.Launcher); ok {
+			cand.Runtime = cmp.Or(cand.Runtime, alias.Spec.Runtime)
+		}
+		rawModel := cand.Model
+		model, effort := c.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(cand), true, stored)
+		cand.Model = cmp.Or(model, rawModel)
+		cand.Effort = decl.tierDisplayEffort(machine, cand, cand.Model, effort)
+		return cand
+	}
+	if len(tier.Candidates) > 1 {
+		cands := slices.Clone(tier.Candidates)
+		for i := range cands {
+			cands[i] = resolveCand(cands[i])
+		}
+		tier.Candidates = cands
+		tier.SetFirst(cands[0])
+		return tier
+	}
+	tier.SetFirst(resolveCand(tier.First()))
+	return tier
+}
+
+// tierModelEfforts uses the model's declaration when present. An unknown catalog cannot rule out a portable profile.
+func (d ExecDecl) tierModelEfforts(machine string, cand TierCandidate, model string) (levels []string, defaultEffort string) {
+	alias, _ := d.Alias(cand.Launcher)
+	channel := d.channelOn(cmp.Or(cand.Channel, alias.Spec.Channel), machine)
+	runtime := cmp.Or(cand.Runtime, alias.Spec.Runtime)
+	if rc, ok := d.Runtimes[runtime]; ok && rc.EffortVia == proto.EffortNone {
+		return []string{"none"}, "none"
+	}
+	row, _, ok := FindModel(channel, cmp.Or(model, alias.Spec.Model))
+	if !ok {
+		return nil, ""
+	}
+	if row.EffortWire != nil && row.EffortWire.Via == proto.EffortNone {
+		return []string{"none"}, "none"
+	}
+	levels = row.Efforts
+	if len(levels) == 0 {
+		levels = d.catalogEfforts(runtime, row.Canonical)
+	}
+	return levels, row.DefaultEffort
+}
+
+func (d ExecDecl) tierDisplayEffort(machine string, cand TierCandidate, model, effort string) string {
+	levels, fallback := d.tierModelEfforts(machine, cand, model)
+	if len(levels) == 0 || slices.Contains(levels, effort) {
+		return effort
+	}
+	if slices.Contains(levels, fallback) {
+		return fallback
+	}
+	return ""
+}
+
+func formatResolvedCandidateSummary(cand TierCandidate, model, effort string) string {
+	parts := make([]string, 0, 4)
+	if cand.Launcher != "" {
+		parts = append(parts, cand.Launcher)
+	}
+	if m := cmp.Or(model, cand.Model); m != "" {
+		parts = append(parts, m)
+	}
+	if e := cmp.Or(effort, cand.Effort); e != "" {
+		parts = append(parts, e)
+	}
+	if proto.FasterSpeed(cand.Speed) {
+		parts = append(parts, cand.Speed)
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (c *Component) ResolveConcreteModelAndEffort(ctx context.Context, effective assistantwire.ModelBinding, supportsEffort bool, stored []StoredLauncher) (model, effort string) {
+	return c.ResolveConcreteModelAndEffortOn(ctx, "", effective, supportsEffort, stored)
+}
+
+func (c *Component) ResolveConcreteModelAndEffortOn(ctx context.Context, machine string, effective assistantwire.ModelBinding, supportsEffort bool, stored []StoredLauncher) (model, effort string) {
 	model, effort = effective.Model, effective.Effort
 	if model != "" && !proto.ValidModelID(model) {
 		model = ""
@@ -990,9 +1104,11 @@ func (c *Component) ResolveConcreteModelAndEffort(ctx context.Context, effective
 	if !isManaged {
 		agent = cmp.Or(agent, InferAgentFromLauncherName(name))
 	}
-	machine := c.host.Settings(ctx).machineID
 	if machine == "" {
-		for _, d := range c.host.Devices(ctx) {
+		machine = c.host.Settings(ctx).machineID
+	}
+	if machine == "" {
+		for _, d := range c.host.DeviceList(ctx) {
 			if d.Online {
 				machine = d.ID
 				break
@@ -1065,4 +1181,40 @@ func localEffortAppliesToModel(agent, model string, local *proto.LocalCLIDefault
 		return false
 	}
 	return effortAllowedForModel(local.Effort, allowed)
+}
+
+// DefaultCodingAgentSummary describes the configured Coding (agent.new) default for the snapshot line using stored
+// bindings and managed metadata only (never RPCs), so main chat and orchestrators honor it instead of guessing.
+func (c *Component) DefaultCodingAgentSummary(ctx context.Context) string {
+	b, err := c.ResolveModel(ctx, "agent.new")
+	if err != nil || b.Provider == "" {
+		return ""
+	}
+	name, ok := strings.CutPrefix(b.Provider, "launcher.")
+	if !ok || name == "" {
+		return ""
+	}
+	label := name
+	if managed, ok := c.ManagedNamed(ctx, name); ok {
+		display := cmp.Or(managed.DisplayName, name)
+		if agent := AgentDisplayName(managed.AgentType()); agent != "" && !strings.EqualFold(display, agent) {
+			label = display + " (" + agent + ")"
+		} else {
+			label = display
+		}
+	} else if agent := AgentDisplayName(InferAgentFromLauncherName(name)); agent != "" {
+		if strings.EqualFold(name, agent) {
+			label = agent
+		} else {
+			label = agent + " (" + name + ")"
+		}
+	}
+	parts := []string{label}
+	if b.Model != "" {
+		parts = append(parts, b.Model)
+	}
+	if b.Effort != "" && !proto.IsOrchestratorModelID(b.Model) {
+		parts = append(parts, b.Effort)
+	}
+	return strings.Join(parts, " · ")
 }

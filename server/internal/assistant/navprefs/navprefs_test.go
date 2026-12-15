@@ -84,9 +84,44 @@ func TestPagesCheck(t *testing.T) {
 	}
 }
 
+func TestOverviewSavedPageAndLegacyReset(t *testing.T) {
+	var stored navprefs.Record
+	start := "home"
+	stored.Apply(navprefs.Record{Start: &start})
+	if stored.Overview != nil {
+		t.Fatal("an unrelated edit initialized Overview")
+	}
+	page := navprefs.OverviewPlace{Extension: "-pages", ID: "g_0123456789abcdef", Span: "full"}
+	hidden := navprefs.OverviewPlace{Section: "optional", Hidden: true}
+	apply := func(list []navprefs.OverviewPlace) {
+		t.Helper()
+		change := navprefs.Record{Overview: &list}
+		if err := change.Check(); err != nil {
+			t.Fatal(err)
+		}
+		sent := stored.Apply(change)
+		if sent.Overview == nil || !slices.Equal(*sent.Overview, *stored.Overview) {
+			t.Fatal("the broadcast must carry the stored arrangement")
+		}
+	}
+	apply([]navprefs.OverviewPlace{hidden, page})
+	page.Hidden = true
+	apply([]navprefs.OverviewPlace{page})
+	if !slices.Equal(*stored.Overview, []navprefs.OverviewPlace{hidden, page}) {
+		t.Fatalf("cards-only update lost section or page choices: %+v", *stored.Overview)
+	}
+	apply([]navprefs.OverviewPlace{})
+	if *stored.Overview == nil || len(*stored.Overview) != 0 {
+		t.Fatalf("reset must persist an explicit empty list: %+v", stored.Overview)
+	}
+}
+
 func TestCheckOverviewShapes(t *testing.T) {
 	card := navprefs.OverviewPlace{Extension: "example-quota", ID: "left"}
 	for _, bad := range [][]navprefs.OverviewPlace{
+		{{Extension: "-pages", ID: "g_123"}},
+		{{Extension: "-other", ID: "g_0123456789abcdef"}},
+		{{Extension: "-pages", ID: "pg_0123456789abcdef"}},
 		{{Extension: "example-quota"}},
 		{{Extension: "example/quota", ID: "left"}},
 		{{Extension: "example-quota", ID: strings.Repeat("x", 33)}},
@@ -123,22 +158,20 @@ func TestRecordCheckAndApply(t *testing.T) {
 	}
 	kept := navprefs.Pages{Order: []string{"kb"}}
 	n := navprefs.Record{Start: &start, Pages: &kept}
-	ev := map[string]any{"type": "navigation"}
-	n.Apply(navprefs.Record{Tabs: &tabs}, ev)
+	changed := n.Apply(navprefs.Record{Tabs: &tabs})
 	if n.Start != &start || n.Pages != &kept || n.Tabs == nil || (*n.Tabs)[0] != "inbox" {
 		t.Fatalf("applying the tabs changed another field: %+v", n)
 	}
-	if ev["tabs"] == nil || ev["start"] != nil || ev["pages"] != nil || ev["type"] != "navigation" {
-		t.Fatalf("applying the tabs says %v, want the tabs alone", ev)
+	if changed.Tabs == nil || changed.Start != nil || changed.Pages != nil {
+		t.Fatalf("applying the tabs says %v, want the tabs alone", changed)
 	}
 	sections := []navprefs.OverviewPlace{{Section: "needs_you"}, {Extension: "example", ID: "a"}}
 	n.Overview = &sections
-	ev = map[string]any{"type": "navigation"}
-	n.Apply(navprefs.Record{Overview: &[]navprefs.OverviewPlace{{Extension: "example", ID: "b"}}}, ev)
+	changed = n.Apply(navprefs.Record{Overview: &[]navprefs.OverviewPlace{{Extension: "example", ID: "b"}}})
 	if got := *n.Overview; len(got) != 2 || got[0].Section != "needs_you" || got[1].ID != "b" {
 		t.Fatalf("a list of only cards lost the sections: %+v", got)
 	}
-	if ev["overview"] == nil || ev["tabs"] != nil {
-		t.Fatalf("applying Overview says %v, want Overview alone", ev)
+	if changed.Overview == nil || changed.Tabs != nil {
+		t.Fatalf("applying Overview says %v, want Overview alone", changed)
 	}
 }

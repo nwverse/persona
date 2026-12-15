@@ -106,8 +106,11 @@ def start_hub(bindir, home, work, log):
 
 def request(base, path, token, method="GET", body=None):
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(base + path, data=data, method=method,
-                                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    if path != "/api/v1/health":
+        headers.update({"X-Persona-Client": "ios-smoke/1", "X-Persona-Client-Protocol": "2",
+                        "X-Persona-Min-Hub-Protocol": "1"})
+    req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as response:
             return response.status, json.loads(response.read())
@@ -582,8 +585,8 @@ def exercise_app(ctl, base, code, edition, shots, master):
     capture_both(ctl, shots, edition, "drawer", proof)
 
     settings(ctl, None)
-    require(ctl, element_id="settings-list")
-    require(ctl, element_id="settings-integrations")
+    require(ctl, element_id="settings-v2-list")
+    require(ctl, element_id="settings-v2-category-integrations")
     no_errors(ctl, "Settings")
     proof["pages"]["settings"] = "loaded"
     capture_both(ctl, shots, edition, "settings", proof)

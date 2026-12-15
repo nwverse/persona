@@ -108,10 +108,11 @@ func TestAgyAssistantCommandGateUsesModeAtPermissionRequest(t *testing.T) {
 		n.mu.Unlock()
 		ask(t, proto.ModeBypass, screenshot, 0)
 	})
-	t.Run("unresolved executable still requires confirmation", func(t *testing.T) {
-		ask(t, proto.ModeBypass, `CHROME=$(find /opt -name chromium | head -n 1); "$CHROME" --headless --screenshot=/tmp/example.png`, 1)
+	// Full access means no approval cards (#25228).
+	t.Run("unresolved executable runs in Full access", func(t *testing.T) {
+		ask(t, proto.ModeBypass, `CHROME=$(find /opt -name chromium | head -n 1); "$CHROME" --headless --screenshot=/tmp/example.png`, 0)
 	})
-	t.Run("outbound command still requires confirmation", func(t *testing.T) {
+	t.Run("outbound owner send still confirms in Full access", func(t *testing.T) {
 		ask(t, proto.ModeBypass, `ex POST /conversations/example/messages '{"text":"hello"}'`, 1)
 	})
 	t.Run("request reports a stricter mode than stale inventory", func(t *testing.T) { ask(t, proto.ModePlan, screenshot, 1) })
@@ -327,8 +328,8 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		if card.Cwd != cwd {
 			t.Fatalf("card.Cwd = %q, want %q", card.Cwd, cwd)
 		}
-		if !slices.Contains(card.AlwaysKeys, "lark:POST /conversations/*/messages") {
-			t.Fatalf("card.AlwaysKeys = %v, want lark route key", card.AlwaysKeys)
+		if len(card.AlwaysKeys) != 0 || len(card.FamilyKeys) != 0 {
+			t.Fatalf("owner send card must offer no Always/Family key, got always=%v family=%v", card.AlwaysKeys, card.FamilyKeys)
 		}
 
 		// The one-use grant lets this exact request through once, then blocks replay.
@@ -381,7 +382,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		}
 	})
 
-	t.Run("bypassPermissions auto-allows non-gated commands but still gates outbound writes and fails closed on empty command", func(t *testing.T) {
+	t.Run("bypassPermissions auto-allows non-gated commands, confirms owner sends, and fails closed on empty command", func(t *testing.T) {
 		n.noteModes(sid, proto.ModeBypass, "")
 		t.Cleanup(func() { n.noteModes(sid, proto.ModeDefault, "") })
 
@@ -397,7 +398,8 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 			t.Fatalf("bypass non-gated command raised card: %+v", asked)
 		}
 
-		// Outbound send still asks even in bypassPermissions and grants the proxy token on approval.
+		// An owner-identity outbound send is the #28424 red line: Full access still raises one confirmation card,
+		// and approving it mints the one-use proxy grant (#25228's non-send auto-approve does not cover sends).
 		resetAsked()
 		allow := true
 		hub.mu.Lock()
@@ -408,13 +410,13 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 			t.Fatal(err)
 		}
 		if res.Allow == nil || !*res.Allow {
-			t.Fatalf("bypass send resolution = %+v, want allow=true", res)
+			t.Fatalf("approved bypass send resolution = %+v, want allow=true", res)
 		}
-		if asked := askedSnapshot(); len(asked) != 1 || asked[0].ToolName != "示例" || !asked[0].OutwardWrite {
-			t.Fatalf("bypass send cards = %+v, want 1 示例 OutwardWrite card", asked)
+		if asked := askedSnapshot(); len(asked) != 1 {
+			t.Fatalf("bypass owner send cards = %d, want exactly one confirmation", len(asked))
 		}
 		if code, _ := send(t, "POST", base+"/api/v1/conversations/c1/messages", `{"text":"bypass-confirmed"}`); code != http.StatusOK {
-			t.Fatalf("bypass-approved write = %d, want 200", code)
+			t.Fatalf("confirmed write = %d, want 200", code)
 		}
 
 		// Empty and truncated Bash commands fail closed to the phone instead of bypassing uninspected.
@@ -645,6 +647,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		hello2["caps"].(map[string]any)["assistant_environment"] = true
 		host2 := dialRuntime(t, n2, hello2)
 		sid2 := startedAssistant(t, n2, host2)
+		n2.noteModes(sid2, proto.ModeDefault, "") // the card is the point: Full access would let the write through (#25228)
 		_ = cwd2
 
 		askedCh := make(chan struct{})
@@ -914,6 +917,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 		hello["caps"].(map[string]any)["assistant_environment"] = true
 		host := dialRuntime(t, n, hello)
 		sid := startedAssistant(t, n, host)
+		n.noteModes(sid, proto.ModeDefault, "") // the card is the point: Full access would let the write through (#25228)
 		base := runtimeAssistantEnvironment(t, host.got("session.start")[0])["EXAMPLE_BASE"]
 		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: sid, Title: "Main Assistant", Cwd: cwd, Status: proto.StatusIdle},
@@ -1275,6 +1279,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 		hello["caps"].(map[string]any)["assistant_environment"] = true
 		host := dialRuntime(t, n, hello)
 		sid := startedAssistant(t, n, host)
+		n.noteModes(sid, proto.ModeDefault, "") // the card is the point: Full access would let the write through (#25228)
 		base := runtimeAssistantEnvironment(t, host.got("session.start")[0])["RELAY_BASE"]
 		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: sid, Title: "Main Assistant", Cwd: cwd, Status: proto.StatusIdle},
@@ -1350,6 +1355,7 @@ func TestRuntimeAssistantLarkPendingAndDenyPropagation(t *testing.T) {
 	hello["caps"].(map[string]any)["assistant_environment"] = true
 	host := dialRuntime(t, n, hello)
 	sid := startedAssistant(t, n, host)
+	n.noteModes(sid, proto.ModeDefault, "") // the card is the point: Full access would let the write through (#25228)
 	if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 		{SessionID: sid, Title: "Main Assistant", Cwd: cwd, Status: proto.StatusIdle},
 	}}); err != nil {

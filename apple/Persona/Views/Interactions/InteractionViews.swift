@@ -40,7 +40,7 @@ extension Interaction {
                 : String(localized: "Publish Web Page [Web Publishing]")
         }
         if isSessionReview { return String(localized: "Independent Review") }
-        if toolName == "ask_user" { return String(localized: "Persona Has a Question") }
+        if Supervision.tool(toolName, input: toolInput) == "ask_user" { return String(localized: "Persona Has a Question") }
         if isSecretRun { return secretRunTitle }
         if isSecretHandoff {
             let request = SecretHandoffRequest(toolInput)
@@ -78,8 +78,9 @@ extension Interaction {
 
     /// Whether the card offers Always: as the manager says where it does (`alwaysHonored`, #3590: its own cards keep
     /// nothing), else on a conversation's card, and on another agent's (Codex) only when it says what always allows.
+    /// Outbound cards with sender options or voice-lint hard blocks never offer Always.
     var offersAlways: Bool {
-        if hasSenderOptions { return false }
+        if hasSenderOptions || hasVoiceLintHardBlocks { return false }
         if let alwaysHonored { return alwaysHonored }
         if agentName != nil { return !(alwaysLabel ?? "").isEmpty }
         return sessionID != ""
@@ -91,7 +92,9 @@ extension Interaction {
         return kind == .elicitation && elicitation?.isURL == true ? Theme.Icon.link : kind.symbol
     }
 
-    /// Describe the actual remembered rule, not just the command or file in this request.
+    /// Describe the actual remembered rule, not just the command or file in this request. A shell grant is the whole
+    /// tool (`tool:Bash`) for the conversation with no read-only narrowing, so its caption says it reaches every later
+    /// command, ones that change or delete files included (#28030, matching the web's `always_scope_commands`).
     var alwaysScopeDetail: String? {
         if let alwaysLabel, !alwaysLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return alwaysLabel }
         let keys = alwaysKeys ?? []
@@ -103,7 +106,9 @@ extension Interaction {
             return String(localized: "All file edits in this directory in this conversation")
         }
         if keys.isEmpty || keys.allSatisfy({ $0 == "tool:" + (toolName ?? "") }) {
-            if toolName == "Bash" { return String(localized: "All commands in this conversation") }
+            if toolName == "Bash" {
+                return String(localized: "Every shell command in this conversation, not only this one — including later commands that change or delete files")
+            }
             return String(localized: "All uses of this tool in this conversation")
         }
         return String(localized: "The approved scope remains allowed in this conversation")
@@ -235,6 +240,7 @@ struct InteractionPreviewCard: View {
     /// A terminal dialog that reads as a question is titled like one (as in the chat's panel); a command's permission
     /// prompt as the permission card is (#5266).
     private var title: String {
+        if interaction.heldMessage != nil { return HeldMessage.kicker } // a held message (#25971): the web's kicker
         if interaction.kind == .screen, let d = interaction.screenDialog {
             return d.commandAsk != nil ? String(localized: "\(agentLabel) Is Waiting for Your Approval") : String(localized: "\(agentLabel) Has a Question")
         }
@@ -245,6 +251,7 @@ struct InteractionPreviewCard: View {
     /// the terminal shows.
     private var detail: String? {
         guard interaction.kind == .screen else { return nil }
+        if let held = interaction.heldMessage { return held.text.isEmpty ? nil : held.text }
         if let d = interaction.screenDialog {
             if let ask = d.commandAsk { return ask.command }
             return d.detail.map { ScreenParser.plainLines($0, max: 3) }
@@ -252,7 +259,7 @@ struct InteractionPreviewCard: View {
         return ScreenParser.waitingOn(interaction.screen ?? "")
     }
 
-    private var summary: String { interaction.askLine(includeToolName: true) ?? "" }
+    private var summary: String { interaction.heldMessage?.title ?? interaction.askLine(includeToolName: true) ?? "" }
 
     @ViewBuilder private var quickActions: some View {
         // A card its task's supervisor holds is not the user's to answer: no buttons, a line saying who has it.
@@ -293,7 +300,18 @@ struct InteractionPreviewCard: View {
             }
         case .screen:
             // Only when the hub read the dialog too (it checks the screen before pressing the key).
-            if interaction.dialog != nil, let d = interaction.screenDialog, let pair = d.allowDeny {
+            if let held = interaction.heldMessage {
+                // A held message (#25971): only its own Deliver and Don't Deliver, and neither when a key is unknown.
+                if held.pressable, let deliver = held.held.deliver, let deny = held.held.deny {
+                    HStack {
+                        Button(String(localized: "Deliver [Held Message]")) { Task { await model.resolve(interaction, Resolution(option: deliver)) } }
+                            .themedButton(prominent: true)
+                        Button(String(localized: "Don't Deliver [Held Message]")) { Task { await model.resolve(interaction, Resolution(option: deny)) } }
+                            .themedButton()
+                    }
+                    .controlSize(.small)
+                }
+            } else if interaction.dialog != nil, let d = interaction.screenDialog, let pair = d.allowDeny {
                 // A command's Yes / No (#5266): Deny and Allow, as on a permission card.
                 HStack {
                     Button(String(localized: "Allow [Notification Actions ce7ef2]")) { Task { await model.resolve(interaction, Resolution(option: pair.allow.key)) } }
@@ -493,13 +511,14 @@ struct InteractionPanel: View {
     private var formCap: CGFloat { min(room > 0 && !takesArea ? room * 0.55 : .infinity, fitsCap, areaCap) }
 
     /// The forms that keep their answers out of their own one scroll area, which the panel caps (`cardFormCap`): questions
-    /// (#4839), permissions, plans and the default style's terminal dialogs (#6605). A password, a form to fill in, an MCP
+    /// (#4839), permissions, plans, the default style's terminal dialogs (#6605) and a held message's card in either style
+    /// (#25971). A password, a form to fill in, an MCP
     /// form, a raw terminal and Beautiful UI's terminal dialog scroll whole in the panel, capped to the cards' area too.
     private var ownsScroll: Bool {
         switch interaction.kind {
         case .question, .plan: true
         case .permission: !interaction.requiresFieldInput && !interaction.isSecretHandoff
-        case .screen: !AppStyle.current.usesBeautifulUI && interaction.screenDialog != nil
+        case .screen: interaction.heldMessage != nil || (!AppStyle.current.usesBeautifulUI && interaction.screenDialog != nil)
         case .elicitation: false
         }
     }
@@ -780,6 +799,7 @@ struct InteractionPanel: View {
     /// A terminal dialog that reads as a question is titled like one; a command's permission prompt as the permission
     /// card is (#5266).
     private var panelTitle: String {
+        if interaction.heldMessage != nil { return HeldMessage.kicker } // a held message (#25971): the web's kicker
         if interaction.kind == .screen, let d = interaction.screenDialog {
             let name = model.session(interaction.sessionKey)?.agentLabel ?? "Claude"
             return d.commandAsk != nil ? String(localized: "\(name) Is Waiting for Your Approval") : String(localized: "\(name) Has a Question")
@@ -840,12 +860,19 @@ struct HandBackButton: View {
 
 /// A question's Skip for its card's title row (#12306): the form owns what Skip does (its sending state, the field's
 /// focus), the panel draws it in its header. Before, Skip stood alone on a row under the options, about 60 pt for one word.
+/// `occurrence`: the card's `created_at` as the hub sent it. The hub can ask the same card again (after a restart, in a
+/// reconnect's snapshot), and the app then shows that later occurrence. Two values the same but for it are still
+/// different, so the title row takes the new `action`. Before, the row kept the earlier one, whose Skip went to the
+/// card no longer shown and was dropped without a word (#24527).
 struct HeaderSkip: Equatable {
     var id: String
+    var occurrence: String?
     var sending: Bool
     var skipping: Bool
     var action: @MainActor () -> Void
-    static func == (a: Self, b: Self) -> Bool { a.id == b.id && a.sending == b.sending && a.skipping == b.skipping }
+    static func == (a: Self, b: Self) -> Bool {
+        a.id == b.id && a.occurrence == b.occurrence && a.sending == b.sending && a.skipping == b.skipping
+    }
 }
 
 struct HeaderSkipKey: PreferenceKey {
@@ -947,7 +974,8 @@ struct QuestionForm: View {
         }
         .preference(key: QuestionsLeft.self, value: questions.filter { answer($0) == nil }.count)
         .preference(key: HeaderSkipKey.self,
-                    value: skipInHeader ? HeaderSkip(id: interaction.uid, sending: isSending, skipping: skipping) { skip() } : nil)
+                    value: skipInHeader ? HeaderSkip(id: interaction.uid, occurrence: interaction.createdAtWire ?? interaction.createdAt?.description,
+                                                     sending: isSending, skipping: skipping) { skip() } : nil)
     }
 
     private var showsFooter: Bool { (needsFooter || (canSkip && !skipInHeader)) && !(stepped && reviewing) }
@@ -1491,7 +1519,8 @@ struct QuestionBodyPreview: View {
                         HStack(spacing: Theme.Space.xs) {
                             DisclosureChevron(open: disclosure.isExpanded)
                                 .transaction { if reduceMotion { $0.disablesAnimations = true } }
-                            Text(disclosure.isExpanded ? String(localized: "Show less") : String(localized: "Show full"))
+                            // The shared fold's Full Text words (3.10.1 `.full`, #23900).
+                            Text(DisclosureKind.full.words(open: disclosure.isExpanded))
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)
                         }
@@ -1619,7 +1648,7 @@ struct PermissionForm: View {
         if interaction.isSecretRun { SecretRunForm(interaction: interaction).id(interaction.id) }
         else if interaction.isSecretHandoff { SecretHandoffForm(interaction: interaction).id(interaction.id) }
         else if interaction.requiresFieldInput { PermissionInputForm(interaction: interaction) }
-        else if interaction.requiresInteractiveApproval { OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")") }
+        else if interaction.usesOutboundPermissionForm { OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")") }
         else if AppStyle.current.usesBeautifulUI { BUIPermissionForm(interaction: interaction) } else { plain }
     }
 
@@ -1631,7 +1660,9 @@ struct PermissionForm: View {
                 ThemedIcon(ToolPresentation.symbol(interaction.toolName ?? "")).foregroundStyle(Theme.accent)
                 Text(tool).font(Theme.Font.secondaryStrong)
             }
-            if let diff = PermissionDiff(interaction) {
+            if let settings = interaction.settingsApprovalDiff {
+                CardSettingsDiff(diff: settings, title: tool)
+            } else if let diff = PermissionDiff(interaction) {
                 PermissionDiffView(diff: diff, key: interaction.id)
             } else if interaction.format == "markdown" {
                 // a connector's write the hub marks as Markdown (a GitHub comment, #24196): drawn as it will read, strictly
@@ -1701,7 +1732,7 @@ struct AgentPermissionForm: View {
     }
 
     var body: some View {
-        if interaction.requiresInteractiveApproval { OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")") }
+        if interaction.usesOutboundPermissionForm { OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")") }
         else if AppStyle.current.usesBeautifulUI { BUIPermissionForm(interaction: interaction) } else { plain }
     }
 
@@ -1720,7 +1751,9 @@ struct AgentPermissionForm: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let diff = PermissionDiff(interaction) {
+            if let settings = interaction.settingsApprovalDiff {
+                CardSettingsDiff(diff: settings, title: tool)
+            } else if let diff = PermissionDiff(interaction) {
                 PermissionDiffView(diff: diff, key: interaction.id)
             } else if interaction.format == "markdown" {
                 CardMarkdown(text: interaction.permissionSubject ?? "", title: tool)
@@ -1921,7 +1954,9 @@ struct ScreenForm: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { BUIScreenForm(interaction: interaction) } else {
+        if let held = interaction.heldMessage {
+            HeldMessageForm(interaction: interaction, held: held) // its own card, in both styles (#25971)
+        } else if AppStyle.current.usesBeautifulUI { BUIScreenForm(interaction: interaction) } else {
             plain.terminalCover($showTerminal, for: interaction)
         }
     }
@@ -2849,7 +2884,7 @@ struct BUIPermissionForm: View {
     }
 
     var body: some View {
-        if interaction.requiresInteractiveApproval {
+        if interaction.usesOutboundPermissionForm {
             OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")")
         } else {
             standardBody
@@ -2884,7 +2919,13 @@ struct BUIPermissionForm: View {
 
     /// A file tool's change as the chat draws it (`PermissionDiffView`); any other tool's command or path in a box.
     @ViewBuilder private var command: some View {
-        if let diff = PermissionDiff(interaction) { PermissionDiffView(diff: diff, key: interaction.id) } else { subject }
+        if let settings = interaction.settingsApprovalDiff {
+            CardSettingsDiff(diff: settings, title: interaction.toolDisplayName ?? String(localized: "Tool"))
+        } else if let diff = PermissionDiff(interaction) {
+            PermissionDiffView(diff: diff, key: interaction.id)
+        } else {
+            subject
+        }
     }
 
     /// A script ask's Markdown question, or the command/path with its tool's icon in a code box as before (#10857).

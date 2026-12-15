@@ -29,10 +29,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/chatsearch"
+	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -934,19 +935,49 @@ type rawLLMMatch struct {
 	Reason string  `json:"reason"`
 }
 
+// indexASCIICaseInsensitive returns the byte offset of the first ASCII case-insensitive match
+// of lowercase ASCII needle in s without shifting UTF-8 byte offsets.
+func indexASCIICaseInsensitive(s, needle string) int {
+	n := len(needle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
 func stripThinkAndFences(raw string) string {
 	s := strings.TrimSpace(raw)
 	for {
-		start := strings.Index(strings.ToLower(s), "<think>")
+		start := indexASCIICaseInsensitive(s, "<think>")
 		if start < 0 {
 			break
 		}
-		end := strings.Index(strings.ToLower(s[start:]), "</think>")
+		afterOpen := start + len("<think>")
+		end := indexASCIICaseInsensitive(s[afterOpen:], "</think>")
 		if end < 0 {
 			s = strings.TrimSpace(s[:start])
 			break
 		}
-		s = strings.TrimSpace(s[:start] + " " + s[start+end+len("</think>"):])
+		s = strings.TrimSpace(s[:start] + " " + s[afterOpen+end+len("</think>"):])
 	}
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "```") {
@@ -1387,7 +1418,7 @@ func (m *Module) enrichFromIndex(ctx context.Context, query string, candidates [
 	if !ok || st == nil {
 		return candidates
 	}
-	words := chatsearch.Words(query)
+	words := searchtext.Words(query)
 	if len(words) == 0 {
 		return candidates
 	}
@@ -1440,7 +1471,7 @@ func (m *Module) enrichFromIndex(ctx context.Context, query string, candidates [
 		if row.Role == "user" {
 			body = transcript.WithoutInlineReferenceAnchors(body)
 		}
-		snip, _ := chatsearch.Snippet(body, words)
+		snip, _ := searchtext.Snippet(body, words)
 		if snip == "" {
 			continue
 		}
@@ -1954,7 +1985,7 @@ func SessionTitle(c proto.Session, main string) string {
 
 // TitleRank scores a conversation title against folded search words (2=prefix, 1=all words, 0=none).
 func TitleRank(c proto.Session, main, whole string, words []string) int {
-	t := chatsearch.Fold(SessionTitle(c, main))
+	t := searchtext.Fold(SessionTitle(c, main))
 	if t == "" || !chatsearch.Holds(t, words) {
 		return 0
 	}
@@ -1968,12 +1999,12 @@ func TitleRank(c proto.Session, main, whole string, words []string) int {
 func MatchHitBody(role, body string, words []string) (string, [][2]int, bool) {
 	if role == "user" {
 		cleaned := transcript.WithoutInlineReferenceAnchors(body)
-		if cleaned != body && !chatsearch.Holds(chatsearch.Fold(cleaned), words) {
+		if cleaned != body && !searchtext.Matches(cleaned, words) {
 			return "", nil, false
 		}
 		body = cleaned
 	}
-	snip, ranges := chatsearch.Snippet(body, words)
+	snip, ranges := searchtext.Snippet(body, words)
 	return snip, ranges, true
 }
 
@@ -2000,18 +2031,23 @@ func ResultBefore(aRank int, aUpdated, aNewest time.Time, aID string, bRank int,
 }
 
 // IndexRows extracts searchable assistant transcript rows from a page of items along with its highest sequence number.
-func IndexRows(items []proto.Item) ([]db.SearchItemRow, int) {
-	var rows []db.SearchItemRow
-	last := 0
+// committed is the page's committed_to_seq when it has one: the items past it are a runtime's live projection, which
+// its exported lines replace under other item ids, so they are left out (not indexed, not handed to the owner's
+// words) and the highest sequence stops at the watermark; live says the page had such items.
+func IndexRows(items []proto.Item, committed *int) (rows []db.SearchItemRow, last int, live bool) {
 	for _, it := range items {
+		if committed != nil && it.Seq > *committed {
+			live = true
+			continue
+		}
 		last = max(last, it.Seq)
-		text, ok := chatsearch.IndexText(it)
+		text, ok := searchtext.IndexText(it)
 		if !ok {
 			continue
 		}
-		rows = append(rows, db.SearchItemRow{Seq: it.Seq, ItemID: it.ID, Role: it.Role, TS: it.TS, Body: text, Folded: chatsearch.Fold(text)})
+		rows = append(rows, db.SearchItemRow{Seq: it.Seq, ItemID: it.ID, Role: it.Role, TS: it.TS, Body: text, Folded: searchtext.Fold(text)})
 	}
-	return rows, last
+	return rows, last, live
 }
 
 // ParseLimit parses a search query limit parameter and clamps it into [1, maxVal], defaulting to defVal.

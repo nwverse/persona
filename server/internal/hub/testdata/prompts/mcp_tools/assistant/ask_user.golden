@@ -1,19 +1,21 @@
 {
   "name": "ask_user",
-  "description": "Ask multiple-choice questions. Use decision_scope=internal for execution choices or advice. The designated supervisor answers for Assistant. Unanswered internal asks grant no authority. Owner decisions need why_owner or owner_action. With owner_action=personal_unlock, the owner acts in their app. Never ask for passwords or private keys. Owners may type answers. Default wait=true holds, new input withdraws, and queued input can release the turn after two minutes. With wait=false, end without guessing. One receipt reports answer, cancellation, or expiry even after restart. Wait up to two hours or until deadline. Never default outward, spending, personal, or irreversible actions.",
+  "description": "Multiple-choice questions. internal=supervisor execution choices; unanswered grants no authority. Owner needs why_owner/owner_action (personal_unlock is in-app); non-action decisions also need prior_decision, new_context, recommend. No credentials. wait=true (default) holds (new input withdraws; queued input may release after 2m); wait=false returns now. Never default outward/spending/personal/irreversible actions. Task acceptance/visual checks: task_review(needs_user)+visual_evidence (output checks refused).",
   "input_schema": {
     "type": "object",
     "required": [
       "questions"
     ],
     "properties": {
+      "todo_id": {
+        "type": "string"
+      },
       "decision_scope": {
         "type": "string",
         "enum": [
           "internal",
           "owner"
-        ],
-        "description": "Supply decision rights for each call."
+        ]
       },
       "why_owner": {
         "type": "string",
@@ -24,7 +26,7 @@
           "visible_to_others",
           "irreversible"
         ],
-        "description": "Owner-only reason. Omit for internal questions."
+        "description": "Owner reason"
       },
       "owner_action": {
         "type": "string",
@@ -35,23 +37,31 @@
           "experience_check",
           "spending"
         ],
-        "description": "Owner-only action. Omit for internal questions. No credentials."
+        "description": "Owner action; no credentials"
+      },
+      "prior_decision": {
+        "type": "string",
+        "description": "Prior stance/date or none"
+      },
+      "new_context": {
+        "type": "string",
+        "description": "Change or gap since prior decision"
       },
       "wait": {
         "type": "boolean",
-        "description": "False returns now and sends the receipt here."
+        "description": "false: return now"
       },
       "deadline": {
         "type": "string",
-        "description": "Duration or RFC 3339, 1 minute to 30 days ahead. Requires reversible and recommend per question."
+        "description": "1m–30d duration/RFC3339; needs reversible+recommend"
       },
       "reversible": {
         "type": "boolean",
-        "description": "Must be true to take the default. False for deletion, external sends, spending, or production changes."
+        "description": "true allows default; false for delete/external/spend/prod"
       },
       "context_view": {
         "type": "object",
-        "description": "Read-only UI v14 View (32 KiB max) for tables, metrics, charts, diagrams or formulas. Require plain-text fallback and a self-contained question. No html, pages, inputs, model or actions.",
+        "description": "Read-only view ≤32 KiB + text fallback; no HTML/inputs",
         "required": [
           "fallback"
         ],
@@ -76,27 +86,27 @@
           "properties": {
             "question": {
               "type": "string",
-              "description": "用一到两句话写标题，作为答案键。"
+              "description": "1–2句标题（答案键）"
             },
             "body": {
               "type": "string",
               "maxLength": 16384,
-              "description": "多行草稿或理由。UTF-8 最多 16 KiB，禁用 NUL。"
+              "description": "多行草稿/理由（UTF-8≤16KiB，禁NUL）"
             },
             "body_format": {
               "type": "string",
-              "description": "用 markdown 排版，其余值按纯文本处理。"
+              "description": "markdown 排版，其余纯文本"
             },
             "header": {
               "type": "string",
-              "description": "short label, ≤12 chars"
+              "description": "≤12 chars"
             },
             "multiSelect": {
               "type": "boolean"
             },
             "recommend": {
               "type": "string",
-              "description": "Recommended option label. Required with deadline."
+              "description": "Option label"
             },
             "options": {
               "type": "array",
@@ -113,6 +123,10 @@
                   },
                   "description": {
                     "type": "string"
+                  },
+                  "grants_execute": {
+                    "type": "boolean",
+                    "description": "true only on explicit owner choice for read-only task writable continuation (records strict continuation-gate execute grant; spending/personal unlock/outward/irreversible still need Start/approval)"
                   }
                 }
               }

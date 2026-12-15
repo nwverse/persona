@@ -1,18 +1,34 @@
-Create a routine, or pass `id` from list_followups to edit. Use `time` (+ optional `weekdays`) or 5-field `cron` in the user's zone (>=5m; aliases; 0/7=Sun, Vixie OR; no seconds/@every/TZ=; check next runs).
+Create/edit routine (`id`: list_followups). `time`+`weekdays` or 5-field `cron` in the user's zone (>=5m; aliases; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs).{{if .Sota}}
 
-Inherits Main launcher/model/effort unless set (or `tier`); permission mode stays the user's. `fresh_each_run: true` starts a new chat per run with a state note. `todo_id` links a supervised to-do (omit keeps; "" clears; progress from run 2, stalls ask). `page_id` refreshes a dashboard page (1/page, immutable, >=60m; no push/inbox/report/todo_id; draft-held until Keep, data-only once kept). Create/edit runs directly only on an explicit owner request this turn (`user_requested: true`, server-verified); inferred/unattended/cross-turn calls show a phone card (75s, pending); pure pause (`enabled: false` alone) and `delete_routine` need no card.{{template "shared/mcp_language" .}}
+Use `every` (5m–7d) for interval follow-ups or `at` for a one-off with advanced options. `stall_policy`, `new_conversation` and `wake_on` select that path, which needs a prompt and time, interval or cron rule. Edit by `id` or set a clock time with `time` and optional `weekdays`.{{end}}
+
+Inherits Main launcher/model/effort (or `tier`). `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (""=clear; tracks progress/stalls). `page_id`: immutable dashboard; options enforced. Recurring writes need a card unless `user_requested` (verified) or `autonomous`; pause/delete need none.{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
-  "properties": {
+  "properties": { {{- if .Sota}}
+    "at": { "type": "string", "description": "RFC3339 or a delay such as 30m; can set the first run of an interval" },
+    "every": { "type": "string", "description": "Interval 5m–7d; the first wake is after one interval" },
+    "stall_policy": { "type": "string", "enum": ["ask", "keep_waiting"], "description": "Keep waiting only on an external dependency for at most 72h; requires todo_id" },
+    "new_conversation": { "type": "boolean", "description": "Run the follow-up in its own conversation" },
+    "wake_on": {
+      "type": "object",
+      "description": "One-off: wake on a chat reply or at the fallback time",
+      "required": ["source", "chat"],
+      "properties": {
+        "source": {"type": "string", "enum": ["lark", "larkx", "larkcli", "whatsapp"]},
+        "chat": {"type": "string"},
+        "thread": {"type": "string"},
+        "from": {"type": "array", "items": {"type": "string"}, "description": "Senders; required for groups"}
+      }
+    },{{end}}
     "todo_id": {
-      "type": "string",
-      "description": "supervised to-do"
+      "type": "string"
     },
     "page_id": {
       "type": "string",
-      "description": "pg_ page (immutable, <=1/h; no push/inbox/report/todo_id)"
+      "description": "pg_ page"
     },
     "fresh_each_run": { "type": "boolean" },
     "user_requested": {
@@ -22,6 +38,7 @@ Inherits Main launcher/model/effort unless set (or `tier`); permission mode stay
     "id": {
       "type": "string"
     },
+    "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 16, "description": "Trim; dedupe in order; omit=keep, []=clear." },
     "title": {
       "type": "string"
     },
@@ -55,21 +72,30 @@ Inherits Main launcher/model/effort unless set (or `tier`); permission mode stay
     "push": {
       "type": "string",
       "enum": ["every", "asked"],
-      "description": "asked = watches only (default); every = push each run (briefings/reports pass explicitly)"
+      "description": "asked=watches only (default); every=push/run"
     },
     "inbox": {
       "type": "string",
       "enum": ["off", "worthy", "every"],
       "description": "off (default)/worthy/every"
     },
+    "inbox_source": {
+      "type": "string",
+      "maxLength": 24,
+      "description": "label (\"\"=Scheduled Tasks; omit=keep)"
+    },
+    "inbox_folder": {
+      "type": "string",
+      "description": "folder (\"\"=default; omit=keep)"
+    },
     "delivery": {
       "type": ["object", "null"],
-      "description": "Feishu thread anchor for run results (ids from context); omit for DM.",
+      "description": "Feishu result thread (ids from context); omit=DM",
       "required": ["channel", "chat_id", "thread_id"],
       "properties": {
         "channel": { "type": "string", "enum": ["feishu"] },
         "chat_id": { "type": "string", "description": "oc_ chat id" },
-        "thread_id": { "type": "string", "description": "omt_ thread or root om_ message" }
+        "thread_id": { "type": "string", "description": "omt_ thread or om_ root" }
       }
     },
     "run_if": {
@@ -87,6 +113,12 @@ Inherits Main launcher/model/effort unless set (or `tier`); permission mode stay
       "type": ["string", "null"],
       "description": "RFC3339 or 30m/2h/1d; null clears"
     },
+    "catch_up_window_minutes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1440,
+      "description": "daily/cron: max late minutes (0=30m; 30-1440); one latest run only; omit=keep"
+    },
     "launcher": {
       "type": "string",
       "description": "own launcher; empty=Main"
@@ -101,7 +133,7 @@ Inherits Main launcher/model/effort unless set (or `tier`); permission mode stay
     },
     "tier": {
       "type": "string",
-      "description": "preset from 模型档位; replaces launcher/model/effort"
+      "description": "role; replaces launcher/model/effort"
     }
   }
 }

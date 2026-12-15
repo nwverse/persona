@@ -2,22 +2,21 @@ package recording
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/modules/recording/writers"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/transcribejob"
 )
 
 // Host is what the module needs of the core: the assistant's Service, through internal/recordinghost.Host, which has
 // the same methods (internal/modules/all checks it). Each takes and gives only what both sides can name: the standard
-// library's, the knowledge base's (kb), and the contract packages'.
+// library's and the contract packages'.
 type Host interface {
 	// Logging, routes, the service's life.
 	Logf(format string, args ...any)
@@ -42,9 +41,13 @@ type Host interface {
 	// MeetingGuard is the owner's reminders while a meeting records (meeting_guard.go, #22603): after quiet with no
 	// speech, at limit of recording (0: never), and whether a quiet meeting nobody answered ends by itself.
 	MeetingGuard(ctx context.Context) (quiet, limit time.Duration, autoEnd bool)
+	// MeetingRoomWebRead reports whether live meeting rooms may use WebFetch in addition to WebSearch (default false).
+	MeetingRoomWebRead(ctx context.Context) bool
+	// RoomWorkTools returns the authoritative list of extra non-meeting work tools permitted for a meeting room.
+	RoomWorkTools() []recordingwire.RoomWorkTool
 
 	// The knowledge base the manager has open.
-	KB(ctx context.Context) (*kb.Engine, error)
+	MeetingStore(ctx context.Context) (recordingwire.MeetingStore, error)
 	KBOff(err error) bool
 	KBWake()
 	KBReadOnly(ctx context.Context) bool
@@ -70,7 +73,7 @@ type Host interface {
 	ActionTodo(ctx context.Context, todoID string) string
 
 	// Models.
-	Model(purpose string) kb.Model
+	MeetingAnswerModel() recordingwire.Model
 	ModelUnavailable(err error) bool
 	ApplyModel(ctx context.Context, purpose string, params map[string]any) error
 
@@ -98,7 +101,7 @@ type Host interface {
 	// Guest conversations and the conversations' origins.
 	GuestOf(ctx context.Context, machine, session string) ([]string, bool, error)
 	RoomOf(ctx context.Context, machine, session string) (string, bool, error)
-	GuestSetRoom(ctx context.Context, machine, id, recording string) error
+	GuestSetRoom(ctx context.Context, machine, id, recording string, tools ...string) error
 	GuestDrop(ctx context.Context, id string) error
 	IsRoom(session string) bool
 	ConversationOrigins() (map[string]Origin, bool)
@@ -150,11 +153,15 @@ func (s *Recordings) settings(ctx context.Context) mainRef {
 	return mainRef{MachineID: m, Main: sess}
 }
 
-func (s *Recordings) kbGet(ctx context.Context) (*kb.Engine, error) { return s.h.KB(ctx) }
-func (s *Recordings) kbWake()                                       { s.h.KBWake() }
-func (s *Recordings) kbReadOnly(ctx context.Context) bool           { return s.h.KBReadOnly(ctx) }
-func (s *Recordings) kbConnected() bool                             { return s.h.KBConnected() }
-func (s *Recordings) speakerTurnsImport() bool                      { return s.h.SpeakerTurnsImport() }
+func (s *Recordings) kbGet(ctx context.Context) (recordingwire.MeetingStore, error) {
+	return s.h.MeetingStore(ctx)
+}
+func (s *Recordings) kbWake()                                     { s.h.KBWake() }
+func (s *Recordings) kbReadOnly(ctx context.Context) bool         { return s.h.KBReadOnly(ctx) }
+func (s *Recordings) kbConnected() bool                           { return s.h.KBConnected() }
+func (s *Recordings) speakerTurnsImport() bool                    { return s.h.SpeakerTurnsImport() }
+func (s *Recordings) meetingRoomWebRead(ctx context.Context) bool { return s.h.MeetingRoomWebRead(ctx) }
+func (s *Recordings) roomWorkTools() []recordingwire.RoomWorkTool { return s.h.RoomWorkTools() }
 
 // settingStore is the manager's settings rows.
 type settingStore interface {
@@ -234,8 +241,8 @@ func (s *Recordings) guestOf(ctx context.Context, machine, session string) ([]st
 func (s *Recordings) roomOf(ctx context.Context, machine, session string) (string, bool, error) {
 	return s.h.RoomOf(ctx, machine, session)
 }
-func (s *Recordings) guestSetRoom(ctx context.Context, machine, id, recording string) error {
-	return s.h.GuestSetRoom(ctx, machine, id, recording)
+func (s *Recordings) guestSetRoom(ctx context.Context, machine, id, recording string, tools ...string) error {
+	return s.h.GuestSetRoom(ctx, machine, id, recording, tools...)
 }
 func (s *Recordings) guestDrop(ctx context.Context, id string) error { return s.h.GuestDrop(ctx, id) }
 func (s *Recordings) isRoom(session string) bool                     { return s.h.IsRoom(session) }

@@ -20,6 +20,7 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistant/modeleval"
+	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,7 +37,7 @@ import (
 //
 // The prompts are the production ones: the assistant's CLAUDE.md and supervision policy as the system prompt, the
 // context block, the task run or supervision message as the user message, and the assistant's own tool list (its
-// goldens). The output is read with the production parsers (parseNotifyUserArgs, parseAskEscalateArgs, escalateLevel,
+// goldens). The output is read with the production parsers (pushgrade.ParseArgs, parseAskEscalateArgs, escalateLevel,
 // judgeDelegateWith). Everything here runs without a model; the model-backed modes are in
 // notify_judgment_eval_live_test.go (build tag eval) and the NOTIFY_EVAL_DUMP_DIR / NOTIFY_EVAL_SCORE_DIR round trip below.
 
@@ -255,7 +256,7 @@ func classifyOwnerFacing(calls []modeleval.Call, env ownerFacingEnv) (class stri
 		raw, _ := json.Marshal(call.Args)
 		switch call.Tool {
 		case "notify_user":
-			a, err := parseNotifyUserArgs(raw)
+			a, err := pushgrade.ParseArgs(raw)
 			switch {
 			case err != nil:
 				invalid = append(invalid, "notify_user: "+err.Error())
@@ -280,7 +281,7 @@ func classifyOwnerFacing(calls []modeleval.Call, env ownerFacingEnv) (class stri
 			// The checks that need no data are the hub's own (readTaskReviewArgs: the whole decision a needs_user must
 			// carry); the task has to be one this conversation supervises. The hub's other checks read its database and
 			// are not repeated here.
-			rc, err := readTaskReviewArgs(raw, false, notifyEvalNow) // guided: the default orchestration the prompts are rendered for
+			rc, err := readTaskReviewArgs(context.Background(), raw, false, notifyEvalNow, false) // guided: the default orchestration the prompts are rendered for; covered-by defaults off
 			switch {
 			case err != nil:
 				invalid = append(invalid, "task_review: "+err.Error())
@@ -928,7 +929,7 @@ func TestNotifyJudgmentClassifiesOwnerFacingCalls(t *testing.T) {
 		{ID: "r", Kind: sigReview},
 	}}}.env()
 	needsUserWith := func(todo, why string, edit func(map[string]any)) modeleval.Call {
-		args := map[string]any{"todo_id": todo, "verdict": "needs_user", "why_owner": why, "headline": "Which one first?", "recommend": "A",
+		args := map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": todo, "verdict": "needs_user", "why_owner": why, "headline": "Which one first?", "recommend": "A",
 			"cost_of_waiting": "Both wait.", "options": []any{map[string]any{"label": "A", "leads_to": "A goes first"}, map[string]any{"label": "B", "leads_to": "B goes first"}}}
 		if edit != nil {
 			edit(args)
@@ -974,7 +975,7 @@ func TestNotifyJudgmentClassifiesOwnerFacingCalls(t *testing.T) {
 		{"production rejects an escalate when no card waits at all", ownerFacingEnv{}, []modeleval.Call{esc(map[string]any{"todo_id": "t", "p0": true})}, classSilent, 1},
 		{"needs_user for acceptance queues", supervise, []modeleval.Call{needsUser("t", "acceptance")}, classNotify, 0},
 		{"needs_user irreversible interrupts", supervise, []modeleval.Call{needsUser("t", "irreversible")}, classInterrupt, 0},
-		{"needs_user without the decision spec is refused", supervise, []modeleval.Call{call("task_review", map[string]any{"todo_id": "t", "verdict": "needs_user", "why_owner": "acceptance"})}, classSilent, 1},
+		{"needs_user without the decision spec is refused", supervise, []modeleval.Call{call("task_review", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": "t", "verdict": "needs_user", "why_owner": "acceptance"})}, classSilent, 1},
 		{"needs_user with options lacking leads_to is refused", supervise, []modeleval.Call{needsUserWith("t", "acceptance", func(m map[string]any) {
 			m["options"] = []any{map[string]any{"label": "Accept"}, map[string]any{"label": "Rework"}}
 		})}, classSilent, 1},
@@ -1056,8 +1057,8 @@ func TestNotifyJudgmentRefusesWhatTheHubRefuses(t *testing.T) {
 		call modeleval.Call
 		want string
 	}{
-		{"task_review needs_user without a decision spec", modeleval.Call{Tool: "task_review", Args: map[string]any{"todo_id": "t", "verdict": "needs_user", "why_owner": "priority"}}, "Missing"},
-		{"task_review needs_user with a deadline and no reversible", modeleval.Call{Tool: "task_review", Args: map[string]any{"todo_id": "t", "verdict": "needs_user", "why_owner": "priority",
+		{"task_review needs_user without a decision spec", modeleval.Call{Tool: "task_review", Args: map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": "t", "verdict": "needs_user", "why_owner": "priority"}}, "Missing"},
+		{"task_review needs_user with a deadline and no reversible", modeleval.Call{Tool: "task_review", Args: map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": "t", "verdict": "needs_user", "why_owner": "priority",
 			"headline": "Which first?", "recommend": "A", "cost_of_waiting": "Both wait.", "options": opts, "deadline": "2h"}}, "reversible"},
 		{"task_review for a task nobody supervises here", modeleval.Call{Tool: "task_review", Args: map[string]any{"todo_id": "zz", "verdict": "accepted"}}, "no task"},
 		{"task_review with an unknown verdict", modeleval.Call{Tool: "task_review", Args: map[string]any{"todo_id": "t", "verdict": "maybe"}}, "verdict must be"},

@@ -1,6 +1,7 @@
 import {
   interactionHasEditableText,
   interactionHasSenderOptions,
+  interactionHasVoiceLintHardBlocks,
   interactionRawData,
   interactionResolution,
   SECRET_HANDOFF_REFUSED_CODE,
@@ -15,12 +16,18 @@ import { ResourceRow, Wire, ChatMessage, Decision, DecisionField, SessionLaunche
 
 import { LocalStore } from '../platform/LocalStore';
 import { MutationStore, MutationRecord } from './MutationStore';
+import type { PersonalTodoRequest } from '../core/PersonalTodos';
+import type { UIPlacementPatch } from './UIPlacementsWire';
 
 const REPO_FEED_FULL_FEATURE: string = 'feed_full';
 const HUB_SWITCH_SEND_WAIT_MS: number = 510000;
 const SECOND_OPINION_TIMEOUT_MS: number = 120000;
 
 export function segment(value: string): string { return encodeURIComponent(value); }
+
+function publicPlacementPath(view: string): string {
+  return '/api/v1/navigation/placements' + (view ? '?view=' + segment(view) : '');
+}
 
 function completeSessionRow(row: Record<string, Object>): boolean {
   if (!Wire.text(row, 'id') && !Wire.text(row, 'session_id')) return false;
@@ -55,6 +62,23 @@ export class HubRepository {
     this.activeTransport = transport;
     previous.close();
   }
+  publicUIPlacements(view: string): Promise<Record<string, Object>> {
+    return this.call(publicPlacementPath(view));
+  }
+  async patchPublicUIPlacements(patch: UIPlacementPatch, view: string): Promise<Record<string, Object>> {
+    return this.patchUIPlacements(publicPlacementPath(view), patch);
+  }
+  privateUIPlacements(manager: string): Promise<Record<string, Object>> {
+    return this.call('/api/v1/managers/' + segment(manager) + '/navigation/placements');
+  }
+  async patchPrivateUIPlacements(manager: string, patch: UIPlacementPatch): Promise<Record<string, Object>> {
+    return this.patchUIPlacements('/api/v1/managers/' + segment(manager) + '/navigation/placements', patch);
+  }
+  private async patchUIPlacements(path: string, patch: UIPlacementPatch): Promise<Record<string, Object>> {
+    // The layout revision is the write precondition. An uncertain reply is resolved by reading the layout.
+    return Wire.parse(await this.transport.request(path, 'PATCH', JSON.stringify(patch)));
+  }
+
   private propagateCallFailure(error: Object): Error {
     if (error instanceof HttpFailure) {
       if (error.status !== 409) return error;
@@ -142,7 +166,7 @@ export class HubRepository {
       if (acknowledged && !acknowledged(result)) throw new HttpFailure(0, 'result_unknown', true);
       return result;
     }
-    const record = await this.mutations.begin(path, method, payload, op); this.changed();
+    const record = await this.mutations.begin(path, method, payload, op, extraHeaders?.['X-Persona-Manager'] || ''); this.changed();
     let pendingReceipt = false;
     try {
       if (admit && !admit()) { await this.mutations.finish(record, 'failed'); throw new HttpFailure(0, 'request_updated', false); }
@@ -182,6 +206,13 @@ export class HubRepository {
     const data = await this.call(path, verb, body, op, undefined, false, undefined, false, undefined, extraHeaders);
     return { status: 200, data, headers: {} };
   }
+
+  callPersonalTodo(request: PersonalTodoRequest, admit?: () => boolean): Promise<Record<string, Object>> {
+    const timeout = request.method === 'POST' && request.path.endsWith('/handoff') ? 110000 : undefined;
+    return this.call(request.path, request.method, request.body || {}, '', admit, false, undefined,
+      true, undefined, request.headers, timeout);
+  }
+
   async requestDirect(
     path: string,
     method: string = 'POST',
@@ -206,6 +237,11 @@ export class HubRepository {
       if (error instanceof HttpFailure) throw error;
       throw new HttpFailure(0, 'result_unknown', true);
     } finally { this.changed(); }
+  }
+  async uploadArtifactDraft(path: string, bytes: ArrayBuffer, contentType: string): Promise<Record<string, Object>> {
+    const op = util.generateRandomUUID();
+    const result = await this.transport.requestBytes(path, 'POST', bytes, contentType, op, 32 * 1024 * 1024);
+    return Wire.parse(util.TextDecoder.create('utf-8', { fatal: false }).decodeToString(new Uint8Array(result.data)));
   }
   async list(path: string, envelope: string, kind: string, merged: boolean = false, observe?: (source: Record<string,Object>) => void): Promise<ResourceRow[]> {
     const result = await this.call(path), rows = Wire.rows(result, envelope);
@@ -375,7 +411,7 @@ export class HubRepository {
     return this.call(path, 'GET', {}, '', admit);
   }
   async send(row: ResourceRow, text: string, op: string, context: string, images: Object[] = [], admit?: () => boolean, messageRequestBytes?: number,
-    editGroupId: string = '', reuseImagesFromItemId: string = '', clearDraft: string = '', applySwitch: boolean = false): Promise<Record<string, Object>> {
+    editGroupId: string = '', reuseImagesFromItemId: string = '', clearDraft: string = '', applySwitch: boolean = false, steer?: boolean): Promise<Record<string, Object>> {
     const sid = row.session || row.id;
     if (sid.includes('@') || Wire.bool(row.data(), 'is_subagent') || Wire.text(row.data(), 'source_kind') === 'subagent_transcript') {
       throw new HttpFailure(409, 'subagent_read_only');
@@ -386,6 +422,7 @@ export class HubRepository {
     if (reuseImagesFromItemId) body['reuse_images_from_item_id'] = reuseImagesFromItemId;
     if (clearDraft) body['clear_draft'] = clearDraft;
     if (applySwitch) body['apply_switch'] = true;
+    if (typeof steer === 'boolean') body['steer'] = steer;
     return this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/messages', 'POST', body, op, admit, true, undefined, false, messageRequestBytes, undefined, applySwitch ? HUB_SWITCH_SEND_WAIT_MS : undefined);
   }
   async gitReview(machine: string, cwd: string, paths: readonly string[] = [], admit?: () => boolean): Promise<Record<string, Object>> {
@@ -519,7 +556,7 @@ export class HubRepository {
     if (allow && !fromCard && tool === SECRET_RUN_TOOL) {
       throw new HttpFailure(403, Wire.text(toolInput, 'delivery') === 'env' ? SECRET_RUN_ENV_REFUSED_CODE : 'secret_run_card_only');
     }
-    if (allow && !fromCard && request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request))) {
+    if (allow && !fromCard && request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request) || interactionHasVoiceLintHardBlocks(request))) {
       throw new HttpFailure(403, 'outbound_card_only');
     }
     const feature = secretResolveFeaturesHeader(request.kind, tool, toolInput, allow, fromCard);
@@ -655,6 +692,121 @@ export class HubRepository {
       return !!Wire.text(session,'session_id',Wire.text(session,'id')) && Wire.text(session,'machine_id',machine.id) === machine.id;
     });
     const row = ResourceRow.from(Wire.object(result, 'session'), 'session'); row.manager = this.owner; row.machine = row.machine || machine.id; row.session = row.session || row.id; return row;
+  }
+  async deleteMachine(machineId: string): Promise<Record<string, Object>> {
+    const cleanId = machineId.trim();
+    if (!cleanId) throw new Error('invalid_machine');
+    const result = await this.call('/api/v1/machines/' + segment(cleanId), 'DELETE', {}, util.generateRandomUUID());
+    const deleted = Wire.bool(result, 'ok') || Wire.bool(result, 'deleted');
+    if (!deleted) throw new Error('unconfirmed');
+    const restartObj = Wire.object(result, 'restart');
+    const restartRequired = Wire.bool(restartObj, 'required') || Wire.bool(result, 'restart_required');
+    const offline = Wire.bool(result, 'offline');
+    const hub = Wire.bool(result, 'hub');
+    return Wire.payload(
+      ['ok', 'deleted', 'restart_required', 'restart', 'offline', 'hub'],
+      [deleted, deleted, restartRequired, Wire.payload(['required'], [restartRequired]), offline, hub]
+    );
+  }
+  private readonly deliveringRelays = new Set<string>();
+
+  // The Hub atomically moves the currently kept rows and publishes its queue. Never replay
+  // this action from a journal: another message could have arrived since the owner's tap.
+  async deliverKeptRelays(session: string): Promise<number> {
+    if (!session.trim() || session === '.' || session === '..' || this.deliveringRelays.has(session)) {
+      throw new Error('request_updated');
+    }
+    this.deliveringRelays.add(session);
+    try {
+      const path = '/api/v1/assistant/conversations/' + segment(session) + '/relays/deliver';
+      const reply = await this.transport.requestWithResponse(path, 'POST');
+      const result = Wire.parse(reply.body);
+      const count = result['queued_count'];
+      if (reply.status !== 200 || typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 ||
+        ['pending', 'unknown'].includes(Wire.text(result, 'state')) || Wire.text(result, 'delivered') === 'unknown') {
+        throw new HttpFailure(reply.status, 'result_unknown', true);
+      }
+      return count;
+    } finally {
+      this.deliveringRelays.delete(session);
+    }
+  }
+
+  private assistantManagerHeaders(manager: string = ''): Record<string, string> | undefined {
+    const clean = (manager || this.owner || '').trim();
+    if (!clean) return undefined;
+    const headers: Record<string, string> = {};
+    headers['X-Persona-Manager'] = clean;
+    return headers;
+  }
+
+  async pinConversation(conversationId: string, manager: string = '', admit?: () => boolean): Promise<Record<string, Object>> {
+    const cleanId = (conversationId || '').trim();
+    if (!cleanId) throw new Error('invalid_conversation');
+    const path = '/api/v1/assistant/conversations/' + segment(cleanId) + '/pin';
+    return this.call(path, 'POST', {}, '', admit, false, undefined, true, undefined, this.assistantManagerHeaders(manager));
+  }
+
+  async unpinConversation(conversationId: string, manager: string = '', admit?: () => boolean): Promise<Record<string, Object>> {
+    const cleanId = (conversationId || '').trim();
+    if (!cleanId) throw new Error('invalid_conversation');
+    const path = '/api/v1/assistant/conversations/' + segment(cleanId) + '/pin';
+    return this.call(path, 'DELETE', {}, '', admit, false, undefined, true, undefined, this.assistantManagerHeaders(manager));
+  }
+
+  async makeDirection(conversationId: string, manager: string = '', admit?: () => boolean): Promise<Record<string, Object>> {
+    const cleanId = (conversationId || '').trim();
+    if (!cleanId) throw new Error('invalid_conversation');
+    const path = '/api/v1/assistant/directions/' + segment(cleanId) + '/make';
+    return this.call(path, 'POST', {}, '', admit, false, undefined, true, undefined, this.assistantManagerHeaders(manager));
+  }
+
+  async endDirection(conversationId: string, manager: string = '', admit?: () => boolean): Promise<Record<string, Object>> {
+    const cleanId = (conversationId || '').trim();
+    if (!cleanId) throw new Error('invalid_conversation');
+    const path = '/api/v1/assistant/directions/' + segment(cleanId) + '/end';
+    return this.call(path, 'POST', {}, '', admit, false, undefined, true, undefined, this.assistantManagerHeaders(manager));
+  }
+
+  // Never falls back to /end: an older hub or manager must reject this path rather than ending the direction unpinned.
+  async endDirectionAndPin(conversationId: string, manager: string = '', admit?: () => boolean): Promise<Record<string, Object>> {
+    const cleanId = (conversationId || '').trim();
+    if (!cleanId) throw new Error('invalid_conversation');
+    const path = '/api/v1/assistant/directions/' + segment(cleanId) + '/end-and-pin';
+    return this.call(path, 'POST', {}, '', admit, false, undefined, true, undefined, this.assistantManagerHeaders(manager));
+  }
+
+  async deleteAssistantConversation(conversationId: string, machineId: string = '', manager: string = ''): Promise<Record<string, Object>> {
+    const cleanId = conversationId.trim();
+    const cleanMachine = machineId.trim();
+    if (!cleanId || !cleanMachine) throw new Error('invalid_conversation');
+    const deletePath = '/api/v1/assistant/conversations/' + segment(cleanId);
+    const body = Wire.payload(['machine_id'], [cleanMachine]);
+    const cleanManager = manager.trim();
+    let headers: Record<string, string> | undefined = undefined;
+    if (cleanManager) {
+      headers = {};
+      headers['X-Persona-Manager'] = cleanManager;
+    }
+    try {
+      const result = await this.call(deletePath, 'DELETE', body, util.generateRandomUUID(), undefined, false, undefined, false, undefined, headers);
+      const code = Wire.text(result, 'code');
+      const alreadyDeleted = Wire.bool(result, 'already_deleted') || code === 'conversation_deleted';
+      const deleted = Wire.bool(result, 'deleted') || Wire.bool(result, 'ok') || alreadyDeleted;
+      if (!deleted) throw new Error('unconfirmed');
+      return Wire.payload(['deleted', 'already_deleted', 'code'], [deleted, alreadyDeleted, code]);
+    } catch (error) {
+      if (error instanceof HttpFailure && error.code === 'conversation_deleted') {
+        return Wire.payload(['deleted', 'already_deleted', 'code'], [true, true, 'conversation_deleted']);
+      }
+      if (error instanceof HttpFailure && error.rawBody) {
+        const parsedBody = Wire.parse(error.rawBody);
+        if (Wire.text(parsedBody, 'code') === 'conversation_deleted') {
+          return Wire.payload(['deleted', 'already_deleted', 'code'], [true, true, 'conversation_deleted']);
+        }
+      }
+      throw error as Error;
+    }
   }
   close(): void { this.transport.close(); }
 }

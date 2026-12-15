@@ -101,7 +101,7 @@ An iPhone or iPad app running on a Mac does not offer urgent calls. The Mac's Li
 ### Review meeting calls (#19127)
 
 The weekly review's meeting rings through the same path ([weekly-review.md](weekly-review.md) "The call"): at the time
-the owner booked, the weekly-review module asks the manager to ring (`WeeklyReviewPort.CallMeeting`), as a call with
+the owner booked, the weekly-review extension asks the manager to ring (`appointments.ring`), as a call with
 `why: "review"` whose matter is the review (`review:<id>`). Booking the time was the owner's consent, so the hard gates
 above do not apply: it rings with urgent calls off, needs no rule, quote or card, is not counted toward `daily_cap`, and
 neither keeps an urgent matter ten minutes away nor is kept away by one. It does not ring inside the urgent calls' quiet
@@ -168,6 +168,33 @@ value.
 | `GET` / `PUT /api/v1/assistant/urgent-call`, `POST …/test` | The settings and how many matters rang today; a test call |
 | WebSocket `urgent_call` (ws.broadcast) | `{id, state, conversation}`: ends a ringing call handled elsewhere |
 | Voice `start` | `mode: "call"`, `call_id`; feature `call` |
+
+## End-to-end check
+
+`TestUrgentCallEndToEnd` (`server/internal/hub/urgent_call_e2e_test.go`) rings through every real piece between the
+assistant and the push relay: the assistant's `Service` and its `BusHub` on the hub's bus (`connectAssistant`), the
+hub's `call.ring` and pushes, and one phone (`callHub`) that registered an alert token and a PushKit token with a fake
+relay. The assistant keeps its settings and calls in memory (`urgentCallStore`), so the test needs no database and no
+device. It is an ordinary Go test, not a merge gate of its own. It catches what the component's own tests cannot: the
+manager finds the ring with a type assertion and the hub forwards `urgent_call` by its event type, so a move that loses
+either still compiles.
+
+```
+cd server && go test -count=1 -v -run TestUrgentCallEndToEnd ./internal/hub/
+```
+
+| Subtest | Passes when |
+| --- | --- |
+| The test call (`POST /api/v1/assistant/urgent-call/test`) | The route answers `devices: 1`. The phone gets one `voip` push whose sealed payload opens to `urgent_call` with the call's id and `manager: "assistant"`. The call's row is `ringing`. An app's WebSocket gets `urgent_call` with that id and `state: "ringing"` |
+| A matter that matches a rule: calls turned on through `PUT /api/v1/assistant/urgent-call`, then the `urgent_call` tool as a node's `mcp.call` reaches the manager | The tool answers "Ringing the owner's phone now (call …)", with the same push, row and message as the test call |
+| Calls off: the P0 fallback | The tool answers "Did not ring … Sent it as a P0 notification". The phone gets one `alert` push titled with the matter's title. No call is kept |
+
+The fallback's other paths (a failed gate, a ring no phone took, the pushes after a missed or declined call) are the
+manager's tests, on a fake hub: `go test -tags assistant_shard,assistant_inbox -run TestUrgent ./internal/assistant/`.
+
+What needs a real iPhone stays manual. On a phone paired with the hub, Settings › Notifications › Urgent Calls › Test
+Call rings it as an incoming call within a few seconds. With urgent calls off, a matter the assistant would have called
+about arrives as a P0 notification instead.
 
 ## Counting
 

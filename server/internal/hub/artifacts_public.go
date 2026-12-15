@@ -14,6 +14,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/pageruntime"
+	"github.com/nwverse/persona/server/internal/publicpage"
 )
 
 const (
@@ -70,49 +73,72 @@ func (a *artifactIngress) enter(remoteAddr, tokenHash string, isHTML bool, limit
 	if a.active >= 64 {
 		return nil, false
 	}
-	consume := func(key string, ratePerSec, burst float64) bool {
+	prepare := func(key string, ratePerSec, burst float64) (artifactBucket, bool) {
 		b, ok := a.buckets[key]
 		if !ok {
-			if len(a.buckets) >= 8192 {
-				oldest, at := "", now
-				for k, v := range a.buckets {
-					if !v.timeSeen.After(at) {
-						oldest, at = k, v.timeSeen
-					}
-				}
-				delete(a.buckets, oldest)
-			}
 			b = artifactBucket{credit: burst, at: now}
 		}
-		b.credit = min(burst, b.credit+now.Sub(b.at).Seconds()*ratePerSec)
-		b.at, b.timeSeen = now, now
-		if b.credit < 1 {
-			a.buckets[key] = b
-			return false
+		if elapsed := now.Sub(b.at); elapsed > 0 {
+			b.credit = min(burst, b.credit+elapsed.Seconds()*ratePerSec)
 		}
-		b.credit--
+		b.at, b.timeSeen = now, now
+		return b, ok
+	}
+	store := func(key string, b artifactBucket, existed bool, keepKey string) {
+		if !existed && len(a.buckets) >= 8192 {
+			var oldest string
+			var at time.Time
+			for k, v := range a.buckets {
+				if k == keepKey {
+					continue
+				}
+				if oldest == "" || v.timeSeen.Before(at) {
+					oldest, at = k, v.timeSeen
+				}
+			}
+			if oldest != "" {
+				delete(a.buckets, oldest)
+			}
+		}
 		a.buckets[key] = b
-		return true
 	}
 
 	if isHTML {
+		ipKeyFull := "html:ip:" + ipKey
 		ipRate := float64(limits.RateLimitIPPerMin) / 60.0
 		ipBurst := max(10.0, float64(limits.RateLimitIPPerMin)/4.0)
-		if !consume("html:ip:"+ipKey, ipRate, ipBurst) {
+		ipB, ipExisted := prepare(ipKeyFull, ipRate, ipBurst)
+		if ipB.credit < 1 {
+			store(ipKeyFull, ipB, ipExisted, "")
 			return nil, false
 		}
 		if tokenHash != "" {
+			tokKeyFull := "html:tok:" + tokenHash
 			tokRate := float64(limits.RateLimitTokenPerMin) / 60.0
 			tokBurst := max(15.0, float64(limits.RateLimitTokenPerMin)/4.0)
-			if !consume("html:tok:"+tokenHash, tokRate, tokBurst) {
+			tokB, tokExisted := prepare(tokKeyFull, tokRate, tokBurst)
+			if tokB.credit < 1 {
+				store(tokKeyFull, tokB, tokExisted, "")
 				return nil, false
 			}
+			ipB.credit--
+			tokB.credit--
+			store(ipKeyFull, ipB, ipExisted, "")
+			store(tokKeyFull, tokB, tokExisted, ipKeyFull)
+		} else {
+			ipB.credit--
+			store(ipKeyFull, ipB, ipExisted, "")
 		}
 	} else {
 		// Subresources do not consume the HTML page-open bucket; guard with a generous safety ceiling.
-		if !consume("asset:ip:"+ipKey, 20.0, 200.0) {
+		assetKeyFull := "asset:ip:" + ipKey
+		b, existed := prepare(assetKeyFull, 20.0, 200.0)
+		if b.credit < 1 {
+			store(assetKeyFull, b, existed, "")
 			return nil, false
 		}
+		b.credit--
+		store(assetKeyFull, b, existed, "")
 	}
 
 	a.active++
@@ -123,17 +149,35 @@ func (a *artifactIngress) enter(remoteAddr, tokenHash string, isHTML bool, limit
 	}, true
 }
 
-func artifactNotFound(w http.ResponseWriter, r *http.Request) {
+func artifactUnavailableHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Robots-Tag", "noindex, noarchive, nofollow")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", publicpage.UnavailableCSP())
+}
+
+func artifactNotFoundJSON(w http.ResponseWriter, r *http.Request) {
+	artifactUnavailableHeaders(w)
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusNotFound)
 	if r == nil || r.Method != http.MethodHead {
-		_, _ = w.Write([]byte("Not Found\n"))
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": "not_found", "error": i18n.T(i18n.En, "sharing.unavailable_heading")})
 	}
+}
+
+func artifactNotFound(w http.ResponseWriter, r *http.Request) {
+	apiPath := r != nil && strings.HasPrefix(r.URL.Path, "/api/") &&
+		!strings.HasPrefix(r.URL.Path, publicArtifactSitePrefix) &&
+		!strings.HasPrefix(r.URL.Path, publicArtifactPreviewPrefix)
+	if publicpage.WantsJSON(r, apiPath) {
+		artifactNotFoundJSON(w, r)
+		return
+	}
+	artifactUnavailableHeaders(w)
+	publicpage.WriteUnavailableHTML(w, r, http.StatusNotFound)
 }
 
 func isArtifactHTMLRequestPath(rel string) bool {
@@ -151,8 +195,17 @@ func isArtifactHTMLRequestPath(rel string) bool {
 func (h *Hub) artifactsDispatcher(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if canonOrigin, matched := h.artifactsHostMatch(r.Host); matched {
-			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			// A page with a real origin could register a Service Worker that keeps serving it from cache after it is
+			// taken offline: refuse every worker script fetch (the registration fails).
+			if r.Header.Get("Service-Worker") != "" {
 				artifactNotFound(w, r)
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && !artifactPublishingWriteRoute(r) {
+				artifactNotFound(w, r)
+				return
+			}
+			if publicpage.ServeFavicon(w, r) {
 				return
 			}
 			if r.URL.Path == "/robots.txt" && r.URL.RawPath == "" {
@@ -160,7 +213,7 @@ func (h *Hub) artifactsDispatcher(next http.Handler) http.Handler {
 				w.Header().Set("X-Content-Type-Options", "nosniff")
 				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 				body := "User-agent: *\nDisallow: /\n"
-				if h.cfg != nil && h.cfg.Artifacts != nil && h.cfg.Artifacts.AllowIndexing {
+				if h.artifactsAllowIndexing() {
 					body = "User-agent: *\nAllow: /\n"
 				}
 				w.WriteHeader(http.StatusOK)
@@ -204,11 +257,33 @@ func (h *Hub) artifactsDispatcher(next http.Handler) http.Handler {
 				return
 			}
 
+			isPreview := internalPrefix == publicArtifactPreviewPrefix
+			_, rel, _ := strings.Cut(rest, "/")
+			if !artifactPublishingMethodAllowed(r.Method, rel, isPreview) {
+				artifactNotFound(w, r)
+				return
+			}
+
 			r2 := r.Clone(context.WithValue(r.Context(), artifactServedOriginKey{}, canonOrigin))
 			r2.URL.Path = internalPrefix + rest
 			r2.URL.RawPath = ""
 			r2.Header.Del("Authorization")
-			r2.Header.Del("Cookie")
+			if !isPreview && isArtifactPlatformPath(rel) {
+				// Only the owner's sign-in cookie, and only on the platform routes; files never see a cookie.
+				onlyArtifactOwnerCookie(r2.Header, canonOrigin)
+			} else {
+				r2.Header.Del("Cookie")
+			}
+			r2.Header.Del(hdrArtifactServedOrigin)
+			r2.Header.Del(hdrArtifactAppOrigin)
+			if h.isMember() {
+				// The center checks a write's Origin against the publishing origin the request arrived on, and sends a
+				// signing-in owner back to this hub's web app, where they are already signed in.
+				r2.Header.Set(hdrArtifactServedOrigin, canonOrigin)
+				if apps := h.localArtifactAppOrigins(); len(apps) > 0 {
+					r2.Header.Set(hdrArtifactAppOrigin, apps[0])
+				}
+			}
 			r2.Header.Del("X-Persona-CSRF")
 			compat.DelHeader(r2.Header, hdrPeerSource)
 			compat.DelHeader(r2.Header, hdrPeerTTL)
@@ -220,7 +295,7 @@ func (h *Hub) artifactsDispatcher(next http.Handler) http.Handler {
 
 		// Non-artifact hosts must NEVER serve published sites or pre-publish previews.
 		if strings.HasPrefix(r.URL.Path, publicArtifactSitePrefix) || strings.HasPrefix(r.URL.Path, publicArtifactPreviewPrefix) {
-			artifactNotFound(w, r)
+			artifactNotFoundJSON(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -244,14 +319,7 @@ func (h *Hub) centerArtifacts(next http.Handler) http.Handler {
 }
 
 func (h *Hub) serveCenterArtifact(w http.ResponseWriter, r *http.Request, isPreview bool) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		artifactNotFound(w, r)
-		return
-	}
-	origin, _ := r.Context().Value(artifactServedOriginKey{}).(string)
-	if origin == "" {
-		origin = h.artifactsOrigin()
-	}
+	origin := h.artifactServedOrigin(r)
 	if origin == "" {
 		artifactNotFound(w, r)
 		return
@@ -273,6 +341,14 @@ func (h *Hub) serveCenterArtifact(w http.ResponseWriter, r *http.Request, isPrev
 		return
 	}
 	if strings.Contains(rel, "\\") || strings.Contains(rel, "\x00") || strings.Contains(rel, "..") {
+		artifactNotFound(w, r)
+		return
+	}
+	if isArtifactPlatformPath(rel) {
+		h.serveArtifactPlatform(w, r, isPreview, token, rel)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		artifactNotFound(w, r)
 		return
 	}
@@ -396,6 +472,13 @@ func (h *Hub) serveCenterArtifact(w http.ResponseWriter, r *http.Request, isPrev
 		}
 	}
 
+	if strings.HasPrefix(string(matched.ContentType), "text/html") {
+		if isPreview {
+			body = injectArtifactRuntime(body, pageruntime.PreviewNamespace(token), publicMount+token+"/", true)
+		} else {
+			body = injectArtifactRuntime(body, pageruntime.Namespace(artifactID), publicMount+token+"/", false)
+		}
+	}
 	if !isPreview && h.cfg != nil && h.cfg.Artifacts != nil && h.cfg.Artifacts.Banner &&
 		strings.HasPrefix(string(matched.ContentType), "text/html") && cleaned == entryPath {
 		body = injectArtifactBanner(body)

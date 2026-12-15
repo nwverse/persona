@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -68,7 +69,7 @@ func gatewayOrUpstreamTurnFailure(c proto.Session) (string, bool) {
 	switch turnErrorCode(text) {
 	case proto.TurnErrorNotLoggedIn, proto.TurnErrorAuthFailed, proto.TurnErrorRateLimited,
 		proto.TurnErrorToolSearchUnsupported, proto.TurnErrorModelFallbackUnavailable, proto.TurnErrorImagesTooLarge,
-		proto.TurnErrorContextTooLong:
+		proto.TurnErrorMediaBudgetExceeded, proto.TurnErrorContextTooLong:
 		return "", false
 	}
 	if !modelretry.GatewayOrUpstreamFailure(text) {
@@ -130,6 +131,12 @@ func (s *Service) noteUpstreamRow(machine string, c proto.Session, now time.Time
 		count:   n,
 		at:      now,
 	}
+}
+
+// noteCapacityRow updates short-lived capacity and shared channel 429 cooldowns from stopped session rows.
+func (s *Service) noteCapacityRow(machine string, c proto.Session, now time.Time) {
+	errText, _ := latestTurnError(c)
+	s.models().ObserveSessionTurn(context.Background(), machine, c, errText, s.triageCfg(context.Background()), now)
 }
 
 func (s *Service) pruneGoneUpstream(machine string, list []proto.Session) {

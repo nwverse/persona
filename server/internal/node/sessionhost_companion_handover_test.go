@@ -43,10 +43,9 @@ func startHostedAgyCompanion(t *testing.T) *hostedAgyCompanion {
 	agyBridgeProbeEvery = 10 * time.Millisecond
 	findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
 	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-		script := fmt.Sprintf("echo start >> %q; trap 'echo stopped >> %q; exit 0' TERM; while :; do sleep 0.02; done", co.marks, co.marks)
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(co.marks, "start"), nil
 	}
-	co.host = NewRuntimeHost("test", co.socket)
+	co.host = NewRuntimeHost("test", co.data, co.socket)
 	co.host.setAgyBridge(true)
 	t.Cleanup(func() { co.host.setAgyBridge(false) })
 	waitFor(t, "the companion started", func() bool { return slices.Equal(starts(co.marks), []string{"start"}) })
@@ -177,8 +176,8 @@ func TestRunnerSessionHostListsCompanionsByTheirRuntime(t *testing.T) {
 	}
 }
 
-// A hot handover of a node holding the Antigravity companion beside another session (a terminal Agent here, as in
-// the field) goes through the whole state machine: the exit's snapshot lists the companion under companions, and the
+// A hot handover of a node holding the Antigravity companion beside another session (a terminal Agent here) goes
+// through the whole state machine: the exit's snapshot lists the companion under companions, and the
 // node that takes the generation back verifies it against what the hosts hold now with nothing unexpected and nothing
 // missing, the same digest before and after, commits it, and supervises the same companion process under the same
 // instance. Before the stdio host reported the role, the companion was found "held by the stdio host but not in the
@@ -228,9 +227,9 @@ func TestAgyCompanionHotHandoverVerifiesBesideAnotherSession(t *testing.T) {
 		t.Fatalf("the companion after the hot exit: %+v %v", health, err)
 	}
 
-	// The next node process (a deployment restart of the same image: TakeBack, as in the field).
+	// The next node process is a deployment restart of the same image: TakeBack.
 	adoptingGeneration(snap)
-	next := NewRuntimeHost("test", co.socket)
+	next := NewRuntimeHost("test", co.data, co.socket)
 	next.autoCompanions = true
 	next.setAgyBridge(true)
 	t.Cleanup(func() { next.setAgyBridge(false) })
@@ -331,7 +330,7 @@ func TestAgyCompanionSurvivesANodeKilledOutright(t *testing.T) {
 		t.Fatalf("pending %+v adopting %v", pending, adopting)
 	}
 
-	next := NewRuntimeHost("test", co.socket)
+	next := NewRuntimeHost("test", co.data, co.socket)
 	next.autoCompanions = true
 	next.setAgyBridge(true)
 	t.Cleanup(func() { next.setAgyBridge(false) })

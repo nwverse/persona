@@ -1306,3 +1306,315 @@ test('sessions archived in opencode (time_archived set) are not revived by creat
     return !ids.includes('ses_created_arch') && !ids.includes('ses_pinned_arch')
   })
 })
+
+test('ensureAssistantMcp releases routes on registration error, coalesces concurrent starts, and cleans up mid-registration deletes', async (t) => {
+  const n = await startFakeNode(t, { tools: [] })
+  const d = fakeDb()
+  const host = createOpencodeHost(
+    { openDb: d.openDb, pid: 4254, home: '/home/u' },
+    { socketPath: n.path, retryMs: 20, pushDelayMs: 5, answerFirst: 'local' },
+  )
+  t.after(() => host.stop())
+
+  const dir1 = '/home/u/.persona/assistant'
+  const dir2 = '/home/u/.persona/assistant-del'
+  const mcpAdded = []
+  let seq = 0
+  let addCount = 0
+  let releaseConcurrentAdd
+  let concurrentAddEntered
+  const concurrentAddReady = new Promise((resolve) => { concurrentAddEntered = resolve })
+  let secondConcurrentCreated
+  const secondConcurrentCreateReady = new Promise((resolve) => { secondConcurrentCreated = resolve })
+  let releaseDeletedAdd
+  let deletedAddEntered
+  const deletedAddReady = new Promise((resolve) => { deletedAddEntered = resolve })
+
+  const ctx1 = fakeCtx(dir1)
+  const ctx2 = fakeCtx(dir2)
+  const makeCreate = () => async () => {
+    const id = `ses_mcp_${++seq}`
+    if (seq === 3) secondConcurrentCreated()
+    return { id, title: '' }
+  }
+  const makeMcpAdd = () => async (args) => {
+    addCount++
+    mcpAdded.push(args)
+    if (args.directory === dir1 && addCount === 1) {
+      throw new Error('synthetic mcp add failure')
+    }
+    if (args.directory === dir1 && addCount === 2) {
+      concurrentAddEntered()
+      await new Promise((resolve) => { releaseConcurrentAdd = resolve })
+      return {}
+    }
+    if (args.directory === dir2 && mcpAdded.filter((a) => a.directory === dir2).length === 1) {
+      deletedAddEntered()
+      await new Promise((resolve) => { releaseDeletedAdd = resolve })
+      return {}
+    }
+    return {}
+  }
+  ctx1.session.create = makeCreate()
+  ctx2.session.create = makeCreate()
+  ctx1.mcp = { add: makeMcpAdd() }
+  ctx2.mcp = { add: makeMcpAdd() }
+  host.register(ctx1)
+  host.register(ctx2)
+  await n.ready
+
+  const pingRoute = (config) => fetch(config.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...config.headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+  })
+
+  // 1. Failed ctx.mcp.add must release its allocated HTTP MCP route instead of leaking it.
+  await n.peer.call('session.start', { cwd: dir1, assistant: true })
+  assert.equal(mcpAdded.length, 1)
+  const failedRes = await pingRoute(mcpAdded[0].config)
+  assert.equal(failedRes.status, 404, 'failed MCP registration must release its allocated route')
+
+  // 2. Two concurrent starts in the same directory must coalesce into a single MCP registration.
+  const firstConcurrent = n.peer.call('session.start', { cwd: dir1, assistant: true })
+  await concurrentAddReady
+  const secondConcurrent = n.peer.call('session.start', { cwd: dir1, assistant: true })
+  await secondConcurrentCreateReady
+  await new Promise((resolve) => setImmediate(resolve))
+  releaseConcurrentAdd()
+  await Promise.all([firstConcurrent, secondConcurrent])
+  const dir1Adds = mcpAdded.filter((a) => a.directory === dir1)
+  assert.equal(dir1Adds.length, 2, 'concurrent starts must not register duplicate routes for the same directory')
+  assert.equal((await pingRoute(dir1Adds[1].config)).status, 200)
+
+  // 3. Deleting the owning session mid-registration must release the route and allow a later session to wire the directory.
+  t.after(() => { releaseConcurrentAdd?.(); releaseDeletedAdd?.() })
+  const doomedStart = n.peer.call('session.start', { cwd: dir2, assistant: true })
+  await deletedAddReady
+  const deletedSessionId = `ses_mcp_${seq}`
+  host.runtime.sessionsChanged(0)
+  await until('doomed session listed', () => n.last('runtime.sessions')?.sessions?.some((s) => s.session_id === deletedSessionId))
+  ctx1.emit('session.deleted', { sessionID: deletedSessionId })
+  await until('session.deleted handled by forget()', () => !n.last('runtime.sessions')?.sessions?.some((s) => s.session_id === deletedSessionId))
+  releaseDeletedAdd()
+  await doomedStart
+  const doomedRoute = mcpAdded.find((a) => a.directory === dir2)
+  assert.equal((await pingRoute(doomedRoute.config)).status, 404, 'route for a session deleted mid-registration must be released')
+
+  // A subsequent live session in dir2 must register a fresh, working MCP route.
+  await n.peer.call('session.start', { cwd: dir2, assistant: true })
+  const dir2Adds = mcpAdded.filter((a) => a.directory === dir2)
+  assert.equal(dir2Adds.length, 2, 'directory must not remain poisoned after mid-registration delete')
+  assert.equal((await pingRoute(dir2Adds[1].config)).status, 200)
+})
+
+test('OpenCode 2.x job table surfaces background shell jobs, filters old/non-shell rows, handles DBs without job, and refreshes on events', async (t) => {
+  const baseNow = Date.parse('2026-12-14T12:00:00.000Z')
+  const h = 60 * 60 * 1000
+  let clock = baseNow
+  const d = fakeDb()
+  d.session('ses_bg', { title: 'Background runner', updated: baseNow - 5 * 60 * 1000 })
+  d.user('ses_bg', 1, 'start long task')
+  d.assistant('ses_bg', 2, 'Started in background.')
+  // Session older than listDays (7d) with a running shell stays pinned.
+  d.session('ses_old_pin', { title: 'Long running worker', updated: baseNow - 10 * 24 * h })
+  d.user('ses_old_pin', 1, 'run daemon')
+  d.assistant('ses_old_pin', 2, 'Running.')
+
+  const { n, host } = await setup(t, { db: d, now: () => clock, listDays: 7 })
+  const ctx = fakeCtx()
+  host.register(ctx)
+  await n.ready
+
+  // 1. Pre-job schema (OpenCode 1.x / older 2.x without `job` table): lists cleanly with no background fields.
+  await until('pre-job session listed', () => n.last('runtime.sessions')?.sessions.some((s) => s.session_id === 'ses_bg'))
+  const preRow = n.last('runtime.sessions').sessions.find((s) => s.session_id === 'ses_bg')
+  assert.equal(preRow.background, undefined)
+  assert.equal(preRow.background_ended, undefined)
+
+  // 2. Live upgrade adding the OpenCode 2.x `job` table is picked up without restart.
+  d.db.exec(`create table job (
+    notification_id text primary key,
+    id text not null,
+    session_id text not null,
+    child_session_id text,
+    kind text not null,
+    title text,
+    status text not null,
+    output text,
+    error text,
+    recovery text not null,
+    time_created integer not null,
+    time_updated integer not null
+  );
+  create index job_session_idx on job (session_id);`)
+  const insertJob = (j) => {
+    d.db.prepare('insert or replace into job (notification_id, id, session_id, child_session_id, kind, title, status, output, error, recovery, time_created, time_updated) values (?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(
+        j.notification_id,
+        j.id,
+        j.session_id,
+        j.child_session_id ?? null,
+        j.kind ?? 'shell',
+        j.title ?? null,
+        j.status,
+        j.output ?? null,
+        j.error ?? null,
+        typeof j.recovery === 'string' ? j.recovery : JSON.stringify(j.recovery ?? {}),
+        j.time_created,
+        j.time_updated,
+      )
+  }
+
+  insertJob({
+    notification_id: 'msg_job_run',
+    id: 'sh_run_1',
+    session_id: 'ses_bg',
+    kind: 'shell',
+    title: 'Run integration tests',
+    status: 'running',
+    recovery: { kind: 'shell', sessionID: 'ses_bg', shellID: 'sh_run_1', command: 'npm run test:int' },
+    time_created: baseNow - 30 * 60 * 1000,
+    time_updated: baseNow - 30 * 60 * 1000,
+  })
+  insertJob({
+    notification_id: 'msg_job_done',
+    id: 'sh_done_1',
+    session_id: 'ses_bg',
+    kind: 'shell',
+    title: 'Build bundle',
+    status: 'completed',
+    recovery: { kind: 'shell', sessionID: 'ses_bg', shellID: 'sh_done_1', command: 'npm run build' },
+    time_created: baseNow - 3 * h,
+    time_updated: baseNow - 2 * h,
+  })
+  insertJob({
+    notification_id: 'msg_job_err',
+    id: 'sh_err_1',
+    session_id: 'ses_bg',
+    kind: 'shell',
+    title: 'Typecheck',
+    status: 'error',
+    recovery: { kind: 'shell', sessionID: 'ses_bg', shellID: 'sh_err_1', command: 'npm run typecheck' },
+    time_created: baseNow - 2 * h,
+    time_updated: baseNow - 1 * h,
+  })
+  insertJob({
+    notification_id: 'msg_job_cancel',
+    id: 'sh_cancel_1',
+    session_id: 'ses_bg',
+    kind: 'shell',
+    title: 'tail -f app.log',
+    status: 'cancelled',
+    recovery: { kind: 'shell', sessionID: 'ses_bg', shellID: 'sh_cancel_1', command: 'tail -f app.log' },
+    time_created: baseNow - 90 * 60 * 1000,
+    time_updated: baseNow - 15 * 60 * 1000,
+  })
+  // >24h old completed shell must be excluded.
+  insertJob({
+    notification_id: 'msg_job_old',
+    id: 'sh_old_1',
+    session_id: 'ses_bg',
+    kind: 'shell',
+    title: 'Stale build',
+    status: 'completed',
+    recovery: { kind: 'shell', sessionID: 'ses_bg', shellID: 'sh_old_1', command: 'make old' },
+    time_created: baseNow - 30 * h,
+    time_updated: baseNow - 25 * h,
+  })
+  // Non-shell jobs must be excluded.
+  insertJob({
+    notification_id: 'msg_job_sub',
+    id: 'sub_1',
+    session_id: 'ses_bg',
+    child_session_id: 'ses_child_1',
+    kind: 'subagent',
+    title: 'Explore codebase',
+    status: 'running',
+    recovery: { kind: 'subagent', parentSessionID: 'ses_bg', childSessionID: 'ses_child_1', description: 'Explore' },
+    time_created: baseNow - 10 * 60 * 1000,
+    time_updated: baseNow - 10 * 60 * 1000,
+  })
+  // Running shell on an older session pins it in listSessions().
+  insertJob({
+    notification_id: 'msg_job_pin',
+    id: 'sh_pin_1',
+    session_id: 'ses_old_pin',
+    kind: 'shell',
+    title: 'Long job',
+    status: 'running',
+    recovery: { kind: 'shell', sessionID: 'ses_old_pin', shellID: 'sh_pin_1', command: 'python worker.py' },
+    time_created: baseNow - 26 * h,
+    time_updated: baseNow - 26 * h,
+  })
+
+  // Trigger immediate refresh via OpenCode 2.x `experimental.job.updated` event (no top-level sessionID).
+  ctx.emit('experimental.job.updated', { info: { id: 'sh_run_1', sessionID: 'ses_bg', kind: 'shell', status: 'running' } })
+  await until('background shells surfaced on experimental.job.updated', () => {
+    const row = n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === 'ses_bg')
+    return row?.background?.length === 1 && row?.background_ended?.length === 3
+  })
+
+  const row = n.last('runtime.sessions').sessions.find((s) => s.session_id === 'ses_bg')
+  assert.equal(row.status, 'done')
+  assert.deepEqual(row.background, [{
+    id: 'sh_run_1',
+    kind: 'shell',
+    description: 'Run integration tests',
+    command: 'npm run test:int',
+    started_at: new Date(baseNow - 30 * 60 * 1000).toISOString(),
+  }])
+  assert.deepEqual(row.background_ended, [
+    {
+      id: 'sh_done_1',
+      kind: 'shell',
+      description: 'Build bundle',
+      command: 'npm run build',
+      started_at: new Date(baseNow - 3 * h).toISOString(),
+      status: 'completed',
+      ended_at: new Date(baseNow - 2 * h).toISOString(),
+    },
+    {
+      id: 'sh_err_1',
+      kind: 'shell',
+      description: 'Typecheck',
+      command: 'npm run typecheck',
+      started_at: new Date(baseNow - 2 * h).toISOString(),
+      status: 'failed',
+      ended_at: new Date(baseNow - 1 * h).toISOString(),
+    },
+    {
+      id: 'sh_cancel_1',
+      kind: 'shell',
+      command: 'tail -f app.log',
+      started_at: new Date(baseNow - 90 * 60 * 1000).toISOString(),
+      status: 'killed',
+      ended_at: new Date(baseNow - 15 * 60 * 1000).toISOString(),
+    },
+  ])
+  const pinnedRow = n.last('runtime.sessions').sessions.find((s) => s.session_id === 'ses_old_pin')
+  assert.equal(pinnedRow?.background?.[0]?.id, 'sh_pin_1')
+
+  // 3. Completing the shell + emitting a synthetic inbox notification clears `background` and adds it to `background_ended`.
+  clock = baseNow + 60 * 1000
+  insertJob({
+    notification_id: 'msg_job_run',
+    id: 'sh_run_1',
+    session_id: 'ses_bg',
+    kind: 'shell',
+    title: 'Run integration tests',
+    status: 'completed',
+    recovery: { kind: 'shell', sessionID: 'ses_bg', shellID: 'sh_run_1', command: 'npm run test:int' },
+    time_created: baseNow - 30 * 60 * 1000,
+    time_updated: clock,
+  })
+  ctx.emit('session.inbox.enqueued', { sessionID: 'ses_bg', item: { type: 'synthetic' } })
+  await until('completed shell moved to background_ended', () => {
+    const cur = n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === 'ses_bg')
+    return cur && cur.background === undefined && cur.background_ended?.length === 4
+  })
+  const settled = n.last('runtime.sessions').sessions.find((s) => s.session_id === 'ses_bg')
+  assert.equal(settled.background_ended.at(-1).id, 'sh_run_1')
+  assert.equal(settled.background_ended.at(-1).status, 'completed')
+  assert.equal(settled.background_ended.at(-1).ended_at, new Date(clock).toISOString())
+})

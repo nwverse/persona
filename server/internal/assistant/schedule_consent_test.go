@@ -120,23 +120,18 @@ func TestScheduleConsentCurrentTurnOwnerRequestDirect(t *testing.T) {
 		s := newStorelessService(t, f)
 		setTasks(s)
 		attestScheduleOwnerTurn(t, s, f, "server", "chat-1", "每天早上9点帮我发早报")
-
-		args, _ := json.Marshal(map[string]any{
-			"title":          "早报",
-			"prompt":         "汇总今天的日程和重点邮件",
-			"time":           "09:00",
-			"push":           "every",
-			"user_requested": true,
-		})
-		out, err := s.runTool(t.Context(), "server", "chat-1", "schedule_routine", args)
-		if err != nil || !strings.Contains(out, "Saved ") {
-			t.Fatalf("expected direct create, got out=%q err=%v", out, err)
+		// Push every needs no low-distraction card either: the call returns within seconds, never waiting on one.
+		res := awaitConsentResult(t, startConsentToolCall(t.Context(), s, "server", "chat-1", "schedule_routine", map[string]any{
+			"title": "早报", "prompt": "汇总今天的日程和重点邮件", "time": "09:00", "push": "every", "user_requested": true,
+		}))
+		if res.err != nil || !strings.Contains(res.out, "Saved ") {
+			t.Fatalf("expected direct create, got out=%q err=%v", res.out, res.err)
 		}
 		if pending := s.pendingInteractions(); len(pending) != 0 {
 			t.Fatalf("expected 0 pending cards, got %+v", pending)
 		}
 		tasks := s.schedule().TasksView(t.Context(), nil)
-		if len(tasks) != 1 || tasks[0].Title != "早报" || tasks[0].Time != "09:00" {
+		if len(tasks) != 1 || tasks[0].Title != "早报" || tasks[0].Time != "09:00" || tasks[0].NoticeGrant == "" {
 			t.Fatalf("saved tasks = %+v", tasks)
 		}
 	})
@@ -257,6 +252,22 @@ func TestScheduleConsentCurrentTurnOwnerRequestDirect(t *testing.T) {
 			t.Fatalf("expected 0 pending cards, got %+v", pending)
 		}
 	})
+}
+
+// The owner's own words count without the phrasing the checker once knew: "至少一个小时要去巡视一遍" scheduled a
+// 1h follow-up in that very turn and still got a card (#4902986).
+func TestScheduleConsentColloquialFrequencyIsDirect(t *testing.T) {
+	f := newFakeHub().withMachine()
+	svc := newStorelessService(t, f)
+	setTasks(svc)
+	attestScheduleOwnerTurn(t, svc, f, "server", "chat-1", "至少一个小时要去巡视一遍")
+	args, _ := json.Marshal(map[string]any{"every": "1h", "title": "巡检", "prompt": "检查部署", "push": "asked", "user_requested": true})
+	if out, err := svc.runTool(t.Context(), "server", "chat-1", "schedule_followup", args); err != nil || !strings.Contains(out, "Scheduled ") {
+		t.Fatalf("expected a direct followup, out=%q err=%v", out, err)
+	}
+	if pending := svc.pendingInteractions(); len(pending) != 0 {
+		t.Fatalf("expected no card, got %+v", pending)
+	}
 }
 
 // Case 2: Model-inferred recurring creates require a phone confirmation card,

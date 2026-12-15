@@ -13,7 +13,40 @@
               "title": "Review the draft",
               "phase": "waiting",
               "updated_at": "2026-01-12T08:00:00Z",
-              "wait": {"kind": "dependency", "reason": "Waiting for the draft"}
+              "wait": {
+                "kind": "dependency",
+                "reason": "Waiting for the draft"
+              },
+              "role_pipeline": {
+                "state": "pending_review",
+                "current": 1,
+                "total": 2,
+                "rework_rounds": 0,
+                "max_rework_rounds": 2,
+                "stages": [
+                  {
+                    "id": "investigate",
+                    "kind": "investigate",
+                    "role": "@codeinsight",
+                    "runtime": "claude",
+                    "done": true
+                  },
+                  {
+                    "id": "review",
+                    "kind": "review",
+                    "role": "@review",
+                    "runtime": "claude",
+                    "done": true
+                  }
+                ],
+                "last_head": "0123456789abcdef0123456789abcdef01234567",
+                "last_artifact": "findings.md",
+                "last_swap": {
+                  "from_role": "@dev",
+                  "to_role": "@fast"
+                },
+                "updated_at": "2026-01-12T08:00:00Z"
+              }
             },
             {
               "id": "task-1",
@@ -23,7 +56,11 @@
               "updated_at": "2026-01-12T07:00:00Z"
             }
           ],
-          "counts": {"open": 4, "closed": 1, "needs_you": 2},
+          "counts": {
+            "open": 4,
+            "closed": 1,
+            "needs_you": 2
+          },
           "next_cursor": "page-2"
         }
       }
@@ -57,11 +94,46 @@
       }
     },
     {
+      "name": "a task blocked by another, named by its title (#26743)",
+      "schema": "task-core",
+      "expected": {
+        "definition": "TaskList",
+        "value": {
+          "tasks": [
+            {
+              "id": "task-4",
+              "manager": "assistant",
+              "title": "Generate the report",
+              "phase": "waiting",
+              "updated_at": "2026-01-12T09:00:00Z",
+              "wait": {"kind": "dependency", "blocked_by": [{"id": "task-3", "title": "Organize the test data"}]}
+            },
+            {
+              "id": "task-3",
+              "manager": "assistant",
+              "title": "Organize the test data",
+              "phase": "idle",
+              "updated_at": "2026-01-12T08:30:00Z",
+              "idle": {"reason": "not_started"}
+            }
+          ],
+          "counts": {"open": 2, "closed": 0, "needs_you": 0}
+        }
+      }
+    },
+    {
       "name": "empty last page",
       "schema": "task-core",
       "expected": {
         "definition": "TaskList",
-        "value": {"tasks": [], "counts": {"open": 0, "closed": 0, "needs_you": 0}}
+        "value": {
+          "tasks": [],
+          "counts": {
+            "open": 0,
+            "closed": 0,
+            "needs_you": 0
+          }
+        }
       }
     },
     {
@@ -88,6 +160,33 @@
           "updated_at": "2026-01-12T09:00:00Z",
           "summary": "Build in progress",
           "url": "https://example.com/runs/Build-27"
+        }
+      }
+    },
+    {
+      "name": "the owner's Done while the task's Agent still runs a loop (#25811)",
+      "schema": "todo-view",
+      "expected": {
+        "definition": "TodoStillRunning",
+        "value": {
+          "machine_id": "mac-mini",
+          "session_id": "session-7",
+          "agent": "Fix the export button",
+          "kinds": ["loop"]
+        }
+      }
+    },
+    {
+      "name": "every kind the Agent still runs, in order, with its scheduled wake (#25811)",
+      "schema": "todo-view",
+      "expected": {
+        "definition": "TodoStillRunning",
+        "value": {
+          "machine_id": "mac-mini",
+          "session_id": "session-7",
+          "agent": "Fix the export button",
+          "kinds": ["loop", "background", "monitor", "wake"],
+          "wake_at": "2026-01-12T09:30:00Z"
         }
       }
     }

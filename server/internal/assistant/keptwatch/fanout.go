@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// The per-sender wake cap of conversation_send (11-23: the main conversation sent the same round to 10 leader
-// conversations three times in 12 minutes, and all 30 woke). A sender that wakes Wide or more conversations within
+// The per-sender wake cap of conversation_send (a sender that fans the same round out to many conversations must
+// not wake them all). A sender that wakes Wide or more conversations within
 // Window has the ones past that kept for their receivers with a deferred wake (#14352) that goes to the back of the
 // sender's queue and still counts against the cap, so a broadcast spreads out over time. Woken holds whom each sender
 // woke lately; NextSlot is when a deferred wake may go.
@@ -186,11 +186,19 @@ type Queued struct {
 	id, target string
 	at         time.Time
 	claimed    bool
+	// notBefore is non-zero for a caller wake_by deadline wait; zero for a fanout-cap queue slot. A far-future
+	// deadline must not order immediate cap slots behind it (NextSlot isolates the two kinds).
+	notBefore time.Time
 }
 
 // NewQueued is the deferred wake id of target at at; claimed: a delivery is waking it now.
 func NewQueued(id, target string, at time.Time, claimed bool) Queued {
 	return Queued{id: id, target: target, at: at, claimed: claimed}
+}
+
+// NewDeadlineQueued is a Queued backed by a caller wake_by deadline (notBefore equals the deadline).
+func NewDeadlineQueued(id, target string, at, notBefore time.Time, claimed bool) Queued {
+	return Queued{id: id, target: target, at: at, claimed: claimed, notBefore: notBefore}
 }
 
 // NextSlot is the earliest time >= now (and at or after every counted deferred wake of the sender, queued, so a new
@@ -202,6 +210,11 @@ func NextSlot(actual map[string]time.Time, queued []Queued, excludeID string, be
 	var ahead []Queued
 	for _, q := range queued {
 		if q.id == excludeID {
+			continue
+		}
+		// A caller wake_by deadline more than one window away belongs to the deadline queue, not the burst-cap
+		// ordering: it must never push a normal fanout slot (or a deadline due within the window) hours later.
+		if !q.notBefore.IsZero() && q.notBefore.After(now.Add(Window)) {
 			continue
 		}
 		if !beforeAt.IsZero() && (q.at.After(beforeAt) || (q.at.Equal(beforeAt) && q.id > excludeID)) {
@@ -249,8 +262,8 @@ func KeptAnswer(name string, kept int, wait time.Duration) string {
 	}
 	winMins := max(1, int(math.Ceil(Window.Minutes())))
 	return fmt.Sprintf("Kept for %q (%d kept there); it will be woken automatically in about %d %s (or sooner if another message wakes it first) — no need to send it again. "+
-		// i18n-ignore: a tool answer to the model; the Chinese is how leaders name that rule, kept beside the English.
-		"This conversation reached its wake cap (%d conversations in %d minutes); a rule for every leader belongs in LEAD-COMMON (规矩请写进 LEAD-COMMON), not in a message to each; "+
+		// i18n-ignore: a tool answer to the model; the Chinese mirrors the English rulebook wording.
+		"This conversation reached its wake cap (%d conversations in %d minutes); a rule for every leader belongs in the shared rulebook (规矩请写进共享规则册), not in a message to each; "+
 		"to wake it immediately, quote the owner's request.",
 		name, kept, mins, unit, Wide-1, winMins)
 }

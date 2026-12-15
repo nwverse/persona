@@ -4,7 +4,7 @@ package devices
 //
 // Every legacy idle-wait, draining, busy-retry and Claude-only runner-counting
 // confirmation path is isolated in this file so that the entire file can be
-// deleted once every node runs session_host_v1 (E2).
+// deleted once every node runs session_host_v1.
 
 import (
 	"cmp"
@@ -446,7 +446,7 @@ func (m *Machine) confirmNodeDeployment(ctx context.Context, record *nodeDeployR
 			if err := confirmNodeUpdate(deadline, peer, record.Target); err == nil {
 				return nil
 			} else {
-				lastConfirmErr = err
+				lastConfirmErr = nextConfirmError(lastConfirmErr, err)
 			}
 		} else {
 			lastConfirmErr = nil

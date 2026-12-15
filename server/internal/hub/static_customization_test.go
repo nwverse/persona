@@ -11,26 +11,23 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
-func TestStaticCustomizationRelayFollowsSettingsV2(t *testing.T) {
-	// The hub relays to the real extension manager, which reads the profile
-	// from the owning assistant through the same wiring as production.
+func TestStaticCustomizationRelayWithoutAssistant(t *testing.T) {
+	// The hub relays to an extension manager with no Assistant connection.
 	var manager atomic.Pointer[extmgr.Manager]
-	prefs := &settingsStore{vals: map[string][]byte{}}
 	h, _, srv := relayTestHubServing(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if m := manager.Load(); m != nil {
 			m.ServeHTTP(w, r)
 			return
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
-	}), prefs)
+	}))
 	m := extmgr.New(extmgr.Options{
-		Dir: t.TempDir(), Config: &extmgr.Config{}, Assistant: assistantOf(t, h).bh.Answer,
+		Dir: t.TempDir(), Config: &extmgr.Config{},
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -121,18 +118,5 @@ func TestStaticCustomizationRelayFollowsSettingsV2(t *testing.T) {
 	if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-Content-Type-Options") != "nosniff" ||
 		!strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") {
 		t.Fatalf("surface headers: %v", w.Header())
-	}
-
-	if status, out := call(t, mux, http.MethodPut, "/api/v1/assistant?manager="+assistantwire.AssistantID, token, `{"settings_v2":false}`); status != http.StatusOK || out["settings_v2"] != false {
-		t.Fatalf("disable Settings v2: HTTP %d %v", status, out)
-	}
-	var disabledThemes extwire.ThemeTokensResponse
-	var disabledSurfaces extwire.WebSurfacesResponse
-	get("/api/v1/extensions/-/theme-tokens", http.StatusOK, &disabledThemes)
-	// A URL parameter cannot enable an owning assistant's preference.
-	get("/api/v1/extensions/-/web-surfaces?settings_v2=on", http.StatusOK, &disabledSurfaces)
-	get(payloadPath, http.StatusNotFound, nil)
-	if disabledThemes.Themes == nil || len(disabledThemes.Themes) != 0 || disabledSurfaces.WebSurfaces == nil || len(disabledSurfaces.WebSurfaces) != 0 {
-		t.Fatalf("disabled: themes %+v, surfaces %+v", disabledThemes, disabledSurfaces)
 	}
 }

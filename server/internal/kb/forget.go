@@ -274,6 +274,12 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	if err := e.Store.forgetSelect(source); err != nil {
 		return out, err
 	}
+	if len(out.Chats) > 0 {
+		e.Store.sweepAttachmentPoolFromAllChatsLocked()
+	}
+	if len(out.Projects) > 0 || len(out.Items[KindTopic]) > 0 {
+		e.Store.syncIndexIfExists()
+	}
 	return out, nil
 }
 
@@ -295,9 +301,9 @@ func forgottenLogLine(line string, names map[string]bool) bool {
 
 // dropLogLines rewrites a project's timeline without the lines from forgotten sources.
 func (s *Store) dropLogLines(slug string, names map[string]bool) (err error) {
-	s.mu.Lock()
+	s.lockArchive()
 	defer func() {
-		s.mu.Unlock()
+		s.unlockArchive()
 		if err == nil {
 			s.notify(KindProject, slug, "log")
 		}

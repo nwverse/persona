@@ -21,6 +21,9 @@ Coalesce the entire incoming batch by conversation key before constructing an In
 - Enforce a save limit while spooling, not after writing the attachment to disk (#9398). Keep reading and hashing the
   full decoded attachment when its identity depends on its content, so the ID still matches and the IMAP connection
   remains synchronized. Test a large attachment, the exact limit, a wrong ID, and a subsequent mailbox request.
+- Apply the same decoded size ceiling before serving an HTTP range or handing bytes to a tool (#31852). A small
+  range still needs the whole digest. Recheck the login after FETCH and remove the spool even when the caller
+  cancels or the account is removed before the server's final reply.
 
 ## Sending attachments
 
@@ -166,7 +169,7 @@ When mainline hides the send button for an empty composer, attachment drafts sti
   rejects the command itself. Test by letting the fake server apply the command before replacing or dropping the
   reply (#16742).
 - A cursor kept by UID must also record UIDVALIDITY: after the server rebuilds / migrates a mailbox, UIDs are renumbered from the start (RFC 3501 2.3.1.1), new mail's UIDs are all smaller than the old cursor, and comparing UIDs alone archives nothing until the new UIDs pass the old maximum.
-  The cursor also can't jump straight to "the max UID of the newest page": if more than a page arrives between two runs, the ones in the middle are never read. The knowledge base's mail archiving (`extmgr/mail_connector.go`) now records `<account>#v`;
+  The cursor also can't jump straight to "the max UID of the newest page": if more than a page arrives between two runs, the ones in the middle are never read. The knowledge base's mail archiving (`server/extensions/mail/imap_archive.go`) now records `<account>#v`;
   when a page doesn't reach the old cursor it records the gap (`#f` < UID < `#h`) and fills it page by page; when UIDVALIDITY changes it starts again from the newest page and only takes mail later than the newest archived one (`#t`) (#2633).
 - Resetting the UID cursor alone does not change knowledge-base receipt identity: a reused UID from the same sender can be skipped as already archived. Keep old decimal IDs until a known validity change, then persist a per-inbox epoch and include both that epoch and validity in IDs. The validity distinguishes another change before the first checkpoint is published; the epoch distinguishes later changes after checkpoints. A missing or zero validity cannot prove a change, and an already advanced old cursor cannot recover a lost message. Older writers ignore the epoch and are not safe to mix with the new writer. The existing timestamp filter and newest-page restart remain separate limits.
 - @mentions of me and comments to me in Lark docs / sheets / Base don't go into the IM chat list (there's no "Docs Assistant" chat); they're only in the Lark gateway's document notification center
@@ -192,6 +195,8 @@ Review follow-up: the optional projection isn't a required field for a whole pag
 - Messages and the Inbox share drafts: putting the mode switch only in the Messages page isn't enough; when the Inbox restores an encrypted draft, it must not downgrade to a plain send. Cross-page, force-quit recovery and the old format of plain drafts need regression testing together. The new shell keeps hidden pages, and a hidden chat may still write back old input when scenePhase changes; only let the current page save, flush once at the visibility exit boundary, and restore from the shared outbox when it reappears.
 
 ## Lark Open Platform bots (`docs/extensions/bots.md`)
+
+- A card tap can receive a queue receipt while Codex is still working. Keep the card's message ID until the terminal event so a slow delivery or a second tap cannot publish a premature answer.
 
 - A retry retains the original authority and privacy decision (#12609). Bind a reminder to the first ready owner's pairing generation and enforce it at the actual private-chat route, using the same snapshot for identity validation and recipient selection; checking status only in the assistant leaves a re-pairing gap. Health masking is sticky, unknown sources are hidden, and a bot attempt pins that route even if a companion appears later. The provider's one-hour UUID rule is at-most-once delivery, not a promise to return an old message ID: a fake that returns one tests only that fixture's receipt behavior. Treat definitive pre-transport refusal, no attempt and unknown acceptance as different outcomes.
 - A claimed to-do reminder and delivery of each channel copy are separate outcomes (#12609). Retrying the whole reminder would repeat the phone notification; recover only the failed Feishu copy with the existing finite retry policy. Key every card by the original reminder occurrence and index, so replaying a long reminder also covers an accepted continuation whose receipt was lost. Treat unknown status as temporary without sending, and stop on a confirmed disabled channel, refusal or obsolete reminder. Process-local retries do not survive restart; the durable reminder claim remains consumed.
@@ -344,3 +349,59 @@ A prepared process environment does not prove that Claude Bash resolves the shim
 replace PATH, and Claude restores a separate shell snapshot before each command. Restore PATH after startup and
 persist the prefix through SessionStart `CLAUDE_ENV_FILE`; test both with real bash/zsh subprocesses and a competing
 raw CLI. Never persist the approval capability or dump shell snapshots while diagnosing this.
+
+## One Feishu code, two meanings: 121005 (#28501)
+
+Feishu's `121005` is its generic "no permission" answer. From `bots/join` right after an invite it is the short race
+before the meeting is ready, which `BotJoin` retries. From `GET /open-apis/vc/v1/realtime/endpoint` it is Feishu
+refusing the meeting's live audio to the bot: every call for the rest of the meeting gets it, while joining, events
+and `MeetingGet` keep working. Reading it as "meeting not found" in a shared classifier logged a meeting-state error
+thousands of times a meeting and let the extension ask once a second. Classify a Feishu code per endpoint, never
+once for all of them, and give a refusal that will not change on retry its own slow schedule and a typed reason the
+owner sees. Per call site too: the same `bots/join` answering a join the owner picked by number (#32149) means a wrong or
+expired number, since no invite came first, so that path asks once (`BotJoinByNumber`) and says so, while the invite
+path keeps its retry.
+
+## One holder per Feishu user grant (#28706)
+
+Feishu's user refresh tokens are single-use: a refresh returns a new pair and the old refresh token stops working at once.
+Two holders of one grant (two hub features each refreshing it, or the hub and lark-cli sharing a profile) knock each
+other out, and the loser's next refresh gets `20064` and must authorize again. When a second feature needs the owner's
+user token for the same app, as the meeting bot does when Feishu refuses its app identity, borrow the existing holder's
+refresh: here the user sync's `accessToken`, under the binding's one refresh lock. Never keep a second copy, and never
+read lark-cli's config. An authorization that only one feature needs should not switch on the others: a meeting-only
+grant makes a sync binding with the daily sync off. When two features ask the owner for different scopes (the meeting's
+realtime audio, the calendar for the meetings the owner picks, #32149), share an authorization under way only with a
+caller whose scope it asks for, and let a new one ask for the scopes of the one under way too: otherwise the page the
+owner taps grants one feature and the other asks again, or the last one completed drops the other's scope.
+
+## Message search: the last page is not the end (#28799)
+
+`POST /open-apis/search/v2/message` gives at most 100 distinct messages of a time window and then answers
+`has_more: false` as if that were all, or repeats hits and refuses page 5 with `1278001 invalid param`. A cursor moved to
+the window's end after the last page skips messages without an error. Treat an answer that reaches the limit as cut off,
+split the window, and save progress per window (`server/internal/modules/lark/larksync/search_messages.go`). A test fake
+that pages through everything it holds hides this: give it the platform's limit.
+
+## Mail refresh during account deletion (#31852)
+
+Two logins can have the same opaque refresh token. Key the cache by account and retire the login on deletion or
+replacement. A token exchange can finish after that change. Check ownership again before saving a rotated token
+or returning an access token. In tests, block the exchange until deletion completes to exercise both checks.
+
+## Mail write receipts (#31852)
+
+- A lost SMTP DATA reply and a lost QUIT reply can both look like EOF. Record the phase and keep the Message-ID
+  from the exact bytes submitted. After DATA acceptance, a broken goodbye must leave a successful receipt.
+  Test both disconnects with a listener that accepts another connection so an accidental resubmission is visible.
+- Keep the approval input separate from the caller's buffer and the card. For files, check the original part
+  digest and filename before opening SMTP. A filename alone cannot distinguish two parts in the same message.
+
+## Mail connector replacement (#31852)
+
+An idle handoff can hide two workers reading the same mailbox. Block IMAP `LIST` during the switch, observe the
+old socket close before the next login, and check that the interrupted read returns the original cursor. Retry
+against the same subscription and folder keys. An empty account list must preserve the cursor byte for byte.
+
+Keep one `ErrMaybeSent` identity from SMTP through the program. Two errors with the same text can take different
+branches in `errors.Is` and drop the Message-ID before the manager records the outcome.
