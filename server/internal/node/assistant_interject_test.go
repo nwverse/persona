@@ -21,6 +21,9 @@ while IFS= read -r line; do
   case "$line" in
   *'"type":"control_request"'*)
     id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    case "$line" in
+      *'"subtype":"interrupt"'*) echo '{"type":"result","subtype":"success","result":"Interrupted"}' ;;
+    esac
     printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id" ;;
   *'"type":"user"'*)
     if [ ! -f "$HOME/answering" ]; then
@@ -117,9 +120,8 @@ func TestAssistantInterjectBackgroundsForegroundWork(t *testing.T) {
 	}
 }
 
-// With the setting off, or on a Claude Code without background_tasks, the work stays in the foreground, but the message
-// still says it came mid-turn and asks for one sentence on what is going on first (#4883: with the setting off, the
-// owner's "what happened?" got six minutes of tool calls and no word).
+// Queue leaves foreground work alone. Older Claude versions interrupt first
+// when requested. Both keep the original mid-turn context (#4883).
 func TestAssistantInterjectOffOrOldClaude(t *testing.T) {
 	for _, tc := range []struct {
 		name, version string
@@ -127,6 +129,10 @@ func TestAssistantInterjectOffOrOldClaude(t *testing.T) {
 	}{{"off", "2.1.322", false}, {"old claude", "2.1.138", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			after := interjectSecond(t, tc.version, tc.on)
+			stop := strings.Index(after, `"subtype":"interrupt"`)
+			if (stop >= 0) != tc.on || stop >= strings.Index(after, `"second"`) || strings.Count(after, `"second"`) != 1 {
+				t.Fatalf("incorrect interrupt or delivery order: %s", after)
+			}
 			if strings.Contains(after, "background_tasks") || strings.Contains(after, "已经转到后台") {
 				t.Fatalf("moved work to the background:\n%s", after)
 			}

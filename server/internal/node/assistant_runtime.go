@@ -886,10 +886,15 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			beforeSend = &row
 		}
 	}
-	if runtimeInterjectFrom(ctx) && !command && h.agent() == agyAgent && !isGuest && !isInbox && !originChanged {
-		// The runtime owns the active prompt. The node's cached row can still describe a settled reply.
-		params["steer"] = true
-		if beforeSend != nil && beforeSend.Status == proto.StatusWorking {
+	if runtimeInterjectFrom(ctx) && !command && !isGuest && !isInbox && !originChanged {
+		native, err := n.steerRuntime(ctx, h, id, true)
+		if err != nil {
+			return "", err
+		}
+		if native {
+			params["steer"] = true
+		}
+		if native && beforeSend != nil && beforeSend.Status == proto.StatusWorking {
 			wrappedNote := "<persona-context>\n" + strings.TrimSpace(prompts.RenderInterject(prompts.Interject{Background: false})) + "\n</persona-context>"
 			if existing, _ := params["context"].(string); existing != "" {
 				params["context"] = strings.TrimSpace(existing + "\n\n" + wrappedNote)
@@ -1143,6 +1148,17 @@ func (n *Node) assistantInterruptRuntime(ctx context.Context, id string) error {
 	if h == nil {
 		return errRuntimeAway(label)
 	}
+	_, err := n.interruptRuntimeTurn(ctx, h, id)
+	if err == nil {
+		n.runtimes.revokeOriginStartsForSession(h, id)
+		n.runtimes.revokeGuestStartsForSession(h, id)
+	}
+	return err
+}
+
+// interruptRuntimeTurn asks the current owner to stop just the turn. Only
+// an explicit Stop revokes the conversation's startup authorizations.
+func (n *Node) interruptRuntimeTurn(ctx context.Context, h *runtimeConn, id string) (bool, error) {
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	var out json.RawMessage
@@ -1150,12 +1166,9 @@ func (n *Node) assistantInterruptRuntime(ctx context.Context, id string) error {
 	defer n.invalidateRuntimeReadFlights(id)
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.interrupt", id)
 	err := h.peer.Call(cctx, "session.interrupt", map[string]any{"session_id": id}, &out)
-	finishAgy(err, runtimeAnswerFlag(out, "settled"))
-	if err == nil {
-		n.runtimes.revokeOriginStartsForSession(h, id)
-		n.runtimes.revokeGuestStartsForSession(h, id)
-	}
-	return err
+	settled := runtimeAnswerFlag(out, "settled")
+	finishAgy(err, settled)
+	return settled, err
 }
 
 // closeUnattestedRuntimeSession immediately terminates a runtime session that failed origin attestation or
