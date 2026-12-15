@@ -188,7 +188,7 @@ func testPureCoreWorkspace(t *testing.T) {
 	)
 	h := workspaceTestHarnessOn(st, e.s, e.f)
 	const args = `{"tasks":[{"title":"Coordinate a release","prompt":"Check both repositories","role":"worker","machine":"box","permission":"bypassPermissions","why":"Both repositories are on this computer","done_when":["Both release checks pass"],"workspace":{"container":{"selected_repo_ids":["repo_web","repo_api"],"host":"herdr"}}}]}`
-	_, err := e.s.toolTaskPlan(ownerStarts(ctx), "conv1", json.RawMessage(args))
+	_, err := e.s.toolTaskPlan(outsideDataTurn(ctx), "conv1", json.RawMessage(args))
 	mustDo(t, err)
 	plan := readonlyFeedPlan(t, e.s, "conv1")
 	e = pureCoreEnv(t, st, e.f)

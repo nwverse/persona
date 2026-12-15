@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
@@ -238,7 +239,7 @@ func TestPostgresApprovalRevalidatesIdentity(t *testing.T) {
 			defer cancel()
 			done := make(chan proto.ToolResult, 1)
 			go func() {
-				done <- service.Tool(ctx, assistant.ToolCall{Name: "persona_settings", MachineID: "mac", SessionID: g.Main, Arguments: json.RawMessage(`{"action":"set","key":"assistant.leaders","value":["` + g.Other + `"]}`)})
+				done <- service.Tool(autonomy.WithExternalDataTurnContext(ctx), assistant.ToolCall{Name: "persona_settings", MachineID: "mac", SessionID: g.Main, Arguments: json.RawMessage(`{"action":"set","key":"assistant.leaders","value":["` + g.Other + `"]}`)})
 			}()
 			var card proto.Interaction
 			select {

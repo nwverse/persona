@@ -224,7 +224,7 @@ func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {
 		v.Main = "c1"
 		v.Leaders = []string{"dir_release"}
 	})
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(outsideDataTurn(t.Context()), 15*time.Second) // writes wait for the owner
 	defer cancel()
 	call := func(name, args string) proto.ToolResult { return repositoryAddCall(ctx, e.s, name, args) }
 	approve := func(name, args string, allow bool, before func()) proto.ToolResult {

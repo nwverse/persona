@@ -714,7 +714,7 @@ func stoppedTaskLeader(t *testing.T) (*Service, *fakeHub, Todo) {
 }
 
 var planIDRe = regexp.MustCompile(`plan_[0-9a-f]+`)
-var ownerStarts = autonomy.WithExternalDataTurnContext // a plan made in a turn that read outside data waits for Start (#32259)
+var outsideDataTurn = autonomy.WithExternalDataTurnContext // in such a turn a plan waits for Start, a setting for its card (#32259)
 
 // leaderPlanArgs is a main-conversation task_plan for one writable task leader.
 func leaderPlanArgs(role string) json.RawMessage {
@@ -743,7 +743,7 @@ func workerArgs(extra map[string]any) json.RawMessage {
 func startTaskLeader(t *testing.T, s *Service, f *fakeHub) Todo {
 	t.Helper()
 	ctx := context.Background()
-	res, err := s.toolTaskPlan(ownerStarts(ctx), "conv1", leaderPlanArgs("leader"))
+	res, err := s.toolTaskPlan(outsideDataTurn(ctx), "conv1", leaderPlanArgs("leader"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1069,7 +1069,7 @@ func restartTask(extra map[string]any) json.RawMessage {
 // planRestartTask plans task in conv1 and answers its plan's id.
 func planRestartTask(t *testing.T, s *Service, extra map[string]any) string {
 	t.Helper()
-	res, err := s.toolTaskPlan(ownerStarts(context.Background()), "conv1", restartTask(extra))
+	res, err := s.toolTaskPlan(outsideDataTurn(context.Background()), "conv1", restartTask(extra))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1274,7 +1274,7 @@ func dispatchTerminalTaskOn(t *testing.T, store Store, optIn, receipt bool) (*Se
 	})
 	const args = `{"tasks":[{"title":"Finish a synthetic task","prompt":"Write a task receipt","machine":"box","cwd":"/work",
 		"close_tab_on_accept":true,"terminal_cleanup":"closed","terminal_target":{"machine":"claimed"}}]}`
-	res, err := s.toolTaskPlan(ownerStarts(t.Context()), "conv1", json.RawMessage(args))
+	res, err := s.toolTaskPlan(outsideDataTurn(t.Context()), "conv1", json.RawMessage(args))
 	if err != nil {
 		t.Fatal(err)
 	}
