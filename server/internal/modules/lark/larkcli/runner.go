@@ -5,6 +5,7 @@ package larkcli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/formats"
+	"github.com/nwverse/persona/server/extensions/lark/larkauth"
 	cli "github.com/nwverse/persona/server/extensions/lark/larkcli"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -188,11 +191,11 @@ func (r *Runner) ConfigShow(ctx context.Context) (ConfigInfo, error) {
 
 // InitProfile creates or updates a named profile. The secret is written only
 // to stdin; it is never put in argv, an error, or a log.
-func (r *Runner) InitProfile(ctx context.Context, name, appID, secret, brand string) error {
+func (r *Runner) InitProfile(ctx context.Context, name, appID, secret, domain string) error {
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(appID) == "" || secret == "" {
 		return errors.New("lark-cli profile initialization needs a name, app id and secret")
 	}
-	args := []string{"config", "init", "--name", name, "--app-id", appID, "--app-secret-stdin", "--brand", brand}
+	args := []string{"config", "init", "--name", name, "--app-id", appID, "--app-secret-stdin", "--brand", larkauth.CLIBrand(domain)}
 	_, err := r.executeInput(ctx, args, outputRaw, "", []byte(secret))
 	r.invalidateAuth()
 	return err
@@ -316,16 +319,16 @@ func (r *Runner) Profiles(ctx context.Context) ([]Profile, error) {
 	}
 	profiles := make([]Profile, 0, len(raw))
 	for _, p := range raw {
-		name := strings.TrimSpace(firstNonEmpty(p.Name, p.NameSnake))
+		name := strings.TrimSpace(cmp.Or(p.Name, p.NameSnake))
 		if name == "" {
 			continue
 		}
 		profiles = append(profiles, Profile{
 			Name:        name,
-			AppID:       strings.TrimSpace(firstNonEmpty(p.AppID, p.AppIDSnake)),
+			AppID:       strings.TrimSpace(cmp.Or(p.AppID, p.AppIDSnake)),
 			Brand:       strings.TrimSpace(p.Brand),
-			User:        strings.TrimSpace(firstNonEmpty(p.User, p.UserSnake)),
-			TokenStatus: strings.TrimSpace(firstNonEmpty(p.TokenStatus, p.TokenStatusSnake)),
+			User:        strings.TrimSpace(cmp.Or(p.User, p.UserSnake)),
+			TokenStatus: strings.TrimSpace(cmp.Or(p.TokenStatus, p.TokenStatusSnake)),
 			Active:      p.Active,
 		})
 	}
@@ -584,16 +587,7 @@ const (
 // ("ou_" followed by 1..125 ASCII letters, digits, underscores, or hyphens,
 // with no leading or trailing whitespace).
 func ValidOpenID(id string) bool {
-	if !strings.HasPrefix(id, "ou_") || len(id) < 4 || len(id) > 128 || strings.TrimSpace(id) != id {
-		return false
-	}
-	for i := 3; i < len(id); i++ {
-		ch := id[i]
-		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' || ch == '-') {
-			return false
-		}
-	}
-	return true
+	return formats.ValidOpenID(id)
 }
 
 // ListChatMembersAs reads the member roster (`users[]` and `bots[]`) of an
@@ -1295,21 +1289,6 @@ func (r *Runner) SearchLimit(ctx context.Context, kind, query string, limit int)
 	return r.rawSearch(ctx, args)
 }
 
-// marshalTextMessageContent encodes a Lark text message body as JSON so
-// SendTextAs and ReplyTextAs pass --msg-type text --content '{"text":...}'
-// instead of --text <value>. Real lark-cli treats a --text value starting with
-// "@" as a local file path (@file) and "-" as stdin, which both crashes on
-// leading plain-text @mentions and risks local file disclosure.
-func marshalTextMessageContent(text string) (string, error) {
-	b, err := json.Marshal(struct {
-		Text string `json:"text"`
-	}{Text: text})
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
-}
-
 // SendText sends a message as the bot identity. Structured Markdown renders as
 // a borderless Feishu Card JSON 2.0 payload when it fits within the card byte
 // budget; ordinary chat messages and oversized payloads send as plain text. The
@@ -1870,7 +1849,7 @@ func classifyDeleteFailure(result commandResult) (alreadyGone bool, err error) {
 		if topCode == "0" {
 			topCode = ""
 		}
-		code := firstNonEmpty(errCode, topCode)
+		code := cmp.Or(errCode, topCode)
 		sub := strings.ToLower(strings.TrimSpace(env.Error.Subtype))
 		typ := strings.ToLower(strings.TrimSpace(env.Error.Type))
 		words := strings.ToLower(env.Msg + " " + env.Error.Message + " " + env.Error.Subtype)
@@ -1979,7 +1958,7 @@ func classifyMessageLookupFailure(result commandResult) (notFound bool, err erro
 		if topCode == "0" {
 			topCode = ""
 		}
-		code := firstNonEmpty(errCode, topCode)
+		code := cmp.Or(errCode, topCode)
 		sub := strings.ToLower(strings.TrimSpace(env.Error.Subtype))
 		typ := strings.ToLower(strings.TrimSpace(env.Error.Type))
 		words := strings.ToLower(env.Msg + " " + env.Error.Message + " " + env.Error.Subtype)
