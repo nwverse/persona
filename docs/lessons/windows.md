@@ -60,7 +60,7 @@ Read this before changing the Windows node (#1090), or developing or testing `pe
   `claude-settings.json` and `assistant-settings.json` at startup (`writeGeneratedConfig`), and on Windows a Claude
   start reads the one its `--settings` names to add the PowerShell policy, and stops when it can't
   (`claudePowerShellSettings`: "cannot read Claude session settings for the PowerShell policy"). `testNode`,
-  `herdrNode` and the assistant fixture write the two files on Windows (`writeNodeClaudeSettings`); a test that moves
+  `herdrNode` and the assistant fixture write the two files on Windows (`writeNodeClaudeSettings` in `catchup_test.go`); a test that moves
   its node to another directory (`n.dir = …`) calls it again.
 
 ## Processes and shells

@@ -356,6 +356,32 @@ func TestPowerShell7ExplicitBadConfigurationDoesNotFallBack(t *testing.T) {
 	}
 }
 
+// A test node's generated settings (writeNodeClaudeSettings) are what the PowerShell policy reads, as a running node's
+// are; a start whose settings file is gone is still refused (#32725).
+func TestPowerShell7PolicyReadsTheNodesGeneratedSettings(t *testing.T) {
+	powerShell7ForTest(t)
+	n, home := testNode(t)
+	for _, kind := range []string{"claude", "assistant"} {
+		ours := filepath.Join(n.dir, kind+"-settings.json")
+		path, err := claudePowerShellSettings(t.Context(), n.dir, ours, home, home)
+		if err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		got, generated := readSettings(t, path), readSettings(t, ours)
+		env, _ := got["env"].(map[string]any)
+		if generated["hooks"] == nil || !reflect.DeepEqual(got["hooks"], generated["hooks"]) || env[claudePowerShellToolEnv] != "1" {
+			t.Fatalf("%s: policy settings %v", kind, got)
+		}
+	}
+	gone := filepath.Join(n.dir, "claude-settings.json")
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := claudePowerShellSettings(t.Context(), n.dir, gone, home, home); err == nil || !strings.Contains(err.Error(), "cannot read Claude session settings") {
+		t.Fatalf("a start without its settings file: %v", err)
+	}
+}
+
 func TestPowerShell7ClassicGuardBeforePaneCreation(t *testing.T) {
 	ps := powerShell7ForTest(t)
 	config := filepath.Join(t.TempDir(), "config.toml")
