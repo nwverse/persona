@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -162,22 +163,16 @@ func testNode(t testing.TB) (*Node, string) {
 	return n, home
 }
 
-// writeNodeClaudeSettings writes the Claude settings a running node generates at startup into dir (generatedFiles'
-// claude- and assistant-settings.json, not its hooks plugins, which would make a start load the plugin instead). A
-// Windows Claude start reads them for the PowerShell policy and stops without them (#32725); elsewhere nothing does,
-// so only there. A test that moves its node to another directory calls it again.
+// writeNodeClaudeSettings writes the claude- and assistant-settings.json a running node generates (not the hooks
+// plugins, which change how a start loads hooks). A Windows Claude start reads them for its PowerShell policy (#32725).
 func writeNodeClaudeSettings(t testing.TB, dir, bin string) {
-	t.Helper()
 	if runtime.GOOS != "windows" {
 		return
 	}
 	files, err := generatedFiles(bin, dir, true)
-	if err == nil {
-		err = os.MkdirAll(dir, 0o700)
-	}
 	for _, f := range files {
-		if err == nil && (f.Group == "claude-settings.json" || f.Group == "assistant-settings.json") {
-			err = os.WriteFile(filepath.Join(dir, f.Rel), f.Content, 0o600)
+		if err == nil && strings.HasSuffix(f.Group, "-settings.json") {
+			err = errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(filepath.Join(dir, f.Rel), f.Content, 0o600))
 		}
 	}
 	if err != nil {
