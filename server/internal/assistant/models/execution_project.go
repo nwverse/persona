@@ -166,6 +166,9 @@ func (c *Component) ProjectSwitchSpec(ctx context.Context, machine, launcher str
 		runtime = c.LauncherAgent(WithUnhidden(ctx, got.Launcher), machine, got.Launcher)
 	}
 	got.Spec.Effort = SanitizeSwitchEffort(runtime, got.Spec.Effort)
+	if isAgyRuntime(runtime) && got.Spec.Effort != "" && !ValidPickEffort(got.Spec.Effort) {
+		return launcher, spec, i18n.Err("assistant-models.err_effort_unsupported")
+	}
 	got.Spec.Model, got.Spec.Effort = c.normalizeAgyVariantOn(ctx, machine, got.Launcher, runtime, got.Spec.Model, got.Spec.Effort, true)
 	return got.Launcher, got.Spec, nil
 }
@@ -250,7 +253,7 @@ func (c *Component) WithExecTurn(ctx context.Context, p map[string]any, pick Mod
 	spec := proto.ExecutionSpec{Runtime: pick.Runtime, Channel: pick.Channel, Model: pick.Model, Effort: effort}
 	var out execOut
 	var ok bool
-	if spec.Runtime == "claude" && claudePickAlias(spec.Model) != "" && pick.MachineID != "" {
+	if pick.MachineID != "" && (spec.Runtime == "agy" || spec.Runtime == "claude" && claudePickAlias(spec.Model) != "") {
 		out, ok = c.ExecDecl(WithLauncherPurpose(ctx, "assistant")).ExecTurnOn(spec, pick.MachineID)
 	} else {
 		out, ok = c.execDeclStored(ctx).ExecTurnOf(spec)

@@ -89,11 +89,23 @@ func (c *Component) taskModel(ctx context.Context, taskID string, launcher, mode
 		if err := c.host.Models().ValidateModel(ctx, p, effective, providers); err != nil {
 			return assistantwire.ModelBinding{}, err
 		}
+		if b.Model != "" {
+			if err := c.preflightTaskModel(ctx, p.MachineID, effective); err != nil {
+				return assistantwire.ModelBinding{}, err
+			}
+		}
 	}
 	if !save {
 		return b, nil
 	}
 	return b, c.host.Models().SaveModelRecord(ctx, id, p.Revision, b)
+}
+
+func (c *Component) preflightTaskModel(ctx context.Context, machine string, b assistantwire.ModelBinding) error {
+	if d, ok := c.host.Device(ctx, machine); ok && d.Online {
+		return c.checkTaskModelCapabilities(ctx, machine, b)
+	}
+	return nil
 }
 
 // SetTaskModel writes the task's own model configuration from the schedule tools.

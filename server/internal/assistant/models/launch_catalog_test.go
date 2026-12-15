@@ -594,3 +594,29 @@ func TestSystemRoleRefusesWorkerDispatchOnly(t *testing.T) {
 		t.Fatalf("system execution should still resolve: %+v, %v", pick, err)
 	}
 }
+
+func TestResolveLaunchSharedChannelVariantScope(t *testing.T) {
+	c, h := newRoleLaunchComponent(t, proto.Launcher{Name: "agy", Agent: "agy", Source: "agy", Assistant: true, BuiltinCompanion: true})
+	ctx := t.Context()
+	if err := h.MemStore().PutSetting(ctx, ExecChannelsKey, []StoredChannel{sharedVariantChannel()}); err != nil {
+		t.Fatal(err)
+	}
+	c.CacheLauncherModelRows(ctx, "box", "example-agy", []proto.AgentModel{{ID: "sample-low"}, {ID: "sample-high"}})
+	d := c.ExecDecl(ctx)
+	for _, rt := range []string{"agy", "claude"} {
+		spec := proto.ExecutionSpec{Runtime: rt, Channel: "example", Model: "sample", Effort: "high"}
+		want, effort := "sample", "high"
+		if rt == "agy" {
+			want, effort = "sample-high", ""
+		}
+		out, ok := d.ExecTurnOn(spec, "box")
+		if !ok || out.Turn.Spec != spec || out.Turn.WireModel != want || out.Turn.WireEffort != effort || out.Folded != (rt == "agy") {
+			t.Fatalf("%s turn = %+v, ok=%v", rt, out, ok)
+		}
+		wire, _, err := c.ResolveLaunch(ctx, LaunchResolveReq{DraftFn: launchadapt.DraftFromTaskPlan, TaskDispatch: true,
+			Draft: assistantwire.LaunchDraftInput{Machine: "box", Launcher: "example-" + rt, Model: "sample", Effort: "high"}})
+		if err != nil || wire.WireModel != want || wire.WireEffort != effort || wire.Folded != (rt == "agy") {
+			t.Fatalf("%s launch = %+v, %v", rt, wire, err)
+		}
+	}
+}
