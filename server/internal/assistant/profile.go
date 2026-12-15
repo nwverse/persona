@@ -550,9 +550,7 @@ type Settings struct {
 	// ParkWatchAutoApprove admits every non-forbidden command watch without an approval card while true. Nil is off.
 	// It never changes forbidden-command refusal and never writes the exact-command approval ledger.
 	ParkWatchAutoApprove *bool `json:"park_watch_auto_approve,omitempty"`
-	// WatchStall holds the max-wait / unchanged-reading / escalation settings; its fields stay flat in the profile
-	// JSON through the embedded component type (watchstall).
-	watchstall.Settings
+	watchstall.Settings        // watch-stall keys stay flat in the profile JSON
 	// BackgroundSupervisorKeepsContext: the background supervisor is one long conversation again from its next round,
 	// keeping each later round in context, as before #7315 (rounds already run from the first turn stay on their own
 	// branches). nil is off (the default): each round starts from its first turn with only that round's facts and tools
@@ -1517,9 +1515,7 @@ type assistantView struct {
 	QuestionTimeoutMinutes int `json:"question_timeout_minutes"`
 	// ParkWatchAutoApprove is in effect (false by default), so older clients can show the switch.
 	ParkWatchAutoApprove bool `json:"park_watch_auto_approve"`
-	// WatchStall is the effective watch-stall values for clients that render the settings card;
-	// the embedded View flattens its additive JSON fields, which older clients ignore.
-	watchstall.View
+	watchstall.View           // effective values flattened into the view JSON
 	// UrgentRelay and RelayQueueAlertMinutes are in effect (false / 0 when off).
 	UrgentRelay            bool `json:"urgent_relay"`
 	RelayQueueAlertMinutes int  `json:"relay_queue_alert_minutes"`

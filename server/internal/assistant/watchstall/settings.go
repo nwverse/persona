@@ -131,6 +131,56 @@ func ValidateWrite(maxWait, stallAfter, escalate *int) string {
 	return ""
 }
 
+// IntKeys returns the persona_settings i18n keys for one integer setting's short name (the
+// assistant.* catalog key is "assistant."+name). It keeps the repeated suffix convention in the
+// component so root registration names each setting once.
+func IntKeys(name string) (bad, unchanged, change, saved string) {
+	const p = "assistant-settings_tool."
+	return p + "bad_" + name, p + name + "_unchanged", p + "change_" + name, p + name + "_saved"
+}
+
+// CatalogKey returns the manager catalog key for a short setting name.
+func CatalogKey(name string) string { return "assistant." + name }
+
+// Guard i18n/card keys and the applied notice, kept here so the root registration names only its
+// profile field and the shared bool-setting primitive.
+const (
+	GuardName      = "watch_stall_guard"
+	GuardUnchanged = "assistant.watch_stall_guard is unchanged"
+	GuardChangeKey = "assistant-settings_tool.change_watch_stall_guard"
+	GuardApplied   = "assistant.watch_stall_guard is %v from the next supervision pass; hit and repeated-failure watch wakes are unchanged."
+)
+
+// EscalateMinutes is the effective escalation window in whole minutes.
+func EscalateMinutes(c Settings) int { return int(EscalateDuration(c) / time.Minute) }
+
+// IntNames are the three bounded integer setting short names in registration order.
+var IntNames = []string{"watch_max_wait_minutes", "watch_stall_after_minutes", "watch_stall_escalate_minutes"}
+
+// IntRange reports the accepted inclusive bounds for an integer setting by short name.
+func IntRange(name string) (lo, hi int) {
+	switch name {
+	case "watch_max_wait_minutes":
+		return 0, MaxWaitMaxMinutes
+	case "watch_stall_after_minutes":
+		return 0, StallAfterMaxMinutes
+	default:
+		return EscalateMinMinutes, EscalateMaxMinutes
+	}
+}
+
+// IntValue reads the effective value of an integer setting by short name.
+func IntValue(c Settings, name string) int {
+	switch name {
+	case "watch_max_wait_minutes":
+		return MaxWaitMinutes(c)
+	case "watch_stall_after_minutes":
+		return StallAfterMinutes(c)
+	default:
+		return EscalateMinutes(c)
+	}
+}
+
 // ApplyPatch copies the non-nil fields of patch into dst. The HTTP write path persists through the
 // root Settings; this keeps the field mapping in the component.
 func ApplyPatch(dst, patch *Settings) {

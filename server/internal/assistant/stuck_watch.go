@@ -214,7 +214,7 @@ type stuckCase struct {
 	minutes            int
 }
 
-// watchStallCase adapts the component's neutral evaluation to the root ledger case; rules/prose live in watchstall.
+// watchStallCase adapts watchstall's evaluation to the root ledger case.
 func (s *Service) watchStallCase(ctx context.Context, t Todo, now time.Time) (stuckCase, bool) {
 	if t.Supervision == nil || t.DoneAt != nil {
 		return stuckCase{}, false
@@ -476,10 +476,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 			cases = append(cases, found{t: t, c: c, sup: s.effectiveSupervisor(ctx, cfg, t)})
 			continue
 		}
-		// Watch-backed parks whose Until is still future are exempt from the generic stuck rule
-		// (stuckOf returns early); the watch stall guard fills that gap with its own max-wait and
-		// unchanged-reading bounds. It only runs when the generic path found nothing, so one
-		// to-do keeps one ledger incident.
+		// Future-Until watch parks are exempt from stuckOf; the stall guard fills that gap only when generic found nothing.
 		if wc, wok := s.watchStallCase(ctx, t, now); wok {
 			cases = append(cases, found{t: t, c: wc, sup: s.effectiveSupervisor(ctx, cfg, t)})
 		}
