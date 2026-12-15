@@ -69,8 +69,9 @@ conflicts, restore missing tools or inputs, or fix invalid host syntax and retry
 **Android release compile** (`.github/workflows/android-release-compile.yml`, #27133) runs the release APK's Kotlin
 compile on PRs that change Android. Before it, that compile first ran in the release workflow's signed build: #26488
 merged a break that `android-release.yml` hit about two hours later. A selection job reads the synthetic merge's diff
-against its first parent, as Git objects only. When `android/`, `scripts/ci/android.sh` or the workflow changed, the compile job runs
-`scripts/ci/android.sh --lane compile-release`: `:app:compileReleaseKotlin`, the Kotlin `:app:assembleRelease` compiles,
+against its first parent, as Git objects only. When `android/`, `scripts/ci/android.sh`, the `scripts/ci/common.sh` it
+sources or the workflow changed, the compile job runs `scripts/ci/android.sh --lane compile-release`:
+`:app:compileReleaseKotlin`, the Kotlin `:app:assembleRelease` compiles,
 with the CI lanes' placeholder application id. It installs no NDK or Rust targets and runs no native build, lint, tests or
 signing, and it only restores Gradle caches. `native/app-core` is not an input: the Rust core's Kotlin binding and its
 generated codecs live under `android/`. The workflow runs on every PR so that `Android release Kotlin compile` can be a
@@ -1128,7 +1129,7 @@ DOCKER=<docker client> python3 scripts/ci/module-e2e.py --core-only [--no-build-
   makes it a failure.
 - **What the user already has stays** (#13430, `docs/architecture/core-and-modules.md` "A module that is off keeps
   what the user has"): for `recording`, two recordings written by the knowledge base and the recording module's writers
-  (`TestWriteRecordingFixture` in `server/internal/modules/recording/writers`, run with `PERSONA_RECORDING_FIXTURE_DIR`) are in the temporary
+  (`TestWriteRecordingFixture` in `server/internal/modules/all`, run with `PERSONA_RECORDING_FIXTURE_DIR`) are in the temporary
   home's knowledge base before the hub first starts: a meeting with its transcript and minutes, and one whose minutes
   were still to be written. In every phase they are listed, opened and found by search through the knowledge base's
   own routes; while off, the opened recording's detail equals the `on` phase's, the one in flight says
