@@ -22,10 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Where GitHub's token comes from, as the user picks it in Settings › Connectors › GitHub (docs/extensions/connectors.md "Login supports"): a
-// computer's gh login or the device flow. The choice is kept in settings ("github_auth"); hub.json's
-// github.auth.from_machine is only the default until the user chooses.
-
+// Settings keeps the owner's choice of a computer's gh login or the device flow.
 const githubAuthKey = "github_auth"
 
 // The manager keeps the source choice even in builds without the GitHub module.
@@ -113,26 +110,19 @@ func (h *Manager) githubExtensionTaken(ctx context.Context, c *proc.Conn, cs con
 // The owner page lists all computers. Only the selected computer's credential
 // may cross the process boundary via ghTokenFor.
 func (h *Manager) githubAuthNow(ctx context.Context, c *proc.Conn) githubAuthView {
-	av, err := c.Auth(ctx)
-	if err != nil || av.Source == "" {
-		a, _ := h.githubChoice(ctx)
-		av = serve.AuthView{Source: a.Source, Machine: a.Machine}
-	}
+	av := h.githubExtensionAuth(ctx, c)
 	v := githubAuthView{Source: av.Source, Machine: av.Machine, Scopes: av.Scopes, ScopesKnown: av.ScopesKnown}
 	if v.ScopesKnown {
 		v.Missing = githubMissingScopes(ctx, v.Scopes)
 	}
-	host, proxy := h.githubExtensionSettings(c)
+	host, proxy := h.githubExtensionSettings()
 	ms := h.machinesNow()
 	out := make([]githubMachine, len(ms))
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var wg sync.WaitGroup
 	for i, m := range ms {
-		out[i] = githubMachine{ID: m.cfg.ID, Name: m.name()}
-		if out[i].Name == "" {
-			out[i].Name = m.cfg.ID
-		}
+		out[i] = githubMachine{ID: m.cfg.ID, Name: cmp.Or(m.name(), m.cfg.ID)}
 		if !m.isOnline() {
 			out[i].State = "offline"
 			continue
@@ -166,19 +156,31 @@ func githubMissingScopes(ctx context.Context, scopes []string) []githubwire.Requ
 	return missing
 }
 
+// The legacy machine list and the connector RPC use different labels for
+// the same failures. Only the RPC distinguishes a missing computer.
+func githubTokenFailure(err error) (state, code string) {
+	switch {
+	case errors.Is(err, githubwire.ErrNoMachine):
+		return "offline", serve.CodeNoMachine
+	case errors.Is(err, githubwire.ErrOffline):
+		return "offline", serve.CodeOffline
+	case errors.Is(err, githubwire.ErrNodeTooOld):
+		return "too_old", serve.CodeNodeTooOld
+	case errors.Is(err, githubwire.ErrNoGh):
+		return "no_gh", serve.CodeNoGh
+	case errors.Is(err, githubwire.ErrNotSignedIn):
+		return "not_signed_in", serve.CodeNotSignedIn
+	}
+	return "", ""
+}
+
 func (h *Manager) probeGitHubLogin(ctx context.Context, host, proxy string, fetch githubwire.TokenSource) githubwire.MachineLogin {
 	host = githubAuthHost(host)
 	token, err := fetch(ctx, host)
-	switch {
-	case errors.Is(err, githubwire.ErrOffline), errors.Is(err, githubwire.ErrNoMachine):
-		return githubwire.MachineLogin{State: "offline"}
-	case errors.Is(err, githubwire.ErrNoGh):
-		return githubwire.MachineLogin{State: "no_gh"}
-	case errors.Is(err, githubwire.ErrNodeTooOld):
-		return githubwire.MachineLogin{State: "too_old"}
-	case errors.Is(err, githubwire.ErrNotSignedIn):
-		return githubwire.MachineLogin{State: "not_signed_in"}
-	case err != nil:
+	if err != nil {
+		if state, _ := githubTokenFailure(err); state != "" {
+			return githubwire.MachineLogin{State: state}
+		}
 		return githubwire.MachineLogin{State: "error", Error: githubwire.Scrub(err.Error())}
 	}
 	root := h.githubExtAPIRoot()
@@ -189,12 +191,7 @@ func (h *Manager) probeGitHubLogin(ctx context.Context, host, proxy string, fetc
 	if err != nil {
 		return githubwire.MachineLogin{State: "error", Error: githubwire.Scrub(err.Error())}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, root+"/user", nil)
-	if err != nil {
-		return githubwire.MachineLogin{State: "error", Error: githubwire.Scrub(err.Error())}
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := client.Do(req)
+	resp, err := githubGET(ctx, client, root+"/user", token, nil)
 	if err != nil {
 		return githubwire.MachineLogin{State: "error", Error: githubwire.Scrub(err.Error())}
 	}
@@ -291,7 +288,7 @@ func (h *Manager) ghTokenFor(ctx context.Context, machine, host string) (string,
 		if a.Source != githubwire.SourceMachine || machine == "" || a.Machine != machine {
 			return false
 		}
-		configured, _ := h.githubExtensionSettings(h.connectors.Get(githubwire.ID))
+		configured, _ := h.githubExtensionSettings()
 		return githubAuthHost(configured) == host
 	}
 	denied := &rpc.Error{Code: serve.CodeNotPermitted, Message: i18n.T(i18n.From(ctx), "http-status.forbidden")}
@@ -306,22 +303,14 @@ func (h *Manager) ghTokenFor(ctx context.Context, machine, host string) (string,
 		}
 		return tok, nil
 	}
-	for _, c := range []struct {
-		err  error
-		code string
-	}{{githubwire.ErrNoMachine, serve.CodeNoMachine}, {githubwire.ErrOffline, serve.CodeOffline}, {githubwire.ErrNodeTooOld, serve.CodeNodeTooOld},
-		{githubwire.ErrNoGh, serve.CodeNoGh}, {githubwire.ErrNotSignedIn, serve.CodeNotSignedIn}} {
-		if errors.Is(err, c.err) {
-			return "", &rpc.Error{Code: c.code, Message: err.Error()}
-		}
+	if _, code := githubTokenFailure(err); code != "" {
+		return "", &rpc.Error{Code: code, Message: err.Error()}
 	}
 	return "", err
 }
 
-// githubMigratedKey records which install of the extension got manager.json's github settings (githubInstall). An
-// uninstall deletes an extension's settings, so a reinstall, a new install, gets them again; a key the user cleared in
-// the same install stays cleared. A hub before that wrote true, whichever install it was: done while the extension
-// holds one of the keys the move would set.
+// Migrate once per installation so a cleared key stays cleared. An older
+// boolean marker applies only while the installation holds a migrated key.
 const githubMigratedKey = "github.migrated_to_extension"
 
 // githubInstall names one install of an extension: its id and when it was installed, in Unix seconds as the database
@@ -334,6 +323,15 @@ func githubInstall(p *extension.Extension) string {
 	return fmt.Sprintf("%s@%d", p.Record.ID, p.Record.InstalledAt.Unix())
 }
 
+// trustedGitHub reserves the connector for the exact same-ID installation.
+// Never follow an alias to another package for host or proxy settings.
+func (h *Manager) githubInstallation() *extension.Extension {
+	if h.extensions == nil || h.extensions.reg == nil {
+		return nil
+	}
+	return h.extensions.reg.SnapshotExact(githubwire.ID)
+}
+
 // Startup and live enable both migrate the exact local provider admitted for
 // credentials. A settings write can restart it before SaveConfig returns.
 func (h *Manager) migrateGitHubConfig(ctx context.Context) bool {
@@ -341,8 +339,7 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context) bool {
 	if gh == nil || (gh.Proxy == "" && gh.Auth.Host == "") || h.store == nil {
 		return false
 	}
-	reg := h.extensions.reg
-	p := reg.SnapshotExact(githubwire.ID)
+	p := h.githubInstallation()
 	if p == nil || !h.trustedGitHub(p.Record, p.Full) {
 		return false
 	}
@@ -354,13 +351,16 @@ func (h *Manager) migrateGitHubConfig(ctx context.Context) bool {
 	if done == install {
 		return false
 	}
+	reg := h.extensions.reg
 	saved, revision := reg.ConfigSnapshot(p)
 	cfg := map[string]any{}
 	_ = json.Unmarshal(saved, &cfg)
 	defaults := map[string]string{"proxy": gh.Proxy, "host": gh.Auth.Host}
 	moved := false
 	for key, value := range defaults {
-		if value == "" || p.Schema == nil || !slices.ContainsFunc(p.Schema.Fields, func(f extension.Field) bool { return f.Name == key }) {
+		if value == "" || p.Schema == nil || !slices.ContainsFunc(p.Schema.Fields, func(f extension.Field) bool {
+			return f.Name == key
+		}) {
 			continue
 		}
 		if cur, _ := cfg[key].(string); cur != "" {
