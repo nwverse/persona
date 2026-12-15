@@ -414,24 +414,22 @@ type Service struct {
 	directionFilings directionSessionsBook         // direction_sessions.go
 	origins          originBook                    // origins.go
 	guests           guestBook                     // guest.go
-	larkxDM          larkxDMBook                   // larkx_dm_guest.go
-	larkxDMReview    func(context.Context, string, string) (larkxDMReview, error)
-	relays           relayBook              // conversations.go
-	quietMessages    keptwatch.RateBook     // quiet_messages.go: external quiet note rate limiting
-	eventLaunches    sync.Map               // event ID to systemEventLaunchWait
-	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
-	undelivered      undeliveredSide        // undelivered_wire.go: the owner's messages that could not go in (assistant/undelivered)
-	quotes           quoteBook              // relay_quote.go: the owner's messages relays carried, verified
-	handovers        handoverBook           // relay_handover.go: the owner's words handed to and from a direction's lead
-	avail            availBook              // availability_wire.go: the rounds the manager saw, and the component
-	quiet            quietBook              // quiet.go
-	supervise        superviseBook          // supervise_signals.go
-	progress         progressBook           // supervise_progress.go
-	stuck            stuckBook              // stuck_watch.go
-	preempt          preemptBook            // owner_preempt.go
-	tbriefs          taskBriefBook          // task_brief.go
-	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
-	search           searchIndexRef         // searchindex_wire.go: the chat search index (internal/assistant/searchindex)
+	relays           relayBook                     // conversations.go
+	quietMessages    keptwatch.RateBook            // quiet_messages.go: external quiet note rate limiting
+	eventLaunches    sync.Map                      // event ID to systemEventLaunchWait
+	chatReplies      chatReplyBook                 // chat_reply.go: what conversations that wrote as the user were told of the chats
+	undelivered      undeliveredSide               // undelivered_wire.go: the owner's messages that could not go in (assistant/undelivered)
+	quotes           quoteBook                     // relay_quote.go: the owner's messages relays carried, verified
+	handovers        handoverBook                  // relay_handover.go: the owner's words handed to and from a direction's lead
+	avail            availBook                     // availability_wire.go: the rounds the manager saw, and the component
+	quiet            quietBook                     // quiet.go
+	supervise        superviseBook                 // supervise_signals.go
+	progress         progressBook                  // supervise_progress.go
+	stuck            stuckBook                     // stuck_watch.go
+	preempt          preemptBook                   // owner_preempt.go
+	tbriefs          taskBriefBook                 // task_brief.go
+	handoffs         todoHandoffRecordStore        // test store, used only when the manager has no database
+	search           searchIndexRef                // searchindex_wire.go: the chat search index (internal/assistant/searchindex)
 	// knowledge is the knowledge base (internal/assistant/knowledge; knowledge_wire.go). Only New builds one, and
 	// only through it is a Service's knowledge base reachable: a test that builds a zero-value Service{} and takes a
 	// path that reads the knowledge base (any kbGet, kbDir or kbWritable caller) wraps it in withKnowledge first

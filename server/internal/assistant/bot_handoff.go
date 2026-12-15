@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -73,8 +74,8 @@ func (s *Service) WithdrawHandoffDecision(ctx context.Context, id string) {
 // handoffDecided delivers the owner's answer to its handoff, for the bot's own decisions only. An empty option (a typed
 // answer, a fixed response) declines. caller is the decision's own caller key.
 func (s *Service) handoffDecided(ctx context.Context, caller, handoff, option string) {
-	if caller == larkxDMDMCaller().key {
-		s.larkxDMDecisionDecided(ctx, handoff, option)
+	if caller == larkxdm.DecisionCallerKey {
+		s.LarkxDMDecisionDecided(ctx, handoff, option)
 		return
 	}
 	if caller != botHandoffCaller("").key {

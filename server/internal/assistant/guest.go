@@ -2,10 +2,13 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"slices"
 	"strings"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Guest conversations (docs/assistant/assistant.md ("Guest conversations"), #5195): a conversation an extension opens to answer someone else
@@ -74,12 +78,14 @@ const guestKindBotHandoff = "bot_handoff"
 const guestKindBotGroup = "bot_group"
 
 // guestKindLarkxDM is an allowlisted visitor in a one-to-one larkx chat. Its only tool is larkx_guest_reply.
-const guestKindLarkxDM = "larkx_dm"
+const guestKindLarkxDM = larkxdm.GuestKind
 
 type guestBook struct {
 	mu     sync.Mutex
 	loaded bool
 	m      map[string]*guestConv // by session id
+	dmOnce sync.Once
+	dm     larkxdm.Service
 }
 
 var errGuestsUnreadable = errors.New("guest conversations unreadable")
@@ -137,7 +143,7 @@ func (s *Service) guestSetGroup(ctx context.Context, machine, id, group string, 
 
 // guestSetLarkxDM registers a private-DM visitor before the node discovers its single reply tool.
 func (s *Service) guestSetLarkxDM(ctx context.Context, machine, id, key string) error {
-	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: []string{larkxDMReplyTool}, Kind: guestKindLarkxDM, LarkxDM: key})
+	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: []string{larkxdm.ReplyTool}, Kind: guestKindLarkxDM, LarkxDM: key})
 }
 
 // guestAdoptRuntime mirrors the pre-registered placeholder guest record onto the live runtime session ID
@@ -475,6 +481,29 @@ func (s *Service) larkxDMGuestOf(ctx context.Context, machine, session string) (
 	return g.LarkxDM, true, nil
 }
 
+func (s *Service) larkxDMComponent() *larkxdm.Service { return &s.guests.dm }
+
+// StartLarkxDMGuest accepts one manager-admitted private-DM request.
+func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error {
+	s.larkxDMComponent().Bind(larkxDMHost{s: s})
+	return s.larkxDMComponent().Start(ctx, turn)
+}
+
+// LarkxDMReplyCall dispatches the guest's sole reply tool after the root has resolved its session key.
+func (s *Service) LarkxDMReplyCall(ctx context.Context, key, session, name string, args json.RawMessage) proto.ToolResult {
+	s.larkxDMComponent().Bind(larkxDMHost{s: s})
+	return s.larkxDMComponent().ReplyCall(ctx, key, session, name, args)
+}
+
+// LarkxDMReplyTools is the complete private-DM guest tool list.
+func (s *Service) LarkxDMReplyTools() []proto.Tool { return larkxdm.Tools() }
+
+// LarkxDMDecisionDecided delivers or drops an approved draft.
+func (s *Service) LarkxDMDecisionDecided(ctx context.Context, ref, option string) {
+	s.larkxDMComponent().Bind(larkxDMHost{s: s})
+	s.larkxDMComponent().DecisionDecided(ctx, ref, option)
+}
+
 // groupGuestOf is the chat and thread machine's conversation session answers; false when it is none; an error when
 // that cannot be told.
 func (s *Service) groupGuestOf(ctx context.Context, machine, session string) (string, bool, error) {
@@ -493,3 +522,126 @@ func (s *Service) groupGuestOf(ctx context.Context, machine, session string) (st
 	}
 	return g.Group, true, nil
 }
+
+type larkxDMHost struct{ s *Service }
+
+func (h larkxDMHost) Store() larkxdm.Store {
+	if st := h.s.store(); st != nil {
+		return st
+	}
+	return nil
+}
+func (h larkxDMHost) MachineID(ctx context.Context) string { return h.s.settings(ctx).MachineID }
+func (h larkxDMHost) KnowledgeDir() string                 { return h.s.knowledge.Dir() }
+func (h larkxDMHost) Owner(ctx context.Context) string     { return h.s.owner(ctx) }
+func (h larkxDMHost) Locale(ctx context.Context) string    { return h.s.hello(ctx).Locale }
+func (h larkxDMHost) Lang() i18n.Lang                      { return h.s.lang(context.Background()) }
+func (h larkxDMHost) Logf(format string, args ...any)      { h.s.logf(format, args...) }
+func (h larkxDMHost) NewSessionID() string                 { return newGuestSessionID() }
+
+func (h larkxDMHost) MemoryContents(ctx context.Context, names []string) (map[string]string, error) {
+	var res struct {
+		Files []struct {
+			Name    string `json:"name"`
+			Content string `json:"content"`
+		} `json:"files"`
+	}
+	if err := h.s.memory(ctx, map[string]any{"op": "list", "names": names}, &res); err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, f := range res.Files {
+		out[f.Name] = f.Content
+	}
+	return out, nil
+}
+
+func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string) error {
+	s := h.s
+	if err := s.guestSetLarkxDM(ctx, machine, id, key); err != nil {
+		return err
+	}
+	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: []string{larkxdm.ReplyTool},
+		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx"})
+	if err != nil {
+		_ = s.guestDrop(context.WithoutCancel(ctx), id)
+		return err
+	}
+	if sess.SessionID != id {
+		return errGuestSessionChanged
+	}
+	return nil
+}
+
+var errGuestSessionChanged = &larkxDMStartError{}
+
+type larkxDMStartError struct{}
+
+func (*larkxDMStartError) Error() string { return "guest session id changed" }
+
+func (h larkxDMHost) SendOnce(ctx context.Context, machine, session, text, clientMessageID string) error {
+	return h.s.sendOnce(ctx, machine, map[string]any{"session_id": session, "text": text, "client_msg_id": clientMessageID})
+}
+
+func (h larkxDMHost) KnowsSession(ctx context.Context, key, session string) bool {
+	s := h.s
+	b := &s.guests
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := s.guestsLocked(ctx); err != nil {
+		return false
+	}
+	rec := b.m[session]
+	if rec != nil && rec.Kind == guestKindLarkxDM && rec.LarkxDM == key {
+		return true
+	}
+	if rec == nil {
+		for _, candidate := range b.m {
+			if candidate != nil && candidate.RuntimeSession == session && candidate.Kind == guestKindLarkxDM && candidate.LarkxDM == key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h larkxDMHost) Audit(ctx context.Context, action, reason string, turn assistantwire.LarkxDMGuestTurn, session string) {
+	_ = h.s.appCall(ctx, AppPlugins, assistantwire.PluginsLarkxDMAudit,
+		assistantwire.LarkxDMGuestAudit{Action: action, Reason: reason, ChatID: turn.ChatID,
+			SenderID: turn.SenderID, Request: turn.RequestID, Session: session}, nil)
+}
+
+func (h larkxDMHost) SendAnswer(ctx context.Context, chatID, requestID, text string) error {
+	return h.s.appCall(ctx, AppChannels, ChannelsSend, map[string]any{
+		"channel": "larkx", "ref": "larkxdm:" + requestID, "text": text, "kind": "answer", "reply_to": requestID,
+	}, nil)
+}
+
+func (h larkxDMHost) RaiseDecision(ctx context.Context, req assistantwire.OutsideDecisionRequest) (string, error) {
+	decision, _, err := h.s.raiseOutsideDecision(ctx, &outsideCaller{key: larkxdm.DecisionCallerKey,
+		kind: assistantwire.OutsideDecisionSourceKindApp}, req)
+	if err != nil {
+		return "", err
+	}
+	return decision.ID, nil
+}
+
+func (h larkxDMHost) WithdrawDecision(ctx context.Context, id string) error {
+	_, err := h.s.withdrawOutsideDecision(ctx, &outsideCaller{key: larkxdm.DecisionCallerKey,
+		kind: assistantwire.OutsideDecisionSourceKindApp}, id)
+	return err
+}
+
+func (h larkxDMHost) ReviewModel(ctx context.Context, system, question, answer string) (string, string, error) {
+	var out struct {
+		Action string `json:"action"`
+		Reason string `json:"reason"`
+	}
+	user, _ := json.Marshal(map[string]string{"question": question, "answer": answer})
+	if err := h.s.models().PurposeModel("inbox.triage").JSONMaxNoThinking(ctx, system, string(user), 300, &out); err != nil {
+		return "", "", err
+	}
+	return out.Action, out.Reason, nil
+}
+
+var _ larkxdm.Host = larkxDMHost{}
