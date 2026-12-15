@@ -557,8 +557,8 @@ function ActionRowView({
   const borrowNote = borrow ? t("chat-actionrow.borrow_note", { space: borrowSpaceName(borrow.space) }) : "";
   return (
     // with Open in side panel the row is a one-column grid: the button sits over the row's empty slot, in its first cell
-    <div className={cx("min-w-0", sidePanel ? "group/edit grid grid-cols-1" : "flex flex-col")} data-action-row={name} data-tool-use={call} data-items={ids.join(" ")} data-readable-work-rows={readable ? "true" : undefined}>
-      <button type="button" onClick={inPlace ? onToggle : openFile} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-controls={diffRow ? bodyId : undefined} aria-label={[label || name, borrowNote].filter(Boolean).join(" · ")} title={rowTitle} className={cx(ROW, sidePanel && "col-start-1 row-start-1 group-has-[[data-open-changes]:hover]/edit:bg-tool-hover")}>
+    <div className={cx("min-w-0", sidePanel ? "grid grid-cols-1" : "flex flex-col")} data-action-row={name} data-tool-use={call} data-items={ids.join(" ")} data-readable-work-rows={readable ? "true" : undefined}>
+      <button type="button" onClick={inPlace ? onToggle : openFile} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-controls={diffRow ? bodyId : undefined} aria-label={[label || name, borrowNote].filter(Boolean).join(" · ")} title={rowTitle} className={cx(ROW, sidePanel && "col-start-1 row-start-1")}>
         <span role="img" aria-label={awaitingApproval ? t("chat-actionrow.status_awaiting_approval") : running ? t("chat-actionrow.status_running") : denied ? t("chat-actionrow.verb_denied") : error ? t("chat-actionrow.status_error") : t("chat-actionrow.status_done")} className={cx(STATUS_SLOT, awaitingApproval ? "text-orange" : error ? "text-red" : readable && "text-ink-2")}>
           {awaitingApproval ? <Icon name="clock" size={13} /> : running ? <Spinner size={13} /> : <Icon name={error ? "x" : "check"} size={13} />}
         </span>
@@ -597,8 +597,7 @@ function ActionRowView({
         </span>
       </button>
       {sidePanel && (
-        // over the row's empty slot, a chevron's slot and a gap from its end (px-2 + 18 px + gap-1.5 = 2rem); the row
-        // stays lit while the pointer is on it
+        // over the row's empty slot, a chevron's slot and a gap from its end (px-2 + 18 px + gap-1.5 = 2rem)
         <button type="button" onClick={openFile} title={t("chat-actionrow.open_side")} aria-label={[t("chat-actionrow.open_side"), p.param?.text].filter(Boolean).join(" · ")} data-open-changes
           className={cx(SIDE_SLOT, "touch-hit z-10 col-start-1 row-start-1 mr-8 flex items-center justify-center self-center justify-self-end rounded-chip transition-colors duration-150 hover:bg-hover-2 hover:text-ink motion-reduce:transition-none", readable ? "text-ink-2" : "text-ink-3")}>
           <Icon name="workspace" size={13} />
