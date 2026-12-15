@@ -262,7 +262,6 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | Seam | Module | While switched off |
 | --- | --- | --- |
 | Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, schedule facts) | every module | Not loaded: no setting, route, tool or job, and its `module.<id>` flag is gone from the hello |
-| `server/internal/extmgr/githubport` | `github` | No built-in GitHub connector: not registered, listed or polled; `/api/v1/connectors/github/auth` answers 404 |
 | `server/internal/extmgr/mailport` | `mail` | Mail is not opened: the mail routes answer 404, no `mail_*` tool or mail connector, no `mail.accounts` setting |
 | `server/internal/builtinext` (`RegisterStandard`, `ProvideVoice`) | `volc`, `voice` | The built-in extension is not registered or started; no meeting transcribes with it |
 | `server/internal/builtinext` (`AddProgram`) | `volc`, `voice` | The extension host starts no `personad volc` / `personad voice`, a `hub.json` entry's included (`ProgramOff`: it fails as the unknown subcommand would). The subcommand stays in the binary |
@@ -399,28 +398,26 @@ the core's trees until `prompt_sections` and `i18n_namespaces` are served. `scri
 tests the core, the modules, the guards and the manager's mail, inbox, connector and settings tests with
 `persona_core_only` and with `persona_without_mail`.
 
-The GitHub connector (`server/internal/modules/github`, #13936) is a connector the extension manager registers. It is
-written against the connector SPI, the contract `server/internal/connectorwire` (the `Connector` interface, its
-`Manifest` and capability interfaces; `internal/connector`, the framework that runs connectors, aliases them), and the
-manager reaches it through the contract `server/internal/githubwire` (manager.json's `github` section, the token
-source and its errors, the CI-check snapshot, and the `Connector` interface of the methods the manager calls) and the
-port `server/internal/extmgr/githubport`, which the module's file in `server/internal/modules/all` fills with
-`github.Provider`. The assistant's CI checks read `githubwire.PRCheckSnapshot` from the manager, so they need no
-module. With the module left out (`persona_without_github`, `persona_core_only`) the manager registers no built-in
-GitHub connector: it is not listed, `/api/v1/connectors/github/auth` answers 404, no `github_*` tool is offered, and
-an extension's GitHub connector can still take the id (`TestManagerWithoutGitHub`). Its prompts
-(`server/internal/prompts/mcp/github`, `prompts/inbox/kinds/github.md`) stay in the core's trees as mail's do.
-`scripts/ci/server.sh build` runs "Builds without the connector modules" with both tags, and
-`scripts/ci/core-only-smoke.py` checks that a core-only hub lists no GitHub connector.
-Its `module.json` declares `feature` = `module.github`, so a hub whose manager loaded the module announces it.
-Live module updates are applied per Manager. Switching off withdraws its built-in connector and joins its background
-workers before another module change can start them again. Switching on restores the saved connector switch, feeds,
-options and token source before the new connector can run. An installed extension holding the `github` connector id
-keeps it through either change. When that extension gives up the id, the built-in connector returns if its module is on.
+People who already use GitHub keep the same account, subscriptions, Inbox threads and archived conversations
+when they update the connector (#31852). The build-tagged composition root in `server/internal/modules/all/github.go`
+registers the standard program from `server/extensions/github`. The built-in runs as `personad github`.
+The standalone executable in `server/extensions/github/cmd/github` serves the same program over stdio.
+The Manager checks computer logins for the owner page without forwarding unselected credentials to the
+program. The existing auth route forwards the selected source and the Inbox adapter accepts older mute options.
 
-The built-in GitHub connector uses `server/extensions/github` for host and account identities, notification rules,
-thread references, search queries and read-tool JSON. The module supplies `githubwire.ValidRepo` so the manager can
-validate repositories even in builds without GitHub. Credentials, HTTP requests and stored state stay in the connector.
+The manager admits a replacement only from the signed official market. It checks the connector contract and
+existing grants before handing over the installation. Both versions use the same connector ID, sealed login,
+account epoch and Inbox checkpoints. The knowledge base keeps its cursor under that ID. The manager still owns
+the selected computer, approval decisions and sent ledger. It reads PR checks through `github_ci_snapshot_v1`.
+The module switch, upgrade and rollback all drain the previous worker before another can start. The manager
+restores the selected source and saved preferences before the first poll. A disabled or retained installation
+stays stopped until the owner enables it.
+
+A build with `persona_without_github` or `persona_core_only` omits the GitHub program from its command
+dependency graph. Without a provider it exposes no GitHub connector or tools, and the existing auth route
+returns 404 (`TestManagerWithoutGitHub`). The host keeps the shared types in `server/internal/githubwire` for
+settings, computer login diagnostics and PR check snapshots.
+
 The extension has its own Go module. Run `GOWORK=off GOPROXY=off go test -race -count=1 ./...` from its directory.
 `TestStandardExtensionsArePortable` checks standalone modules that the server's `./...` pattern skips.
 

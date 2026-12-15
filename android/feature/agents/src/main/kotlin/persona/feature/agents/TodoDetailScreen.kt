@@ -2,13 +2,17 @@ package persona.feature.agents
 
 import persona.core.contracts.api.AskAnswer
 import persona.core.contracts.api.TaskAnswerDelivery
+import persona.core.contracts.api.TodoAnswerDeliveryRecord
+import persona.core.contracts.api.TodoAnswerDeliveryStatus
 import persona.core.contracts.api.hubCodedFailure
+import persona.core.designsystem.RecordedAnswerDeliveryBanner
 import persona.core.domain.tasks.asked
 import persona.core.domain.tasks.blockedDecisionChoice
 import persona.core.domain.tasks.blockedDecisionRound
 import persona.core.domain.tasks.blockedDecisionTerminal
 import persona.core.domain.tasks.blockedViewAsk
 import persona.core.domain.tasks.isRecordedDeliveryRefusal
+import persona.core.domain.tasks.recordedDeliveryRefusalReason
 import persona.core.domain.tasks.acceptedAtRest
 import persona.core.domain.tasks.deliveredAwaitingReview
 import persona.core.domain.tasks.restStatus
@@ -169,6 +173,7 @@ fun TodoDetailScreen(
     val decisionsState = remember(decisions) { TodoDecisionsState(decisions) }
     val extrasState = rememberTodoDetailExtrasState(todo, imagesSource, causalTraceSource)
     val repositoriesState = rememberTodoRepositoriesState(repositoriesSource, todo)
+    val depsState = rememberTodoDependenciesState(todo, todos)
     // The hub moves the to-do's updated_at when a decision is written, here or anywhere (an answered card too).
     LaunchedEffect(decisionsState, todoId, todo.updatedAt) {
         decisionsState.select(todoId)
@@ -242,19 +247,14 @@ fun TodoDetailScreen(
         }
     }
     TodoRepositoriesEditorHost(repositoriesState, todo, onError)
+    TodoDependenciesHost(todo, todos, tasks, open, depsState.addOpen) { depsState.addOpen = it }
 
     if (menuOpen) {
-        JActionSheet(
-            actions = listOf(
-                JAction(
-                    label = stringResource(R.string.agents_todo_delete_title),
-                    icon = PhIcons.Trash,
-                    destructive = true,
-                    onClick = { confirmDelete = true }
-                )
-            ),
+        TodoDetailActionMenu(
+            canAddBlocker = open && tasks != null,
+            onAddBlocker = { depsState.addOpen = true },
+            onDelete = { confirmDelete = true },
             onDismiss = { menuOpen = false },
-            title = stringResource(R.string.agents_todo_actions)
         )
     }
 
@@ -518,7 +518,7 @@ fun TodoDetailScreen(
 
             todo.wait?.let { wait ->
                 item(key = "wait") {
-                    TodoWaitSection(wait, now, onOpenTodo)
+                    TodoWaitSection(wait, now, onOpenTodo, todosById = depsState.todosById)
                 }
             }
 
@@ -590,6 +590,28 @@ fun TodoDetailScreen(
                 model = buildTodoRequestGraphFor(todo.id, todos, sessionLookup, pendingCards, nowMs),
                 currentTodoId = todo.id,
                 onOpenTodo = onOpenTodo,
+            )
+            // Direct prerequisite ("Blocked by") and dependent ("Blocks") links (#26774)
+            todoDependenciesSections(
+                prerequisites = depsState.prerequisites,
+                dependents = depsState.dependents,
+                canEdit = open && tasks != null,
+                busy = depsState.busy,
+                onOpenTodo = onOpenTodo,
+                onRemoveAfter = { removeId ->
+                    removeTodoAfterPrerequisite(
+                        todo = todo,
+                        todosById = depsState.todosById,
+                        removeId = removeId,
+                        tasks = tasks,
+                        scope = scope,
+                        setBusy = { depsState.busy = it },
+                        onRemoved = {},
+                        onError = onError,
+                        fallbackError = res.getString(R.string.agents_tasks_kernel_action_failed),
+                    )
+                },
+                onAddBlocker = { depsState.addOpen = true },
             )
             // Decisions made on it, under the notes as on iOS and the web (#1618)
             todoDecisionsSection(decisionsState, todo, sessionLookup, now)
@@ -770,15 +792,49 @@ private fun TodoDetailBlockedRoundCard(
     val round = todo.blockedDecisionRound().orEmpty()
     val res = agentResources()
     val busy by (tasks?.busy ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptySet<String>()) }).collectAsState()
+    val deliveries by (tasks?.todoAnswerDeliveries ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyMap<String, TodoAnswerDeliveryRecord>()) }).collectAsState()
+    val trackedDelivery = if (round.isNotBlank()) {
+        deliveries[TodoAnswerDeliveryRecord.roundKeyOf(todo.id, round)]
+    } else null
     val sending = "accept:${todo.id}" in busy
     var declining by remember(todo.id, round) { mutableStateOf(false) }
     var dialog by remember(todo.id, round) { mutableStateOf<String?>(null) }
+    var reason by remember(todo.id, round) { mutableStateOf<String?>(null) }
     var errorText by remember(todo.id, round) { mutableStateOf<String?>(null) }
-    var settledText by remember(todo.id, round) { mutableStateOf<String?>(null) }
+    var settledStatus by remember(todo.id, round) { mutableStateOf<TodoAnswerDeliveryStatus?>(null) }
     var refusalTerminal by remember(todo.id, round) { mutableStateOf<SessionKey?>(null) }
+    LaunchedEffect(trackedDelivery?.status, trackedDelivery?.updatedAt) {
+        val settled = trackedDelivery ?: return@LaunchedEffect
+        when (settled.status) {
+            TodoAnswerDeliveryStatus.Delivered -> {
+                if (settledStatus == TodoAnswerDeliveryStatus.Pending) {
+                    settledStatus = TodoAnswerDeliveryStatus.Delivered
+                }
+            }
+            TodoAnswerDeliveryStatus.RecordedForSupervisor -> {
+                if (settledStatus == TodoAnswerDeliveryStatus.Pending) {
+                    settledStatus = TodoAnswerDeliveryStatus.RecordedForSupervisor
+                }
+            }
+            TodoAnswerDeliveryStatus.RecordedRefused -> {
+                if (settledStatus == TodoAnswerDeliveryStatus.Pending) {
+                    settledStatus = null
+                }
+                if (settledStatus == null) {
+                    dialog = settled.dialog
+                    reason = settled.reason
+                    if (settled.terminal != null) refusalTerminal = settled.terminal
+                }
+            }
+            TodoAnswerDeliveryStatus.Pending -> Unit
+        }
+    }
+    val effectiveStatus = settledStatus?.takeIf { it != TodoAnswerDeliveryStatus.RecordedRefused }
+        ?: trackedDelivery?.status?.takeIf { it != TodoAnswerDeliveryStatus.RecordedRefused }
     val prompt = todo.ask?.asked?.takeIf(String::isNotBlank)
         ?: todo.blockedViewAsk()?.text?.takeIf(String::isNotBlank)
     val terminalTarget = refusalTerminal
+        ?: trackedDelivery?.terminal
         ?: todo.blockedDecisionTerminal()
         ?: todo.currentAgents.firstOrNull()?.key
     JCard(
@@ -800,17 +856,17 @@ private fun TodoDetailBlockedRoundCard(
                     color = PersonaTheme.palette.danger.text,
                 )
             }
-            if (settledText != null) {
-                Text(
-                    settledText.orEmpty(),
-                    modifier = Modifier.testTag("todo-detail-blocked-settled"),
-                    style = PersonaTheme.type.callout,
-                    color = PersonaTheme.palette.ink2,
+            if (effectiveStatus != null) {
+                RecordedAnswerDeliveryBanner(
+                    status = effectiveStatus,
+                    chosen = chosen,
+                    testTagPrefix = "todo-detail-blocked-delivery",
                 )
             } else {
                 BlockedRoundSection(
                     chosen = chosen,
-                    dialog = dialog,
+                    dialog = dialog ?: trackedDelivery?.dialog,
+                    reason = reason ?: trackedDelivery?.reason,
                     enabled = tasks != null,
                     sendingAgain = sending && !declining,
                     declining = sending && declining,
@@ -825,6 +881,7 @@ private fun TodoDetailBlockedRoundCard(
                                     if (isRecordedDeliveryRefusal(err)) {
                                         val coded = hubCodedFailure(err)
                                         dialog = coded?.dialog
+                                        reason = recordedDeliveryRefusalReason(err)
                                         if (!coded?.machineId.isNullOrBlank() && !coded?.sessionId.isNullOrBlank()) {
                                             refusalTerminal = SessionKey(coded!!.machineId!!, coded.sessionId!!)
                                         }
@@ -833,16 +890,22 @@ private fun TodoDetailBlockedRoundCard(
                                     }
                                 },
                                 onChanged = {
-                                    settledText = res.getString(R.string.agents_tasks_kernel_accepted_toast)
+                                    settledStatus = TodoAnswerDeliveryStatus.Delivered
                                 },
                                 onDone = { taken, delivery ->
-                                    settledText = when {
-                                        !taken -> res.getString(R.string.agents_tasks_kernel_accepted_toast)
-                                        delivery == TaskAnswerDelivery.Pending ->
-                                            res.getString(persona.core.designsystem.R.string.designsystem_blocked_round_pending_delivery)
-                                        delivery == TaskAnswerDelivery.RecordedForSupervisor ->
-                                            res.getString(persona.core.designsystem.R.string.designsystem_blocked_round_handed_to_supervisor)
-                                        else -> res.getString(R.string.agents_tasks_kernel_accepted_toast)
+                                    if (taken && delivery == TaskAnswerDelivery.RecordedRefused) {
+                                        val rec = store.answerDeliveryFor(todo.id, round)
+                                        settledStatus = null
+                                        dialog = rec?.dialog
+                                        reason = rec?.reason
+                                        if (rec?.terminal != null) refusalTerminal = rec.terminal
+                                    } else {
+                                        settledStatus = when {
+                                            !taken -> TodoAnswerDeliveryStatus.Delivered
+                                            delivery == TaskAnswerDelivery.Pending -> TodoAnswerDeliveryStatus.Pending
+                                            delivery == TaskAnswerDelivery.RecordedForSupervisor -> TodoAnswerDeliveryStatus.RecordedForSupervisor
+                                            else -> TodoAnswerDeliveryStatus.Delivered
+                                        }
                                     }
                                 },
                             )
@@ -863,11 +926,11 @@ private fun TodoDetailBlockedRoundCard(
                                 },
                                 onChanged = {
                                     declining = false
-                                    settledText = res.getString(persona.core.designsystem.R.string.designsystem_blocked_round_handed_to_supervisor)
+                                    settledStatus = TodoAnswerDeliveryStatus.RecordedForSupervisor
                                 },
                                 onDone = { _, _ ->
                                     declining = false
-                                    settledText = res.getString(persona.core.designsystem.R.string.designsystem_blocked_round_handed_to_supervisor)
+                                    settledStatus = TodoAnswerDeliveryStatus.RecordedForSupervisor
                                 },
                             )
                         }
