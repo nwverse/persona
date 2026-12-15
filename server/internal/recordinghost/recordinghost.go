@@ -147,11 +147,11 @@ type Host interface {
 	FeishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error
 	ChannelPushTo(ctx context.Context, machine, session, title, body, ref string, took func(id string) bool) (map[string]error, error)
 
-	ActionTodos(ctx context.Context, list []kb.MinutesAction, actions []string, kind, recording string, version int,
-		note func(kb.MinutesAction) string) (out []any, made, byTask map[string]string, err error)
+	ActionTodos(ctx context.Context, list []recordingwire.MinutesAction, actions []string, kind, recording string, version int,
+		note func(recordingwire.MinutesAction) string) (out []any, made, byTask map[string]string, err error)
 	ActionTodo(ctx context.Context, todoID string) string
 
-	Model(purpose string) kb.Model
+	MeetingAnswerModel() recordingwire.Model
 	ModelUnavailable(err error) bool
 	ApplyModel(ctx context.Context, purpose string, params map[string]any) error
 

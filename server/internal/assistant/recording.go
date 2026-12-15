@@ -84,10 +84,10 @@ func (s *Service) recordingOn() bool { return s.rec != nil }
 
 // Model purposes of meetings (models.go lists them).
 const (
-	purposeMeetingAnswer  = kb.PurposeMeetingAnswer
-	purposeMeetingMinutes = kb.PurposeMeetingMinutes
+	purposeMeetingAnswer  = recordingwire.PurposeMeetingAnswer
+	purposeMeetingMinutes = recordingwire.PurposeMeetingMinutes
 	purposeMeetingTitle   = recordingwire.PurposeMeetingTitle
-	purposeMeetingRoom    = kb.PurposeMeetingRoom
+	purposeMeetingRoom    = recordingwire.PurposeMeetingRoom
 )
 
 // Origins of a meeting's conversations (proto.Session.Origin): the room, and the follow-up made after the meeting.

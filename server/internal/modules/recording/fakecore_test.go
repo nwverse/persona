@@ -357,7 +357,7 @@ func (s *Service) KB(context.Context) (*kb.Engine, error) {
 		return nil, err
 	}
 	e := &kb.Engine{Store: st, Logf: func(string, ...any) {}, TranscriptionReady: s.transcriptionReady,
-		ModelFor: func(string) kb.Model { return s.Model(recordingwire.PurposeMeetingMinutes) }}
+		ModelFor: func(string) kb.Model { return s.MeetingAnswerModel() }}
 	e.HookRecording(s.Recordings.Hook)
 	e.ObserveChanges()
 	s.eng = e
@@ -457,7 +457,7 @@ func (s *Service) ActionTodo(_ context.Context, todoID string) string {
 	return ""
 }
 
-func (s *Service) Model(purpose string) kb.Model {
+func (s *Service) MeetingAnswerModel() recordingwire.Model {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.meetingModel
