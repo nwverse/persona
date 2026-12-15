@@ -150,6 +150,9 @@ func NewestByTime[T any](items []T, at func(T) time.Time) T {
 // FreshQuotes reconciles the caller's announcement set against one session's
 // current queue. The caller holds the relay lock across selection and marking.
 func FreshQuotes[T any](marks *map[string]struct{}, session string, quotes []T, key func(string, T) string) []T {
+	if marks == nil || key == nil {
+		return nil
+	}
 	if *marks == nil {
 		*marks = make(map[string]struct{})
 	}

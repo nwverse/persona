@@ -78,7 +78,8 @@ func (s *Service) inTurnBlock(ctx context.Context, session string, includeConv b
 		return ""
 	}
 	var texts []string
-	notes := s.a2aInTurn.TakeFitting(session, time.Now(), func(n inTurnNote) bool {
+	now := time.Now()
+	notes := s.a2aInTurn.TakeFitting(session, now, func(n inTurnNote) bool {
 		return includeConv || n.conv == nil
 	}, func(n inTurnNote) string { return n.text }, maxBytes)
 	for _, n := range notes {
@@ -112,22 +113,20 @@ func (s *Service) inTurnBlock(ctx context.Context, session string, includeConv b
 			}
 		}
 	}
-	// Ordinary relays already have a durable queue. Claim from it at tool return so a
-	// restart or an enqueue racing the tool cannot strand them until the turn ends.
+	// Reports, cards and verified quotes have priority. Ordinary relays use the remaining
+	// budget in queue order, directly from durable state so they survive a restart.
 	if includeConv && s.queuedFor(session) > 0 {
 		words := s.quoteWords(ctx, nil)
-		fitted := texts
+		prefix := inturn.NewPrefix(texts, maxBytes)
 		claimed := s.takeQueued(session, true, func(m relayMsg) bool {
-			if m.Tool != "conversation_send" || m.Quote != nil || !m.Due.IsZero() || !m.TriedAt.IsZero() ||
+			if prefix.Blocked() || m.Tool != "conversation_send" || m.Quote != nil || m.Due.After(now) || !m.TriedAt.IsZero() ||
 				m.DeliveryQueued || m.NoWake || m.DeferredWake || m.Withdrawn || !m.DoubtedAt.IsZero() {
 				return false
 			}
-			var ok bool
-			fitted, ok = inturn.AppendFitting(fitted, relayText(m, words), maxBytes)
-			return ok
+			return prefix.Add(relayText(m, words))
 		})
 		if len(claimed) > 0 {
-			texts = fitted
+			texts = prefix.Texts()
 			for _, m := range claimed {
 				s.relayDelivered(ctx, session, m)
 			}

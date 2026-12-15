@@ -488,6 +488,10 @@ func (s *Service) takeQueued(conversation string, durable bool, drop func(relayM
 	if !s.relayLocked(context.Background()) {
 		return nil
 	}
+	// A durable batch cannot overtake a head owned by the turn-end drain.
+	if durable && b.draining[conversation] {
+		return nil
+	}
 	q := b.st.Queue[conversation]
 	kept := make([]relayMsg, 0, len(q))
 	var taken []relayMsg

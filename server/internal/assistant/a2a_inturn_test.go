@@ -92,7 +92,11 @@ func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
 	lead.SessionID, lead.Status = "lead", proto.StatusIdle
 	f.setSessions("server", target, lead, proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	for _, from := range []string{"conv1", "lead"} {
-		args, _ := json.Marshal(map[string]string{"id": "conv2", "text": "Alert from " + from})
+		text := "Alert from " + from
+		if from == "conv1" {
+			text += strings.Repeat("x", 5000)
+		}
+		args, _ := json.Marshal(map[string]string{"id": "conv2", "text": text})
 		if receipt, err := s.toolConversationSend(ctx, from, args); err != nil || !strings.Contains(receipt, "is running") {
 			t.Fatalf("send from %s: %q, %v", from, receipt, err)
 		}
@@ -111,6 +115,21 @@ func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
 	if len(r.a2aAttachInTurn(ctx, "lead", small).Content) != 1 || len(r.a2aAttachInTurn(ctx, "conv2", large).Content) != 1 {
 		t.Fatal("wrong recipient or oversized result took the messages")
 	}
+	for _, result := range []proto.ToolResult{proto.TextResult("failed", true), proto.TextResult(strings.Repeat("x", 4096), false)} {
+		if len(r.a2aAttachInTurn(ctx, "conv2", result).Content) != 1 || r.queuedFor("conv2") != 2 {
+			t.Fatal("error or partial budget let the shorter second message pass the first")
+		}
+	}
+	r.relays.mu.Lock()
+	r.relays.draining["conv2"] = true
+	r.relays.mu.Unlock()
+	during := r.a2aAttachInTurn(ctx, "conv2", small)
+	r.relays.mu.Lock()
+	delete(r.relays.draining, "conv2")
+	r.relays.mu.Unlock()
+	if len(during.Content) != 1 || r.queuedFor("conv2") != 2 {
+		t.Fatal("ordinary message overtook the draining head")
+	}
 	st.FailPuts(errors.New("write unavailable"))
 	if len(r.a2aAttachInTurn(ctx, "conv2", small).Content) != 1 || r.queuedFor("conv2") != 2 {
 		t.Fatal("failed save consumed a message")
@@ -118,6 +137,7 @@ func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
 	st.FailPuts(nil)
 	out := r.a2aAttachInTurn(ctx, "conv2", small)
 	if len(out.Content) != 2 || out.Content[0].Text != "ok" || strings.Count(out.Content[1].Text, "Alert from conv1") != 1 ||
+		strings.Index(out.Content[1].Text, "Alert from conv1") >= strings.Index(out.Content[1].Text, "Alert from lead") ||
 		strings.Count(out.Content[1].Text, "Alert from lead") != 1 || strings.Contains(out.Content[1].Text, inturn.OwnerNoticePrefix) {
 		t.Fatalf("expected each ordinary message once after the result: %+v", out.Content)
 	}
@@ -140,6 +160,81 @@ func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
 	r.drainRelays("server", []proto.Session{target})
 	if h.sentTo("conv2") != 1 {
 		t.Fatal("turn-end relay delivered twice")
+	}
+}
+
+func TestConversationRelayEligibility(t *testing.T) {
+	s, _ := newQuietService(t)
+	ctx, now := t.Context(), time.Now().UTC()
+	for _, m := range []relayMsg{
+		{Text: "held for rate", Due: now.Add(time.Minute)},
+		{Text: "held for receipt", TriedAt: now},
+		{Text: "held downstream", DeliveryQueued: true},
+		{Text: "held in doubt", DoubtedAt: now},
+		{Text: "held after withdrawal", Withdrawn: true},
+		{Text: "released", Due: now.Add(-time.Minute)},
+	} {
+		m.From, m.Tool, m.At = "lead", "conversation_send", now
+		s.queueRelay("conv1", m)
+	}
+	if got := s.inTurnBlock(ctx, "conv1", true, inturn.MaxInlineToolResultBytes); !strings.Contains(got, "released") || strings.Contains(got, "held") || s.queuedFor("conv1") != 5 {
+		t.Fatalf("only the expired rate limit should pass: %q", got)
+	}
+}
+
+func TestConversationRelayQuietDeadline(t *testing.T) {
+	s, _ := newQuietService(t)
+	ctx, now := t.Context(), time.Now().UTC()
+	m := relayMsg{From: "lead", Tool: "conversation_send", At: now, NoWake: true, Text: "silent"}
+	s.keepRelayLater("conv1", m)
+	m.NoWake, m.DeferredWake, m.WakeAt, m.Text = false, true, now.Add(time.Minute), "deadline"
+	s.keepRelayLater("conv1", m)
+	if ok, _, _, _, _ := s.promoteFanoutWake(ctx, "lead", "conv1", now); ok || len(laterFor(s, "conv1")) != 2 || s.inTurnBlock(ctx, "conv1", true, inturn.MaxInlineToolResultBytes) != "" {
+		t.Fatal("a quiet or future message entered the turn")
+	}
+	if ok, _, _, _, _ := s.promoteFanoutWake(ctx, "lead", "conv1", m.WakeAt); !ok {
+		t.Fatal("missed wake deadline")
+	}
+	got := s.inTurnBlock(ctx, "conv1", true, inturn.MaxInlineToolResultBytes)
+	if left := laterFor(s, "conv1"); len(left) != 1 || !left[0].NoWake || !strings.Contains(got, "deadline") || strings.Contains(got, "silent") {
+		t.Fatalf("deadline delivery %q, remaining %v", got, left)
+	}
+}
+
+func TestConversationRelayMixedReport(t *testing.T) {
+	for _, mode := range []string{"short", "exact", "write failure"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _, st, _, child, parent := a2aAssistantWakeFixture(t)
+			ctx, id := t.Context(), parent.Session
+			task, seq := seedHeldChildReport(t, s, st, parent, child.Ref, "mixed", a2aInput, "Need a decision")
+			var report string
+			s.a2aInTurn.HasMatching(id, func(n inTurnNote) bool {
+				report = n.text
+				return true
+			})
+			m := relayMsg{From: "lead", Tool: "conversation_send", Text: "Next step", At: time.Now().UTC()}
+			s.queueRelay(id, m)
+			relay := relayText(m, s.quoteWords(ctx, nil))
+			both := inturn.Merge([]string{report, relay})
+			budget := len(both)
+			if mode == "short" {
+				budget--
+			} else if mode == "write failure" {
+				st.FailPuts(errors.New("write unavailable"))
+			}
+			got := s.inTurnBlock(ctx, id, true, budget)
+			st.FailPuts(nil)
+			if report == "" || a2aDeliveryNow(st, task.ID, seq) != a2aDelivered {
+				t.Fatal("missing child report")
+			}
+			if mode == "exact" {
+				if got != both || s.queuedFor(id) != 0 {
+					t.Fatalf("exact fit: %q", got)
+				}
+			} else if got != report || s.queuedFor(id) != 1 || s.inTurnBlock(ctx, id, true, budget) != relay {
+				t.Fatalf("report or deferred relay lost: %q", got)
+			}
+		})
 	}
 }
 

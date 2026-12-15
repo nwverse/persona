@@ -102,13 +102,15 @@ func TestTakeFittingKeepsFilteredEntriesAndDropsExpired(t *testing.T) {
 	}
 }
 
-func TestAppendFittingMixedDelivery(t *testing.T) {
+func TestPrefixMixedDelivery(t *testing.T) {
 	held := []string{"card"}
 	want := Merge([]string{"card", "relay"})
-	if got, ok := AppendFitting(held, "relay", len(want)-1); ok || Merge(got) != "card" {
-		t.Fatalf("lost the card or ignored numbering: %v", got)
+	short := NewPrefix(held, len(want)-1)
+	if short.Add("relay") || !short.Blocked() || short.Add("x") || Merge(short.Texts()) != "card" {
+		t.Fatalf("lost the card or let a short relay pass a blocked one: %v", short.Texts())
 	}
-	if got, ok := AppendFitting(held, "relay", len(want)); !ok || Merge(got) != want {
-		t.Fatalf("exact fit rejected: %v", got)
+	exact := NewPrefix(held, len(want))
+	if !exact.Add("relay") || Merge(exact.Texts()) != want {
+		t.Fatalf("exact fit rejected: %v", exact.Texts())
 	}
 }

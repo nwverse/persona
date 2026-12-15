@@ -53,8 +53,7 @@ func (b *Book[T]) TakeFitting(to string, now time.Time, accept func(T) bool, tex
 	list := b.notes[to]
 	var taken []T
 	var rest []note[T]
-	var texts []string
-	blocked := false
+	prefix := NewPrefix(nil, maxBytes)
 	for _, n := range list {
 		if now.Sub(n.at) > maxAge {
 			continue
@@ -63,17 +62,10 @@ func (b *Book[T]) TakeFitting(to string, now time.Time, accept func(T) bool, tex
 			rest = append(rest, n)
 			continue
 		}
-		if blocked {
+		if prefix.Blocked() || !prefix.Add(textOf(n.v)) {
 			rest = append(rest, n)
 			continue
 		}
-		candidate, fits := AppendFitting(texts, textOf(n.v), maxBytes)
-		if !fits {
-			blocked = true
-			rest = append(rest, n)
-			continue
-		}
-		texts = candidate
 		taken = append(taken, n.v)
 	}
 	if len(rest) == 0 {
@@ -84,14 +76,32 @@ func (b *Book[T]) TakeFitting(to string, now time.Time, accept func(T) bool, tex
 	return taken
 }
 
-// AppendFitting accounts for the same numbering and header for book entries and durable relays.
-func AppendFitting(texts []string, text string, maxBytes int) ([]string, bool) {
-	if len(text) > maxBytes {
-		return texts, false
+// Prefix keeps the longest eligible prefix that fits alongside previously claimed updates.
+// A rejected update closes the prefix even when a later update would fit by itself.
+type Prefix struct {
+	texts    []string
+	maxBytes int
+	blocked  bool
+}
+
+func NewPrefix(claimed []string, maxBytes int) *Prefix {
+	return &Prefix{texts: claimed, maxBytes: maxBytes}
+}
+
+func (p *Prefix) Blocked() bool   { return p.blocked }
+func (p *Prefix) Texts() []string { return p.texts }
+
+func (p *Prefix) Add(text string) bool {
+	if p.blocked {
+		return false
 	}
-	candidate := append(slices.Clone(texts), text)
-	if len(Merge(candidate)) > maxBytes {
-		return texts, false
+	if len(text) <= p.maxBytes {
+		candidate := append(slices.Clone(p.texts), text)
+		if len(Merge(candidate)) <= p.maxBytes {
+			p.texts = candidate
+			return true
+		}
 	}
-	return candidate, true
+	p.blocked = true
+	return false
 }
