@@ -1189,6 +1189,7 @@ function CampSegments<T extends string>({ options, value, onChange, label, class
 }
 
 function AgentsBlock(props: AgentsBlockProps) {
+  const agentsPlacement = projectSidebarAgents(usePublicUIPlacements(), useMedia(NARROW) ? "compact" : "regular");
   const todosSupported = useStore((s) => s.todosSupported);
   const hubUnreachable = useHubUnreachable();
   const dimFilters = useAgentListFilters();
@@ -1267,6 +1268,7 @@ function AgentsBlock(props: AgentsBlockProps) {
       {tabSwitcher}
       <Suspense fallback={<ListLoading />}>
         <LocalAgentsTab
+          agentsPlacement={agentsPlacement}
           workspaceActions={props.workspaceActions}
           reg={props.reg}
           hover={props.hover}
