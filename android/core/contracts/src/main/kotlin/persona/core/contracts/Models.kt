@@ -1197,6 +1197,20 @@ data class ModelPrice(
     @SerialName("cache_write_1h") val cacheWrite1h: Double? = null,
 )
 
+/**
+ * Runtime-recorded tool outcome on a `tool_result` [Item] (`proto.ToolOutcome`, docs/protocol/protocol.md "Tool
+ * outcomes"). Unknown future statuses decode to `"unknown"` via [WireEnum]; malformed optional fields fall back
+ * without dropping the parent item.
+ */
+@KeepGeneratedSerializer
+@Serializable(with = ToolOutcomeSerializer::class)
+data class ToolOutcome(
+    @WireEnum("ok", "failed", "no_match", "denied", "blocked", "interrupted", "timed_out", "background", "unknown")
+    @SerialName("status") val status: String? = null,
+    @SerialName("exit_code") val exitCode: Int? = null,
+    @SerialName("duration_ms") val durationMs: Long? = null,
+)
+
 @KeepGeneratedSerializer
 @Serializable(with = ItemSerializer::class)
 data class Item(
@@ -1211,6 +1225,8 @@ data class Item(
     @SerialName("tool_name") val toolName: String? = null,
     @SerialName("tool_input") val toolInput: JsonElement? = null,
     @SerialName("is_error") val isError: Boolean? = null,
+    /** The runtime's own outcome on a `tool_result`, when the node recorded one (`proto.ToolOutcome`). */
+    @SerialName("outcome") val outcome: ToolOutcome? = null,
     @SerialName("full_size") val fullSize: Int? = null,
     @SerialName("image") val image: ImagePayload? = null,
     @SerialName("queued") val queued: Boolean? = null,
@@ -1604,6 +1620,16 @@ data class Delegate(
     val links: List<TodoCardLink>? = null,
 )
 
+/** Node's static assessment of a command submitted through a command gate; absent on older hubs. */
+@Serializable
+data class GatedCommandSummary(
+    val risk: String = "",
+    val script: Boolean = false,
+    val references: List<String> = emptyList(),
+    @SerialName("line_count") val lineCount: Int = 0,
+    @SerialName("local_files") val localFiles: Boolean = false,
+)
+
 @KeepGeneratedSerializer
 @Serializable(with = InteractionSerializer::class)
 data class Interaction(
@@ -1712,6 +1738,14 @@ data class Interaction(
     @SerialName("review_content_hash") val reviewContentHash: String? = null,
     /** Optional display evidence for a question. Kept as JSON so invalid evidence cannot discard the question. */
     @SerialName("context_view") val contextView: JsonElement? = null,
+    /** Node gate assessment for a gated shell command; absent on ordinary cards and older hubs. */
+    @SerialName("gated_command") val gatedCommand: GatedCommandSummary? = null,
+    /** Manager's shell-grammar proof that the command only reads; absent on older hubs. */
+    @SerialName("read_only_command") val readOnlyCommand: Boolean? = null,
+    /** True when the hub knows this permission card performs an outward write; absent on older hubs. */
+    @SerialName("outward_write") val outwardWrite: Boolean? = null,
+    /** Server-stamped classification for built-in approvals; absent on older hubs and ordinary tool cards. */
+    @SerialName("decision_class") val decisionClass: String? = null,
 ) {
     /** True when this card is an independent review card (`persona_session_review`). */
     val isSessionReview: Boolean get() = kind == "question" && toolName == SESSION_REVIEW_TOOL
@@ -1965,6 +1999,7 @@ object BranchVersionSerializer : WireSerializer<BranchVersion>(BranchVersion.gen
 object BranchGroupSerializer : WireSerializer<BranchGroup>(BranchGroup.generatedSerializer())
 object TailBranchSerializer : WireSerializer<TailBranch>(TailBranch.generatedSerializer())
 object ConversationBranchSerializer : WireSerializer<ConversationBranch>(ConversationBranch.generatedSerializer())
+object ToolOutcomeSerializer : WireSerializer<ToolOutcome>(ToolOutcome.generatedSerializer())
 object ItemSerializer : WireSerializer<Item>(Item.generatedSerializer())
 object QuestionOptionSerializer : WireSerializer<QuestionOption>(QuestionOption.generatedSerializer())
 object QuestionSerializer : WireSerializer<Question>(Question.generatedSerializer())
