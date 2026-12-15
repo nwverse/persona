@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -52,6 +53,14 @@ type record struct {
 	Reason        string    `json:"reason,omitempty"`
 	At            time.Time `json:"at"`
 	ExpiresAt     time.Time `json:"expires_at,omitempty"`
+
+	// Workspace research binding and per-request budgets (native guest backend).
+	WorkspaceRevision    string `json:"workspace_revision,omitempty"`
+	WorkspaceCalls       int    `json:"workspace_calls,omitempty"`
+	WorkspaceBytes       int    `json:"workspace_bytes,omitempty"`
+	WorkspaceReading     bool   `json:"-"`
+	WorkspaceFailures    int    `json:"workspace_failures,omitempty"`
+	WorkspaceStopPending bool   `json:"workspace_stop_pending,omitempty"`
 }
 
 type larkxDMBook struct {
@@ -134,7 +143,8 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	if idleHours <= 0 {
 		idleHours = 24
 	}
-	if rec == nil || rec.SessionID == "" || time.Since(rec.At) > time.Duration(idleHours)*time.Hour {
+	if rec == nil || rec.SessionID == "" || time.Since(rec.At) > time.Duration(idleHours)*time.Hour ||
+		turn.WorkspaceRevision != "" || rec.WorkspaceRevision != "" {
 		rec = &record{Key: k, ChatID: chatID, SenderID: senderID, SessionID: h.NewSessionID()}
 		b.records[k] = rec
 	}
@@ -142,6 +152,16 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	rec.RequestID, rec.State, rec.Mode = requestID, stateAsked, turn.Mode
 	rec.Started = false
 	rec.Review, rec.OnReviewError = turn.Review, turn.OnReviewError
+	rec.WorkspaceRevision = turn.WorkspaceRevision
+	rec.WorkspaceFailures = 0
+	rec.WorkspaceCalls, rec.WorkspaceBytes = 0, 0
+	rec.WorkspaceStopPending = false
+	if rec.WorkspaceRevision != "" && rec.Mode != "shadow" {
+		rec.Mode = "all_confirm"
+		if turn.WorkspaceAutoSend {
+			rec.Mode = "auto"
+		}
+	}
 	rec.At, rec.ExpiresAt = time.Now().UTC(), turn.ExpiresAt
 	rec.Question, rec.Draft, rec.DecisionID, rec.DraftHash, rec.Reason = turn.Question, "", "", "", ""
 	if err := b.save(ctx, h); err != nil {
@@ -160,12 +180,19 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
 		return err
 	}
+	workspace := turn.WorkspaceRevision != ""
 	prompt := prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
 		Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
 		Question: turn.Question, Empty: emptyQuestion(turn.Question), Projects: ref.projects,
-		Memories: ref.memories, Published: ref.published, OwnerNote: turn.OwnerNote})
+		Memories: ref.memories, Published: ref.published, OwnerNote: turn.OwnerNote,
+		Workspace: workspace, WorkspaceTools: turn.WorkspaceTools})
 	if isNew {
-		err = h.StartGuest(ctx, machine, session, k, prompt)
+		if workspace {
+			researchTools := append([]string{ReplyTool}, turn.WorkspaceTools...)
+			err = h.StartResearchGuest(ctx, machine, session, k, prompt, researchTools, models.PurposeLarkxGuest)
+		} else {
+			err = h.StartGuest(ctx, machine, session, k, prompt)
+		}
 	} else {
 		err = h.SendOnce(ctx, machine, session, prompt, "larkxdm:"+requestID)
 	}

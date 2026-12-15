@@ -19,8 +19,8 @@ const (
 	WorkspaceProviderTool = "guestworkspace_query"
 )
 
-// WorkspaceGrant is one exact sender+chat authorization to a read-only profile.
-type WorkspaceGrant struct {
+// workspaceGrant is one exact sender+chat authorization to a read-only profile.
+type workspaceGrant struct {
 	Sender     string `json:"sender_id"`
 	Chat       string `json:"chat_id"`
 	Profile    string `json:"profile"`
@@ -34,7 +34,7 @@ type WorkspaceGrant struct {
 }
 
 // Tools returns the granted read-only workspace tool names in canonical order.
-func (g WorkspaceGrant) Tools() []string {
+func (g workspaceGrant) tools() []string {
 	var names []string
 	for _, tool := range []struct {
 		name    string
@@ -108,7 +108,7 @@ func (s *Service) CancelWorkspace(id string) {
 func applyWorkspaceConfig(c *config, raw json.RawMessage) {
 	var saved struct {
 		Enabled bool             `json:"guest_dm_workspace_enabled"`
-		Grants  []WorkspaceGrant `json:"guest_dm_workspace_grants"`
+		Grants  []workspaceGrant `json:"guest_dm_workspace_grants"`
 		Backend string           `json:"guest_dm_workspace_backend"`
 	}
 	if json.Unmarshal(raw, &saved) == nil {
@@ -117,18 +117,18 @@ func applyWorkspaceConfig(c *config, raw json.RawMessage) {
 	}
 }
 
-func (c config) workspaceGrant(sender, chat string) (WorkspaceGrant, bool) {
+func (c config) workspaceGrant(sender, chat string) (workspaceGrant, bool) {
 	if !c.enabled || !c.workspaceEnabled || c.mode == modeOff ||
 		!c.senders[sender] || (len(c.chats) > 0 && !c.chats[chat]) || chat == "" {
-		return WorkspaceGrant{}, false
+		return workspaceGrant{}, false
 	}
-	var found WorkspaceGrant
+	var found workspaceGrant
 	for _, grant := range c.workspaceGrants {
 		if grant.Sender != sender || grant.Chat != chat {
 			continue
 		}
-		if found.Profile != "" || !guestworkspace.Alias(grant.Profile) || len(grant.Tools()) == 0 {
-			return WorkspaceGrant{}, false
+		if found.Profile != "" || !guestworkspace.Alias(grant.Profile) || len(grant.tools()) == 0 {
+			return workspaceGrant{}, false
 		}
 		found = grant
 	}
@@ -136,7 +136,23 @@ func (c config) workspaceGrant(sender, chat string) (WorkspaceGrant, bool) {
 }
 
 // workspaceAuthorized resolves the live grant, provider revision and request binding.
-func (s *Service) workspaceAuthorized(ctx context.Context, h WorkspaceHost, req assistantwire.LarkxWorkspaceRequest) (config, WorkspaceGrant, string, bool) {
+// WorkspaceBinding resolves the live grant and provider revision for a new visitor request before any revision is
+// known. It returns the revision, granted tools and auto-send flag when an exact pair is authorized.
+func (s *Service) WorkspaceBinding(ctx context.Context, h WorkspaceHost, sender, chat, requestID string) (revision string, tools []string, autoSend bool, ok bool) {
+	cfg := parseConfig(h.ConfigRaw())
+	applyWorkspaceConfig(&cfg, h.WorkspaceConfigRaw())
+	grant, granted := cfg.workspaceGrant(sender, chat)
+	if !granted || requestID == "" {
+		return "", nil, false, false
+	}
+	revision, providerOK := h.WorkspaceRevision(ctx)
+	if !providerOK || revision == "" {
+		return "", nil, false, false
+	}
+	return revision, grant.tools(), grant.AutoSend, true
+}
+
+func (s *Service) workspaceAuthorized(ctx context.Context, h WorkspaceHost, req assistantwire.LarkxWorkspaceRequest) (config, workspaceGrant, string, bool) {
 	cfg := parseConfig(h.ConfigRaw())
 	// Grants live in the private guest-workspace provider config, separate from the larkx channel admission config.
 	applyWorkspaceConfig(&cfg, h.WorkspaceConfigRaw())
@@ -202,7 +218,7 @@ func (s *Service) WorkspaceCall(ctx context.Context, h WorkspaceHost, req assist
 		}
 		return out, nil
 	case "read":
-		if !slices.Contains(grant.Tools(), req.Tool) {
+		if !slices.Contains(grant.tools(), req.Tool) {
 			h.Audit("workspace_read", "tool_not_granted", map[string]any{
 				"request_id": req.RequestID, "tool": req.Tool, "profile": grant.Profile,
 			})

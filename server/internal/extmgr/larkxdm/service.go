@@ -28,24 +28,24 @@ const (
 )
 
 type config struct {
-	enabled       bool
-	mode          string
-	senders       map[string]bool
-	chats         map[string]bool
-	projects      []string
-	topics        []string
-	memory        []string
-	mainSummaries []string
-	ownerNote     string
-	review        string
-	reviewError   string
-	hourly        int
-	daily         int
-	questionMax   int
-	answerMax     int
-	idleHours     int
+	enabled          bool
+	mode             string
+	senders          map[string]bool
+	chats            map[string]bool
+	projects         []string
+	topics           []string
+	memory           []string
+	mainSummaries    []string
+	ownerNote        string
+	review           string
+	reviewError      string
+	hourly           int
+	daily            int
+	questionMax      int
+	answerMax        int
+	idleHours        int
 	workspaceEnabled bool
-	workspaceGrants  []WorkspaceGrant
+	workspaceGrants  []workspaceGrant
 }
 
 type descriptor struct {

@@ -320,7 +320,7 @@ func (s *Service) sessionsChanged(machine string) {
 		return
 	}
 	// A node (re)connected or republished its sessions: retry revocation stops that could not be delivered before.
-	_ = s.ReconcileWorkspaceStops(context.Background(), machine)
+	_ = (&s.guests.dm).ReconcileWorkspaceStops(context.Background(), machine)
 	list, known := s.publishListAtArchiveMark(machine)
 	s.syncPendingInteractionsToNode(machine)
 	if known {

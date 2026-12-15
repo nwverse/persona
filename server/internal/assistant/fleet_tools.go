@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/phonetools"
@@ -228,7 +227,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		return exttools.GuestTools(s.larkModule().HandoffTools(), allowed), nil
 	}
 	if key, dm, err := s.larkxDMGuestOf(ctx, machine, session); guest && err == nil && dm {
-		return exttools.GuestTools(s.larkxDMTools(ctx, key, session), allowed), nil
+		return exttools.GuestTools((&s.guests.dm).WorkspaceTools(ctx, key, session), allowed), nil
 	}
 	// A group guest lists the reply tool and the owner-listed connector tools (bot_guest.go).
 	if _, group, err := s.groupGuestOf(ctx, machine, session); guest && err == nil && group {
