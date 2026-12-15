@@ -326159,6 +326159,29 @@
           }
         }
       }
+    },
+    "Cancel the waiting meeting above to choose another.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel the waiting meeting above to choose another."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別の会議を選ぶには、上の待機中の会議をキャンセルしてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消上方等待中的会议后，才能选择另一场。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

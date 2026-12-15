@@ -17,11 +17,13 @@ final class LarkMeetingJoinUITests: XCTestCase {
     /// against `lark_meeting_join_mock.py` and captures light/dark screenshots when `PERSONA_SHOTS` is set.
     @MainActor func testPickerAuthorizationStatusCardsAndElsewhere() throws {
         let hub = try mockHub()
-        XCUIDevice.shared.appearance = ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] == "dark" ? .dark : .light
+        let appearance = ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] == "dark" ? "dark" : "light"
+        XCUIDevice.shared.appearance = appearance == "dark" ? .dark : .light
 
         let app = XCUIApplication()
         app.launchArguments = [
             "-pairURL", pair(hub),
+            "-ui.scheme", appearance,
             "-tab", "assistant",
             "-openShellPage", "recordings",
             "-larkJoinHoldJoined",
@@ -69,6 +71,7 @@ final class LarkMeetingJoinUITests: XCTestCase {
         let waitingCard = element(app, "lark-status-waiting")
         XCTAssertTrue(waitingCard.waitForExistence(timeout: 10), "Waiting card missing:\n\(app.debugDescription)")
         XCTAssertTrue(element(app, "lark-status-give-up").exists, "Give-up time missing")
+        XCTAssertFalse(entry.isEnabled, "Feishu Meeting row must be disabled while a meeting join is waiting")
         sleep(1)
         try shot(app, "status-waiting")
 
@@ -156,10 +159,12 @@ final class LarkMeetingJoinUITests: XCTestCase {
     /// Without the `lark_meeting_join` capability, nothing Feishu-join-related appears on the Meetings page.
     @MainActor func testHiddenWithoutCapability() throws {
         let hub = try mockHub()
+        let appearance = ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] == "dark" ? "dark" : "light"
+        XCUIDevice.shared.appearance = appearance == "dark" ? .dark : .light
         try get(hub, "/mock/lark-meeting-join?feature=0")
 
         let app = XCUIApplication()
-        app.launchArguments = ["-pairURL", pair(hub), "-tab", "assistant", "-openShellPage", "recordings"]
+        app.launchArguments = ["-pairURL", pair(hub), "-ui.scheme", appearance, "-tab", "assistant", "-openShellPage", "recordings"]
         app.launchPinned()
 
         XCTAssertTrue(app.buttons["recording-meeting-start"].waitForExistence(timeout: 20), app.debugDescription)

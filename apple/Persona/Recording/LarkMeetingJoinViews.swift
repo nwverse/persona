@@ -30,7 +30,9 @@ struct LarkMeetingJoinEntryRow: View {
                             .font(Theme.Font.body)
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text("Send Persona into an online meeting")
+                        Text(joinModel.isWaiting
+                             ? String(localized: "Cancel the waiting meeting above to choose another.")
+                             : String(localized: "Send Persona into an online meeting"))
                             .font(Theme.Font.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -43,7 +45,7 @@ struct LarkMeetingJoinEntryRow: View {
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .disabled(disabled || joinModel.status?.isJoining == true)
+            .disabled(disabled || joinModel.status?.isJoining == true || joinModel.isWaiting)
             .accessibilityIdentifier("meeting-lark-entry")
         }
     }
@@ -64,6 +66,7 @@ struct LarkMeetingJoinSheet: View {
     @State private var passwordExpanded = false
     /// Ephemeral password: kept only in memory while typing, clamped to 64 chars, never persisted.
     @State private var password = ""
+    @State private var loadedUpcoming = false
     @FocusState private var numberFocused: Bool
 
     private var canJoin: Bool {
@@ -112,15 +115,15 @@ struct LarkMeetingJoinSheet: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        .task { await joinModel.loadUpcoming(quiet: false) }
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active else { return }
+            let quiet = loadedUpcoming
+            loadedUpcoming = true
+            await joinModel.loadUpcoming(quiet: quiet)
+        }
         .task(id: "\(scenePhase == .active)|\(joinModel.isGrantPending)|\(joinModel.grantPollEpoch)") {
             guard scenePhase == .active, joinModel.isGrantPending else { return }
             await joinModel.pollUpcomingWhileGrantPending()
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                Task { await joinModel.loadUpcoming(quiet: true) }
-            }
         }
         .onChange(of: joinModel.hiddenByRefusal) { _, hidden in
             if hidden { closeSheet() }
@@ -315,7 +318,8 @@ struct LarkMeetingJoinSheet: View {
                 SecretField(
                     String(localized: "Meeting password"),
                     text: passwordBinding,
-                    identifier: "lark-password-field"
+                    identifier: "lark-password-field",
+                    maxLength: LarkMeetingJoinRules.passwordMaxLength
                 )
                 .onSubmit { if canJoin { submitJoin() } }
             } label: {
@@ -636,7 +640,8 @@ struct LarkMeetingJoinStatusSection: View {
             SecretField(
                 String(localized: "Meeting password"),
                 text: retryPasswordBinding,
-                identifier: "lark-retry-password"
+                identifier: "lark-retry-password",
+                maxLength: LarkMeetingJoinRules.passwordMaxLength
             )
             .onSubmit {
                 if retryable, !retryPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -674,9 +679,10 @@ struct LarkMeetingJoinStatusSection: View {
         }
 
         // Actions allowed strictly by hub `retryable` and `action`.
-        if offersPermissions || retryable {
+        let showPermissionsAction = offersPermissions && !permissionsEnabled
+        if showPermissionsAction || retryable {
             HStack(spacing: Theme.Space.s) {
-                if offersPermissions {
+                if showPermissionsAction {
                     if let url = followUp?.url {
                         Button {
                             Haptics.tap()
@@ -714,7 +720,7 @@ struct LarkMeetingJoinStatusSection: View {
                 }
 
                 if retryable {
-                    let prominent = !offersPermissions
+                    let prominent = !showPermissionsAction
                     let passwordMissing = asksPassword && retryPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     Button { submitRetry() } label: {
                         HStack(spacing: Theme.Space.xs) {
@@ -831,20 +837,25 @@ struct LarkMeetingJoinLifecycle: ViewModifier {
 
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
-    @State private var foregroundReturns = 0
+    /// Bumped only when returning from background while a waiting join is already active.
+    @State private var foregroundPollToken = 0
+    @State private var handledForegroundToken = 0
 
     func body(content: Content) -> some View {
+        let scopeID = model.hub?.group ?? "<unpaired>"
         content
-            .task(id: "\(model.hub?.group ?? "")|\(model.hubFeatures.contains(LarkMeetingJoinRules.feature))") {
+            .task(id: "\(scopeID)|\(model.hubFeatures.contains(LarkMeetingJoinRules.feature))") {
                 await joinModel.restoreIfNeeded()
             }
-            .task(id: "\(scenePhase == .active)|\(joinModel.isWaiting)|\(foregroundReturns)") {
+            .task(id: "\(scenePhase == .active)|\(joinModel.isWaiting)|\(foregroundPollToken)") {
                 guard scenePhase == .active, joinModel.isWaiting else { return }
-                await joinModel.runWaitingPollLoop(pollImmediately: foregroundReturns > 0)
+                let pollNow = foregroundPollToken != handledForegroundToken
+                handledForegroundToken = foregroundPollToken
+                await joinModel.runWaitingPollLoop(pollImmediately: pollNow)
             }
             .onChange(of: scenePhase) { oldPhase, newPhase in
-                if oldPhase != .active && newPhase == .active {
-                    foregroundReturns += 1
+                if oldPhase != .active && newPhase == .active && joinModel.isWaiting {
+                    foregroundPollToken += 1
                 }
             }
             .task(id: joinModel.status?.shouldAutoOpen == true ? joinModel.status?.phase : nil) {

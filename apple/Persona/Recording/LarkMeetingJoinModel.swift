@@ -21,6 +21,8 @@ import PersonaWire
 nonisolated enum LarkMeetingJoinRules {
     static let feature = "lark_meeting_join"
     static let passwordMaxLength = 64
+    /// Slightly above the hub's 45-second timeout for Feishu-backed join/upcoming/grant routes.
+    static let requestTimeout: TimeInterval = 50
     static let waitingPollInterval: Duration = .seconds(15)
     static let grantPollInterval: Duration = .seconds(5)
     static let grantPollWindow: TimeInterval = 10 * 60
@@ -28,8 +30,19 @@ nonisolated enum LarkMeetingJoinRules {
 
     private static let allowedHosts = ["feishu.cn", "larksuite.com", "larkoffice.com"]
 
-    static func cacheKey(for hubScope: String) -> String {
-        hubScope.isEmpty ? cachePrefix : "\(cachePrefix)-\(hubScope)"
+    private static let pathSegmentAllowed: CharacterSet = {
+        var set = CharacterSet.urlPathAllowed
+        set.remove(charactersIn: "/?#%")
+        return set
+    }()
+
+    static func cacheKey(for hubGroup: String) -> String {
+        hubGroup.isEmpty ? cachePrefix : "\(cachePrefix)-\(hubGroup)"
+    }
+
+    /// Percent-encodes an opaque identifier as a single URL path segment.
+    static func encodePathSegment(_ raw: String) -> String {
+        raw.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? raw
     }
 
     static func isAllowedMeetingHost(_ host: String) -> Bool {
@@ -38,8 +51,12 @@ nonisolated enum LarkMeetingJoinRules {
         return allowedHosts.contains { normalized == $0 || normalized.hasSuffix(".\($0)") }
     }
 
-    /// Extracts the 9 meeting digits from typed digits (spaces/dashes allowed) or a pasted
-    /// Feishu/Lark `/j/<9 digits>` link. Returns nil if invalid.
+    private static func isNumberSeparator(_ ch: Character) -> Bool {
+        ch == " " || ch == "-" || ch == "\t" || ch == "\u{00A0}"
+    }
+
+    /// Extracts the 9 meeting digits from typed digits (spaces, dashes, tabs, or NBSP allowed) or a
+    /// pasted Feishu/Lark `/j/<9 digits>` link. Returns nil if invalid.
     static func extractDigits(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -59,7 +76,7 @@ nonisolated enum LarkMeetingJoinRules {
             return tail
         }
         guard trimmed.allSatisfy({ ch in
-            (ch.isASCII && ch.isNumber) || ch == " " || ch == "-" || ch == "\t"
+            (ch.isASCII && ch.isNumber) || isNumberSeparator(ch)
         }) else { return nil }
         let digits = trimmed.filter(\.isNumber)
         return digits.count == 9 ? digits : nil
@@ -85,12 +102,13 @@ nonisolated enum LarkMeetingJoinRules {
         return out
     }
 
-    /// Formats the number input as the user types: groups plain digits/spaces/dashes in threes,
-    /// while leaving pasted links intact.
+    /// Formats the number input as the user types: groups up to 9 digits with allowed separators in
+    /// threes, while leaving pasted links and over-long inputs (>9 digits) intact so invalid hints show.
     static func formatNumberField(_ raw: String) -> String {
         if raw.contains("://") || raw.contains("/j/") || raw.contains(".") { return raw }
-        guard raw.allSatisfy({ ($0.isASCII && $0.isNumber) || $0 == " " || $0 == "-" }) else { return raw }
-        let digits = String(raw.filter { $0.isASCII && $0.isNumber }.prefix(9))
+        guard raw.allSatisfy({ ($0.isASCII && $0.isNumber) || isNumberSeparator($0) }) else { return raw }
+        let digits = raw.filter { $0.isASCII && $0.isNumber }
+        guard digits.count <= 9 else { return raw }
         return groupDigits(digits)
     }
 
@@ -248,6 +266,11 @@ nonisolated enum LarkCalendarState: Equatable, Sendable {
         if case .needsGrant(let pending, _, _, _) = self { return pending }
         return false
     }
+
+    var isAskingGrant: Bool {
+        if case .needsGrant(_, _, let asking, _) = self { return asking }
+        return false
+    }
 }
 
 /// Current phase of the Feishu meeting join status card.
@@ -300,7 +323,8 @@ final class LarkMeetingJoinModel {
     struct Deps {
         var api: () -> APIClient?
         var hubFeatures: () -> Set<String>
-        var hubScope: () -> String
+        /// Active hub group (`""` for default single hub, non-empty for named hub, `nil` when unpaired).
+        var hubScope: () -> String?
         var now: () -> Date
         var locale: () -> Locale
         var calendar: () -> Calendar
@@ -312,7 +336,15 @@ final class LarkMeetingJoinModel {
 
     @ObservationIgnored var deps: Deps
     @ObservationIgnored private var restoredScope: String?
-    @ObservationIgnored private var activeScope: String = ""
+    /// Sentinel differentiates "never synced" from `nil` (unpaired) and `""` (default hub).
+    @ObservationIgnored private var hasSyncedScope = false
+    @ObservationIgnored private var activeScope: String?
+    /// Monotonic generation bumped on hub change, unpair, or refusal/revocation so stale in-flight
+    /// responses are discarded instead of polluting the new hub's state or cache.
+    @ObservationIgnored private var generation: UInt64 = 0
+    /// Monotonic generation for calendar reads vs `calendar-grant` so a quiet `upcoming` refresh
+    /// never overwrites an in-flight or newer grant authorization.
+    @ObservationIgnored private var calendarGeneration: UInt64 = 0
     @ObservationIgnored private var pollingJoin = false
     @ObservationIgnored private var lastFeaturesHadJoin = false
 
@@ -328,34 +360,108 @@ final class LarkMeetingJoinModel {
         self.deps = deps
     }
 
-    /// True when the connected hub advertises `lark_meeting_join` and has not refused with `forbidden` / `lark_meeting_join_off`.
+    /// True when a hub is paired, advertises `lark_meeting_join`, and has not refused with `forbidden` / `lark_meeting_join_off`.
     var isOffered: Bool {
-        deps.hubFeatures().contains(LarkMeetingJoinRules.feature) && !hiddenByRefusal
+        deps.hubScope() != nil && deps.hubFeatures().contains(LarkMeetingJoinRules.feature) && !hiddenByRefusal
     }
 
     var isWaiting: Bool { status?.isWaiting == true }
     var isGrantPending: Bool { calendarState.isGrantPending }
 
-    private var currentCacheKey: String {
-        LarkMeetingJoinRules.cacheKey(for: deps.hubScope())
+    private func cacheKey(for scope: String?) -> String? {
+        scope.map(LarkMeetingJoinRules.cacheKey(for:))
     }
 
-    // MARK: Hub sync & relaunch restoration
+    /// Captures the current hub context before an `await` so late responses from another hub or a
+    /// revoked/unpaired session are discarded cleanly.
+    private struct RequestContext {
+        var scope: String?
+        var cacheKey: String?
+        var generation: UInt64
+    }
 
-    /// Synchronizes hub scope and feature changes; resets refusal hiding when switching hubs or when the feature turns back on.
+    private func captureContext() -> RequestContext {
+        let scope = deps.hubScope()
+        return RequestContext(scope: scope, cacheKey: cacheKey(for: scope), generation: generation)
+    }
+
+    private func isCurrent(_ ctx: RequestContext) -> Bool {
+        generation == ctx.generation && deps.hubScope() == ctx.scope
+    }
+
+    private func invalidateHubState() {
+        generation &+= 1
+        calendarGeneration &+= 1
+        pollingJoin = false
+        restoredScope = nil
+        hiddenByRefusal = false
+        calendarState = .idle
+        grantError = nil
+        status = nil
+    }
+
+    // MARK: Hub sync, unpair cleanup & relaunch restoration
+
+    /// Removes persisted waiting joins for unpaired/removed hub groups and drops in-memory state if active.
+    func forget(groups: Set<String>, in folder: URL? = nil) {
+        guard !groups.isEmpty else { return }
+        for group in groups {
+            let key = LarkMeetingJoinRules.cacheKey(for: group)
+            if let folder {
+                StateCache.removeInWriteOrder(key, in: folder)
+            } else {
+                deps.removePersisted(key)
+            }
+        }
+        if let active = activeScope, groups.contains(active) {
+            invalidateHubState()
+            activeScope = deps.hubScope()
+            hasSyncedScope = true
+            lastFeaturesHadJoin = deps.hubFeatures().contains(LarkMeetingJoinRules.feature)
+        }
+    }
+
+    /// Synchronizes hub scope and feature changes; isolates hub switches/unpairs and drops stale cards
+    /// when `lark_meeting_join` is revoked by a new hello.
     func syncHubState() {
         let scope = deps.hubScope()
-        let listed = deps.hubFeatures().contains(LarkMeetingJoinRules.feature)
-        if scope != activeScope {
+        let features = deps.hubFeatures()
+        let listed = features.contains(LarkMeetingJoinRules.feature)
+
+        if !hasSyncedScope || scope != activeScope {
+            hasSyncedScope = true
             activeScope = scope
-            restoredScope = nil
-            hiddenByRefusal = false
-            calendarState = .idle
-            grantError = nil
-            status = nil
+            invalidateHubState()
             lastFeaturesHadJoin = listed
             return
         }
+
+        if scope == nil {
+            if status != nil || calendarState != .idle || hiddenByRefusal {
+                invalidateHubState()
+            }
+            lastFeaturesHadJoin = false
+            return
+        }
+
+        // Hub hello arrived without `lark_meeting_join`: revoke any leftover waiting/failed card and persisted wait.
+        if !features.isEmpty && !listed {
+            if let key = cacheKey(for: scope) {
+                deps.removePersisted(key)
+            }
+            if status != nil || calendarState != .idle || grantError != nil || lastFeaturesHadJoin {
+                generation &+= 1
+                calendarGeneration &+= 1
+                pollingJoin = false
+                calendarState = .idle
+                grantError = nil
+                status = nil
+            }
+            restoredScope = scope
+            lastFeaturesHadJoin = false
+            return
+        }
+
         if listed && !lastFeaturesHadJoin {
             hiddenByRefusal = false
         }
@@ -365,22 +471,16 @@ final class LarkMeetingJoinModel {
     /// Loads any persisted waiting join for the active hub off the main actor, then checks its live status once.
     func restoreIfNeeded() async {
         syncHubState()
-        let scope = deps.hubScope()
+        guard let scope = deps.hubScope(), let key = cacheKey(for: scope) else { return }
         let features = deps.hubFeatures()
-        // If hello arrived without the feature, drop any leftover persisted wait quietly.
         if !features.isEmpty && !features.contains(LarkMeetingJoinRules.feature) {
-            if restoredScope != scope {
-                restoredScope = scope
-                deps.removePersisted(currentCacheKey)
-            }
-            if status?.wasRestored == true { status = nil }
             return
         }
         guard restoredScope != scope else { return }
-        // Don't mark restored until we either find nothing or have checked against an offered hub.
-        let key = currentCacheKey
+
+        let ctx = captureContext()
         let saved = await deps.loadPersisted(key)
-        guard deps.hubScope() == scope else { return }
+        guard isCurrent(ctx) else { return }
         guard let saved else {
             restoredScope = scope
             return
@@ -415,23 +515,33 @@ final class LarkMeetingJoinModel {
 
     // MARK: Upcoming Feishu meetings & calendar grant
 
-    /// Reads `GET /api/v1/meetings/lark/upcoming`. When `quiet` is true, keeps existing UI on transient error.
+    /// Reads `GET /api/v1/meetings/lark/upcoming` (50s timeout). Quiet refreshes are discarded while
+    /// a `calendar-grant` POST is in flight or when superseded by a newer calendar generation.
     func loadUpcoming(quiet: Bool = false) async {
+        syncHubState()
         guard isOffered, let api = deps.api() else { return }
+        if quiet && calendarState.isAskingGrant { return }
         if !quiet {
+            calendarGeneration &+= 1
             calendarState = .loading
             grantError = nil
         }
+        let ctx = captureContext()
+        let calGen = calendarGeneration
         do {
-            let response: LarkUpcomingMeetings = try await api.get("/api/v1/meetings/lark/upcoming")
+            let data = try await api.request("GET", "/api/v1/meetings/lark/upcoming",
+                                             timeout: LarkMeetingJoinRules.requestTimeout)
+            let response = try JSON.decoder.decode(LarkUpcomingMeetings.self, from: data)
+            guard isCurrent(ctx), calendarGeneration == calGen, !calendarState.isAskingGrant else { return }
             applyUpcomingResponse(response)
         } catch {
+            guard isCurrent(ctx), calendarGeneration == calGen else { return }
             if let refusal = LarkMeetingJoinRules.decodeError(from: error),
                LarkMeetingJoinRules.isFeatureHidden(by: refusal.code) {
-                handleHiddenRefusal(dropStatus: false)
+                handleHiddenRefusal(dropStatus: true, cacheKey: ctx.cacheKey)
                 return
             }
-            if !quiet {
+            if !quiet && !calendarState.isAskingGrant {
                 let message = LarkMeetingJoinRules.decodeError(from: error)?.error
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let fallback = String(localized: "Couldn't load your Feishu meetings. You can still enter a meeting number below.")
@@ -450,10 +560,12 @@ final class LarkMeetingJoinModel {
             let rows = response.events.map { LarkUpcomingEventRow(event: $0, now: now, calendar: cal, locale: loc) }
             calendarState = .ready(rows)
         case .needsGrant:
-            let pending = response.grantPending == true
-            let link = pending ? LarkMeetingJoinRules.safeExternalURL(response.grantLink) : nil
+            // Only enter `grantPending` when a valid HTTPS `grant_link` is present so the card never
+            // ends up with neither "Open Feishu" nor "Allow".
+            let link = response.grantPending == true ? LarkMeetingJoinRules.safeExternalURL(response.grantLink) : nil
+            let pending = link != nil
             let alreadyOpened: Bool
-            if case .needsGrant(true, let oldLink, _, let opened) = calendarState, oldLink == link {
+            if pending, case .needsGrant(true, let oldLink, _, let opened) = calendarState, oldLink == link {
                 alreadyOpened = opened
             } else {
                 alreadyOpened = false
@@ -465,23 +577,37 @@ final class LarkMeetingJoinModel {
         }
     }
 
-    /// Calls `POST /api/v1/meetings/lark/calendar-grant` ONLY when `calendar == .needsGrant` and `grantPending == false`.
+    /// Calls `POST /api/v1/meetings/lark/calendar-grant` (50s timeout) ONLY when
+    /// `calendar == .needsGrant` and `grantPending == false`.
     func requestCalendarGrant() async {
+        syncHubState()
         guard isOffered,
               case .needsGrant(let pending, _, let asking, _) = calendarState,
               !pending, !asking,
               let api = deps.api() else { return }
+        calendarGeneration &+= 1
+        let ctx = captureContext()
+        let calGen = calendarGeneration
         grantError = nil
         calendarState = .needsGrant(grantPending: false, grantLink: nil, askingGrant: true, openedLink: false)
         do {
-            let response: LarkCalendarGrant = try await api.post("/api/v1/meetings/lark/calendar-grant")
-            let link = LarkMeetingJoinRules.safeExternalURL(response.link)
+            let response: LarkCalendarGrant = try await api.post(
+                "/api/v1/meetings/lark/calendar-grant",
+                timeout: LarkMeetingJoinRules.requestTimeout
+            )
+            guard isCurrent(ctx), calendarGeneration == calGen else { return }
+            guard let link = LarkMeetingJoinRules.safeExternalURL(response.link) else {
+                grantError = String(localized: "Couldn't start Feishu calendar authorization. Try again, or enter the meeting number below.")
+                calendarState = .needsGrant(grantPending: false, grantLink: nil, askingGrant: false, openedLink: false)
+                return
+            }
             calendarState = .needsGrant(grantPending: true, grantLink: link, askingGrant: false, openedLink: false)
             grantPollEpoch += 1
         } catch {
+            guard isCurrent(ctx), calendarGeneration == calGen else { return }
             if let refusal = LarkMeetingJoinRules.decodeError(from: error) {
                 if LarkMeetingJoinRules.isFeatureHidden(by: refusal.code) {
-                    handleHiddenRefusal(dropStatus: false)
+                    handleHiddenRefusal(dropStatus: true, cacheKey: ctx.cacheKey)
                     return
                 }
                 if refusal.code == .larkCalendarGrantUnavailable {
@@ -509,27 +635,31 @@ final class LarkMeetingJoinModel {
 
     /// Polls `GET /api/v1/meetings/lark/upcoming` every 5 seconds for up to 10 minutes while grant is pending.
     func pollUpcomingWhileGrantPending() async {
+        let ctx = captureContext()
         let deadline = deps.now().addingTimeInterval(LarkMeetingJoinRules.grantPollWindow)
-        while !Task.isCancelled && isGrantPending && isOffered && deps.now() < deadline {
+        while !Task.isCancelled && isCurrent(ctx) && isGrantPending && isOffered && deps.now() < deadline {
             do {
                 try await deps.sleep(LarkMeetingJoinRules.grantPollInterval)
             } catch {
                 return
             }
-            guard !Task.isCancelled && isGrantPending && isOffered else { return }
+            guard !Task.isCancelled && isCurrent(ctx) && isGrantPending && isOffered else { return }
             await loadUpcoming(quiet: true)
         }
     }
 
     // MARK: Joining a meeting
 
-    /// Sends `POST /api/v1/meetings/lark/join` for an upcoming event or typed meeting number/link.
-    /// `password` is sent as typed (up to 64 chars) when non-empty and never persisted.
+    /// Sends `POST /api/v1/meetings/lark/join` (50s timeout) for an upcoming event or typed meeting
+    /// number/link. `password` is sent as typed (up to 64 chars) when non-empty and never persisted.
+    /// Refuses starting a new join while another join is already joining or waiting.
     func join(meetingNo: String, eventID: LarkCalendarEventID? = nil, title: String = "",
               isPrivate: Bool = false, password: String? = nil) async {
-        guard isOffered, status?.isJoining != true, let api = deps.api() else { return }
+        syncHubState()
+        guard isOffered, status?.isJoining != true, status?.isWaiting != true, let api = deps.api() else { return }
         guard let normalizedNo = LarkMeetingJoinRules.meetingNoForRequest(meetingNo) else { return }
 
+        let ctx = captureContext()
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasCalendarTitle = !trimmedTitle.isEmpty
         let displayName = hasCalendarTitle ? trimmedTitle : LarkMeetingJoinRules.defaultTitle(meetingNo: normalizedNo)
@@ -555,23 +685,31 @@ final class LarkMeetingJoinModel {
 
         let request = LarkMeetingJoinRequest(meetingNo: normalizedNo, password: passwordToSend, eventId: eventID)
         do {
-            let response: LarkMeetingJoin = try await api.post("/api/v1/meetings/lark/join", body: request)
+            let response: LarkMeetingJoin = try await api.post(
+                "/api/v1/meetings/lark/join",
+                body: request,
+                timeout: LarkMeetingJoinRules.requestTimeout
+            )
+            guard isCurrent(ctx) else { return }
             applyJoinResponse(response, name: displayName, meetingNo: normalizedNo, eventID: eventID,
                               isPrivate: isPrivate, wasRestored: false, hasCalendarTitle: hasCalendarTitle,
-                              fallbackRecordingID: nil)
+                              fallbackRecordingID: nil, cacheKey: ctx.cacheKey)
         } catch {
+            guard isCurrent(ctx) else { return }
             handleJoinRequestError(error, name: displayName, meetingNo: normalizedNo, eventID: eventID,
-                                   isPrivate: isPrivate, wasRestored: false, hasCalendarTitle: hasCalendarTitle)
+                                   isPrivate: isPrivate, wasRestored: false, hasCalendarTitle: hasCalendarTitle,
+                                   cacheKey: ctx.cacheKey)
         }
     }
 
     private func applyJoinResponse(_ response: LarkMeetingJoin, name: String, meetingNo: String,
                                    eventID: LarkCalendarEventID?, isPrivate: Bool, wasRestored: Bool,
-                                   hasCalendarTitle: Bool, fallbackRecordingID: LarkJoinRecordingID?) {
+                                   hasCalendarTitle: Bool, fallbackRecordingID: LarkJoinRecordingID?,
+                                   cacheKey: String?) {
         let resolvedID = nonEmptyID(response.recordingId) ?? fallbackRecordingID
         switch response.state {
         case .joined:
-            deps.removePersisted(currentCacheKey)
+            if let cacheKey { deps.removePersisted(cacheKey) }
             guard let rid = resolvedID else {
                 status = LarkJoinStatus(
                     phase: .failed(
@@ -594,7 +732,7 @@ final class LarkMeetingJoinModel {
 
         case .waiting:
             guard let rid = resolvedID else {
-                deps.removePersisted(currentCacheKey)
+                if let cacheKey { deps.removePersisted(cacheKey) }
                 status = nil
                 return
             }
@@ -604,13 +742,15 @@ final class LarkMeetingJoinModel {
                 response.giveUpAt, now: deps.now(), calendar: deps.calendar(), locale: deps.locale()
             )
             // Persist strictly the 5 protocol fields — never a password.
-            deps.savePersisted(currentCacheKey, PersistedLarkMeetingJoin(
-                recordingID: rid,
-                name: name,
-                giveUpAt: response.giveUpAt,
-                meetingNo: meetingNo,
-                eventID: eventID
-            ))
+            if let cacheKey {
+                deps.savePersisted(cacheKey, PersistedLarkMeetingJoin(
+                    recordingID: rid,
+                    name: name,
+                    giveUpAt: response.giveUpAt,
+                    meetingNo: meetingNo,
+                    eventID: eventID
+                ))
+            }
             status = LarkJoinStatus(
                 phase: .waiting(recordingID: rid, message: message, giveUpAtRaw: response.giveUpAt,
                                 giveUpAtText: giveUpText, cancelling: false),
@@ -620,7 +760,7 @@ final class LarkMeetingJoinModel {
             )
 
         case .failed:
-            deps.removePersisted(currentCacheKey)
+            if let cacheKey { deps.removePersisted(cacheKey) }
             let message = nonEmptyMessage(response.message)
                 ?? String(localized: "Persona couldn't join this Feishu meeting.")
             let retryable = response.retryable == true
@@ -640,11 +780,11 @@ final class LarkMeetingJoinModel {
             )
 
         case .cancelled:
-            deps.removePersisted(currentCacheKey)
+            if let cacheKey { deps.removePersisted(cacheKey) }
             status = nil
 
         case .unknown:
-            deps.removePersisted(currentCacheKey)
+            if let cacheKey { deps.removePersisted(cacheKey) }
             let message = nonEmptyMessage(response.message)
                 ?? String(localized: "Persona couldn't join this Feishu meeting.")
             status = LarkJoinStatus(
@@ -665,12 +805,15 @@ final class LarkMeetingJoinModel {
 
     private func handleJoinRequestError(_ error: Error, name: String, meetingNo: String,
                                         eventID: LarkCalendarEventID?, isPrivate: Bool,
-                                        wasRestored: Bool, hasCalendarTitle: Bool) {
-        deps.removePersisted(currentCacheKey)
+                                        wasRestored: Bool, hasCalendarTitle: Bool,
+                                        cacheKey: String?) {
+        if let cacheKey { deps.removePersisted(cacheKey) }
         if let refusal = LarkMeetingJoinRules.decodeError(from: error) {
             if LarkMeetingJoinRules.isFeatureHidden(by: refusal.code) {
                 hiddenByRefusal = true
+                calendarGeneration &+= 1
                 calendarState = .idle
+                grantError = nil
                 let fallback = refusal.code == .forbidden
                     ? String(localized: "This device isn't allowed to send Persona into Feishu meetings.")
                     : String(localized: "Persona can't join Feishu meetings on this server right now.")
@@ -721,26 +864,29 @@ final class LarkMeetingJoinModel {
               case .waiting(let rid, _, _, _, let cancelling) = current.phase,
               !cancelling,
               let api = deps.api() else { return }
+        let ctx = captureContext()
+        let encodedID = LarkMeetingJoinRules.encodePathSegment(rid.rawValue)
         pollingJoin = true
         defer { pollingJoin = false }
 
         do {
-            let response: LarkMeetingJoin = try await api.get("/api/v1/meetings/lark/join/\(rid.rawValue)")
-            guard stillWaiting(on: rid) else { return }
+            let response: LarkMeetingJoin = try await api.get("/api/v1/meetings/lark/join/\(encodedID)")
+            guard isCurrent(ctx), stillWaiting(on: rid) else { return }
             applyJoinResponse(response, name: current.name, meetingNo: current.meetingNo, eventID: current.eventID,
                               isPrivate: current.isPrivate, wasRestored: current.wasRestored,
-                              hasCalendarTitle: current.hasCalendarTitle, fallbackRecordingID: rid)
+                              hasCalendarTitle: current.hasCalendarTitle, fallbackRecordingID: rid,
+                              cacheKey: ctx.cacheKey)
         } catch {
-            guard stillWaiting(on: rid) else { return }
+            guard isCurrent(ctx), stillWaiting(on: rid) else { return }
             let refusal = LarkMeetingJoinRules.decodeError(from: error)
             if let code = refusal?.code, LarkMeetingJoinRules.isFeatureHidden(by: code) {
-                handleHiddenRefusal(dropStatus: true)
+                handleHiddenRefusal(dropStatus: true, cacheKey: ctx.cacheKey)
                 return
             }
             let isLost = refusal?.code == .joinNotFound
-                || ((error as? APIError)?.status == 404 && refusal == nil)
+                || ((error as? APIError)?.status == 404 && (refusal == nil || refusal?.code == .unknown("")))
             if isLost {
-                await resolveLostJoin(recordingID: rid, current: current, api: api)
+                await resolveLostJoin(recordingID: rid, current: current, api: api, ctx: ctx)
             }
             // Transient errors leave the waiting card intact for the next poll.
         }
@@ -748,11 +894,13 @@ final class LarkMeetingJoinModel {
 
     /// Protocol lost-state rule: check `GET /api/v1/kb/recordings/{id}` — 200 opens the recording,
     /// 404 drops the card, other errors keep waiting until the next poll.
-    private func resolveLostJoin(recordingID rid: LarkJoinRecordingID, current: LarkJoinStatus, api: APIClient) async {
+    private func resolveLostJoin(recordingID rid: LarkJoinRecordingID, current: LarkJoinStatus,
+                                 api: APIClient, ctx: RequestContext) async {
+        let encodedID = LarkMeetingJoinRules.encodePathSegment(rid.rawValue)
         do {
-            _ = try await api.request("GET", "/api/v1/kb/recordings/\(rid.rawValue)")
-            guard stillWaiting(on: rid) else { return }
-            deps.removePersisted(currentCacheKey)
+            _ = try await api.request("GET", "/api/v1/kb/recordings/\(encodedID)")
+            guard isCurrent(ctx), stillWaiting(on: rid) else { return }
+            if let cacheKey = ctx.cacheKey { deps.removePersisted(cacheKey) }
             status = LarkJoinStatus(
                 phase: .joined(recordingID: rid),
                 name: current.name,
@@ -765,8 +913,8 @@ final class LarkMeetingJoinModel {
                 shouldAutoOpen: true
             )
         } catch let apiError as APIError where apiError.status == 404 {
-            guard stillWaiting(on: rid) else { return }
-            deps.removePersisted(currentCacheKey)
+            guard isCurrent(ctx), stillWaiting(on: rid) else { return }
+            if let cacheKey = ctx.cacheKey { deps.removePersisted(cacheKey) }
             status = nil
         } catch {
             // Network/503: keep waiting card so we don't drop a live join on a transient outage.
@@ -774,18 +922,19 @@ final class LarkMeetingJoinModel {
     }
 
     /// Polls every 15 seconds while a waiting join is active in the foreground; call with
-    /// `pollImmediately: true` when returning to foreground.
+    /// `pollImmediately: true` only when returning to foreground.
     func runWaitingPollLoop(pollImmediately: Bool) async {
-        if pollImmediately && isWaiting {
+        let ctx = captureContext()
+        if pollImmediately && isCurrent(ctx) && isWaiting {
             await pollJoinStatus()
         }
-        while !Task.isCancelled && isWaiting {
+        while !Task.isCancelled && isCurrent(ctx) && isWaiting {
             do {
                 try await deps.sleep(LarkMeetingJoinRules.waitingPollInterval)
             } catch {
                 return
             }
-            guard !Task.isCancelled && isWaiting else { return }
+            guard !Task.isCancelled && isCurrent(ctx) && isWaiting else { return }
             await pollJoinStatus()
         }
     }
@@ -793,20 +942,41 @@ final class LarkMeetingJoinModel {
     // MARK: Cancel, retry, and enable permissions
 
     /// Cancels a waiting join through `POST /api/v1/recordings/{recording_id}/stop`.
+    /// When the hub returns 404 (`recording_not_found`, i.e. the wait already ended, timed out, or
+    /// was cancelled elsewhere), polls status once (applying lost-state rules) and never gets stuck
+    /// on an uncancellable waiting card.
     func cancelWaiting() async {
         guard var current = status,
               case .waiting(let rid, let message, let giveUpRaw, let giveUpText, false) = current.phase,
               let api = deps.api() else { return }
+        let ctx = captureContext()
+        let encodedID = LarkMeetingJoinRules.encodePathSegment(rid.rawValue)
         current.phase = .waiting(recordingID: rid, message: message, giveUpAtRaw: giveUpRaw,
                                  giveUpAtText: giveUpText, cancelling: true)
         current.inlineError = nil
         status = current
         do {
-            _ = try await api.request("POST", "/api/v1/recordings/\(rid.rawValue)/stop")
-            deps.removePersisted(currentCacheKey)
+            _ = try await api.request("POST", "/api/v1/recordings/\(encodedID)/stop")
+            guard isCurrent(ctx) else { return }
+            if let cacheKey = ctx.cacheKey { deps.removePersisted(cacheKey) }
             status = nil
+        } catch let apiError as APIError where apiError.status == 404 {
+            guard isCurrent(ctx),
+                  var latest = status,
+                  case .waiting(let latestID, let msg, let raw, let text, true) = latest.phase,
+                  latestID == rid else { return }
+            latest.phase = .waiting(recordingID: rid, message: msg, giveUpAtRaw: raw,
+                                    giveUpAtText: text, cancelling: false)
+            status = latest
+            await pollJoinStatus()
+            guard isCurrent(ctx) else { return }
+            if stillWaiting(on: rid) {
+                if let cacheKey = ctx.cacheKey { deps.removePersisted(cacheKey) }
+                status = nil
+            }
         } catch {
-            guard var latest = status,
+            guard isCurrent(ctx),
+                  var latest = status,
                   case .waiting(let latestID, let msg, let raw, let text, true) = latest.phase,
                   latestID == rid else { return }
             latest.phase = .waiting(recordingID: rid, message: msg, giveUpAtRaw: raw,
@@ -818,7 +988,8 @@ final class LarkMeetingJoinModel {
 
     /// Retries a failed join only when the hub marked `retryable: true`.
     func retryFailed(password: String? = nil) async {
-        guard let current = status,
+        guard isOffered,
+              let current = status,
               case .failed(_, true, let action, _, _, _) = current.phase else { return }
         if action == .password {
             guard let pw = password, !pw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -834,9 +1005,12 @@ final class LarkMeetingJoinModel {
 
     /// Calls `POST /api/v1/bots/feishu/meetings/configure` when the hub offered `action: enable_permissions`.
     func enableMeetingPermissions() async {
-        guard var current = status,
+        syncHubState()
+        guard isOffered,
+              var current = status,
               case .failed(let message, let retryable, .enablePermissions, false, let existingFollowUp, _) = current.phase,
               let api = deps.api() else { return }
+        let ctx = captureContext()
         current.phase = .failed(
             message: message, retryable: retryable, action: .enablePermissions,
             configuringPermissions: true, permissionsFollowUp: existingFollowUp, permissionsEnabled: false
@@ -845,7 +1019,8 @@ final class LarkMeetingJoinModel {
         status = current
         do {
             let res: LarkMeetingsConfigureResponse = try await api.post("/api/v1/bots/feishu/meetings/configure")
-            guard var latest = status,
+            guard isCurrent(ctx),
+                  var latest = status,
                   case .failed(let latestMsg, let latestRetry, .enablePermissions, _, _, _) = latest.phase else { return }
             if res.ok {
                 latest.phase = .failed(
@@ -872,7 +1047,8 @@ final class LarkMeetingJoinModel {
             )
             status = latest
         } catch {
-            guard var latest = status,
+            guard isCurrent(ctx),
+                  var latest = status,
                   case .failed(let latestMsg, let latestRetry, .enablePermissions, _, let prevFollowUp, _) = latest.phase else { return }
             latest.phase = .failed(
                 message: latestMsg, retryable: latestRetry, action: .enablePermissions,
@@ -901,12 +1077,15 @@ final class LarkMeetingJoinModel {
 
     // MARK: Private helpers
 
-    private func handleHiddenRefusal(dropStatus: Bool) {
+    private func handleHiddenRefusal(dropStatus: Bool, cacheKey: String?) {
         hiddenByRefusal = true
+        generation &+= 1
+        calendarGeneration &+= 1
+        pollingJoin = false
         calendarState = .idle
         grantError = nil
         if dropStatus {
-            deps.removePersisted(currentCacheKey)
+            if let cacheKey { deps.removePersisted(cacheKey) }
             status = nil
         }
     }
@@ -933,7 +1112,7 @@ extension LarkMeetingJoinModel.Deps {
         Self(
             api: { AppModel.shared.api },
             hubFeatures: { AppModel.shared.hubFeatures },
-            hubScope: { AppModel.shared.hub?.group ?? "" },
+            hubScope: { AppModel.shared.hub?.group },
             now: { .now },
             locale: { .interface },
             calendar: { .current },

@@ -86,7 +86,7 @@ import PersonaWire
     private func makeModel(
         hub: FakeHub,
         features: @escaping () -> Set<String> = { [LarkMeetingJoinRules.feature] },
-        scope: @escaping () -> String = { "hub-a" },
+        scope: @escaping () -> String? = { "hub-a" },
         store: MemoryStore = MemoryStore(),
         clock: FakeClock = FakeClock()
     ) -> LarkMeetingJoinModel {
@@ -534,5 +534,254 @@ import PersonaWire
         }
         #expect(msg == "Enter the 9-digit meeting number, or paste the meeting link.")
         #expect(model.isOffered)
+    }
+
+    // MARK: Review-round edge cases (cross-hub, cancel 404, grant race, revocation, timeout, NBSP, encoding)
+
+    @Test func hubSwitchDiscardsInFlightResponsesAndSeparatesCaches() async throws {
+        let hub = FakeHub()
+        let store = MemoryStore()
+        var currentScope: String? = "hub-a"
+        let model = makeModel(hub: hub, scope: { currentScope }, store: store)
+
+        var releaseJoin: CheckedContinuation<Void, Never>?
+        let waitingJSON = try fixtureString("waiting")
+        hub.onAsync("POST", "/api/v1/meetings/lark/join") { _ in
+            await withCheckedContinuation { releaseJoin = $0 }
+            return Data(waitingJSON.utf8)
+        }
+
+        let joinTask = Task { await model.join(meetingNo: "123456789", title: "Hub A Sync") }
+        for _ in 0..<200 where releaseJoin == nil { try await Task.sleep(for: .milliseconds(5)) }
+
+        // Switch to Hub B while Hub A's join request is still in flight.
+        currentScope = "hub-b"
+        model.syncHubState()
+        #expect(model.status == nil)
+
+        // Hub A's response returns late: MUST be discarded and MUST NOT touch Hub B's status or cache!
+        releaseJoin?.resume()
+        await joinTask.value
+        #expect(model.status == nil)
+        #expect(store.records[LarkMeetingJoinRules.cacheKey(for: "hub-b")] == nil)
+        #expect(store.records[LarkMeetingJoinRules.cacheKey(for: "hub-a")] == nil)
+
+        // Default hub ("") vs unpaired (nil) are distinct; forget(groups:) clears cache and in-memory state.
+        currentScope = ""
+        model.syncHubState()
+        hub.onAsync("POST", "/api/v1/meetings/lark/join") { _ in Data(waitingJSON.utf8) }
+        await model.join(meetingNo: "123456789", title: "Default Hub Meeting")
+        let defaultKey = LarkMeetingJoinRules.cacheKey(for: "")
+        #expect(model.isWaiting)
+        #expect(store.records[defaultKey] != nil)
+
+        // Unpair default hub: forget(groups: [""]) removes persisted wait and clears in-memory state.
+        currentScope = nil
+        model.forget(groups: [""])
+        #expect(model.status == nil)
+        #expect(store.records[defaultKey] == nil)
+        #expect(!model.isOffered)
+
+        // Re-pairing a new default hub starts completely clean.
+        currentScope = ""
+        await model.restoreIfNeeded()
+        #expect(model.status == nil)
+    }
+
+    @Test func cancelWaitingHandles404RecordingNotFoundWithoutStuckError() async throws {
+        let hub = FakeHub()
+        let store = MemoryStore()
+        let joinID = "0b7e3c52-9d1a-4f60-8e2b-6c5d4a3b2f10"
+        let notFoundStop = APIError(
+            status: 404,
+            message: "Recording not found.",
+            fields: ["code": "recording_not_found"],
+            rawBody: Data(#"{"error":"Recording not found.","code":"recording_not_found"}"#.utf8)
+        )
+        hub.on("POST", "/api/v1/meetings/lark/join", json: try fixtureString("waiting"))
+        hub.on("POST", "/api/v1/recordings/\(joinID)/stop") { _ in throw notFoundStop }
+
+        // Case 1: Stop 404 -> poll sees failed (e.g. timed out in background) -> shows failed card & clears cache.
+        hub.on("GET", "/api/v1/meetings/lark/join/\(joinID)", json: try fixtureString("failed_not_found"))
+        let model = makeModel(hub: hub, store: store)
+        await model.join(meetingNo: "123456789", title: "Weekly sync")
+        await model.cancelWaiting()
+        guard case .failed(_, false, .none, false, nil, false) = model.status?.phase else {
+            Issue.record("Expected failed card after 404 stop + failed poll, got \(String(describing: model.status))")
+            return
+        }
+        #expect(store.records.isEmpty)
+
+        // Case 2: Stop 404 -> poll returns 404 join_not_found -> KB 404 -> drops card & clears cache cleanly.
+        let lostErr = APIError(
+            status: 404,
+            message: "Join not found.",
+            fields: ["code": "join_not_found"],
+            rawBody: Data(#"{"error":"Join not found.","code":"join_not_found"}"#.utf8)
+        )
+        hub.on("GET", "/api/v1/meetings/lark/join/\(joinID)") { _ in throw lostErr }
+        hub.on("GET", "/api/v1/kb/recordings/\(joinID)") { _ in throw APIError(status: 404, message: "not found") }
+        await model.join(meetingNo: "123456789", title: "Weekly sync")
+        await model.cancelWaiting()
+        #expect(model.status == nil)
+        #expect(store.records.isEmpty)
+
+        // Case 3: Stop 404 -> poll returns 404 -> KB 200 -> opens joined recording.
+        hub.on("GET", "/api/v1/kb/recordings/\(joinID)", json: #"{"detail":{"id":"\#(joinID)"}}"#)
+        await model.join(meetingNo: "123456789", title: "Weekly sync")
+        await model.cancelWaiting()
+        guard case .joined(let rid) = model.status?.phase else {
+            Issue.record("Expected joined on 404 stop + lost-state 200, got \(String(describing: model.status))")
+            return
+        }
+        #expect(rid.rawValue == joinID)
+        #expect(store.records.isEmpty)
+
+        // Case 4: Stop 404 -> poll fails transiently (503) -> still drops waiting card instead of trapping user.
+        hub.on("GET", "/api/v1/meetings/lark/join/\(joinID)") { _ in throw APIError(status: 503, message: "offline") }
+        await model.join(meetingNo: "123456789", title: "Weekly sync")
+        await model.cancelWaiting()
+        #expect(model.status == nil)
+        #expect(store.records.isEmpty)
+    }
+
+    @Test func quietUpcomingRefreshCannotClobberInFlightOrCompletedCalendarGrant() async throws {
+        let hub = FakeHub()
+        let needsGrantJSON = try fixtureString("upcoming_needs_grant")
+        let grantJSON = try fixtureString("calendar_grant")
+        hub.on("GET", "/api/v1/meetings/lark/upcoming", json: needsGrantJSON)
+        hub.on("POST", "/api/v1/meetings/lark/calendar-grant", json: grantJSON)
+        let model = makeModel(hub: hub)
+        await model.loadUpcoming()
+
+        // Start a slow quiet upcoming refresh BEFORE tapping Allow.
+        var releaseQuietUpcoming: CheckedContinuation<Void, Never>?
+        hub.onAsync("GET", "/api/v1/meetings/lark/upcoming") { _ in
+            await withCheckedContinuation { releaseQuietUpcoming = $0 }
+            return Data(needsGrantJSON.utf8)
+        }
+        let quietTask = Task { await model.loadUpcoming(quiet: true) }
+        for _ in 0..<200 where releaseQuietUpcoming == nil { try await Task.sleep(for: .milliseconds(5)) }
+
+        // User taps Allow while the slow quiet upcoming is in flight.
+        await model.requestCalendarGrant()
+        #expect(hub.sent("POST", "/api/v1/meetings/lark/calendar-grant").count == 1)
+        #expect(model.isGrantPending)
+
+        // Now the stale quiet upcoming response lands with grant_pending=false: MUST be ignored!
+        releaseQuietUpcoming?.resume()
+        await quietTask.value
+        guard case .needsGrant(true, let link?, false, false) = model.calendarState else {
+            Issue.record("Stale quiet upcoming clobbered grantPending: \(model.calendarState)")
+            return
+        }
+        #expect(link.absoluteString == "https://accounts.example.com/oauth/v1/device/verify?user_code=ABCD-EFGH")
+
+        // Subsequent requestCalendarGrant MUST NOT double-POST.
+        await model.requestCalendarGrant()
+        #expect(hub.sent("POST", "/api/v1/meetings/lark/calendar-grant").count == 1)
+    }
+
+    @Test func invalidOrEmptyGrantLinkFallsBackToAllowableState() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/meetings/lark/upcoming", json: try fixtureString("upcoming_needs_grant"))
+        hub.on("POST", "/api/v1/meetings/lark/calendar-grant", json: #"{"link":"javascript:alert(1)"}"#)
+        let model = makeModel(hub: hub)
+        await model.loadUpcoming()
+        await model.requestCalendarGrant()
+
+        // Must NOT enter grantPending with nil link (buttonless dead end).
+        guard case .needsGrant(false, nil, false, false) = model.calendarState else {
+            Issue.record("Invalid grant link should stay in Allow state, got \(model.calendarState)")
+            return
+        }
+        #expect(model.grantError != nil)
+
+        // Same when upcoming reports grant_pending=true with an invalid/empty grant_link.
+        hub.on("GET", "/api/v1/meetings/lark/upcoming",
+               json: #"{"calendar":"needs_grant","events":[],"grant_pending":true,"grant_link":""}"#)
+        await model.loadUpcoming()
+        guard case .needsGrant(false, nil, false, false) = model.calendarState else {
+            Issue.record("Empty upcoming grant_link should fall back to Allow state, got \(model.calendarState)")
+            return
+        }
+    }
+
+    @Test func capabilityRevocationAnd403ClearStatusCardAndGuardActions() async throws {
+        let hub = FakeHub()
+        let store = MemoryStore()
+        var features: Set<String> = [LarkMeetingJoinRules.feature]
+        let model = makeModel(hub: hub, features: { features }, store: store)
+
+        // 1. Waiting card + persisted wait cleared immediately when hello revokes lark_meeting_join.
+        hub.on("POST", "/api/v1/meetings/lark/join", json: try fixtureString("waiting"))
+        await model.join(meetingNo: "123456789", title: "Weekly sync")
+        #expect(model.isWaiting)
+        #expect(!store.records.isEmpty)
+
+        // While waiting, attempting another join is refused so it cannot orphan the active wait.
+        await model.join(meetingNo: "987654321", title: "Other meeting")
+        #expect(hub.sent("POST", "/api/v1/meetings/lark/join").count == 1)
+        #expect(model.status?.meetingNo == "123456789")
+
+        features = ["other_feature"]
+        model.syncHubState()
+        #expect(model.status == nil)
+        #expect(store.records.isEmpty)
+
+        // 2. enableMeetingPermissions is a no-op when capability is revoked/hidden.
+        features = [LarkMeetingJoinRules.feature]
+        model.syncHubState()
+        hub.on("POST", "/api/v1/meetings/lark/join", json: try fixtureString("failed_no_permission"))
+        await model.join(meetingNo: "123456789")
+        let offErr = try apiError(status: 409, fixture: "error_off")
+        hub.on("GET", "/api/v1/meetings/lark/upcoming") { _ in throw offErr }
+        await model.loadUpcoming()
+        #expect(!model.isOffered)
+        #expect(model.status == nil, "409 lark_meeting_join_off drops stale status card")
+        await model.enableMeetingPermissions()
+        #expect(hub.sent("POST", "/api/v1/bots/feishu/meetings/configure").isEmpty)
+    }
+
+    @Test func timeoutsNbspOverlongNumbersAndOpaqueIdEncoding() async throws {
+        // NBSP (U+00A0) accepted as meeting number separator.
+        #expect(LarkMeetingJoinRules.extractDigits(from: "123\u{00A0}456\u{00A0}789") == "123456789")
+        #expect(LarkMeetingJoinRules.meetingNoForRequest("123\u{00A0}456\u{00A0}789") == "123456789")
+        #expect(LarkMeetingJoinRules.formatNumberField("123\u{00A0}456\u{00A0}789") == "123 456 789")
+
+        // >9 digits are NOT silently truncated by formatNumberField.
+        #expect(LarkMeetingJoinRules.formatNumberField("1234567890") == "1234567890")
+        #expect(LarkMeetingJoinRules.extractDigits(from: "1234567890") == nil)
+
+        // All three Feishu-backed hub routes use explicit 50-second timeout (> hub's 45s).
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/meetings/lark/upcoming", json: try fixtureString("upcoming_needs_grant"))
+        hub.on("POST", "/api/v1/meetings/lark/calendar-grant", json: try fixtureString("calendar_grant"))
+        hub.on("POST", "/api/v1/meetings/lark/join", json: try fixtureString("joined"))
+        let model = makeModel(hub: hub)
+        await model.loadUpcoming()
+        await model.requestCalendarGrant()
+        await model.join(meetingNo: "123456789")
+        #expect(hub.sent("GET", "/api/v1/meetings/lark/upcoming").first?.timeout == 50)
+        #expect(hub.sent("POST", "/api/v1/meetings/lark/calendar-grant").first?.timeout == 50)
+        #expect(hub.sent("POST", "/api/v1/meetings/lark/join").first?.timeout == 50)
+
+        // Opaque recording IDs with special characters are percent-encoded as a single path segment.
+        let encoded = LarkMeetingJoinRules.encodePathSegment("a/b?c%d")
+        #expect(encoded == "a%2Fb%3Fc%25d")
+
+        // 404 body with {"error":"..."} and no "code" still triggers lost-state check.
+        let bare404Hub = FakeHub()
+        let joinID = "0b7e3c52-9d1a-4f60-8e2b-6c5d4a3b2f10"
+        bare404Hub.on("POST", "/api/v1/meetings/lark/join", json: try fixtureString("waiting"))
+        bare404Hub.on("GET", "/api/v1/meetings/lark/join/\(joinID)") { _ in
+            throw APIError(status: 404, message: "not found", rawBody: Data(#"{"error":"not found"}"#.utf8))
+        }
+        bare404Hub.on("GET", "/api/v1/kb/recordings/\(joinID)") { _ in throw APIError(status: 404, message: "not found") }
+        let bareModel = makeModel(hub: bare404Hub)
+        await bareModel.join(meetingNo: "123456789")
+        await bareModel.pollJoinStatus()
+        #expect(bare404Hub.sent("GET", "/api/v1/kb/recordings/\(joinID)").count == 1)
+        #expect(bareModel.status == nil)
     }
 }
