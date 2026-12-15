@@ -119,11 +119,25 @@ func (c *Component) agyVariantOn(ctx context.Context, machine, launcher, runtime
 }
 
 func (c *Component) normalizeAgyVariantOn(ctx context.Context, machine, launcher, runtime, model, effort string) (string, string) {
-	match, _ := c.agyVariantOn(ctx, machine, launcher, runtime, model, effort, false)
+	model = strings.TrimSpace(model)
+	effort = strings.TrimSpace(effort)
+	match, rows := c.agyVariantOn(ctx, machine, launcher, runtime, model, effort, false)
 	if match.Matched {
 		return match.ConcreteModel, match.WireEffort
 	}
-	return strings.TrimSpace(model), strings.TrimSpace(effort)
+	// Cold-catalog fallback matching the node's agyRuntimeModelEffort: with no model rows available, an inherited
+	// Antigravity variant ID that already carries a recognized effort suffix folds to the requested effort's
+	// sibling variant (gemini-neon-xhigh + low -> gemini-neon-low) and drops the separate effort. When the effort
+	// already matches the suffix the pair is aligned and stays as carried, so a configured xhigh/xhigh binding keeps
+	// its explicit effort (the pre-#32231 caller only rewrote when the model id changed). A catalog that exists but
+	// has no matching row keeps the pair literal, as do non-agy runtimes and lone IDs ending in an effort word
+	// (for example solo-max).
+	if len(rows) == 0 && c.launcherIsAgy(ctx, machine, launcher, runtime) {
+		if folded, ok := proto.ResolveEffortVariantModel(model, effort); ok && folded != model {
+			return folded, ""
+		}
+	}
+	return model, effort
 }
 
 // EffectiveRequestedModel projects a conversation's persisted pick into the effective requested model ID used for
