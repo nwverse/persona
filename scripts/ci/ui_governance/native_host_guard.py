@@ -23,14 +23,26 @@ AGENT_MENU = VIEWS + 'Chats/AgentActionMenu.swift'
 
 
 TOKEN = re.compile(r'[\w$]+|::|==|!=|=>|\S')
-QUOTED = re.compile(r'//[^\n]*|/\*|(?P<quote>"""|["\'`]|#+(?:"""|["\'`]))')
-SWIFT_QUOTED = re.compile(QUOTED.pattern + r'|(?P<regex>#+/)')
 COMMENT = re.compile(r'/\*|\*/')
+REGEX_PREFIX = set('([{,:;=+-*/%&|^!?~<>') | {
+    '==', '!=', '=>', 'return', 'throw', 'case', 'in', 'where', 'if', 'guard', 'while', 'switch', 'try', 'await', 'yield',
+}
+BARE_REGEX = re.compile(r'(?![\s/*)])(?:\\[^\r\n]|[^\\/\r\n])+(?<![ \t])/')
+
+
+@lru_cache(maxsize=None)
+def span_pattern(language, interpolated):
+    # Swift's opening triple quote requires a newline. A raw string can itself start with quotes.
+    triple = r'"""(?=[\r\n])' if language == 'swift' else '"""'
+    pattern = r'//[^\n]*|/\*|(?P<quote>#*(?:' + triple + r'|["\'`]))'
+    if language == 'swift':
+        pattern += r'|(?P<regex>#*/)'
+    return re.compile(pattern + (r'|[(){}]' if interpolated else ''))
 
 
 @lru_cache(maxsize=16)
 def literal_pattern(quote, raw, language):
-    interpolation = {'swift': '\\' + raw + '(', 'kt': '${', 'ets': '${', 'ts': '${'}[language]
+    interpolation = '\\' + raw + '(' if language in ('swift', 'loom') else '${'
     pattern = re.compile('|'.join([re.escape(quote + raw), re.escape(interpolation), re.escape('\\' + raw) + '.']))
     return pattern, interpolation
 
@@ -44,25 +56,21 @@ def literal_end(text, match, language):
         if marker[0] == quote + raw:
             return marker.end()
         offset = marker.end()
-        if marker[0] == interpolation and (language in ('swift', 'kt') or quote == '`'):
-            depth = 1
-            for part, offset in spans(text, language, offset, interpolated=True):
-                if part[0] in ('(', '{'):
-                    depth += 1
-                elif part[0] in (')', '}'):
-                    depth -= 1
-                    if not depth:
-                        break
+        if marker[0] == interpolation and (language in ('swift', 'loom', 'kt') or quote == '`'):
+            _, offset = scan(text, language, offset, interpolated=True)
     raise ValueError('unterminated literal')
 
 
-def spans(text, language, offset, *, interpolated=False):
-    """Skip whole comments and literals, including those inside interpolations."""
-    pattern = SWIFT_QUOTED if language == 'swift' else QUOTED
-    if interpolated:
-        pattern = re.compile(pattern.pattern + r'|[(){}]')
+def scan(text, language, offset=0, *, interpolated=False):
+    """Split code between literals, stopping at the matching delimiter inside an interpolation."""
+    words = []
+    pattern = span_pattern(language, interpolated)
+    nesting = 1
     while match := pattern.search(text, offset):
+        words.extend(TOKEN.findall(text, offset, match.start()))
         offset = match.end()
+        if match[0].startswith('//'):
+            continue
         if match[0] == '/*':
             depth = 1
             while depth:
@@ -71,31 +79,34 @@ def spans(text, language, offset, *, interpolated=False):
                     raise ValueError('unterminated comment')
                 depth += 1 if marker[0] == '/*' else -1
                 offset = marker.end()
-        elif match['quote']:
+            continue
+        if match['quote']:
             offset = literal_end(text, match, language)
+        elif match[0] == '/':
+            # A slash after a value is division, even if another slash follows on this line.
+            if (not words or words[-1] in REGEX_PREFIX) and (regex := BARE_REGEX.match(text, offset)):
+                offset = regex.end()
         elif match.lastgroup == 'regex':
             delimiter = '/' + match[0][:-1]
             end = text.find(delimiter, offset)
             if end < 0:
                 raise ValueError('unterminated regex literal')
             offset = end + len(delimiter)
-        yield match, offset
+        elif match[0] in ('(', '{'):
+            nesting += 1
+        elif match[0] in (')', '}'):
+            nesting -= 1
+            if not nesting:
+                return words, offset
+        words.append(text[match.start():offset])
+    words.extend(TOKEN.findall(text, offset))
+    return words, len(text)
 
 
 class Source:
     def __init__(self, text, language):
         self.language = language
-        # Loom strings use Swift-style interpolation.
-        if language == 'loom':
-            language = 'swift'
-        self.words = []
-        offset = 0
-        for match, end in spans(text, language, offset):
-            self.words.extend(TOKEN.findall(text, offset, match.start()))
-            if match.lastgroup:
-                self.words.append(text[match.start():end])
-            offset = end
-        self.words.extend(TOKEN.findall(text, offset))
+        self.words, _ = scan(text, language)
         self.ends = closing_tokens(self.words)
         if 2 * len(self.ends) != sum(map(self.words.count, '()[]{}')):
             raise ValueError('unbalanced delimiters')

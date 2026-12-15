@@ -61,6 +61,28 @@ class NativeHosts(unittest.TestCase):
         sources = {path: read(path)}
         self.assertEqual(guard.compare(sources, sources), [])
 
+    def test_all_apple_swift_files_parse(self):
+        sources = sorted((ROOT / 'apple').rglob('*.swift'))
+        self.assertIn(ROOT / 'apple/Shared/ChatStore.swift', sources)
+        for path in sources:
+            with self.subTest(path=path.relative_to(ROOT)):
+                guard.Source(path.read_text(encoding='utf-8'), 'swift')
+
+    def test_swift_bare_regex_and_division(self):
+        regex = r'/<a href="([^"]*)">\(x<\/a>/'
+        for prefix in ('', 'return ', 'let m = /* pattern */ ', 'case ', 'value ?? '):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(guard.Source(prefix + regex, 'swift').words[-1], regex)
+        for expr in ('a/b/c', '12 / 3 / 2', 'values[0]/n/2', 'f()/n/2', 'a /* comment */ /b/c',
+                     'values.reduce(1, /) / 2', 'return /x\n/y', '/ x /'):
+            with self.subTest(expr=expr):
+                self.assertEqual(guard.Source(expr, 'swift').words.count('/'), 2)
+
+    def test_swift_directives_and_raw_quotes(self):
+        for directive in ('#if DEBUG', '#selector(open)', '#available(iOS 17, *)'):
+            self.assertEqual(guard.Source(directive, 'swift').words, guard.TOKEN.findall(directive))
+        self.assertEqual(guard.Source('#""""# + #"x"#', 'swift').words, ['#""""#', '+', '#"x"#'])
+
     def test_all_production_loom_screens(self):
         screens = sorted((ROOT / LOOM).glob('*.loom'))
         self.assertIn(ROOT / LOOM / 'settings.loom', screens)
@@ -359,6 +381,9 @@ class NativeHosts(unittest.TestCase):
             (CHAT, toolbar, '/* a /* } */ Button {} */ let name = #"ToolbarItem { Button() }"#'),
             (CHAT, toolbar, 'let title = #"""\n#/ Button() }\n"""#'),
             (CHAT, toolbar, """let regex = #/['"`({]Button()/#"""),
+            (CHAT, toolbar, 'let name = #""""#'),
+            (CHAT, toolbar, r'let regex = line.wholeMatch(of: /["`}]Button()\(x\/y/)'),
+            (CHAT, toolbar, r'let name = "\(line.contains(/["}]/))"'),
             (CHAT, toolbar, 'let regex = ##/prefix/#Button()[}]/##'),
             (CHAT, toolbar, 'let regex = #/\nButton()\n[")]\n/#'),
             (SCREEN, app_bar, 'val title = """ }\nIconButton(onClick = {}) { } """ // }\n'),
