@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 var ErrConversationHistoryChanged = errors.New("conversation history changed during read")
@@ -262,22 +263,55 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 	}
 	query := conversationItemsQuery(newest)
 	var out []conversationlog.Item
-	err := d.visitConversationItems(ctx, machine, session, history, query, []any{machine, session, history, after, through, limit}, func(row conversationlog.Item) error {
-		out = append(out, row)
-		return nil
+	err := d.readConversationHistory(ctx, machine, session, history, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, machine, session, history, after, through, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			row, err := scanConversationItem(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, row)
+		}
+		return rows.Err()
 	})
 	return out, err
 }
 
-// VisitConversationHighlights streams only candidates for the compact timeline, in source order.
+func (d *DB) readConversationHistory(ctx context.Context, machine, session, history string, read func(pgx.Tx) error) error {
+	return pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var current string
+		if err := tx.QueryRow(ctx, `SELECT history FROM conversation_histories WHERE machine_id=$1 AND session_id=$2`, machine, session).Scan(&current); err != nil {
+			return err
+		}
+		if current != history {
+			return ErrConversationHistoryChanged
+		}
+		return read(tx)
+	})
+}
+
+func scanConversationItem(rows pgx.Rows) (conversationlog.Item, error) {
+	var row conversationlog.Item
+	var raw []byte
+	if err := rows.Scan(&raw, &row.Complete, &row.SourceBytes); err != nil {
+		return row, err
+	}
+	err := json.Unmarshal(raw, &row.Item)
+	return row, err
+}
+
+// conversationHighlightsQuery selects candidates for the compact timeline, in source order.
 // Keep keys, not payloads, in the CTE so a result can match a call anywhere in the range.
 // Drive indexed lookups from the candidates. A semi-join can rescan the CTE per row
 // when statistics do not know this conversation yet (#19453).
 // Include incomplete text for the caller's safety check and legacy supervision text for
 // ParseInjected. The suffix match includes namespaced tools. The transcript classifier makes the final decision.
 // Postgres cannot decode escaped NULs. Replace them only in the filter, never in the returned bytes.
-func (d *DB) VisitConversationHighlights(ctx context.Context, machine, session, history string, through int, tools, pending, starred []string, visit func(conversationlog.Item) error) error {
-	const query = `WITH meta AS MATERIALIZED (
+const conversationHighlightsQuery = `WITH meta AS MATERIALIZED (
 		SELECT i.item_id, i.seq, i.position, x.kind, x.tool_use_id,
 			x.kind = 'tool_use' AND x.tool_name LIKE ANY($4) AS relevant,
 			(x.role = 'user' AND x.kind IN ('text','image'))
@@ -297,42 +331,38 @@ func (d *DB) VisitConversationHighlights(ctx context.Context, machine, session, 
 	WHERE m.keep OR m.relevant OR
 		(m.kind='tool_result' AND m.tool_use_id IN (SELECT tool_use_id FROM meta WHERE relevant))
 	ORDER BY m.seq,m.position,m.item_id`
+
+// ConversationHighlights accumulates compact events in a single snapshot. Only
+// the classifier sees a candidate's body, and no caller holds the connection.
+func (d *DB) ConversationHighlights(ctx context.Context, machine, session, history string, through int, pending, starred []string) (proto.UserInputIndex, error) {
+	tools := transcript.HighlightToolNames()
 	patterns := make([]string, len(tools))
 	for i, tool := range tools {
 		patterns[i] = "%" + tool
 	}
-	return d.visitConversationItems(ctx, machine, session, history, query, []any{machine, session, through, patterns, pending, starred}, visit)
-}
-
-func (d *DB) visitConversationItems(ctx context.Context, machine, session, history, query string, args []any, visit func(conversationlog.Item) error) error {
-	return pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		var current string
-		if err := tx.QueryRow(ctx, `SELECT history FROM conversation_histories WHERE machine_id=$1 AND session_id=$2`, machine, session).Scan(&current); err != nil {
-			return err
-		}
-		if current != history {
-			return ErrConversationHistoryChanged
-		}
-		rows, err := tx.Query(ctx, query, args...)
+	index := transcript.NewCompactHighlightIndex(pending, starred)
+	err := d.readConversationHistory(ctx, machine, session, history, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, conversationHighlightsQuery, machine, session, through, patterns, pending, starred)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var row conversationlog.Item
-			var raw []byte
-			if err := rows.Scan(&raw, &row.Complete, &row.SourceBytes); err != nil {
+			row, err := scanConversationItem(rows)
+			if err != nil {
 				return err
 			}
-			if err := json.Unmarshal(raw, &row.Item); err != nil {
-				return err
+			if !transcript.UserInputRowSafe(row, false) {
+				return errors.New("incomplete highlight data")
 			}
-			if err := visit(row); err != nil {
-				return err
-			}
+			index.Add([]proto.Item{row.Item})
 		}
 		return rows.Err()
 	})
+	if err != nil {
+		return proto.UserInputIndex{}, err
+	}
+	return index.Index(history), nil
 }
 
 // ConversationItemsContaining returns up to limit durable items of the expected generation
@@ -347,14 +377,7 @@ func (d *DB) ConversationItemsContaining(ctx context.Context, machine, session, 
 		return nil, nil
 	}
 	var out []conversationlog.Item
-	err := pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		var current string
-		if err := tx.QueryRow(ctx, `SELECT history FROM conversation_histories WHERE machine_id=$1 AND session_id=$2`, machine, session).Scan(&current); err != nil {
-			return err
-		}
-		if current != history {
-			return ErrConversationHistoryChanged
-		}
+	err := d.readConversationHistory(ctx, machine, session, history, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT payload,complete,source_bytes FROM conversation_items
 			WHERE machine_id=$1 AND session_id=$2 AND seq>$3 AND seq<=$4 AND position($5::bytea in payload)>0
 			ORDER BY seq DESC,position DESC,item_id DESC LIMIT $6`,
@@ -364,12 +387,8 @@ func (d *DB) ConversationItemsContaining(ctx context.Context, machine, session, 
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var row conversationlog.Item
-			var raw []byte
-			if err := rows.Scan(&raw, &row.Complete, &row.SourceBytes); err != nil {
-				return err
-			}
-			if err := json.Unmarshal(raw, &row.Item); err != nil {
+			row, err := scanConversationItem(rows)
+			if err != nil {
 				return err
 			}
 			out = append(out, row)

@@ -255,23 +255,31 @@ func TestConversationHighlightsFilterAndFence(t *testing.T) {
 	if err := d.PutConversationPage(ctx, p); err != nil {
 		t.Fatal(err)
 	}
+	rows, err := d.pool.Query(ctx, conversationHighlightsQuery, "box", "chat", 9, []string{"%ask_user"}, []string{"write"}, []string{"star"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
 	var ids []string
-	visit := func(row conversationlog.Item) error {
+	for rows.Next() {
+		row, err := scanConversationItem(rows)
+		if err != nil {
+			t.Fatal(err)
+		}
 		ids = append(ids, row.Item.ID)
 		if row.Item.ID == "answer" && row.Item.Text != answer {
 			t.Fatalf("decision result changed: %q", row.Item.Text)
 		}
-		return nil
 	}
-	if err := d.VisitConversationHighlights(ctx, "box", "chat", "h1", 9, []string{"ask_user"}, []string{"write"}, []string{"star"}, visit); err != nil {
+	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"z", "a", "decision", "answer", "pending", "star", "wake", "promotion"}
 	if !slices.Equal(ids, want) {
 		t.Fatalf("candidates = %v, want %v", ids, want)
 	}
-	if err := d.VisitConversationHighlights(ctx, "box", "chat", "stale", 9, nil, nil, nil, visit); !errors.Is(err, ErrConversationHistoryChanged) || len(ids) != len(want) {
-		t.Fatalf("wrong generation: %v, %v", ids, err)
+	if _, err := d.ConversationHighlights(ctx, "box", "chat", "stale", 9, nil, nil); !errors.Is(err, ErrConversationHistoryChanged) {
+		t.Fatalf("wrong generation: %v", err)
 	}
 }
 
