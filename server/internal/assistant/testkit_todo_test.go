@@ -4161,7 +4161,7 @@ func waitingDecision() map[string]any {
 	return a
 }
 
-// acceptPutFails is a store that cannot write the asks.
+// acceptPutFails returns a store that cannot write the asks.
 func acceptPutFails() *memOver {
 	m := &memOver{memStore: &memStore{}}
 	m.putSetting = func(ctx context.Context, key string, v any) error {
