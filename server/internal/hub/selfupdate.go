@@ -509,6 +509,7 @@ func (u *updater) start(ctx context.Context) {
 		u.pruneDownloads(p.ToBuild)
 		go finish(ctx, p)
 	} else {
+		u.installReleaseHistory(update.Pending{})
 		u.pruneDownloads(0)
 	}
 	go u.loop(ctx)
@@ -725,6 +726,7 @@ func (u *updater) confirm(ctx context.Context, p update.Pending) {
 // finishConfirmation can run again after boot. The adoption receipt stays until publication,
 // history and Web cleanup have finished.
 func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
+	u.installReleaseHistory(p)
 	if u.edgeConfirmed != nil {
 		u.edgeConfirmed()
 	}
@@ -804,6 +806,24 @@ func (u *updater) refreshEdgeWhenIdle(ctx context.Context) {
 			}
 			return
 		}
+	}
+}
+
+func (u *updater) installReleaseHistory(p update.Pending) {
+	dir := u.h.cfg.dir
+	if dir == "" {
+		dir = filepath.Dir(u.dir)
+	}
+	commit := u.h.build.Commit
+	if p.DeployedCommits != nil {
+		err := update.InstallReleaseDeployedCommits(dir, u.stagedDir(p.ToBuild), commit, p.DeployedCommits)
+		if err == nil {
+			return
+		}
+		u.h.logf("update: install %s: %v", update.DeployedCommitsName, err)
+	}
+	if err := update.InstallPackagedDeployedCommits(dir, commit); err != nil {
+		u.h.logf("update: install packaged %s: %v", update.DeployedCommitsName, err)
 	}
 }
 

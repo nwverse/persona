@@ -13,6 +13,24 @@ const (
 	mergeSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 )
 
+func TestDeployedHeadForReleaseAndSourceBuilds(t *testing.T) {
+	for _, test := range []struct {
+		name, version, commit, want string
+	}{
+		{"stable release", "0.14.0", newHub, newHub},
+		{"beta release", "0.13.0-beta.5", newHub, newHub},
+		{"release without build commit", "0.13.0-beta.5", "", ""},
+		{"source build without stamp", "v0.13.0-5-g" + oldHub[:12] + "-202612080925", "", oldHub[:12]},
+		{"source build with dirty stamp", "v0.13.0-5-g" + oldHub[:12] + "-dirty-202612080925", newHub + "-dirty", newHub},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := DeployedHead(test.version, test.commit); got != test.want {
+				t.Fatalf("DeployedHead(%q, %q) = %q, want %q", test.version, test.commit, got, test.want)
+			}
+		})
+	}
+}
+
 func TestParseDeployedCommits(t *testing.T) {
 	l := parseDeployedCommits(DeployedCommitsHeader + "\n# repo: Owner/Repo.git\n" +
 		newHub + " feat: the newest (#12)\n" +
