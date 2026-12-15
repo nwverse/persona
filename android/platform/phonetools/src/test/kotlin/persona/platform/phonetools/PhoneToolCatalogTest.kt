@@ -126,12 +126,15 @@ class PhoneToolCatalogTest {
         assertEquals(setOf("phone_calendar_update_event", "phone_calendar_delete_event", "phone_contacts_update"),
             PhoneToolCatalog.all.filter { it.confirmationNeedsPreparation }.map { it.spec.name }.toSet())
         assertTrue(PhoneToolCatalog.all.filter { it.confirmationNeedsPreparation }.all { it.confirmation == null })
-        assertEquals(setOf("phone_location_current", "phone_clipboard_get", "phone_clipboard_set", "phone_call_start"),
-            PhoneToolCatalog.all.filter { it.foregroundOnly }.map { it.spec.name }.toSet())
+        assertEquals(setOf("phone_location_current", "phone_clipboard_get", "phone_clipboard_set", "phone_call_start",
+            "phone_messages_compose"), PhoneToolCatalog.all.filter { it.foregroundOnly }.map { it.spec.name }.toSet())
         assertEquals(listOf("phone_photos_recent", "phone_photo_get"),
             PhoneToolCatalog.all.filter { it.source == PhoneSource.Photos }.map { it.spec.name })
         assertEquals(listOf("phone_call_start"),
             PhoneToolCatalog.all.filter { it.source.key == "calls" }.map { it.spec.name })
+        // The messages app is the user's decision, as iOS's sheet is: no Persona card first.
+        assertEquals(listOf("phone_messages_compose"),
+            PhoneToolCatalog.all.filter { it.source.key == "messages" }.map { it.spec.name })
     }
 
     @Test fun argumentsAreReadLikeTheIosApp() {
