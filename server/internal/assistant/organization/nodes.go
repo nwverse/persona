@@ -19,9 +19,9 @@ func orgMainNodeID(cfg settings) string {
 
 func orgDirectionNodeID(id string) string { return "direction:" + id }
 
-func treeSessionGoing(session proto.Session) bool {
-	return session.State == proto.StateWorking || session.State == proto.StateNeedsYou ||
-		session.State == "" && (session.Status == proto.StatusWorking || session.PendingInteractions > 0)
+func treeSessionGoing(session proto.Session, stateOf func(proto.Session) string) bool {
+	state := stateOf(session)
+	return state == proto.StateWorking || state == proto.StateNeedsYou
 }
 func orgAgentNodeID(key [2]string) string { return "agent:" + key[0] + "/" + key[1] }
 
@@ -298,7 +298,7 @@ func (b *organizationBuild) makeWorkNodes() {
 		session := b.sessions[key]
 		child := session.IsSubagent || session.ParentSessionID != "" || session.AskingParentSessionID() != "" ||
 			(session.RootSessionID != "" && session.RootSessionID != session.SessionID)
-		if child && treeSessionGoing(session) {
+		if child && treeSessionGoing(session, b.s.SessionState) {
 			b.ensureSubagent(key)
 		}
 	}
@@ -860,7 +860,7 @@ func (b *organizationBuild) directionConcurrency(scope, raw string) *orgConcurre
 		for value := range projects {
 			project = value
 		}
-		limit := b.s.DirectionCap(raw, project)
+		limit := b.s.DirectionCap(raw, project, b.admission)
 		limitField = orgValue(limit, "admission_resolved_direction_limit", orgTime(b.now))
 	}
 	fresh := orgObserved(orgAvailable, "", "admission_direction_count", orgTime(b.now))
