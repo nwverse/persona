@@ -90,9 +90,6 @@ func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
 	target := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Agent: "claude", Space: "qa-notes", Status: proto.StatusWorking}
 	lead := target
 	lead.SessionID, lead.Status = "lead", proto.StatusIdle
-	f.mu.Lock()
-	f.known["conv2"], f.known["lead"] = true, true
-	f.mu.Unlock()
 	f.setSessions("server", target, lead, proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	for _, from := range []string{"conv1", "lead"} {
 		args, _ := json.Marshal(map[string]string{"id": "conv2", "text": "Alert from " + from})
@@ -105,6 +102,9 @@ func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
 	}
 	// A new manager has no in-memory notes. A failed claim must leave both messages available.
 	r, h := newQuietServiceOn(t, st)
+	h.mu.Lock()
+	h.known[target.SessionID] = true // the turn-end fallback must successfully resume the receiver
+	h.mu.Unlock()
 	h.setSessions("server", target)
 	small := proto.TextResult("ok", false)
 	large := proto.TextResult(strings.Repeat("x", inturn.MaxInlineToolResultBytes+1), false)
