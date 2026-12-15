@@ -127,8 +127,21 @@ func promiseUnquoted(line string) string {
 }
 
 func promiseActionInTurn(items []proto.Item) bool {
+	return actionCount(items, false) > 0
+}
+
+// List coverage is narrower than the legacy advisory. Dispatch and needs_user
+// still suppress that advisory, but do not count as recorded list items.
+func actionCount(items []proto.Item, list bool) int {
 	calls := map[string]bool{}
+	success := map[string]bool{}
 	for _, it := range items {
+		if it.Kind == proto.KindToolResult && !it.IsError && calls[it.ToolUseID] {
+			success[it.ToolUseID] = true
+		}
+		if it.Kind != proto.KindToolUse {
+			continue
+		}
 		name, input := it.ToolName, it.ToolInput
 		// Folded calls keep the outer tool_use id and result, while the durable action
 		// is in the envelope. Inspect the inner name/arguments exactly as dispatch did.
@@ -139,7 +152,12 @@ func promiseActionInTurn(items []proto.Item) bool {
 			name = name[i+2:]
 		}
 		switch name {
-		case "task_create", "todo_create", "task_plan", "schedule_followup", "schedule_routine", "task_spawn", "agent_start", "ask_user":
+		case "task_create", "task_spawn", "agent_start":
+			if list {
+				continue
+			}
+			fallthrough
+		case "todo_create", "task_plan", "schedule_followup", "schedule_routine", "ask_user":
 			if it.ToolUseID != "" {
 				calls[it.ToolUseID] = true
 			}
@@ -158,19 +176,16 @@ func promiseActionInTurn(items []proto.Item) bool {
 				Until   string `json:"until"`
 			}
 			if json.Unmarshal(input, &a) == nil && it.ToolUseID != "" &&
-				(a.Verdict == "needs_user" || a.Verdict == "parked" && strings.TrimSpace(a.Until) != "") {
+				(!list && a.Verdict == "needs_user" || a.Verdict == "parked" && strings.TrimSpace(a.Until) != "") {
 				calls[it.ToolUseID] = true
 			}
 		case "agent_send":
-			if agentSendHasTask(input) && it.ToolUseID != "" {
+			if !list && agentSendHasTask(input) && it.ToolUseID != "" {
 				calls[it.ToolUseID] = true
 			}
 		}
-		if it.Kind == "tool_result" && !it.IsError && calls[it.ToolUseID] {
-			return true
-		}
 	}
-	return false
+	return len(success)
 }
 
 // agentSendHasTask mirrors givenTask: an empty task object is a plain reply, while malformed or unknown task fields
