@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/infoaccess"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -138,4 +139,61 @@ func userOnly(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+// The extension trust's routes, the owners cache and a conversation's category routes are internal/assistant/infoaccess
+// (#7891). What the root keeps of them: the store's and the cache's names, which the read gate above, the Service's
+// extOwners field and the tests use; the component on each use; the forwarders under the names bus.go, profile.go and
+// service.go call; and the Host adapter.
+
+// extensionTrustStore keeps the trusts and grants (infoaccess.Store), under the name the read gate and the tests use.
+type extensionTrustStore = infoaccess.Store
+
+// extensionOwnerCache keeps the extension owners between writes (infoaccess.OwnerCache): the Service's extOwners.
+type extensionOwnerCache = infoaccess.OwnerCache
+
+// infoAccess is the extension trust's routes on the Service, made on each use over its extOwners
+// (internal/assistant/infoaccess).
+func (s *Service) infoAccess() *infoaccess.Component {
+	return infoaccess.New(&infoAccessHost{s}, &s.extOwners)
+}
+
+// infoAccessRoutes binds the extension trust's and a conversation's category routes (service.go calls it).
+func (s *Service) infoAccessRoutes() { s.infoAccess().Routes() }
+
+// extensionIsOwner checks the current trust row for a token authenticated by this Assistant's extension manager
+// (bus.go calls it).
+func (s *Service) extensionIsOwner(ctx context.Context, extension string) bool {
+	return s.infoAccess().ExtensionIsOwner(ctx, extension)
+}
+
+// extensionOwners are the extensions the user marked as their own, sorted (profile.go calls it).
+func (s *Service) extensionOwners(ctx context.Context) []string {
+	return s.infoAccess().ExtensionOwners(ctx)
+}
+
+// infoAccessHost is the extension trust's Host: the Service it forwards to, held in a field (platform_host.go says
+// why).
+type infoAccessHost struct{ s *Service }
+
+var _ infoaccess.Host = (*infoAccessHost)(nil)
+
+func (h *infoAccessHost) Handle(pattern string, fn http.HandlerFunc) { h.s.handle(pattern, fn) }
+func (h *infoAccessHost) Store() Store                               { return h.s.store() }
+func (h *infoAccessHost) Logf(format string, args ...any)            { h.s.logf(format, args...) }
+func (h *infoAccessHost) Publish(ctx context.Context)                { h.s.publish(ctx) }
+func (h *infoAccessHost) ConversationSpace(ctx context.Context, id string) (string, bool) {
+	return h.s.conversationSpace(ctx, id)
+}
+func (h *infoAccessHost) TrackFloor(ctx context.Context, space string) ([]string, bool) {
+	return h.s.trackFloor(ctx, space)
+}
+func (h *infoAccessHost) NormalCategories(cats []string) ([]string, bool) {
+	return normalCategories(cats)
+}
+func (h *infoAccessHost) ExtensionHides(ctx context.Context, space string) bool {
+	return h.s.extensionHides(ctx, space)
+}
+func (h *infoAccessHost) SpacesWriter(w http.ResponseWriter, r *http.Request) bool {
+	return spacesWriter(w, r)
 }
