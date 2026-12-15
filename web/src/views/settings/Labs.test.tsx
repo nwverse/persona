@@ -318,6 +318,8 @@ describe("Settings › Labs", () => {
       for (const [field, hint] of [
         ["timeline_highlights", t("settings-labs.timeline_highlights_unsupported")],
         ["collaboration_roles", t("settings-labs.collaboration_roles_unsupported")],
+        ["workspace_checkpoint_rewind", t("settings-labs.checkpoint_rewind_unsupported")],
+        ["worktree_build_cache", t("settings-labs.worktree_build_cache_unsupported")],
         ["agents_highlights", t("settings-labs.agents_highlights_unsupported")],
       ]) {
         const row = host.querySelector<HTMLElement>(`[data-configuration-field="${field}"]`)!;
@@ -331,9 +333,177 @@ describe("Settings › Labs", () => {
     }
   });
 
+  it("draws one combined orchestration card in place of the old roles and build-cache cards", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
+      if (url.endsWith("/api/v1/assistant")) {
+        return Response.json({ manager: "example", collaboration_roles: false, workspace_checkpoint_rewind: false, worktree_build_cache: false });
+      }
+      return new Response("{}", { status: 404 });
+    });
+    chooseManager("example");
+    try {
+      await render();
+      expect(host.querySelector('[data-configuration="assistant-collaboration-roles"]')).toBeNull();
+      expect(host.querySelector('[data-configuration="assistant-worktree-build-cache"]')).toBeNull();
+      const cards = host.querySelectorAll('[data-configuration="assistant-collaboration-workspace"]');
+      expect(cards).toHaveLength(1);
+      expect([...cards[0].querySelectorAll("[data-configuration-field]")].map((row) => row.getAttribute("data-configuration-field")))
+        .toEqual(["collaboration_roles", "workspace_checkpoint_rewind", "worktree_build_cache"]);
+      expect(cards[0].textContent).toContain(t("settings-labs.collaboration_workspace_intro"));
+      expect(cards[0].querySelector("[data-collaboration-workspace-status]")?.textContent)
+        .toBe(t("settings-labs.collaboration_workspace_status_off"));
+      expect(cards[0].querySelector("[data-collaboration-roles-link]")).toBeNull();
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("writes each orchestration switch on its own with that field's expected value", async () => {
+    const values: Record<string, boolean> = { collaboration_roles: false, workspace_checkpoint_rewind: false, worktree_build_cache: false };
+    const writes: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        writes.push(body);
+        expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe("example");
+        for (const key of Object.keys(values)) if (typeof body[key] === "boolean") values[key] = body[key] as boolean;
+      }
+      return Response.json({ manager: "example", ...values });
+    });
+    chooseManager("example");
+    try {
+      await render();
+      const workspace = () => host.querySelector<HTMLElement>('[data-configuration="assistant-collaboration-workspace"]')!;
+      const toggle = (field: string) => workspace().querySelector<HTMLButtonElement>(`[data-configuration-field="${field}"] [role="switch"]`)!;
+      const status = () => workspace().querySelector("[data-collaboration-workspace-status]")?.textContent;
+      expect(toggle("collaboration_roles").getAttribute("aria-checked")).toBe("false");
+      expect(toggle("workspace_checkpoint_rewind").getAttribute("aria-checked")).toBe("false");
+      expect(toggle("worktree_build_cache").getAttribute("aria-checked")).toBe("false");
+
+      await click(toggle("collaboration_roles"));
+      expect(status()).toBe(t("settings-labs.collaboration_workspace_status", { count: 1 }));
+      await click(toggle("workspace_checkpoint_rewind"));
+      expect(status()).toBe(t("settings-labs.collaboration_workspace_status", { count: 2 }));
+      await click(toggle("worktree_build_cache"));
+      expect(status()).toBe(t("settings-labs.collaboration_workspace_status", { count: 3 }));
+      expect(writes).toEqual([
+        { collaboration_roles: true, expected_collaboration_roles: false },
+        { workspace_checkpoint_rewind: true, expected_workspace_checkpoint_rewind: false },
+        { worktree_build_cache: true, expected_worktree_build_cache: false },
+      ]);
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("turns all three on and off as one atomic compare-and-swap update", async () => {
+    const values: Record<string, boolean> = { collaboration_roles: false, workspace_checkpoint_rewind: false, worktree_build_cache: false };
+    const writes: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        writes.push(body);
+        for (const key of Object.keys(values)) if (typeof body[key] === "boolean") values[key] = body[key] as boolean;
+      }
+      return Response.json({ manager: "example", ...values });
+    });
+    chooseManager("example");
+    try {
+      await render();
+      const workspace = () => host.querySelector<HTMLElement>('[data-configuration="assistant-collaboration-workspace"]')!;
+      const status = () => workspace().querySelector("[data-collaboration-workspace-status]")?.textContent;
+      const enable = workspace().querySelector<HTMLButtonElement>("[data-collaboration-workspace-enable]")!;
+      const disable = workspace().querySelector<HTMLButtonElement>("[data-collaboration-workspace-disable]")!;
+      expect(disable.disabled).toBe(true);
+      await click(enable);
+      expect(status()).toBe(t("settings-labs.collaboration_workspace_status", { count: 3 }));
+      expect(enable.disabled).toBe(true);
+      await click(disable);
+      expect(status()).toBe(t("settings-labs.collaboration_workspace_status_off"));
+      expect(writes).toEqual([
+        {
+          collaboration_roles: true, expected_collaboration_roles: false,
+          workspace_checkpoint_rewind: true, expected_workspace_checkpoint_rewind: false,
+          worktree_build_cache: true, expected_worktree_build_cache: false,
+        },
+        {
+          collaboration_roles: false, expected_collaboration_roles: true,
+          workspace_checkpoint_rewind: false, expected_workspace_checkpoint_rewind: true,
+          worktree_build_cache: false, expected_worktree_build_cache: true,
+        },
+      ]);
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("leaves a switch an older manager omits read-only and out of the group shortcuts", async () => {
+    const values: Record<string, boolean> = { collaboration_roles: false, workspace_checkpoint_rewind: false };
+    const writes: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        writes.push(body);
+        for (const key of Object.keys(values)) if (typeof body[key] === "boolean") values[key] = body[key] as boolean;
+      }
+      return Response.json({ manager: "example", ...values });
+    });
+    chooseManager("example");
+    try {
+      await render();
+      const workspace = () => host.querySelector<HTMLElement>('[data-configuration="assistant-collaboration-workspace"]')!;
+      const cache = workspace().querySelector<HTMLElement>('[data-configuration-field="worktree_build_cache"]')!;
+      expect(cache.textContent).toContain(t("settings-labs.worktree_build_cache_unsupported"));
+      expect(cache.querySelector<HTMLButtonElement>('[role="switch"]')?.disabled).toBe(true);
+      await click(workspace().querySelector<HTMLButtonElement>("[data-collaboration-workspace-enable]")!);
+      expect(workspace().querySelector("[data-collaboration-workspace-status]")?.textContent)
+        .toBe(t("settings-labs.collaboration_workspace_status", { count: 2 }));
+      expect(writes).toEqual([{
+        collaboration_roles: true, expected_collaboration_roles: false,
+        workspace_checkpoint_rewind: true, expected_workspace_checkpoint_rewind: false,
+      }]);
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("offers the collaboration roles card only while roles are on, through the standard Models route", async () => {
+    let roles = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") roles = JSON.parse(String(init.body ?? "{}")).collaboration_roles === true;
+      return Response.json({ manager: "example", collaboration_roles: roles, workspace_checkpoint_rewind: false, worktree_build_cache: false });
+    });
+    history.replaceState(null, "", "/");
+    chooseManager("example");
+    try {
+      await render();
+      const workspace = () => host.querySelector<HTMLElement>('[data-configuration="assistant-collaboration-workspace"]')!;
+      const link = () => workspace().querySelector<HTMLAnchorElement>("[data-collaboration-roles-link]");
+      expect(link()?.getAttribute("href")).toBe("/settings?tab=models&manager=example&view=uses#settings-collaboration-roles");
+      expect(link()?.textContent).toContain(t("settings-labs.collaboration_workspace_manage_roles"));
+      await click(workspace().querySelector<HTMLButtonElement>('[data-configuration-field="collaboration_roles"] [role="switch"]')!);
+      expect(link()).toBeNull();
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
   it.each([
     ["timeline_highlights", "assistant-timeline-highlights"],
-    ["collaboration_roles", "assistant-collaboration-roles"],
   ])("mounts the assistant-scoped %s toggle and persists compare-and-swap updates", async (field, id) => {
     let enabled = false;
     const writes: unknown[] = [];

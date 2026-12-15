@@ -60,7 +60,7 @@
       ],
       "stage": "trial",
       "requiresTriState": true,
-      "exit": "Keep both Labs preferences, task data and checkpoints when the combined card is withdrawn."
+      "exit": "Keep all three Labs preferences, task data and checkpoints when the combined card is withdrawn."
     },
     {
       "id": "lab:covered_by_task",
