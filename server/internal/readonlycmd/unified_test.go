@@ -4,15 +4,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
 func TestUnifiedDispatch(t *testing.T) {
 	base := t.TempDir()
-	root := filepath.Join(base, ".claude",
-		"worktrees",
-		"demo",
-		"src")
+	root := filepath.Join(base, ".claude", "worktrees", "demo", "src")
 	if err := os.MkdirAll(root, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +110,43 @@ func TestUnifiedDispatch(t *testing.T) {
 			if v.Allowed != want {
 				t.Errorf("%s: %+v", line, v)
 			}
+		}
+	}
+}
+
+func TestExternalScanBudget(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	for i := 0; i < 5001; i++ {
+		if err := os.WriteFile(filepath.Join(other, strconv.Itoa(i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, _ := json.Marshal(map[string]string{"command": "rg needle '" + other + "'"})
+	if !SafeForDispatch(raw, root) {
+		t.Fatal("rejected ordinary external tree")
+	}
+	if err := os.WriteFile(filepath.Join(other, ".env"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if SafeForDispatch(raw, root) {
+		t.Fatal("accepted tree with credentials")
+	}
+}
+
+func TestWorktreeRootBoundary(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), ".claude", "worktrees")
+	root := filepath.Join(parent, "one")
+	other := filepath.Join(parent, "two")
+	for _, dir := range []string{root, other} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, arg := range []string{root + "/source.go", other + "/source.go", root + "/.claude/config", root + "/.env"} {
+		raw, _ := json.Marshal(map[string]string{"command": "cat '" + arg + "'"})
+		want := arg == root+"/source.go"
+		if SafeForDispatch(raw, root) != want || Safe(raw, root) != want {
+			t.Errorf("boundary for %s", arg)
 		}
 	}
 }

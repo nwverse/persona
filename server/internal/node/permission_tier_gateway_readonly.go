@@ -2,12 +2,13 @@ package node
 
 import (
 	"fmt"
-	"github.com/nwverse/persona/server/internal/shellread"
 	"path/filepath"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/shellread"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -208,6 +209,18 @@ func failArgProof(cmd, reason string) *gatewayFinding {
 }
 
 func proveGateReadOnlyArgs(gate proto.CommandGate, gateIdx int, args []string, req gatewayRequest, literal func(int) bool) bool {
+	if !larkgateport.LocalQuery(gate.Command, args, nil, literal) && !staticGateRequest(args) {
+		return false
+	}
+	c, deny, ok := parseGateCall(gate, args, nil, nil, req.cwd, literal)
+	if !ok || deny != "" || c.fileBody || c.queryUnknown || c.dataInQuery {
+		return false
+	}
+	c.Gate = gateIdx
+	return larkCallRead(req.config.Gates, c) && larkDecision(req.config, c) == "allow" && larkCallCanBypass(req.config.Gates, c)
+}
+
+func staticGateRequest(args []string) bool {
 	if len(args) < 2 {
 		return false
 	}
@@ -244,12 +257,7 @@ func proveGateReadOnlyArgs(gate proto.CommandGate, gateIdx int, args []string, r
 			return false
 		}
 	}
-	c, deny, ok := parseGateCall(gate, args, nil, nil, req.cwd, literal)
-	if !ok || deny != "" || c.fileBody || c.queryUnknown || c.dataInQuery {
-		return false
-	}
-	c.Gate = gateIdx
-	return larkCallRead(req.config.Gates, c) && larkDecision(req.config, c) == "allow" && larkCallCanBypass(req.config.Gates, c)
+	return true
 }
 
 func proveLarkCLIReadOnlyArgs(args []string, req gatewayRequest) bool {
