@@ -48,8 +48,8 @@
     <string name="settings_layout_action_agent_rename">Agent の名前を変更</string>
     <string name="settings_layout_action_agent_mute">Agent をミュートまたは解除</string>
     <string name="settings_layout_action_agent_hand_off">Persona に引き継ぐ</string>
-    <string name="settings_layout_action_agent_link_todo">やることをリンクまたは変更</string>
-    <string name="settings_layout_action_agent_unlink_todo">やることのリンクを解除</string>
+    <string name="settings_layout_action_agent_link_todo">ToDoをリンクまたは変更</string>
+    <string name="settings_layout_action_agent_unlink_todo">ToDoのリンクを解除</string>
     <string name="settings_layout_action_agent_copy_folder">フォルダーのパスをコピー</string>
     <string name="settings_layout_action_agent_copy_resume">再開コマンドをコピー</string>
     <string name="settings_layout_action_agent_archive">セッションをアーカイブ</string>
@@ -98,4 +98,15 @@
     <string name="settings_layout_show">表示</string>
     <string name="settings_layout_move_to_more">その他に移動</string>
     <string name="settings_layout_restore_page">%1$s を既定に戻す</string>
+    <string name="settings_layout_action_select_messages">メッセージを複数選択</string>
+    <string name="settings_layout_action_export_image">選択したメッセージを画像として書き出す</string>
+    <string name="settings_layout_page_calendar">ToDo カレンダーのメニュー</string>
+    <string name="settings_layout_page_published">公開ページのカード</string>
+    <string name="settings_layout_page_delivery">メッセージ送信のショートカット</string>
+    <string name="settings_layout_action_task_workspace">タスクのワークスペースを開く</string>
+    <string name="settings_layout_action_include_hidden">非表示のセッションを含める</string>
+    <string name="settings_layout_action_device_events">スマートフォンの予定を表示</string>
+    <string name="settings_layout_action_page_data">ページデータを管理</string>
+    <string name="settings_layout_action_page_delete">ページを完全に削除</string>
+    <string name="settings_layout_action_stop_background">バックグラウンドタスクを停止して送信</string>
 </resources>
