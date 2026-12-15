@@ -36,6 +36,9 @@ import type { RewindRestore } from "../../lib/rewind";
 import { rewindBlockReasonText } from "../../lib/rewind-edit";
 import { addQuote } from "../../lib/drafts";
 import { whenComposer } from "../../lib/links";
+import { checkpointInSession, chooseCheckpointTurn, clearCheckpointTurn } from "../../lib/rewind-checkpoints";
+
+export { TurnUsage };
 
 /** The left edge of what shows `el`: the nearest box that clips it sideways (the chat's scroller), or the window's. */
 function shownLeft(el: HTMLElement): number {
@@ -190,12 +193,41 @@ type Rewind = NonNullable<ChatActions["rewind"]>;
 export function rewindActions(
   messageId: string | undefined,
   text: string,
-  rewind: { block: string; code?: boolean; assistant?: boolean; allowImageOnly?: boolean; run: Rewind["run"] } | undefined,
+  rewind: {
+    block: string; code?: boolean; assistant?: boolean; allowImageOnly?: boolean;
+    /** This chat's checkpoint for the message, when the Labs switch is on and the node has one. */
+    checkpoint?: { turn: number; changed: number } | null;
+    checkpointKey?: string;
+    run: Rewind["run"];
+  } | undefined,
 ): Action[] {
   if (!messageId || !rewind || (!text.trim() && !rewind.allowImageOnly)) return [];
-  const go = (restore: RewindRestore) => () => rewind.run(messageId, text, restore);
+  const go = (restore: RewindRestore) => () => {
+    if (rewind.checkpointKey) clearCheckpointTurn(rewind.checkpointKey);
+    return rewind.run(messageId, text, restore);
+  };
   const blockText = rewind.block ? rewindBlockReasonText(rewind.block) : "";
   const canCode = rewind.code !== false && !rewind.assistant;
+  const checkpoint = canCode ? rewind.checkpoint : undefined;
+  const codeChoice =
+    // ui-placement-ok: restores files and conversation from the rewind submenu
+    {
+    key: "rewind-code",
+    label: checkpoint ? t("rewind.code_checkpoint_and_conversation") : t("rewind.code_and_conversation"),
+    ...(checkpoint?.changed
+      ? { detail: t("rewind.checkpoint_detail", { turn: checkpoint.turn, files: checkpoint.changed }) }
+      : checkpoint
+        ? { detail: t("rewind.checkpoint_detail_empty", { turn: checkpoint.turn }) }
+        : {}),
+    danger: true,
+    confirm: checkpoint ? t("rewind.confirm_checkpoint_code") : t("rewind.confirm_code"),
+    inline: true,
+    onSelect: () => {
+      if (!checkpoint) return go("code_and_conversation")();
+      if (rewind.checkpointKey) chooseCheckpointTurn(rewind.checkpointKey, checkpoint.turn);
+      return rewind.run(messageId, text, "code_and_conversation");
+    },
+  };
   return [
     // ui-placement-ok: rewind submenu for the current message
     {
@@ -214,10 +246,7 @@ export function rewindActions(
           inline: true,
           onSelect: go("conversation"),
         },
-        ...(canCode ? [
-          // ui-placement-ok: restores files and conversation from the rewind submenu
-          { key: "rewind-code", label: t("rewind.code_and_conversation"), danger: true, confirm: t("rewind.confirm_code"), inline: true, onSelect: go("code_and_conversation") },
-        ] : []),
+        ...(canCode ? [codeChoice] : []),
       ],
     },
   ];
@@ -477,7 +506,8 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
         code: rewind.code,
         assistant: rewind.assistant ?? chat?.assistant,
         allowImageOnly: Boolean(imageOnly && rewind.editInPlace),
-        run: rewind.run,
+        checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
+        checkpointKey: chat?.draftKey, run: rewind.run,
       },
     )[0];
     const rewindChildPlacement = (key: string): MessageFooterEntryID | undefined =>
@@ -532,7 +562,8 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       ...forkActions,
       ...(isUser ? [] : sendToParentActions(text, chat, loadStar)),
       ...(isUser ? [] : publishReviewActions(text, chat, loadStar, itemId)),
-      ...rewindActions(messageId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(imageOnly && rewind.editInPlace), run: rewind.run }),
+      ...rewindActions(messageId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(imageOnly && rewind.editInPlace),
+        checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null, checkpointKey: chat?.draftKey, run: rewind.run }),
       ...saveActions,
       ...delActions,
     ];
