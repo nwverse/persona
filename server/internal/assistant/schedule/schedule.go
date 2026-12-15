@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
@@ -2917,7 +2918,7 @@ func (s *Component) ResumeOwn(ctx context.Context, machine, sid string, params m
 }
 
 func (s *Component) resumeOwn(ctx context.Context, machine, sid string, params map[string]any, promptSelections bool, dispatch *scheduledDispatchTracker) error {
-	if c, ok := s.host.Session(ctx, machine, sid); ok && s.host.SignedOut(c) && (c.Agent == "" || c.Agent == "claude") {
+	if c, ok := s.host.Session(ctx, machine, sid); ok && models.SignedOut(c) && (c.Agent == "" || c.Agent == "claude") {
 		params["config_dir"] = meetingProfile
 	}
 	if err := s.host.ValidateTaskSelections(ctx, machine, sid, params, promptSelections); err != nil {
@@ -3414,8 +3415,8 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	if hasSession && failedSession.TurnError == "" {
 		failedSession.TurnError = full
 	}
-	sessionCode := c.host.SessionTurnErrorCode(failedSession)
-	textCode := c.host.TurnErrorCode(full)
+	sessionCode := models.SessionTurnErrorCode(failedSession)
+	textCode := models.TurnErrorCode(full)
 	backoffCode := schedulebackoff.Code(sessionCode, textCode)
 	briefing := t.PreparedBriefing
 	now := time.Now()
@@ -3736,7 +3737,7 @@ func (h scheduledRunTurnHost) MidTurnTail(ctx context.Context, machine, sid stri
 func (h scheduledRunTurnHost) TransientRetryPending(ctx context.Context, machine, sid string, c proto.Session) bool {
 	e, exists := h.s.host.WorkEntry([2]string{machine, sid})
 	wake := scheduledrun.NewTransientWake(e.WakeAt, string(e.Work.On), e.Work.RetiredAt)
-	return scheduledrun.TransientRetryPending(c, h.s.host.TurnErrorTransient(c) && !modelretry.LocalNetworkFailure(c.TurnError), h.s.host.TransientTriageOn(ctx), exists, wake)
+	return scheduledrun.TransientRetryPending(c, models.TurnErrorTransient(c) && !modelretry.LocalNetworkFailure(c.TurnError), h.s.host.TransientTriageOn(ctx), exists, wake)
 }
 
 func (c *Component) WaitTurnEndTracked(ctx context.Context, machine, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (ended, ran bool) {

@@ -193,7 +193,6 @@ func (h *busyScheduleHost) DecoratedSession(machine, id string) (proto.Session, 
 func (h *busyScheduleHost) WorkEntry([2]string) (db.SessionWork, bool) {
 	return db.SessionWork{}, false
 }
-func (h *busyScheduleHost) TurnErrorTransient(proto.Session) bool  { return false }
 func (h *busyScheduleHost) TransientTriageOn(context.Context) bool { return false }
 func (h *busyScheduleHost) QuietRow(proto.Session) func(proto.Session) bool {
 	return func(proto.Session) bool { return false }
@@ -202,14 +201,9 @@ func (h *busyScheduleHost) QuietRowAt(int64, time.Time) func(proto.Session) bool
 	return func(proto.Session) bool { return false }
 }
 func (h *busyScheduleHost) SameTurn(proto.Session, time.Time) bool { return false }
-func (h *busyScheduleHost) SessionTurnErrorCode(proto.Session) string {
-	return ""
-}
-func (h *busyScheduleHost) TurnErrorCode(string) string { return "" }
 func (h *busyScheduleHost) StateWithBackground(_ string, c proto.Session) (string, bool) {
 	return c.State, true
 }
-func (h *busyScheduleHost) SignedOut(proto.Session) bool { return false }
 func (h *busyScheduleHost) AgentState(c proto.Session, _ time.Time) string {
 	return c.State
 }

@@ -377,13 +377,9 @@ func (scheduleHost) ProviderRecoveryAt(raw, decorated proto.Session, text string
 }
 func (scheduleHost) SameTurn(c proto.Session, turnAt time.Time) bool { return sameTurn(c, turnAt) }
 func (scheduleHost) SendUnknown(err error) bool                      { return sendUnknown(err) }
-func (scheduleHost) SessionTurnErrorCode(c proto.Session) string     { return sessionTurnErrorCode(c) }
-func (scheduleHost) SignedOut(c proto.Session) bool                  { return signedOut(c) }
 func (scheduleHost) StateWithBackground(host string, sess proto.Session) (string, bool) {
 	return stateWithBackground(host, sess)
 }
-func (scheduleHost) TurnErrorCode(text string) string        { return turnErrorCode(text) }
-func (scheduleHost) TurnErrorTransient(c proto.Session) bool { return turnErrorTransient(c) }
 func (scheduleHost) WithTaskViewMemo(ctx context.Context) context.Context {
 	return withTaskViewMemo(ctx)
 }

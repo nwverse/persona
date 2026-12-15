@@ -209,16 +209,8 @@ type Host interface {
 	SameTurn(c proto.Session, turnAt time.Time) bool
 	// SendUnknown: err leaves unknown whether a send went out (tools.go).
 	SendUnknown(err error) bool
-	// SessionTurnErrorCode is the code of c's turn error (fleet.go).
-	SessionTurnErrorCode(c proto.Session) string
-	// SignedOut: c's runtime is signed out (fleet.go).
-	SignedOut(c proto.Session) bool
 	// StateWithBackground: sess's state with its background work (fleet.go).
 	StateWithBackground(host string, sess proto.Session) (string, bool)
-	// TurnErrorCode is the code of a turn error text (fleet.go).
-	TurnErrorCode(text string) string
-	// TurnErrorTransient: c's turn error is a transient one (agents_work_turns.go).
-	TurnErrorTransient(c proto.Session) bool
 	// WithTaskViewMemo is ctx with a memo of the task views (devices_list_cache.go).
 	WithTaskViewMemo(ctx context.Context) context.Context
 	// SettingCardWait is how long a settings card waits for the owner (settings_tool.go).
