@@ -97,7 +97,7 @@ export function ReportPage({ route }: { route: ReportRoute }) {
       {phase.kind === "ready" && (
         <article className="rounded-card bg-surface p-5 shadow-card sm:p-8">
           {phase.mime.includes("plain") ? (
-            <pre className="whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed text-ink">{phase.text}</pre>
+            <pre className="whitespace-pre-wrap break-words font-mono text-meta leading-relaxed text-ink">{phase.text}</pre>
           ) : (
             <Markdown text={phase.text} />
           )}
