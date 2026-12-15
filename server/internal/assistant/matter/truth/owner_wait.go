@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,13 +21,14 @@ type Host interface {
 // A zero projection is unknown. Only Read can certify a completed scan.
 type Projection struct {
 	cards   []prompts.RecoveryEntry
+	seen    map[prompts.RecoveryEntry]bool
 	ids     map[string]bool
 	missing []string
 	scanned bool
 }
 
 func Read(ctx context.Context, h Host) Projection {
-	p := Projection{ids: map[string]bool{}}
+	p := Projection{ids: map[string]bool{}, seen: map[prompts.RecoveryEntry]bool{}}
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	h.ReadWaits(ctx, &p)
@@ -60,18 +60,22 @@ func (p Projection) Apply(d *prompts.CompactRecovery) {
 	}
 }
 
-func (p *Projection) add(id, kind string) {
+func (p *Projection) add(id, kind string, related ...string) {
 	p.ids[id] = true
-	p.cards = append(p.cards, prompts.RecoveryEntry{Source: id, Text: kind})
-}
-func (p *Projection) Ask(id string, related ...string) {
-	p.add(id, "ask")
 	for _, task := range related {
-		p.ids[task] = true
+		if task != "" {
+			p.ids[task] = true
+		}
+	}
+	card := prompts.RecoveryEntry{Source: id, Text: kind}
+	if !p.seen[card] {
+		p.seen[card] = true
+		p.cards = append(p.cards, card)
 	}
 }
-func (p *Projection) Plan(id string)     { p.add(id, "plan_start") }
-func (p *Projection) Approval(id string) { p.add(id, "approval") }
+func (p *Projection) Ask(id string, related ...string)  { p.add(id, "ask", related...) }
+func (p *Projection) Plan(id string, related ...string) { p.add(id, "plan_start", related...) }
+func (p *Projection) Approval(id string)                { p.add(id, "approval") }
 func (p *Projection) Acceptance(id string, decision, briefing bool) {
 	switch {
 	case briefing:

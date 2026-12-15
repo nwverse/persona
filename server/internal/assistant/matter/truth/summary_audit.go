@@ -11,7 +11,7 @@ var empty = regexp.MustCompile(`(?i)^(none|无|なし|0)[.。 ]*$`)
 
 // AuditSummary counts suspect segment summaries without logging their contents.
 func (p Projection) AuditSummary(summary string, logf func(string, ...any)) {
-	if !p.Complete() || len(p.cards) != 0 {
+	if logf == nil || !p.Complete() || len(p.cards) != 0 {
 		return
 	}
 	for _, m := range ownerClaim.FindAllStringSubmatch(summary, -1) {

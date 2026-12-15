@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"html"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -375,12 +376,7 @@ func TestCompactRecoveryOriginlessQuestion(t *testing.T) {
 		h := waitHost{s: e.s, machine: "server", sid: tc.sid, hidden: map[string]bool{"c1x1x1": tc.hidden}}
 		var d prompts.CompactRecovery
 		truth.Read(t.Context(), h).Apply(&d)
-		found := false
-		for _, w := range d.Waits {
-			if w.Source == todo.ID && w.Text == "ask" {
-				found = true
-			}
-		}
+		found := slices.Contains(d.Waits, prompts.RecoveryEntry{Source: todo.ID, Text: "ask"})
 		if found != tc.want {
 			t.Errorf("session %s hidden=%t got %v", tc.sid, tc.hidden, d.Waits)
 		}
@@ -400,10 +396,59 @@ func TestCompactRecoveryUnreachableWorker(t *testing.T) {
 	if !strings.Contains(d.Unknown, "agents") || strings.Contains(got, "0 张") || !strings.Contains(got, "未能完整读取") {
 		t.Fatal(got)
 	}
-	item := truth.NewHandoff(todo.ID, "task", "waiting", "", time.Time{}, time.Time{})
-	item.Wait("owner", "check")
-	if b := truth.Pointer(p, item, func(_, _, _, b string, _ time.Time) string { return b }); b != "check" {
-		t.Fatal(b)
-	}
 	p.AuditSummary("waiting for user approval", func(string, ...any) { t.Fatal("unreachable worker triggered audit") })
+	checkRecoveryBlocker(t, p, todo.ID)
+}
+
+func checkRecoveryBlocker(t *testing.T, p truth.Projection, ids ...string) {
+	for _, id := range ids {
+		item := truth.NewHandoff(id, "task", "waiting", "", time.Time{}, time.Time{})
+		item.Wait("owner", "check")
+		if b := truth.Pointer(p, item, func(_, _, _, b string, _ time.Time) string { return b }); b != "check" {
+			t.Fatal(id, b)
+		}
+	}
+}
+
+type recoveryPlanStore struct{ *memA2AStore }
+
+func (st *recoveryPlanStore) OpenTaskPlans(ctx context.Context) ([]db.TaskPlanRow, error) {
+	if ctx.Value(st) != nil {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return []db.TaskPlanRow{{ID: "plan_open", Conversation: "lead", State: planOpen, Tasks: marshalPlanTasks([]PlanTask{{Supervisor: "lead", ReuseTodo: "existing", TodoID: "linked"}})}}, nil
+}
+
+func TestCompactRecoveryOpenPlans(t *testing.T) {
+	// The plain store lacks the open-plan reader, so openTaskPlans returns an error.
+	for fail, store := range map[bool]Store{false: &recoveryPlanStore{newMemA2AStore()}, true: newMemA2AStore()} {
+		e := newTodoEnv(t, store)
+		setSettings(t, e.s, func(v *Settings) { v.Main = "main" })
+		p := truth.Read(t.Context(), waitHost{s: e.s, machine: "server", sid: "lead"})
+		var d prompts.CompactRecovery
+		p.Apply(&d)
+		got := truth.Assemble("zh-Hans", "checkpoint", d, 6144, false)
+		checkRecoveryBlocker(t, p, "existing", "linked")
+		if strings.Contains(got, "0 张") || strings.Contains(got, "[wait | plan_open]\nplan_start") == fail || strings.Contains(got, "未能完整读取（来源：plans）") != fail || p.Complete() == fail {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestCompactRecoveryExpiredPrewarm(t *testing.T) {
+	st := &recoveryPlanStore{memA2AStore: newMemA2AStore()}
+	e := newTodoEnv(t, st)
+	setSettings(t, e.s, func(v *Settings) { v.Main, v.MachineID = "main", "server" })
+	e.f.beforeNodeCall(DeviceSessionItems, func(ctx context.Context, _ DeviceCall) error { <-ctx.Done(); return ctx.Err() })
+	e.s.prepareCompactRecovery(context.WithValue(t.Context(), st, true), ContextParams{MachineID: "server", SessionID: "main"})
+	c := &e.s.compactRecovery
+	waitFor(t, "expired recovery prewarm", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.busy != nil && !c.busy[[2]string{"server", "main"}]
+	})
+	if len(c.entries) != 0 {
+		t.Fatal("cached an expired recovery")
+	}
 }

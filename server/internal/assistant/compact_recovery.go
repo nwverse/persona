@@ -251,7 +251,7 @@ func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
 		defer c.mu.Unlock()
 		delete(c.busy, key)
 		if readCtx.Err() != nil {
-			data.Unknown = "timeout"
+			return
 		}
 		if c.entries == nil || len(c.entries) >= 512 {
 			c.entries = map[[2]string]compactRecoveryCached{}
@@ -375,6 +375,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 			}
 		}
 		for _, c := range agents {
+			c.State = c.FoldedState()
 			group := snapshotAgentGroup(c, time.Now())
 			p.Worker(t.ID, c, group == snapshotAgentAwaiting, group == snapshotAgentUnread)
 		}
@@ -392,21 +393,21 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 			p.Ask(a.TodoID, related...)
 		}
 	}
-	if main != "" {
-		items, plans, err := s.feed(ctx, main, time.Now().Add(-7*24*time.Hour))
-		if err != nil {
-			p.Missing("plans")
+	plans, err := s.openTaskPlans(ctx)
+	if err != nil {
+		p.Missing("plans")
+	}
+	for _, plan := range plans {
+		supervisors := planSnapshotRow(plan, time.UTC).Supervisors
+		if h.hidden[plan.Conversation] || slices.ContainsFunc(supervisors, func(id string) bool { return h.hidden[id] }) {
+			continue
 		}
-		for _, it := range items {
-			if it.Kind == feedPlan && plans[it.Ref] == nil {
-				p.Missing("plans")
+		if h.sid == main || plan.Conversation == h.sid || slices.Contains(supervisors, h.sid) {
+			var related []string
+			for _, task := range plan.Tasks {
+				related = append(related, task.ReuseTodo, task.TodoID)
 			}
-		}
-		for _, plan := range plans {
-			supervisors := planSnapshotRow(plan, time.UTC).Supervisors
-			if plan.State == planOpen && !h.hidden[plan.Conversation] && (h.sid == main || plan.Conversation == h.sid || slices.Contains(supervisors, h.sid)) && !slices.ContainsFunc(supervisors, func(id string) bool { return h.hidden[id] }) {
-				p.Plan(plan.ID)
-			}
+			p.Plan(plan.ID, related...)
 		}
 	}
 	st, err := s.a2aStore()

@@ -104,3 +104,18 @@ func TestWorkerAndA2AAlternatives(t *testing.T) {
 	}
 	p.AuditSummary("waiting for user approval", func(string, ...any) { t.Fatal("backed wait triggered audit") })
 }
+
+func TestPlanLinksAndDeduplication(t *testing.T) {
+	p := Read(t.Context(), scan(func(p *Projection) {
+		p.Plan("plan", "existing", "")
+		p.Plan("plan", "task")
+		p.A2A("other", "auth_required")
+		p.A2A("other", "input_required")
+		p.Approval("other")
+	}))
+	if len(p.cards) != 3 || !p.ids["existing"] || p.ids[""] || blocker(p) != "check" {
+		t.Fatal(p)
+	}
+	emptyProjection := Read(t.Context(), scan(func(*Projection) {}))
+	emptyProjection.AuditSummary("waiting for user approval", nil)
+}
