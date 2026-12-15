@@ -34,22 +34,28 @@ func RefusalKey(tool string, verdict readonlycmd.Verdict, input json.RawMessage)
 
 // Turn tracks consecutive denials independently for the parent and each child.
 type Turn struct {
-	workers map[string]DenialKey
+	workers map[string]refusal
 	replays map[[2]string]bool
 	alerted bool
 }
 
-func (t *Turn) Refuse(agent, use string, key DenialKey) (stop, alert bool) {
+type refusal struct {
+	key   DenialKey
+	batch string
+}
+
+func (t *Turn) Refuse(agent, use, batch string, key DenialKey) (stop, alert bool) {
 	event := [2]string{agent, use}
 	if stopped, seen := t.replays[event]; seen && use != "" {
 		return stopped, false
 	}
 	prior, seen := t.workers[agent]
-	stop = seen && prior == key && (key.tool != "Bash" || key.command != [32]byte{})
+	stop = seen && prior.key == key && prior.batch != "" && batch != "" && prior.batch != batch &&
+		(key.tool != "Bash" || key.command != [32]byte{})
 	if t.workers == nil {
-		t.workers = make(map[string]DenialKey)
+		t.workers = make(map[string]refusal)
 	}
-	t.workers[agent] = key
+	t.workers[agent] = refusal{key: key, batch: batch}
 	if use != "" {
 		if t.replays == nil {
 			t.replays = make(map[[2]string]bool)

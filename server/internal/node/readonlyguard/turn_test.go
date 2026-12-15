@@ -27,7 +27,7 @@ func TestReadonlyTurnRefusals(t *testing.T) {
 	var turn Turn
 	check := func(worker, id string, refusal DenialKey, wantStop, wantAlert bool) {
 		t.Helper()
-		if stop, alert := turn.Refuse(worker, id, refusal); stop != wantStop || alert != wantAlert {
+		if stop, alert := turn.Refuse(worker, id, id, refusal); stop != wantStop || alert != wantAlert {
 			t.Fatalf("%s/%s: stop=%v alert=%v, want %v/%v", worker, id, stop, alert, wantStop, wantAlert)
 		}
 	}
@@ -62,8 +62,50 @@ func TestReadonlyTurnDoesNotStopForUnattributedCommands(t *testing.T) {
 		if verdict.Allowed || verdict.Code != "deny_shell_syntax" || verdict.Subject != "Bash" {
 			t.Fatalf("fixture %d: want an unattributed shell refusal, got %+v", i, verdict)
 		}
-		if stop, alert := turn.Refuse("child", tc.id, RefusalKey("Bash", verdict, raw)); stop || alert {
+		if stop, alert := turn.Refuse("child", tc.id, tc.id, RefusalKey("Bash", verdict, raw)); stop || alert {
 			t.Fatalf("fixture %d: stop=%v alert=%v", i, stop, alert)
 		}
+	}
+}
+
+func TestReadonlyTurnStopsOnlyAcrossAssistantMessages(t *testing.T) {
+	for _, tc := range []struct {
+		tool          string
+		first, second string
+	}{
+		{"Edit", `{"file_path":"a.go"}`, `{"file_path":"b.go"}`},
+		{"PowerShell", `{"command":"Get-ChildItem src"}`, `{"command":"Get-Content README.md"}`},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			var turn Turn
+			for i, call := range []struct{ id, batch, input string }{
+				{"use-1", "same-message", tc.first},
+				{"use-2", "same-message", tc.second},
+				{"use-3", "next-message", tc.second},
+			} {
+				raw := json.RawMessage(call.input)
+				verdict := Evaluate(tc.tool, raw, t.TempDir(), nil)
+				if verdict.Allowed {
+					t.Fatal("fixture must be denied")
+				}
+				want := i == 2
+				if stop, alert := turn.Refuse("", call.id, call.batch, RefusalKey(tc.tool, verdict, raw)); stop != want || alert != want {
+					t.Fatalf("%s: stop=%v alert=%v, want %v", call.id, stop, alert, want)
+				}
+			}
+		})
+	}
+}
+
+func TestReadonlyTurnRequiresKnownMessageBoundary(t *testing.T) {
+	var turn Turn
+	key := DenialKey{tool: "Write", reason: "write_denied"}
+	for i, batch := range []string{"", "message-a", "", "message-b"} {
+		if stop, alert := turn.Refuse("", string(rune('a'+i)), batch, key); stop || alert {
+			t.Fatalf("call %d with incomplete boundary: stop=%v alert=%v", i, stop, alert)
+		}
+	}
+	if stop, alert := turn.Refuse("", "e", "message-c", key); !stop || !alert {
+		t.Fatalf("known boundary: stop=%v alert=%v", stop, alert)
 	}
 }

@@ -140,13 +140,13 @@ func (h *hookTurns) prompt(id string, now time.Time) {
 	t.readonly = readonlyguard.Turn{}
 }
 
-func (h *hookTurns) readonlyDenied(id, agent, use string, key readonlyguard.DenialKey, now time.Time) (stop, alert bool) {
+func (h *hookTurns) readonlyDenied(id, agent, use, batch string, key readonlyguard.DenialKey, now time.Time) (stop, alert bool) {
 	if h == nil {
 		return false, false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.entry(id, now).readonly.Refuse(agent, use, key)
+	return h.entry(id, now).readonly.Refuse(agent, use, batch, key)
 }
 
 func (h *hookTurns) readonlyProgress(id, agent string) {
