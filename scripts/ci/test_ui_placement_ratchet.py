@@ -445,8 +445,8 @@ class InventoryTests(unittest.TestCase):
         triples = {(key.host, key.region, key.entry_id) for key in expected}
         self.assertIn(("web", "core/conversation.header", "core/conversation.chat-width"), triples)
         self.assertEqual(len({region for _, region, _ in triples}), 42)
-        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 356)
-        self.assertEqual(len(triples), 660)
+        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 357)
+        self.assertEqual(len(triples), 661)
 
     def test_collaboration_is_opt_in_on_android_and_keeps_the_web_toolbar(self):
         defaults = parity.server_projection(catalog_sources(ROOT))
