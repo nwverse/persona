@@ -34,9 +34,6 @@ func (h agentPrefsHost) LiveChanged()                  { h.s.fleetLive().LiveCha
 func (h agentPrefsHost) BotmuxOwner() agentprefs.Owner { return h.s.botmuxOwner() }
 
 // The component's names under the root's, for the root files that still call them.
-func (s *Service) readAgentsDisplay(ctx context.Context) (assistantwire.AgentsDisplay, error) {
-	return s.agentPrefs().ReadDisplay(ctx)
-}
 func (s *Service) useHerdrTabName(ctx context.Context) bool {
 	return s.agentPrefs().UseHerdrTabName(ctx)
 }

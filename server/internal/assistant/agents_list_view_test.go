@@ -128,14 +128,14 @@ func TestAgentsListViewReadsOlderAndUnknownSavedValues(t *testing.T) {
 	if err := st.PutSetting(ctx, agentprefs.AgentsSortByActivityKeyForTest, true); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.readAgentsDisplay(ctx); err != nil || got.Sort != "updated" || !got.SortByActivity || got.Grouping != "" {
+	if got, err := s.agentPrefs().ReadDisplay(ctx); err != nil || got.Sort != "updated" || !got.SortByActivity || got.Grouping != "" {
 		t.Fatalf("switch only: %+v %v", got, err)
 	}
 	if err := st.PutSetting(ctx, agentprefs.AgentsSortByActivityKeyForTest, false); err != nil {
 		t.Fatal(err)
 	}
 	// off alone is the default order, as a hub that saved it before #18767 had it from a web that picked Priority (#21940)
-	if got, err := s.readAgentsDisplay(ctx); err != nil || got.Sort != "priority" || got.SortByActivity {
+	if got, err := s.agentPrefs().ReadDisplay(ctx); err != nil || got.Sort != "priority" || got.SortByActivity {
 		t.Fatalf("switch off only: %+v %v", got, err)
 	}
 	for key, word := range map[string]string{agentprefs.AgentsGroupingKeyForTest: "kanban", agentprefs.AgentsSortKeyForTest: "random"} {
@@ -143,14 +143,14 @@ func TestAgentsListViewReadsOlderAndUnknownSavedValues(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, err := s.readAgentsDisplay(ctx); err != nil || got.Grouping != "" || got.Sort != "priority" || got.SortByActivity {
+	if got, err := s.agentPrefs().ReadDisplay(ctx); err != nil || got.Grouping != "" || got.Sort != "priority" || got.SortByActivity {
 		t.Fatalf("unknown saved words: %+v %v", got, err)
 	}
 	// an explicit structural is kept over the switch
 	if err := st.PutSetting(ctx, agentprefs.AgentsSortKeyForTest, "structural"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.readAgentsDisplay(ctx); err != nil || got.Sort != "structural" || got.SortByActivity {
+	if got, err := s.agentPrefs().ReadDisplay(ctx); err != nil || got.Sort != "structural" || got.SortByActivity {
 		t.Fatalf("saved structural: %+v %v", got, err)
 	}
 }
@@ -167,7 +167,7 @@ func TestAgentsListViewRowStyle(t *testing.T) {
 		_ = json.Unmarshal(w.Body.Bytes(), &got)
 		return w.Code, got
 	}
-	if got, err := s.readAgentsDisplay(ctx); err != nil || got.RowStyle != "" {
+	if got, err := s.agentPrefs().ReadDisplay(ctx); err != nil || got.RowStyle != "" {
 		t.Fatalf("fresh hub: %+v %v", got, err)
 	}
 	for _, body := range []string{`{"grouping":"machine"}`, `{"sort":"priority"}`} {
@@ -198,7 +198,7 @@ func TestAgentsListViewRowStyle(t *testing.T) {
 	if err := st.PutSetting(ctx, agentprefs.AgentsRowStyleKeyForTest, "mosaic"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.readAgentsDisplay(ctx); err != nil || got.RowStyle != "" {
+	if got, err := s.agentPrefs().ReadDisplay(ctx); err != nil || got.RowStyle != "" {
 		t.Fatalf("unknown saved word: %+v %v", got, err)
 	}
 }

@@ -21,12 +21,13 @@
 #   (service.go's botmuxOwnerComp cites the file) and gains the accessor s.agentPrefs() (made on first use through
 #   the fleet book's pointer and CompareAndSwap, so a Service a test builds as a literal gets one too), the adapter
 #   agentPrefsHost over platform.Base and platform.Routes with the Service in a field, and one-line forwarders under
-#   the root's names for the root files that still call them: readAgentsDisplay (agents_highlights.go and the root's
-#   tests), useHerdrTabName (agentnaming_wire.go, lark_chat.go, lark_push.go, session_titles.go, target_resolve.go),
-#   hideAgentIntroducedUnread (fleet_push.go, fleetlive_wire.go), setPins and setHubDeleted (bus.go, fleet_events.go),
-#   pinsNow (fleet_events.go, fleet_sessions.go), sessionHiddenByHubDeletion (agents_highlights.go, fleet_routes.go,
-#   fleet_sessions.go), withoutHubDeleted (agent_archives.go, fleet_sessions.go) and filterHubDeletedInPlace
-#   (agent_archives.go). agents_routes.go calls s.agentPrefs().Routes() and agents_highlights.go its LoadPins.
+#   the root's names for the root files that still call them: useHerdrTabName (agentnaming_wire.go, lark_chat.go,
+#   lark_push.go, session_titles.go, target_resolve.go), hideAgentIntroducedUnread (fleet_push.go, fleetlive_wire.go),
+#   setPins and setHubDeleted (bus.go, fleet_events.go), pinsNow (fleet_events.go, fleet_sessions.go),
+#   sessionHiddenByHubDeletion (agents_highlights.go, fleet_routes.go, fleet_sessions.go), withoutHubDeleted
+#   (agent_archives.go, fleet_sessions.go) and filterHubDeletedInPlace (agent_archives.go). agents_routes.go calls
+#   s.agentPrefs().Routes(), and agents_highlights.go its ReadDisplay and LoadPins, as the root's tests call its
+#   ReadDisplay.
 # - Host.FleetLive is narrowed to LiveChanged (fleetlive's LiveChanged, not forced, the only call the settings make),
 #   and Host.BotmuxOwner to the component's Owner interface (Read, Save, SyncToNodes), which botmuxowner's Component
 #   answers. The Host embeds platform.Routes for Handle.
@@ -45,8 +46,10 @@
 #
 # What stays in the root, and why: the BotMux Owner Union ID's wire (above); fleet_mutes.go, whose mutes a #19908 test
 # file writes in the fleet book directly; the root's tests that run the settings, the pins and the notes through a
-# whole Service. The debt: the forwarders under the old names, until their callers (bus.go, fleet_events.go,
-# fleet_sessions.go, fleet_routes.go, agent_archives.go and lark_chat.go are held by open PRs) call the component.
+# whole Service. The debt: the forwarders under the old names, until their callers call the component. Each has a
+# caller this move does not edit: bus.go, fleet_events.go, fleet_sessions.go, fleet_routes.go, agent_archives.go and
+# lark_chat.go are held by open PRs, and #19908's notice of the read-view moves names fleet_push.go as a file they
+# leave unchanged.
 
 # The routes: platform.Routes, which the Host embeds beside platform.Base.
 base handle Handle

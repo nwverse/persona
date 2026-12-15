@@ -83,7 +83,7 @@ func TestAgentsDisplayDefaultsRolesAndMigration(t *testing.T) {
 	}
 	// The value belongs to the store, not a service cache.
 	other, _ := navigationService(t, st)
-	got, err := other.readAgentsDisplay(context.Background())
+	got, err := other.agentPrefs().ReadDisplay(context.Background())
 	if err != nil || !got.ShowBotmux || !got.Configured {
 		t.Fatalf("second service: %+v %v", got, err)
 	}
@@ -101,7 +101,7 @@ func TestAgentsDisplayHerdrNamePersistsAcrossServices(t *testing.T) {
 	if w := boardCall(a, "PUT", path, `{"use_herdr_tab_name":true}`, roleFull); w.Code != 200 {
 		t.Fatalf("enable: %d %s", w.Code, w.Body)
 	}
-	if got, err := b.readAgentsDisplay(ctx); err != nil || !got.UseHerdrTabName || !got.ShowBotmux || got.Configured {
+	if got, err := b.agentPrefs().ReadDisplay(ctx); err != nil || !got.UseHerdrTabName || !got.ShowBotmux || got.Configured {
 		t.Fatalf("saved name preference affected the botmux default: %+v %v", got, err)
 	}
 	if w := boardCall(b, "PUT", path, `{"show_botmux":false,"only_if_unset":true}`, roleFull); w.Code != 200 || !a.useHerdrTabName(ctx) {
@@ -110,7 +110,7 @@ func TestAgentsDisplayHerdrNamePersistsAcrossServices(t *testing.T) {
 	if w := boardCall(b, "PUT", path, `{"use_herdr_tab_name":false}`, roleFull); w.Code != 200 {
 		t.Fatalf("disable: %d %s", w.Code, w.Body)
 	}
-	if got, err := a.readAgentsDisplay(ctx); err != nil || got.UseHerdrTabName || got.ShowBotmux || !got.Configured {
+	if got, err := a.agentPrefs().ReadDisplay(ctx); err != nil || got.UseHerdrTabName || got.ShowBotmux || !got.Configured {
 		t.Fatalf("saved opt-out: %+v %v", got, err)
 	}
 }
@@ -136,7 +136,7 @@ func TestAgentsDisplayConcurrentMigration(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	got, err := s.readAgentsDisplay(context.Background())
+	got, err := s.agentPrefs().ReadDisplay(context.Background())
 	if err != nil || !got.ShowBotmux || !got.Configured {
 		t.Fatalf("explicit choice lost: %+v %v", got, err)
 	}
@@ -176,7 +176,7 @@ func TestAgentsDisplayDatabaseConcurrentMigration(t *testing.T) {
 	}()
 	a, _ := navigationService(t, one)
 	b, _ := navigationService(t, two)
-	got, err := a.readAgentsDisplay(ctx)
+	got, err := a.agentPrefs().ReadDisplay(ctx)
 	if err != nil || got.Configured || !got.ShowBotmux {
 		t.Fatalf("unset: %+v %v", got, err)
 	}
@@ -184,7 +184,7 @@ func TestAgentsDisplayDatabaseConcurrentMigration(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("migrate: %d %s", w.Code, w.Body)
 	}
-	got, err = b.readAgentsDisplay(ctx)
+	got, err = b.agentPrefs().ReadDisplay(ctx)
 	if err != nil || !got.Configured || got.ShowBotmux {
 		t.Fatalf("other connection: %+v %v", got, err)
 	}
@@ -207,7 +207,7 @@ func TestAgentsDisplayDatabaseConcurrentMigration(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	got, err = a.readAgentsDisplay(ctx)
+	got, err = a.agentPrefs().ReadDisplay(ctx)
 	if err != nil || !got.Configured || !got.ShowBotmux {
 		t.Fatalf("concurrent explicit lost: %+v %v", got, err)
 	}
@@ -247,7 +247,7 @@ func TestAgentsDisplaySortAndFilterSwitches(t *testing.T) {
 		t.Fatalf("filter on: %d %+v", code, got)
 	}
 	other, _ := navigationService(t, st)
-	if got, err := other.readAgentsDisplay(context.Background()); err != nil || !got.SortByActivity || !got.ShowFilter {
+	if got, err := other.agentPrefs().ReadDisplay(context.Background()); err != nil || !got.SortByActivity || !got.ShowFilter {
 		t.Fatalf("second service: %+v %v", got, err)
 	}
 
@@ -300,7 +300,7 @@ func TestAgentsDisplayKeepSeenUnread(t *testing.T) {
 		t.Fatalf("enable: %d %+v", code, got)
 	}
 	other, _ := navigationService(t, st)
-	if got, err := other.readAgentsDisplay(context.Background()); err != nil || !got.KeepSeenUnread {
+	if got, err := other.agentPrefs().ReadDisplay(context.Background()); err != nil || !got.KeepSeenUnread {
 		t.Fatalf("other service read: %+v %v", got, err)
 	}
 	// Turning back off persists cleanly.
