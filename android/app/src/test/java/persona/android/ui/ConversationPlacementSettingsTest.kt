@@ -223,14 +223,32 @@ class ConversationPlacementSettingsTest {
         row(summary.name, "In / menu").assertIsEnabled()
     }
 
+    @Test fun selectionAndImageExportAreSeparateMessageChoices() {
+        val original = chatSnapshot(accepted = true)
+        showChatSections(UIPlacementEditorState(original, UIPlacementAccess.Ready))
+        open("Message actions")
+        for ((title, entry) in listOf(
+            "Select messages" to SecondaryAction.SelectMessages,
+            "Export selected messages as images" to SecondaryAction.ExportImage,
+        )) {
+            row(title, "Hide").performScrollTo().assertIsEnabled()
+            select(title, "Show in toolbar")
+            rule.runOnIdle {
+                val (preview, edit) = editor.edits.last()
+                val set = edit.patch(preview).operations.single() as UIPlacementSetVisibility
+                assertEquals(UIPlacementTarget(phone, MessageFooterAction.region.id, entry.id), set.target)
+                assertEquals(UIPlacementVisibility.Pinned, set.visibility)
+                editor.complete(original)
+            }
+        }
+    }
+
     @Test fun composerAndMessageSectionsUseTheExistingEditorAndResetOnlyTheOpenSection() {
         showChatSections(UIPlacementEditorState(chatSnapshot(), UIPlacementAccess.Ready))
         rule.onNodeWithText("Copy").assertDoesNotExist()
         rule.onNodeWithText("Attach from this device").assertDoesNotExist()
         open("Message actions")
         row("Copy", "Show in toolbar").assertIsEnabled()
-        row("Select messages", "Hide").assertIsEnabled()
-        row("Export selected messages as images", "Hide").assertIsEnabled()
         open("Message actions")
         open("Composer tools")
         select("Attach from this device", "Show in toolbar")
@@ -432,6 +450,7 @@ class ConversationPlacementSettingsTest {
         showChatSections(UIPlacementEditorState(chatSnapshot(accepted = true, pinnedLocal = true), UIPlacementAccess.Ready))
         open("Message actions")
         capture("$name-messages") { row("Quote", "Hide").assertIsEnabled() }
+        capture("$name-selection") { row("Export selected messages as images", "Hide").performScrollTo().assertIsEnabled() }
         open("Message actions")
         open("Composer tools")
         capture("$name-composer") {

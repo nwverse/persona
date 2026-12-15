@@ -36,9 +36,10 @@ class MessageSelectionPlacementTest {
         val export = SecondaryAction.ExportImage
         val current = requireNotNull(selectionLayout(select, export).snapshot)
         val before = MessageFooterAction.entries
+        val previousIds = before.map { it.id }
         assertEquals(before + listOf(select, export), MessageFooterAction.actions)
         val old = current.recommendation.baseline.single().let { bucket ->
-            bucket.copy(entries = bucket.entries.orEmpty().filter { it.id in before.map { action -> action.id } })
+            bucket.copy(entries = bucket.entries.orEmpty().filter { it.id in previousIds })
         }
         val forward = MessageFooterAction.Forward
         val copy = MessageFooterAction.Copy
