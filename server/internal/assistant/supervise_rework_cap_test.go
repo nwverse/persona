@@ -260,7 +260,6 @@ func TestSupervisionReloadReconstructsStalledReworkRounds(t *testing.T) {
 		t.Fatalf("reload external_input: got %+v", got)
 	}
 
-	// 2. Persisted substantive_new restores stalled=0.
 	v2 := &Supervision{
 		Supervisor:          "conv1",
 		Round:               3,
@@ -268,10 +267,10 @@ func TestSupervisionReloadReconstructsStalledReworkRounds(t *testing.T) {
 		Reviews: []TaskReview{
 			{At: now.Add(-3 * time.Minute), Verdict: reviewRework, Round: 1, ReworkKind: reworkRepeatedError, StalledReworkRounds: 1},
 			{At: now.Add(-2 * time.Minute), Verdict: reviewRework, Round: 2, ReworkKind: reworkLowROIEdge, StalledReworkRounds: 2},
-			{At: now.Add(-time.Minute), Verdict: reviewRework, Round: 3, ReworkKind: reworkSubstantiveNew, StalledReworkRounds: 0},
+			{At: now.Add(-time.Minute), Verdict: reviewRework, Round: 3, ReworkKind: reworkSubstantiveNew, QualityDefect: true},
 		},
 	}
-	if got := supervisionFromRow(v2.row("todo_2")); got.StalledReworkRounds != 0 || got.stalledReworkRounds() != 0 {
+	if got := supervisionFromRow(v2.row("todo_2")); got.StalledReworkRounds != 0 || got.stalledReworkRounds() != 0 || !got.Reviews[2].QualityDefect {
 		t.Fatalf("reload substantive_new: got %+v", got)
 	}
 
@@ -288,7 +287,6 @@ func TestSupervisionReloadReconstructsStalledReworkRounds(t *testing.T) {
 		t.Fatalf("reload legacy reviews: got %+v", got)
 	}
 
-	// 4. Legacy row with Round>0 and no rework reviews restores stalled=Round.
 	synthetic := &Supervision{Supervisor: "conv1", Round: 2}
 	if got := supervisionFromRow(synthetic.row("todo_4")); got.StalledReworkRounds != 2 || got.stalledReworkRounds() != 2 {
 		t.Fatalf("reload synthetic round: got %+v", got)
@@ -356,16 +354,18 @@ func TestTaskReviewEscalatesToNextCandidate(t *testing.T) {
 	setCollaborationRoles(t, s, true)
 	f.zshrc = map[string][]proto.Launcher{"box": {{Name: "first"}, {Name: "second"}}}
 	saveTier(t, s, "deep", models.ModelTier{CandidatePolicy: models.CandidatePolicyOrdered, Candidates: []models.TierCandidate{{Launcher: "first", Model: "m1"}, {Launcher: "second", Model: "m2", Effort: "low"}}})
-	raw, _ := json.Marshal(map[string]any{"enabled": true, "ladders": map[string][]string{"deep": {"retry", "next"}}})
-	if err := st.PutSetting(context.Background(), reworkescalation.SettingKey, json.RawMessage(raw)); err != nil {
+	if err := st.PutSetting(context.Background(), reworkescalation.SettingKey, json.RawMessage(`{"enabled":true}`)); err != nil {
 		t.Fatal(err)
 	}
 	st.SetModelRoutings([]db.ModelRoutingRow{{TodoID: todo.ID, Active: true, Tier: "deep", Candidate: 0, Of: 2, Launcher: "first", Model: "m1"}})
 	waitsForReview(t, s, f, todo.ID, "1")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkRepeatedError, "note": "x"})
-	waitsForReview(t, s, f, todo.ID, "2")
 	b := len(startsOf(f))
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkLowROIEdge, "note": "y"})
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkSubstantiveNew, "quality_defect": true, "note": "criterion one fails"})
+	waitsForReview(t, s, f, todo.ID, "2")
+	if len(startsOf(f)) != b || !todoNow(s, todo.ID).Supervision.Reviews[0].QualityDefect {
+		t.Fatal("first defect must be recorded and retry the current candidate")
+	}
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "rework_kind": reworkSubstantiveNew, "quality_defect": true, "note": "criterion two fails"})
 	waitFor(t, "candidate-2", func() bool { return len(startsOf(f)) > b })
 	if got := launchOf(startsOf(f)[b]); got != [3]string{"second", "m2", "low"} {
 		t.Fatalf("start %v", got)

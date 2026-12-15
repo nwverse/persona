@@ -2,6 +2,7 @@ package reworkescalation
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
@@ -40,15 +41,20 @@ func (b Bridge) ReworkDispatch(ctx context.Context, id string) (string, string, 
 	return r.Tier, r.Launcher, r.Model, r.Effort, r.Candidate, r.Of, b.levels(ctx, r), true
 }
 
-func (b Bridge) ReworkContinuation(ctx context.Context, id, machine, launcher, model, effort, tier, prompt, action string, idx, round int) error {
+func (b Bridge) ReworkContinuation(ctx context.Context, id, machine, launcher, model, effort, tier, prompt, action string, idx, round int) (string, string, error) {
 	if idx >= 0 { // strict ordered position: never let the pace scorer pick another candidate
-		if p, err := b.d.ReworkProfile(ctx); err == nil && p != nil {
-			if l, m, e, ok := ResolveCandidate(p, tier, idx); ok {
-				launcher, model, effort = l, m, e
-			}
+		p, err := b.d.ReworkProfile(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		var ok bool
+		launcher, model, effort, ok = ResolveCandidate(p, tier, idx)
+		if !ok {
+			return "", "", fmt.Errorf("tier %q no longer has rework candidate %d", tier, idx)
 		}
 	}
-	return b.d.ReworkHandoff(ctx, id, machine, launcher, model, effort, tier, prompt, action, idx, round)
+	err := b.d.ReworkHandoff(ctx, id, machine, launcher, model, effort, tier, prompt, action, idx, round)
+	return model, effort, err
 }
 
 func (b Bridge) ReworkEmit(ctx context.Context, d map[string]any) { b.d.ReworkEmit(ctx, d) }
