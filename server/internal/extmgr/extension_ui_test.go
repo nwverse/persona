@@ -45,8 +45,20 @@ func serveUIExtensionForTest() {
 		var c extension.UIParams
 		_ = json.Unmarshal(params, &c)
 		switch {
+		case method == "action" && p.Action == "discuss":
+			return map[string]any{"toast": fmt.Sprint(c.ConversationPresentations), "conversation": json.RawMessage(c.State)}, nil
+		case method == "action" && p.Action == "navigate":
+			return json.RawMessage(c.State), nil
 		case method == "action" && p.Action == "where":
 			return map[string]any{"toast": fmt.Sprintf("%s/%s %s", c.Contribution, c.Platform, c.State)}, nil
+		case method == "action" && p.Action == "import":
+			// the files it was given, read where the hub put them (extension_uploads_test.go)
+			var got []string
+			for _, f := range c.Files {
+				b, err := os.ReadFile(f.Path)
+				got = append(got, fmt.Sprintf("%s(%d):%s:%v", f.Name, f.Size, b, err))
+			}
+			return map[string]any{"toast": strings.Join(got, " ")}, nil
 		case method == "action" && p.Action == "save":
 			return map[string]any{"toast": "存好了：" + p.Values["note"]}, nil
 		case method == "action" && p.Action == "invalidate":
@@ -146,7 +158,7 @@ func serveUIExtensionForTest() {
 		if seen != "" {
 			items = append(items, map[string]any{"type": "text", "text": seen})
 		}
-		return map[string]any{"title": cmp.Or(os.Getenv("EXAMPLE_UI_ID"), "示例"), "state": "page=1", "sections": []any{map[string]any{"title": "概况", "items": items}}}, nil
+		return map[string]any{"title": cmp.Or(os.Getenv("EXAMPLE_UI_ID"), "示例"), "state": "page=1", "no_cache": true, "sections": []any{map[string]any{"title": "概况", "items": items}}}, nil
 	}
 	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{ID: cmp.Or(os.Getenv("EXAMPLE_UI_ID"), "example-ui"), Version: cmp.Or(os.Getenv("EXAMPLE_UI_VERSION"), "1.0.0"),
 		Init: func(_ context.Context, _ extension.InitializeParams, h *pserve.Hub) (map[string]any, error) {
@@ -154,9 +166,12 @@ func serveUIExtensionForTest() {
 			return nil, nil
 		},
 		Namespaces: map[string]pserve.Handler{
-			"test": func(_ context.Context, method string, _ json.RawMessage) (any, error) {
-				if method == "exit" {
+			"test": func(_ context.Context, method string, params json.RawMessage) (any, error) {
+				switch method {
+				case "exit":
 					os.Exit(1)
+				case "busy": // reports its params as host.busy (extension_autoupgrade_busy_test.go)
+					return nil, hub.Notify(extension.EventBusy, params)
 				}
 				return nil, pserve.UnknownMethod(method)
 			},
@@ -277,7 +292,7 @@ func TestExtensionUIAndEvents(t *testing.T) {
 	defer gw.Close()
 	b1Launcher(h, "panellauncher", gw.URL, key) // a launcher added in Persona: the hub holds its key
 	_, pv := call(t, mux, "POST", "/api/v1/plugins/-/preview", master, `{"source": "dir:`+uiPackage(t)+`"}`)
-	if !strings.Contains(fmt.Sprint(pv["permissions"]), "收到 hub 的事件") {
+	if !strings.Contains(fmt.Sprint(pv["permissions"]), "收到 Persona 服务器的事件") {
 		t.Fatalf("the events it is told are shown before installing: %v", pv["permissions"])
 	}
 	call(t, mux, "POST", "/api/v1/plugins/-/install", master, fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"]))
@@ -297,8 +312,13 @@ func TestExtensionUIAndEvents(t *testing.T) {
 		view, _ = out["view"].(map[string]any)
 		return strings.Contains(fmt.Sprint(view), "value:1")
 	})
-	if view["state"] != "page=1" || view["title"] != "示例" {
+	if view["state"] != "page=1" || view["title"] != "示例" || view["no_cache"] != true {
 		t.Fatalf("%v", view)
+	}
+	const reveal = `{"view":{"no_cache":true,"state":"revealed","sections":[{"items":[{"type":"row","title":"Detail","value":"private"}]}]}}`
+	_, result := call(t, mux, "POST", "/api/v1/extensions/example-ui/-/ui/home", master, fmt.Sprintf(`{"action":"navigate","state":%q,"context":{"ui_version":17}}`, reveal))
+	if drawn, ok := result["view"].(map[string]any); !ok || drawn["no_cache"] != true || drawn["state"] != "revealed" {
+		t.Fatalf("protected action view: %v", result)
 	}
 	_, out := call(t, mux, "POST", "/api/v1/plugins/example-ui/-/ui/home", master, `{"action": "save", "values": {"note": "你好"}, "state": "page=1"}`)
 	if out["toast"] != "存好了：你好" {

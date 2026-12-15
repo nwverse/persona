@@ -1,7 +1,6 @@
 package node
 
 import (
-	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -72,8 +71,7 @@ func classifyAgyTurnErrorKind(text string) string {
 	switch {
 	case modelretry.Temporary(text):
 		return proto.TurnErrorTransient
-	case assistantwire.AuthErrorText(text), assistantwire.ImageLimitErrorText(text),
-		assistantwire.ContextTooLongErrorText(text):
+	case assistantwire.UserTurnErrorText(text):
 		return proto.TurnErrorUser
 	case modelretry.Permanent(text):
 		lower := strings.ToLower(text)
@@ -91,49 +89,56 @@ func classifyAgyTurnErrorKind(text string) string {
 // It also keeps the newest landed tool call the row shows as its activity, in transcript.Activity's wording.
 func summarizeAgyTurn(steps []agyStep) agyTurnEvidence {
 	var input, reply, final, turnErrStep *agyStep
-	var afterWork, turnErrAfterWork bool
+	var afterWork, turnErrAfterWork, inCompactTurn bool
 	var out agyTurnEvidence
 	// activity is the newest tool call no assistant text or new prompt came after (as transcript.trackActivity keeps
 	// LastTool): a reported step lands within the list's next pass, without any polling of its own. Only the call
-	// that survives is worded, once, so a long transcript costs no more than the evidence beside it.
-	var actName string
-	var actArgs json.RawMessage
-	var actAt time.Time
-	var hasAct bool
-	clearActivity := func() { actName, actArgs, actAt, hasAct = "", nil, time.Time{}, false }
+	// that survives is decoded and worded, once, so a long transcript costs no more than the evidence beside it.
+	var actStep *agyStep
+	var actCall *agyToolCall
+	clearActivity := func() { actStep, actCall = nil, nil }
 	for i := range steps {
 		step := &steps[i]
 		out.lastSeq = step.seq
 		switch step.Type {
 		case "USER_INPUT":
 			// A system wake or a new input invalidates earlier terminal turn evidence.
+			// A standalone /compact command keeps the prior reply preview intact, including if agy emits a
+			// post-checkpoint PLANNER_RESPONSE inside the /compact turn.
+			if (step.Source == "" || step.Source == "USER_EXPLICIT") && isAgyCompactCommand(agyUserText(step.Content)) {
+				inCompactTurn = true
+				input, final, turnErrStep = step, nil, nil
+				afterWork, turnErrAfterWork = false, false
+				clearActivity()
+				continue
+			}
+			inCompactTurn = false
 			input, reply, final, turnErrStep = nil, nil, nil, nil
 			afterWork, turnErrAfterWork = false, false
+			clearActivity()
 			if step.Source == "" || step.Source == "USER_EXPLICIT" {
 				input = step
-				clearActivity()
 			}
 		case "PLANNER_RESPONSE":
 			final, turnErrStep, turnErrAfterWork = nil, nil, false
 			if strings.TrimSpace(step.Content) != "" {
-				reply = step
+				if !inCompactTurn {
+					reply = step
+				}
 				afterWork = true
 				clearActivity() // the reply's words came after the tool call
-				if step.Status == "DONE" && len(step.ToolCalls) == 0 {
+				if !inCompactTurn && step.Status == "DONE" && len(step.ToolCalls) == 0 {
 					final = step
 				}
 			}
 			if len(step.ToolCalls) != 0 {
 				afterWork = true
 			}
-			truncated := slices.Contains(step.TruncatedFields, "tool_calls")
 			for _, call := range step.ToolCalls {
 				if call == nil {
 					continue
 				}
-				actName, actArgs = agyToolInput(call.Name, call.Args, truncated)
-				actAt, _ = time.Parse(time.RFC3339Nano, step.CreatedAt)
-				hasAct = true
+				actStep, actCall = step, call
 			}
 		case "GENERIC":
 			final = nil
@@ -146,13 +151,19 @@ func summarizeAgyTurn(steps []agyStep) agyTurnEvidence {
 			turnErrStep = step
 			turnErrAfterWork = afterWork
 			clearActivity() // an error's words came after the call
-		case "SYSTEM_MESSAGE", "CHECKPOINT":
+		case "SYSTEM_MESSAGE":
+			final = nil
+		case "CHECKPOINT":
+			if final != nil {
+				inCompactTurn = true
+			}
 			final = nil
 		}
 	}
-	if hasAct {
+	if actCall != nil {
+		actName, actArgs := agyToolInput(actCall.Name, actCall.Args, slices.Contains(actStep.TruncatedFields, "tool_calls"))
 		out.activity, out.activityWords = transcript.ActivityWords(actName, actArgs)
-		out.activityAt = actAt
+		out.activityAt, _ = time.Parse(time.RFC3339Nano, actStep.CreatedAt)
 	}
 	if reply != nil {
 		out.lastText = snippet(agyAssistantText(reply.Content))
@@ -205,6 +216,9 @@ func (out *agyTurnEvidence) noteTurnError(step *agyStep, afterWork bool) {
 	if out.turnErrorKind == "" {
 		out.turnErrorKind = classifyAgyTurnErrorKind(text)
 	}
+	if out.turnErrorCode == "" && assistantwire.InlineMediaBudgetErrorText(text) {
+		out.turnErrorKind, out.turnErrorCode = proto.TurnErrorUser, proto.TurnErrorMediaBudgetExceeded
+	}
 	if out.turnErrorCode == "" && out.turnErrorKind == proto.TurnErrorTransient && modelretry.CapacityUnavailable(text) {
 		out.turnErrorCode = proto.TurnErrorCapacityUnavailable
 	}
@@ -214,7 +228,7 @@ func (out *agyTurnEvidence) noteTurnError(step *agyStep, afterWork bool) {
 // last step: a turn whose input is still the transcript's last step ends on it as on an exported error step, without
 // work. Any other turn is as it was.
 func (out agyTurnEvidence) withScreenError(step agyStep) agyTurnEvidence {
-	if out.inputSeq == 0 || out.lastSeq != out.inputSeq || step.seq <= out.inputSeq || out.turnError != "" {
+	if out.inputSeq == 0 || out.lastSeq != out.inputSeq || step.seq <= out.inputSeq || step.seq-out.inputSeq > agyScreenErrorGap || out.turnError != "" {
 		return out
 	}
 	out.lastSeq = step.seq

@@ -379,3 +379,183 @@ func SenderDisplay(l i18n.Lang, options []assistantwire.InboxOutboundOption, def
 	}
 	return i18n.T(l, "assistant-outbound.sender_choose")
 }
+
+// ChannelFamily maps channel aliases onto their canonical messaging family.
+func ChannelFamily(channel string) string {
+	switch strings.TrimSpace(channel) {
+	case "larkcli", "lark":
+		return "lark"
+	default:
+		return strings.TrimSpace(channel)
+	}
+}
+
+// VisibilityApplies reports whether an InboxVisibilityConfig applies to channel or connectorID.
+func VisibilityApplies(cfg *assistantwire.InboxVisibilityConfig, channel, connectorID string) bool {
+	if cfg == nil || (!cfg.DirectChats && len(cfg.Chats) == 0) {
+		return false
+	}
+	return (channel != "" && cfg.AppliesTo(channel)) || (connectorID != "" && cfg.AppliesTo(connectorID))
+}
+
+// AnyAliasExcludedByChats reports whether any target alias or prepared option is excluded by cfg.Chats.
+func AnyAliasExcludedByChats(cfg *assistantwire.InboxVisibilityConfig, channel, rawTarget string, canonicalTargets []string, options []assistantwire.InboxOutboundOption) bool {
+	if cfg == nil || len(cfg.Chats) == 0 {
+		return false
+	}
+	matchesChat := func(id string) bool {
+		if id == "" {
+			return false
+		}
+		for _, excluded := range cfg.Chats {
+			if strings.TrimSpace(excluded) == id {
+				return true
+			}
+		}
+		return false
+	}
+	channelApplies := VisibilityApplies(cfg, channel, "")
+	if channelApplies && matchesChat(rawTarget) {
+		return true
+	}
+	anyOptionApplies := false
+	for _, opt := range options {
+		if !VisibilityApplies(cfg, channel, opt.Connector) {
+			continue
+		}
+		anyOptionApplies = true
+		if matchesChat(rawTarget) || matchesChat(opt.DispatchTarget) || matchesChat(opt.ResolvedTarget) {
+			return true
+		}
+	}
+	for _, ct := range canonicalTargets {
+		if ct == "" {
+			continue
+		}
+		applies := channelApplies || anyOptionApplies || (ChannelFamily(channel) == "lark" && VisibilityApplies(cfg, "larkcli", "lark"))
+		if applies && matchesChat(ct) {
+			return true
+		}
+	}
+	return false
+}
+
+// AnyOptionReportsDM reports whether cfg excludes direct chats and any applicable prepared option reports a DM scope.
+func AnyOptionReportsDM(cfg *assistantwire.InboxVisibilityConfig, channel string, options []assistantwire.InboxOutboundOption) bool {
+	if cfg == nil || !cfg.DirectChats {
+		return false
+	}
+	for _, opt := range options {
+		if !VisibilityApplies(cfg, channel, opt.Connector) {
+			continue
+		}
+		if opt.ChatScope == connectorwire.OutboundChatScopeOwnerDM || opt.ChatScope == connectorwire.OutboundChatScopeBotDM {
+			return true
+		}
+	}
+	return false
+}
+
+// TargetExcludedByVisibility reports whether an outbound target is excluded by cfg.Chats or DirectChats quarantine.
+func TargetExcludedByVisibility(cfg *assistantwire.InboxVisibilityConfig, channel, connectorID, rawTarget, dispatchTarget, resolvedTarget string, scope connectorwire.OutboundChatScope) bool {
+	if !VisibilityApplies(cfg, channel, connectorID) {
+		return false
+	}
+	for _, excluded := range cfg.Chats {
+		ex := strings.TrimSpace(excluded)
+		if ex == "" {
+			continue
+		}
+		if (rawTarget != "" && ex == rawTarget) ||
+			(dispatchTarget != "" && ex == dispatchTarget) ||
+			(resolvedTarget != "" && ex == resolvedTarget) {
+			return true
+		}
+	}
+	return cfg.DirectChats && scope != connectorwire.OutboundChatScopeGroup
+}
+
+// HasEnabledOption reports whether at least one prepared outbound sender option is enabled.
+func HasEnabledOption(options []assistantwire.InboxOutboundOption) bool {
+	for _, opt := range options {
+		if !opt.Disabled {
+			return true
+		}
+	}
+	return false
+}
+
+const maxSelectedSenderKeyBytes = 200
+
+// ValidSelectedSenderKey reports whether raw is a safe non-empty selected sender key.
+func ValidSelectedSenderKey(raw proto.SenderKey) bool {
+	s := string(raw)
+	if s == "" || len(s) > maxSelectedSenderKeyBytes || !utf8.ValidString(s) || strings.TrimSpace(s) != s {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.IsSpace(r) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	return true
+}
+
+// OptionMatchesSourceAccount reports whether an outbound option key belongs to account.
+func OptionMatchesSourceAccount(optionKey, account string) bool {
+	if account == "" {
+		return false
+	}
+	return optionKey == account || optionKey == "acct:"+account || strings.HasPrefix(optionKey, "acct:"+account+":")
+}
+
+// EnforceCrossChannelThreadGuard marks cross-connector options disabled when replying inside a thread/topic
+// whose reply_to belongs to sourceChannel.
+func EnforceCrossChannelThreadGuard(opts []assistantwire.InboxOutboundOption, sourceChannel string, replyInThread bool, lang i18n.Lang) {
+	if !replyInThread || sourceChannel == "" {
+		return
+	}
+	reason := i18n.T(lang, "assistant-outbound.larkcli_cross_channel_thread_unsupported")
+	for i := range opts {
+		if opts[i].Connector != sourceChannel && !opts[i].Disabled {
+			opts[i].Disabled = true
+			opts[i].UnavailableReason = reason
+			opts[i].Hint = ""
+		}
+	}
+}
+
+// ChooseInboxDefaultSender picks an inbox item's default sender without silent auto-promotion.
+func ChooseInboxDefaultSender(options []assistantwire.InboxOutboundOption, channel, sourceAccount, ownerIdentity string) proto.SenderKey {
+	if len(options) == 0 {
+		return ""
+	}
+	if channel == "larkcli" {
+		return ChooseDefaultSender(options, "larkcli", ownerIdentity)
+	}
+	var sameConn []assistantwire.InboxOutboundOption
+	for _, opt := range options {
+		if opt.Connector == channel {
+			sameConn = append(sameConn, opt)
+		}
+	}
+	if len(sameConn) == 0 {
+		return ""
+	}
+	if sourceAccount != "" {
+		var matched []assistantwire.InboxOutboundOption
+		for _, opt := range sameConn {
+			if OptionMatchesSourceAccount(opt.OptionKey, sourceAccount) {
+				matched = append(matched, opt)
+			}
+		}
+		if len(matched) == 1 {
+			return matched[0].Key
+		}
+		return ""
+	}
+	if len(sameConn) == 1 {
+		return sameConn[0].Key
+	}
+	return ""
+}

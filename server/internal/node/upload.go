@@ -15,12 +15,12 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -304,10 +304,10 @@ func (n *Node) beginIntoWithPolicy(dir, cwd, name, conflict string, size, limit 
 		return "", err
 	}
 	clean := cleanName(name)
-	if _, err := os.Lstat(filepath.Join(real, clean)); errors.Is(err, syscall.ENAMETOOLONG) {
+	if _, err := os.Lstat(filepath.Join(real, clean)); osproc.NameTooLong(err, clean) {
 		stem, ext := splitName(clean)
 		clean = cleanName(stem + ext)
-		if _, err := os.Lstat(filepath.Join(real, clean)); errors.Is(err, syscall.ENAMETOOLONG) {
+		if _, err := os.Lstat(filepath.Join(real, clean)); osproc.NameTooLong(err, clean) {
 			return "", err // still too long for this file system (a lower limit, or the whole path)
 		}
 	}
@@ -347,8 +347,7 @@ func errNotAFolder(name string) error {
 
 // expandTarget is a target path as an upload names it ("~", "~/…" or absolute) with ~ the home, clean.
 func (n *Node) expandTarget(target string) (string, error) {
-	target = strings.TrimSpace(target)
-	if target != "~" && !strings.HasPrefix(target, "~/") && !filepath.IsAbs(target) {
+	if strings.TrimSpace(target) == "" || (target != "~" && !strings.HasPrefix(target, "~/") && !filepath.IsAbs(target)) {
 		return "", fmt.Errorf("the path must be absolute or start with ~/: %q", target)
 	}
 	if n.home == "" {
@@ -436,7 +435,7 @@ func (n *Node) beginAt(target, name, conflict string, size int64, makeDirs, unpa
 		return "", err
 	}
 	want = absPath(want)
-	folder := strings.HasSuffix(strings.TrimSpace(target), "/") || strings.TrimSpace(target) == "~"
+	folder := strings.HasSuffix(target, "/") || target == "~"
 	if real, err := n.realPath(want); err == nil {
 		if st, err := os.Stat(real); err == nil && st.IsDir() {
 			folder = true
@@ -462,11 +461,10 @@ func (n *Node) beginAt(target, name, conflict string, size int64, makeDirs, unpa
 // the phone may write to (writeguard.go). It is made when missing. The file keeps its name; a taken one gets " 2",
 // " 3"… (conflict keep), so nothing there is ever replaced.
 func (n *Node) beginInbox(dir, name string, size int64, unpack bool) (string, error) {
-	if strings.TrimSpace(dir) == "" {
+	if dir == "" {
 		dir = proto.DefaultInboxDir
 	}
-	dir = strings.TrimSpace(dir)
-	if dir != "~" && !strings.HasPrefix(dir, "~/") && !filepath.IsAbs(dir) {
+	if strings.TrimSpace(dir) == "" || (dir != "~" && !strings.HasPrefix(dir, "~/") && !filepath.IsAbs(dir)) {
 		return "", fmt.Errorf("the receive folder must be absolute or start with ~/: %q", dir)
 	}
 	if n.home == "" {
@@ -504,7 +502,7 @@ func (n *Node) beginAttachment(name string, size int64, now time.Time) (string, 
 		return "", err
 	}
 	clean := cleanName(name)
-	if _, err := os.Lstat(filepath.Join(dir, clean)); errors.Is(err, syscall.ENAMETOOLONG) {
+	if _, err := os.Lstat(filepath.Join(dir, clean)); osproc.NameTooLong(err, clean) {
 		stem, ext := splitName(clean)
 		clean = cleanName(stem + ext)
 	}

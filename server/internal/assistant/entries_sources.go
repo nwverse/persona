@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/behaviorevents"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -69,7 +70,7 @@ func (s *Service) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interac
 			if todo.Supervision != nil {
 				sup = strings.TrimSpace(todo.Supervision.Supervisor)
 			}
-			if sup != "" && s.isLeader(ctx, sup) {
+			if sup != "" && s.supervisionRoleOf(ctx, sup).IsLeader() {
 				addTag(entryTagDirectionPrefix + sup)
 				if len(projects) == 0 {
 					slug, _ := s.leaderBoundProject(ctx, sup)
@@ -80,7 +81,7 @@ func (s *Service) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interac
 			}
 		}
 	}
-	if s.isLeader(ctx, ix.SessionID) {
+	if s.supervisionRoleOf(ctx, ix.SessionID).IsLeader() {
 		addTag(entryTagDirectionPrefix + ix.SessionID)
 		if len(projects) == 0 {
 			slug, _ := s.leaderBoundProject(ctx, ix.SessionID)
@@ -99,13 +100,19 @@ func (s *Service) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interac
 }
 
 // These are trusted card resolutions. Model-supplied quotes enter as inferred
-// until H1b verifies them against their source messages.
+// until the source messages verify them.
 func (s *Service) ledgerCardDecisions(ctx context.Context, ix proto.Interaction, r proto.Resolution, status string) error {
-	st := s.entriesDB()
-	if st == nil || status != "resolved" || ix.Kind != proto.IxQuestion || ix.Secret || len(ix.Fields) > 0 || r.Dismiss || r.Cancel || r.AnsweredBy != "" {
+	st := s.entries().DB()
+	if st == nil || ix.Kind != proto.IxQuestion || ix.Secret || len(ix.Fields) > 0 || r.Dismiss || r.Cancel || (status != "resolved" && !(status == "expired" && r.AnsweredBy == proto.AnsweredByDefault)) {
 		return nil
 	}
 	if s.isGuest(ctx, ix.MachineID, ix.SessionID) {
+		return nil
+	}
+	if ix.ID != "" && len(r.Answers) > 0 {
+		behaviorevents.New(func() any { return s.store() }, s.logf).RecordAskBehavior(ctx, ix, r.AnsweredBy)
+	}
+	if r.AnsweredBy != "" || status != "resolved" {
 		return nil
 	}
 	for _, q := range ix.Questions {
@@ -164,7 +171,7 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 		}
 		p.Type = "decision"
 		personal := machine != "" && machine == s.settings(ctx).MachineID
-		out, err := s.listEntries(ctx, p, personal)
+		out, err := s.entries().List(ctx, p, personal)
 		if err != nil {
 			return "", err
 		}
@@ -184,7 +191,7 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 			if p.By != "" || p.Trust != "" || (p.Status != "" && p.Status != "active") {
 				memoryOmitted = "ledger_filters"
 			} else {
-				projectSlug, projectName := s.resolveRecallProject(ctx, session, p.Project)
+				projectSlug, projectName := s.resolveRecallProject(ctx, machine, session, p.Project, p.Tag)
 				memory = s.recallExtensionMemoryFor(ctx, session, p.Tag, projectSlug, projectName)
 			}
 			if len(memory) > 0 {
@@ -228,7 +235,7 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 		}
 		quotes = append(quotes, q)
 	}
-	st := s.entriesDB()
+	st := s.entries().DB()
 	if st == nil {
 		return "", errors.New("entries require the manager database")
 	}

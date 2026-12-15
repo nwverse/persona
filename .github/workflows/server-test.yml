@@ -14,8 +14,10 @@ on:
         default: true
 permissions:
   contents: read
+# The compile-only runs (CI's routine dispatch, tests: false) have a group of their own, so one never cancels a run with
+# the test shards, such as the daily one release selection needs (#28208).
 concurrency:
-  group: server-${{ github.repository }}-${{ github.ref_name }}-server
+  group: server-${{ github.repository }}-${{ github.ref_name }}-server${{ !inputs.tests && '-build' || '' }}
   cancel-in-progress: true
 jobs:
   server:
@@ -119,6 +121,9 @@ jobs:
           "$pg_bin/pg_dump" --version
           "$pg_bin/pg_restore" --version
           printf '%s\n' "$pg_bin" >> "$GITHUB_PATH"
+      - name: Cache standalone extension dependencies for offline tests
+        if: matrix.shard == 'build' || matrix.shard == 'other' || matrix.shard == 'core-other'
+        run: bash scripts/ci/cache-extension-deps.sh
       - name: Server checks
         id: checks
         shell: bash
@@ -167,7 +172,6 @@ jobs:
     env:
       CI_SERVER_SHARD: ${{ matrix.shard }}
       CI_SERVER_TESTS: '0'
-      CI_VET_SECONDS: '1800'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -218,6 +222,9 @@ jobs:
         if: matrix.shard == 'core-other'
         with:
           bun-version: '1.4.2'
+      - name: Cache standalone extension dependencies for offline tests
+        if: matrix.shard == 'build'
+        run: bash scripts/ci/cache-extension-deps.sh
       - name: Server checks
         id: checks
         shell: bash

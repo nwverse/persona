@@ -37,7 +37,8 @@ func (p *pending) interruptAuthorized() bool {
 }
 
 func (p *pending) displayInteraction() proto.Interaction {
-	return codexq.DisplayInteraction(p.ix, p.answerDelivery, p.nativeTerminalOnly, p.nativeSourceUnknown, p.answerWaitReason, p.answerInterruptRequested)
+	canSkip := p.codex && p.nativeCanSkip || !p.codex && p.ix.CanCancel
+	return codexq.DisplayInteraction(p.ix, p.answerDelivery, p.nativeTerminalOnly, p.nativeSourceUnknown, p.answerWaitReason, p.answerInterruptRequested, canSkip)
 }
 
 // codexCard is the manager's side of answering one Codex card (codexq.DeliveryHooks, codexq.LocalHooks): the card's
@@ -119,6 +120,33 @@ func (s *Service) recordCodexEndLocked(ix proto.Interaction, at time.Time) {
 	s.fleet.codexAnswered, s.fleet.codexEnded = codexq.RecordMapEnd(s.fleet.codexAnswered, s.fleet.codexEnded, ix, at)
 }
 
+// skipNativeCodexQuestionLocked retires the card on Persona. An async question is a message that Codex already
+// acknowledged, and its reply transports accept only actual user input. Serialize the durable write with rollout
+// reconciliation, so a scan cannot republish the same call while the owner is skipping it.
+func (s *Service) skipNativeCodexQuestionLocked(ctx context.Context, p *pending, r proto.Resolution, by string) ([]*pending, error) {
+	st := s.fleetStore()
+	if st == nil {
+		return nil, errNoTable
+	}
+	if err := codexq.PersistSkip(ctx, st, p.ix, r, by, historyTimeout); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	var olderCards []*pending
+	for id, open := range s.fleet.interactions {
+		if !open.codex || !open.ix.IsNativeCodexQuestion() || !codexq.SameNativeCall(open.ix, p.ix) {
+			continue
+		}
+		open.stopReminderLocked()
+		delete(s.fleet.interactions, id)
+		s.recordCodexEndLocked(open.ix, now)
+		if open != p {
+			olderCards = append(olderCards, open)
+		}
+	}
+	return olderCards, nil
+}
+
 func (s *Service) finishCodexAnswer(p *pending, r proto.Resolution, by, failure string) {
 	ix := p.ix
 	if ix.IsNativeCodexQuestion() && failure == "" {
@@ -142,7 +170,7 @@ func (s *Service) finishCodexAnswer(p *pending, r proto.Resolution, by, failure 
 	if err := s.recordEndOccurrenceStrictBy(ix, status, by, kept); err != nil {
 		s.logf("record Codex answer delivery: %v", err)
 	}
-	s.notifyCodexSettled(p, ix, status, kept)
+	s.notifyCodexSettled(p, ix, status, by, kept)
 }
 
 func (s *Service) settleNativeQuestion(out nativeQuestionOutcome) {
@@ -165,17 +193,22 @@ func (s *Service) settleNativeQuestion(out nativeQuestionOutcome) {
 	}
 	s.fleet.mu.Unlock()
 	if out.Status() == "resolved" {
-		s.notifyCodexSettled(p, ix, out.Status(), out.Resolution())
+		s.notifyCodexSettled(p, ix, out.Status(), out.By(), out.Resolution())
 		return
 	}
 	s.finished(p)
 }
 
-func (s *Service) notifyCodexSettled(p *pending, ix proto.Interaction, status string, res *proto.Resolution) {
+func (s *Service) notifyCodexSettled(p *pending, ix proto.Interaction, status, by string, res *proto.Resolution) {
 	if res != nil {
 		s.channelsEnded(ix, res)
 	}
 	s.finished(p)
+	// Only the winning settlement owns the receipt. A native inventory update
+	// may settle the card on the bus reader, so never wait for a node call here.
+	if status == "resolved" && by == db.EndedByAssistant && res != nil && res.AnsweredBy == proto.AnsweredByAssistant && res.ReceiptMessage != "" {
+		go s.deliverAttribution(context.Background(), ix, res.ReceiptMessage, nil)
+	}
 	if res != nil {
 		s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: ix, Resolution: *res, Status: status})
 	}

@@ -11,7 +11,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -102,9 +101,48 @@ func TestTurnsOfADay(t *testing.T) {
 	if got := lines(turnsOf(plain, day, day.AddDate(0, 0, 1), false)); got != "09:10 First done." {
 		t.Fatalf("working without markers: %s", got)
 	}
+
+	// Trailing narration-only turn on an idle session without turn-end markers.
+	narrationOnly := []proto.Item{
+		user(1, at(9, 0), "First."), narrate(2, at(9, 10), "First narration."),
+		user(3, at(10, 0), "Second."), narrate(4, at(10, 30), "Second narration."),
+	}
+	if got := lines(turnsOf(narrationOnly, day, day.AddDate(0, 0, 1), true)); got != "09:10 First narration. | 10:30 Second narration." {
+		t.Fatalf("idle narration-only without markers: %s", got)
+	}
+	if got := lines(turnsOf(narrationOnly, day, day.AddDate(0, 0, 1), false)); got != "09:10 First narration." {
+		t.Fatalf("working narration-only without markers: %s", got)
+	}
 	long := lineOf(strings.Repeat("word ", 200))
 	if n := len([]rune(long)); n > lineRunes+1 || strings.Contains(long, "  ") {
 		t.Fatalf("a long reply: %d runes %q", n, long[:40])
+	}
+}
+
+func TestAgentName(t *testing.T) {
+	cases := []struct {
+		name string
+		s    proto.Session
+		want string
+	}{
+		{name: "unix custom", s: proto.Session{Title: "Web sign-in", Cwd: "/home/u/web"}, want: "Web sign-in"},
+		{name: "unix default", s: proto.Session{Title: "web", Cwd: "/home/u/web"}, want: ""},
+		{name: "unix trailing slash", s: proto.Session{Title: "web", Cwd: "/home/u/web/"}, want: ""},
+		{name: "windows default", s: proto.Session{Title: "web", Cwd: `C:\Users\alice\web`}, want: ""},
+		{name: "windows trailing backslash", s: proto.Session{Title: "web", Cwd: `C:\Users\alice\web\`}, want: ""},
+		{name: "windows mixed slash default", s: proto.Session{Title: "web", Cwd: `C:/Users/alice/web/`}, want: ""},
+		{name: "windows unc default", s: proto.Session{Title: "web", Cwd: `\\server\share\web`}, want: ""},
+		{name: "windows drive root default", s: proto.Session{Title: `\`, Cwd: `C:\`}, want: ""},
+		{name: "windows custom", s: proto.Session{Title: "Fix parser", Cwd: `C:\Users\alice\web`}, want: "Fix parser"},
+		{name: "claude default", s: proto.Session{Title: "Claude Code", Cwd: "/home/u/web"}, want: ""},
+		{name: "empty cwd keeps custom title", s: proto.Session{Title: "Scratch", Cwd: ""}, want: "Scratch"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := agentName(tc.s); got != tc.want {
+				t.Fatalf("agentName(title=%q, cwd=%q) = %q, want %q", tc.s.Title, tc.s.Cwd, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -117,7 +155,7 @@ func TestPickEveryAgentFirst(t *testing.T) {
 	}
 	quiet := agent{name: "quiet", dir: "/q", turns: []turn{{at: at(7, 0), line: "quiet 0"}}}
 	third := agent{name: "third", dir: "/t", turns: []turn{{at: at(12, 0), line: "third 0"}, {at: at(13, 0), line: "third 1"}}}
-	text := func(ls []modapi.WeeklyReviewAgentLine) string {
+	text := func(ls []conclusion) string {
 		var b []string
 		for _, l := range ls {
 			b = append(b, l.Line)
@@ -178,15 +216,15 @@ func TestLinesReadsTheAgentsConversations(t *testing.T) {
 		web = append(web, turnEnd(seq, ts.Add(11*time.Minute)))
 	}
 	h.HandleCalls(func(_ context.Context, machine, method string, params any) (any, error) {
-		p := params.(map[string]any)
-		session, _ := p["session_id"].(string)
+		request := params.(pageRequest)
+		session := request.SessionID
 		h.mu.Lock()
-		h.asked = append(h.asked, fmt.Sprint(machine, "/", session, " before ", p["before_seq"]))
+		h.asked = append(h.asked, fmt.Sprint(machine, "/", session, " before ", request.BeforeSeq))
 		h.mu.Unlock()
 		if method != assistantwire.DeviceSessionItems || machine != "mac" || session != "web" {
 			return nil, errors.New("not served")
 		}
-		before, _ := p["before_seq"].(int)
+		before := request.BeforeSeq
 		end := len(web)
 		if before > 0 {
 			end = before - 1
@@ -203,7 +241,7 @@ func TestLinesReadsTheAgentsConversations(t *testing.T) {
 	// asked, nor is the studio, which cannot be reached.
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if strings.Join(h.asked, "; ") != "mac/web before <nil>; mac/web before 71; mac/web before 51" {
+	if strings.Join(h.asked, "; ") != "mac/web before 0; mac/web before 71; mac/web before 51" {
 		t.Fatalf("asked %v", h.asked)
 	}
 }

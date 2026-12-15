@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -42,7 +43,7 @@ type busNode struct {
 func (b *busNode) Call(ctx context.Context, method string, params, out any) error {
 	owner := b.h.machineOwner(b.id)
 	if caller, ok := callerOf(ctx); ok && caller != owner { // a manager's device.call, the machine moved since its check
-		return &rpc.Error{Code: devicewire.CodeNoDevice, Message: fmt.Sprintf("%s on machine %q: another manager's now", clip(method, 64), clip(b.id, 64))}
+		return b.h.otherManagersMachine(b.id, fmt.Sprintf("%s on machine %q: another manager's now", clip(method, 64), clip(b.id, 64)))
 	}
 	if err := b.h.waitDevicesFor(ctx, owner); err != nil {
 		return fmt.Errorf("%s: %w", b.id, err)
@@ -171,6 +172,9 @@ func deviceError(id string, err error) error {
 	case devicewire.CodeNodeClosed:
 		return &nodeError{msg: re.Message, kind: rpc.ErrDropped}
 	case devicewire.CodeDeadline:
+		if clientop.DeadlineDeliveredNone(re) {
+			return err
+		}
 		return &nodeError{msg: re.Message, kind: context.DeadlineExceeded}
 	}
 	return err

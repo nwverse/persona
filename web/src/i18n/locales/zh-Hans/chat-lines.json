@@ -1,6 +1,7 @@
 {
   "supervision_done": "已在后台处理",
   "supervision_running": "正在后台处理…",
+  "background_progress": "已有进展",
   "supervision_input": "原始输入",
   "recap_open_many_other": "{count} 次离开期间回顾，点击查看",
   "recap_open": "离开期间回顾，点击查看",
@@ -18,6 +19,9 @@
   "retry_title": "继续当前任务",
   "compact_and_resend": "压缩并重发",
   "compacting_to_resend": "正在压缩…",
+  "continue_clean_context": "在干净上下文中继续",
+  "continuing_clean_context": "正在准备干净上下文…",
+  "clean_context_ready": "已切换到干净上下文并带入文本摘要，已完成的操作已保留，不会重复执行。",
   "compact_resend_unrecoverable": "无法恢复原消息的附件，请手动压缩后重发。",
   "fix_it": "修复",
   "background_done": "后台汇报",

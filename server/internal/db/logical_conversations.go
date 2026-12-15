@@ -12,7 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -56,18 +57,18 @@ type ConversationSwitch struct {
 }
 
 type LogicalConversation struct {
-	MachineID         string                    `json:"machine_id"`
-	SessionID         string                    `json:"session_id"`
-	Epoch             int64                     `json:"epoch"`
-	History           string                    `json:"history"`
-	ProjectionVersion int64                     `json:"projection_version"`
-	Revision          int64                     `json:"revision"`
-	ClearFloorOrdinal int                       `json:"-"`
-	ClearFloorSeq     *int                      `json:"clear_floor_seq,omitempty"`
-	ClearFloorAt      *time.Time                `json:"-"`
-	UpdatedAt         time.Time                 `json:"updated_at,omitempty"`
-	Deleted           bool                      `json:"deleted"`
-	Segments          []conversationlog.Segment `json:"segments"`
+	MachineID         string            `json:"machine_id"`
+	SessionID         string            `json:"session_id"`
+	Epoch             int64             `json:"epoch"`
+	History           string            `json:"history"`
+	ProjectionVersion int64             `json:"projection_version"`
+	Revision          int64             `json:"revision"`
+	ClearFloorOrdinal int               `json:"-"`
+	ClearFloorSeq     *int              `json:"clear_floor_seq,omitempty"`
+	ClearFloorAt      *time.Time        `json:"-"`
+	UpdatedAt         time.Time         `json:"updated_at,omitempty"`
+	Deleted           bool              `json:"deleted"`
+	Segments          []logwire.Segment `json:"segments"`
 	// Routes are the runtime and channel of each segment that has them, by segment ID: with the segment's model and
 	// effort, the spec it runs (docs/assistant/execution-spec.md "Execution identity"). A segment written before specs
 	// has none and is read through its launcher.
@@ -84,13 +85,13 @@ type SegmentRoute struct {
 // Route is segment id's route; empty when it has none.
 func (c LogicalConversation) Route(id string) SegmentRoute { return c.Routes[id] }
 
-func (c LogicalConversation) Active() (conversationlog.Segment, bool) {
+func (c LogicalConversation) Active() (logwire.Segment, bool) {
 	for _, s := range c.Segments {
 		if s.State == "active" {
 			return s, true
 		}
 	}
-	return conversationlog.Segment{}, false
+	return logwire.Segment{}, false
 }
 
 type conversationQuerier interface {
@@ -202,7 +203,7 @@ func readLogicalConversation(ctx context.Context, q conversationQuerier, machine
 		return nil, err
 	}
 	for rows.Next() {
-		var s conversationlog.Segment
+		var s logwire.Segment
 		var route SegmentRoute
 		var segPayload []byte
 		var segHistUpd *time.Time
@@ -321,7 +322,7 @@ func readLogicalConversations(ctx context.Context, q conversationQuerier) ([]Log
 	}
 	for rows.Next() {
 		var key [2]string
-		var s conversationlog.Segment
+		var s logwire.Segment
 		var route SegmentRoute
 		var segPayload []byte
 		var segHistUpd *time.Time
@@ -502,8 +503,8 @@ func (d *DB) BeginConversationSwitch(ctx context.Context, machine, session strin
 	})
 }
 
-func (d *DB) PrepareConversationSegment(ctx context.Context, machine, session, operation string, target conversationlog.Segment, route SegmentRoute, frozen int) error {
-	if _, err := target.Seq(0); err != nil {
+func (d *DB) PrepareConversationSegment(ctx context.Context, machine, session, operation string, target logwire.Segment, route SegmentRoute, frozen int) error {
+	if _, err := logread.Seq(target, 0); err != nil {
 		return err
 	}
 	return conversationTransaction(ctx, d, func(ctx context.Context, tx pgx.Tx) error {
@@ -526,8 +527,8 @@ func (d *DB) PrepareConversationSegment(ctx context.Context, machine, session, o
 		if err := tx.QueryRow(ctx, `SELECT max(ordinal) FROM conversation_segments WHERE logical_machine=$1 AND logical_session=$2`, machine, session).Scan(&ordinal); err != nil {
 			return err
 		}
-		if frozen < 0 || offset >= conversationlog.MaxLogicalSeq-frozen {
-			return conversationlog.ErrSequenceOverflow
+		if frozen < 0 || offset >= logread.MaxLogicalSeq-frozen {
+			return logread.ErrSequenceOverflow
 		}
 		_, err := tx.Exec(ctx, `UPDATE conversation_segments SET frozen_end=$2 WHERE id=$1`, source, frozen)
 		if err != nil {
@@ -586,8 +587,8 @@ func (d *DB) activateConversationSegment(ctx context.Context, machine, session, 
 			if err := tx.QueryRow(ctx, `SELECT seq_offset,frozen_end FROM conversation_segments WHERE id=$1 AND state='active'`, source).Scan(&offset, &preparedEnd); err != nil {
 				return err
 			}
-			if *frozen < preparedEnd || offset >= conversationlog.MaxLogicalSeq-*frozen {
-				return conversationlog.ErrSequenceOverflow
+			if *frozen < preparedEnd || offset >= logread.MaxLogicalSeq-*frozen {
+				return logread.ErrSequenceOverflow
 			}
 			if _, err := tx.Exec(ctx, `UPDATE conversation_segments SET frozen_end=$2 WHERE id=$1`, source, *frozen); err != nil {
 				return err
@@ -1094,6 +1095,19 @@ func (d *DB) ResolveClaimedConversationDelivery(ctx context.Context, machine, se
 		if err := lockConversationDelivery(ctx, tx, machine, session, epoch, input); err != nil {
 			return err
 		}
+		if outcome == ConversationDeliveryStartupRefused {
+			if input.Epoch != epoch || input.DispatchEpoch != epoch {
+				return ErrConversationEpoch
+			}
+			// Keep the failed input out of the queue while preserving its payload for the owner's retry or delete.
+			if _, err := tx.Exec(ctx, `UPDATE conversation_inputs SET state='expired',expired_at=now(),blocked_reason=$4,last_reconciled_at=now(),delivery_version=delivery_version+1 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`, machine, session, input.ClientMsgID, outcome); err != nil {
+				return err
+			}
+			if operation != "" {
+				return resolveConversationDeliverySwitchTx(ctx, tx, machine, session, input.ClientMsgID, epoch, operation, "rejected")
+			}
+			return nil
+		}
 		return resolveConversationDeliveryTx(ctx, tx, machine, session, input.ClientMsgID, epoch, operation, outcome)
 	})
 }
@@ -1124,14 +1138,7 @@ func resolveConversationDeliveryTx(ctx context.Context, tx pgx.Tx, machine, sess
 		}
 	}
 	if operation != "" && outcome != "in_doubt" {
-		var owns bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_switches w JOIN conversation_inputs i ON i.logical_machine=w.logical_machine AND i.logical_session=w.logical_session AND i.dispatch_segment=w.target_segment AND i.dispatch_epoch=w.expected_epoch+1 WHERE w.logical_machine=$1 AND w.logical_session=$2 AND w.operation_id=$3 AND i.client_msg_id=$4 AND i.dispatch_epoch=$5)`, machine, session, operation, id, epoch).Scan(&owns); err != nil {
-			return err
-		}
-		if !owns {
-			return ErrConversationEpoch
-		}
-		if err := resolveConversationSwitchTx(ctx, tx, machine, session, operation, outcome, ""); err != nil {
+		if err := resolveConversationDeliverySwitchTx(ctx, tx, machine, session, id, epoch, operation, outcome); err != nil {
 			return err
 		}
 	}
@@ -1145,6 +1152,18 @@ func resolveConversationDeliveryTx(ctx context.Context, tx pgx.Tx, machine, sess
 	// that payload; only terminal states may discard content/provenance.
 	_, err = tx.Exec(ctx, `UPDATE conversation_inputs SET payload='{}'::bytea WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3 AND state IN ('accepted','rejected')`, machine, session, id)
 	return err
+}
+
+// Resolve the switch only if it owns this input's dispatch, in the same transaction as the input's outcome.
+func resolveConversationDeliverySwitchTx(ctx context.Context, tx pgx.Tx, machine, session, id string, epoch int64, operation, outcome string) error {
+	var owns bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_switches w JOIN conversation_inputs i ON i.logical_machine=w.logical_machine AND i.logical_session=w.logical_session AND i.dispatch_segment=w.target_segment AND i.dispatch_epoch=w.expected_epoch+1 WHERE w.logical_machine=$1 AND w.logical_session=$2 AND w.operation_id=$3 AND i.client_msg_id=$4 AND i.dispatch_epoch=$5)`, machine, session, operation, id, epoch).Scan(&owns); err != nil {
+		return err
+	}
+	if !owns {
+		return ErrConversationEpoch
+	}
+	return resolveConversationSwitchTx(ctx, tx, machine, session, operation, outcome, "")
 }
 
 func (d *DB) ResolveConversationInput(ctx context.Context, machine, session, id, state string) error {

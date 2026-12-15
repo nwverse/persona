@@ -393,7 +393,7 @@ class RepositoryTests(unittest.TestCase):
 
     def test_committed_kotlin_matches_the_generator(self):
         self.assertEqual(self.KOTLIN.read_text(), gen.render_kotlin(self.catalog, "persona.core.designsystem"),
-                         f"Tokens.kt is stale: run python3 scripts/assets/gen_tokens.py --kotlin {self.KOTLIN.relative_to(gen.ROOT)}")
+                         f"Tokens.kt is stale: run python3 scripts/assets/gen_tokens.py --kotlin {self.KOTLIN.relative_to(gen.ROOT).as_posix()}")
 
     def test_repository_tokens_pass_the_check(self):
         output = io.StringIO()
@@ -510,6 +510,8 @@ class RepositoryTests(unittest.TestCase):
         for name in ("state", "layout", "expand"):
             kind, duration = re.search(rf'static let {name} = Animation\.(snappy|smooth)\(duration: ([0-9.]+)\)', motion).groups()
             expected[name] = {"duration": round(float(duration) * 1000), "bounce": bounce[kind]}
+        press_down = seconds(r'static let pressDown = Animation\.easeOut\(duration: ([0-9.]+)\)')[0]
+        expected["pressDown"] = {"duration": round(press_down * 1000), "curve": "easeOut"}
         for name, curve in (("reveal", "easeOut"), ("conceal", "easeIn")):
             self.assertIn(f"static let {name} = Animation.{curve}(duration: {name}Time)", motion)
             expected[name] = {"duration": round(seconds(rf'static let {name}Time = ([0-9.]+)\n')[0] * 1000), "curve": curve}

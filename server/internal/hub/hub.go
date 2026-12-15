@@ -66,7 +66,7 @@ type Hub struct {
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
 	assistantProc assistantGate
-	healthMon     healthMonitor // readiness & four-threshold self-heal circuit (#18578 PR-3)
+	healthMon     healthMonitor // readiness & four-threshold self-heal circuit (#18578)
 	// deviceFinishes: device sessions that ended while a snapshot paused
 	// writes, written on resume (devicesessions.go).
 	deviceFinishesMu      sync.Mutex
@@ -395,6 +395,12 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		}
 	}()
 	h.store = database
+	if err := h.validateDevicesOwner(ctx); err != nil {
+		return err
+	}
+	if err := h.validateFixedManager(ctx, "ui_placements_owner", h.cfg.UIPlacementsOwner); err != nil {
+		return err
+	}
 	h.startHelloWriters()
 	go func() {
 		select {
@@ -468,7 +474,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.loadAssistantProfile(ctx) // the user's zone and the main conversation before the assistant reports (assistant_profile.go)
 	h.loadExtReport(ctx)        // what the apps saw of the extensions, until the manager reports (extensions_link.go)
 	go h.personaTiersLoop(ctx)
-	if controlled == nil {
+	if controlled == nil && h.slot == nil {
 		h.upd.start(ctx)
 	}
 	go h.adminStartup(ctx) // the admin UI's first-run setup code, while it has no password (admin_setupcode.go)
@@ -497,7 +503,7 @@ func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase
 	}
 	// Every stop, planned or not: the next process may be a build from before hub_push_sent (push_grading.go mirrorSent).
 	push := h.shutdown.step(h, "delivered pushes for an older build", func(ctx context.Context) error {
-		if h.upd != nil && h.upd.cutoverShutdown.Load() != nil {
+		if h.quiesce.switching.Load() {
 			ctx = withQuiesceHeld(ctx)
 		}
 		return h.push.mirrorSent(ctx)

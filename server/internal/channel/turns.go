@@ -62,6 +62,9 @@ type Run struct {
 	// external wait) and later untagged continuation or wake inputs in the conversation belong to it rather than
 	// starting a separate request.
 	FollowContinuations bool `json:"follow_continuations,omitempty"`
+	// ToneCard is the tone card the message it answers carried (a public mention's), which its answer is written with
+	// and the sent-as-user ledger names (#28985); none for no card. A fold keeps the later message's.
+	ToneCard proto.ToneCardRef `json:"tone_card,omitzero"`
 }
 
 // WaitFrom is when the turn being waited on was asked for: the message, the latest hold, or the ask for an answer.
@@ -208,7 +211,10 @@ const (
 	QueuedMost = 10 * time.Minute // the message is not in the conversation yet: it waits behind another turn
 	// AnswerSettle is how long a turn read as over without words at its end is read again before it counts as one
 	// without an answer: the node says a turn is over a moment before its last words are in the transcript.
-	AnswerSettle  = 10 * time.Second
+	AnswerSettle = 10 * time.Second
+	// InFlightMost bounds how long a run waits out a turn whose transcript ends in a tool call while the conversation
+	// says it is not working: new items keep it waiting, and silence past this lets the usual settle rule run.
+	InFlightMost  = 3 * time.Minute
 	MissingAfter  = 3 * time.Minute // the conversation is not listed (closed, deleted)
 	OfflineGrace  = time.Minute
 	HeldIdleMost  = 10 * time.Minute // a held run's background work ended without a word
@@ -287,7 +293,7 @@ type Look struct {
 	Now time.Time
 	// Exists: the conversation is listed; Online: its machine is connected.
 	Exists, Online bool
-	Working        bool      // working, or starting
+	Working        bool      // working, starting, or running standalone compaction
 	Waiting        bool      // blocked on the owner, or a card waits for an answer
 	Offline        bool      // the conversation's own status is offline
 	Background     int       // background work still running (commands, Monitors, subagents)
@@ -377,6 +383,11 @@ type Reading struct {
 	// Completed: the last answered turn's items end in the assistant's words and carry a closing turn_duration
 	// marker belonging to that turn, proving it finished cleanly before a subsequent restart or offline blip.
 	Completed bool
+	// InFlight: the turn's items end in a tool call or its result, with no turn_duration after them — the turn is
+	// still running, whatever the conversation's status says (#31323).
+	InFlight bool
+	// LastItemAt is the newest timestamp the turn's items carry (zero when the transcript has none).
+	LastItemAt time.Time
 	// Unrelated: an ordinary user turn followed a held run, rather than the background wake it was waiting for.
 	Unrelated bool
 }
@@ -406,6 +417,9 @@ func (r *Run) Decide(rd Reading, l Look) *Result {
 	held := l.Background > 0
 	if r.Held && rd.Unrelated {
 		return &Result{Quiet: true, End: EndUnrelated, Last: rd.Last, History: rd.History, Rescanned: rd.Rescanned}
+	}
+	if rd.InFlight && rd.Stopped == "" && !l.Failed && !l.Offline && !rd.LastItemAt.IsZero() && l.Now.Sub(rd.LastItemAt) < InFlightMost {
+		return nil // still running: answering now would send the passing line written before its tool call (#31323)
 	}
 	if strings.TrimSpace(rd.Answer) == "" {
 		switch {
@@ -579,9 +593,15 @@ func StopReason(text string) string {
 	return text
 }
 
+// Working reports whether the conversation is starting, turning, or running standalone compaction. A done/idle
+// status during compaction is not the end of the wait: the substantive answer can follow the compaction.
+func Working(s proto.Session) bool {
+	return s.Status != proto.StatusOffline && (s.Status == proto.StatusWorking || s.Starting || s.Compaction.Running())
+}
+
 // Background is how much background work a conversation still runs (commands, Monitors, subagents).
 func Background(s proto.Session) int {
-	n := len(s.Background)
+	n := s.BlockingBackgroundCount()
 	for _, a := range s.Subagents {
 		if a.Running {
 			n++

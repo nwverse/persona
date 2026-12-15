@@ -1,3 +1,4 @@
+import { catalogModelName, explicitEffort } from '../core/ModelDisplay';
 import { ClientModel } from '../models/ClientModel';
 import { SessionComposerModes, validComposerModelID } from '../models/SessionComposerModes';
 import { SessionLauncher, Wire } from '../models/Wire';
@@ -8,11 +9,14 @@ import { Haptics } from '../platform/Haptics';
 import { SpeedOption } from '../core/ModelSpeed';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { AssistantModelSheet } from './AssistantModelSheet';
+import { ComposerModelLabel } from './ComposerModelLabel';
 
 @ComponentV2
 export struct SessionComposerModeChip {
   @Require @Param model: ClientModel;
   @Param active: boolean = false;
+  @Param showButton: boolean = true;
+  @Param compact: boolean = false;
   @Param openMenuRequest: number = 0;
   @Event onMenu: (open: boolean) => void = () => {};
   @Local modes: SessionComposerModes = new SessionComposerModes();
@@ -72,13 +76,25 @@ export struct SessionComposerModeChip {
     return ['auto', 'low', 'medium', 'high', 'xhigh', 'max'].includes(key) ? tr(key) : key;
   }
 
+  private ultracodeLine(): string {
+    const sw = this.modes.ultracodeSwitch(this.model);
+    if (!sw.lineKey) return sw.note;
+    return sw.pending && sw.note ? tr(sw.lineKey) + ' · ' + sw.note : tr(sw.lineKey);
+  }
+
+  private modelLabel(): string {
+    return this.modes.modelName(this.model) ||
+      (this.modes.usesAssistantPicker(this.model) || this.modes.usesLauncherDefault(this.model) ? tr('rm_default_row') : '');
+  }
+
   private description(): string {
     const pendingSw = this.modes.pendingSwitch(this.model);
     if (pendingSw) {
       return tr('engine_switch_agent_pending_note').replace('{target}', pendingSw.launcher);
     }
     return [
-      this.modes.modelName(this.model),
+      this.compact ? tr('model') : '',
+      this.modelLabel(),
       this.level(this.modes.currentEffort(this.model)),
       this.modes.pendingEffort(this.model) ? tr('pending') + ' ' + this.level(this.modes.pendingEffort(this.model)) : ''
     ].filter((v: string) => !!v).join(' ');
@@ -101,7 +117,13 @@ export struct SessionComposerModeChip {
   private change(field: string, value: string): void {
     const key = this.owner;
     if (!key || key !== this.stamp()) return;
+    const lost = field === 'model' ? this.modes.unsupportedEffort(this.model, value) : '';
     void this.modes.change(this.model, field, value, () => this.eligible() && key === this.stamp()).then((saved: boolean) => {
+      if (saved && lost && key === this.stamp()) {
+        const name = value === 'default' ? tr('rm_default_row') : catalogModelName(value, '');
+        this.getUIContext().getPromptAction().showToast({ message: tr('rm_effort_not_kept')
+          .replace('{model}', () => name).replace('{effort}', () => this.level(lost)) });
+      }
       if (saved && key === this.stamp() && field === 'custom_model') {
         this.custom = false;
         this.typed = '';
@@ -175,7 +197,8 @@ export struct SessionComposerModeChip {
         .id('chat.mode.other').onClick(() => { if (this.owner === this.stamp()) { this.typed = ''; this.custom = true; this.onMenu(true); } })
       if (this.modes.catalog.length) MenuItemGroup({ header: tr('model') }) {
         ForEach(this.modes.catalog, (m: Record<string, Object>) => {
-          MenuItem({ content: Wire.text(m, 'name') || Wire.text(m, 'id') }).selectIcon(true).selected(this.modes.chosenModel(this.model) === Wire.text(m, 'id'))
+          MenuItem({ content: Wire.text(m, 'id') === 'default' ? tr('rm_default_row') :
+            catalogModelName(Wire.text(m, 'id'), Wire.text(m, 'name')), labelInfo: Wire.text(m, 'id') === 'default' ? '' : Wire.text(m, 'id') }).selectIcon(true).selected(this.modes.chosenModel(this.model) === Wire.text(m, 'id'))
             .enabled(!this.modes.saving && this.modes.acceptsModel(this.model)).id('chat.mode.model.' + Wire.text(m, 'id')).onClick(() => this.change('model', Wire.text(m, 'id')))
         }, (m: Record<string, Object>) => Wire.text(m, 'id'))
       }
@@ -183,7 +206,7 @@ export struct SessionComposerModeChip {
       if (this.modes.error) MenuItem({ content: tr(this.modes.error) }).enabled(false)
       if (this.modes.efforts(this.model).length) MenuItemGroup({ header: tr('effort') }) {
         ForEach(this.modes.efforts(this.model), (e: string) => {
-          MenuItem({ content: this.level(e) }).selectIcon(true).selected(this.modes.currentEffort(this.model) === e)
+          MenuItem({ content: explicitEffort(e) ? this.level(e) : tr('rm_effort_default') }).selectIcon(true).selected(this.modes.currentEffort(this.model) === explicitEffort(e))
             .enabled(!this.modes.saving).id('chat.mode.effort.' + e).onClick(() => this.change('effort', e))
         }, (e: string) => e)
       }
@@ -221,6 +244,12 @@ export struct SessionComposerModeChip {
         }
       }
       if (this.modes.modeValues(this.model).length) MenuItem({ content: tr('permission_mode'), builder: this.permissions }).id('chat.mode.permissions')
+      if (this.modes.ultracodeOffered(this.model)) MenuItemGroup({ header: 'ultracode' }) {
+        MenuItem({ content: 'ultracode' }).selectIcon(true).selected(this.modes.ultracodeSwitch(this.model).on)
+          .enabled(!this.modes.saving).id('chat.mode.ultracode')
+          .onClick(() => this.change('ultracode', this.modes.ultracodeSwitch(this.model).on ? 'off' : 'on'))
+        MenuItem({ content: this.ultracodeLine() }).enabled(false).id('chat.mode.ultracode.line')
+      }
     }
   }
 
@@ -257,7 +286,7 @@ export struct SessionComposerModeChip {
 
   build() {
     Row() {
-      if (this.eligible()) Button({ type: ButtonType.Normal }) {
+      if (this.eligible() && this.showButton) Button({ type: ButtonType.Normal }) {
         Row({ space: 4 }) {
           if (this.modes.pendingSwitch(this.model)) {
             SymbolGlyph($r('sys.symbol.clock')).fontSize('12vp').fontColor([Colors.link])
@@ -271,30 +300,16 @@ export struct SessionComposerModeChip {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .flexShrink(1)
           } else {
-            if (this.modes.modelName(this.model) || this.modes.usesAssistantPicker(this.model)) {
-              Text(this.modes.modelName(this.model) || tr('model'))
-                .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Colors.ink)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .flexShrink(1)
-            }
-            if (this.modes.currentEffort(this.model)) {
-              Text(this.level(this.modes.currentEffort(this.model)))
-                .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('label'))
-                .maxFontScale(Tokens.typeMaxScale('label'))
-                .fontColor(Colors.secondary)
-                .maxLines(1)
-            }
+            ComposerModelLabel({ compact: this.compact, name: this.modelLabel(), effort: this.level(this.modes.currentEffort(this.model)) })
+              .flexShrink(1)
             if (this.modes.pendingEffort(this.model)) SymbolGlyph($r('sys.symbol.clock')).fontSize('12vp').fontColor([Colors.secondary])
           }
         }.constraintSize({ maxWidth: '100%' }).justifyContent(FlexAlign.End)
-      }.constraintSize({ minHeight: 44, maxWidth: '100%' }).padding({ left: 3, right: 3 }).backgroundColor(Color.Transparent)
+      }.constraintSize({ minHeight: 44, minWidth: this.compact ? Tokens.touch : undefined, maxWidth: '100%' })
+        .padding({ left: 3, right: 3 }).backgroundColor(Color.Transparent)
         .accessibilityText(this.description()).id('chat.composer.mode').onClick(() => this.begin())
+        .bindMenu(this.opened, this.menu, { placement: Placement.TopRight, onDisappear: () => this.close() })
+      else if (this.eligible()) Column().width(Tokens.divider).height(Tokens.divider)
         .bindMenu(this.opened, this.menu, { placement: Placement.TopRight, onDisappear: () => this.close() })
 
       Column().width(0).height(0).bindSheet($$this.custom, this.customModel(), {

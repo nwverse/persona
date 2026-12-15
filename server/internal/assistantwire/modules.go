@@ -34,4 +34,8 @@ type ModuleSwitchView struct {
 	OptIn           []string `json:"opt_in"`
 	Loaded          []string `json:"loaded"`
 	RestartRequired bool     `json:"restart_required"`
+	HotReload       []string `json:"hot_reload,omitempty"` // compiled modules that can apply their saved choice live
+	// Unavailable lists installations with no trustworthy switch value. They
+	// are absent from the choice, runtime and live switch lists above.
+	Unavailable map[CapabilityModuleID]CapabilityReasonCode `json:"unavailable,omitempty"`
 }

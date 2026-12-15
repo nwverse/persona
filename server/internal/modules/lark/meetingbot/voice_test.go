@@ -7,16 +7,19 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
+	"github.com/nwverse/persona/server/internal/modules/lark/feishubot"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -198,6 +201,8 @@ func TestMeetingBotFullDuplexParticipantSpeakSilenceAndBargeIn(t *testing.T) {
 
 		readyRaw, _ := json.Marshal(map[string]any{
 			"type":        "ready",
+			"protocol":    2,
+			"features":    []string{"meeting", "meeting_duplex"},
 			"input_rate":  24000,
 			"output_rate": 24000,
 		})
@@ -448,7 +453,7 @@ func TestMeetingBotListenerModeAndMidMeetingAttendanceSwitch(t *testing.T) {
 		if err != nil {
 			return
 		}
-		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"ready","input_rate":16000,"output_rate":24000}`))
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"ready","protocol":2,"features":["meeting","meeting_duplex"],"input_rate":16000,"output_rate":24000}`))
 		select {
 		case voiceReady <- struct{}{}:
 		default:
@@ -723,7 +728,7 @@ func (c *scriptedVoiceConn) Read(ctx context.Context) (bool, []byte, error) {
 		case c.readyReturned <- struct{}{}:
 		default:
 		}
-		return false, []byte(`{"type":"ready","input_rate":16000,"output_rate":24000}`), nil
+		return false, []byte(`{"type":"ready","protocol":2,"features":["meeting","meeting_duplex"],"input_rate":16000,"output_rate":24000}`), nil
 	}
 	select {
 	case f := <-c.readCh:
@@ -1151,7 +1156,7 @@ func TestMeetingBotCardSetAttendanceAndWebSync(t *testing.T) {
 		if err != nil {
 			return
 		}
-		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"ready","input_rate":16000,"output_rate":24000}`))
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"ready","protocol":2,"features":["meeting","meeting_duplex"],"input_rate":16000,"output_rate":24000}`))
 		select {
 		case voiceReady <- struct{}{}:
 		default:
@@ -1271,4 +1276,581 @@ func TestMeetingBotCardSetAttendanceAndWebSync(t *testing.T) {
 
 	cancel()
 	svc.Wait(t.Context())
+}
+
+type stubIdleAudioConn struct {
+	mu           sync.Mutex
+	frames       []extwire.MeetingAudioFrame
+	writeEntered chan struct{}
+	writeOnce    sync.Once
+}
+
+func (c *stubIdleAudioConn) Read(ctx context.Context) (bool, []byte, error) {
+	<-ctx.Done()
+	return false, nil, ctx.Err()
+}
+
+func (c *stubIdleAudioConn) WriteText(_ context.Context, data []byte) error {
+	var f extwire.MeetingAudioFrame
+	if json.Unmarshal(data, &f) == nil {
+		c.mu.Lock()
+		c.frames = append(c.frames, f)
+		c.mu.Unlock()
+	}
+	return nil
+}
+
+func (c *stubIdleAudioConn) WriteBinary(_ context.Context, _ []byte) error {
+	c.writeOnce.Do(func() {
+		if c.writeEntered != nil {
+			close(c.writeEntered)
+		}
+	})
+	return nil
+}
+
+func (c *stubIdleAudioConn) Close() error { return nil }
+
+func (c *stubIdleAudioConn) speakEndCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, f := range c.frames {
+		if f.Type == extwire.MAFSpeakEnd {
+			n++
+		}
+	}
+	return n
+}
+
+type stubIdleVoiceConn struct {
+	reads        int
+	read3Entered chan struct{}
+	releaseRead3 chan struct{}
+	read3Once    sync.Once
+	closeEntered chan struct{}
+	releaseClose chan struct{}
+	closeOnce    sync.Once
+}
+
+func (c *stubIdleVoiceConn) Read(ctx context.Context) (bool, []byte, error) {
+	c.reads++
+	switch c.reads {
+	case 1:
+		return false, []byte(`{"type":"ready","protocol":2,"features":["meeting","meeting_duplex"],"input_rate":24000,"output_rate":24000}`), nil
+	case 2:
+		return true, make([]byte, 480), nil
+	default:
+		c.read3Once.Do(func() {
+			if c.read3Entered != nil {
+				close(c.read3Entered)
+			}
+		})
+		if c.releaseRead3 != nil {
+			<-c.releaseRead3
+			return false, nil, ctx.Err()
+		}
+		<-ctx.Done()
+		return false, nil, ctx.Err()
+	}
+}
+
+func (c *stubIdleVoiceConn) WriteText(_ context.Context, _ []byte) error   { return nil }
+func (c *stubIdleVoiceConn) WriteBinary(_ context.Context, _ []byte) error { return nil }
+
+func (c *stubIdleVoiceConn) Close() error {
+	c.closeOnce.Do(func() {
+		if c.closeEntered != nil {
+			close(c.closeEntered)
+		}
+	})
+	if c.releaseClose != nil {
+		<-c.releaseClose
+	}
+	return nil
+}
+
+func TestRunVoiceAttemptIdleTimerDoesNotSpeakEndAfterCancel(t *testing.T) {
+	room := recordingwire.RoomView{
+		State:     recordingwire.RoomReady,
+		MachineID: "m1",
+		SessionID: "room-sess-idle",
+	}
+
+	t.Run("during_close_teardown", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			audioConn := &stubIdleAudioConn{
+				writeEntered: make(chan struct{}),
+			}
+			voiceConn := &stubIdleVoiceConn{
+				closeEntered: make(chan struct{}),
+				releaseClose: make(chan struct{}),
+			}
+			svc := NewService(&fakeHost{
+				t: t,
+				dialVoice: func(context.Context) (meetingVoiceConn, error) {
+					return voiceConn, nil
+				},
+			})
+			sess := &session{
+				svc:         svc,
+				recordingID: "rec-idle-close",
+				attendance:  recordingwire.AttendanceParticipant,
+			}
+			var writeMu sync.Mutex
+			sess.setAudioUplink(newAudioUplink(audioConn, &writeMu, nil, extwire.MeetingAudioFrame{
+				Protocol:         extwire.MeetingAudioProtocolV2,
+				UplinkSampleRate: 24000,
+			}))
+
+			vctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- sess.runVoiceAttempt(vctx, room)
+			}()
+
+			<-audioConn.writeEntered
+			synctest.Wait()
+
+			// Cancel voice attempt as stopVoiceSession/reconcileVoice does after clearing uplink.
+			cancel()
+			<-voiceConn.closeEntered
+
+			// Advance virtual time past voiceIdleEndAudioDelay while conn.Close is still unwinding.
+			<-time.After(voiceIdleEndAudioDelay + 100*time.Millisecond)
+			synctest.Wait()
+
+			close(voiceConn.releaseClose)
+			if err := <-done; err != nil {
+				t.Fatalf("runVoiceAttempt returned %v, want nil on cancel", err)
+			}
+			synctest.Wait()
+
+			if n := audioConn.speakEndCount(); n != 0 {
+				t.Fatalf("idleTimer emitted %d SpeakEnd frame(s) after context cancel during teardown, want 0", n)
+			}
+		})
+	})
+
+	t.Run("after_cancel_before_defer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			audioConn := &stubIdleAudioConn{
+				writeEntered: make(chan struct{}),
+			}
+			voiceConn := &stubIdleVoiceConn{
+				read3Entered: make(chan struct{}),
+				releaseRead3: make(chan struct{}),
+			}
+			svc := NewService(&fakeHost{
+				t: t,
+				dialVoice: func(context.Context) (meetingVoiceConn, error) {
+					return voiceConn, nil
+				},
+			})
+			sess := &session{
+				svc:         svc,
+				recordingID: "rec-idle-cancel",
+				attendance:  recordingwire.AttendanceParticipant,
+			}
+			var writeMu sync.Mutex
+			sess.setAudioUplink(newAudioUplink(audioConn, &writeMu, nil, extwire.MeetingAudioFrame{
+				Protocol:         extwire.MeetingAudioProtocolV2,
+				UplinkSampleRate: 24000,
+			}))
+
+			vctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- sess.runVoiceAttempt(vctx, room)
+			}()
+
+			<-voiceConn.read3Entered
+			synctest.Wait()
+
+			// Cancel voice attempt before Read unwinds into defer while idleTimer is armed.
+			cancel()
+			<-time.After(voiceIdleEndAudioDelay + 100*time.Millisecond)
+			synctest.Wait()
+
+			close(voiceConn.releaseRead3)
+			if err := <-done; err != nil {
+				t.Fatalf("runVoiceAttempt returned %v, want nil on cancel", err)
+			}
+			synctest.Wait()
+
+			if n := audioConn.speakEndCount(); n != 0 {
+				t.Fatalf("idleTimer emitted %d SpeakEnd frame(s) after context cancel before defer, want 0", n)
+			}
+		})
+	})
+}
+
+// Switching from listener to participant after wall-clock time has elapsed but before the first
+// downlink audio frame arrives must record the role transition at 0 on the audio timeline rather
+// than jumping forward onto wall-clock seconds (which would place early speech before the role flip).
+func TestRoleSwitchBeforeFirstAudioStaysAtZeroOnAudioTimeline(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	svc := NewService(&fakeHost{t: t})
+	svc.now = func() time.Time { return now }
+
+	feed := newFakeCaptureFeed(recordingwire.CaptureCallbacks{})
+	sess := &session{
+		svc:         svc,
+		recordingID: "rec-role-before-audio",
+		attendance:  recordingwire.AttendanceListener,
+		startedAt:   now,
+		feed:        feed,
+	}
+
+	// Advance wall clock 15 seconds while no audio frame has arrived yet.
+	now = now.Add(15 * time.Second)
+	if got := sess.audioPositionSec(); got != 0 {
+		t.Fatalf("audioPositionSec before first audio = %v, want 0", got)
+	}
+
+	// Owner flips role to participant before the first audio frame arrives.
+	sess.setAttendance(recordingwire.AttendanceParticipant)
+	feed.mu.Lock()
+	roles := append([]fakeRoleEvent(nil), feed.roles...)
+	feed.mu.Unlock()
+	if len(roles) != 1 || roles[0].at != 0 || roles[0].attendance != recordingwire.AttendanceParticipant {
+		t.Fatalf("feed.roles = %+v, want [{at:0 attendance:participant}]", roles)
+	}
+
+	// First audio arrives (11.7 s of 16 kHz PCM16 mono): audio timeline advances monotonically from 0.
+	sess.advanceAudioSamples(int(11.7 * audioSampleRateHz * 2))
+	if got := sess.audioPositionSec(); got < 11.69 || got > 11.71 {
+		t.Fatalf("audioPositionSec after 11.7s audio = %v, want ~11.7", got)
+	}
+
+	// On resume before first audio, OnReady seeds audioPositionSec from ready.From.
+	resumed := &session{
+		svc:         svc,
+		recordingID: "rec-role-resume",
+		attendance:  recordingwire.AttendanceListener,
+		startedAt:   now.Add(-60 * time.Second),
+		feed:        newFakeCaptureFeed(recordingwire.CaptureCallbacks{}),
+	}
+	resumed.seedAudioPosition(42.5)
+	if got := resumed.audioPositionSec(); got != 42.5 {
+		t.Fatalf("resumed audioPositionSec = %v, want 42.5", got)
+	}
+	// Once real audio arrives, subsequent seed calls are ignored.
+	resumed.advanceAudioSamples(16000 * 2) // +1.0 s -> 43.5 s
+	resumed.seedAudioPosition(10.0)
+	if got := resumed.audioPositionSec(); got != 43.5 {
+		t.Fatalf("audioPositionSec after audio + stale seed = %v, want 43.5", got)
+	}
+}
+
+func TestMeetingBotVoiceWakeNamesAndLiveContextUpdates(t *testing.T) {
+	feishu := newFakeFeishuServer(t)
+	feishu.botName = "Meeting Helper"
+	feishu.realtimeEndpoint = "wss://realtime.example.com/ws"
+
+	var (
+		voiceMu      sync.Mutex
+		gotStart     voiceStartFrame
+		gotContexts  []voiceMeetingContextFrame
+		voiceStarted = make(chan struct{}, 1)
+	)
+	voiceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := r.Context()
+
+		_, raw, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		var sf voiceStartFrame
+		_ = json.Unmarshal(raw, &sf)
+		voiceMu.Lock()
+		gotStart = sf
+		voiceMu.Unlock()
+
+		readyRaw, _ := json.Marshal(voiceServerFrame{
+			Type:       "ready",
+			Protocol:   2,
+			Features:   []string{"meeting", "meeting_duplex", "reply"},
+			InputRate:  16000,
+			OutputRate: 24000,
+		})
+		_ = c.Write(ctx, websocket.MessageText, readyRaw)
+		select {
+		case voiceStarted <- struct{}{}:
+		default:
+		}
+
+		for {
+			typ, msg, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			if typ == websocket.MessageBinary {
+				continue
+			}
+			var cf voiceMeetingContextFrame
+			if json.Unmarshal(msg, &cf) == nil && cf.Type == "meeting_context" {
+				voiceMu.Lock()
+				gotContexts = append(gotContexts, cf)
+				voiceMu.Unlock()
+			}
+		}
+	}))
+	t.Cleanup(voiceSrv.Close)
+
+	capPort := newFakeCapturePort(true)
+	svc := NewService(&fakeHost{
+		t: t,
+		dialVoice: func(ctx context.Context) (meetingVoiceConn, error) {
+			wsURL := "ws" + strings.TrimPrefix(voiceSrv.URL, "http")
+			c, _, err := websocket.Dial(ctx, wsURL, nil)
+			if err != nil {
+				return nil, err
+			}
+			return &testVoiceWSConn{conn: c}, nil
+		},
+	})
+	client := feishu.client()
+	sess := newSession(svc, client, capPort, "123456789", "mtg_ctx", "Weekly Sync")
+	sess.recordingID = "rec-ctx-1"
+	sess.attendance = recordingwire.AttendanceParticipant
+	sess.startedAt = time.Now().UTC()
+
+	vctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.runVoiceAttempt(vctx, recordingwire.RoomView{
+			State:     recordingwire.RoomReady,
+			MachineID: "server",
+			SessionID: "room-1",
+		})
+	}()
+
+	select {
+	case <-voiceStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for voice start")
+	}
+
+	voiceMu.Lock()
+	wake := slices.Clone(gotStart.WakeNames)
+	voiceMu.Unlock()
+	wantWake := []string{"Meeting Helper"}
+	if !slices.Equal(wake, wantWake) {
+		t.Fatalf("start.wake_names = %v, want %v", wake, wantWake)
+	}
+
+	// Share a document mid-meeting and verify a live meeting_context frame reaches the voice session.
+	sess.persistShareMaterial(vctx, "rec-ctx-1", larkmeetingwire.ShareItem{
+		ShareID:  "sh-1",
+		Action:   larkmeetingwire.ShareStarted,
+		Title:    "Release Checklist",
+		SharedBy: "Sam",
+		URL:      "https://example.com/docx/abc",
+	}, time.Now().UTC())
+
+	waitUntil(t, "active shared doc pushed to voice session", func() bool {
+		voiceMu.Lock()
+		defer voiceMu.Unlock()
+		return len(gotContexts) >= 1
+	})
+	voiceMu.Lock()
+	first := gotContexts[0]
+	voiceMu.Unlock()
+	if len(first.Artifacts) != 1 || first.Artifacts[0].Title != "Release Checklist" || !first.Artifacts[0].Active || first.Artifacts[0].Sharer != "Sam" {
+		t.Fatalf("first meeting_context = %+v", first)
+	}
+
+	// Ending the share pushes an update marking Active = false.
+	sess.persistShareMaterial(vctx, "rec-ctx-1", larkmeetingwire.ShareItem{
+		ShareID:  "sh-1",
+		Action:   larkmeetingwire.ShareEnded,
+		Title:    "Release Checklist",
+		SharedBy: "Sam",
+		URL:      "https://example.com/docx/abc",
+	}, time.Now().UTC())
+
+	waitUntil(t, "ended share pushed to voice session", func() bool {
+		voiceMu.Lock()
+		defer voiceMu.Unlock()
+		return len(gotContexts) >= 2
+	})
+	voiceMu.Lock()
+	second := gotContexts[len(gotContexts)-1]
+	voiceMu.Unlock()
+	if len(second.Artifacts) != 1 || second.Artifacts[0].Active {
+		t.Fatalf("ended meeting_context = %+v, want Active=false", second)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("runVoiceAttempt returned %v, want nil", err)
+	}
+}
+
+func TestResolveBotDisplayNameShortTimeoutAndNegativeCache(t *testing.T) {
+	prevTimeout, prevTTL := botDisplayNameTimeout, botDisplayNameNegTTL
+	botDisplayNameTimeout = 40 * time.Millisecond
+	botDisplayNameNegTTL = 5 * time.Minute
+	t.Cleanup(func() {
+		botDisplayNameTimeout = prevTimeout
+		botDisplayNameNegTTL = prevTTL
+	})
+
+	var hits atomic.Int32
+	var slow atomic.Bool
+	slow.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+		case "/open-apis/bot/v3/info":
+			hits.Add(1)
+			if slow.Load() {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "bot": map[string]any{"open_id": "ou_bot", "app_name": "Desk Bot"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	svc := NewService(&fakeHost{t: t})
+	svc.SetClock(func() time.Time { return now })
+	client := feishubot.New("cli_test", "secret", srv.URL)
+
+	start := time.Now()
+	if got := svc.resolveBotDisplayName(context.Background(), client); got != "" {
+		t.Fatalf("slow BotInfo returned %q, want empty", got)
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("slow BotInfo took %v, expected bounded short timeout", elapsed)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits after first timeout = %d, want 1", hits.Load())
+	}
+
+	// Second call within negative TTL returns immediately without hitting BotInfo again.
+	slow.Store(false)
+	if got := svc.resolveBotDisplayName(context.Background(), client); got != "" {
+		t.Fatalf("cached negative lookup returned %q, want empty", got)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits during negative cache = %d, want 1", hits.Load())
+	}
+
+	// After negative TTL expires, BotInfo succeeds and caches the display name.
+	now = now.Add(6 * time.Minute)
+	if got := svc.resolveBotDisplayName(context.Background(), client); got != "Desk Bot" {
+		t.Fatalf("after negative TTL = %q, want Desk Bot", got)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("hits after expiry = %d, want 2", hits.Load())
+	}
+	if got := svc.resolveBotDisplayName(context.Background(), client); got != "Desk Bot" || hits.Load() != 2 {
+		t.Fatalf("cached positive lookup = %q (hits=%d), want Desk Bot (hits=2)", got, hits.Load())
+	}
+}
+
+type filteringCapturePort struct {
+	*fakeCapturePort
+	upsertFn func(context.Context, string, recordingwire.ArtifactUpsert) (recordingwire.Artifact, bool, error)
+}
+
+func (p *filteringCapturePort) UpsertArtifact(ctx context.Context, id string, in recordingwire.ArtifactUpsert) (recordingwire.Artifact, bool, error) {
+	if p.upsertFn != nil {
+		return p.upsertFn(ctx, id, in)
+	}
+	return p.fakeCapturePort.UpsertArtifact(ctx, id, in)
+}
+
+func TestVoiceArtifactSeedAndFilteredSnippet(t *testing.T) {
+	baseCap := newFakeCapturePort(true)
+	capPort := &filteringCapturePort{fakeCapturePort: baseCap}
+	svc := NewService(&fakeHost{t: t, cap: capPort})
+	sess := &session{
+		svc:         svc,
+		capture:     capPort,
+		recordingID: "rec-art-voice",
+	}
+
+	// 1) seedArtifactsLocked must still populate voiceArtifacts for recovered readable docs (no early continue).
+	sess.mu.Lock()
+	sess.seedArtifactsLocked([]recordingwire.Artifact{{
+		N:       1,
+		ID:      "share:sh-seed",
+		Kind:    recordingwire.ArtifactDoc,
+		Source:  recordingwire.ArtifactSourceMagicShare,
+		ShareID: "sh-seed",
+		Title:   "Recovered Spec",
+		Sharer:  "Alex",
+		Content: "Recovered specification summary.",
+	}})
+	seeded := slices.Clone(sess.voiceArtifacts)
+	sess.mu.Unlock()
+	if len(seeded) != 1 || seeded[0].Title != "Recovered Spec" || seeded[0].Snippet != "Recovered specification summary." || !seeded[0].Active {
+		t.Fatalf("seeded voiceArtifacts = %+v", seeded)
+	}
+
+	// 2) Sensitive owner-token content stripped by UpsertArtifact must never enter voiceArtifacts.
+	capPort.upsertFn = func(_ context.Context, _ string, in recordingwire.ArtifactUpsert) (recordingwire.Artifact, bool, error) {
+		return recordingwire.Artifact{
+			N:                2,
+			ID:               in.ID,
+			Kind:             in.Kind,
+			Source:           in.Source,
+			Title:            in.Title,
+			Sharer:           in.Sharer,
+			Caption:          in.Caption,
+			Content:          "",
+			UnreadableReason: "sensitive content withheld from meeting room",
+		}, true, nil
+	}
+	sess.upsertArtifactBestEffort(t.Context(), "rec-art-voice", recordingwire.ArtifactUpsert{
+		ID:             "share:sh-secret",
+		Kind:           recordingwire.ArtifactDoc,
+		Source:         recordingwire.ArtifactSourceMagicShare,
+		Title:          "Private Note",
+		Content:        "TOP-SECRET-OWNER-CONTENT",
+		Caption:        "Shared doc",
+		UsedOwnerToken: true,
+	})
+	sess.mu.Lock()
+	gotFiltered := slices.Clone(sess.voiceArtifacts)
+	sess.mu.Unlock()
+	if len(gotFiltered) != 2 || strings.Contains(gotFiltered[1].Snippet, "TOP-SECRET-OWNER-CONTENT") || gotFiltered[1].Snippet != "Shared doc" {
+		t.Fatalf("filtered voiceArtifacts[1] = %+v, want caption only without stripped secret", gotFiltered)
+	}
+
+	// 3) Persist failure on UsedOwnerToken doc must also avoid leaking raw upsert.Content.
+	capPort.upsertFn = func(_ context.Context, _ string, _ recordingwire.ArtifactUpsert) (recordingwire.Artifact, bool, error) {
+		return recordingwire.Artifact{}, false, errors.New("store unavailable")
+	}
+	sess.upsertArtifactBestEffort(t.Context(), "rec-art-voice", recordingwire.ArtifactUpsert{
+		ID:             "share:sh-err",
+		Kind:           recordingwire.ArtifactDoc,
+		Source:         recordingwire.ArtifactSourceMagicShare,
+		Title:          "Errored Owner Doc",
+		Content:        "UNFILTERED-OWNER-SECRET",
+		UsedOwnerToken: true,
+	})
+	sess.mu.Lock()
+	gotErr := slices.Clone(sess.voiceArtifacts)
+	sess.mu.Unlock()
+	if len(gotErr) != 3 || strings.Contains(gotErr[2].Snippet, "UNFILTERED-OWNER-SECRET") || gotErr[2].Snippet != "" {
+		t.Fatalf("errored owner-token voiceArtifacts[2] = %+v, want empty snippet", gotErr)
+	}
 }

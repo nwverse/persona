@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -67,6 +68,10 @@ type runtimeHello struct {
 	CompanionSource  string `json:"companion_source,omitempty"`
 	CompanionHash    string `json:"companion_hash,omitempty"`
 	CompanionVersion string `json:"companion_version,omitempty"`
+	// DataDir is the CLI data directory the runtime runs its agent with (the agy companion's agy directory): with it
+	// the node can tell an external agy companion on its own agy account from one on another (localAgyAccount).
+	// Empty from older runtimes and from ones that run no local CLI.
+	DataDir string `json:"data_dir,omitempty"`
 	// Launcher, when set, is offered in the new-session form; session.start with it goes to this runtime.
 	Launcher string `json:"launcher,omitempty"`
 	// LauncherModel is what the form shows next to the launcher (e.g. the runtime's default model).
@@ -105,6 +110,10 @@ type runtimeHello struct {
 		// policy channel (separate from user messages) on session.start and session.send, and fails closed
 		// (assistant_supervision_runtime) when a nonempty policy cannot be applied (#11173).
 		SupervisionPolicy bool `json:"supervision_policy"`
+		// SupervisionPolicyRotates: a changed policy moves the conversation to a new native session, which keeps none
+		// of the model-side context (OpenCode 2.x keeps a session's creation-time instructions in its system prompt).
+		// The node sends that input with the full context and the compaction recovery (runtimePolicyRotates).
+		SupervisionPolicyRotates bool `json:"supervision_policy_rotates,omitempty"`
 		// InboxPolicy: the built-in companion enforces Persona's Inbox origin attestation and isolation policy
 		// before exposing tools or running turns on origin:inbox.
 		InboxPolicy bool `json:"inbox_policy,omitempty"`
@@ -115,7 +124,9 @@ type runtimeHello struct {
 		// AssistantEnvironment: the local runtime applies the generic Assistant process environment (including
 		// session-scoped gate proxy addresses, never Auth-held credentials or raw upstream sockets) only to dedicated
 		// Assistant workers, including replacements, and never to shared ordinary-Agent workers.
-		AssistantEnvironment bool `json:"assistant_environment"`
+		AssistantEnvironment   bool `json:"assistant_environment"`
+		AssistantWriteBoundary bool `json:"assistant_write_boundary,omitempty"`
+		AssistantWriteProfiles bool `json:"assistant_write_profiles,omitempty"`
 		// Execution reports the actual per-session execution environment via session.execution.
 		Execution bool `json:"execution"`
 		// Modes: the phone's permission mode and effort for its sessions go to it (session.modes).
@@ -182,6 +193,8 @@ type runtimeConn struct {
 	hello    runtimeHello
 	ready    bool            // runtime.hello arrived
 	sessions []proto.Session // its last runtime.sessions
+	// observedModes suppresses unchanged observed_mode reports, read only by this connection's event loop.
+	observedModes runtimeextras.ModeBaseline
 	// sessionsListed is true once this connection has pushed its first runtime.sessions list.
 	// Before that arrives (for example while a freshly started runtime scans disk), absence from
 	// runtimeRegistry.owner/known cannot prove a runtime session is gone.
@@ -201,13 +214,17 @@ type runtimeConn struct {
 	// What its list said beyond the rows the apps see: the terminal pane a session runs in (pane_id: the extension of a
 	// pi in a herdr pane, pi.go), how the terminal engine resumes one it lists offline (resume_argv), the Claude
 	// session whose transcript holds a session's conversation (transcript: a runtime running Claude Code through its
-	// SDK, Paseo; runtimetranscript.go), and the Codex thread a session's conversation is (codex_thread: a runtime
-	// running Codex, Paseo; runtimecodex.go), and the Claude sessions that conversation ran in before it
+	// SDK, Paseo; runtimetranscript.go), the Codex thread a session's conversation is (codex_thread: a runtime running
+	// Codex, Paseo; runtimecodex.go), the Antigravity conversation a session runs (agy_conversation: a runtime running
+	// Antigravity CLI, Paseo; runtimeagy.go), and the Claude sessions that conversation ran in before it
 	// (earlier_transcripts: a T3 Code thread whose provider thread was replaced; runtimetranscript.go).
 	panes       map[string]string
 	resume      map[string][]string
 	transcripts map[string]string
 	earlier     map[string][]string
+	// held: the background tasks it still holds for a session whose conversation is a transcript, once its turn is over
+	// (background_held: a T3 Code thread after Stop, #31310; runtimetranscript.go).
+	held map[string][]string
 	// stopCauses are stop causes observed for runtime-owned sessions Persona did not start. They stay on this
 	// connection: such sessions have no node session record (see stateFile), and a reconnect loses this observation.
 	stopCauses map[string]proto.StopCause
@@ -217,12 +234,14 @@ type runtimeConn struct {
 	// pendingPlanModes records approved plan target modes awaiting post-apply mode.set confirmation from the runtime.
 	pendingPlanModes map[string]pendingPlanMode
 	codexThreads     map[string]string
+	agyConversations map[string]string
 	// agyPaneBackground holds running tasks projected for a live terminal when the ACP row hides them.
 	agyPaneBackground map[string][]proto.BackgroundTask
 	// agyNative: the rows whose conversation Persona neither started nor continued, as the last list said
 	// (agy_native, agyexited.go). An older companion says nothing, and none is.
 	agyNative    map[string]bool
 	agyACPActive map[string]bool
+	agyACPPIDs   map[string]int
 	agyPreviews  map[string]agyPreview
 	// inputWaits is bound to this connection, guarded by runtimeRegistry.mu.
 	inputWaits map[runtimeInputKey]*runtimeInputWait
@@ -237,6 +256,9 @@ type runtimeConn struct {
 	// builtinAgy is true only when RuntimeHost.registerRuntime verified this connection matches the built-in
 	// Antigravity companion instance it spawned (agybridge.go).
 	builtinAgy bool
+	// localAgy is true only when RuntimeHost.registerRuntime verified this external agy companion is, for model.run,
+	// the node's own local agy sign-in (localAgyAccount): model.run may answer for its launcher with the node's agy.
+	localAgy bool
 	// updateOnly is true when an outdated external agy companion advertising a self-updatable agy package
 	// completed an update-only runtime.hello without registering as the active runtime: it may fetch
 	// updatePackage via runtime.package to converge while events are ignored and other RPCs are refused.
@@ -246,10 +268,13 @@ type runtimeConn struct {
 	// pid is the process at the other end of the runtime socket; 0 when not known (a daemon's link, the Orca bridge,
 	// a system that does not tell). A runtime running the assistant vouches for its descendants' MCP servers
 	// (mcpAssistantOf). hostPIDs optionally records verified sibling desktop host PIDs (runtime.host_pids).
-	pid         int
-	procID      osproc.ProcIdentity
-	hostPIDs    []int
-	hostProcIDs map[int]osproc.ProcIdentity
+	pid            int
+	procID         osproc.ProcIdentity
+	sameUser       bool // the process at the other end of the runtime socket runs as this node's user
+	hostPIDs       []int
+	hostProcIDs    map[int]osproc.ProcIdentity
+	sessionPIDs    map[int]string              // live worker PID -> session ID (reported via runtime.session_pids)
+	sessionProcIDs map[int]osproc.ProcIdentity // OS start identity per session worker PID (anti-reuse)
 	// superseded is true once a newer runtime.hello of the same runtime replaced this connection as stale (guarded by
 	// runtimeRegistry.mu).
 	superseded bool
@@ -350,6 +375,20 @@ func (h *runtimeConn) agent() string {
 	return h.hello.Runtime
 }
 
+// agyCompanion: h is an Antigravity CLI companion (integrations/antigravity companion.mjs), built-in or external (a
+// second agy account with a runtime id and launcher of its own): it runs agy and its hello says which companion it is
+// (companion_source). A start naming host agy may go to it (startRuntimeIn); Antigravity Desktop and other runtimes
+// running agy declare no companion source.
+func (h *runtimeConn) agyCompanion() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	agent := h.hello.Agent
+	if agent == "" {
+		agent = h.hello.Runtime
+	}
+	return h.ready && agent == agyAgent && strings.TrimSpace(h.hello.CompanionSource) != ""
+}
+
 // helloLauncher is the launcher its hello offers for the new-session form ("" when it names none).
 func (h *runtimeConn) helloLauncher() string {
 	h.mu.Lock()
@@ -427,6 +466,13 @@ func (h *runtimeConn) supervisionPolicy() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.hello.Caps.Assistant && h.hello.Caps.SupervisionPolicy
+}
+
+// supervisionPolicyRotates reports whether h starts a new native session when a conversation's policy changes.
+func (h *runtimeConn) supervisionPolicyRotates() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.Assistant && h.hello.Caps.SupervisionPolicy && h.hello.Caps.SupervisionPolicyRotates
 }
 
 // inboxPolicyLocked reports whether h is a verified built-in Antigravity companion that satisfies Persona's full Inbox
@@ -612,9 +658,7 @@ func runtimeWork(s *proto.Session, agy bool, preview func(id, text string) strin
 		s.Subagents = nil
 	}
 	s.Background = runtimeBackground(s.Background, maxRuntimeBackground, agy)
-	if agy {
-		s.SetBackgroundEnded(runtimeBackground(s.BackgroundEnded(), agyBackgroundEndedLimit, agy))
-	}
+	s.SetBackgroundEnded(runtimeBackground(s.BackgroundEnded(), agyBackgroundEndedLimit, agy))
 }
 
 func clipRuntimeTaskText(t string) string {

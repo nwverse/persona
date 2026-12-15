@@ -28,7 +28,7 @@ import (
 func imessageNodeScopeHub(t *testing.T, official bool) (*Manager, *Machine, func() []browserCallSeen) {
 	t.Helper()
 	h, _ := imessageMarketHub(t)
-	h.opts.Modules = moduleswitch.Off(imessagewire.ID)
+	h.SyncModules(moduleswitch.Off(imessagewire.ID))
 	m, seen := extensionNodeMachine(t, h, "mac", "darwin", "arm64", false)
 	cfg := `{"machines":["mac"]}`
 	if official {
@@ -195,6 +195,14 @@ func TestIMessageNodesCallScope(t *testing.T) {
 		if !permissionDenied(err) {
 			t.Fatalf("%s keep=%q: err = %v, want permission_denied", tc.method, tc.keep, err)
 		}
+	}
+	for _, key := range []string{"source", "machine", "id"} {
+		if _, err := call(imessagewire.MethodChanges, map[string]string{"keep": imessagewire.KeepContacts, key: "other"}); !permissionDenied(err) {
+			t.Errorf("reader supplied %s: %v", key, err)
+		}
+	}
+	if _, err := call("connector.send", map[string]string{"keep": imessagewire.KeepContacts}); !permissionDenied(err) {
+		t.Errorf("send: %v", err)
 	}
 	// An unknown reader method is refused.
 	if _, err := call("connector.nope", map[string]any{}); !permissionDenied(err) {

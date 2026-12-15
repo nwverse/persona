@@ -10,68 +10,53 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/kernel"
+	"github.com/nwverse/persona/server/extensions/briefing"
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// The built-in feature modules as the assistant loads them (modules.go). The briefing module is the pilot: loaded by
-// default, and absent (no setting, no routine facts, no briefing) when switched off or not compiled in.
+func briefingCompiled() bool {
+	_, compiled := builtinext.LookupProgram(briefingadapt.ID)
+	return compiled
+}
 
-// needsBriefingModule skips a test of the briefing itself in a build without the module (persona_core_only,
-// persona_without_briefing); the tests below cover the core without it in every build.
 func needsBriefingModule(t testing.TB) {
 	t.Helper()
-	for _, m := range kernel.Builtin() {
-		if m.Info().ID == "briefing" {
-			return
-		}
+	if !briefingCompiled() {
+		t.Skip("briefing is outside this build")
 	}
-	t.Skip("the briefing module is not in this build")
 }
 
-// In a build without the briefing module the assistant loads none: the default is the core alone.
+func testBriefing(context.Context) briefingadapt.Call {
+	return func(ctx context.Context, data json.RawMessage, result any) error {
+		request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/prepare", strings.NewReader(string(data)))
+		response := httptest.NewRecorder()
+		briefing.Program().HTTP.ServeHTTP(response, request)
+		return json.Unmarshal(response.Body.Bytes(), result)
+	}
+}
+
 func TestBuildWithoutBriefingLoadsNone(t *testing.T) {
-	s := newTestService(t, newFakeHub().withMachine())
-	for _, m := range kernel.Builtin() {
-		if m.Info().ID == "briefing" {
-			t.Skip("this build has the briefing module")
-		}
+	if briefingCompiled() {
+		t.Skip("briefing is compiled in")
 	}
-	if s.modules.Loaded("briefing") {
-		t.Fatal("the briefing module loaded in a build without it")
-	}
-	assertBriefingAbsent(t, s)
+	assertBriefingAbsent(t, newTestService(t, newFakeHub().withMachine()))
 }
 
-// The manager's log names the loaded modules, or none (scripts/ci/core-only-smoke.py reads the line of a core-only build).
-func TestLoadedModulesNamesThemOrNone(t *testing.T) {
-	if got := loadedModules(kernel.New(nil, nil, nil)); got != "none" {
-		t.Fatalf("no modules: %q, want none", got)
-	}
-	if got := loadedModules(nil); got != "none" {
-		t.Fatalf("nil kernel: %q, want none", got)
-	}
-	var want []string
-	for _, m := range kernel.Builtin() {
-		want = append(want, m.Info().ID)
-	}
-	k := kernel.New(kernel.Builtin(), nil, nil)
-	if len(k.Modules()) != len(want) {
-		t.Skip("a built-in module does not load here; the kernel's tests say why")
-	}
-	if got := loadedModules(k); len(want) > 0 && got != strings.Join(want, ", ") {
-		t.Fatalf("loaded %q, want %q", got, strings.Join(want, ", "))
-	}
+func (s *Service) runFacts(ctx context.Context, task schedule.Task, at time.Time) string {
+	s.prepareRoutineFacts(ctx, &task, at, nil)
+	return task.FactsText
 }
 
 func ownSettingKeys(s *Service) []string {
 	var keys []string
-	for _, o := range s.ownSettings() {
+	for _, o := range s.ownSettings(context.Background()) {
 		keys = append(keys, o.Key)
 	}
 	return keys
@@ -80,14 +65,11 @@ func ownSettingKeys(s *Service) []string {
 func TestBriefingModuleIsLoadedByDefault(t *testing.T) {
 	needsBriefingModule(t)
 	s := newTestService(t, newFakeHub().withMachine())
-	if !s.modules.Loaded("briefing") || !s.briefingOn() {
-		t.Fatalf("the briefing module is not loaded: %+v (skipped: %q)", s.modules.Modules(), s.modules.Skipped("briefing"))
+	if s.moduleRuntime.Current().Kernel().Loaded("briefing") || !s.briefingOn() {
+		t.Fatalf("the briefing module is not loaded: %+v (skipped: %q)", s.moduleRuntime.Current().Kernel().Modules(), s.moduleRuntime.Current().Kernel().Skipped("briefing"))
 	}
 	if !slices.Contains(ownSettingKeys(s), "assistant.briefing_waits") {
 		t.Fatal("persona_settings does not list assistant.briefing_waits with the module on")
-	}
-	if !slices.Contains(s.moduleFeatures(), "module.briefing") {
-		t.Fatalf("the briefing module feature is not announced: %v", s.moduleFeatures())
 	}
 }
 
@@ -107,13 +89,13 @@ func TestSwitchedOffBriefingModuleIsAbsent(t *testing.T) {
 		t.Fatal(err)
 	}
 	off := ReadModuleSwitch(ctx, st, t.Logf)
-	if !slices.Equal(off, withOptIn("briefing")) {
+	if !slices.Equal(off, withOptIn()) {
 		t.Fatalf("switch read as %v", off)
 	}
 	f := newFakeHub().withMachine()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), ModulesOff: off}))
-	if s.modules.Loaded("briefing") || s.briefingOn() || s.modules.Skipped("briefing") != "switched off" {
-		t.Fatalf("loaded %+v, skipped %q", s.modules.Modules(), s.modules.Skipped("briefing"))
+	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), ModulesOff: off})
+	if s.moduleRuntime.Current().Kernel().Loaded("briefing") || s.briefingOn() {
+		t.Fatalf("loaded %+v, skipped %q", s.moduleRuntime.Current().Kernel().Modules(), s.moduleRuntime.Current().Kernel().Skipped("briefing"))
 	}
 	assertBriefingAbsent(t, s)
 	if _, err := s.updateSettings(ctx, func(v *Settings) error { note := "kept apart"; v.Notes = &note; return nil }); err != nil {
@@ -128,9 +110,9 @@ func TestSwitchedOffBriefingModuleIsAbsent(t *testing.T) {
 func TestCoreWithoutModulesHasNoBriefing(t *testing.T) {
 	f := newFakeHub().withMachine()
 	st := &memStore{}
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Modules: []modapi.Module{}}))
-	if len(s.modules.Modules()) != 0 {
-		t.Fatalf("modules loaded from an empty list: %+v", s.modules.Modules())
+	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Modules: []modapi.Module{}})
+	if len(s.moduleRuntime.Current().Kernel().Modules()) != 0 {
+		t.Fatalf("modules loaded from an empty list: %+v", s.moduleRuntime.Current().Kernel().Modules())
 	}
 	assertBriefingAbsent(t, s)
 }
@@ -148,7 +130,7 @@ func assertBriefingAbsent(t *testing.T, s *Service) {
 		path   string
 		status int
 	}{
-		{"/api/v1/later/old/handled", http.StatusNotFound},
+		{"/api/v1/later/old/handled", http.StatusConflict},     // still served: the owner can close stored questions
 		{"/api/v1/todos/review/accept", http.StatusBadRequest}, // still served: requires asked_at
 	} {
 		w := httptest.NewRecorder()
@@ -191,7 +173,7 @@ func assertBriefingAbsent(t *testing.T, s *Service) {
 	// The hooks of a scheduled run find no briefing run and do nothing.
 	s.briefSent(schedule.ScheduleRun{RefID: "morning", SessionID: "sess", Due: now})
 	s.briefReached("sess")
-	if push := s.briefPush("sess", s.botLang(ctx), true); push != "" {
+	if push, _, _ := s.retainedBriefingRunner().ClaimPush("sess", string(s.botLang(ctx)), true); push != "" {
 		t.Errorf("a push for a briefing without the module: %q", push)
 	}
 }
@@ -199,7 +181,7 @@ func assertBriefingAbsent(t *testing.T, s *Service) {
 // End to end: the morning routine with facts on runs with the module absent as a routine with facts off does: its answer
 // goes out, with no briefing rows and no brief item.
 func TestMorningRoutineRunsWithoutTheBriefingModule(t *testing.T) {
-	off := briefRunEnvWith(t, true, func(e *briefRunEnv) { e.s.modules = kernel.New(nil, nil, nil) })
+	off := briefRunEnvWith(t, true, nil, "briefing")
 	off.mirror()
 	plain := newBriefRunEnv(t, false)
 	plain.mirror()

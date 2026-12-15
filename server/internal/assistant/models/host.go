@@ -10,8 +10,10 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -38,7 +40,7 @@ type Host interface {
 	AssistantDefaultLauncher(ctx context.Context) string
 	// AssistantID is Service.id.
 	AssistantID() string
-	// BotmuxOwnerNodeCall is Service.botmuxOwnerNodeCall.
+	// BotmuxOwnerNodeCall is the botmuxowner component's NodeCall.
 	BotmuxOwnerNodeCall(ctx context.Context, machine string) (devicewire.NodeCall, bool)
 	// Canonical is Service.canonical.
 	Canonical(machine string) string
@@ -80,8 +82,9 @@ type Host interface {
 	NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
 	// NodeSessionsWhere is Service.nodeSessionsWhere.
 	NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
-	// OrcaChatDefault is Service.orcaChatDefault.
-	OrcaChatDefault(ctx context.Context, m assistantwire.Device, def map[string]any, host string) map[string]any
+	// OrcaChatStarts is Service.orcaChats' (the devices'): machine starts a person's New Agents as Orca chats
+	// (orca_chat_default.go); false when the Service has none.
+	OrcaChatStarts(ctx context.Context, machine string) bool
 	// PhysicalDeviceLayer is Service.physicalDevices.
 	PhysicalDeviceLayer() DeviceLayer
 	// PlacementCandidate is Service.placementCandidate.
@@ -118,8 +121,8 @@ type Host interface {
 	StoreInstalled() bool
 	// SupervisionPickerLaunchers is Service.supervisionPickerLaunchers.
 	SupervisionPickerLaunchers(list []assistantwire.ConfiguredLauncher, unavailable []UnavailableLauncher, lang i18n.Lang) ([]assistantwire.ConfiguredLauncher, []UnavailableLauncher)
-	// TaskModelBaseline is Service.taskModelBaseline.
-	TaskModelBaseline(ctx context.Context, machine string) (assistantwire.ModelBinding, error)
+	// TaskModelOn projects an inherited conversation binding onto the task's execution machine.
+	TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
 	// TaskTierCandidates is Service.taskTierCandidates.
 	TaskTierCandidates(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
 	// TaskViews is Service.taskViews.
@@ -131,7 +134,8 @@ type Host interface {
 	LimitOfTurn(sess proto.Session) proto.Session
 	// LatestTurnError is the root's latestTurnError: sess's turn error and its kind, whatever its state now.
 	LatestTurnError(sess proto.Session) (text, kind string)
-	// MissingCode is the root's missingCode: the start refusal's code a launcher error reads as, "" else.
+	// MissingCode is readiness.MissingCode (internal/assistant/readiness), which the root forwards: the start refusal's
+	// code a launcher error reads as, "" else.
 	MissingCode(text string) string
 	// TransientStartErr is the root's transientStartErr: the start failed on the way (a link down, a terminal not
 	// ready), not because the node refused or the launcher failed.
@@ -179,12 +183,22 @@ type Component struct {
 	health             healthBook
 	lastGood           lastGoodBook
 	modelPicks         ModelPickBook
+	follow             followBook  // conversations Switch all models made follow the defaults (models_switch_follow_book.go)
+	pickPinsBook       pickPinBook // conversations whose own model is pinned (model_pick_pins.go)
+	dirPins            dirPinCache // the direction pins as the snapshot reads them (model_pick_pins.go)
 	models             modelsState
 	gatewayModels      gatewayModelRefreshes
 	purposeHealth      PurposeHealthBook
+	terminalCooldown   terminalCooldownBook
+	ratePace           channelpace.Coordinator
+	terminalCfgMu      sync.Mutex
+	terminalCfgAt      time.Time
+	terminalCfg        terminalCooldownConfig
 	poolPort           PurposePoolPort
 	refPrices          referencePrices
 	tierRank           tierRanker
+	// cursorPushMu sends one Cursor CLI history switch to the computers at a time (discovered_cursor_history.go).
+	cursorPushMu sync.Mutex
 }
 
 // New is the models component on h, its books empty as the Service's were.

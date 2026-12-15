@@ -22,6 +22,7 @@ const PAGES = [
   "./TerminalModeSetting.tsx",
   "./SidebarPages.tsx",
   "./AssistantSettings.tsx",
+  "./PromptSlimSwitches.tsx",
   "./WorkspaceCleanupRetention.tsx",
   "./InboxTwinSettings.tsx",
   "./AgentAutoNaming.tsx",
@@ -77,7 +78,15 @@ function rowLabelKeys(source: string): string[] {
   return keys;
 }
 
-const labels = [...new Set(PAGES.flatMap((p) => rowLabelKeys(read(p))))].filter((k) => !(k in NOT_SETTINGS));
+// TriageSettings draws its follow-up rows from a list (#28349): each field's row is labelled by its catalog key and
+// anchored by its name. Its fields as the page lists them, while the page still draws them that way.
+const triage = read("./TriageSettings.tsx");
+const triageFields = triage.includes("const label = t(`settings-triagesettings.${field}`);") &&
+  triage.includes('<Row anchor={`triage-${field.replaceAll("_", "-")}`} label={label}')
+  ? Array.from(/const FOLLOW_UP = \[([^\]]*)\]/.exec(triage)?.[1].matchAll(/"([^"]+)"/g) ?? [], (m) => m[1])
+  : [];
+const labels = [...new Set([...PAGES.flatMap((p) => rowLabelKeys(read(p))), ...triageFields.map((f) => `settings-triagesettings.${f}`)])]
+  .filter((k) => !(k in NOT_SETTINGS));
 const views = new URL("../", import.meta.url);
 const sources = (readdirSync(views, { recursive: true }) as string[])
   .filter((f) => f.endsWith(".tsx") && !f.includes(".test."))
@@ -104,6 +113,16 @@ const [english, chinese] = languages;
 const { LOCAL_SHORTCUTS, SHORTCUTS } = await import("../../lib/shortcuts");
 const { TERMINAL_LABS_ID } = await import("../../lib/labs-terminal");
 const terminalLocalOutputAnchor = "configuration-terminal-local-output-local_output";
+// PromptSlimRows draws one row per field of PROMPT_SLIM_FIELDS, anchored from its own table. Each field's anchors are read
+// from what it draws with only that switch reported, not listed here: a hand list here missed new switches (#30661, #30660).
+const { PROMPT_SLIM_FIELDS, PromptSlimRows } = await import("./PromptSlimSwitches");
+const { createElement } = await import("react");
+const { renderToStaticMarkup } = await import("react-dom/server");
+const slimAnchors = new Map(PROMPT_SLIM_FIELDS.map((field) => {
+  const html = renderToStaticMarkup(createElement(PromptSlimRows, { info: { [field]: false }, onChange: () => {} }));
+  return [field, Array.from(html.matchAll(/data-settings-row="([^"]*)"/g), (m) => m[1])] as const;
+}));
+const slimDrawn = new Set([...slimAnchors.values()].flat());
 
 describe("the settings search's index", () => {
   it.each(languages)("finds both Advanced pages by name and task in $lang", ({ lang, t, searchSettings }) => {
@@ -162,6 +181,7 @@ describe("the settings search's index", () => {
     finds(t("settings-notifications.system_always"), "notifications", "notify-system-always");
     finds(t("settings-notifications.input"), "notifications", "notify-input");
     finds(t("settings-hubsettings.auto_update"), "hub", "hub-auto-update");
+    finds(t("settings-hubsettings.hide_update_notice"), "hub", "hub-hide-update-notice");
     finds(t("settings-hubsettings.channel"), "hub", "hub-channel");
     finds(t("approval-impact.setting"), "general", "outward-confirmation");
     for (const key of ["mirrors", "registry_mirror", "catalog_mirror"]) {
@@ -198,18 +218,17 @@ describe("the settings search's index", () => {
     }
   });
 
-  it.each(languages)("finds registered feature switches and their group in General in $lang", ({ t, searchSettings, registerModule, resetModulesForTest }) => {
+  it.each(languages)("finds browser visibility preferences in integration details in $lang", ({ t, searchSettings, registerModule, resetModulesForTest }) => {
     const group = t("settings-features.features_group");
-    const features = t("settings-features.area_features");
     const title = t("sidebar.nav_health");
-    const matches = (query: string) => searchSettings(query).groups.filter((g) => g.anchor.startsWith("configuration-features-"));
-    expect(matches(group)).toEqual([]);
+    expect(searchSettings(group).groups).toContainEqual(expect.objectContaining({ tab: "integrations", anchor: "integrations" }));
     registerModule({ id: "sample", title: () => title, description: () => "A synthetic module", load: async () => ({}) });
     try {
-      const destination = { tab: "general", anchor: "configuration-features-modules" };
-      expect(matches(group)).toEqual([expect.objectContaining(destination)]);
-      expect(searchSettings(features)).toEqual({ tabs: [], groups: [expect.objectContaining(destination)] });
-      expect(matches(title)).toEqual([expect.objectContaining({ tab: "general", anchor: "configuration-features-sample" })]);
+      for (const query of [title, t("settings-integrations.hide_in_browser_title")]) {
+        expect(searchSettings(query).groups).toContainEqual(expect.objectContaining({
+          tab: "integrations", sub: "builtin_module:sample", group: title,
+        }));
+      }
     } finally {
       resetModulesForTest();
     }
@@ -301,13 +320,20 @@ describe("the settings search's index", () => {
     }));
   });
 
-  it.each(languages)("finds the worktree build cache switch in Labs in $lang", ({ t, searchSettings }) => {
-    const title = t("settings-labs.worktree_build_cache_title");
-    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
+  it.each(languages)("finds the strength muscle maps trial in Labs in $lang", ({ t, searchSettings }) => {
+    expect(searchSettings(t("settings-labs.health_strength_atlas_title")).groups).toContainEqual(expect.objectContaining({
       tab: "labs",
-      anchor: "configuration-assistant-worktree-build-cache-worktree_build_cache",
-      group: `${t("settings-labs.area_agents")} › ${title}`,
+      anchor: "configuration-assistant-health-strength-atlas-health_strength_atlas",
     }));
+  });
+
+  it.each(languages)("finds the combined orchestration card by any of its switches in $lang", ({ t, searchSettings }) => {
+    const group = `${t("settings-labs.work_area")} › ${t("settings-labs.collaboration_workspace_title")}`;
+    for (const key of ["collaboration_roles_title", "checkpoint_rewind_title", "worktree_build_cache_title"]) {
+      expect(searchSettings(t(`settings-labs.${key}`)).groups, key).toContainEqual(expect.objectContaining({
+        tab: "labs", anchor: "collaboration-workspace-lab", group,
+      }));
+    }
   });
 
   it.each(languages)("finds each task review trial at its own Labs card in $lang",({ t, searchSettings }) => {
@@ -318,7 +344,7 @@ describe("the settings search's index", () => {
 
   it.each(languages)("routes Personal To-dos and Task Attention searches to formal settings without retired Labs anchors in $lang", ({ t, searchSettings }) => {
     const modules = searchSettings(t("settings-labs.personal_todos_module_title")).groups;
-    expect(modules).toContainEqual(expect.objectContaining({ tab: "persona", anchor: "manager-modules" }));
+    expect(modules).toContainEqual(expect.objectContaining({ tab: "integrations", sub: "builtin_module:personal-todos" }));
     expect(modules.some((g) => g.anchor === "configuration-assistant-tasks-kernel-tasks_kernel")).toBe(false);
 
     const attention = searchSettings(t("settings-labs.todos_v2_prefs_title")).groups;
@@ -341,6 +367,14 @@ describe("the settings search's index", () => {
       tab: "labs",
       anchor: terminalLocalOutputAnchor,
       group: `${t("settings-labs.area_agents")} › ${title}`,
+    }));
+  });
+
+  it.each(languages)("finds the Health layout trial in Labs in $lang", ({ t, searchSettings }) => {
+    const title = t("settings-labs.health_workspace_title");
+    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
+      tab: "labs", anchor: "health-workspace-lab",
+      group: `${t("settings-labs.health_workspace_area")} › ${title}`,
     }));
   });
 
@@ -374,6 +408,22 @@ describe("the settings search's index", () => {
     }
   });
 
+  it("reads one anchored row from PromptSlimRows for each of its switches (the render finds what it should)", () => {
+    expect(slimDrawn).toContain("prompt-runtime-slim");
+    expect([...slimAnchors].filter(([, drawn]) => drawn.length !== 1).map(([field]) => field)).toEqual([]);
+  });
+
+  it.each(languages)("finds each switch PromptSlimRows draws at its row, with its words, in $lang", ({ lang, t, searchSettings }) => {
+    const catalog = JSON.parse(read(`../../i18n/locales/${lang}/settings-assistantsettings.json`)) as Record<string, unknown>;
+    for (const [field, [anchor]] of slimAnchors) {
+      for (const key of [field, `${field}_hint`]) {
+        expect(typeof catalog[key] === "string" && catalog[key] !== "", `settings-assistantsettings.${key} in ${lang}`).toBe(true);
+      }
+      const label = t(`settings-assistantsettings.${field}`);
+      expect(searchSettings(label).groups, label).toContainEqual(expect.objectContaining({ tab: "persona", anchor }));
+    }
+  });
+
   it.each(languages)("finds the follow-up behavior setting in $lang", ({ t, searchSettings }) => {
     const groups = searchSettings(t("settings-assistantsettings.follow_up_behavior")).groups;
     expect(groups).toContainEqual(expect.objectContaining({
@@ -391,7 +441,11 @@ describe("the settings search's index", () => {
       [/^knowledge-(.+)$/, "anchor={`knowledge-${kind}`}", (kind) => kind === "messages" || kind === "docs"],
       [/^settings-(.+)$/, "tab: (id: AgentTab) => `settings-${id}`", (id) => ["claude", "codex", "agy", "omp", "grok"].includes(id)],
       [/^stale-todo-(after|brief-after|owner-after)-minutes$/, 'anchor={field.replaceAll("_", "-")}', () => true],
-      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-derived-nav-derived_nav" || /^channel-routing-feishu-thread_(mode|idle_hours)$/.test(id) || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-collaboration-roles-collaboration_roles" || id === "assistant-agents-highlights-agents_highlights" || id === "assistant-worktree-build-cache-worktree_build_cache"],
+      [/^(.+)$/, "<PromptSlimRows", (anchor) => slimDrawn.has(anchor)],
+      [/^triage-(.+)$/, 'anchor={`triage-${field.replaceAll("_", "-")}`}', (name) => triageFields.some((f) => f.replaceAll("_", "-") === name)],
+      // Labs' card(id, source, field, group) draws its last argument as the card's data-settings-group (#24346)
+      [/^(.+-lab)$/, "data-settings-group={group}", (group) => new RegExp(String.raw`\bcard\(.*, "${group}"\)\}`).test(sources)],
+      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-derived-nav-derived_nav" || /^channel-routing-feishu-thread_(mode|idle_hours)$/.test(id) || id === "assistant-main-context-menu-main_context_menu" || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights" || id === "kb-topic-tree-topic_tree" || id === "assistant-health-strength-atlas-health_strength_atlas"],
     ];
     const drawn = (anchor: string) =>
       literals.has(anchor) ||

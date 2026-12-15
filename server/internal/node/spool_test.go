@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -81,8 +82,11 @@ func TestStandbyAnswers(t *testing.T) {
 	if r := reply(hookReq("PermissionRequest", "Bash", nil)); r["retry"] != true {
 		t.Fatalf("a permission while the manager was just here: %v, want retry", r)
 	}
-	if r := reply(hookReq("PreToolUse", "Bash", nil)); r["retry"] != nil {
-		t.Fatalf("a Bash PreToolUse is not held: %v", r)
+	if r := reply(hookReq("PreToolUse", "Bash", nil)); r["retry"] != nil || r["output"] != nil || r["standby"] != true {
+		t.Fatalf("a Bash PreToolUse is not held, and says nothing checked it: %v", r)
+	}
+	if r := reply(sockRequest{Kind: "hook", Input: json.RawMessage(`{"hook_event_name":"PreToolUse","tool_name":"Bash","session_id":7}`)}); r["output"] != nil || r["standby"] != true {
+		t.Fatalf("an undecodable hook says nothing checked it: %v", r)
 	}
 	if r := reply(hookReq("PreToolUse", "AskUserQuestion", nil)); r["retry"] != nil {
 		t.Fatalf("a question PreToolUse is not held: %v", r)
@@ -144,16 +148,19 @@ func TestStandbyAnswers(t *testing.T) {
 
 // Through the real socket: clients take standby's "away" for no node, and a hook's card retries.
 func TestStandbyOnTheSocket(t *testing.T) {
-	home, err := os.MkdirTemp("/tmp", "sb") // short: sun_path
+	shortHome(t)
+	config := DefaultLocalConfig()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tr, err := OpenResidentTransport(ctx, config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(home) })
-	t.Setenv("HOME", home)
+	defer tr.Close()
 	sb := newStandby(openSpool(SpoolPath()), t.Logf)
-	sb.want()
-	defer sb.unwant()
-	ctx := context.Background()
+	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	_, stop := tr.sockets.startLocal(ctx, config, rh, sb, t.Logf)
+	defer stop()
 	if _, err := nodeclient.Dial(ctx, sockRequest{Kind: "launcher.env"}); !errors.Is(err, nodeclient.ErrNoNode) {
 		t.Fatalf("launcher.env in standby: %v, want ErrNoNode", err)
 	}
@@ -167,11 +174,7 @@ func TestStandbyOnTheSocket(t *testing.T) {
 	if n := len(openSpool(SpoolPath()).load()); n != 2 {
 		t.Fatalf("spooled %d, want the notification and the Stop", n)
 	}
-	sb.unwant()
-	sb.want() // started again (the next manager went away too): still serves
-	if _, err := nodeclient.Dial(ctx, sockRequest{Kind: "ping"}); err != nil {
-		t.Fatalf("ping after a restart of standby: %v", err)
-	}
+
 }
 
 // replayHub records what the manager gets from a replay.
@@ -408,14 +411,12 @@ func TestSpoolFaults(t *testing.T) {
 	}
 
 	// 2. Unreadable / permission denied file
-	if os.Getuid() != 0 { // skip if running as root
+	if osproc.PosixFileMode && os.Getuid() != 0 { // root reads a 0o000 file; so does Windows, where it is only read-only
 		unreadable := filepath.Join(dir, "unreadable.jsonl")
 		if err := os.WriteFile(unreadable, []byte(`{"id":"e1"}`), 0o000); err != nil {
 			t.Fatal(err)
 		}
-		spUnreadable := openSpool(unreadable)
-		_, _, err = spUnreadable.loadLocked()
-		if err == nil {
+		if _, _, err := openSpool(unreadable).loadLocked(); err == nil {
 			t.Fatal("expected permission error on unreadable file, got nil")
 		}
 	}

@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -28,6 +31,8 @@ type logicalRefusalError struct {
 func (e *logicalRefusalError) Error() string { return e.rpc.Error() }
 func (e *logicalRefusalError) Unwrap() error { return e.rpc }
 
+func (e *logicalRefusalError) RefusalCode() string { return e.code }
+
 func isLogicalRefusal(err error, code string) bool {
 	var re *logicalRefusalError
 	return errors.As(err, &re) && re.code == code
@@ -38,9 +43,13 @@ func logicalRefusal(ctx context.Context, code string) error {
 	if code == "busy" {
 		wire = assistantwire.CodeConversationBusy
 	}
+	data := json.RawMessage(`{"delivered":"none"}`)
+	if code == "explicit_switch_required" {
+		data = json.RawMessage(`{"delivered":"none","reason":"explicit_switch_required"}`)
+	}
 	return &logicalRefusalError{
 		code: code,
-		rpc:  &rpc.Error{Code: wire, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: json.RawMessage(`{"delivered":"none"}`)},
+		rpc:  &rpc.Error{Code: wire, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: data},
 	}
 }
 
@@ -153,7 +162,7 @@ type logicalTransportKey struct{}
 // fenced public identity; it never re-applies a physical session's model or role.
 // It takes no plain context: pc names the basis of the call (an execution lease, a
 // switch-protocol step or a read), and is refused without one (physical_ctx.go).
-func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params any) (json.RawMessage, error) {
+func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params any) (result json.RawMessage, err error) {
 	ctx, err := pc.admit(method)
 	if err != nil {
 		return nil, err
@@ -176,6 +185,9 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 	ctx = context.WithValue(ctx, logicalSourceKey{}, true)
 	if err := s.checkRoutedWake(ctx, method); err != nil {
 		return nil, err
+	}
+	if logicalSendMethod(method) || method == "assistant.segment.prepare" {
+		defer func() { err = callerror.WithStartupDelivery(err) }()
 	}
 	if d := s.physicalDevices(); d != nil {
 		if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
@@ -247,7 +259,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if method == DeviceSessionItems || method == "session.item" || method == "session.image" || method == DeviceAssistantHandoff || navigation {
 		var out json.RawMessage
 		for attempt := 0; attempt < 3; attempt++ {
-			out, err = s.logicalHistoryCall(ctx, st, c, method, raw)
+			out, err = s.logicalHistory().Call(ctx, st, c, method, raw)
 			if !errors.Is(err, db.ErrConversationHistoryChanged) {
 				break
 			}
@@ -330,6 +342,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if withDiagnostic {
 		p["text"] = diagnostic.plain
 	}
+	ownerMsg, _ := p["client_msg_id"].(string) // before a relay's once_id acquires a synthetic queue id
 	dispatched := false
 	deliver := func(lease *heldLease, current *db.LogicalConversation) error {
 		ctx := lease.ctx
@@ -465,7 +478,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		for _, key := range []string{"at_item_id", "answer_again_after"} {
 			if ref, _ := physical[key].(string); ref != "" {
-				source, err := activeLogicalItemID(active, ref)
+				source, err := logicalhistory.ActiveItemID(active, ref)
 				if err != nil {
 					return logicalRefusal(ctx, "private_segment")
 				}
@@ -474,7 +487,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		if method == assistantwire.DeviceSessionRewind {
 			if ref, _ := physical["target_item_id"].(string); ref != "" {
-				source, err := activeLogicalItemID(active, ref)
+				source, err := logicalhistory.ActiveItemID(active, ref)
 				if err != nil {
 					return &rpc.Error{Code: proto.CodeRewindRetiredSegment, Message: "Messages from before switching engines or computers cannot be rewound."}
 				}
@@ -508,9 +521,10 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			if !ok {
 				return logicalRefusal(ctx, "unavailable")
 			}
+			s.putSegmentProcessPolicies(ctx, current, physical, false)
 			// A node send without a message ID bypasses the queue. Its first dispatch still uses the prepared policy.
 			client, _ := physical["client_msg_id"].(string)
-			if switches, ok := st.(logicalSwitchStore); ok && client == "" && logicalSendMethod(method) && s.isLeader(ctx, id) {
+			if switches, ok := st.(logicalSwitchStore); ok && client == "" && logicalSendMethod(method) && s.supervisionRoleOf(ctx, id).IsLeader() {
 				applied, err := s.applyPreparedPolicyToDirectInput(ctx, switches, current, active.ID, physical)
 				if err != nil {
 					return err
@@ -544,7 +558,8 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 					}
 					return nil
 				}
-				e = modes.SetConversationSegmentModes(ctx, machine, id, current.Epoch, active.ID, value("model"), value("effort"), value("permission_mode"))
+				reqModel, reqEffort := s.models().ResolveSegmentModeUpdate(ctx, active.MachineID, active.Launcher, active.Engine, active.Model, value("model"), value("effort"))
+				e = modes.SetConversationSegmentModes(ctx, machine, id, current.Epoch, active.ID, reqModel, reqEffort, value("permission_mode"))
 				s.logicalChanged()
 			}
 		}
@@ -577,6 +592,13 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		return nil, true, logicalRefusal(ctx, "busy")
 	}
 	if err != nil {
+		// The send lease is released. A refused owner input starts no turn,
+		// so relays waiting for it need an explicit idle check.
+		if ownerMsg != "" && dispatched && logicalSendMethod(method) && logicalNotTaken(err) {
+			if queue, ok := st.(logicalSwitchStore); ok {
+				s.logicalInputFailed(ctx, queue, machine, id, ownerMsg)
+			}
+		}
 		if a2aMachine != "" && !dispatched {
 			return nil, true, logicalRefusal(ctx, "busy")
 		}
@@ -600,7 +622,7 @@ func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logic
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return false, err
 	}
-	return s.applyPreparedLeadPolicy(ctx, c.SessionID, params, h), nil
+	return h.applyPreparedLeadPolicy(params, s.supervisionRoleOf(ctx, c.SessionID).IsLeader()), nil
 }
 
 // Automatic role context is resolved again at delivery and must not change a
@@ -609,6 +631,8 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 	params := maps.Clone(p)
 	delete(params, "supervision_instructions")
 	delete(params, "supervision_role")
+	delete(params, "direct_leader")
+	delete(params, "style_instructions")
 	queued := logicalInput{Method: method, Params: params}
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake
@@ -621,7 +645,7 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 	return json.Marshal(queued)
 }
 
-func cloneLogicalParams(p map[string]any, active conversationlog.Segment) map[string]any {
+func cloneLogicalParams(p map[string]any, active logwire.Segment) map[string]any {
 	out := make(map[string]any, len(p))
 	for k, v := range p {
 		out[k] = v
@@ -670,25 +694,31 @@ func (s *Service) logicalCaller(ctx context.Context, machine, session string) (s
 }
 
 func logicalNotTaken(err error) bool {
-	if err == nil {
+	if err == nil || relayInDoubt(err) {
 		return false
 	}
-	// This boundary has already called the physical node. An untyped error
-	// cannot be classified as a local validation refusal: the reply may be lost.
-	_, coded := relayErrCode(err)
-	if (coded || errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) && sendNotTaken(err) {
+	switch nodeDelivered(callerror.WithStartupDelivery(err)) {
+	case "none":
+		return true
+	case "unknown", "yes":
+		return false
+	}
+	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
 		return true
 	}
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return strings.Contains(string(re.Data), `"delivered":"none"`)
-	}
-	return false
+	// Older peers also signal some pre-dispatch refusals by code alone.
+	code, _ := relayErrCode(err)
+	return code == proto.CodeNotFound || code == CodeMachineOffline || code == devicewire.CodeNodeReconnecting ||
+		slices.Contains(relaySetupCodes, code)
 }
 
 // A switched conversation has an explicit execution choice. Global new-chat
 // defaults cannot silently select its retired engine on the next internal send.
 func (s *Service) logicalSendModel(ctx context.Context, machine, session string, p map[string]any) (bool, error) {
+	return s.resolveLogicalSendModel(ctx, machine, session, p, i18n.From(ctx), false, false)
+}
+
+func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session string, p map[string]any, lang i18n.Lang, supervisor, followsSetting bool) (bool, error) {
 	st, ok := s.store().(logicalConversationStore)
 	if !ok {
 		return false, nil
@@ -712,6 +742,19 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 	askedLauncher, _ := p["launcher"].(string)
 	askedModel, _ := p["model"].(string)
 	askedModel = strings.TrimSpace(askedModel)
+	if askedLauncher == "" && askedModel == "" && !inherited {
+		hasLeadPin := false
+		if supervisor {
+			if _, hasLeadPin = s.models().DirectionModelPin(ctx, session); hasLeadPin {
+				if pin, ok := s.logicalLeadPinPick(ctx, machine, session, a.MachineID, a.Launcher, a.Engine, a.Model); ok {
+					return true, s.sendOnLogicalPin(ctx, machine, session, p, a, pin, lang)
+				}
+			}
+		}
+		if followsSetting && !hasLeadPin && (strings.TrimSpace(a.Model) == "" || s.models().FollowsDefaults(ctx, machine, session)) {
+			_ = s.followHandoff(ctx, machine, session, p)
+		}
+	}
 	launcher := askedLauncher
 	if launcher != "" {
 		target, err := s.logicalTarget(ctx, a.MachineID, launcher)
@@ -771,12 +814,24 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 	return true, nil
 }
 
+func (s *Service) sendOnLogicalPin(ctx context.Context, machine, sid string, p map[string]any, a logwire.Segment, pin models.ModelPick, lang i18n.Lang) error {
+	if err := s.models().ModelPickRefusal(ctx, pin.MachineID, pin.Launcher, lang, true); err != nil {
+		return err
+	}
+	if mode, _ := p["permission_mode"].(string); mode == "" {
+		p["permission_mode"] = a.PermissionMode
+	}
+	return preservePermissionMode(p, func() error {
+		return s.models().ApplyAndCheckPickFor(ctx, pin.MachineID, s.conversationModelPurpose(ctx, machine, sid), p, pin)
+	})
+}
+
 // finishLogicalSendModel checks and fingerprints the active segment's choice like a pick on a conversation that never
 // switched (applyPickFor). Without model_fingerprint a node keeps the effort it last recorded instead of the one sent
 // (UseEffort), so an effort or model changed after a cross-engine switch (epoch >= 2) was saved but did not run, and a
 // runtime and channel spec was never projected onto its channel's wire model. A binding already fingerprinted by its
 // caller (a Lark /agent purpose) is left as it is.
-func (s *Service) finishLogicalSendModel(ctx context.Context, p map[string]any, a conversationlog.Segment, route db.SegmentRoute) error {
+func (s *Service) finishLogicalSendModel(ctx context.Context, p map[string]any, a logwire.Segment, route db.SegmentRoute) error {
 	if fp, _ := p["model_fingerprint"].(string); fp != "" {
 		return nil
 	}
@@ -808,19 +863,4 @@ func (s *Service) fingerprintSegmentTurn(ctx context.Context, params map[string]
 		params["model"] = "" // the launcher's own default, sent as before
 	}
 	return err
-}
-
-// Execution controls may only refer to the active physical source. A retired
-// reference must never select an unrelated same-ID item in the new engine.
-func activeLogicalItemID(active conversationlog.Segment, ref string) (string, error) {
-	if id, source, ok := proto.ParseSegmentItemID(ref); ok {
-		if active.Ordinal > 1 && active.ID == id {
-			return source, nil
-		}
-		return "", db.ErrConversationEpoch
-	}
-	if active.Ordinal == 1 {
-		return ref, nil
-	}
-	return "", db.ErrConversationEpoch
 }

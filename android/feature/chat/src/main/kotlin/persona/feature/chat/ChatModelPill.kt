@@ -49,6 +49,7 @@ import persona.core.designsystem.R as DesignR
 import persona.core.domain.models.AgentModelPanel
 import persona.core.domain.models.ModeStep
 import persona.core.domain.models.ModelList
+import persona.core.domain.models.ModelVariantGroups
 import persona.core.domain.models.PanelConfig
 import persona.core.domain.models.PanelFavorite
 import persona.core.domain.models.PanelNote
@@ -61,6 +62,7 @@ import persona.core.domain.models.PillSetup
 import persona.core.domain.models.PillView
 import persona.core.domain.models.SessionSpeed
 import persona.core.domain.models.SpeedOption
+import persona.core.domain.sort.isStoppedAgent
 import java.io.IOException
 import java.util.UUID
 
@@ -206,17 +208,22 @@ internal fun rememberPanelPrefs(scope: PanelScope): MutableState<PanelPrefs> {
 }
 
 /**
- * An engine's mark (claude, codex…) as the pill and the rows draw it: the design system's own mark where it has one
- * ([knownAgentMark]), else the letter of [name], the name the chat knows the engine by (a Paseo provider's,
- * [AgentModelPanel.engineNames]), or of the engine's id.
+ * An engine's mark (claude, codex, api…) as the pill and the rows draw it: direct API providers receive the neutral
+ * direct API icon instead of an Agent brand mark; known engines draw their design-system mark; others draw the letter
+ * of [name] (a Paseo provider's, [AgentModelPanel.engineNames]), or of the engine's id.
  */
-internal fun engineMark(engine: String, name: String? = null): AgentMarkSpec {
+internal fun engineMark(engine: String, name: String? = null, directApiLabel: String? = null): AgentMarkSpec {
+    if (AgentModelPanel.isDirectApiEngine(engine)) {
+        val title = directApiLabel?.takeIf(String::isNotBlank) ?: name?.takeIf(String::isNotBlank) ?: "Direct API"
+        return AgentMarkSpec(kind = null, name = title, surface = null, directApi = true)
+    }
     val kind = knownAgentMark(engine)
     val title = when {
         isTraeCliId(engine) -> unknownAgentName(PaseoAgent, name, engine)
         kind == AgentMarkKind.Claude -> "Claude Code"
         kind == AgentMarkKind.Codex -> "Codex"
         kind == AgentMarkKind.Trae -> "TRAE"
+        kind == AgentMarkKind.OpenCode -> name?.takeIf(String::isNotBlank) ?: "OpenCode"
         else -> name?.takeIf(String::isNotBlank) ?: engine
     }
     return AgentMarkSpec(kind, title, null)
@@ -248,7 +255,8 @@ internal fun speedNote(engine: String, option: SpeedOption, res: Resources): Str
  * what the chat calls the engines that are a provider of their own ([AgentModelPanel.engineNames]).
  */
 internal fun panelWords(res: Resources, names: Map<String, String> = emptyMap()): ModelPanelWords {
-    fun mark(engine: String) = engineMark(engine, names[engine])
+    val directApiName = res.getString(DesignR.string.designsystem_modelpanel_direct_api)
+    fun mark(engine: String) = engineMark(engine, names[engine], directApiName)
     return ModelPanelWords(
         reason = { reason ->
             when (reason) {
@@ -268,6 +276,7 @@ internal fun panelWords(res: Resources, names: Map<String, String> = emptyMap())
             when (note) {
                 is PanelNote.Pending -> res.getString(R.string.chat_modelpanel_pending_note, note.provider)
                 PanelNote.Engine -> res.getString(R.string.chat_modelpanel_engine_note)
+                PanelNote.NextStart -> res.getString(R.string.chat_modes_next_start)
             }
         },
         mark = { mark(it) },
@@ -285,16 +294,17 @@ internal fun pillContent(view: PillView, pending: PillSetup?, ultracode: Boolean
     names: Map<String, String> = emptyMap(), runtime: Boolean = false): Pair<ModelPillContent, String> {
     val shown = pending ?: view.setup
     val runtimeName = shown.provider.takeIf { runtime && it.isNotBlank() }
-    val model = shown.model
-    val mark = engineMark(shown.engine, names[shown.engine])
+    val normalizedEffort = persona.core.domain.models.ModelPanel.normalizeEffort(shown.effort)
+    val model = ModelVariantGroups.pillDisplayName(shown.model, normalizedEffort, shown.engine)
+    val mark = engineMark(shown.engine, names[shown.engine], res.getString(DesignR.string.designsystem_modelpanel_direct_api))
     val handoff = pending != null && pending.engine != view.setup.engine
     val provider = if (handoff) mark.name else shown.provider
     val activeSpeed = shown.speed?.takeIf { pending == null }
-    val content = ModelPillContent(provider, model, mark, shown.effort?.let { pillEffort(it, res) },
+    val content = ModelPillContent(provider, model, mark, normalizedEffort?.let { pillEffort(it, res) },
         ultracode = ultracode && pending == null, pending = pending != null, pendingEngine = handoff,
         loading = res.getString(R.string.chat_modelpill_loading).takeIf { view.loading && pending == null },
         failed = view.failed && pending == null, speed = activeSpeed, runtime = runtimeName)
-    val effort = shown.effort?.let { SessionModes.effortLabel(it, res) ?: it }
+    val effort = normalizedEffort?.let { SessionModes.effortLabel(it, res) ?: it }
     val spokenModel = if (runtimeName != null && model != null) "$runtimeName · $model" else model
     val loading = content.loading
     val baseSpoken = when {
@@ -388,8 +398,17 @@ internal fun AgentModelPill(
     val canSpeed = AgentModelPanel.canSwitchSpeed(session)
     val canOpen = model || effort || canSpeed || pending != null || AgentModelPanel.switchesEngine(session, features)
     val editable = online && state.available && canOpen
-    JModelPill(content, spoken, if (canOpen) ({ open = true }) else null, Modifier.testTag("model-pill"), width = width, open = open,
-        enabled = editable && !picking)
+    val placement = LocalComposerModelAccess.current
+    LaunchedEffect(placement?.openRequested) {
+        if (placement?.openRequested == true) {
+            if (editable && !picking) open = true
+            placement.onOpenHandled()
+        }
+    }
+    if (placement?.show != false) {
+        JModelPill(content, spoken, if (canOpen) ({ open = true }) else null, Modifier.testTag("model-pill"), width = width, open = open,
+            enabled = editable && !picking)
+    }
     if (!open) return
     val panel = AgentModelPanel.panel(session, launchers, ::listFor, features)
     fun step(s: ModeStep) = when (s) {
@@ -398,15 +417,16 @@ internal fun AgentModelPill(
         is ModeStep.Speed -> ChatAction.Modes(serviceTier = s.serviceTier)
         is ModeStep.Launcher -> ChatAction.Modes(launcher = s.launcher, from = s.from, model = s.model, effort = s.effort)
     }
+    val latest by rememberUpdatedState(session)
     fun run(steps: List<ModeStep>, done: (Boolean) -> Unit) {
         if (steps.isEmpty()) return done(true)
         if (!state.available) return done(false)
-        state.run(session, step(steps.first())) { ok -> if (ok) run(steps.drop(1), done) else done(false) }
+        state.run(latest, step(steps.first())) { ok -> if (ok) run(steps.drop(1), done) else done(false) }
     }
     var ultracodeAsk by remember(session.key) { mutableStateOf<Ultracode.Ask?>(null) }
-    val latest by rememberUpdatedState(session)
     LaunchedEffect(session, ultracodeAsk) { ultracodeAsk?.let { ask -> if (Ultracode.spent(session, ask)) ultracodeAsk = null } }
     var ask by remember(session.key) { mutableStateOf<Pair<PanelConfig, ModeStep.Launcher>?>(null) }
+    val running = isRunningSession(session)
     fun plan(config: PanelConfig): List<ModeStep>? =
         AgentModelPanel.pickPlan(session, config, { listFor(it).list }, features, launchers)
     fun apply(config: PanelConfig, steps: List<ModeStep>) {
@@ -416,6 +436,8 @@ internal fun AgentModelPill(
             if (!ok) return@run
             prefs = prefs.pushRecent(config)
             open = false
+            val effortNotice = effortNotKeptMessage(config, panel.providers, panel.state, running, res)
+            var switchNotice: String? = null
             steps.filterIsInstance<ModeStep.Launcher>().firstOrNull()?.let { s ->
                 if (s.launcher == s.from) onSwitch(DrawnSwitch(null, switchObservation))
                 else {
@@ -425,9 +447,10 @@ internal fun AgentModelPill(
                     val models = listFor(s.launcher).list?.models.orEmpty()
                     val modelName = s.model?.let { id -> models.firstOrNull { it.id == id }?.label ?: AgentModelPanel.modelLabel(id) }
                         ?: AgentModelPanel.defaultModel(models)?.label
-                    state.notice = res.getString(R.string.chat_modelpanel_switch_scheduled, listOfNotNull(target, modelName).joinToString(" · "))
+                    switchNotice = res.getString(R.string.chat_modelpanel_switch_scheduled, listOfNotNull(target, modelName).joinToString(" · "))
                 }
             }
+            listOfNotNull(switchNotice, effortNotice).joinToString(" · ").takeIf(String::isNotEmpty)?.let { state.notice = it }
         }
     }
     JModelPanel(panel.providers, panel.state, prefs, { prefs = it }, remember(res, names) { panelWords(res, names) },
@@ -460,7 +483,19 @@ internal fun AgentModelPill(
                 }, modifier = Modifier.padding(horizontal = Tokens.Space.m))
             }
         },
-        onApplyCurrent = if (effort && editable) ({ e -> state.run(session, ChatAction.Modes(effort = e)) }) else null,
+        onApplyCurrent = if (effort && editable) ({ e ->
+            if (e.isNotEmpty()) {
+                val resolvedVariant = if (AgentModelPanel.engine(session) == "agy") {
+                    ModelVariantGroups.resolveAgyEffortVariant(panel.state.current?.model, e)
+                } else null
+                val ownModels = listFor(own).list?.models.orEmpty()
+                if (resolvedVariant != null && (ownModels.isEmpty() || ownModels.any { it.id.equals(resolvedVariant, ignoreCase = true) })) {
+                    state.run(session, ChatAction.Modes(model = resolvedVariant))
+                } else {
+                    state.run(session, ChatAction.Modes(effort = e))
+                }
+            }
+        }) else null,
         onApplySpeed = if (canSpeed && editable) ({ chosen ->
             if (!speedApplying) {
                 SessionSpeed.step(latest, chosen, always = true)?.let { s ->
@@ -516,6 +551,21 @@ internal fun EngineSwitchConfirmation(onDismiss: () -> Unit, confirmEnabled: Boo
         JRow(stringResource(R.string.chat_engine_switch_skip),
             trailing = { JCheckbox(skip, null) }, onClick = { skip = !skip }, role = Role.Checkbox, titleLines = 2)
     }
+}
+
+/** Whether [session] is an active running chat whose effort carry-over notice applies (#26575 #5). */
+internal fun isRunningSession(session: Session?): Boolean =
+    session != null && session.isLive && !session.isStoppedAgent && !session.isArchivedAgent && (!session.assistant || !session.agent.isNullOrBlank())
+
+/** Localized effort-not-kept notice for an actually applied switch on a running chat; null otherwise. */
+private fun effortNotKeptMessage(
+    config: PanelConfig,
+    providers: List<persona.core.domain.models.PanelProvider>,
+    state: persona.core.domain.models.PanelState,
+    running: Boolean,
+    res: Resources,
+): String? = persona.core.domain.models.ModelPanel.effortNotKept(config, providers, state, running)?.let { (modelName, dropped) ->
+    res.getString(DesignR.string.designsystem_modelpanel_effort_not_kept, modelName, SessionModes.effortLabel(dropped, res) ?: dropped)
 }
 
 /**
@@ -589,6 +639,7 @@ fun PersonaModelPill(
     var switching by remember(session?.key) { mutableStateOf(false) }
     var switchUncertain by remember(session?.key) { mutableStateOf(false) }
     var speedApplying by remember(session?.key) { mutableStateOf(false) }
+    var pinBusy by remember(session?.key) { mutableStateOf(false) }
     val latestSession by rememberUpdatedState(session)
     // A runtime switch this page asked for, drawn on the pill at once until the conversation runs on it (or a while passed).
     var requestedSwitch by remember(session?.key) { mutableStateOf<ModelPick?>(null) }
@@ -676,13 +727,25 @@ fun PersonaModelPill(
     }
     val pendingSetup = waitingSwitch?.let { PersonaModelPanel.pendingPill(chat, it, info, lists.list(machineId, it.launcher)) }
     val (content, spoken) = pillContent(view, pendingSetup, false, res, runtime = true)
-    JModelPill(content, spoken, if (management != null) ({ open = true }) else null, modifier.testTag("model-pill"), width = width, open = open,
-        enabled = enabled)
+    val placement = LocalComposerModelAccess.current
+    LaunchedEffect(placement?.openRequested) {
+        if (placement?.openRequested == true) {
+            if (enabled && management != null) open = true
+            placement.onOpenHandled()
+        }
+    }
+    if (placement?.show != false) {
+        JModelPill(content, spoken, if (management != null) ({ open = true }) else null, modifier.testTag("model-pill"), width = width, open = open,
+            enabled = enabled)
+    }
+    suspend fun drawWhile(next: DrawnPick, write: suspend () -> Unit) =
+        drawWhileWriting(drawn, next, { drawn = it }, { onNotice(operationFeedback(it).text.resolve(res)) }, write)
     fun keep(pick: ModelPick?, after: () -> Unit = {}) {
         val s = session
         if (s == null || !kept) { onPagePick(pick); after(); return }
         val before = drawn
-        drawn = DrawnPick(pick, s.rev)
+        // a pinned pick stays pinned when another model is picked (the hub keeps the pin)
+        drawn = DrawnPick(pick?.let { if (shownSession?.modelPick?.pinned == true) it.copy(pinned = true) else it }, s.rev)
         scope.launch {
             try {
                 if (pick == null) management?.clearModelPick(s.key) else management?.setModelPick(s.key, pick)
@@ -699,24 +762,12 @@ fun PersonaModelPill(
             onClearHandled()
             return@LaunchedEffect
         }
-        val before = drawn
-        drawn = DrawnPick(null, s.rev)
-        try {
-            management?.clearModelPick(s.key)
-        } catch (cancelled: CancellationException) {
-            drawn = before
-            throw cancelled
-        } catch (error: Exception) {
-            drawn = before
-            onNotice(operationFeedback(error).text.resolve(res))
-        } finally {
-            onClearHandled()
-        }
+        try { drawWhile(DrawnPick(null, s.rev)) { management?.clearModelPick(s.key) } } finally { onClearHandled() }
     }
     val executionCatalog = rememberExecutionCatalog(execution, machineId, enabled = open && execution != null)
     val recommended = remember(executionCatalog) { ExecutionRules.recommendedPicks(executionCatalog) }
     if (!open) return
-    val running = session?.agent?.isNotBlank() == true
+    val running = isRunningSession(session)
     val panel = PersonaModelPanel.panel(
         setup,
         info,
@@ -729,9 +780,36 @@ fun PersonaModelPill(
         session = shownSession,
         starting = starterSpeedAllowed,
     )
-    val named = listOfNotNull(info?.launchers?.firstOrNull { it.name == setup.provider }?.title ?: setup.provider,
-        panel.providers.firstOrNull { it.id == setup.provider }?.models?.firstOrNull { it.id == panel.state.current?.model }?.name ?: view.setup.model)
-        .joinToString(" · ")
+    val currentRowName = panel.providers.firstOrNull { it.id == setup.provider }?.models
+        ?.firstOrNull { it.id == panel.state.current?.model }
+        ?.let { m ->
+            if (ModelVariantGroups.effortVariantBase(m.id, m.defaultEffort) != null) {
+                ModelVariantGroups.withoutEffortQualifier(m.name)
+            } else m.name
+        }
+    val named = listOfNotNull(
+        info?.launchers?.firstOrNull { it.name == setup.provider }?.title ?: setup.provider,
+        currentRowName ?: view.setup.model,
+    ).joinToString(" · ")
+    // Pin the chat's own pick (feature assistant_model_pick_pin): Switch all models then leaves it on this model.
+    val canPin = PersonaModelPanel.PICK_PIN in features && kept && shownSession?.modelPick != null
+    val pinComposable: @Composable () -> Unit = {
+        val s = session
+        val current = shownSession?.modelPick
+        if (canPin && s != null && current != null) {
+            PickPinRow(current.pinned, pinBusy) { next ->
+                if (pinBusy) return@PickPinRow
+                pinBusy = true
+                // Undispatched: the pin is drawn in this frame, before the write suspends.
+                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    try {
+                        drawWhile(DrawnPick(current.copy(pinned = next), s.rev)) { management?.setModelPickPinned(s.key, next) }
+                            .let { saved -> if (saved) onNotice(pinNotice(res, s, next, named)) }
+                    } finally { pinBusy = false }
+                }
+            }
+        }
+    }
     fun needsExplicitSwitch(pick: ModelPick): Boolean {
         val s = session ?: return false
         if (!kept || !canSwitch) return false
@@ -739,13 +817,17 @@ fun PersonaModelPill(
         val target = info?.launchers?.firstOrNull { it.name == pick.launcher } ?: return false
         return PersonaModelPanel.switchNeeded(s, target, provider.engine)
     }
-    fun cancelSwitch() {
-        if (switching) return
-        switchPick = null
-        switchConfig = null
+    fun queueSwitch(pick: ModelPick, config: PanelConfig, classic: Boolean = false) {
+        switchPick = pick
+        switchConfig = config
         switchRequest = null
         switchError = null
         switchUncertain = false
+        if (classic) forceClassicPanel = true
+    }
+    fun cancelSwitch() {
+        if (switching) return
+        switchPick = null; switchConfig = null; switchRequest = null; switchError = null; switchUncertain = false
     }
     fun confirmSwitch() {
         val s = session ?: return
@@ -763,16 +845,18 @@ fun PersonaModelPill(
                         ?: throw ConversationSwitchUnavailableException()
                 }.also { switchRequest = it }
                 submitted = true
+                val confirmedConfig = switchConfig
                 api.submitConversationSwitch(s.key, request)
                 requestedSwitch = pick
-                switchConfig?.let { prefs = prefs.pushRecent(it) }
+                confirmedConfig?.let { prefs = prefs.pushRecent(it) }
                 switchPick = null
                 switchConfig = null
                 switchRequest = null
                 switchError = null
                 switchUncertain = false
                 open = false
-                onNotice(res.getString(R.string.chat_modelpanel_switch_requested))
+                val effortNotice = confirmedConfig?.let { effortNotKeptMessage(it, panel.providers, panel.state, running, res) }
+                onNotice(listOfNotNull(res.getString(R.string.chat_modelpanel_switch_requested), effortNotice).joinToString(" · "))
                 onSwitched()
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -799,10 +883,14 @@ fun PersonaModelPill(
             catalog = executionCatalog,
             picks = recommended,
             machine = machineId,
-            current = shownSession?.modelPick ?: ModelPick(
+            current = shownSession?.modelPick?.let { pick ->
+                if (pick.launcher == setup.provider && ModelVariantGroups.splitAgyEffortVariant(setup.model) != null) {
+                    pick.copy(model = panel.state.current?.model ?: setup.model, effort = panel.state.current?.effort ?: setup.effort)
+                } else pick
+            } ?: ModelPick(
                 launcher = setup.provider,
                 model = panel.state.current?.model ?: setup.model,
-                effort = panel.state.current?.effort ?: setup.effort ?: shownSession?.effort,
+                effort = panel.state.current?.effort ?: setup.effort,
             ),
             keptSession = if (kept) session else null,
             management = management,
@@ -811,15 +899,11 @@ fun PersonaModelPill(
                 PickStrip(chat, setup, named) {
                     keep(null) { open = false }
                 }
+                pinComposable()
             },
             onApply = { pick ->
                 if (needsExplicitSwitch(pick)) {
-                    switchPick = pick
-                    switchConfig = PanelConfig(pick.launcher, pick.model.orEmpty(), pick.effort)
-                    switchRequest = null
-                    switchError = null
-                    switchUncertain = false
-                    forceClassicPanel = true
+                    queueSwitch(pick, PanelConfig(pick.launcher, pick.model.orEmpty(), pick.effort), classic = true)
                     false
                 } else {
                     val recent = if (pick.launcher.isNotBlank() && !pick.model.isNullOrBlank()) {
@@ -832,20 +916,10 @@ fun PersonaModelPill(
                         if (pick.effort != null && pick.effort != session?.effort) onEffort?.invoke(pick.effort!!)
                         true
                     } else {
-                        val before = drawn
-                        drawn = DrawnPick(pick, s.rev)
-                        try {
+                        drawWhile(DrawnPick(if (shownSession?.modelPick?.pinned == true) pick.copy(pinned = true) else pick, s.rev)) {
                             management?.setModelPick(s.key, pick)
                             recent?.let { prefs = prefs.pushRecent(it) }
                             onSwitched()
-                            true
-                        } catch (cancelled: CancellationException) {
-                            drawn = before
-                            throw cancelled
-                        } catch (error: Exception) {
-                            drawn = before
-                            onNotice(operationFeedback(error).text.resolve(res))
-                            false
                         }
                     }
                 }
@@ -878,15 +952,13 @@ fun PersonaModelPill(
                 return@JModelPanel
             }
             if (needsExplicitSwitch(pick)) {
-                switchPick = pick
-                switchConfig = picked
-                switchRequest = null
-                switchError = null
-                switchUncertain = false
+                queueSwitch(pick, picked)
                 return@JModelPanel
             }
             prefs = prefs.pushRecent(picked)
-            keep(pick)
+            keep(pick) {
+                effortNotKeptMessage(picked, panel.providers, panel.state, running, res)?.let(onNotice)
+            }
             if (shownSession == null && onPageServiceTier != null) {
                 val row = targetList?.models?.firstOrNull { it.id == picked.model }
                 onPageServiceTier(if (starterSpeedAllowed) PersonaModelPanel.startServiceTier(row, picked.effectiveSpeed) else null)
@@ -907,19 +979,20 @@ fun PersonaModelPill(
                 keep(null)
                 if (shownSession == null) onPageServiceTier?.invoke(null)
             }
+            pinComposable()
         },
         onApplyCurrent = panel.state.current?.let { now -> { effort: String ->
-            PersonaModelPanel.pickOf(now.copy(effort = effort), lists.list(machineId, now.provider).list, null)?.let { pick ->
+            val nextEffort = persona.core.domain.models.ModelPanel.normalizeEffort(effort)
+            PersonaModelPanel.pickOf(now.copy(effort = nextEffort), lists.list(machineId, now.provider).list, null)?.let { pick ->
                 if (needsExplicitSwitch(pick)) {
-                    switchPick = pick
-                    switchConfig = now.copy(effort = effort)
-                    switchRequest = null
-                    switchError = null
-                    switchUncertain = false
+                    queueSwitch(pick, now.copy(model = pick.model ?: now.model, effort = pick.effort))
                 } else if (session != null && kept) {
                     keep(pick)
                 } else {
-                    onPagePick(pick); onEffort?.invoke(effort)
+                    onPagePick(pick)
+                    if (pick.model == null || pick.model == now.model || !pick.effort.isNullOrEmpty()) {
+                        onEffort?.invoke(pick.effort.orEmpty())
+                    }
                 }
             }
         } },
@@ -999,7 +1072,41 @@ internal fun PersonaSwitchConfirmation(
     )
 }
 
+/** Draws [next] on the pill at once and runs [write]; a refusal puts [before] back and is told through [onFail]. True when
+ *  the write went through. Cancellation puts [before] back too and passes on. */
+internal suspend fun drawWhileWriting(before: DrawnPick?, next: DrawnPick, draw: (DrawnPick?) -> Unit, onFail: (Exception) -> Unit,
+    write: suspend () -> Unit): Boolean {
+    draw(next)
+    return try {
+        write()
+        true
+    } catch (cancelled: CancellationException) {
+        draw(before)
+        throw cancelled
+    } catch (error: Exception) {
+        draw(before)
+        onFail(error)
+        false
+    }
+}
+
+/** What the page says after a pin or unpin of [session]'s pick, [named] being the model it keeps. */
+private fun pinNotice(res: Resources, session: Session, pinned: Boolean, named: String): String {
+    val name = session.title.ifBlank { res.getString(R.string.chat_modelpanel_pin_this_chat) }
+    return if (pinned) res.getString(R.string.chat_modelpanel_pin_saved, name, named) else res.getString(R.string.chat_modelpanel_pin_cleared, name)
+}
+
 /** The strip on top of a Persona chat's panel (the web's `PickStrip`): where the setup comes from and, for a pick, the way back. */
+/** "Keep this model when switching all models", under the strip, while the chat keeps a pick of its own. */
+@Composable
+internal fun PickPinRow(pinned: Boolean, busy: Boolean, onChange: (Boolean) -> Unit) {
+    Column(Modifier.fillMaxWidth().testTag("pick-pin")) {
+        JSwitchRow(stringResource(R.string.chat_modelpanel_pin_label), pinned, onChange, Modifier.testTag("pick-pin-toggle"),
+            subtitle = stringResource(R.string.chat_modelpanel_pin_hint), enabled = !busy, titleLines = 2, subtitleLines = 3)
+        JDivider()
+    }
+}
+
 @Composable
 private fun PickStrip(chat: PersonaModelPanel.Chat, setup: PersonaModelPanel.Setup, named: String, onBack: () -> Unit) {
     val palette = PersonaTheme.palette

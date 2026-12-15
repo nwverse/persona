@@ -2,7 +2,7 @@ package node
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"time"
@@ -24,18 +24,61 @@ func (n *Node) agent(id string) (host.Agent, bool) {
 	return a, ok
 }
 
+var interruptStat = os.Stat
+
+// escStops: Esc may be sent to live agent a (its status as liveStatus says) as "stop". A Claude whose turn is running
+// or whose screen waits on a dialog takes it. Idle or done alone is not enough: the host can be stale through a long,
+// quiet tool call, so the transcript must also have no open turn. Unknown keeps the old Esc behavior rather than
+// suppressing a turn whose state cannot be proved. Other agents are not judged here (#10827).
+func (n *Node) escStops(ctx context.Context, id string, a host.Agent) bool {
+	if a.Agent != "claude" || a.AgentStatus == proto.StatusWorking || a.AgentStatus == proto.StatusBlocked || a.AgentStatus == proto.StatusUnknown {
+		return true
+	}
+	if a.AgentStatus != proto.StatusIdle && a.AgentStatus != proto.StatusDone {
+		return false
+	}
+	if n.waitsOnUser(ctx, id) {
+		return true
+	}
+	p := n.transcriptPath(id)
+	if p == "" {
+		return false
+	}
+	st, err := interruptStat(p)
+	if err != nil {
+		// Absence is an empty conversation, not an open turn. Any other failure is uncertainty: retain Esc rather than
+		// claiming rest without being able to read the evidence.
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	m := n.meta(p, st)
+	return m.claudeTurn && !m.turnClosed
+}
+
+// outsideEscStops is the tmux form of escStops. Claude's own status file is direct evidence of busy/waiting versus
+// idle/shell; an unrecognized status keeps the old Esc behavior. A dialog on an otherwise resting pane still takes Esc.
+func (n *Node) outsideEscStops(ctx context.Context, pane string, c claudeProc) bool {
+	if c.Status != "idle" && c.Status != "shell" {
+		return true
+	}
+	return n.dialogShown(ctx, pane)
+}
+
 // liveStatus is an agent's status with its own signs of work over its host's: a Claude's as claudeStatus says, a
 // Codex's as codexStatus says, AGY's as agyStatus says; other agents use their host or send grace.
 func (n *Node) liveStatus(id string, a host.Agent, now time.Time) string {
+	return n.liveStatusIn(id, a, now, nil)
+}
+
+func (n *Node) liveStatusIn(id string, a host.Agent, now time.Time, pass *codexListPass) string {
 	switch a.Agent {
 	case "claude":
-		return n.claudeStatus(id, a, now)
+		return n.claudeStatusIn(id, a, now, pass)
 	case "codex":
 		return n.codexStatus(id, a)
 	case agyAgent:
 		return n.agyStatus(id, a, now)
 	case cursorAgent:
-		return n.workAgentStatus(a, now)
+		return n.cursorStatus(id, a, now)
 	}
 	return a.AgentStatus
 }
@@ -197,20 +240,24 @@ func (n *Node) claudeTranscriptWorkingOverBlocked(ctx context.Context, id string
 //
 // Hooks whose claude process is gone (or whose pid now belongs to another program) are forgotten.
 func (n *Node) claudeStatus(id string, a host.Agent, now time.Time) string {
+	return n.claudeStatusIn(id, a, now, nil)
+}
+
+func (n *Node) claudeStatusIn(id string, a host.Agent, now time.Time, pass *codexListPass) string {
 	if a.Agent != "claude" || a.AgentStatus != proto.StatusDone && a.AgentStatus != proto.StatusIdle && a.AgentStatus != proto.StatusUnknown {
 		return a.AgentStatus
 	}
 	var m quickMeta
 	var mod time.Time
 	hasFile := false
-	if p := n.transcriptPath(id); p != "" {
-		if st, err := os.Stat(p); err == nil {
+	if p := n.transcriptPathIn(id, pass); p != "" {
+		if st, err := pass.stat(p); err == nil {
 			m, mod, hasFile = n.meta(p, st), st.ModTime(), true
 		}
 	}
 	if a.AgentStatus == proto.StatusUnknown {
 		if k := host.ParsePane(a.PaneID).Kind; k == host.Tern || k == host.Rex {
-			if s := n.ternClaudeStatus(id, a.PaneID, hasFile); s != "" {
+			if s := n.ternClaudeStatusIn(id, a.PaneID, hasFile, pass); s != "" {
 				return s
 			}
 		}
@@ -259,21 +306,27 @@ func (n *Node) claudeStatus(id string, a host.Agent, now time.Time) string {
 // Nothing to go by (no pid found for the block yet, a file that names another session after a /clear, an older Claude
 // Code that writes no status) is "".
 func (n *Node) ternClaudeStatus(id, pane string, hasFile bool) string {
+	return n.ternClaudeStatusIn(id, pane, hasFile, nil)
+}
+
+func (n *Node) ternClaudeStatusIn(id, pane string, hasFile bool, pass *codexListPass) string {
 	n.mu.Lock()
 	pid := n.panePIDs[pane].pid
 	n.mu.Unlock()
 	if pid == 0 {
 		return ""
 	}
-	b, err := os.ReadFile(n.claudeSessionFile(pid))
-	if err != nil {
-		return ""
+	var f claudeProc
+	var ok bool
+	if pass != nil && pass.liveClaudesSet {
+		if c, hit := n.liveClaudeByIDIn(id, pass); hit && c.pid == pid {
+			f, ok = c, true
+		}
 	}
-	var f struct {
-		SessionID string `json:"sessionId"`
-		Status    string `json:"status"`
+	if !ok {
+		f, ok = n.claudeSessionProc(pid)
 	}
-	if json.Unmarshal(b, &f) != nil || f.SessionID != id {
+	if !ok || f.SessionID != id {
 		return ""
 	}
 	s := claudeBgStatus[f.Status]
@@ -295,7 +348,7 @@ func restingClaude(a host.Agent, status string) bool {
 	return status == proto.StatusDone || status == proto.StatusIdle || status == proto.StatusUnknown
 }
 
-// restingCodexPane identifies herdr Codex panes that can show an unreported hook review.
+// restingCodexPane identifies herdr Codex panes that can show an unreported hook review or model suggestion.
 func restingCodexPane(a host.Agent, status string) bool {
 	if a.Agent != "codex" {
 		return false

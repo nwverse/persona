@@ -91,7 +91,6 @@ func (testPrompts) ToolPrompt(name string) (string, modapi.ToolSchema) {
 }
 
 func (h *testHost) OwnerUtterances() modapi.OwnerUtterancePort { return h.words }
-func (h *testHost) SecondOpinion() modapi.SecondOpinionPort    { return nil }
 
 func (h *testHost) AddBackgroundJob(name string, run func(context.Context) error) error {
 	if h.jobs == nil {
@@ -250,7 +249,7 @@ func (p *testProgress) Run(_ context.Context, away func(json.RawMessage) time.Du
 	return nil
 }
 
-func (p *testProgress) Start(context.Context) (modapi.OwnerWordsProgressStart, error) {
+func (p *testProgress) Start(context.Context, *modapi.ToolCall) (modapi.OwnerWordsProgressStart, error) {
 	p.starts++
 	if p.running {
 		return modapi.OwnerWordsProgressStart{Tasks: 3, Waiting: 1}, nil
@@ -299,9 +298,10 @@ func TestTaskWorkspaceRunsTheOwnerWordsTriage(t *testing.T) {
 	if !slices.Contains((Module{}).Info().BackgroundJobs, ownerWordsTriageJob) {
 		t.Fatalf("the manifest's background_jobs %v lack %q", (Module{}).Info().BackgroundJobs, ownerWordsTriageJob)
 	}
-	key := modapi.OwnerWordsTriageEnabledKey
-	if !slices.Contains((Module{}).Info().Settings, key) || !slices.ContainsFunc(h.settings, func(s modapi.Setting) bool { return s.Key == key }) {
-		t.Fatalf("the module did not declare and register %s", key)
+	for _, key := range []string{modapi.OwnerWordsTriageEnabledKey, modapi.OwnerWordsTriageEveryKey} {
+		if !slices.Contains((Module{}).Info().Settings, key) || !slices.ContainsFunc(h.settings, func(s modapi.Setting) bool { return s.Key == key }) {
+			t.Fatalf("the module did not declare and register %s", key)
+		}
 	}
 	run, ok := h.jobs[ownerWordsTriageJob]
 	if !ok || len(h.jobs) != 2 {

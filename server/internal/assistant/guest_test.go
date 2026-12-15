@@ -175,7 +175,7 @@ func TestGuestConversationRefusals(t *testing.T) {
 	}
 	f.noGuest = true
 	w = postConversation(t, s, `{"prompt":"x","guest":{"tools":["lark_agent_reply"]}}`)
-	if w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "personad") {
+	if w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "这台电脑上的 Persona") {
 		t.Fatalf("an old node: %d %s", w.Code, w.Body)
 	}
 	if len(f.sends) != 0 || len(f.prepared) != 0 {
@@ -279,7 +279,9 @@ func TestGuestConversationContextAndSends(t *testing.T) {
 func TestAssistantCapabilities(t *testing.T) {
 	_, s, _ := guestService(t)
 	w := httptest.NewRecorder()
-	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/capabilities", nil))
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/capabilities", nil)
+	r.Header.Set(RoleHeader, roleExtension)
+	s.ServeHTTP(w, r)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"guest_conversations":true`) {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
@@ -303,7 +305,7 @@ func anyStrings(v any) []string {
 func TestGoldenGuestClaudeMD(t *testing.T) {
 	f, s, _ := guestService(t)
 	f.hello.Owner = "示例用户"
-	if _, err := s.guestPrepare(context.Background(), "server"); err != nil {
+	if _, err := s.guestPrepare(context.Background(), "server", false); err != nil {
 		t.Fatal(err)
 	}
 	golden(t, "guest_claude_md", f.guestPrepared[0]["claude_md"].(string))

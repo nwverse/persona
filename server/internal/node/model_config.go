@@ -51,13 +51,20 @@ type modelExecution struct {
 	Ultracode       *bool  `json:"-"` // explicit TUI start request; never a default or execution fingerprint
 	// PlanThen: the permission mode a start in plan mode goes on in once its plan is approved (planthen.go); never
 	// part of a fingerprint.
-	PlanThen string `json:"-"`
+	PlanThen        string `json:"-"`
+	EnforceReadonly bool   `json:"-"` // hub-resolved readonly capability; enforced in PreToolUse regardless of mode
 	// Runtime preserves an external request's raw value for admission only. Ordinary conversations always use the CLI.
 	Runtime string `json:"-"`
 	// StartupContext belongs to the current external send only and is cleared before recording a process model.
 	StartupContext context.Context               `json:"-"`
 	CacheKeepalive *assistantwire.CacheKeepalive `json:",omitempty"`
 	IsMain         bool                          `json:",omitempty"`
+	// IsLeader: the manager attests this is a current direction lead (assistant.leaders). It is
+	// the authoritative gate for the lead's idle/unattended-delivery compaction state; unlike a
+	// carried policy it cannot be set by a caller. It is role metadata, not a process launch
+	// setting, so it never enters the fingerprint (a lead's window already keys the process) and
+	// a role change does not restart it; the persisted sessionState.IsLeader survives restarts.
+	IsLeader bool `json:"-"`
 	// FollowsSetting: a leader/background supervisor conversation the manager sends with the main chat's model
 	// setting (#7824). With IsMain it identifies conversations that must keep their configured model;
 	// worker Agent conversations have neither flag.
@@ -75,6 +82,13 @@ type modelExecution struct {
 	SupervisionResolved     bool                          `json:"-"`
 	SupervisionRole         assistantwire.SupervisionRole `json:"-"`
 	SupervisionRoleResolved bool                          `json:"-"`
+	// DirectLeader: the manager names this leader for the direct launch (direct_leader; direct_prompt.go directRole).
+	DirectLeader bool `json:"-"`
+	// StyleInstructions is the manager's tone card block for this conversation (style_instructions): wording only,
+	// joined after the supervision policy into the one system-layer text (systemLayer). Omitted when empty, so a
+	// conversation without a card keeps every fingerprint it had; a change alone never refuses a send.
+	StyleInstructions string `json:",omitempty"`
+	StyleResolved     bool   `json:"-"`
 	// Origin is the conversation's manager-recorded source. It is authorization metadata, not a model choice, but its
 	// Inbox/ordinary class changes Claude's built-in tool list. The fingerprint uses that class so a real policy change
 	// gets a new process while ordinary aliases (for example user and empty) do not restart an identical tool policy.
@@ -124,6 +138,10 @@ type modelExecution struct {
 	InPane string `json:"-"`
 	// taskSpace carries task placement into an asynchronous start; it is not execution or model state.
 	taskSpace *taskSpace `json:"-"`
+	// launcherGuessed: resumeLauncher found nothing that says which launcher the session ran on and fell back to plain
+	// claude. The sign-in gate then says so rather than only blaming sign-in (claude_start_signin.go, #30251). Per
+	// start, never part of a fingerprint.
+	launcherGuessed bool
 }
 
 // supervisionDeliveryKey marks a send that is the manager's own supervision message (message_source "supervision").
@@ -254,14 +272,22 @@ func (n *Node) processKey(launcher string, m modelExecution) string {
 	return n.fingerprintOf(launcher, m, false)
 }
 
-func (n *Node) fingerprintOf(launcher string, m modelExecution, turn bool) string {
+// fingerprintFields uses the same effective source as the process environment.
+// A prepared process can have an implicit role and no session ID until its first send.
+func fingerprintFields(m modelExecution, turn bool) modelExecution {
+	m.Source = assistantModelSource(m)
+	m.Source.Session = ""
 	m.Origin = assistantOriginToolPolicy(m.Origin)
-	m.Source.Session = "" // assigned once by the runtime; it cannot change the process role
-	model := m.Model
 	if !turn {
 		m.Model, m.Effort, m.UseEffort = "", "", false
 		m.Fingerprint = cmp.Or(m.ProcFingerprint, m.Fingerprint)
 	}
+	return m
+}
+
+func (n *Node) fingerprintOf(launcher string, m modelExecution, turn bool) string {
+	model := m.Model
+	m = fingerprintFields(m, turn)
 	raw, _ := json.Marshal(m)
 	if hosts := os.Getenv(modelhttp.SourceHostsEnv); hosts != "" {
 		raw = append(raw, []byte(hosts)...)
@@ -330,14 +356,7 @@ func modelStartEnv(l proto.ManagedLauncher, model string) (map[string]string, in
 // processKeyDiff returns a privacy-safe category naming why before and after produce different processKey values on
 // launcher, for liveSwitch fallback diagnostics.
 func (n *Node) processKeyDiff(launcher string, before, after modelExecution) string {
-	strip := func(m modelExecution) modelExecution {
-		m.Origin = assistantOriginToolPolicy(m.Origin)
-		m.Source.Session = ""
-		m.Model, m.Effort, m.UseEffort = "", "", false
-		m.Fingerprint = cmp.Or(m.ProcFingerprint, m.Fingerprint)
-		return m
-	}
-	b, a := strip(before), strip(after)
+	b, a := fingerprintFields(before, false), fingerprintFields(after, false)
 	if b.Fingerprint != a.Fingerprint {
 		return "proc_fingerprint"
 	}
@@ -394,10 +413,31 @@ func (m modelExecution) withSupervision(policy *string) modelExecution {
 	return m
 }
 
+// withStyle applies the manager's style_instructions: nil (the key absent) keeps the conversation's stored text, ""
+// clears it.
+func (m modelExecution) withStyle(style *string) modelExecution {
+	if style != nil {
+		m.StyleInstructions, m.StyleResolved = *style, true
+	}
+	return m
+}
+
+// systemLayer is the one text a conversation's system layer carries: the supervision policy, then the tone card after
+// a blank line (no source whitespace deleted), either alone when the other is empty. Claude takes a single
+// --append-system-prompt, so the two never go apart. Without a card it is the policy byte for byte.
+func (m modelExecution) systemLayer() string {
+	return joinInstructionRemainderAndPolicy(m.SupervisionInstructions, m.StyleInstructions)
+}
+
 func (m modelExecution) withSupervisionRole(role *assistantwire.SupervisionRole) modelExecution {
 	if role != nil && role.Valid() {
 		m.SupervisionRole, m.SupervisionRoleResolved = *role, true
 	}
+	return m
+}
+
+func (m modelExecution) withDirectLeader(on bool) modelExecution {
+	m.DirectLeader = on
 	return m
 }
 
@@ -423,6 +463,7 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 		Runtime                 string                         `json:"runtime"`
 		CacheKeepalive          *assistantwire.CacheKeepalive  `json:"cache_keepalive"`
 		IsMain                  bool                           `json:"is_main"`
+		IsLeader                bool                           `json:"is_leader"`
 		MainCompact             int                            `json:"main_compact_window"`
 		External                *proto.ExternalExecution       `json:"external"`
 		Origin                  string                         `json:"origin"`
@@ -432,12 +473,14 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 		PermissionModeExplicit  bool                           `json:"permission_mode_explicit"`
 		SupervisionInstructions *string                        `json:"supervision_instructions"`
 		SupervisionRole         *assistantwire.SupervisionRole `json:"supervision_role"`
+		DirectLeader            bool                           `json:"direct_leader"`
+		StyleInstructions       *string                        `json:"style_instructions"`
 		ClaudeInteractive       bool                           `json:"claude_interactive"` // #10058: a send's own flag, here for starts no send makes
 	}
 	if n.peer == nil || n.peer.Call(ctx, "assistant.model", map[string]any{"session_id": id}, &res) != nil {
 		return "", modelExecution{}, false
 	}
-	return res.Launcher, (modelExecution{Source: res.Source, Model: res.Model, Effort: res.Effort, UseEffort: res.ModelFingerprint != "", Fingerprint: res.ModelFingerprint, ProcFingerprint: res.ProcFingerprint, Runtime: n.externalRuntime(id, res.Launcher, res.Runtime), IsMain: res.IsMain, CacheKeepalive: res.CacheKeepalive, MainCompactWindow: res.MainCompact, External: res.External, Origin: res.Origin, OriginKnown: res.OriginKnown, InboxPermissionMode: res.InboxPermissionMode, DefaultPermissionMode: res.DefaultPermissionMode, PermissionModeExplicit: res.PermissionModeExplicit, Interactive: res.ClaudeInteractive}).withSupervision(res.SupervisionInstructions).withSupervisionRole(res.SupervisionRole), true
+	return res.Launcher, (modelExecution{Source: res.Source, Model: res.Model, Effort: res.Effort, UseEffort: res.ModelFingerprint != "", Fingerprint: res.ModelFingerprint, ProcFingerprint: res.ProcFingerprint, Runtime: n.externalRuntime(id, res.Launcher, res.Runtime), IsMain: res.IsMain, IsLeader: res.IsLeader, CacheKeepalive: res.CacheKeepalive, MainCompactWindow: res.MainCompact, External: res.External, Origin: res.Origin, OriginKnown: res.OriginKnown, InboxPermissionMode: res.InboxPermissionMode, DefaultPermissionMode: res.DefaultPermissionMode, PermissionModeExplicit: res.PermissionModeExplicit, Interactive: res.ClaudeInteractive}).withSupervision(res.SupervisionInstructions).withSupervisionRole(res.SupervisionRole).withDirectLeader(res.DirectLeader).withStyle(res.StyleInstructions), true
 }
 
 // strictProtectedExecution identifies owner-facing conversations without changing worker/task retry policy.

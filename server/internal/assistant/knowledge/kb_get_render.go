@@ -2,13 +2,19 @@ package knowledge
 
 import (
 	"bytes"
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/nwverse/persona/server/internal/entityref"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -96,6 +102,24 @@ func formatMetaJSON(kind string, d *kb.Detail) (meta []byte, folded string) {
 	return meta, folded
 }
 
+// RenderKBGetOutward is RenderKBGetBounded for outward-facing readers (meeting rooms, inbox,
+// external channels): omits local filesystem Path headers and local file-read hints.
+func RenderKBGetOutward(
+	e *kb.Engine,
+	kind string,
+	d *kb.Detail,
+	section string,
+	limit, maxBytes, offset int,
+	loc *time.Location,
+	lang i18n.Lang,
+	reviewText string,
+	minutesActions func(id string, m *kb.Minutes) string,
+	recapActions func(id string, rc *kb.DayRecap) string,
+	recordingsAt func(kind, id string) string,
+) string {
+	return renderKBGetBoundedWithPath(e, kind, d, section, limit, maxBytes, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, true)
+}
+
 // RenderKBGetBounded combines sectioned/compact rendering (#26414) with bounded head+tail output
 // and byte-offset pagination (#26422). When no sub-section or line limit is requested
 // (section is "" or "all" and limit == 0), offset is a byte offset into the full rendered output
@@ -115,15 +139,53 @@ func RenderKBGetBounded(
 	recapActions func(id string, rc *kb.DayRecap) string,
 	recordingsAt func(kind, id string) string,
 ) string {
+	return renderKBGetBoundedWithPath(e, kind, d, section, limit, maxBytes, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, false)
+}
+
+func renderKBGetBoundedWithPath(
+	e *kb.Engine,
+	kind string,
+	d *kb.Detail,
+	section string,
+	limit, maxBytes, offset int,
+	loc *time.Location,
+	lang i18n.Lang,
+	reviewText string,
+	minutesActions func(id string, m *kb.Minutes) string,
+	recapActions func(id string, rc *kb.DayRecap) string,
+	recordingsAt func(kind, id string) string,
+	hideLocalPath bool,
+) string {
+	displayPath := d.Path
+	if hideLocalPath {
+		displayPath = ""
+	}
 	if (section == "" || section == "all") && limit == 0 {
 		raw := renderKBGetFullRaw(e, kind, d, 0, 0, loc, lang, reviewText, minutesActions, recapActions, recordingsAt)
-		return FitKBGetBounded(raw, d.Path, maxBytes, offset)
+		if hideLocalPath {
+			raw = stripKBGetPathHeader(raw, d.Path)
+		}
+		return FitKBGetBounded(raw, displayPath, maxBytes, offset)
 	}
 	out := RenderKBGet(e, kind, d, section, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt)
+	if hideLocalPath {
+		out = stripKBGetPathHeader(out, d.Path)
+	}
 	if maxBytes > 0 {
-		return FitKBGetBounded(out, d.Path, maxBytes, 0)
+		return FitKBGetBounded(out, displayPath, maxBytes, 0)
 	}
 	return out
+}
+
+func stripKBGetPathHeader(out, localPath string) string {
+	if localPath == "" {
+		return out
+	}
+	out = strings.ReplaceAll(out, "Path: "+localPath+"\n\n", "")
+	out = strings.ReplaceAll(out, "Path: "+localPath+"\n", "")
+	out = strings.ReplaceAll(out, filepath.Join(localPath, "meta.json"), "meta.json")
+	out = strings.ReplaceAll(out, localPath, "")
+	return strings.TrimLeft(out, "\n")
 }
 
 func renderKBGetFull(
@@ -573,4 +635,137 @@ func paginateTextLines(text string, limit, offset int) (string, string) {
 		return body, fmt.Sprintf("[showing lines %d-%d of %d]", offset+1, end, total)
 	}
 	return body, ""
+}
+
+// ProjectKBEntityRef turns KB entity metadata into a validated display-first dual-channel
+// entityref.Ref backed by an internal_key role and KB provenance. Its auto-generated ref alias
+// uses an opaque hash handle so raw KB keys are never embedded into outward context lines.
+func ProjectKBEntityRef(kbKind, name, rawURL, machineKey, scope string) (entityref.Ref, error) {
+	kind, ok := mapKBEntityKind(kbKind)
+	if !ok {
+		return entityref.Ref{}, fmt.Errorf("knowledge: unsupported entity kind %q", kbKind)
+	}
+	key := strings.TrimSpace(machineKey)
+	refAlias := ""
+	if key != "" {
+		refAlias = kind.String() + ":" + opaqueEntityHandle(key)
+	}
+	opts := []entityref.RefOption{
+		entityref.WithProvenance(entityref.SourceKB(), scope),
+	}
+	if strings.TrimSpace(name) != "" {
+		opts = append(opts, entityref.WithDisplayName(name))
+	}
+	if strings.TrimSpace(rawURL) != "" {
+		opts = append(opts, entityref.WithDisplayURL(rawURL))
+	}
+	return entityref.NewRef(refAlias, kind, machineKey, entityref.IDRoleInternalKey(), opts...)
+}
+
+// ProjectKBDetailEntityRef extracts display metadata from a kb.Detail and projects it into a
+// validated display-first entityref.Ref. Benign non-HTTP(S) stored URIs (such as local file://
+// paths or relative doc paths) are gracefully omitted from display.url, while dangerous schemes
+// (javascript:, data:, vbscript:) and control characters fail closed.
+func ProjectKBDetailEntityRef(kbKind string, d *kb.Detail, scope string) (entityref.Ref, error) {
+	if d == nil {
+		return entityref.Ref{}, errors.New("knowledge: kb detail is required")
+	}
+	var meta struct {
+		Name       string   `json:"name"`
+		Title      string   `json:"title"`
+		URL        string   `json:"url"`
+		SourceURL  string   `json:"source_url"`
+		SourceURLs []string `json:"source_urls"`
+		Source     string   `json:"source"`
+	}
+	if len(d.Meta) > 0 {
+		_ = json.Unmarshal(d.Meta, &meta)
+	}
+	displayName := cmp.Or(strings.TrimSpace(meta.Name), strings.TrimSpace(meta.Title))
+	candidates := make([]string, 0, 2+len(meta.SourceURLs))
+	candidates = append(candidates, meta.URL, meta.SourceURL)
+	candidates = append(candidates, meta.SourceURLs...)
+	displayURL, err := selectKBDisplayURL(candidates)
+	if err != nil {
+		return entityref.Ref{}, err
+	}
+	effectiveKind := cmp.Or(strings.TrimSpace(kbKind), strings.TrimSpace(d.Kind))
+	effectiveScope := cmp.Or(strings.TrimSpace(scope), strings.TrimSpace(meta.Source))
+	return ProjectKBEntityRef(effectiveKind, displayName, displayURL, d.ID, effectiveScope)
+}
+
+// FormatOutwardEntityLine formats KB entity metadata as a display-first writing-context line,
+// placing verified names/links ahead of metadata and falling back to "unnamed <kind>, id <id>"
+// when both display name and URL are absent.
+func FormatOutwardEntityLine(kbKind, name, rawURL, machineKey, scope string) (string, error) {
+	ref, err := ProjectKBEntityRef(kbKind, name, rawURL, machineKey, scope)
+	if err != nil {
+		return "", err
+	}
+	return ref.ProjectContextLine(), nil
+}
+
+func mapKBEntityKind(kbKind string) (entityref.EntityKind, bool) {
+	switch strings.ToLower(strings.TrimSpace(kbKind)) {
+	case kb.KindPerson, "person":
+		return entityref.KindPerson(), true
+	case kb.KindChat, "chat":
+		return entityref.KindChat(), true
+	case kb.KindProject, "project":
+		return entityref.KindProject(), true
+	case kb.KindDoc, "doc", kb.KindTopic, "topic", kb.KindMeeting, kb.KindEvent, kb.KindRecording:
+		return entityref.KindDoc(), true
+	default:
+		return entityref.ParseEntityKind(kbKind)
+	}
+}
+
+func opaqueEntityHandle(rawKey string) string {
+	sum := sha256.Sum256([]byte(rawKey))
+	return hex.EncodeToString(sum[:4])
+}
+
+func selectKBDisplayURL(candidates []string) (string, error) {
+	selected := ""
+	for _, raw := range candidates {
+		for _, r := range raw {
+			if unicode.IsControl(r) {
+				return "", errors.New("knowledge: stored entity URL contains control characters")
+			}
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		switch extractKBURIScheme(trimmed) {
+		case "javascript", "data", "vbscript":
+			return "", fmt.Errorf("knowledge: stored entity URL uses unsafe scheme %q", extractKBURIScheme(trimmed))
+		case "http", "https":
+			if selected == "" {
+				selected = trimmed
+			}
+		}
+	}
+	return selected, nil
+}
+
+func extractKBURIScheme(s string) string {
+	colon := strings.IndexByte(s, ':')
+	if colon <= 0 {
+		return ""
+	}
+	cand := s[:colon]
+	for i := 0; i < len(cand); i++ {
+		c := cand[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return ""
+			}
+		} else if !isAlpha && !isDigit && c != '+' && c != '-' && c != '.' {
+			return ""
+		}
+	}
+	return strings.ToLower(cand)
 }

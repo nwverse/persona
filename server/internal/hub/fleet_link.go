@@ -1067,7 +1067,7 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 		pr := principalOf(r.Context())
 		if pr.Role == roleScoped {
 			ix, pending := h.pendingInteraction(r.PathValue("id"))
-			if !pending || !h.scopedQuestion(ix) || res.Approve != nil || res.Allow != nil || res.Mode != "" || res.Always || len(res.Keys) > 0 || len(res.PreKeys) > 0 {
+			if !pending || !h.scopedQuestion(ix) || res.Approve != nil || res.Allow != nil || res.Mode != "" || res.Always || res.AlwaysAllow != nil || len(res.Keys) > 0 || len(res.PreKeys) > 0 {
 				scopedPermissionDenied(w, "")
 				return
 			}
@@ -1329,7 +1329,8 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 			h.push.settleTodoPush(todoReservation, allowed)
 		}()
 		policy := pushPolicy{kind: assistantwire.NotifyPush, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: relatedTodoID(n.RelatedKey, !n.Asked),
-			depth: n.Depth, track: n.Track, cardID: n.CardID, derivedLevel: n.Level == "", asked: n.Asked, mainConv: h.isMainForManager(from, n.DeviceID, n.SessionID), gateClass: n.GateClass}
+			depth: n.Depth, track: n.Track, cardID: n.CardID, derivedLevel: n.Level == "", asked: n.Asked, mainConv: h.isMainForManager(from, n.DeviceID, n.SessionID), gateClass: n.GateClass,
+			scheduledBriefing: from == assistantwire.AssistantID && n.Asked && n.ScheduledBriefing && h.push.pushGradingOn()}
 		if assistantwire.PushLinkOK(n.Link) {
 			policy.link = n.Link // anything else is dropped: the push opens what it would without one
 		}

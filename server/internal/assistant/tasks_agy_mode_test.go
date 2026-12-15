@@ -168,7 +168,7 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 	}
 
 	// Engine isolation & guardrail ignore reasons. The read-only/plan-on-agy cases now fail closed at the
-	// unified resolve (G19) and are asserted with the readonly_unsupported payload in
+	// unified resolve and are asserted with the readonly_unsupported payload in
 	// TestStartDefaultsPreviewReadonlyAgyFailsClosed; this table keeps the non-readonly guardrails.
 	for _, tc := range []struct {
 		name       string
@@ -612,18 +612,6 @@ func TestStartDefaultsAgyModeNotStoredAndRetryBehavior(t *testing.T) {
 	}
 }
 
-type failingAgyMetaStore struct {
-	*profileTaskStore
-	failKey string
-}
-
-func (st *failingAgyMetaStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == st.failKey {
-		return false, errors.New("simulated store outage")
-	}
-	return st.profileTaskStore.Setting(ctx, key, out)
-}
-
 // Negative security guardrails:
 // 1. origin:inbox conversations NEVER get agy_mode (neither via start_defaults nor explicit task_plan/startPlan/startTaskAgent/agent_start/sendParamsOwn).
 // 2. Guest conversations NEVER get agy_mode.
@@ -793,10 +781,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 				f.zshrc = map[string][]proto.Launcher{
 					"box": {{Name: "agy", Source: proto.HostAgy, Agent: "agy", BuiltinCompanion: true}},
 				}
-				st := &failingAgyMetaStore{
-					profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}},
-					failKey:          failKey,
-				}
+				st := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}, failKey: failKey}
 				s := newServiceOn(t, f, st)
 				stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
 					return StartDefaults{AgyMode: "boost", By: "Policy"}, true
@@ -873,7 +858,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		for _, tc := range []struct {
 			name        string
 			edit        func(*PlanTask)
-			wantRefused bool // G19: readonly intent on agy is refused before agy_mode injection
+			wantRefused bool // readonly intent on agy is refused before agy_mode injection
 		}{
 			{name: "readonly=true", edit: func(p *PlanTask) { p.Readonly = true; p.DoneWhen = nil }, wantRefused: true},
 			{name: "permission=plan", edit: func(p *PlanTask) { p.Permission = "plan" }, wantRefused: true},
@@ -893,7 +878,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 					}
 					assertReadonlyUnsupported(t, err)
 					if n := len(startsOf(f)); n != 0 {
-						t.Fatalf("%s G19 refusal started %d agent(s): %v", tc.name, n, startsOf(f))
+						t.Fatalf("%s read-only refusal started %d agent(s): %v", tc.name, n, startsOf(f))
 					}
 					return
 				}

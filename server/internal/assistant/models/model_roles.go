@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -16,7 +17,7 @@ import (
 
 const (
 	modelRolesKey = "model_tiers"
-	SuperviseRole = "supervise"
+	SuperviseRole = assistantwire.SuperviseRole
 )
 
 type modelRoleSettings struct {
@@ -274,6 +275,33 @@ func (c *Component) activeTiers(ctx context.Context, profile *ModelProfile, role
 	return profile, nil
 }
 
+// RolePolicy returns the role a dispatch would use, by name or alias, and its tier contract (its read-only hard
+// constraint, delegation mode and role-level permission default). An empty handle names the effective default role
+// when collaboration roles are enabled; with the experiment off an unnamed dispatch uses the Agents binding rather
+// than a role, so it has no role policy. An unknown role and a missing catalog are found false with no error: the
+// start itself names that failure.
+func (c *Component) RolePolicy(ctx context.Context, handle string) (name string, tier ModelTier, found bool, err error) {
+	profile, err := c.ActiveTiers(ctx)
+	if err != nil || profile == nil {
+		return "", ModelTier{}, false, err
+	}
+	name = strings.TrimPrefix(strings.TrimSpace(handle), "@")
+	if name == "" {
+		if !c.collaborationRolesEnabled(ctx) {
+			return "", ModelTier{}, false, nil
+		}
+		name = EffectiveDefaultRole(profile.Tiers, string(profile.DefaultRole))
+		if name == "" {
+			return "", ModelTier{}, false, nil
+		}
+	}
+	own, ok := profile.LookupTier(name)
+	if !ok {
+		return "", ModelTier{}, false, nil
+	}
+	return own, profile.Tiers[own], true, nil
+}
+
 // RoleSnapshot enriches the live catalog with known model and effort defaults without probing nodes.
 func (c *Component) RoleSnapshot(ctx context.Context) (*ModelProfile, error) {
 	profile, err := c.ActiveTiers(ctx)
@@ -281,8 +309,9 @@ func (c *Component) RoleSnapshot(ctx context.Context) (*ModelProfile, error) {
 		return nil, err
 	}
 	stored := c.StoredLaunchers(ctx)
+	decl := c.ExecDecl(ctx)
 	for id, role := range profile.Tiers {
-		profile.Tiers[id] = c.resolveTierCandidatesDisplay(ctx, "", role, stored)
+		profile.Tiers[id] = c.resolveTierCandidatesDisplay(ctx, "", role, stored, decl)
 	}
 	return profile, nil
 }
@@ -296,6 +325,7 @@ type modelRolesView struct {
 
 type modelRoleView struct {
 	ModelTier
+	RoleKind          string           `json:"role_kind,omitempty"`
 	BuiltIn           bool             `json:"built_in,omitempty"`
 	Inherited         bool             `json:"inherited,omitempty"`
 	EffectiveResolved *resolvedBinding `json:"effective_resolved,omitempty"`
@@ -382,9 +412,10 @@ func (c *Component) modelRolesView(ctx context.Context) (modelRolesView, error) 
 	}
 	for id, role := range profile.Tiers {
 		resolved := c.resolveProfileTierBinding(ctx, lang, id, role, providers, stored)
-		row := modelRoleView{ModelTier: role, EffectiveResolved: &resolved}
+		row := modelRoleView{ModelTier: role, RoleKind: "worker", EffectiveResolved: &resolved}
 		if id == SuperviseRole {
 			row.BuiltIn = true
+			row.RoleKind = "system"
 			row.Inherited = catalog.supervision.Binding == (assistantwire.ModelBinding{})
 		}
 		out.Roles[id] = row
@@ -459,6 +490,9 @@ func (c *Component) editRole(ctx context.Context, catalog *liveRoleCatalog, id s
 		if input.Default != nil && *input.Default {
 			return i18n.Err("assistant-model_profiles.err_role_default_supervise")
 		}
+		if input.Readonly || strings.TrimSpace(input.DelegationMode) == assistantwire.DelegationModeAlways {
+			return i18n.Err("assistant-model_profiles.err_role_system_constraint", i18n.Args{"tier": SuperviseRole})
+		}
 		return c.saveSupervisionRole(ctx, catalog.supervision, input)
 	}
 	if input.Inherit {
@@ -506,11 +540,30 @@ func (c *Component) editRole(ctx context.Context, catalog *liveRoleCatalog, id s
 		if input.Aliases == nil {
 			tier.Aliases = previous.Aliases
 		}
-		if input.CandidatePolicy == "" {
+		if !input.candidatePolicySent {
 			tier.CandidatePolicy = previous.CandidatePolicy
 		}
+		if !input.delegationModeSent {
+			tier.DelegationMode = previous.DelegationMode
+		}
+		if !input.readonlySent {
+			tier.Readonly = previous.Readonly
+		}
+		if !input.pipelineKindSent {
+			tier.PipelineKind = previous.PipelineKind
+		}
+		if !input.pipelineWorktreeSent {
+			tier.PipelineWorktree = previous.PipelineWorktree
+		}
+		if !input.pipelineContractSent {
+			tier.PipelineContract = previous.PipelineContract
+		}
+		tier.Balanced = tier.Balanced || keepBalanced(tier, *previous) // the role editor does not show balanced pools
+
 	}
-	if len(tier.Candidates) > 1 && tier.CandidatePolicy == "" && (previous == nil || len(previous.Candidates) < 2) {
+	// Older clients add candidates without a policy and expect the ordered fallback they always got. A client that
+	// sends the field (the Web editor always does) states its own choice, pace included.
+	if len(tier.Candidates) > 1 && tier.CandidatePolicy == "" && !input.candidatePolicySent && (previous == nil || len(previous.Candidates) < 2) {
 		tier.CandidatePolicy = CandidatePolicyOrdered
 	}
 	tiers[id] = tier
@@ -641,7 +694,25 @@ func (c *Component) CheckSettingsRoleTiers(ctx context.Context, tiers map[string
 	}
 	if t, ok := ordinary[edited]; ok {
 		tiers[edited] = t
-		return CheckTierModel(edited, t, before)
+		if err := CheckTierModel(edited, t, before); err != nil {
+			return err
+		}
+		decl := sync.OnceValue(func() ExecDecl { return c.ExecDecl(ctx) })
+		var previous []TierCandidate
+		if before != nil {
+			previous = before.List()
+		}
+		for i, cand := range t.List() {
+			if cand.Effort == "" || slices.ContainsFunc(previous, func(old TierCandidate) bool {
+				return old.Launcher == cand.Launcher && old.Model == cand.Model && old.Runtime == cand.Runtime &&
+					old.Channel == cand.Channel && old.Effort == cand.Effort
+			}) {
+				continue
+			}
+			if levels, _ := decl().tierModelEfforts("", cand, cand.Model); len(levels) > 0 && !slices.Contains(levels, cand.Effort) {
+				return profileEffortErr(candidateWhere(edited, i), cand.Effort, levels)
+			}
+		}
 	}
 	return nil
 }

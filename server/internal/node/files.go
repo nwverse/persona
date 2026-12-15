@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -54,19 +55,9 @@ type FileContent struct {
 }
 
 // resolvePath turns a path as the conversation wrote it into one on this machine: ~ is the home, a relative path is
-// in cwd. "" when there is nothing to resolve it against.
+// in cwd. "" when there is nothing to resolve it against. Path bytes are kept intact (#4567).
 func (n *Node) resolvePath(path, cwd string) string {
-	path = proto.ExpandHome(strings.TrimSpace(path), n.home)
-	switch {
-	case path == "":
-		return ""
-	case !filepath.IsAbs(path):
-		if cwd == "" {
-			return ""
-		}
-		path = filepath.Join(cwd, path)
-	}
-	return filepath.Clean(path)
+	return nodekit.ResolveExactPath(path, n.home, cwd)
 }
 
 // readFile reads a file for the phone's viewer, a text file maxFileBytes at a time from offset (the page before's
@@ -82,8 +73,8 @@ func (n *Node) readFile(path, cwd string, offset int64, stream bool) (*FileConte
 	if n.fileReadDeps != nil && n.fileReadDeps.isSysfs != nil {
 		isSysfs = n.fileReadDeps.isSysfs
 	}
-	asked := strings.TrimSpace(path)
-	if asked == "" {
+	asked, ok := nodekit.ExactPath(path)
+	if !ok {
 		return nil, fmt.Errorf("empty path")
 	}
 	path = n.resolvePath(asked, cwd)
@@ -459,9 +450,9 @@ func explainDeniedFor(path, home, via, exe string, err error) error {
 		if exe == "" {
 			exe = "personad"
 		}
-		how = "点「+」加上 " + exe + " 并打开它（Persona 的 node 由 launchd 服务启动，macOS 按这个服务运行的程序给权限；它更新后又读不了的话，把开关关了再打开）"
+		how = "点「+」加上 " + exe + " 并打开它（Persona 后台服务由 launchd 启动，macOS 按这个服务运行的程序给权限；它更新后又读不了的话，把开关关了再打开）"
 	default:
-		how = "打开运行 Persona node 的终端或 App"
+		how = "打开运行 Persona 的终端或 App"
 	}
 	return fmt.Errorf("macOS 不让 Persona 读「%s」文件夹里的文件。要读的话，在这台 Mac 的「系统设置 › 隐私与安全性 › 完全磁盘访问权限」里"+
 		"%s，或者把文件放到别的文件夹（%w）", name, how, err)
@@ -511,21 +502,9 @@ func (n *Node) resolveDir(path, cwd string) (shown, real string, err error) {
 }
 
 // expandPath turns a path as the app gives it (~/…, relative to cwd, empty for cwd itself) into a clean one; "" when
-// there is nothing to go by. Links are not followed.
+// there is nothing to go by. Links are not followed. Path bytes are kept intact (#4567).
 func (n *Node) expandPath(path, cwd string) string {
-	path = strings.TrimSpace(path)
-	switch {
-	case path == "":
-		path = cwd
-	case path == "~" || strings.HasPrefix(path, "~/"):
-		path = filepath.Join(n.home, strings.TrimPrefix(path, "~"))
-	case !filepath.IsAbs(path) && cwd != "":
-		path = filepath.Join(cwd, path)
-	}
-	if path == "" {
-		return ""
-	}
-	return filepath.Clean(path)
+	return nodekit.ExpandExactPath(path, n.home, cwd)
 }
 
 // listDir lists a directory for the file tree in treeOrder. A folder over maxDirEntries keeps the first maxDirEntries in

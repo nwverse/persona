@@ -4,6 +4,7 @@ import { clientLocale } from '../core/ClientLocale';
 import { interactionIsDelegated } from '../models/InteractionDecision';
 import { briefWaitDuration } from '../core/PhoneBrief';
 import { phoneWhenText } from '../core/PhoneDate';
+import { isMeaningfulTime, parseTimeMs } from '../core/TimeRule';
 import {
   NeedsYouTimePart,
   NeedsYouTimeStrings,
@@ -208,7 +209,7 @@ export struct AssistantBriefCard {
   }
 
   private language(): string {
-    return this.model.language && this.model.language !== 'default' ? this.model.language : i18n.getSystemLanguage();
+    return this.model.language && this.model.language !== 'default' ? this.model.language : i18n.System.getSystemLanguage();
   }
 
   private needsTimeStrings(): NeedsYouTimeStrings {
@@ -425,8 +426,8 @@ export struct AssistantBriefCard {
   }
 
   private todayClockTime(raw: string): string {
-    const ms = Date.parse(raw);
-    if (!Number.isFinite(ms)) return '';
+    const ms = parseTimeMs(raw);
+    if (!isMeaningfulTime(ms, this.needsTimeNow, true)) return '';
     return new Date(ms).toLocaleTimeString(clientLocale(this.language()), {
       hour: '2-digit',
       minute: '2-digit',
@@ -692,7 +693,8 @@ export struct AssistantBriefCard {
       ForEach(this.rows(section), (row: Record<string, Object>) => {
         if (section !== 'accept' || this.feed.briefOutcome(section, row) !== 'completed') this.itemRow(section, row)
       },
-        (row: Record<string, Object>, index: number) => section + ':' + String(index) + ':' + Wire.text(row, 'id') + ':' + Wire.text(row, 'title') + ':' + Wire.text(row, 'verdict') + ':' + Wire.text(row, 'detail'))
+        (row: Record<string, Object>, index: number) => section + ':' + String(index) + ':' + Wire.text(row, 'id') + ':' + Wire.text(row, 'title') + ':' + Wire.text(row, 'verdict') + ':' + Wire.text(row, 'detail') +
+          (section === 'accept' ? ':' + Wire.text(row, 'group') + ':' + Wire.text(row, 'manager') + ':' + Wire.text(row, 'asked_at') : ''))
       this.more(this.count(section) - this.rows(section).length)
     }.width('100%').alignItems(HorizontalAlign.Start).id('assistant.brief.' + section)
   }

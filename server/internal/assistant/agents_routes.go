@@ -19,9 +19,9 @@ import (
 // and renaming the tabs nobody named.
 
 func (s *Service) agentRoutes() {
-	s.agentsDisplayRoutes()
+	s.agentPrefs().Routes()
 	s.agentsHighlightsRoutes()
-	s.botmuxOwnerRoutes()
+	s.botmuxOwner().Routes()
 	s.handle("GET /api/v1/agents/triage", func(w http.ResponseWriter, r *http.Request) {
 		sw, err := s.readTriageSwitches(r.Context())
 		if err != nil {

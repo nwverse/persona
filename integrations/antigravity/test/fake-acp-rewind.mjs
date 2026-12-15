@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
@@ -221,6 +222,11 @@ input.on('line', (line) => {
     return
   }
   if (req.method === 'session/resume' || req.method === 'session/load') {
+    if (snapshot.confirmFirstMcp && !loaded.has(req.params.sessionId)) {
+      const args = req.params.mcpServers?.[0]?.args ?? []
+      // Stand in for the initial proxy. Later resumes intentionally leave their receipt empty.
+      if (args[1] === '--receipt') writeFileSync(join(process.env.PERSONA_AGY_RECEIPT_DIR, args[2]), `${process.pid}\n`)
+    }
     loaded.add(req.params.sessionId)
     if (snapshot.resumeDefaults) {
       const def = snapshot.resumeDefaults

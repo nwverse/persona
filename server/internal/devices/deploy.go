@@ -191,6 +191,9 @@ var errAutoDeployTarget = errors.New("the hub's version changed")
 type deployRun struct {
 	done chan struct{}
 	err  error
+	// fleetSince is when the fleet's queue first saw this deployment hold the other machines' updates (fleetHold,
+	// with m.mu held); zero again once it waits for its busy node (holdFleet).
+	fleetSince time.Time
 }
 
 // Redeploy starts the same explicit deployment as the app's Redeploy route and waits for its outcome. Canceling the
@@ -242,6 +245,9 @@ func (m *Machine) endDeployLocked(err error) {
 		m.deployRun.err = err
 		close(m.deployRun.done)
 		m.deployRun = nil
+	}
+	if m.d != nil {
+		m.d.fleetMoved() // the next queued update may go (fleet_updates.go)
 	}
 }
 
@@ -412,9 +418,11 @@ func (m *Machine) setDeployPhase(phase string) {
 }
 
 // waitAutoDeployIdle holds an automatic update of a node that cannot hand over until restarting it would cut no work
-// (stdioRestartBusy: Agents in a terminal host go on through the restart), without pausing new headless turns: it
-// asks again every deployRetry. It returns nil once the machine is idle or a manual Redeploy closed skip, and an error wrapping
-// errAutoDeployDeferred when the wait ends otherwise; the caller then records nothing.
+// (stdioRestartHolders: sessions the node does not run go on through the restart), without pausing new headless turns:
+// it asks again every deployRetry, and the hub's log says on whom it waits (idleWaitLog). A transient per-probe
+// idle-check timeout while the node remains online backs off up to deployIdleTimeoutMaxBackoff and retries without
+// blocking the fleet queue. It returns nil once the machine is idle or a manual Redeploy closed skip, and an error
+// wrapping errAutoDeployDeferred when the wait ends otherwise; the caller then records nothing.
 func (m *Machine) waitAutoDeployIdle(ctx context.Context, skip <-chan struct{}, target string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -434,23 +442,31 @@ func (m *Machine) waitAutoDeployIdle(ctx context.Context, skip <-chan struct{}, 
 			return false
 		}
 	}
+	wait := idleWaitLog{m: m, target: target}
 	deferred := func(err error) error {
 		if skipped() {
+			wait.goesOn("Redeploy pressed", time.Now())
 			return nil
 		}
+		wait.stopped(err, time.Now())
 		return fmt.Errorf("%w: %w", errAutoDeployDeferred, err)
 	}
-	first := true
+	retryWait := m.deployRetry
+	maxRetryWait := min(deployIdleTimeoutMaxBackoff, max(m.deployRetry*15, m.deployRetry))
+	first, held := true, false
 	for {
 		if !first {
+			timer := time.NewTimer(retryWait)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return deferred(ctx.Err())
-			case <-time.After(m.deployRetry):
+			case <-timer.C:
 			}
 		}
 		first = false
 		if skipped() {
+			wait.goesOn("Redeploy pressed", time.Now())
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -466,23 +482,52 @@ func (m *Machine) waitAutoDeployIdle(ctx context.Context, skip <-chan struct{}, 
 		if !m.isOnline() {
 			return deferred(i18n.Err("hub-machine.deploy_offline"))
 		}
-		busy, err := m.stdioRestartBusy(ctx)
+		busy, holders, err := m.stdioRestartHolders(ctx)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && !skipped() && m.isOnline() {
+				wait.checkTimedOut(err, time.Now())
+				m.holdFleet(true)
+				held = true
+				m.setDeployPhase("waiting_idle")
+				retryWait = min(retryWait*2, maxRetryWait)
+				continue
+			}
 			return deferred(err)
 		}
-		if !busy {
+		retryWait = m.deployRetry
+		if !busy && !held {
+			wait.goesOn("idle", time.Now())
 			return nil
 		}
+		if !busy {
+			// Idle now, after the other machines' updates went on meanwhile: this one takes its turn again, after
+			// any of them still updating (fleet_updates.go), and looks once more at once, as the node may be busy again.
+			if err := m.awaitFleetTurn(ctx); err != nil {
+				return deferred(err)
+			}
+			first, held = true, false
+			continue
+		}
+		wait.busy(holders, time.Now())
 		m.holdFleet(true)
+		held = true
 		m.setDeployPhase("waiting_idle")
 	}
 }
 
-// holdFleet marks the machine's update as waiting on a busy node (true) or not: only while it is, the fleet update
-// goes on to the other machines (updateNodes); an idle one is still updated before the next.
+// holdFleet marks the machine's update as waiting on a busy node (true) or not: only while it is, the queued updates of
+// the other machines go on (fleet_updates.go fleetHold); an idle one is still updated before the next.
 func (m *Machine) holdFleet(waiting bool) {
 	m.mu.Lock()
 	m.deployIdleHeld = waiting && m.deploying
+	if m.deployIdleHeld {
+		if m.deployRun != nil {
+			m.deployRun.fleetSince = time.Time{} // holds the others afresh once idle
+		}
+		if m.d != nil {
+			m.d.fleetMoved()
+		}
+	}
 	m.mu.Unlock()
 }
 
@@ -647,7 +692,7 @@ func (m *Machine) deployGated(ctx context.Context, bin, target string, beforeRes
 	}
 	// The guard keeps persona-node off a file that is not the device's own (a personad installed since the node said
 	// what it runs); the device's file takes either program.
-	if err := sshInstall(ctx, host, remote, bin, isPersonaNodeBuild(bin) && !update.IsDeviceFile(remote)); err != nil {
+	if err := m.sshInstall(ctx, host, remote, bin, isPersonaNodeBuild(bin) && !update.IsDeviceFile(remote)); err != nil {
 		return err
 	}
 	if beforeRestart != nil {
@@ -678,13 +723,14 @@ func sshArgs(host, command string) []string {
 		"-o", "ClearAllForwardings=yes", "--", host, command}
 }
 
-// sshInstall installs bin at remote on host with deployScript (guard: see deployScript's personaNode). The transfer is
-// bounded by inactivity (deployTransferIdle) rather than a short total deadline, so a slow link that keeps moving
-// bytes is not cut off.
-func sshInstall(ctx context.Context, host, remote, bin string, guard bool) error {
+// sshInstallOnce is one try of sshInstall: it installs bin at remote on host with deployScript (guard: see
+// deployScript's personaNode). The transfer is bounded by inactivity (deployTransferIdle) rather than a short total
+// deadline, so a slow link that keeps moving bytes is not cut off. beforeSession: ssh gave up before its session opened
+// (sshBeforeSession), so nothing ran on the machine.
+func sshInstallOnce(ctx context.Context, host, remote, bin string, guard bool) (beforeSession bool, err error) {
 	f, err := os.Open(bin)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer f.Close()
 	uploadCtx, touch, stopUpload := newIdleContext(ctx, deployTransferIdle)
@@ -696,9 +742,10 @@ func sshInstall(ctx context.Context, host, remote, bin string, guard bool) error
 	if out, err := cmd.CombinedOutput(); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == deployExitWrapper {
-			return i18n.Err("devices-deploy.wrapper", i18n.Args{"path": remote})
+			return false, i18n.Err("devices-deploy.wrapper", i18n.Args{"path": remote})
 		}
 		timedOut := errors.Is(uploadCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		beforeSession = !timedOut && ctx.Err() == nil && sshBeforeSession(err, string(out))
 		if timedOut {
 			err = context.DeadlineExceeded
 		}
@@ -709,9 +756,9 @@ func sshInstall(ctx context.Context, host, remote, bin string, guard bool) error
 		case timedOut && !strings.Contains(msg, err.Error()):
 			msg = msg + ": " + err.Error()
 		}
-		return explain(i18n.Err("devices-deploy.install_failed", i18n.Args{"err": msg}), err)
+		return beforeSession, explain(i18n.Err("devices-deploy.install_failed", i18n.Args{"err": msg}), err)
 	}
-	return nil
+	return false, nil
 }
 
 // deployWait bounds how long waitDeployed waits for the machine to come back (variables for tests): the new node
@@ -811,53 +858,57 @@ func (m *Machine) waitDeployedFrom(ctx context.Context, target string, base depl
 	return i18n.Err("devices-deploy.still_old", i18n.Args{"version": cmp.Or(info.Version, "unknown")})
 }
 
-// updateNodes redeploys each connected machine whose node is not the hub's build, one at a time, and queues the
-// update of an offline one reached over its link or connector (devices.update_nodes: the hub updated itself and put
-// the release's node binaries where "Redeploy" takes them).
+// updateNodes redeploys each connected machine whose node is not the hub's build, one at a time (in the fleet's queue
+// of updates, fleet_updates.go), and queues the update of an offline one reached over its link or connector for its
+// next connection (devices.update_nodes: the hub updated itself and put the release's node binaries where "Redeploy"
+// takes them).
 func (d *Devices) updateNodes(ctx context.Context) {
 	if !d.config().AutoUpdateNodes {
 		return
 	}
+	work := false
 	for _, m := range d.machinesNow() {
-		m.mu.Lock()
-		temporary := m.cfg.Kind == "local" && !m.residentUpdateLocked()
-		online, info := m.online, m.info
-		offlineLinked := !online && !temporary && m.rpcDeploymentLocked()
-		m.mu.Unlock()
-		if temporary || isMacBundleManaged(info) {
-			continue
+		if m.updateAfterHub(ctx, false) {
+			work = d.fleetUpdates.add(m, func(ctx context.Context) { m.updateAfterHub(ctx, true) }) || work
 		}
-		if offlineLinked {
-			if err := m.queueOfflineNodeUpdate(ctx); err != nil {
-				d.logf("update: [%s] queue node update: %v", m.cfg.ID, err)
-			}
-			continue
+	}
+	if work {
+		d.workFleetUpdates()
+	}
+}
+
+// updateAfterHub is updateNodes for one machine: whether it is to be sent the hub's build now, and with start (its turn
+// in the fleet's queue) its update started. An offline one reached over its link or connector has the update queued
+// for its next connection instead.
+func (m *Machine) updateAfterHub(ctx context.Context, start bool) bool {
+	if !m.d.config().AutoUpdateNodes {
+		return false
+	}
+	m.mu.Lock()
+	temporary := m.cfg.Kind == "local" && !m.residentUpdateLocked()
+	online, info := m.online, m.info
+	offlineLinked := !online && !temporary && m.rpcDeploymentLocked()
+	m.mu.Unlock()
+	if temporary || isMacBundleManaged(info) {
+		return false
+	}
+	if offlineLinked {
+		if err := m.queueOfflineNodeUpdate(ctx); err != nil {
+			m.d.logf("update: [%s] queue node update: %v", m.cfg.ID, err)
 		}
-		if !online || !buildDiffers(d.hubVersion(), info.Version) {
-			continue
-		}
+		return false
+	}
+	if !online || !buildDiffers(m.d.hubVersion(), info.Version) {
+		return false
+	}
+	if start {
 		// An explicit package check must look beyond a cached fallback. A
 		// private publisher may have activated the exact build since then.
 		if err := m.startAutoDeploy(); err != nil {
-			d.logf("update: [%s] %v", m.cfg.ID, err)
-			continue
-		}
-		for i := 0; i < 500; i++ { // cap fleet serialization per machine so one slow update does not block the rest
-			m.mu.Lock()
-			// A machine waiting for its work to finish (#23086) does not hold the rest of the fleet; one that is idle and
-			// only passing through waiting_idle still goes before the next.
-			busy := m.deploying && !m.deployIdleHeld
-			m.mu.Unlock()
-			if !busy {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2 * time.Second):
-			}
+			m.d.logf("update: [%s] %v", m.cfg.ID, err)
 		}
 	}
+	return true
 }
 
 // updateOnConnect gives a machine that comes back on another node build the hub's own (conn.go serve has just
@@ -875,35 +926,46 @@ func (d *Devices) updateNodes(ctx context.Context) {
 // on the computer answers now, such as a resident node that started after the update and that the ssh relay hands
 // the connection to (#24268), or a build put back by hand. The record keeps that this was the second attempt, so a
 // machine back on another build again waits for Redeploy.
+//
+// The build goes in its turn in the fleet's queue (fleet_updates.go, #28256): at once when no other machine is
+// updating, else after them, so computers that reconnect together after a hub restart are updated one by one.
 func (m *Machine) updateOnConnect(ctx context.Context) {
+	if m.offerHubBuild(ctx, false) {
+		m.d.queueFleetUpdate(m, func(ctx context.Context) { m.offerHubBuild(ctx, true) })
+	}
+}
+
+// offerHubBuild is updateOnConnect's look at the machine: whether it is to be sent the hub's build, and with send (its
+// turn in the fleet's queue, where it looks again) the build sent.
+func (m *Machine) offerHubBuild(ctx context.Context, send bool) bool {
 	if !m.d.config().AutoUpdateNodes {
-		return
+		return false
 	}
 	m.mu.Lock()
 	online, deploying, info := m.online, m.deploying, m.info
 	temporary := m.cfg.Kind == "local" && !m.residentUpdateLocked()
 	m.mu.Unlock()
 	if temporary || isMacBundleManaged(info) || m.d.hubVersion() == "" || !online || deploying {
-		return
+		return false
 	}
 	if m.d.linkSwitchUnfinished(m.cfg.ID) { // nothing recorded: the next connection after the switch looks again
-		return
+		return false
 	}
 	// The hub's build, or the release's its platform resolves to. Not known while the release site is away: nothing is
 	// sent or recorded then (a queued update waits too), and the next connection looks again.
 	pkg, known := m.d.resolvedPackageKnown(ctx, info)
 	if !known {
 		m.d.logf("[%s] node %s: which build it should run is not known now (the release site does not answer)", m.cfg.ID, info.Version)
-		return
+		return false
 	}
 	version := pkg.Version
 	if !nodeMismatch(version, info) {
-		return
+		return false
 	}
 	if pkg.Fallback {
 		// Another version than the hub's: offered on the machine's card, sent only when someone chooses Redeploy.
 		m.d.logf("[%s] node %s is not build %s, a fallback (not the hub's version): sent only on Redeploy", m.cfg.ID, info.Version, version)
-		return
+		return false
 	}
 	resend := false
 	if m.d.opts.Store != nil {
@@ -912,12 +974,15 @@ func (m *Machine) updateOnConnect(ctx context.Context) {
 		switch {
 		case err != nil:
 			m.d.logf("[%s] read the last node update: %v", m.cfg.ID, err)
-			return
+			return false
 		case found && record.Target == version && record.State == "succeeded" && !record.Resent:
 			resend = true
 		case found && record.Target == version:
-			return // this build was tried already: a queued one continues in nodeUpdateConnected, a failed one waits for Redeploy
+			return false // this build was tried already: a queued one continues in nodeUpdateConnected, a failed one waits for Redeploy
 		}
+	}
+	if !send {
+		return true
 	}
 	start := m.startAutoDeploy
 	if resend {
@@ -942,6 +1007,7 @@ func (m *Machine) updateOnConnect(ctx context.Context) {
 		m.d.changed()
 		m.saveDeployOutcome(ctx, deployOutcome{target: version, from: info.Version, prevInstance: prevInstance, auto: true, resent: resend}, err)
 	}
+	return true
 }
 
 // deployOutcome is which deploy saveDeployOutcome keeps: its target build, the build the machine ran before it

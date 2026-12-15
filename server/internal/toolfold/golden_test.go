@@ -5,9 +5,8 @@ import (
 	"testing"
 )
 
-// TestLegacyTablesPinned pins the tables moved verbatim from assistant/tool_loading.go at the ST1 base
-// (origin/main 5773b594c3). Adding or dropping a name is a reviewed policy change; the root package's
-// TestCoreToolsPinned additionally pins the shared core list through its alias.
+// TestLegacyTablesPinned pins the tables moved verbatim from assistant/tool_loading.go. Adding or dropping a name
+// is a deliberate policy change.
 func TestLegacyTablesPinned(t *testing.T) {
 	wantCore := []string{
 		"agent_archive", "agent_interrupt", "agent_read", "agent_send", "agent_start", "agent_supervise", "agents_list",
@@ -89,7 +88,7 @@ func referenceLegacyMarks(names []string, f legacyFacts) (deferMark, guideMark [
 	return deferMark, guideMark
 }
 
-// goldenNames is the broad fixture: every migrated table name, every new scene core, every S2 name and a set of
+// goldenNames is the broad fixture: every migrated table name, every new scene core, every high-sensitivity name and a set of
 // ordinary extension/connector names.
 func goldenNames() []string {
 	names := []string{
@@ -266,8 +265,10 @@ func TestLegacyBranchKeyNames(t *testing.T) {
 
 	// Work Guide flags the catalog members; a clean round removes task_plan and grant-safe tools from the flag.
 	p = decide(legacyFacts{deferring: true, guide: true})
-	if _, g := mark(p, "todo_get"); !g {
-		t.Error("workGuide: todo_get must be WorkGuideTool")
+	for _, name := range []string{"task_get", "task_list", "todo_get"} {
+		if _, g := mark(p, name); !g {
+			t.Errorf("workGuide: %s must be WorkGuideTool", name)
+		}
 	}
 	if _, g := mark(p, "inbox_move"); g {
 		t.Error("workGuide: inbox_move must not be WorkGuideTool")

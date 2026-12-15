@@ -34,10 +34,35 @@ describe("Settings › Labs copy", () => {
     }
   });
 
+  it.each(Object.entries(locales))("%s explains what the Health layout changes and what rollback keeps", (_language, copy) => {
+    expect(copy.health_workspace_title.trim()).not.toBe("");
+    expect(copy.health_workspace_activation.trim()).not.toBe("");
+    expect(copy.health_workspace_rollback.trim()).not.toBe("");
+    expect(copy.health_workspace_requires_health).toContain("›");
+    expect(copy.health_workspace_preview_today).not.toBe(copy.health_workspace_preview_chat);
+  });
+
+  it.each([
+    [en, "Off by default", "default assistant", "keeps"],
+    [zhHans, "默认关闭", "默认助手", "保留"],
+    [ja, "初期設定ではオフ", "既定のアシスタント", "保持"],
+  ] as const)("explains the strength trial's default, scope, activation, and rollback", (copy, off, scope, kept) => {
+    expect(copy.health_strength_atlas_hint).toContain(off);
+    expect(copy.health_strength_atlas_scope).toContain(scope);
+    expect(copy.health_strength_atlas_activation).not.toBe("");
+    expect(copy.health_strength_atlas_rollback).toContain(kept);
+  });
+
   it("keeps settings-labs locale keys identical across en, ja, and zh-Hans", () => {
     const enKeys = Object.keys(en).sort();
     expect(Object.keys(ja).sort()).toEqual(enKeys);
     expect(Object.keys(zhHans).sort()).toEqual(enKeys);
+  });
+
+  it.each(Object.entries(locales))("%s counts only the supported switches in the workspace summary and shortcut", (_language, copy) => {
+    expect(copy.collaboration_workspace_status).toContain("{count}");
+    expect(copy.collaboration_workspace_status).toContain("{total}");
+    expect(copy.collaboration_workspace_enable_all).not.toMatch(/three|3|三项|3つ/i);
   });
 
   it.each(Object.entries(locales))("%s drops the graduated Settings preview card copy", (_language, copy) => {

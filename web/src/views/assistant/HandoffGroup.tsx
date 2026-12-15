@@ -1,33 +1,172 @@
+import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 // Collapsible summary card and consecutive-run batching for multi-task hand-offs (#17766).
 // Loaded with task feed entries, keeping the grouping and its copy off the cold first screen.
-import { Fragment, memo, useContext, useId, useMemo, useState } from "react";
-import { field, itemPlan, useFeed, type FeedItem, type PlanTask, type TaskPlan } from "../../lib/feed";
-import { interruption, isSupersededFailedStart, todoStatus, type Todo } from "../../lib/todos";
+import { Fragment, memo, useContext, useEffect, useId, useMemo, useState } from "react";
+import { feedItemManager, field, itemPlan, useFeed, type FeedItem, type PlanTask, type TaskPlan } from "../../lib/feed";
+import { interruption, isSupersededFailedStart, todoStatus, type Todo, type TodoAgent } from "../../lib/todos";
 import { supersededFailedStarts, supersededFailedStartTargets, type SupersededTarget } from "../../lib/todo-triage";
 import { stateOf } from "../../lib/format";
 import { stateCount } from "../../lib/state-labels";
+import { conversationManager, defaultManager, routedConversationManager } from "../../lib/manager-choice";
 import { taskPlacementWait } from "../../lib/start-retry";
 import { taskSessionLookup, useStore, type State } from "../../lib/store";
+import { missingTodoState, type MissingTodoSync } from "../../lib/handoff-todo-sync";
 import { useStoreRows } from "../../lib/store-rows";
+import { lookUpTodo } from "../../lib/todo-lookup";
 import { cx } from "../../ui/atoms";
-import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
 import {
-  feedWake,
   HANDOFF_COLLAPSE_MIN,
   HandoffCard,
   HandoffGroupStateContext,
   isMainHandover,
   planTaskTodo,
   sessionIn,
-  TASK_LINE_SLACK_MS,
-  taskHandoffs,
+  whyNotStarted,
   type Handoff,
+  type HandoffWake,
 } from "./Handoff";
+
+const SAME_HANDOFF_MS = 120_000;
+export const TASK_LINE_SLACK_MS = 30_000;
+
+/** A `task` feed item's wake; anything else (none, an older hub) is New. */
+export function feedWake(wake: string | undefined): HandoffWake {
+  return wake === "active" || wake === "resumed" ? wake : "created";
+}
+
+/** The Agents a card stands for (#11854). */
+export function handoffAgents(agents: TodoAgent[], since?: string, fallback = true, slack = 0): TodoAgent[] {
+  const started = agents.filter((a) => !a.start_error);
+  const at = (a: TodoAgent) => Date.parse(a.linked_at);
+  const anchor = since ? Date.parse(since) : NaN;
+  if (Number.isFinite(anchor) && started.every((a) => Number.isFinite(at(a)))) {
+    const after = started.filter((a) => at(a) >= anchor - slack);
+    if (after.length > 0) {
+      const first = Math.min(...after.map(at));
+      return after.filter((a) => at(a) - first <= SAME_HANDOFF_MS);
+    }
+    if (!fallback) return [];
+  }
+  const time = (a: TodoAgent) => Date.parse(a.linked_at) || 0;
+  const current = started.filter((a) => !a.released_at);
+  if (current.length > 0) {
+    const last = Math.max(...current.map(time));
+    return current.filter((a) => last - time(a) <= SAME_HANDOFF_MS);
+  }
+  const released = (a: TodoAgent) => Date.parse(a.released_at ?? "") || time(a);
+  const latest = started.reduce<TodoAgent | undefined>((best, a) => (!best || released(a) > released(best) ? a : best), undefined);
+  return latest ? [latest] : [];
+}
+
+type HandoffPlan = Pick<Handoff, "key" | "title" | "preset" | "presetDisplayName" | "manager" | "agentKind" | "launcher" |
+  "placementWait" | "quotaNote" | "waitingPrerequisites" | "waitingPrerequisiteLine" | "waitingPrerequisiteTitles" | "startingFromQueue"> & {
+  error?: string;
+  todoId?: string;
+  todoWriteSeq?: number;
+  /** Legacy-hub confirmation: an explicit refetch finished, and when this id was first seen. */
+  legacyRefetchDone?: boolean;
+  firstSeenAt?: number;
+  /** The to-do's own read answered 404 (State.todoGone). */
+  deleted?: boolean;
+  superseded?: boolean;
+  coveredBy?: { id?: string; title?: string };
+};
+
+/** A task's cards: one per primary Agent the hand-off went to (excluding worker-spawned subagents), or one for the
+ *  task while it has none: starting, why it did not start, covered by another task, or gone. */
+export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | undefined, wake: HandoffWake, plans: Record<string, TaskPlan>, sync: MissingTodoSync, since?: string, slack = 0): Handoff[] {
+  // a task made of a running Agent, or resumed: its Agent may be linked before the line; one a plan started never is
+  const linked = (todo?.agents ?? []).filter((agent) => agent.source !== "spawned");
+  const shown = handoffAgents(linked, since, wake === "active" || wake === "resumed" || Boolean(planned?.superseded), slack);
+  const { preset, presetDisplayName, manager, agentKind, launcher } = planned ?? {};
+  if (todo && shown.length > 0) {
+    return shown.map((a) => ({
+      key: `${a.machine_id}/${a.session_id}`, title: todo.title, wake, mid: a.machine_id, sid: a.session_id,
+      agentTitle: a.title, todo: todo.id, quotaNote: planned?.quotaNote,
+      preset, presetDisplayName, manager, agentKind: a.agent || agentKind, launcher,
+    }));
+  }
+  const viewSuperseded = Boolean(todo && isSupersededFailedStart(todo));
+  if (viewSuperseded || planned?.coveredBy) {
+    const targetId = todo?.view?.line?.args?.todo_id?.trim() || planned?.coveredBy?.id?.trim() || undefined;
+    const targetTitle = todo?.view?.line?.args?.todo_title?.trim() || planned?.coveredBy?.title?.trim() || undefined;
+    return [{
+      key: todo ? `todo:${todo.id}` : (planned?.key ?? "task"),
+      title: todo?.title ?? planned?.title ?? "",
+      wake: wake === "started" ? "created" : wake,
+      todo: todo?.id,
+      covered: true,
+      coveredTodoId: targetId,
+      coveredTodoTitle: targetTitle,
+    }];
+  }
+  const failure = ((todo ? whyNotStarted(todo, plans) : undefined) ?? planned?.error)?.trim();
+  const firstSeenElapsed = planned?.firstSeenAt ? Date.now() - planned.firstSeenAt : 0;
+  const cardAt = since ? Date.parse(since) : NaN;
+  const legacyElapsed = Number.isFinite(cardAt) ? Math.max(firstSeenElapsed, Date.now() - cardAt) : firstSeenElapsed;
+  const missing = !todo && planned?.todoId ? missingTodoState({
+    todoId: planned.todoId,
+    entryWriteSeq: planned.todoWriteSeq,
+    placementWait: planned?.placementWait,
+    sync: {
+      ...sync,
+      legacyRefetchDone: planned.legacyRefetchDone,
+      legacyElapsedMs: legacyElapsed,
+    },
+  }) : undefined;
+  // a caught-up list without the row does not prove it gone: the list keeps only the newest closed to-dos. The row's
+  // own read does (lib/todo-lookup.ts): it brings a closed row in, or answers 404 for a deleted one.
+  const deleted = !todo && Boolean(planned?.deleted);
+  const checking = !todo && !deleted && !failure && missing === "gone";
+  const ended = !failure && (todo ? Boolean(todo.done_at) : deleted);
+  const waitingPrerequisites = !ended && !failure && Boolean(planned?.waitingPrerequisites);
+  return [{
+    key: todo ? `todo:${todo.id}` : (planned?.key ?? "task"),
+    title: todo?.title ?? planned?.title ?? "",
+    wake: wake === "started" ? "created" : wake,
+    todo: todo?.id,
+    preset, presetDisplayName, manager, agentKind, launcher,
+    failure: failure || undefined,
+    ended: ended || undefined,
+    checking: checking || undefined,
+    missingTodoId: !todo ? planned?.todoId : undefined,
+    todoWriteSeq: planned?.todoWriteSeq,
+    placementWait: !ended && !failure ? planned?.placementWait : undefined,
+    quotaNote: failure ? undefined : planned?.quotaNote,
+    waitingPrerequisites: waitingPrerequisites || undefined,
+    waitingPrerequisiteLine: waitingPrerequisites ? planned?.waitingPrerequisiteLine : undefined,
+    waitingPrerequisiteTitles: waitingPrerequisites ? planned?.waitingPrerequisiteTitles : undefined,
+    startingFromQueue: !ended && !failure && !waitingPrerequisites && planned?.startingFromQueue ? true : undefined,
+  }];
+}
 
 const HANDOFF_PREREQ_INLINE_LIMIT = 3;
 const PREREQ_QUEUE_KEYS = new Set(["todo_blockers", "request_prerequisites"]);
+
+function todoSync(state: State): MissingTodoSync {
+  return {
+    loaded: state.todosLoaded,
+    syncedWriteSeq: state.todoWriteSeq,
+    refreshPending: state.todoRefreshing,
+  };
+}
+
+function legacyRefetch(state: State, id: string | undefined) {
+  const firstSeenAt = id ? state.todoFirstSeen[id] : undefined;
+  return {
+    legacyRefetchDone: Boolean(id && state.todoRefetchDone[id]),
+    firstSeenAt,
+    deleted: Boolean(id && state.todoGone[id]),
+  };
+}
+
+function legacyElapsed(firstSeenAt: number | undefined, cardAt: string | undefined): number {
+  const first = firstSeenAt ? Date.now() - firstSeenAt : 0;
+  const parsed = cardAt ? Date.parse(cardAt) : NaN;
+  return Number.isFinite(parsed) ? Math.max(first, Date.now() - parsed) : first;
+}
 
 interface HandoffPrerequisiteState {
   hadPrerequisites: boolean;
@@ -202,7 +341,8 @@ export function handoffLiveBucket(h: Handoff, s: State, superseded?: ReadonlySet
     if (h.todo && (superseded ?? supersededFailedStarts(s.todos, Date.now())).has(h.todo)) return "covered";
     return "failed";
   }
-  if (h.ended) return "done";
+  // a caught-up list holds every open to-do: one it lacks is closed or deleted, either way not running
+  if (h.ended || h.checking) return "done";
   if (todoItem?.done_at) return "done";
   if (h.waitingPrerequisites || (todoItem && resolveHandoffPrerequisites(todoItem, undefined, undefined, s.todos).waiting)) {
     return "waiting_prerequisites";
@@ -251,10 +391,6 @@ export function handoffStatusSummary(buckets: readonly HandoffBucket[]): Handoff
   return out;
 }
 
-/** How many of a group's rows show before **Show all N** (P6 N3, the owner 2026-12-06): a long dispatch keeps the chat
- *  readable, and the head's counts say what the rest are doing. */
-export const HANDOFF_ROWS_SHOWN = 5;
-
 /** The tasks a handover carried into this conversation (the main conversation's handover): one row that opens to them,
  *  folded at first, each with its task's own state. Not progress the conversation started, so not P6's group. */
 function CarriedOverGroup({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey: string }) {
@@ -300,8 +436,14 @@ function HandoffGroup({ handoffs, groupKey, carriedOver }: { handoffs: Handoff[]
 }
 
 function DispatchGroup({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey: string }) {
+  const rpgIcons = useRpgRoleIcons();
+  const groupRole = useStore((s) => {
+    if (!rpgIcons) return undefined;
+    const roles = handoffs.map((h) => rpgIcons.sessionRpgRole(h.mid && h.sid ? sessionIn(s, h.mid, h.sid) : undefined));
+    return roles.includes("orc") ? "orc" : roles.includes("goblin") ? "goblin" : "skeleton";
+  });
   const groupState = useContext(HandoffGroupStateContext);
-  const [all, setAll] = useState(() => groupState?.get(groupKey) ?? false);
+  const [expanded, setExpanded] = useState(() => groupState?.get(groupKey) ?? false);
   const listId = useId();
   // Primitive string selector so unrelated store pushes never re-render the summary group.
   const bucketKey = useStore((s) => {
@@ -313,53 +455,61 @@ function DispatchGroup({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey: 
   const segments = handoffStatusSummary(buckets);
   const dispatchedCount = handoffs.filter((h) => !h.planSkipped).length;
   const showSummary = (dispatchedCount > 0 || segments.length > 1 || segments[0]?.bucket !== "covered");
-  const folds = handoffs.length > HANDOFF_ROWS_SHOWN;
-  const shown = folds && !all ? handoffs.slice(0, HANDOFF_ROWS_SHOWN) : handoffs;
   const toggle = () => {
-    setAll((prev) => {
+    setExpanded((prev) => {
       const next = !prev;
       groupState?.set(groupKey, next);
       return next;
     });
   };
   return (
-    // one card: a one-line head counting the hand-offs, then each as a progress row (P6 Q3; no card inside a card, the
-    // owner 2026-12-04). overflow-clip (not hidden) rounds the corners without becoming a scroll box, so a code head in
-    // a hand-off row sticks to the conversation scroller (#25169).
-    <div data-handoff-cards={handoffs.length} data-handoff-group={folds ? (all ? "expanded" : "collapsed") : "open"} className="w-full min-w-0 overflow-clip rounded-card bg-surface shadow-card">
-      <div data-handoff-group-head className="flex min-h-8 min-w-0 items-center gap-2 px-3.5 pt-2 pb-1.5 text-label text-ink-2">
-        <Icon name="cornerDownRight" size={13} stroke={2} className="shrink-0" />
-        <span className="min-w-0 truncate font-medium tabular-nums">
-          {dispatchedCount > 0
-            ? t("assistant-tasks.multi_handoff_title", { count: dispatchedCount })
-            : t("assistant-tasks.multi_handoff_covered", { count: handoffs.length })}
-        </span>
-        {/* tabular figures: a proportional 1 is half a 2's width, so "1 个" read as unspaced beside "2 个" */}
-        {showSummary && (
-          <span data-handoff-group-summary className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5 tabular-nums">
-            {segments.map((seg, i) => (
-              <Fragment key={seg.bucket}>
-                {i > 0 && <span aria-hidden className="text-ink-3">·</span>}
-                <span
-                  data-handoff-summary-state={seg.bucket}
-                  className={cx(
-                    "whitespace-nowrap",
-                    seg.tone === "danger" ? "font-medium text-red" : seg.tone === "attention" ? "font-medium text-status-needs-ink" : "text-ink-3",
-                  )}
-                >
-                  {seg.label}
-                </span>
-              </Fragment>
-            ))}
+    // one card: a collapsible summary head counting the hand-offs and live states, opening all rows in one click
+    // (#30149; no card inside a card, the owner 2026-12-04). overflow-clip (not hidden) rounds the corners without
+    // becoming a scroll box, so a code head in a hand-off row sticks to the conversation scroller (#25169).
+    <div data-handoff-cards={handoffs.length} data-handoff-group={expanded ? "expanded" : "collapsed"} className="w-full min-w-0 overflow-clip rounded-card bg-surface shadow-card">
+      <button
+        type="button"
+        data-handoff-group-head
+        data-handoff-group-toggle
+        aria-expanded={expanded}
+        aria-controls={expanded ? listId : undefined}
+        onClick={toggle}
+        className="group flex min-h-11 w-full min-w-0 items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-hover focus-visible:outline-none focus-visible:bg-hover"
+      >
+        {rpgIcons && groupRole ? <rpgIcons.RpgRoleIcon role={groupRole} size={22} /> : <Icon name="cornerDownRight" size={14} stroke={2} className="shrink-0 text-ink-2" />}
+        <span className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+          <span className="min-w-0 truncate text-meta leading-5 font-medium text-ink tabular-nums">
+            {dispatchedCount > 0
+              ? t("assistant-tasks.multi_handoff_title", { count: dispatchedCount })
+              : t("assistant-tasks.multi_handoff_covered", { count: handoffs.length })}
           </span>
-        )}
-      </div>
-      <div id={listId} data-handoff-group-list className="divide-y divide-line border-t border-line">
-        {shown.map((h) => <HandoffCard key={h.key} handoff={h} row />)}
-      </div>
-      {folds && (
-        <div className="border-t border-line px-2 py-1">
-          <DisclosureButton kind="all" count={handoffs.length} open={all} onToggle={toggle} controls={listId} testId="handoff-group-more" />
+          {/* tabular figures: a proportional 1 is half a 2's width, so "1 个" read as unspaced beside "2 个" */}
+          {showSummary && (
+            <span data-handoff-group-summary className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-label leading-4 tabular-nums">
+              {segments.map((seg, i) => (
+                <Fragment key={seg.bucket}>
+                  {i > 0 && <span aria-hidden className="text-ink-3">·</span>}
+                  <span
+                    data-handoff-summary-state={seg.bucket}
+                    className={cx(
+                      "whitespace-nowrap",
+                      seg.tone === "danger" ? "font-medium text-red" : seg.tone === "attention" ? "font-medium text-status-needs-ink" : "text-ink-2",
+                    )}
+                  >
+                    {seg.label}
+                  </span>
+                </Fragment>
+              ))}
+            </span>
+          )}
+        </span>
+        {/* Show all / Collapse: said to assistive technology, drawn as the chevron alone */}
+        <span className="sr-only">{expanded ? t("chat-interactions.collapse") : t("assistant-tasks.multi_handoff_expand")}</span>
+        <Icon name="chevron" size={14} stroke={2.2} className={cx("shrink-0 text-ink-3 transition-transform duration-200 group-hover:text-ink", expanded && "rotate-180")} />
+      </button>
+      {expanded && (
+        <div id={listId} data-handoff-group-list className="divide-y divide-line border-t border-line">
+          {handoffs.map((h) => <HandoffCard key={h.key} handoff={h} row />)}
         </div>
       )}
     </div>
@@ -402,10 +552,14 @@ function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, state: St
     const placementWait = taskPlacementWait(task);
     const startingFromQueue = Boolean(task.queue?.claimed)
       || (prereq.hadPrerequisites && !prereq.waiting && !placementWait && (!task.queue || (task.queue.key !== undefined && PREREQ_QUEUE_KEYS.has(task.queue.key))));
+    const manager = plan.manager ?? todo?.manager ?? conversationManager(plan.conversation) ?? routedConversationManager(plan.conversation) ?? defaultManager();
     return taskHandoffs(todo, {
       key: `${plan.id}/${i}`, title: task.title, error: task.error, todoId: id, superseded,
-      preset: task.resolved ? task.resolved.preset : task.dispatch?.tier,
+      todoWriteSeq: task.todo_write_seq,
+      ...legacyRefetch(state, id),
+      preset: task.resolved ? task.resolved.preset : task.dispatch?.tier || task.tier,
       presetDisplayName: task.resolved?.preset_display_name,
+      manager,
       agentKind: task.resolved?.agent || task.resolved?.runtime,
       launcher: task.resolved?.legacy_launcher || task.dispatch?.launcher || task.launcher,
       coveredBy,
@@ -414,7 +568,7 @@ function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, state: St
       waitingPrerequisiteLine: prereq.line,
       waitingPrerequisiteTitles: prereq.tooltip,
       startingFromQueue,
-    }, task.continues ? "continuation" : "started", plans, state.todosLoaded, since);
+    }, task.continues ? "continuation" : "started", plans, todoSync(state), since);
   });
 }
 
@@ -425,6 +579,12 @@ export function PlanHandoffs({ plan, since, groupKey }: { plan: TaskPlan; since?
 }
 
 function HandoffCards({ handoffs, groupKey, carriedOver }: { handoffs: Handoff[]; groupKey: string; carriedOver?: boolean }) {
+  // a task the caught-up list lacks reads its own row (lib/todo-lookup.ts), folded or not; here, not in the store, so
+  // the read stays off the first screen. A failed one is asked again once a list read has passed.
+  const checking = handoffs.flatMap((h) => (h.checking && h.missingTodoId ? [h.missingTodoId] : [])).join(" ");
+  useEffect(() => {
+    for (const id of checking.split(" ")) if (id) lookUpTodo(id);
+  }, [checking]);
   if (handoffs.length === 0) return null;
   if (carriedOver || handoffs.length >= HANDOFF_COLLAPSE_MIN) {
     return <HandoffGroup handoffs={handoffs} groupKey={groupKey} carriedOver={carriedOver} />;
@@ -449,9 +609,20 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
         if (!id || seen.has(id)) continue;
         seen.add(id);
         const todo = s.todos.find((x) => x.id === id);
+        const legacy = legacyRefetch(s, id);
+        const checking = !todo && !legacy.deleted && missingTodoState({
+          todoId: id,
+          entryWriteSeq: item.todo_write_seq,
+          sync: {
+            ...todoSync(s),
+            legacyRefetchDone: legacy.legacyRefetchDone,
+            legacyElapsedMs: legacyElapsed(legacy.firstSeenAt, item.at),
+          },
+        }) === "gone";
         out.push({
           key: id, todo: todo?.id, title: todo?.title ?? "", wake: "active",
-          taskStatus: todo && todoStatus(todo, lookup), ended: !todo && s.todosLoaded,
+          taskStatus: todo && todoStatus(todo, lookup), ended: !todo && legacy.deleted, checking: checking || undefined,
+          missingTodoId: todo ? undefined : id, todoWriteSeq: item.todo_write_seq,
         });
         continue;
       }
@@ -468,9 +639,13 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
         if (planned) continue;
         const wake = feedWake(field(item, "wake"));
         const todo = s.todos.find((x) => x.id === item.ref);
+        const manager = todo?.manager ?? feedItemManager(item) ?? defaultManager();
         const prereq = resolveHandoffPrerequisites(todo, undefined, undefined, s.todos);
         for (const h of taskHandoffs(todo, {
           key: item.id, title: "", todoId: item.ref,
+          todoWriteSeq: item.todo_write_seq,
+          ...legacyRefetch(s, item.ref),
+          manager,
           preset: field(item, "preset"),
           presetDisplayName: field(item, "preset_display_name"),
           agentKind: field(item, "agent") || field(item, "runtime"),
@@ -480,7 +655,7 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
           waitingPrerequisiteLine: prereq.line,
           waitingPrerequisiteTitles: prereq.tooltip,
           startingFromQueue: prereq.hadPrerequisites && !prereq.waiting,
-        }, wake, plans, s.todosLoaded, item.at, TASK_LINE_SLACK_MS)) {
+        }, wake, plans, todoSync(s), item.at, TASK_LINE_SLACK_MS)) {
           const key = seen.has(h.key) ? `${item.id}:${h.key}` : h.key;
           seen.add(key);
           out.push(key === h.key ? h : { ...h, key });

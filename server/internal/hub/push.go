@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -41,7 +42,7 @@ type Pusher struct {
 	quiesce *writeQuiescer
 	logf    func(string, ...any)
 	traffic func(trafficKey, int64, time.Duration)
-	// direct: the hub's own APNs key. Set, every push goes straight to APNs as before; nil, through the relay.
+	// direct is the hub's APNs key for its configured topic.
 	direct *apns.Client
 	// relay posts to the devices' relays over connections kept between pushes (apns.NewTransport, #4800).
 	relay *http.Client
@@ -106,8 +107,10 @@ type Pusher struct {
 	todoPushes todoPushBook
 	// notifyCooldowns: atomic keyless notify_user reservations and delivered ten-minute cooldowns
 	// (push_todo_dedup.go), bounded independently of the twelve-hour structured-key rule.
-	notifyCooldowns notifyCooldownBook
-	saveMu          sync.Mutex // one device row write at a time, always the latest state (register, setPrefsBy, renewal, forget, maintenance)
+	notifyCooldowns pushburst.CooldownBook
+	// burst bounds bursts of distinct ordinary alert pushes and repeated pushes for one pending card.
+	burst  pushburst.Limiter
+	saveMu sync.Mutex // one device row write at a time, always the latest state (register, setPrefsBy, renewal, forget, maintenance)
 	// storeTimeout bounds each device row write, which never runs under mu; tests shorten it.
 	storeTimeout time.Duration
 	// prefsEdit holds one change of a device's settings from its read to its write (editPrefs); taken before saveMu
@@ -374,14 +377,25 @@ func (p *Pusher) writeDeviceIn(parent context.Context, d Device) error {
 	return nil
 }
 
-// relayed: this device can be pushed through its relay (the hub has no key of its own).
+// directFor selects direct APNs delivery independently of per-push-type token checks.
+func (p *Pusher) directFor(d Device) bool {
+	if p.direct == nil {
+		return false
+	}
+	if p.direct.Cfg.Topic == "" {
+		return true
+	}
+	return d.Topic == p.direct.Cfg.Topic || d.Topic == "" && d.RelayURL == ""
+}
+
+// relayed reports whether this device can be pushed through its registered relay.
 func (p *Pusher) relayed(d Device) bool {
-	return !p.privateOnly && p.direct == nil && d.RelayURL != "" && d.RelayGrant != "" && d.PushKey != ""
+	return !p.privateOnly && !p.directFor(d) && d.RelayURL != "" && d.RelayGrant != "" && d.PushKey != ""
 }
 
 // reachable: a push to this device can go anywhere.
 func (p *Pusher) reachable(d Device) bool {
-	if p.direct != nil {
+	if p.directFor(d) {
 		return d.APNSToken != ""
 	}
 	return p.relayed(d)

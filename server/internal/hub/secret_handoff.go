@@ -33,7 +33,8 @@ import (
 // The device that may approve goes to the manager in HTTPRequest.HandoffApprover, never in a header, on an answer to a
 // hand-off card and on one to a card the hub does not hold (after a restart, before the manager reported its cards
 // again): the manager approves a hand-off only with it, so it checks the cards the hub could not. A card's push never
-// offers buttons (interactionPayloadIn), and the Live Activity shows it without Allow / Deny (assistant/fleet_live.go).
+// offers buttons (interactionPayloadIn), and the Live Activity shows it without Allow / Deny
+// (assistant/fleetlive/fleet_live.go).
 
 // featureSecretHandoff: the request approving a hand-off card comes from the card itself, which its client shows whole
 // (what is handed over, from where, to which Agent on which computer). A client sends it on that request only, never in
@@ -114,16 +115,18 @@ func personSent(ctx context.Context) bool {
 }
 
 // originDeviceID returns the hub-authenticated paired user device ID for ctx, or "" when the caller is not a
-// paired user device (master token, extension, pairing code, machine link, peer, or read-only session).
+// paired user device (master token, extension, pairing code, machine link, peer, or read-only session),
+// unless the hub verified an active live voice call for that paired device on a voice delegation route
+// (voice_origin.go).
 func originDeviceID(ctx context.Context) string {
 	p := principalOf(ctx)
-	if p.ID == "" || p.PairHash != "" {
-		return ""
+	if p.ID != "" && p.PairHash == "" && (p.Role == roleFull || p.Role == roleAnswer) {
+		return p.ID
 	}
-	if p.Role != roleFull && p.Role != roleAnswer {
-		return ""
+	if dev, _ := ctx.Value(voiceOriginDeviceKey{}).(string); dev != "" {
+		return dev
 	}
-	return p.ID
+	return ""
 }
 
 // legacyAppOwner checks the direct HTTP request's authenticated owner. principalOf also returns a full role for

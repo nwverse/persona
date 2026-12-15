@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/url"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/formats"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 
 	"github.com/nwverse/persona/server/internal/cliwire"
@@ -990,10 +990,7 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 			group.replied = true
 		}
 	}
-	thread := "larkcli:chat:" + group.chatID
-	if group.threadID != "" {
-		thread += ":thread:" + group.threadID
-	}
+	thread := formats.ConversationKey(group.chatID, group.threadID)
 	if group.handoff {
 		thread += ":handoff:" + latest.MessageID
 	}
@@ -1076,14 +1073,23 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 		thing.Last = releaseSeenKey(latest, c.releaseCardRules)
 		c.inboxMu.Unlock()
 	}
-	if group.addressed || thing.OwnerAssigned {
+	switch {
+	case thing.OwnerAssigned:
+		// A card's role label (负责人/值班人/on-call/assignee…) naming the user is a rule-certain assignment.
 		thing.Tier = connectorwire.TierAction
 		thing.Why = i18n.T(lang, "hub-connectors.larkcli_addressed_rule")
+	case group.addressed:
+		// A plain card @ of the user, or a message @ing the bot, is not yet rule-certain: the model sorts it first
+		// (a real ask vs. an FYI mention), and only its own failure falls back to action.
+		thing.Extra = &connectorwire.ThingExtra{RuleTier: string(connectorwire.TierAction)}
 	}
 	if group.handoff {
 		thing.Kind = "bot_handoff"
 		thing.Tier = connectorwire.TierFYI
 		thing.Why = i18n.T(lang, "hub-connectors.larkcli_handoff_rule")
+		// The handoff rule is itself rule-certain (FYI): it overrides any plain-@-mention Extra.RuleTier set above
+		// rather than leaving a stale "action" alongside the forced FYI tier.
+		thing.Extra = nil
 	}
 	// Keep the CLI's link opaque: it includes the message position and, for a
 	// topic, the source thread. Do not guess a link from a sender or a thread id.
@@ -1091,12 +1097,7 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 		if message.MessageID != latest.MessageID || message.ChatID != group.chatID || group.threadID != "" && topicID(message) != group.threadID {
 			continue
 		}
-		link, err := url.Parse(message.MessageAppLink)
-		if err == nil && link.Scheme == "https" && link.User == nil &&
-			(link.Host == "applink.feishu.cn" || link.Host == "applink.larksuite.com") &&
-			isSourceAppLinkPath(link.Path) {
-			thing.OpenURL = message.MessageAppLink
-		}
+		thing.OpenURL = sourceAppLink(message)
 		break
 	}
 	if thing.At.IsZero() {
@@ -1314,17 +1315,7 @@ func topicID(message adapter.Message) string {
 }
 
 func chatIDFromThread(thread string) (string, bool) {
-	const prefix = "larkcli:chat:"
-	rest, ok := strings.CutPrefix(thread, prefix)
-	if !ok || rest == "" {
-		return "", false
-	}
-	rest, _, _ = strings.Cut(rest, ":release:")
-	rest, _, _ = strings.Cut(rest, ":handoff:")
-	if i := strings.Index(rest, ":thread:"); i >= 0 {
-		rest = rest[:i]
-	}
-	return rest, rest != ""
+	return formats.ChatIDFromThread(thread)
 }
 
 func messageKey(message adapter.Message) string {
@@ -1358,6 +1349,16 @@ func mentionsOwner(message adapter.Message, me string) bool {
 	return false
 }
 
+// cardMentionsOwner: an interactive card's structured @ or responsibility element names the owner. A card's content
+// elements never populate the text Mentions field mentionsOwner reads (they are a separate structured shape,
+// cardOwnerMatch); a plain card @ is now sorted by the model (thingForGroup, Extra.RuleTier) instead of a forced
+// tier, so it needs the same （@了我） signal in Context a text @ gets, or tiers.md's marker-only rule reads the
+// card as never having mentioned the owner at all. Reuses cardAddressesOwner's structured-identity match; the
+// (rarer) compact-card text-name fallback there needs the owner's display name, which this caller does not have.
+func cardMentionsOwner(message adapter.Message, me string) bool {
+	return cardAddressesOwner(message, adapter.AuthStatus{OpenID: me})
+}
+
 // mentionsAll: the message @'s everyone.
 func mentionsAll(message adapter.Message) bool {
 	if atAll.MatchString(rawText(message.Content)) {
@@ -1375,32 +1376,6 @@ func mentionsAll(message adapter.Message) bool {
 func messageTime(message adapter.Message) time.Time {
 	at, _ := parseMessageTime(message)
 	return at
-}
-
-// parseMessageTime also reports whether the CLI only identified the containing minute.
-func parseMessageTime(message adapter.Message) (time.Time, bool) {
-	value := strings.TrimSpace(message.CreateTime)
-	if value == "" {
-		return time.Time{}, false
-	}
-	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
-		return t.UTC(), false
-	}
-	// lark-cli 1.0.99 prints message times as local wall-clock minutes ("2006-01-02 15:04") in the time zone of the
-	// machine running it, which is the hub's. Without this the Inbox cursor never moved past its first two minutes.
-	const wallMinute = "2006-01-02 15:04"
-	for _, layout := range []string{wallMinute + ":05", wallMinute} {
-		if t, err := time.ParseInLocation(layout, value, cliLocation()); err == nil {
-			return t.UTC(), layout == wallMinute
-		}
-	}
-	if n, err := strconv.ParseInt(value, 10, 64); err == nil && n > 0 {
-		if len(value) >= 13 {
-			return time.UnixMilli(n).UTC(), false
-		}
-		return time.Unix(n, 0).UTC(), false
-	}
-	return time.Time{}, false
 }
 
 func after(message, previous adapter.Message) bool {
@@ -1580,7 +1555,7 @@ func contextLines(messages []adapter.Message, me string, runes int) string {
 			name = message.Sender.ID
 		}
 		b.WriteString(name)
-		if mentionsOwner(message, me) {
+		if mentionsOwner(message, me) || cardMentionsOwner(message, me) {
 			b.WriteString(markOwner)
 		}
 		if mentionsAll(message) {

@@ -19,13 +19,20 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -63,6 +70,15 @@ func replyJSON(t *testing.T, v any) json.RawMessage {
 	}
 	return b
 }
+
+const (
+	snapshotTaskLimit     = livesnapshot.TaskLimit
+	snapshotOpenTodoLimit = livesnapshot.OpenTodoLimit
+)
+
+var scopeSnapshot = livesnapshot.Scope
+
+func fitSnapshot(s prompts.Snapshot) string { return livesnapshot.Fit(s, snapshotBudget) }
 
 // bigSnapshot fills every section the snapshot can carry, in Chinese as the real one is (a character is three bytes,
 // the budget counts characters), with lines as long as the sources let them be (#3203).
@@ -396,13 +412,13 @@ type memHistoryStore struct {
 	*fleetMem
 	mu      sync.Mutex
 	history map[searchKey]*db.ConversationHistory
-	items   map[searchKey]map[string]conversationlog.Item
+	items   map[searchKey]map[string]logwire.Item
 }
 
 func newMemHistoryStore() *memHistoryStore {
 	return &memHistoryStore{
 		fleetMem: newFleetMem(), history: map[searchKey]*db.ConversationHistory{},
-		items: map[searchKey]map[string]conversationlog.Item{},
+		items: map[searchKey]map[string]logwire.Item{},
 	}
 }
 
@@ -414,7 +430,7 @@ func (m *memHistoryStore) ConversationHistory(_ context.Context, machine, sid st
 		return nil, nil
 	}
 	cp := *h
-	cp.Coverage = append([]conversationlog.Range(nil), h.Coverage...)
+	cp.Coverage = append([]logwire.Range(nil), h.Coverage...)
 	if h.TailSeq != nil {
 		v := *h.TailSeq
 		cp.TailSeq = &v
@@ -433,16 +449,16 @@ func (m *memHistoryStore) PutConversationPage(_ context.Context, p db.Conversati
 		}
 		h = &db.ConversationHistory{MachineID: p.MachineID, SessionID: p.SessionID, History: p.History}
 		m.history[k] = h
-		m.items[k] = map[string]conversationlog.Item{}
+		m.items[k] = map[string]logwire.Item{}
 	}
 	h.Revision = p.Revision
-	h.Coverage = conversationlog.MergeRanges(h.Coverage, conversationlog.Range{From: p.FromSeq, Through: p.ThroughSeq})
+	h.Coverage = logread.MergeRanges(h.Coverage, logwire.Range{From: p.FromSeq, Through: p.ThroughSeq})
 	if p.Tail {
 		v := p.ThroughSeq
 		h.TailSeq = &v
 	}
 	for _, it := range p.Items {
-		row, err := conversationlog.Bound(it)
+		row, err := logread.Bound(it)
 		if err != nil {
 			return err
 		}
@@ -451,7 +467,7 @@ func (m *memHistoryStore) PutConversationPage(_ context.Context, p db.Conversati
 	return nil
 }
 
-func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]conversationlog.Item, error) {
+func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]logwire.Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := searchKey{machine, sid}
@@ -459,7 +475,7 @@ func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, his
 	if h == nil || h.History != history {
 		return nil, nil
 	}
-	out := make([]conversationlog.Item, 0, len(m.items[k]))
+	out := make([]logwire.Item, 0, len(m.items[k]))
 	for _, row := range m.items[k] {
 		if row.Item.Seq > from && row.Item.Seq <= through {
 			out = append(out, row)
@@ -476,7 +492,7 @@ func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, his
 	return out, nil
 }
 
-func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error) {
+func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]logwire.Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := searchKey{machine, sid}
@@ -487,7 +503,7 @@ func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine
 	if len(needle) == 0 || through <= after || limit <= 0 {
 		return nil, nil
 	}
-	var out []conversationlog.Item
+	var out []logwire.Item
 	for _, row := range m.items[k] {
 		if row.Item.Seq <= after || row.Item.Seq > through {
 			continue
@@ -512,7 +528,7 @@ func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine
 	return out, nil
 }
 
-func (m *memHistoryStore) ConversationItem(_ context.Context, machine, sid, history, itemID string) (*conversationlog.Item, error) {
+func (m *memHistoryStore) ConversationItem(_ context.Context, machine, sid, history, itemID string) (*logwire.Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := searchKey{machine, sid}
@@ -719,7 +735,7 @@ func (m *memConvSwitchTerminalStore) AdoptConversationAliases(_ context.Context,
 	}
 	m.convs[[2]string{machine, session}] = &db.LogicalConversation{
 		MachineID: machine, SessionID: session, Epoch: 1,
-		Segments: []conversationlog.Segment{
+		Segments: []logwire.Segment{
 			reloadSegment(segID, 1, session, engine, "sub", "active"),
 		},
 	}
@@ -979,31 +995,8 @@ var (
 	_ logicalSegmentInputStore = (*memConvSwitchTerminalStore)(nil)
 )
 
-type conversationSwitchTestExecution struct {
-	Machine        string `json:"machine"`
-	Launcher       string `json:"launcher"`
-	Model          string `json:"model"`
-	Effort         string `json:"effort"`
-	PermissionMode string `json:"permission_mode"`
-}
-
-type conversationSwitchTestItem struct {
-	Machine        string                          `json:"machine"`
-	ConversationID string                          `json:"conversation_id"`
-	ExpectedEpoch  int64                           `json:"expected_epoch"`
-	Before         conversationSwitchTestExecution `json:"before"`
-	Target         conversationSwitchTestExecution `json:"target"`
-	OperationID    string                          `json:"operation_id"`
-	Outcome        string                          `json:"outcome"`
-	Reason         string                          `json:"reason"`
-}
-
-type conversationSwitchTestReport struct {
-	BatchID   string                       `json:"batch_id"`
-	Preview   bool                         `json:"preview"`
-	RestoreOf string                       `json:"restore_of"`
-	Items     []conversationSwitchTestItem `json:"items"`
-}
+type conversationSwitchTestItem = convswitch.ConversationSwitchItem
+type conversationSwitchTestReport = convswitch.ConversationSwitchReport
 
 type conversationSwitchTestRig struct {
 	s *Service
@@ -1462,6 +1455,98 @@ func planArgsWithOverrides(t *testing.T, overrides map[string]any) json.RawMessa
 	return raw
 }
 
+// storeOver is a Store with some methods replaced, the shared type of the tests' failing, held or watched stores (each
+// type that embeds Store costs the test binary a compiled wrapper per method): a func field set runs instead of the
+// method of its name, and passes through by calling the store itself; a nil one runs the Store's own.
+type storeOver struct {
+	Store
+	setting    func(ctx context.Context, key string, out any) (bool, error)
+	putSetting func(ctx context.Context, key string, v any) error
+	appendFeed func(ctx context.Context, row db.FeedRow) error
+}
+
+func (o *storeOver) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if o.setting != nil {
+		return o.setting(ctx, key, out)
+	}
+	return o.Store.Setting(ctx, key, out)
+}
+func (o *storeOver) PutSetting(ctx context.Context, key string, v any) error {
+	if o.putSetting != nil {
+		return o.putSetting(ctx, key, v)
+	}
+	return o.Store.PutSetting(ctx, key, v)
+}
+func (o *storeOver) AppendFeed(ctx context.Context, row db.FeedRow) error {
+	if o.appendFeed != nil {
+		return o.appendFeed(ctx, row)
+	}
+	return o.Store.AppendFeed(ctx, row)
+}
+
+// devicesOver is a Devices whose CallNode a test replaces, as storeOver is for a Store: a nil callNode runs its own.
+type devicesOver struct {
+	Devices
+	callNode func(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error)
+}
+
+func (o *devicesOver) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+	if o.callNode != nil {
+		return o.callNode(ctx, id, method, params)
+	}
+	return o.Devices.CallNode(ctx, id, method, params)
+}
+
+// hubOver is a Hub with some methods replaced, as storeOver is for a Store: the shared type of the tests' failing, held
+// or watched hubs. A func field set runs instead of the method of its name; a nil one runs the Hub's own.
+type hubOver struct {
+	Hub
+	hello         func(ctx context.Context) (Hello, error)
+	deviceCall    func(ctx context.Context, p DeviceCall) (json.RawMessage, error)
+	appCall       func(ctx context.Context, p AppCall) (json.RawMessage, error)
+	notifyRequest func(ctx context.Context, p NotifyRequest) (NotifyResult, error)
+	broadcast     func(ctx context.Context, b Broadcast)
+	tell          func(event string, params any) error
+}
+
+func (o *hubOver) Hello(ctx context.Context) (Hello, error) {
+	if o.hello != nil {
+		return o.hello(ctx)
+	}
+	return o.Hub.Hello(ctx)
+}
+func (o *hubOver) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+	if o.deviceCall != nil {
+		return o.deviceCall(ctx, p)
+	}
+	return o.Hub.DeviceCall(ctx, p)
+}
+func (o *hubOver) AppCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
+	if o.appCall != nil {
+		return o.appCall(ctx, p)
+	}
+	return o.Hub.AppCall(ctx, p)
+}
+func (o *hubOver) NotifyRequest(ctx context.Context, p NotifyRequest) (NotifyResult, error) {
+	if o.notifyRequest != nil {
+		return o.notifyRequest(ctx, p)
+	}
+	return o.Hub.NotifyRequest(ctx, p)
+}
+func (o *hubOver) Broadcast(ctx context.Context, b Broadcast) {
+	if o.broadcast == nil {
+		o.Hub.Broadcast(ctx, b)
+		return
+	}
+	o.broadcast(ctx, b)
+}
+func (o *hubOver) Tell(event string, params any) error {
+	if o.tell != nil {
+		return o.tell(event, params)
+	}
+	return o.Hub.Tell(event, params)
+}
+
 type switchGateMemStore struct {
 	Store
 	logicalSwitchStore
@@ -1513,56 +1598,20 @@ func newReplyRecoveryMemStore() *replyRecoveryMemStore {
 	return &replyRecoveryMemStore{delayedWaitTestStore: &delayedWaitTestStore{Store: mem}, mem: mem}
 }
 
-// ownerActionTestStore has the same revision-checked replacement semantics as
-// db.CompareSetting. The mutex covers the read/compare/write sequence, so two
-// independent books exercise cross-manager arbitration rather than a book lock.
 type ownerActionTestStore struct {
-	noPlans
-	mu                   sync.Mutex
-	values               map[string][]byte
-	casErr               error
-	casAfterCommitErr    error
-	casFailuresRemaining int
-	casCall              atomic.Int32
-	casEntered           chan struct{}
-	casRelease           chan struct{}
+	platformtest.MemStore
+	mu                     sync.Mutex
+	casAfterCommitErr      error
+	casFailuresRemaining   int
+	casEntered, casRelease chan struct{}
 }
 
-func (st *ownerActionTestStore) Setting(_ context.Context, key string, out any) (bool, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	raw, ok := st.values[key]
-	if !ok {
-		return false, nil
-	}
-	return true, json.Unmarshal(raw, out)
-}
-
-func (st *ownerActionTestStore) PutSetting(_ context.Context, key string, value any) error {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.values == nil {
-		st.values = map[string][]byte{}
-	}
-	st.values[key] = raw
-	return nil
-}
-
-func (st *ownerActionTestStore) CompareSetting(_ context.Context, key string, revision int64, value any) (bool, error) {
-	st.casCall.Add(1)
+func (st *ownerActionTestStore) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
 	if st.casEntered != nil {
 		st.casEntered <- struct{}{}
 	}
 	if st.casRelease != nil {
 		<-st.casRelease
-	}
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return false, err
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -1570,28 +1619,11 @@ func (st *ownerActionTestStore) CompareSetting(_ context.Context, key string, re
 		st.casFailuresRemaining--
 		return false, errors.New("transient compare-and-swap failure")
 	}
-	if st.casErr != nil {
-		return false, st.casErr
-	}
-	var current struct {
-		Revision int64 `json:"revision"`
-	}
-	if len(st.values[key]) > 0 {
-		if err := json.Unmarshal(st.values[key], &current); err != nil {
-			return false, err
-		}
-	}
-	if current.Revision != revision {
-		return false, nil
-	}
-	if st.values == nil {
-		st.values = map[string][]byte{}
-	}
-	st.values[key] = raw
-	if st.casAfterCommitErr != nil {
+	saved, err := st.MemStore.CompareSetting(ctx, key, revision, value)
+	if saved && st.casAfterCommitErr != nil {
 		return false, st.casAfterCommitErr
 	}
-	return true, nil
+	return saved, err
 }
 
 func createOwnerTestBatch(t *testing.T, book *ownerActionBook, inputs ...string) ownerActionBatch {
@@ -1600,7 +1632,7 @@ func createOwnerTestBatch(t *testing.T, book *ownerActionBook, inputs ...string)
 	for i, input := range inputs {
 		drafts[i] = ownerActionDraft{Tool: "mail_send", Input: json.RawMessage(input)}
 	}
-	batch, err := book.create(context.Background(), "machine-1", "session-1", drafts)
+	batch, err := book.Create(context.Background(), "machine-1", "session-1", drafts)
 	if err != nil {
 		t.Fatalf("create batch: %v", err)
 	}
@@ -1724,7 +1756,7 @@ func prepareOwnerBuiltins(t *testing.T, s *Service, book *ownerActionBook, items
 		if result.err != nil {
 			t.Fatal(result.err)
 		}
-		batch, found, err := book.batch(context.Background(), batchCard.ApprovalBatchID)
+		batch, found, err := book.Batch(context.Background(), batchCard.ApprovalBatchID)
 		if err != nil || !found {
 			t.Fatalf("read approved built-in batch: found=%v err=%v", found, err)
 		}
@@ -1920,7 +1952,7 @@ func newOwnerStyleHub(t *testing.T) (*inboxHub, *kb.Engine, *ownerStyleMemLedger
 const routeText = "There's an issue with the selected model (model-a). It may not exist or you may not have access to it."
 
 // getReadiness is GET /api/v1/assistant/readiness (query: its query string) as the hub relays it, in lang.
-func getReadiness(t *testing.T, s *Service, query, lang string) Readiness {
+func getReadiness(t *testing.T, s *Service, query, lang string) readiness.Readiness {
 	t.Helper()
 	header := map[string][]string{}
 	if lang != "" {
@@ -1934,14 +1966,14 @@ func getReadiness(t *testing.T, s *Service, query, lang string) Readiness {
 	if res.Status != 200 {
 		t.Fatalf("readiness: %d %s", res.Status, res.Body)
 	}
-	var out Readiness
+	var out readiness.Readiness
 	if err := json.Unmarshal(res.Body, &out); err != nil {
 		t.Fatalf("readiness: %s", res.Body)
 	}
 	return out
 }
 
-func readinessStep(t *testing.T, r Readiness, id string) ReadinessStep {
+func readinessStep(t *testing.T, r readiness.Readiness, id string) readiness.ReadinessStep {
 	t.Helper()
 	for _, st := range r.Steps {
 		if st.ID == id {
@@ -1949,7 +1981,7 @@ func readinessStep(t *testing.T, r Readiness, id string) ReadinessStep {
 		}
 	}
 	t.Fatalf("no step %s in %+v", id, r.Steps)
-	return ReadinessStep{}
+	return readiness.ReadinessStep{}
 }
 
 // readyMachine is a hub with the assistant's machine "server" on Claude Code 2.1.308, its main conversation m1.
@@ -1993,35 +2025,33 @@ func (d *dispatchPolicyHarness) send(t *testing.T, from, to, args string) string
 	return res.Content[0].Text
 }
 
-// relayTries records the once_id of every assistant.send try into conversation to.
-// countingRelayStore wraps memStore to count PutSetting calls on relayKey and inspect its serialized size.
-type countingRelayStore struct {
-	*memStore
+// relayCount counts the PutSetting calls on relayKey of a newCountingRelayStore, and reads its serialized size.
+type relayCount struct {
+	mem        *memStore
 	cntMu      sync.Mutex
 	relayWrite int
 }
 
-func newCountingRelayStore() *countingRelayStore {
-	return &countingRelayStore{memStore: &memStore{}}
+func newCountingRelayStore() (*memOver, *relayCount) {
+	c := &relayCount{mem: &memStore{}}
+	return &memOver{memStore: c.mem, putSetting: func(ctx context.Context, key string, v any) error {
+		if key == relayKey {
+			c.cntMu.Lock()
+			c.relayWrite++
+			c.cntMu.Unlock()
+		}
+		return c.mem.PutSetting(ctx, key, v)
+	}}, c
 }
 
-func (c *countingRelayStore) PutSetting(ctx context.Context, key string, v any) error {
-	if key == relayKey {
-		c.cntMu.Lock()
-		c.relayWrite++
-		c.cntMu.Unlock()
-	}
-	return c.memStore.PutSetting(ctx, key, v)
-}
-
-func (c *countingRelayStore) relayWrites() int {
+func (c *relayCount) writes() int {
 	c.cntMu.Lock()
 	defer c.cntMu.Unlock()
 	return c.relayWrite
 }
 
-func (c *countingRelayStore) relayRaw() []byte {
-	stored, _ := c.memStore.Raw(relayKey)
+func (c *relayCount) raw() []byte {
+	stored, _ := c.mem.Raw(relayKey)
 	return slices.Clone(stored)
 }
 
@@ -2053,6 +2083,7 @@ func snapshotQueuedFor(snap Snapshot, id string) []string {
 	return nil
 }
 
+// relayTries records the once_id of every assistant.send try into conversation to.
 func relayTries(f *fakeHub, to string) *[]string {
 	var ids []string
 	f.mu.Lock()
@@ -2077,6 +2108,21 @@ func triesOf(f *fakeHub, ids *[]string) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), (*ids)...)
+}
+
+func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg relayMsg) error {
+	if s.holdMainBackground(ctx, to, msg) {
+		return nil
+	}
+	res, round, err := s.sendRelay(ctx, machine, to, msg)
+	if err != nil || res.Queued {
+		return err
+	}
+	if round {
+		s.superviseRoundAnswered(to, res)
+	}
+	s.relayDelivered(ctx, to, msg)
+	return nil
 }
 
 func drainingNow(s *Service, id string) bool {
@@ -2707,4 +2753,63 @@ func titleInputForTest(user, reply, hint string) prompts.SessionTitleInput {
 func elapse(d time.Duration) {
 	<-time.After(d)
 	synctest.Wait()
+}
+
+// toneTestHost is a tone cards Host and store over one fixed set, for the tone card tests: only what resolving a place
+// reads.
+type toneTestHost struct {
+	tonecards.Host
+	tonecards.Sets
+	set assistantwire.ToneSet
+}
+
+func (h toneTestHost) Store() tonecards.Sets                                  { return h }
+func (h toneTestHost) Now() time.Time                                         { return time.Now() }
+func (h toneTestHost) Owner(context.Context) string                           { return "" }
+func (h toneTestHost) AssistantName(context.Context) string                   { return "" }
+func (h toneTestHost) Lang(context.Context) assistantwire.ToneLang            { return assistantwire.ToneLangEN }
+func (h toneTestHost) Current(context.Context) (assistantwire.ToneSet, error) { return h.set, nil }
+
+// The sentinel cards: one bound to the owner audience, one to the public professional setting (and more bindings).
+const ownerSentinel, outwardSentinel = "TONE-SENTINEL-owner-7f3a", "TONE-SENTINEL-outward-7f3a"
+
+func storeToneSentinels(s *Service, more ...assistantwire.ToneBinding) {
+	card := func(id, rules string) assistantwire.ToneCard {
+		return assistantwire.ToneCard{ID: assistantwire.ToneCardID(id), Version: 1, Name: id, Rules: rules, Source: assistantwire.ToneCardSourceHandWritten}
+	}
+	s.rulebooksComponent.tone.Store(tonecards.New(toneTestHost{set: assistantwire.ToneSet{Revision: 1,
+		Cards: []assistantwire.ToneCard{card("tc_00000000000000b1", ownerSentinel), card("tc_00000000000000b2", outwardSentinel)},
+		Bindings: append([]assistantwire.ToneBinding{{Audience: assistantwire.ToneAudienceOwner, Card: "tc_00000000000000b1"},
+			{Setting: assistantwire.ToneSettingPublicProfessional, Card: "tc_00000000000000b2"}}, more...)}}))
+	s.ownerstyle().SetTone(s.tonecards().Resolve) // the owner style chain resolves with these, made before or after
+}
+
+// styleFleet has s's nodes take style_instructions, machine's node list the assistant conversations in its directory,
+// and the sentinel cards stored.
+func styleFleet(s *Service, machine string, list ...proto.Session) *fleetDevs {
+	fd := newFleetDevs()
+	fd.add(machine, machine)
+	s.devs = &styleNodes{fleetDevs: fd}
+	m, _ := s.fleetMachine(machine)
+	for i := range list {
+		list[i].Cwd, list[i].Assistant = m.assistantCwd(), true
+	}
+	fd.setSessions(machine, list)
+	storeToneSentinels(s)
+	return fd
+}
+
+// styleNodes are nodes that take style_instructions unless old.
+type styleNodes struct {
+	*fleetDevs
+	old atomic.Bool
+}
+
+func (d *styleNodes) NodeAnnounced(_, capability string) bool {
+	return !d.old.Load() && capability == nodeproto.AssistantStyleInstructions
+}
+
+// leadID is one of the synthetic conversation IDs used by the approval test.
+func leadID(i int) string {
+	return fmt.Sprintf("%08d-0000-4000-8000-%012d", i+1, i+1)
 }

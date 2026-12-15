@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -53,12 +54,12 @@ func TestMemoryDreamServiceProcessesWholeSameSequenceGroup(t *testing.T) {
 	f.hello.Assistant.MemoryDreaming = true
 	f.judge = `{"body":""}`
 	st := &memStore{}
-	s := withSettings(t, f, New(Options{Hub: &dreamTestHub{fakeHub: f}, Store: func() Store { return st }, Logf: testLogf(t)}))
+	s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: (&dreamTestHub{Hub: f}).deviceCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"
 	})
 
-	s.memoryDream(ctx)
+	s.memoryDreams().DreamPreferencesNow(ctx)
 	if f.judged != 1 || len(f.judgeAsked) != 1 {
 		t.Fatalf("model calls = %d, inputs = %d; want 1", f.judged, len(f.judgeAsked))
 	}
@@ -71,8 +72,8 @@ func TestMemoryDreamServiceProcessesWholeSameSequenceGroup(t *testing.T) {
 	if !reflect.DeepEqual(input.Messages, want) {
 		t.Fatalf("model received %d messages, want all five sequence-7 messages", len(input.Messages))
 	}
-	var progress memoryDreamProgress
-	if _, err := st.Setting(ctx, memoryDreamKey, &progress); err != nil {
+	var progress memorydream.Progress
+	if _, err := st.Setting(ctx, memorydream.ProgressKey, &progress); err != nil {
 		t.Fatal(err)
 	}
 	if progress.Seq != 7 {
@@ -80,10 +81,10 @@ func TestMemoryDreamServiceProcessesWholeSameSequenceGroup(t *testing.T) {
 	}
 
 	progress.CheckedAt = time.Now().Add(-25 * time.Hour)
-	if err := st.PutSetting(ctx, memoryDreamKey, progress); err != nil {
+	if err := st.PutSetting(ctx, memorydream.ProgressKey, progress); err != nil {
 		t.Fatal(err)
 	}
-	s.memoryDream(ctx)
+	s.memoryDreams().DreamPreferencesNow(ctx)
 	if f.judged != 1 {
 		t.Fatalf("aging the checkpoint replayed the sequence: model calls = %d, want 1", f.judged)
 	}

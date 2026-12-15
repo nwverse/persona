@@ -7,8 +7,10 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,6 +32,7 @@ import (
 // re-picks it.
 
 const (
+	TierReasonOverride    = "execution_override"
 	TierReasonOnly        = "only"        // the tier lists one candidate
 	TierReasonFirst       = "first"       // the first candidate, usable (or none was)
 	TierReasonUnavailable = "unavailable" // an earlier candidate cannot start on this computer now
@@ -49,18 +52,22 @@ type TierFacts struct {
 	TaskDispatch                     bool `json:"-"`
 	ScheduledChat                    bool `json:"-"`
 	RequireTaskCatalog               bool `json:"-"`
+	legacyLaunch                     bool
 	effectiveDefault                 bool // unnamed launch with collaboration roles enabled
 	runtimeOverride, channelOverride string
+	launchRejected                   map[int]error
 }
 
 // TierPick is the candidate chosen for a start on a tier, and why.
 type TierPick struct {
+	headroom     *modelCandidateHeadroom
 	Profile      string    // the profile's id
 	Active       bool      // the profile is the one in use (a trial's is not)
 	Name         string    // the tier's own name (an alias resolved)
 	description  string    // the tier's description, used for runbook/ops classification
 	Tier         ModelTier // the chosen candidate as a one-candidate tier, with the tier's description
 	Policy       string    // pace (the default) or ordered
+	Balanced     bool      // a balanced pool (ModelTier.Balanced): families compete by headroom alone
 	Candidate    int       // its position, 0 the first
 	Of           int       // how many the tier lists
 	Reason       string    // tierReasonOnly, tierReasonFirst, tierReasonUnavailable, or the ranker's
@@ -72,7 +79,9 @@ type TierPick struct {
 	// Args are the reason's arguments beyond the passed-over list: the kept candidate, the rule that switched.
 	Args map[string]any
 	// Bypass leaves an explicitly named launcher alone: the tier neither validates nor fills this start.
-	Bypass bool
+	Bypass           bool
+	executionMatches []bool
+	launchRejected   map[int]error
 	// ResolvedModel is the caller's explicit model as accepted by the launcher's catalog (its resolved spelling).
 	ResolvedModel string
 }
@@ -101,6 +110,7 @@ type TierRankInput struct {
 	Description string
 	Machine     string
 	Policy      string
+	Balanced    bool
 	Exclude     int
 	List        []TierCandidate
 	Checks      []TierCandidateCheck
@@ -148,7 +158,19 @@ func (c *Component) pickTierCandidateIn(ctx context.Context, p *ModelProfile, ac
 
 // pickTierCandidateKeeping is pickTierCandidateIn for a start that may keep its previous Agent's candidate (keep).
 func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfile, active bool, tier string, facts TierFacts) (TierPick, error) {
+	rolesEnabled := !facts.legacyLaunch && s.collaborationRolesEnabled(ctx)
 	name, ok := p.LookupTier(tier)
+	if rolesEnabled && facts.TaskDispatch && (name == SuperviseRole || strings.TrimPrefix(strings.TrimSpace(tier), "@") == SuperviseRole) {
+		var handles []string
+		for _, handle := range slices.Sorted(maps.Keys(p.Tiers)) {
+			if handle != SuperviseRole {
+				handles = append(handles, "@"+handle)
+			}
+		}
+		return TierPick{}, i18n.Err("assistant-model_profiles.err_system_role_dispatch", i18n.Args{
+			"tiers": i18n.Verbatim(cmp.Or(strings.Join(handles, ", "), "—")),
+		})
+	}
 	if !ok {
 		args := i18n.Args{
 			"tier":  i18n.Verbatim(strings.TrimSpace(tier)),
@@ -170,10 +192,36 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 		}
 	}
 	list := slices.Clone(configured)
-	pick := TierPick{Profile: p.ID, Active: active, Name: name, description: t.Description, Policy: t.Policy(), Of: len(list), Reason: TierReasonOnly}
-	if facts.Launcher != "" && facts.Launcher != list[0].Launcher || !s.tierCandidateMatchesExecution(ctx, list[0], facts) {
+	pick := TierPick{Profile: p.ID, Active: active, Name: name, description: t.Description, Policy: t.Policy(),
+		Balanced: t.Balanced && t.Policy() == CandidatePolicyPace, Of: len(list), Reason: TierReasonOnly,
+		launchRejected: facts.launchRejected}
+	if !rolesEnabled && facts.Launcher != "" && facts.Launcher != list[0].Launcher {
 		pick.Candidate, pick.Bypass = -1, true
 		return pick, nil
+	}
+	explicitExecution := facts.runtimeOverride != "" || facts.channelOverride != ""
+	if explicitExecution || rolesEnabled && facts.Launcher != "" {
+		var decl ExecDecl
+		if explicitExecution {
+			decl = s.ExecDecl(ctx)
+		}
+		live := sync.OnceValue(func() []proto.Launcher {
+			if facts.Machine == "" {
+				return nil
+			}
+			list, _ := s.LaunchersHere(ctx, facts.Machine)
+			return list
+		})
+		pick.executionMatches = make([]bool, len(list))
+		for i, candidate := range list {
+			pick.executionMatches[i] = (facts.Launcher == "" || facts.Launcher == candidate.Launcher) &&
+				tierCandidateMatchesExecution(candidate, facts, decl, live)
+		}
+		if !slices.Contains(pick.executionMatches, true) {
+			pick.Candidate, pick.Bypass, pick.Reason = -1, true, TierReasonOverride
+			pick.Tier = t.On(TierCandidate{})
+			return pick, nil
+		}
 	}
 	if facts.Model != "" {
 		for i := range list {
@@ -181,21 +229,45 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 		}
 	}
 	avail := s.dispatchAvailability(ctx, facts.Machine, facts.TaskDispatch)
-	if !s.keepTierCandidate(ctx, p, avail, facts.Keep, &pick, list) && len(t.List()) > 1 {
+	if !s.keepTierCandidate(ctx, p, avail, facts.Keep, &pick, list) && (len(t.List()) > 1 || len(facts.launchRejected) > 0) {
 		usable := s.chooseTierCandidate(ctx, avail, &pick, list, -1)
-		if !usable && allTierModelsRejected(pick.Checks) {
+		if !usable && (allTierModelsRejected(pick.Checks) || pick.Candidate < 0) {
 			return TierPick{}, s.tierCandidatesRejected(ctx, name, pick.Checks)
 		}
 	}
 	if pick.Candidate < 0 || pick.Candidate >= len(list) {
 		return TierPick{}, s.tierCandidatesRejected(ctx, name, pick.Checks)
 	}
-	if avail.taskDispatch && len(list) == 1 {
-		candidate := list[0]
-		check := avail.candidateCheck(ctx, candidate, avail.CheckQuota(ctx, candidate.Launcher, candidate.Model), pick.Policy)
-		if !check.QuotaReset.IsZero() {
-			pick.Checks = []TierCandidateCheck{check}
+	if len(list) == 1 || pick.Reason == DispatchKept {
+		candidate := list[pick.Candidate]
+		var status launcherAvailabilityResult
+		var snapshot candidateHeadroom
+		if avail.taskDispatch && len(list) == 1 {
+			status = avail.CheckQuota(ctx, candidate.Launcher, candidate.Model)
+			check := avail.candidateCheck(ctx, candidate, status, pick.Policy)
+			snapshot = check.headroom
+			if !check.QuotaReset.IsZero() {
+				pick.Checks = []TierCandidateCheck{check}
+			}
+		} else if avail.loaded {
+			// A retained candidate already passed the launcher check. Reuse its inventory without probing again.
+			status.agent = avail.agentOf(candidate.Launcher)
+			for _, l := range avail.list {
+				if l.Name == candidate.Launcher {
+					status.target = l
+					break
+				}
+			}
+			if row, ok := avail.hiddenRows[candidate.Launcher]; ok && row.usable {
+				status.target, status.agent = row.launcher, row.agent
+			}
 		}
+		// Role lookups without a target machine have no local usage context.
+		if avail.machine != "" && !snapshot.Known && !snapshot.Stale {
+			snapshot = avail.headroom(ctx, candidate, status, pick.Policy)
+		}
+		h := headroomView(snapshot)
+		pick.headroom = &h
 	}
 	pick.QuotaNote, pick.QuotaBlocked = pick.QuotaExplanation(s.host.Lang(ctx), avail.now)
 	if pick.QuotaBlocked {
@@ -213,10 +285,6 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 		pick.Args["capacity_switched"] = true
 	}
 	c := list[pick.Candidate]
-	if pick.Candidate != 0 && !s.tierCandidateMatchesExecution(ctx, c, facts) {
-		pick.Candidate, pick.Bypass = -1, true
-		return pick, nil
-	}
 	if proto.IsExternalLauncher(c.Launcher) {
 		return TierPick{}, i18n.Err("external-adapter.purpose_unsupported")
 	}
@@ -228,17 +296,28 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 	return pick, nil
 }
 
-func (s *Component) tierCandidateMatchesExecution(ctx context.Context, candidate TierCandidate, facts TierFacts) bool {
+func tierCandidateMatchesExecution(candidate TierCandidate, facts TierFacts, decl ExecDecl, live func() []proto.Launcher) bool {
 	if facts.runtimeOverride == "" && facts.channelOverride == "" {
 		return true
 	}
 	runtime, channel := candidate.Runtime, candidate.Channel
 	if runtime == "" || channel == "" {
-		if alias, ok := s.ExecDecl(ctx).Alias(candidate.Launcher); ok {
+		if alias, ok := decl.Alias(candidate.Launcher); ok {
 			runtime, channel = cmp.Or(runtime, alias.Spec.Runtime), cmp.Or(channel, alias.Spec.Channel)
+		} else {
+			launchers := live()
+			if i := slices.IndexFunc(launchers, func(l proto.Launcher) bool { return l.Name == candidate.Launcher }); i >= 0 {
+				rt := snapshotRuntime(launchers[i])
+				ch, _ := snapshotChannel(launchers[i], rt)
+				runtime, channel = cmp.Or(runtime, rt), cmp.Or(channel, ch)
+			}
 		}
 	}
 	return (facts.runtimeOverride == "" || runtime == facts.runtimeOverride) && (facts.channelOverride == "" || channel == facts.channelOverride)
+}
+
+func (p *TierPick) matchesExecution(index int) bool {
+	return p.launchRejected[index] == nil && (p.executionMatches == nil || p.executionMatches[index])
 }
 
 // chooseTierCandidate judges every candidate of a tier with several on machine and takes the first usable one in
@@ -250,7 +329,11 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 	usable := -1
 	for i, c := range list {
 		check := TierCandidateCheck{Index: i, Launcher: c.Launcher, Model: c.Model}
-		if proto.IsExternalLauncher(c.Launcher) {
+		if err := pick.launchRejected[i]; IsEffortRefusal(err) {
+			check.ModelRejected, check.Reason = true, err.Error()
+		} else if !pick.matchesExecution(i) {
+			// An explicit selection or a prior refusal rules this candidate out.
+		} else if proto.IsExternalLauncher(c.Launcher) {
 			check.Reason = "no Agent starts on " + c.Launcher
 		} else if i == exclude {
 			check.Reason = "the previous Agent's candidate, switched away from"
@@ -286,12 +369,12 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 		// a catalog, the caller turns this into the tier diagnostic.
 		pick.Candidate, pick.Reason = -1, TierReasonFirst
 		for i, check := range pick.Checks {
-			if !check.ModelRejected {
+			if pick.matchesExecution(i) && !check.ModelRejected {
 				pick.Candidate = i
 				break
 			}
 		}
-		if pick.Candidate < 0 {
+		if pick.Candidate < 0 && pick.executionMatches == nil && len(pick.launchRejected) == 0 {
 			pick.Candidate = 0
 		}
 		return false
@@ -301,7 +384,7 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 		pick.Candidate, pick.Reason = usable, TierReasonUnavailable
 	}
 	in := TierRankInput{Profile: pick.Profile, Active: pick.Active, Tier: pick.Name, Description: pick.description,
-		Machine: machine, Policy: pick.Policy, Exclude: exclude, List: list, Checks: pick.Checks}
+		Machine: machine, Policy: pick.Policy, Balanced: pick.Balanced, Exclude: exclude, List: list, Checks: pick.Checks}
 	if s.tierRank == nil || pick.Policy == CandidatePolicyOrdered {
 		choice := s.scoreTier(ctx, in)
 		pick.Scores = choice.Scores
@@ -314,6 +397,23 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 		pick.Candidate, pick.Reason = i, reason
 	}
 	return true
+}
+
+// WriteIntent names the part of a dispatch that asks for write capability, or "" when it is read-only or asks for
+// nothing. A read-only role refuses the former and settles the latter itself.
+func WriteIntent(capability, permissionMode, planThen string) string {
+	for _, value := range []string{capability, permissionMode} {
+		switch strings.TrimSpace(value) {
+		case "", "readonly", "plan":
+			continue
+		default:
+			return strings.TrimSpace(value)
+		}
+	}
+	if planThen = strings.TrimSpace(planThen); planThen != "" {
+		return "plan_then " + planThen
+	}
+	return ""
 }
 
 // allTierModelsRejected is true when every candidate was ruled out by a non-empty authoritative model catalog,
@@ -362,9 +462,29 @@ type TaskDispatch struct {
 	Failed int `json:"failed,omitempty"`
 }
 
+// WriteReceiptNotes includes the recorded quota note and skipped launchers in the tool receipt.
+func (d *TaskDispatch) WriteReceiptNotes(out *strings.Builder, title string) {
+	if d == nil {
+		return
+	}
+	if d.QuotaNote != "" {
+		out.WriteString("\n" + title + ": " + d.QuotaNote)
+	}
+	if note, ok := d.Args["effort_routing_note"].(string); ok && note != "" {
+		out.WriteString("\n" + title + ": " + note)
+	}
+	// Plans read back from storage decode argument arrays as []any.
+	raw, _ := json.Marshal(d.Args["passed_over_reasons"])
+	var reasons []string
+	_ = json.Unmarshal(raw, &reasons)
+	for _, reason := range reasons {
+		out.WriteString("\n" + title + ": " + reason)
+	}
+}
+
 // TaskDispatch applies the start-defaults marker and preserves consecutive failures on the same candidate.
 func (p *TierPick) TaskDispatch(keep *TierKeep, startPreset bool) *TaskDispatch {
-	if p == nil || p.Bypass {
+	if p == nil || (p.Bypass && p.Reason != TierReasonOverride) {
 		return nil
 	}
 	if startPreset {
@@ -386,6 +506,18 @@ func (p TierPick) Dispatch() *TaskDispatch {
 		Effort: p.Tier.Effort, Speed: p.Tier.Speed, Reason: p.Reason, QuotaNote: p.QuotaNote}
 	if p.Policy == CandidatePolicyOrdered {
 		d.Args = map[string]any{dispatchPolicyArg: CandidatePolicyOrdered}
+	}
+	if p.Tier.Readonly {
+		if d.Args == nil {
+			d.Args = map[string]any{}
+		}
+		d.Args["readonly_role"] = true
+	}
+	if p.Tier.Delegation() == assistantwire.DelegationModeAlways {
+		if d.Args == nil {
+			d.Args = map[string]any{}
+		}
+		d.Args["delegation_mode"] = assistantwire.DelegationModeAlways
 	}
 	if p.Reason == TierReasonUnavailable || p.Reason == DispatchQuota {
 		var passed []string
@@ -425,9 +557,10 @@ func (p TierPick) Dispatch() *TaskDispatch {
 
 // ModelRoutingDetail is a model_routing row's detail: every candidate as the pick judged it.
 type ModelRoutingDetail struct {
-	Machine    string               `json:"machine,omitempty"`
-	Policy     string               `json:"policy,omitempty"`
-	Candidates []TierCandidateCheck `json:"candidates,omitempty"`
+	Headroom   *modelCandidateHeadroom `json:"headroom,omitempty"`
+	Machine    string                  `json:"machine,omitempty"`
+	Policy     string                  `json:"policy,omitempty"`
+	Candidates []TierCandidateCheck    `json:"candidates,omitempty"`
 	// Scores is every candidate's score, headroom and efficiency when the scorer chose (#14701).
 	Scores []candidateScore `json:"scores,omitempty"`
 	// Args are the dispatch reason's arguments (kept, switched).
@@ -440,7 +573,7 @@ func ModelRoutingOf(pick TierPick, machine string) db.ModelRoutingRow {
 	if pick.Policy == CandidatePolicyOrdered {
 		policy = CandidatePolicyOrdered
 	}
-	raw, _ := json.Marshal(ModelRoutingDetail{Machine: machine, Policy: policy, Candidates: pick.Checks, Scores: pick.Scores, Args: pick.Args})
+	raw, _ := json.Marshal(ModelRoutingDetail{Machine: machine, Headroom: pick.headroom, Policy: policy, Candidates: pick.Checks, Scores: pick.Scores, Args: pick.Args})
 	return db.ModelRoutingRow{At: time.Now().UTC(), ProfileID: pick.Profile, Active: pick.Active, Tier: pick.Name,
 		Candidate: pick.Candidate, Of: pick.Of, Launcher: pick.Tier.Launcher, Model: pick.Tier.Model, Effort: pick.Tier.Effort,
 		Reason: pick.Reason, Detail: raw}

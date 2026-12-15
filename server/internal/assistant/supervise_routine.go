@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 )
 
 // Use the same two-minute window as the conversation relay. OwnerWork only records
@@ -48,8 +50,7 @@ func routineSupervisionSuppressed(t Todo, g superviseSignal, now time.Time) bool
 	if t.DoneAt != nil {
 		return true
 	}
-	switch triageReviewState(t) {
-	case reviewUserCheck, reviewParked, reviewNeedsUser:
+	if ownerwait.SuppressesRoutineSignal(triageReviewState(t), g.Kind == sigStalled) {
 		return true
 	}
 	return t.Supervision != nil && t.Supervision.Waits != nil || recentOwnerInput(t, now)
@@ -57,5 +58,11 @@ func routineSupervisionSuppressed(t Todo, g superviseSignal, now time.Time) bool
 
 func (s *Service) routineSignalSuppressed(g superviseSignal, now time.Time) bool {
 	t, ok := s.todoNow(g.Todo)
-	return ok && routineSupervisionSuppressed(t, g, now)
+	return ok && (routineSupervisionSuppressed(t, g, now) || s.ownerCardSuppressesIdle(t, g))
+}
+
+func (s *Service) ownerCardSuppressesIdle(t Todo, g superviseSignal) bool {
+	return g.Kind == sigIdle && !g.Handoff && !g.supervisorFollowUp() &&
+		t.Supervision != nil && (ownerWaitSignal(t, g) || t.Supervision.state(t) == reviewNeedsUser) &&
+		s.ownerCardAlreadyPending(t)
 }

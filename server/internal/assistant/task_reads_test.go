@@ -36,9 +36,7 @@ func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
 		setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
 		clock := newFakeClock()
-		e.s.tpush.mu.Lock()
-		e.s.tpush.after = clock.After
-		e.s.tpush.mu.Unlock()
+		e.s.tpush.SetAfter(clock.After)
 		e.s.tview.mu.Lock()
 		e.s.tview.after = clock.After
 		e.s.tview.mu.Unlock()
@@ -669,14 +667,10 @@ func TestCoreTaskReadsRetryIncompleteExtensionLists(t *testing.T) {
 	}
 }
 
-type coreTaskDetailTestStore struct{ *memStore }
-
-func (*coreTaskDetailTestStore) FeedByRef(context.Context, string, []string, int) ([]db.FeedRow, error) {
-	return nil, nil
-}
-
 func TestCoreTaskDetailExposesDecisionReviewDismissal(t *testing.T) {
-	st := &coreTaskDetailTestStore{memStore: &memStore{}}
+	st := &memOver{memStore: &memStore{}, feedByRef: func(context.Context, string, []string, int) ([]db.FeedRow, error) {
+		return nil, nil
+	}}
 	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
 	e := newTodoEnv(t, st)
 	e.s.todos.loaded = true

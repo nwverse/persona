@@ -200,8 +200,8 @@ func TestAskUserNoWaitCardStaysWhenTheUserWritesInTheChat(t *testing.T) {
 // With several questions, the message lists each answer given and says the others got none.
 func TestAskUserNoWaitSaysWhichQuestionsGotNoAnswer(t *testing.T) {
 	e := newAskTodoEnv(t, nil)
-	ix, _ := e.askLater(`{"why_owner":"priority","wait":false,"questions":[{"question":"Merge?","options":[{"label":"Yes"},{"label":"No"}]},` +
-		`{"question":"Tag it?","options":[{"label":"Yes"},{"label":"No"}]}]}`)
+	ix, _ := e.askLater(`{"why_owner":"priority","prior_decision":"none","new_context":"new case","wait":false,"questions":[{"question":"Merge?","recommend":"Yes","options":[{"label":"Yes"},{"label":"No"}]},` +
+		`{"question":"Tag it?","recommend":"Yes","options":[{"label":"Yes"},{"label":"No"}]}]}`)
 	e.mustEnd(ix.ID, `{"answers":{"Tag it?":"No"}}`)
 	got := e.told("c1x1x1")
 	if len(got) != 1 || !strings.Contains(got[0], "Tag it? → No") || strings.Contains(got[0], "Merge? →") || !strings.Contains(got[0], "没有答") {
@@ -229,7 +229,7 @@ func TestAskUserNoWaitSurvivesAManagerRestart(t *testing.T) {
 			t.Fatalf("the restarted manager reports %+v, want card %s back", qs, ix.ID)
 		}
 		q := qs[0].Questions[0]
-		if q.Question != "Merge the release PR now?" || q.Body != askLaterBody || q.BodyFormat != "markdown" {
+		if q.Question != "Merge the release PR now?" || !strings.HasPrefix(q.Body, askLaterBody) || q.BodyFormat != "markdown" {
 			t.Fatalf("restored question = %+v", q)
 		}
 		view, _, err := wire.ParseContextView(qs[0].ContextView)
@@ -354,7 +354,7 @@ func TestAskUserNoWaitCardOnTheQueueIsAnsweredFromAnywhere(t *testing.T) {
 	// A manager started on the same history and settings while a card waits puts the same card back on its queue and
 	// takes the answer.
 	ix = a.askLater(t, a.s)
-	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs{a.d, a.nudgeRig}}))
+	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs(a.d, a.nudgeRig)}))
 	next.fleet.interactions = map[string]*pending{}
 	next.publish(context.Background())
 	waitFor(t, "the card back on the new manager's queue", func() bool { _, up := next.pendingIx(ix.ID); return up })
@@ -370,7 +370,7 @@ func TestAskUserNoWaitCardOnTheQueueIsAnsweredFromAnywhere(t *testing.T) {
 func TestAskUserNoWaitCardIsClaimedBackAfterARestart(t *testing.T) {
 	a := newAskRig(t)
 	ix := a.askLater(t, a.s)
-	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs{a.d, a.nudgeRig}}))
+	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs(a.d, a.nudgeRig)}))
 	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)} // as restoreInteractions takes a resumable card back
 	next.fleet.mu.Lock()
 	next.fleet.interactions = map[string]*pending{ix.ID: p}

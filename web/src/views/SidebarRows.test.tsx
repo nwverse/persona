@@ -5,6 +5,7 @@ import { t } from "../i18n";
 import { Icon } from "../ui/icons";
 import type { AgentSession } from "../lib/agents";
 import { chooseAgentRowStyle } from "../lib/agents-display";
+import { buildTaskChatFallback } from "../lib/conversation-origins";
 import type { Session } from "../lib/types";
 import { setAgentDetails } from "../lib/context-usage";
 import { when } from "../lib/format";
@@ -181,7 +182,7 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
   it("tells a desktop window and Lark's mark apart by shape, not colour alone", () => {
     const desktop = mark(render({ space_kind: "codex_app", source_kind: "codex_history" }))!;
     const lark = mark(render({ pane_id: "botmux:oc_1/t1" }))!;
-    expect(desktop).toMatch(/<svg[^>]*>.*<rect/);
+    expect(desktop).toMatch(/<svg[^>]*>.*<path/);
     expect(desktop).not.toContain("<img");
     expect(lark).toContain("<img");
     expect(lark).not.toContain("<svg");
@@ -223,6 +224,13 @@ describe("a row's title keeps its room beside end metadata", () => {
   it("lets the time give way in a narrow column (container query), after the capsule has", () => {
     const html = render({ hintFull: true, keepTrailing: true });
     const when = html.match(/<time [^>]*class="([^"]*)"/)?.[1] ?? "";
+    expect(when).toContain("@max-[250px]:hidden");
+  });
+  it("lets a chat's time truncate instead of running under its in-flow ⋯ when the title is at its floor", () => {
+    const html = render({ s: { ...session, assistant: true, updated_at: "2026-12-07T11:06:00Z" }, showState: false, keepTrailing: true });
+    const when = html.match(/<time [^>]*class="([^"]*)"/)?.[1] ?? "";
+    expect(when.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "truncate"]));
+    expect(when.split(" ")).not.toContain("shrink-0");
     expect(when).toContain("@max-[250px]:hidden");
   });
   it("lets a source mark give way at the least widths (the switched-machine capsule goes first, from 320px)", () => {
@@ -294,6 +302,7 @@ describe("a personal agent's row", () => {
     expect(renderToStaticMarkup(<AgentRow {...props} s={recent} active={false} />)).toBe(read);
     const unread = renderToStaticMarkup(<AgentRow {...props} s={{ ...recent, unreadCount: 3 }} active={false} />);
     expect(unread).toMatch(/font-medium text-ink[^>]*>周报助手<\/span>/);
+    expect(unread).toMatch(/bg-field[^>]*text-ink-2[^>]*>3</);
     expect(unread).toMatch(/tabular-nums[^>]*>3<\/span>/);
   });
 });
@@ -309,6 +318,8 @@ describe("Persona's main row", () => {
     expect(link(html)).toContain(`aria-label="${t("sidebar.main_chat")}"`);
     expect(link(html)).toContain(`title="${t("sidebar.main_chat")}"`);
     expect(link(html)).toContain(`aria-description="${t("sidebar.persona_main")}"`);
+    // a ⌘-click, a middle click or a new tab opens the main chat, not the Start page (`/`)
+    expect(link(html)).toContain('href="/persona"');
     // an icon: nothing written beside it, so neither the name "Persona" nor a face
     expect(html.replace(/<[^>]+>/g, "")).toBe("");
     expect(html).not.toContain("<img");
@@ -317,7 +328,8 @@ describe("Persona's main row", () => {
     const html = renderToStaticMarkup(<PersonaRow {...props} active={false} waiting={2} />);
     expect(link(html)).toContain(`aria-label="${t("sidebar.main_waiting_badge_title", { count: 2 })}"`);
     expect(link(html)).toContain('data-main-waiting="2"');
-    expect(html).toMatch(/<span aria-hidden="true" class="[^"]*text-status-needs-ink[^"]*">2<\/span>/);
+    expect(html).toContain('data-main-compact-badge="true" aria-hidden="true"');
+    expect(html).toContain(">2</span>");
   });
   it.each([true, false])("keeps the direct waiting badge and describes its unread result (row: %s)", (row) => {
     const main: Session = { ...session, assistant: true, status: "done", state: "needs_you", unseen_result: true };
@@ -338,8 +350,8 @@ describe("Persona's main row", () => {
   it("draws no ⋯ without it", () => {
     expect(renderToStaticMarkup(<PersonaRow {...props} main={undefined} active={false} />)).not.toContain("对话操作");
   });
-  it("whose menu has only 复制会话 ID and 结束…", () => {
-    expect(conversationMenuItems(main, { main: true }).map((i) => i.key)).toEqual(["copy", "end"]);
+  it("whose menu has only 复制会话 ID and 结束… after Open in new tab", () => {
+    expect(conversationMenuItems(main, { main: true }).map((i) => i.key)).toEqual(["open-tab", "copy", "end"]);
   });
 });
 
@@ -472,5 +484,23 @@ describe("isSplitStagePath", () => {
     expect(isSplitStagePath("/persona/overview", "/persona")).toBe(false);
     expect(isSplitStagePath("/personax/split", "/persona")).toBe(false);
     expect(isSplitStagePath("/persona/split/extra", "/persona")).toBe(false);
+  });
+});
+
+describe("SessionRow scheduled-task origin fallback (#25038)", () => {
+  it("draws the Scheduled origin mark from taskChats or background when a hub omits origin", () => {
+    const taskChats = buildTaskChatFallback([{ id: "t1", title: "Morning Brief", run_session_id: "s1" }], [], "main");
+    const conv: Session = { ...session, assistant: true, session_id: "s1", origin: undefined };
+    const plain = renderToStaticMarkup(<SessionRow {...rowProps} s={conv} showState={false} active={false} />);
+    expect(plain).not.toContain("data-origin-mark");
+
+    const fromTask = renderToStaticMarkup(<SessionRow {...rowProps} s={conv} showState={false} active={false} taskChats={taskChats} />);
+    expect(fromTask).toContain('data-origin-mark="task"');
+
+    const fromBg = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...conv, session_id: "bg" }} showState={false} active={false} background="bg" />);
+    expect(fromBg).toContain('data-origin-mark="task"');
+
+    const explicitUser = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...conv, origin: "user" }} showState={false} active={false} taskChats={taskChats} />);
+    expect(explicitUser).not.toContain("data-origin-mark");
   });
 });

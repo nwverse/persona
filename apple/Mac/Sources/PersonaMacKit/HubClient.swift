@@ -1,4 +1,6 @@
 import Foundation
+import PersonaNavigationSchedules
+import PersonaWire
 
 /// What a hub call came to when it did not succeed, in the terms the screens show.
 public enum HubError: Error, Equatable, Sendable {
@@ -19,6 +21,15 @@ public enum HubError: Error, Equatable, Sendable {
         case let .http(_, code, _): return code ?? "http"
         case .badResponse: return "bad_response"
         }
+    }
+
+    /// Non-nil when the Hub rejected a request with HTTP 409 `app_too_old` or `hub_too_old`.
+    public var incompatibility: HubIncompatibility? {
+        guard case let .http(status: 409, code: code, message: message) = self,
+              let reason = HubIncompatibility.Reason(code: code) else {
+            return nil
+        }
+        return HubIncompatibility(reason: reason, message: message)
     }
 }
 
@@ -61,16 +72,26 @@ public final class HubClient {
     public private(set) var token: String
     public let transport: HubTransporting
     public var language: String
+    public let identity: HubClientIdentity
+    /// Invoked whenever a Hub HTTP call returns 409 `app_too_old` or `hub_too_old`.
+    public var onIncompatibility: ((HubIncompatibility) -> Void)?
 
-    public init(base: URL, token: String, transport: HubTransporting, language: String = Locale.preferredLanguages.first ?? "en") {
+    public init(
+        base: URL,
+        token: String,
+        transport: HubTransporting,
+        language: String = Locale.preferredLanguages.first ?? "en",
+        identity: HubClientIdentity = .current
+    ) {
         self.base = base
         self.token = token
         self.transport = transport
         self.language = language
+        self.identity = identity
     }
 
-    public convenience init(account: HubAccount) {
-        self.init(base: account.url, token: account.token, transport: URLSessionTransport(pin: account.pin))
+    public convenience init(account: HubAccount, identity: HubClientIdentity = .current) {
+        self.init(base: account.url, token: account.token, transport: URLSessionTransport(pin: account.pin), identity: identity)
     }
 
     public func replaceToken(_ token: String) { self.token = token }
@@ -111,6 +132,7 @@ public final class HubClient {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(language, forHTTPHeaderField: "Accept-Language")
+        identity.applyHeaders(to: &req)
         if let body {
             req.httpBody = body
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -120,7 +142,11 @@ public final class HubClient {
 
     /// The answer's JSON, or an empty object for a 204.
     public func call(_ method: HubMethod, _ path: String, body: Data? = nil) async throws -> Data {
-        let (data, http) = try await transport.send(try request(method, path, body: body))
+        try await call(try request(method, path, body: body))
+    }
+
+    private func call(_ request: URLRequest) async throws -> Data {
+        let (data, http) = try await transport.send(request)
         switch http.statusCode {
         case 200..<300:
             return data.isEmpty ? Data("{}".utf8) : data
@@ -128,26 +154,60 @@ public final class HubClient {
             throw HubError.unauthorized
         default:
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            throw HubError.http(status: http.statusCode, code: object?["code"] as? String, message: object?["error"] as? String)
+            let error = HubError.http(status: http.statusCode, code: object?["code"] as? String, message: object?["error"] as? String)
+            if let incompatibility = error.incompatibility {
+                onIncompatibility?(incompatibility)
+            }
+            throw error
         }
     }
 
     public func get(_ path: String) async throws -> Data { try await call(.get, path) }
 
+    public func sidebarOmissions() async throws -> [String] {
+        let data = try await get("/api/v1/navigation")
+        let preferences = try JSON.decoder.decode(NavigationPreferences.self, from: data)
+        return preferences.sidebarOmitted?.map(\.rawValue) ?? []
+    }
+
+    public func placements(_ patch: UIPlacementPatch? = nil, hello: UIPlacementHello? = nil,
+                           privateManager: UIPlacementManagerID? = nil) async throws -> Data {
+        do {
+            let body = try patch.map { try JSON.encoder.encode($0) }
+            let query = hello?.publicView.map { "?view=\($0)" } ?? ""
+            let path = try privateManager.map(UIPlacementHello.privatePath) ?? (UIPlacementHello.path + query)
+            return try await call(patch == nil ? .get : .patch, path, body: body)
+        } catch let HubError.http(status, code, _) {
+            throw UIPlacementReader.HTTPFailure(status: status, code: code)
+        }
+    }
+
+    public func savedPrompts(for manager: UIPlacementManagerID) async throws -> [SavedPrompt] {
+        var request = try request(.get, SavedPromptPlacement.libraryPath)
+        request.setValue(manager.rawValue, forHTTPHeaderField: "X-Persona-Manager")
+        let data = try await call(request)
+        return try JSON.decoder.decode(SavedPromptPlacement.Library.self, from: data).prompts
+    }
+
     public func post(_ path: String, json: [String: Any]) async throws -> Data {
         try await call(.post, path, body: try JSONSerialization.data(withJSONObject: json))
     }
 
-    /// The event socket's address: `ws(s)://…/api/v1/ws?features=…`. It carries no credential: the device token is a
-    /// long-lived secret, and an address ends up in logs that a header does not. Internal, so the authorized
-    /// `socketRequest` is the only way to open the socket.
+    /// The event socket's address: `ws(s)://…/api/v1/ws?features=…&client_protocol=…&min_hub_protocol=…&app_build=…`.
+    /// It carries no credential: the device token is a long-lived secret, and an address ends up in logs that a header
+    /// does not. Internal, so the authorized `socketRequest` is the only way to open the socket.
     func socketURL(features: [String]) -> URL? {
         guard var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
         comps.scheme = comps.scheme == "https" ? "wss" : "ws"
         var path = comps.path
         while path.hasSuffix("/") { path.removeLast() }
         comps.path = path + "/api/v1/ws"
-        comps.queryItems = features.isEmpty ? nil : [URLQueryItem(name: "features", value: features.joined(separator: ","))]
+        var queryItems: [URLQueryItem] = []
+        if !features.isEmpty {
+            queryItems.append(URLQueryItem(name: "features", value: features.joined(separator: ",")))
+        }
+        queryItems.append(contentsOf: identity.socketQueryItems)
+        comps.queryItems = queryItems
         return comps.url
     }
 
@@ -160,6 +220,7 @@ public final class HubClient {
         var req = URLRequest(url: url)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue(language, forHTTPHeaderField: "Accept-Language")
+        identity.applyHeaders(to: &req)
         return req
     }
 }

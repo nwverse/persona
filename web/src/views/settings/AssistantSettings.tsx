@@ -40,24 +40,14 @@ import { MemoryDialog, MemoryRow } from "./AssistantMemory";
 import { MemoryDreams } from "./MemoryDreams";
 import { PersonaAvatar, usePersona } from "../assistant/Persona";
 import { TaskTrust } from "./TaskTrust";
-import { ManagerModulesPanel } from "./ManagerModulesPanel";
 import { TaskAttentionSettingsCard } from "./TaskAttentionSettingsCard";
 import { DirectionNotes, directionNotesDeps } from "./DirectionNotes";
 import { PageBoundary } from "../PageBoundary";
-import {
-  fetchModelLedBundlePreview,
-  hasPendingBundleItems,
-  type ModelLedBundleApplyResult,
-  type ModelLedBundlePreview,
-} from "../../lib/model-led-bundle";
-import { captureTaskTrustScope, emitTaskTrust, taskTrustLedger } from "../../lib/task-trust";
-import { ModelLedBundleEntryRow } from "./ModelLedBundleEntry";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "./OrchestrationPolicyControl";
+import { hasPromptSlim, PromptSlimRows, promptSlimOf, type PromptSlimField, type PromptSlimInfo } from "./PromptSlimSwitches";
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "./WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "./ParkWatchAutoApprove";
 import { SupervisionDigestRows, supportsSupervisionDigest, type SupervisionDigestPatch } from "./SupervisionDigestRows";
-
-const ModelLedBundleDialog = lazyPage(() => import("./ModelLedBundleDialog").then((m) => m.ModelLedBundleDialog));
 
 const StandingAuthorizations = lazyPage(() => import("./StandingAuthorizations").then((m) => m.StandingAuthorizations));
 const OutboundMessages = lazyPage(() => import("./OutboundMessages").then((m) => m.OutboundMessages));
@@ -65,12 +55,11 @@ const InboxTwinSettings = lazyPage(() => import("./InboxTwinSettings").then((m) 
 const Repositories = lazyPage(() => import("./Repositories").then((m) => m.Repositories));
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
 
-interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, TodosV2AttentionPrefs {
+interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, TodosV2AttentionPrefs, PromptSlimInfo {
   dictation_transcription_mode?: DictationMode;
   dictation_transcription_extension?: string;
   dictation_transcription_ready?: boolean;
   manager?: string;
-  todos_v2?: boolean;
   default_permission_mode?: string;
   readonly_mode?: "sandbox" | "prompt";
   machine_id?: string;
@@ -137,6 +126,9 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   /** "Learn from finished tasks" (#12295, docs/assistant/todos.md "Lessons from accepted tasks"): off by default;
    *  unset from a hub before it. */
   task_lessons?: boolean;
+  accept_goal_landing_check?: boolean;
+  accept_unlanded_followup_required?: boolean;
+  handoff_requires_structure?: boolean;
   wait_until?: boolean;
   close_ended_terminals?: boolean;
   /** "Agents' cards come straight to me" as the older on/off switch (true when scope is "off"); a hub before
@@ -177,8 +169,10 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   stale_todo_owner_after_minutes?: number;
   /** Three-tier PR/Issue delivery closeout gate (#12034): "off", "merged" (default), or "live"; unset from a hub before it. */
   delivery_gate?: string;
-  /** Task orchestration policy: "guided" (default), "model_led", or "autonomous"; unset from a hub before it. */
+  /** Task orchestration policy: "guided" (default) or "autonomous"; unset from a hub before it. */
   orchestration_policy?: string;
+  /** "model_led_retired" when the hub moved the retired model_led tier to guided: tell the owner once. */
+  orchestration_policy_notice?: string;
   autopull_idle_directions?: boolean;
   /** Days a closed session stays listed before it archives itself (#3618, docs/assistant/todos.md "Closed sessions
    *  archive themselves"): 0 is never, at most 3650; unset from a hub before it. */
@@ -281,10 +275,10 @@ export function AssistantSettings({ bare, manager, revealAnchor }: {
   revealAnchor?: string | null;
 } = {}) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
-  return <ConfigurationManager manager={manager}>{(target) => <AssistantSettingsForManager key={JSON.stringify([target, owner])} manager={target} owner={owner} explicitManager={manager} bare={bare} revealAnchor={revealAnchor} />}</ConfigurationManager>;
+  return <ConfigurationManager manager={manager}>{(target) => <AssistantSettingsForManager key={JSON.stringify([target, owner])} manager={target} owner={owner} bare={bare} revealAnchor={revealAnchor} />}</ConfigurationManager>;
 }
 
-function AssistantSettingsForManager({ manager, owner, explicitManager, bare, revealAnchor }: { manager: string; owner: string; explicitManager?: string; bare?: boolean; revealAnchor?: string | null }) {
+function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { manager: string; owner: string; bare?: boolean; revealAnchor?: string | null }) {
   useModuleStates();
   const [outboundRevision, setOutboundRevision] = useState(0);
   const outboundChanged = useCallback(() => setOutboundRevision(n => n + 1), []);
@@ -297,7 +291,8 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const machines = useStore((s) => s.machines);
   const readOnlySession = useStore((s) => s.readOnlySession);
   const [info, setInfo] = useState<AssistantState | null>(null);
-  const workspaceSettingsInModule = info?.tasks_kernel === true && moduleOn("task-workspace");
+  const workspaceSettingsInModule = info?.tasks_kernel === true && moduleOn("task-workspace", undefined, manager);
+  const taskWorkspaceHref = integrationHref({ kind: "builtin_module", id: "task-workspace" }, manager);
   const [dictationBusy, setDictationBusy] = useState(false);
   const [speechServices, setSpeechServices] = useState<HubExtension[]>([]);
   useEffect(() => {
@@ -443,9 +438,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   };
 
   const [orchestrationBusy, setOrchestrationBusy] = useState(false);
-  const [bundlePreview, setBundlePreview] = useState<ModelLedBundlePreview | null>(null);
-  const [bundleOpen, setBundleOpen] = useState(false);
-  const [bundleLoading, setBundleLoading] = useState(false);
+  const [promptSlimBusy, setPromptSlimBusy] = useState<PromptSlimField | null>(null);
   const [autonomousConfirmOpen, setAutonomousConfirmOpen] = useState(false);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -459,7 +452,8 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: payload });
     if (!mountedRef.current) return;
     if (r.manager !== manager || r.orchestration_policy !== policy) throw new Error(t("settings-assistantsettings.orchestration_policy_unconfirmed"));
-    setInfo((i) => i ? { ...i, orchestration_policy: r.orchestration_policy } : i);
+    // The tier decides what the slimming switches apply, so take the effective values the hub now reports.
+    setInfo((i) => i ? { ...i, orchestration_policy: r.orchestration_policy, ...promptSlimOf(r) } : i);
   };
   const setOrchestrationPolicy = async (policy: OrchestrationPolicy) => {
     if (orchestrationBusy || policy === info?.orchestration_policy) return;
@@ -469,15 +463,6 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     }
     setOrchestrationBusy(true);
     try {
-      if (policy === "model_led" && info?.orchestration_policy !== "model_led" && info?.orchestration_policy !== "autonomous") {
-        const preview = await fetchModelLedBundlePreview(manager);
-        if (!mountedRef.current) return;
-        if (preview && preview.manager === manager && hasPendingBundleItems(preview)) {
-          setBundlePreview(preview);
-          setBundleOpen(true);
-          return;
-        }
-      }
       await saveOrchestrationPolicyDirectly(policy);
     } catch (e) {
       if (mountedRef.current) toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
@@ -497,37 +482,18 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
       }
     }
   };
-  const openModelLedBundle = async () => {
-    if (bundleLoading || orchestrationBusy || info?.manager !== manager) return;
-    setBundleLoading(true);
+  // A prompt-slimming switch saves only its own field; a row Autonomous turned on is read-only and never calls this.
+  const setPromptSlim = async (field: PromptSlimField, on: boolean) => {
+    if (promptSlimBusy || info?.manager !== manager || (info.orchestration_policy === "autonomous" && info[field] === true)) return;
+    setPromptSlimBusy(field);
     try {
-      const preview = await fetchModelLedBundlePreview(manager);
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { [field]: on } });
       if (!mountedRef.current) return;
-      if (!preview || preview.manager !== manager || !hasPendingBundleItems(preview)) {
-        toast(t("settings-assistantsettings.model_led_bundle_all_met_toast"), "info");
-        return;
-      }
-      setBundlePreview(preview);
-      setBundleOpen(true);
+      if (r.manager !== manager || r[field] !== on) throw new Error(t("settings-assistantsettings.prompt_slim_unconfirmed"));
+      setInfo((i) => i ? { ...i, [field]: r[field] } : i);
     } catch (e) {
       if (mountedRef.current) toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
-    } finally { if (mountedRef.current) setBundleLoading(false); }
-  };
-  const applyBundleResult = (result: ModelLedBundleApplyResult) => {
-    setInfo((i) => i ? {
-      ...i,
-      orchestration_policy: result.orchestration_policy,
-      agent_card_supervision: result.agent_card_supervision,
-      agent_cards_to_owner: result.agent_card_supervision === "off",
-      task_lessons: result.task_lessons,
-      auto_supervision_mode: result.auto_supervision_mode,
-      auto_supervision_messages: result.auto_supervision_mode !== "off",
-      autopull_idle_directions: result.autopull_idle_directions,
-      supervision_batch_minutes: result.supervision_batch_minutes,
-    } : i);
-    if (result.added_trust_keys && result.added_trust_keys.length > 0) {
-      emitTaskTrust(taskTrustLedger(captureTaskTrustScope(manager)), true);
-    }
+    } finally { if (mountedRef.current) setPromptSlimBusy(null); }
   };
 
   const [agentCardSupervisionBusy, setAgentCardSupervisionBusy] = useState(false);
@@ -913,6 +879,21 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     }
   };
 
+  const [landingGuardBusy, setLandingGuardBusy] = useState<string | null>(null);
+  const setLandingGuard = async (field: "accept_goal_landing_check" | "accept_unlanded_followup_required" | "handoff_requires_structure", on: boolean) => {
+    setLandingGuardBusy(field);
+    setInfo((i) => (i ? { ...i, [field]: on } : i));
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { [field]: on } });
+      setInfo((i) => (i ? { ...i, [field]: r[field] ?? on } : i));
+    } catch (e) {
+      setInfo((i) => (i ? { ...i, [field]: !on } : i));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setLandingGuardBusy(null);
+    }
+  };
+
   const [dreamingBusy, setDreamingBusy] = useState(false);
   const setMemoryDreaming = async (on: boolean) => {
     const before = info?.memory_dreaming;
@@ -949,10 +930,13 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
 
   const saveAutoCompact = async (patch: AutoCompactProfile) => {
     const saved = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return saved as unknown as AutoCompactProfile;
     if (saved.manager !== manager) throw new Error(t("settings-autocompact.wrong_assistant"));
-    const fields = Object.keys(patch) as (keyof AutoCompactProfile)[];
-    const confirmed = Object.fromEntries(fields.map((field) => [field, saved[field]]));
-    setInfo((current) => current && { ...current, ...confirmed });
+    if (mountedRef.current) {
+      const fields = Object.keys(patch) as (keyof AutoCompactProfile)[];
+      const confirmed = Object.fromEntries(fields.map((field) => [field, saved[field]]));
+      setInfo((current) => current && { ...current, ...confirmed });
+    }
     return saved;
   };
 
@@ -1029,7 +1013,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const workGuideCustomized = info?.work_guide === false;
   const hasAdvancedAutomation = typeof info?.main_supervises_own_tasks === "boolean" || supervisionMode !== undefined ||
     typeof info?.supervision_triage === "boolean" || supportsSupervisionDigest(info) || typeof info?.stale_todo_enabled === "boolean" || typeof info?.delivery_gate === "string" ||
-    typeof info?.orchestration_policy === "string" || typeof info?.claude_interactive === "boolean" ||
+    typeof info?.orchestration_policy === "string" || hasPromptSlim(info) || typeof info?.claude_interactive === "boolean" ||
     cacheKeepaliveCustomized || workGuideCustomized;
   const advancedAutomationCustomized = info?.main_supervises_own_tasks === true ||
     (supervisionMode !== undefined && supervisionMode !== "all") || info?.supervision_triage === true || info?.supervision_digest_enabled === true ||
@@ -1091,7 +1075,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         </Row>
       </Group>
 
-      {/* Follow-up messages while replying (#3278, #23266): Queue (false, default) or Send immediately (true); hidden on older hubs. */}
+      {/* Unified follow-up delivery mode across Assistant and Agents (#3278, #23266, #32511): Queue (false, default) or Steer (true); hidden on older hubs. */}
       {typeof info?.interject_background === "boolean" && (
         <Group footer={t("settings-assistantsettings.follow_up_behavior_footer")} anchor="follow-up-behavior">
           <Row label={t("settings-assistantsettings.follow_up_behavior")}>
@@ -1224,18 +1208,21 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         />
       )}
 
-      <ManagerModulesPanel manager={manager} />
+      <Group>
+        <Row icon="plug" label={t("settings-nav.tab_integrations")}
+          onClick={() => navigate(integrationHref({ kind: "list" }, manager))} />
+      </Group>
 
       {workspaceSettingsInModule && (
         <Group anchor="task-workspace-settings" title={t("settings-assistantsettings.task_workspace_moved_title")}>
           <a
             data-settings-row="task-workspace-moved"
             data-task-workspace-moved=""
-            href={BASE + settingsHref("task-workspace", null, false, explicitManager)}
+            href={BASE + taskWorkspaceHref}
             onClick={(e) => {
               if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
               e.preventDefault();
-              navigate(settingsHref("task-workspace", null, false, explicitManager));
+              navigate(taskWorkspaceHref);
             }}
             className="flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11"
           >
@@ -1395,18 +1382,34 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
                   </select>
                 </Row>
               )}
+              {typeof info.accept_goal_landing_check === "boolean" && (
+                <Row anchor="accept-goal-landing-check" label={t("settings-assistantsettings.accept_goal_landing_check")} hint={t("settings-assistantsettings.accept_goal_landing_check_hint")} wrapHint>
+                  <Switch on={info.accept_goal_landing_check} disabled={info.manager !== manager || landingGuardBusy === "accept_goal_landing_check"} onChange={(on) => void setLandingGuard("accept_goal_landing_check", on)} label={t("settings-assistantsettings.accept_goal_landing_check")} />
+                </Row>
+              )}
+              {typeof info.accept_unlanded_followup_required === "boolean" && (
+                <Row anchor="accept-unlanded-followup" label={t("settings-assistantsettings.accept_unlanded_followup_required")} hint={t("settings-assistantsettings.accept_unlanded_followup_required_hint")} wrapHint>
+                  <Switch on={info.accept_unlanded_followup_required} disabled={info.manager !== manager || landingGuardBusy === "accept_unlanded_followup_required"} onChange={(on) => void setLandingGuard("accept_unlanded_followup_required", on)} label={t("settings-assistantsettings.accept_unlanded_followup_required")} />
+                </Row>
+              )}
+              {typeof info.handoff_requires_structure === "boolean" && (
+                <Row anchor="handoff-requires-structure" label={t("settings-assistantsettings.handoff_requires_structure")} hint={t("settings-assistantsettings.handoff_requires_structure_hint")} wrapHint>
+                  <Switch on={info.handoff_requires_structure} disabled={info.manager !== manager || landingGuardBusy === "handoff_requires_structure"} onChange={(on) => void setLandingGuard("handoff_requires_structure", on)} label={t("settings-assistantsettings.handoff_requires_structure")} />
+                </Row>
+              )}
               {typeof info.orchestration_policy === "string" && (
                 <OrchestrationPolicyRow
                   value={info.orchestration_policy}
+                  notice={info.orchestration_policy_notice}
                   disabled={info.manager !== manager || orchestrationBusy}
                   onSelect={(policy) => void setOrchestrationPolicy(policy)}
                 />
               )}
-              <ModelLedBundleEntryRow
+              <PromptSlimRows
                 info={info}
-                busy={bundleLoading}
                 disabled={info.manager !== manager || orchestrationBusy}
-                onOpen={() => void openModelLedBundle()}
+                busyField={promptSlimBusy}
+                onChange={(field, on) => void setPromptSlim(field, on)}
               />
               {typeof info.claude_interactive === "boolean" && (
                 <Row anchor="claude-interactive" label={t("settings-assistantsettings.claude_interactive")} hint={t("settings-assistantsettings.claude_interactive_footer")} wrapHint stackOnNarrow>
@@ -1488,7 +1491,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
       )}
       </SettingsChapter>
 
-      {info && <AutoCompactSettings profile={info} readOnly={info.manager !== manager} onSave={saveAutoCompact} />}
+      {info && <AutoCompactSettings key={manager} profile={info} readOnly={info.manager !== manager} onSave={saveAutoCompact} />}
 
       <SettingsChapter id="outbound-auth" title={t("settings-toc.assistant_outbound_auth")}>
       <PageBoundary page="outbound-messages">
@@ -1687,11 +1690,11 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         <Group anchor="task-workspace-enable">
           <a
             data-task-workspace-enable-cta=""
-            href={`${BASE}${settingsHref("persona", null, false, explicitManager)}#manager-modules`}
+            href={BASE + taskWorkspaceHref}
             onClick={(e) => {
               if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
               e.preventDefault();
-              navigate(`${settingsHref("persona", null, false, explicitManager)}#manager-modules`);
+              navigate(taskWorkspaceHref);
             }}
             className="flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11"
           >
@@ -1748,17 +1751,6 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         onCancel={() => setAutonomousConfirmOpen(false)}
         onConfirm={() => void confirmAutonomousPolicy()}
       />
-      {bundleOpen && bundlePreview && (
-        <Suspense fallback={null}>
-          <ModelLedBundleDialog
-            open={bundleOpen}
-            manager={manager}
-            preview={bundlePreview}
-            onClose={() => setBundleOpen(false)}
-            onApplied={applyBundleResult}
-          />
-        </Suspense>
-      )}
     </>
   );
 }

@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -20,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/visiblewrite"
 	"github.com/nwverse/persona/server/internal/voicelint"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -74,6 +77,7 @@ func (h *Manager) newConnectors(rules []connector.Rule) *connector.Registry {
 	}
 	r.SetSent(h.recordSent)
 	r.SetUserRuleUsed(h.recordUserRuleUsed)
+	r.SetAutoAllowed(h.recordAutoAllowed)
 	r.SetLedgerGuard(h.ledgerGuard)
 	return r
 }
@@ -84,12 +88,19 @@ func (h *Manager) recordSent(ctx context.Context, s connector.Sent) {
 	if s.Connector == "mail" && s.Action == mailwire.ToolMove {
 		return // Moving a message between mailboxes does not send anything as the owner.
 	}
+	var c connector.Connector
+	if h.connectors != nil {
+		c = h.connectors.Get(s.Connector)
+	}
+	trace, _ := ctx.Value(sentTraceKey{}).(*sentTrace)
+	row, obsRes := sentRowWithConnector(s, trace, c)
+	if obsRes.HasFindings() {
+		h.logf("visiblewrite: %s", formatVisibleWriteLog("connector", s.Connector, s.Action, obsRes))
+	}
 	st, _ := h.store.(sentStore)
 	if st == nil {
 		return
 	}
-	trace, _ := ctx.Value(sentTraceKey{}).(*sentTrace)
-	row := sentRow(s, trace)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if _, err := st.RecordSentAsUser(ctx, row); err != nil {
@@ -100,6 +111,11 @@ func (h *Manager) recordSent(ctx context.Context, s connector.Sent) {
 // sentRow is the ledger's row for s: what the connector's arguments say of where it went and what it said, who asked
 // and how the gate let it through.
 func sentRow(s connector.Sent, trace *sentTrace) db.SentAsUser {
+	row, _ := sentRowWithConnector(s, trace, nil)
+	return row
+}
+
+func sentRowWithConnector(s connector.Sent, trace *sentTrace, c connector.Connector) (db.SentAsUser, visiblewrite.Result) {
 	target, brief := sentTarget(s.Action, s.Args)
 	row := db.SentAsUser{At: s.At, Connector: s.Connector, Action: s.Action, Target: mustJSON(target), Text: cleanText(s.Text),
 		MessageRef: proto.CleanMessageRef(s.MessageRef)}
@@ -120,6 +136,10 @@ func sentRow(s connector.Sent, trace *sentTrace) db.SentAsUser {
 		through["rule"] = s.Through.Rule
 		if s.Through.UserRule { // one the user made from this page, not one that is written in manager.json
 			through["user_rule"] = true
+			if id := s.Through.Rule.UserRuleID(); strings.HasPrefix(id, "auto:") {
+				// An auto-allow rule (#30587): the row names it by the id the API gives, never as a tap on a card.
+				through["approval_rule_id"] = "cr_" + autoRuleKey(id)
+			}
 		}
 	case connector.ThroughCard:
 		if trace != nil && trace.card != "" {
@@ -161,13 +181,26 @@ func sentRow(s connector.Sent, trace *sentTrace) db.SentAsUser {
 	}
 	row.LetThrough = mustJSON(through)
 	row.OriginKind = connectorwire.SentOriginAPI
+	// A gated call is a conversation's tool call, its arguments the model's; a connector's card cannot edit them.
+	row.Authored = proto.SentAuthoredModel
 	if trace != nil && trace.by.machine != "" {
 		row.NodeID = wireids.MachineID(trace.by.machine)
 	}
 	if strings.TrimSpace(row.Text) != "" {
 		row.Lang = voicelint.DetectLanguage(row.Text)
 	}
-	return row
+	var obsRes visiblewrite.Result
+	if row.Authored.ByModel() && !outboundvoice.IsBotIdentitySend(row) {
+		var sample string
+		obsRes, sample = observeConnectorSent(c, s.Action, s.Args, row.Text)
+		if obsRes.Checked() && len(obsRes.Observations()) > 0 {
+			if row.Lang == "" {
+				row.Lang = voicelint.DetectLanguage(sample)
+			}
+			row.LintHits = outboundvoice.MergeObservations(row.LintHits, row.Lang, obsRes.Observations())
+		}
+	}
+	return row, obsRes
 }
 
 // sentSummary is a row's one line: the first line of the card's words when the user was asked, else the action and
@@ -397,6 +430,10 @@ func (ps *extensions) extensionSentRecord(ctx context.Context, id string, raw js
 	if err != nil {
 		return nil, &rpc.Error{Code: "invalid_params", Message: "sent.record: " + err.Error()}
 	}
+	authored, err := recordedAuthorship(p.Authored, p.ToneCard, p.ToneCardVersion)
+	if err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: "sent.record: " + err.Error()}
+	}
 	var st sentStore
 	if ps.h != nil {
 		st, _ = ps.h.store.(sentStore)
@@ -423,12 +460,23 @@ func (ps *extensions) extensionSentRecord(ctx context.Context, id string, raw js
 	row := db.SentAsUser{At: time.Now(), Connector: p.Contribution, Action: sentRecordAction, Target: mustJSON(target),
 		Text: cutRunes(cleanText(*p.Text), connector.SentTextMost), Summary: cutRunes(strings.TrimSpace(summary), sentSummaryMost),
 		Origin: mustJSON(origin), LetThrough: mustJSON(through), MessageRef: proto.CleanMessageRef(p.MessageRef),
-		OriginKind: connectorwire.SentOriginAPI}
+		OriginKind: connectorwire.SentOriginAPI, Authored: authored, ToneCard: p.ToneCard}
+	if p.ToneCardVersion != nil {
+		row.ToneCardVersion = *p.ToneCardVersion
+	}
 	if v := shortValue(p.MachineID); v != "" {
 		row.NodeID = wireids.MachineID(v)
 	}
 	if strings.TrimSpace(row.Text) != "" {
 		row.Lang = voicelint.DetectLanguage(row.Text)
+		if row.Authored.ByModel() && !outboundvoice.IsBotIdentitySend(row) {
+			prefixes, autolinks := connectorVisibleMeta(ps.h, ps.reg, id, p.Contribution)
+			obsRes := observeExtensionSentText(p.Contribution, row.Text, prefixes, autolinks)
+			if obsRes.HasFindings() {
+				row.LintHits = outboundvoice.MergeObservations(row.LintHits, row.Lang, obsRes.Observations())
+				ps.logf("visiblewrite: %s", formatVisibleWriteLog("sent_record", p.Contribution, sentRecordAction, obsRes))
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -464,6 +512,25 @@ func recordedTarget(fields map[string]any) (map[string]any, string, error) {
 		brief = append(brief, name+" "+fmt.Sprint(v))
 	}
 	return target, strings.Join(brief, ", "), nil
+}
+
+// recordedAuthorship is who wrote a recorded send's text (#28305), the extension's word: model when it says nothing,
+// an error for a value outside the closed set; and an error for a tone card id the ledger cannot keep, or a version
+// that is not 1 to proto.ToneCardVersionMost or comes without its card.
+func recordedAuthorship(authored proto.SentAuthored, card proto.ToneCardID, version *proto.ToneCardVersion) (proto.SentAuthored, error) {
+	if authored == "" {
+		authored = proto.SentAuthoredModel
+	}
+	if !authored.Valid() {
+		return "", fmt.Errorf("authored: one of model, model_edited, owner, not %q", authored)
+	}
+	if card != "" && !card.Valid() {
+		return "", fmt.Errorf("tone_card: 1 to %d characters, no space at either end and no control, format or line-separator characters", proto.ToneCardIDMost)
+	}
+	if version != nil && (!version.Valid() || card == "") {
+		return "", fmt.Errorf("tone_card_version: an integer from 1 to %d, and only with tone_card", proto.ToneCardVersionMost)
+	}
+	return authored, nil
 }
 
 // RecordNodeSent answers a node's lark.sent (proto.MethodLarkSent, node/gateproxy.go): its gate proxy forwarded a write
@@ -548,9 +615,34 @@ func (h *Manager) RecordNodeSent(ctx context.Context, machineID string, raw json
 			}
 		}
 	}
-	if !hasCardRecord && row.LintHits == nil && strings.TrimSpace(row.Text) != "" && isNodeMessageTextRoute(method, path) {
+	// Who wrote it (#28305): the conversation's model, model_edited when the card the owner allowed it on says the text
+	// was something else before (edited_from, the node's word like the rest of the row).
+	draft := ""
+	if p.LetThrough.Kind == proto.LarkThroughCard {
+		draft = cutRunes(cleanText(p.LetThrough.EditedFrom), connector.SentTextMost)
+	}
+	row.Authored = outboundvoice.AuthoredBy("", "", draft, row.Text)
+	if !hasCardRecord && !(hasMeta && meta.SkipVoiceLint) && row.LintHits == nil && strings.TrimSpace(row.Text) != "" && isNodeMessageTextRoute(method, path) {
 		rep := voicelint.LintMessage(row.Text)
 		row.LintHits = cloneVoiceLintReport(&rep)
+	}
+	if strings.TrimSpace(row.Text) != "" && row.Authored.ByModel() && !outboundvoice.IsBotIdentitySend(row) {
+		if pol, ok := nodeSentVisiblePolicy(method, path); ok {
+			prefixes, autolinks := connectorVisibleMeta(h, nil, "", larkfamily.ConnectorCLI)
+			if len(prefixes) == 0 && len(autolinks) == 0 {
+				prefixes, autolinks = connectorVisibleMeta(h, nil, "", row.Connector)
+			}
+			obsRes := visiblewrite.PrepareVisibleWrite(
+				pol,
+				visiblewrite.WithDeltaText(row.Text),
+				visiblewrite.WithHandlePrefixes(prefixes),
+				visiblewrite.WithAutolinks(autolinks),
+			)
+			if obsRes.HasFindings() {
+				row.LintHits = outboundvoice.MergeObservations(row.LintHits, row.Lang, obsRes.Observations())
+				h.logf("visiblewrite: %s", formatVisibleWriteLog("node_sent", row.Connector, pol.ToolName(), obsRes))
+			}
+		}
 	}
 	if isNodeMessageTextRoute(method, path) || row.LintHits != nil {
 		row.PipelineVersion = connectorwire.SentVoicePipelineVersion
@@ -670,20 +762,7 @@ func isNodeMessageTextRoute(method, path string) bool {
 }
 
 func cloneVoiceLintReport(rep *proto.VoiceLintReport) *proto.VoiceLintReport {
-	if rep == nil || (len(rep.HardBlocks) == 0 && len(rep.SoftHints) == 0 && len(rep.AutoFixes) == 0) {
-		return nil
-	}
-	out := &proto.VoiceLintReport{Lang: rep.Lang}
-	if len(rep.HardBlocks) > 0 {
-		out.HardBlocks = append([]proto.VoiceLintHardBlock(nil), rep.HardBlocks...)
-	}
-	if len(rep.SoftHints) > 0 {
-		out.SoftHints = append([]proto.VoiceLintSoftHint(nil), rep.SoftHints...)
-	}
-	if len(rep.AutoFixes) > 0 {
-		out.AutoFixes = append([]proto.VoiceAutoFixCode(nil), rep.AutoFixes...)
-	}
-	return out
+	return outboundvoice.CloneLintReport(rep)
 }
 
 func normalizeNewlines(s string) string {

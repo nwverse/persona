@@ -3,6 +3,30 @@
 
 package proto
 
+// OutboundVoiceGateMode: opt-in outbound voice gate operating mode: off (default, silent SHA-256 tamper binding
+// only), advisory (non-blocking collapsed soft hints), or strict (blocking acknowledgement lock on high-precision
+// hard blocks).
+// A value this side does not know keeps its raw string and is not Valid.
+type OutboundVoiceGateMode string
+
+const (
+	OutboundVoiceGateModeOff      OutboundVoiceGateMode = "off"
+	OutboundVoiceGateModeAdvisory OutboundVoiceGateMode = "advisory"
+	OutboundVoiceGateModeStrict   OutboundVoiceGateMode = "strict"
+)
+
+// OutboundVoiceGateModes are the values of OutboundVoiceGateMode, in order.
+var OutboundVoiceGateModes = []OutboundVoiceGateMode{OutboundVoiceGateModeOff, OutboundVoiceGateModeAdvisory, OutboundVoiceGateModeStrict}
+
+// Valid reports whether v is one of OutboundVoiceGateModes.
+func (v OutboundVoiceGateMode) Valid() bool {
+	switch v {
+	case OutboundVoiceGateModeOff, OutboundVoiceGateModeAdvisory, OutboundVoiceGateModeStrict:
+		return true
+	}
+	return false
+}
+
 // VoiceLintLang: detected language of the outbound message draft.
 // A value this side does not know keeps its raw string and is not Valid.
 type VoiceLintLang string
@@ -76,34 +100,44 @@ func (v VoiceLintHardBlockCode) Valid() bool {
 	return false
 }
 
-// VoiceLintSoftHintCode: non-blocking language-specific style or length advisory code.
+// VoiceLintSoftHintCode: non-blocking advisory code covering style, length, downgraded fact/status heuristics, and
+// advisory-mode findings.
 // A value this side does not know keeps its raw string and is not Valid.
 type VoiceLintSoftHintCode string
 
 const (
-	VoiceLintSoftHintCodeEMOJI          VoiceLintSoftHintCode = "EMOJI"
-	VoiceLintSoftHintCodeZHMSGCLICHE    VoiceLintSoftHintCode = "ZH_MSG_CLICHE"
-	VoiceLintSoftHintCodeTRAILINGPERIOD VoiceLintSoftHintCode = "TRAILING_PERIOD"
-	VoiceLintSoftHintCodeFORBIDDENSYM   VoiceLintSoftHintCode = "FORBIDDEN_SYM"
-	VoiceLintSoftHintCodeEXCESSPARENS   VoiceLintSoftHintCode = "EXCESS_PARENS"
-	VoiceLintSoftHintCodeCJKLATINSPACE  VoiceLintSoftHintCode = "CJK_LATIN_SPACE"
-	VoiceLintSoftHintCodeREDUNDANTHI    VoiceLintSoftHintCode = "REDUNDANT_HI"
-	VoiceLintSoftHintCodeNOTIFYASKTAIL  VoiceLintSoftHintCode = "NOTIFY_ASK_TAIL"
-	VoiceLintSoftHintCodeZHMSGLONG      VoiceLintSoftHintCode = "ZH_MSG_LONG"
-	VoiceLintSoftHintCodeZHMSGTOOLONG   VoiceLintSoftHintCode = "ZH_MSG_TOO_LONG"
-	VoiceLintSoftHintCodeENMSGFILLER    VoiceLintSoftHintCode = "EN_MSG_FILLER"
-	VoiceLintSoftHintCodeENDASH         VoiceLintSoftHintCode = "EN_DASH"
-	VoiceLintSoftHintCodeENMSGLONG      VoiceLintSoftHintCode = "EN_MSG_LONG"
-	VoiceLintSoftHintCodeENMSGTOOLONG   VoiceLintSoftHintCode = "EN_MSG_TOO_LONG"
+	VoiceLintSoftHintCodeEMOJI                VoiceLintSoftHintCode = "EMOJI"
+	VoiceLintSoftHintCodeZHMSGCLICHE          VoiceLintSoftHintCode = "ZH_MSG_CLICHE"
+	VoiceLintSoftHintCodeTRAILINGPERIOD       VoiceLintSoftHintCode = "TRAILING_PERIOD"
+	VoiceLintSoftHintCodeFORBIDDENSYM         VoiceLintSoftHintCode = "FORBIDDEN_SYM"
+	VoiceLintSoftHintCodeEXCESSPARENS         VoiceLintSoftHintCode = "EXCESS_PARENS"
+	VoiceLintSoftHintCodeCJKLATINSPACE        VoiceLintSoftHintCode = "CJK_LATIN_SPACE"
+	VoiceLintSoftHintCodeREDUNDANTHI          VoiceLintSoftHintCode = "REDUNDANT_HI"
+	VoiceLintSoftHintCodeNOTIFYASKTAIL        VoiceLintSoftHintCode = "NOTIFY_ASK_TAIL"
+	VoiceLintSoftHintCodeZHMSGLONG            VoiceLintSoftHintCode = "ZH_MSG_LONG"
+	VoiceLintSoftHintCodeZHMSGTOOLONG         VoiceLintSoftHintCode = "ZH_MSG_TOO_LONG"
+	VoiceLintSoftHintCodeENMSGFILLER          VoiceLintSoftHintCode = "EN_MSG_FILLER"
+	VoiceLintSoftHintCodeENDASH               VoiceLintSoftHintCode = "EN_DASH"
+	VoiceLintSoftHintCodeENMSGLONG            VoiceLintSoftHintCode = "EN_MSG_LONG"
+	VoiceLintSoftHintCodeENMSGTOOLONG         VoiceLintSoftHintCode = "EN_MSG_TOO_LONG"
+	VoiceLintSoftHintCodeMISSINGURL           VoiceLintSoftHintCode = "MISSING_URL"
+	VoiceLintSoftHintCodeMISSINGMENTION       VoiceLintSoftHintCode = "MISSING_MENTION"
+	VoiceLintSoftHintCodePOLARITYFLIP         VoiceLintSoftHintCode = "POLARITY_FLIP"
+	VoiceLintSoftHintCodeFABRICATEDNEGATION   VoiceLintSoftHintCode = "FABRICATED_NEGATION"
+	VoiceLintSoftHintCodeNEWNUMBER            VoiceLintSoftHintCode = "NEW_NUMBER"
+	VoiceLintSoftHintCodeENTITYNUMSWAP        VoiceLintSoftHintCode = "ENTITY_NUM_SWAP"
+	VoiceLintSoftHintCodeNEWSTATUS            VoiceLintSoftHintCode = "NEW_STATUS"
+	VoiceLintSoftHintCodeUNPROMPTEDCOMMITMENT VoiceLintSoftHintCode = "UNPROMPTED_COMMITMENT"
+	VoiceLintSoftHintCodeMISSINGTIME          VoiceLintSoftHintCode = "MISSING_TIME"
 )
 
 // VoiceLintSoftHintCodes are the values of VoiceLintSoftHintCode, in order.
-var VoiceLintSoftHintCodes = []VoiceLintSoftHintCode{VoiceLintSoftHintCodeEMOJI, VoiceLintSoftHintCodeZHMSGCLICHE, VoiceLintSoftHintCodeTRAILINGPERIOD, VoiceLintSoftHintCodeFORBIDDENSYM, VoiceLintSoftHintCodeEXCESSPARENS, VoiceLintSoftHintCodeCJKLATINSPACE, VoiceLintSoftHintCodeREDUNDANTHI, VoiceLintSoftHintCodeNOTIFYASKTAIL, VoiceLintSoftHintCodeZHMSGLONG, VoiceLintSoftHintCodeZHMSGTOOLONG, VoiceLintSoftHintCodeENMSGFILLER, VoiceLintSoftHintCodeENDASH, VoiceLintSoftHintCodeENMSGLONG, VoiceLintSoftHintCodeENMSGTOOLONG}
+var VoiceLintSoftHintCodes = []VoiceLintSoftHintCode{VoiceLintSoftHintCodeEMOJI, VoiceLintSoftHintCodeZHMSGCLICHE, VoiceLintSoftHintCodeTRAILINGPERIOD, VoiceLintSoftHintCodeFORBIDDENSYM, VoiceLintSoftHintCodeEXCESSPARENS, VoiceLintSoftHintCodeCJKLATINSPACE, VoiceLintSoftHintCodeREDUNDANTHI, VoiceLintSoftHintCodeNOTIFYASKTAIL, VoiceLintSoftHintCodeZHMSGLONG, VoiceLintSoftHintCodeZHMSGTOOLONG, VoiceLintSoftHintCodeENMSGFILLER, VoiceLintSoftHintCodeENDASH, VoiceLintSoftHintCodeENMSGLONG, VoiceLintSoftHintCodeENMSGTOOLONG, VoiceLintSoftHintCodeMISSINGURL, VoiceLintSoftHintCodeMISSINGMENTION, VoiceLintSoftHintCodePOLARITYFLIP, VoiceLintSoftHintCodeFABRICATEDNEGATION, VoiceLintSoftHintCodeNEWNUMBER, VoiceLintSoftHintCodeENTITYNUMSWAP, VoiceLintSoftHintCodeNEWSTATUS, VoiceLintSoftHintCodeUNPROMPTEDCOMMITMENT, VoiceLintSoftHintCodeMISSINGTIME}
 
 // Valid reports whether v is one of VoiceLintSoftHintCodes.
 func (v VoiceLintSoftHintCode) Valid() bool {
 	switch v {
-	case VoiceLintSoftHintCodeEMOJI, VoiceLintSoftHintCodeZHMSGCLICHE, VoiceLintSoftHintCodeTRAILINGPERIOD, VoiceLintSoftHintCodeFORBIDDENSYM, VoiceLintSoftHintCodeEXCESSPARENS, VoiceLintSoftHintCodeCJKLATINSPACE, VoiceLintSoftHintCodeREDUNDANTHI, VoiceLintSoftHintCodeNOTIFYASKTAIL, VoiceLintSoftHintCodeZHMSGLONG, VoiceLintSoftHintCodeZHMSGTOOLONG, VoiceLintSoftHintCodeENMSGFILLER, VoiceLintSoftHintCodeENDASH, VoiceLintSoftHintCodeENMSGLONG, VoiceLintSoftHintCodeENMSGTOOLONG:
+	case VoiceLintSoftHintCodeEMOJI, VoiceLintSoftHintCodeZHMSGCLICHE, VoiceLintSoftHintCodeTRAILINGPERIOD, VoiceLintSoftHintCodeFORBIDDENSYM, VoiceLintSoftHintCodeEXCESSPARENS, VoiceLintSoftHintCodeCJKLATINSPACE, VoiceLintSoftHintCodeREDUNDANTHI, VoiceLintSoftHintCodeNOTIFYASKTAIL, VoiceLintSoftHintCodeZHMSGLONG, VoiceLintSoftHintCodeZHMSGTOOLONG, VoiceLintSoftHintCodeENMSGFILLER, VoiceLintSoftHintCodeENDASH, VoiceLintSoftHintCodeENMSGLONG, VoiceLintSoftHintCodeENMSGTOOLONG, VoiceLintSoftHintCodeMISSINGURL, VoiceLintSoftHintCodeMISSINGMENTION, VoiceLintSoftHintCodePOLARITYFLIP, VoiceLintSoftHintCodeFABRICATEDNEGATION, VoiceLintSoftHintCodeNEWNUMBER, VoiceLintSoftHintCodeENTITYNUMSWAP, VoiceLintSoftHintCodeNEWSTATUS, VoiceLintSoftHintCodeUNPROMPTEDCOMMITMENT, VoiceLintSoftHintCodeMISSINGTIME:
 		return true
 	}
 	return false
@@ -128,6 +162,40 @@ func (v VoiceAutoFixCode) Valid() bool {
 		return true
 	}
 	return false
+}
+
+// VoiceLintObservationCode: anonymous telemetry-only observation code classifying raw or redundant entity identifier
+// presentation in outbound prose.
+// A value this side does not know keeps its raw string and is not Valid.
+type VoiceLintObservationCode string
+
+const (
+	VoiceLintObservationCodeREDUNDANTURLID      VoiceLintObservationCode = "REDUNDANT_URL_ID"
+	VoiceLintObservationCodeRAWINTERNALHANDLE   VoiceLintObservationCode = "RAW_INTERNAL_HANDLE"
+	VoiceLintObservationCodeBARELABELEDENTITYID VoiceLintObservationCode = "BARE_LABELED_ENTITY_ID"
+	VoiceLintObservationCodeBARENUMERICID       VoiceLintObservationCode = "BARE_NUMERIC_ID"
+	VoiceLintObservationCodeBAREMRREF           VoiceLintObservationCode = "BARE_MR_REF"
+	VoiceLintObservationCodeBUILDVERSION4PART   VoiceLintObservationCode = "BUILD_VERSION_4PART"
+)
+
+// VoiceLintObservationCodes are the values of VoiceLintObservationCode, in order.
+var VoiceLintObservationCodes = []VoiceLintObservationCode{VoiceLintObservationCodeREDUNDANTURLID, VoiceLintObservationCodeRAWINTERNALHANDLE, VoiceLintObservationCodeBARELABELEDENTITYID, VoiceLintObservationCodeBARENUMERICID, VoiceLintObservationCodeBAREMRREF, VoiceLintObservationCodeBUILDVERSION4PART}
+
+// Valid reports whether v is one of VoiceLintObservationCodes.
+func (v VoiceLintObservationCode) Valid() bool {
+	switch v {
+	case VoiceLintObservationCodeREDUNDANTURLID, VoiceLintObservationCodeRAWINTERNALHANDLE, VoiceLintObservationCodeBARELABELEDENTITYID, VoiceLintObservationCodeBARENUMERICID, VoiceLintObservationCodeBAREMRREF, VoiceLintObservationCodeBUILDVERSION4PART:
+		return true
+	}
+	return false
+}
+
+// VoiceLintObservation: anonymous telemetry-only count for one entity presentation observation code; carries no raw
+// matched identifier or prose.
+type VoiceLintObservation struct {
+	Code VoiceLintObservationCode `json:"code"`
+	// Number of occurrences of this observation code in the scanned text.
+	Count int `json:"count"`
 }
 
 // VoiceLintHardBlock: one blocking integrity or fact warning requiring owner review and explicit acknowledgement
@@ -159,11 +227,15 @@ type VoiceLintReport struct {
 	SoftHints []VoiceLintSoftHint `json:"soft_hints,omitempty"`
 	// Zero-semantic-risk mechanical formatting fixes already applied to the frozen draft before card presentation.
 	AutoFixes []VoiceAutoFixCode `json:"auto_fixes,omitempty"`
+	// Anonymous server-side telemetry observations for outbound entity presentation; omitted from approval-card wire
+	// payloads.
+	Observations []VoiceLintObservation `json:"observations,omitempty"`
 }
 
 // voiceLintDefs makes a value of each definition, for tests that read examples by definition name.
 var voiceLintDefs = map[string]func() any{
-	"VoiceLintHardBlock": func() any { return new(VoiceLintHardBlock) },
-	"VoiceLintSoftHint":  func() any { return new(VoiceLintSoftHint) },
-	"VoiceLintReport":    func() any { return new(VoiceLintReport) },
+	"VoiceLintObservation": func() any { return new(VoiceLintObservation) },
+	"VoiceLintHardBlock":   func() any { return new(VoiceLintHardBlock) },
+	"VoiceLintSoftHint":    func() any { return new(VoiceLintSoftHint) },
+	"VoiceLintReport":      func() any { return new(VoiceLintReport) },
 }

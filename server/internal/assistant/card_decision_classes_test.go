@@ -21,12 +21,12 @@ import (
 )
 
 // TestAllAssistantPushesTagCardSource guards every non-test push/deliver call site in internal/assistant and in the
-// models, views and schedule components (internal/assistant/models, internal/assistant/views and
-// internal/assistant/schedule, which push through their Host, #23574, #23800, #23799) so no new untagged owner push
-// can quietly slip into card ledger category 0.
+// models, views, schedule, urgentcall and memorymerge components (internal/assistant/<component>, which push through
+// their Host, #23574, #23800, #23799, #28063; memorymerge's Host has platform.Base's Push, #7891) so no new untagged
+// owner push can quietly slip into card ledger category 0.
 func TestAllAssistantPushesTagCardSource(t *testing.T) {
 	fset := token.NewFileSet()
-	for _, dir := range []string{".", "models", "views", "schedule"} {
+	for _, dir := range []string{".", "models", "views", "schedule", "urgentcall", "memorymerge"} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -118,7 +118,7 @@ func isNotifyDoneExpr(expr ast.Expr) bool {
 
 // TestUntaggedFixesSideHandoverAndHealthTell proves the two previously untagged push sites
 // produce zero category-0 ledger entries: sideHandoverNotice no longer pushes to the owner
-// (feed notice + internal relay only), and healthTellRound tags its failure as category 6.
+// (feed notice + internal relay only), and Tell Health's round tags its failure as category 6 (healthtell_wire.go).
 func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 	t.Run("side_handover_no_owner_push", func(t *testing.T) {
 		s, f := newQuietService(t)
@@ -144,16 +144,16 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 		s, f, st := healthTellService(t)
 		_ = tellHealth(t, s, "failure-ledger", "private note")
 		st.rows[0].CreatedAt = time.Now().Add(-25 * time.Hour)
-		s.healthTellRound(t.Context(), st)
+		s.healthTell().TellRound(t.Context(), st)
 		if len(f.pushed()) != 1 {
 			t.Fatalf("expected 1 health failure push, got %d", len(f.pushed()))
 		}
 		tally := todayLedgerTally(t, s)
 		if tally.ByKind[cardCatNone] != 0 {
-			t.Fatalf("healthTellRound recorded category-0 bugs: %+v", tally.Bugs)
+			t.Fatalf("TellRound recorded category-0 bugs: %+v", tally.Bugs)
 		}
 		if tally.ByKind[cardCatInPerson] != 1 || tally.BySource[cardCatInPerson][cardHealthTellFailed] != 1 {
-			t.Fatalf("healthTellRound ledger = %+v, want 1 health_tell_failed in category 6", tally)
+			t.Fatalf("TellRound ledger = %+v, want 1 health_tell_failed in category 6", tally)
 		}
 	})
 }
@@ -163,7 +163,8 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 // settings skip pushing, and the card ledger records 0 "none of the six" entries.
 func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	ctx := context.Background()
+	ctx := t.Context()
+	setSettings(t, e.s, func(v *Settings) { v.Main = "other" })
 
 	cases := []struct {
 		key      string
@@ -171,7 +172,7 @@ func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 		wantSrc  string
 		wantKind int
 	}{
-		{"assistant.delivery_gate", "live", cardSettingsDirection, cardCatDirection},
+		{"assistant.review_sample_percent", 99, cardSettingsDirection, cardCatDirection},
 		{"assistant.notes", "Prefer concise answers.", cardSettingsOwnerKnows, cardCatOwnerKnows},
 		{"assistant.outbound_identity", "user", cardSettingsOutward, cardCatOutward},
 		{"assistant.meeting_transcription_default", "hub", cardSettingsMoney, cardCatMoney},
@@ -240,7 +241,7 @@ func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 		t.Fatalf("standing message grant class = %q, want %q", standingClass, proto.DecisionOutward)
 	}
 
-	// Already-authorized reversible setting with AutoApproveReversibleSettings on sends zero pushes.
+	e.s.originSet(ctx, "server", "conv1", OriginUser, "", "")
 	beforePushes := len(e.f.pushed())
 	e.f.hello.Assistant.AutoApproveReversibleSettings = true
 	revArgs, _ := json.Marshal(map[string]any{"action": "set", "key": "assistant.main_background_folded", "value": true})
@@ -372,11 +373,12 @@ func TestAskEscalateWhyOwnerSplitsLedgerCategories(t *testing.T) {
 				return p != nil && p.route != nil
 			})
 			raw, _ := json.Marshal(map[string]any{
-				"todo_id":   e.todo.ID,
-				"reason":    "Needs owner decision",
-				"recommend": "A",
-				"why_owner": tc.whyOwner,
-				"p0":        true,
+				"todo_id":        e.todo.ID,
+				"reason":         "Needs owner decision",
+				"recommend":      "A",
+				"why_owner":      tc.whyOwner,
+				"p0":             true,
+				"prior_decision": "none", "new_context": "new case",
 			})
 			if _, err := e.s.toolAskEscalate(context.Background(), "lead1", raw); err != nil {
 				t.Fatalf("toolAskEscalate(%s): %v", tc.whyOwner, err)
@@ -605,7 +607,7 @@ func TestOutboundSettingsApprovalStampsDecisionClass(t *testing.T) {
 	}
 }
 
-// TestMemoryStandingBytesAndExtensionSettingsZeroCategoryZero pins the 2026-11-29 settings_change
+// TestMemoryStandingBytesAndExtensionSettingsZeroCategoryZero pins the settings_change
 // regressions (assistant.memory_extension_standing_bytes and extension.<id> writes): both still require
 // owner approval and push to the phone, while recording categories 1 and 2 with 0 settings_change bugs.
 func TestMemoryStandingBytesAndExtensionSettingsZeroCategoryZero(t *testing.T) {
@@ -623,7 +625,7 @@ func TestMemoryStandingBytesAndExtensionSettingsZeroCategoryZero(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = e.s.toolPersonaSettings(callCtx, ToolCall{MachineID: "server", SessionID: "conv1"}, rawArgs)
+		_ = e.s.toolPersonaSettings(outsideDataTurn(callCtx), ToolCall{MachineID: "server", SessionID: "conv1"}, rawArgs)
 	}()
 	var memIX proto.Interaction
 	waitFor(t, "memory standing bytes card pushed", func() bool {

@@ -75,22 +75,27 @@ export function getDesktopHtmlSandbox(): Partial<DesktopHtmlSandbox> | undefined
 }
 
 /** Strict CSP for Tier 1 / Lane 2B opaque-origin `srcdoc` frames: zero external network or subresources. */
-export const NATIVE_SANDBOX_CSP = [
-  "default-src 'none'",
-  "script-src 'unsafe-inline'",
-  "style-src 'unsafe-inline'",
-  "img-src data: blob:",
-  "font-src data:",
-  "media-src 'none'",
-  "connect-src 'none'",
-  "frame-src 'none'",
-  "child-src 'none'",
-  "worker-src 'none'",
-  "object-src 'none'",
-  "manifest-src 'none'",
-  "base-uri 'none'",
-  "form-action 'none'",
-].join("; ");
+export function nativeSandboxCsp(allowSealedBlobs: boolean): string {
+  const blob = allowSealedBlobs ? " blob:" : "";
+  return [
+    "default-src 'none'",
+    `script-src 'unsafe-inline'${blob}`,
+    `style-src 'unsafe-inline'${blob}`,
+    "img-src data: blob:",
+    `font-src data:${blob}`,
+    "media-src 'none'",
+    "connect-src 'none'",
+    "frame-src 'none'",
+    "child-src 'none'",
+    "worker-src 'none'",
+    "object-src 'none'",
+    "manifest-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join("; ");
+}
+
+export const NATIVE_SANDBOX_CSP = nativeSandboxCsp(false);
 
 export interface NativeSandboxDocumentOptions {
   /** User/assistant HTML payload (static or interactive, or empty when streaming via morphdom). */
@@ -109,7 +114,7 @@ export interface NativeSandboxDocumentOptions {
   detachedDesktop?: boolean;
 }
 
-function escapeInlineJson(value: unknown): string {
+export function escapeInlineJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
 }
 
@@ -139,6 +144,7 @@ var desktopPost=CFG.detachedDesktop&&window.__personaDesktopSandbox&&typeof wind
 var parentPost=P&&P!==window&&typeof P.postMessage==="function"?P.postMessage.bind(P):null;
 var pending=create(null);
 var seq=0;
+var committed=false;
 function postHost(msg){
   var env=create(null);
   var ks=keysOf(msg);
@@ -217,11 +223,17 @@ function morphEl(a,b){
   }
   if(a.nodeType===1){
     syncAttrs(a,b);
-    if(a.tagName==="INPUT"&&D.activeElement!==a){
-      if(b.hasAttribute("value")&&a.value!==b.value)a.value=b.value;
-      if(b.hasAttribute("checked")&&a.checked!==b.checked)a.checked=b.checked;
+    var active=D.activeElement;
+    var focused=active===a||(a.tagName==="OPTION"&&typeof a.closest==="function"&&a.closest("select")===active);
+    if(a.tagName==="INPUT"&&!focused){
+      if(a.type!=="file"&&a.value!==b.value)a.value=b.value;
+      if(a.checked!==b.checked)a.checked=b.checked;
+    }else if(a.tagName==="TEXTAREA"&&!focused){
+      if(a.value!==b.value)a.value=b.value;
+    }else if(a.tagName==="OPTION"&&!focused){
+      if(a.selected!==b.selected)a.selected=b.selected;
     }
-    morphKids(a,b);
+    if(!(a.tagName==="TEXTAREA"&&focused))morphKids(a,b);
   }
 }
 function morphKids(fromP,toP){
@@ -297,11 +309,14 @@ window.addEventListener("message",function(e){
       box.appendChild(tpl.content);
       morphKids(root,box);
     }
-    if(m.commit===true&&Array.isArray(m.scripts)){
-      for(var i=0;i<m.scripts.length;i++){
-        var sc=D.createElement("script");
-        sc.textContent=String(m.scripts[i]);
-        D.body.appendChild(sc);
+    if(m.commit===true&&!committed){
+      committed=true;
+      if(Array.isArray(m.scripts)){
+        for(var i=0;i<m.scripts.length;i++){
+          var sc=D.createElement("script");
+          sc.textContent=String(m.scripts[i]);
+          D.body.appendChild(sc);
+        }
       }
     }
     reportHeight();

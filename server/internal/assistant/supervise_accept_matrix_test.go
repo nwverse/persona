@@ -5,6 +5,8 @@ package assistant
 import (
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 )
 
 // Keep the complete owner review matrix together at both the production predicate
@@ -27,10 +29,10 @@ func TestGoalAcceptanceMatrix(t *testing.T) {
 		{"Pending checks are complete but CI is pending", true},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
-			if got := acceptanceEvidenceHasGap(tc.text); got != tc.gap {
+			if got := acceptlanding.EvidenceHasGap(tc.text); got != tc.gap {
 				t.Errorf("gap=%v, want %v", got, tc.gap)
 			}
-			for _, policy := range []string{orchestrationGuided, orchestrationModelLed} {
+			for _, policy := range []string{orchestrationGuided, orchestrationAutonomous} {
 				t.Run(policy, func(t *testing.T) {
 					s, _, todo := acceptanceGapTask(t, "The analysis is ready.")
 					setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = policy })

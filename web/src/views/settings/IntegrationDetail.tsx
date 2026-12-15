@@ -35,7 +35,7 @@ import { countsOf, useSubscriptionSummary } from "../../lib/subscriptions";
 import { ChannelBindingBlock, ChannelLink, ChannelStateInline } from "./integrations/ChannelControls";
 import { AuthGroup, SignInDialog } from "./ExtensionAuth";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
-import { PackMemberRow, UninstallDialog, useInstalledNames } from "./integrations/ExtensionPack";
+import { PackMemberRow, TurnOffWarnings, UninstallDialog, useInstalledNames } from "./integrations/ExtensionPack";
 import { Permissions, SandboxGroup, StopImpliedEventsDialog } from "./integrations/ExtensionAccess";
 import {
   FieldRow, hasLauncherField, hasModelField, SecretDialog, SecretProviderGroups, useFormLaunchers, useFormModelCatalogs, type FieldProps,
@@ -49,11 +49,12 @@ import { Group, Row, SettingsHint, Switch } from "./SettingsParts";
 import { useExtensionBinding, useExtensionConfiguration, type ExtensionBinding } from "./integrations/extensionDrafts";
 import { useDetailConnectors } from "./integrations/useDetailConnectors";
 import { useIMessageSettings } from "./integrations/useIMessageSettings";
-import { useScopedAssistant } from "./integrations/useScopedAssistant";
+import { useScopedAssistant } from "../../lib/useScopedAssistant";
 import {
-  GitHubBuiltinDetail, IMessageBuiltinDetail, IMessageDangerZone, IMessageSettingsRow, LarkCLIIntegratedBanner, LarkGatewayDetail,
-  MailBuiltinDetail, PersonaAppDetail,
+  BuiltinModuleDetail, GitHubBuiltinDetail, IMessageBuiltinDetail, IMessageDangerZone, IMessageSettingsRow,
+  LarkCLIIntegratedBanner, LarkGatewayDetail, MailBuiltinDetail, PersonaAppDetail,
 } from "./integrations/BuiltinDetails";
+import { ScopedVoiceMeetingsSettings } from "./integrations/VoiceMeetingsSettings";
 import {
   canTestChannel, ChannelActivityDisclosure, ChannelDeliveryBlock, useChannelController,
 } from "./integrations/ChannelSection";
@@ -214,6 +215,27 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
   const resource = model.ref;
   const resourceKey = integrationResourceKey(resource.manager, resource.kind, resource.id);
 
+  const withClose = (node: ReactNode) => (
+    <IntegrationDetailCloseProvider onClose={props.onClose}>{node}</IntegrationDetailCloseProvider>
+  );
+
+  // Capabilities catalog v1 built-in modules and dormant (`module_off`) built-in hosts open directly
+  // in the unified BuiltinModuleDetail so users can re-enable them in place without dead domain fetches.
+  if (resource.kind === "builtin_module" || (model.moduleOff && model.moduleLifecycle)) {
+    return withClose(
+      <BuiltinModuleDetail
+        key={resourceKey}
+        resourceKey={resourceKey}
+        target={target}
+        model={model}
+        manager={effectiveManager}
+        onBack={props.onBack}
+        onSwitchAssistant={props.onSwitchAssistant}
+        onSettings={props.onSettings}
+      />,
+    );
+  }
+
   if (target.kind === "builtin" && model.moduleOff) {
     const mailOff = target.id === "mail";
     const feishuOff = ["feishu-bot", "feishu", "larkcli"].includes(target.id) ||
@@ -232,10 +254,6 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
       </div>
     );
   }
-
-  const withClose = (node: ReactNode) => (
-    <IntegrationDetailCloseProvider onClose={props.onClose}>{node}</IntegrationDetailCloseProvider>
-  );
 
   if (target.kind === "extension") {
     return withClose(
@@ -875,6 +893,8 @@ function ExtensionCapabilityResource({
   const [removing, setRemoving] = useState(false);
   const [dependents, setDependents] = useState<Dependent[] | null>(null);
   const [packOff, setPackOff] = useState(false);
+  // Turning off an extension the hub says something depends on (turn_off_warnings: the Lark bot's tokens) asks first.
+  const [confirmOff, setConfirmOff] = useState(false);
   const [confirmStopImpliedEvents, setConfirmStopImpliedEvents] = useState(false);
   const [stoppingImpliedEvents, setStoppingImpliedEvents] = useState(false);
   const stoppingImpliedEventsRef = useRef(false);
@@ -892,6 +912,10 @@ function ExtensionCapabilityResource({
   >(null);
   const [dangerBusy, setDangerBusy] = useState(false);
   const [dangerNotice, setDangerNotice] = useState("");
+  const [voiceReloadKey, setVoiceReloadKey] = useState(0);
+  const showVoiceDictation = Boolean(
+    !model.moduleOff && (model.moduleLifecycle?.module_id === "voice" || id === "voice"),
+  );
   const [startSignIn] = useState(() => signInAsked(id));
   const startedSignIn = useRef(false);
   useEffect(() => void takeSignIn(id), [id]);
@@ -971,11 +995,13 @@ function ExtensionCapabilityResource({
       const next = await mutate("management", (client) => setExtensionEnabled(id, on, cascade, client));
       setDependents(null);
       setPackOff(false);
+      setConfirmOff(false);
       toast(t(on ? "settings-extensions.enabled_name" : "settings-extensions.disabled_name", { name: next.name }), "ok");
     } catch (error) {
       if (isAbort(error)) return;
       const deps = dependentError(error);
       setPackOff(false);
+      setConfirmOff(false);
       if (!on && deps) setDependents(deps);
       else toast(t(on ? "settings-extensions.enable_failed" : "settings-extensions.disable_failed", { error: errorText(error) }), "error");
     }
@@ -1171,6 +1197,7 @@ function ExtensionCapabilityResource({
     if (channelId) void channelCtl.load();
     void loadConnectors({ fresh: true });
     messages.load(true);
+    if (showVoiceDictation) setVoiceReloadKey((k) => k + 1);
   };
 
   const primarySync = connectors.find((c) => c.last_sync)?.last_sync;
@@ -1201,7 +1228,8 @@ function ExtensionCapabilityResource({
   const heroControl = showLifecycle && p ? (
     <Switch
       on={p.enabled ?? true}
-      onChange={(on) => (!on && p.pack_members_follow && p.pack_on?.length ? setPackOff(true) : void toggle(on))}
+      onChange={(on) => (!on && p.pack_members_follow && p.pack_on?.length ? setPackOff(true)
+        : !on && p.turn_off_warnings?.length ? setConfirmOff(true) : void toggle(on))}
       disabled={blocked || !editableLifecycle}
       label={t("settings-extensions.enable")}
       title={offline ? t("settings-extensions.manager_offline") : editableLifecycle ? enableFooter(p, memberNames) : undefined}
@@ -1336,6 +1364,7 @@ function ExtensionCapabilityResource({
   const advancedCount = sections.advanced.length + secretSections.advanced.length;
   const hasExtensionSettings = Boolean(
     p && (
+      showVoiceDictation ||
       (uiPages.length > 0 && onPage) ||
       sections.general.length > 0 ||
       hasGeneralSecrets ||
@@ -1629,6 +1658,14 @@ function ExtensionCapabilityResource({
 
     extensionSettings: hasExtensionSettings ? (
       <>
+        {showVoiceDictation && (
+          <ScopedVoiceMeetingsSettings
+            manager={manager}
+            scope="voice"
+            reloadKey={voiceReloadKey}
+            hideWhenUnavailable
+          />
+        )}
         {uiPages.length > 0 && onPage && (
           <Group anchor="extension-ui-pages" title={t("settings-extensions.pages_title")} footer={t("settings-extensions.pages_footer")}>
             {uiPages.map((u) => (
@@ -2000,6 +2037,7 @@ function ExtensionCapabilityResource({
           name={p.name}
           version={p.version}
           pack={p.extension_pack}
+          turnOffWarnings={p.turn_off_warnings}
           client={binding.client}
           onClose={() => setRemoving(false)}
           onDone={exit}
@@ -2022,6 +2060,22 @@ function ExtensionCapabilityResource({
               names: (p.pack_on ?? []).map((m) => m.name || m.id).join(t("settings-extensionmarket.list_separator")),
             })}
           </p>
+          <TurnOffWarnings warnings={p.turn_off_warnings} />
+        </Dialog>
+      )}
+      {confirmOff && p && !packOff && !dependents && (
+        <Dialog
+          open
+          title={t("settings-extensions.disable_title", { name: p.name })}
+          onClose={() => !toggling && setConfirmOff(false)}
+          footer={
+            <>
+              <Button tone="quiet" disabled={toggling} onClick={() => setConfirmOff(false)}>{t("common.cancel")}</Button>
+              <Button tone="danger" busy={toggling} onClick={() => void toggle(false)}>{t("settings-extensions.disable")}</Button>
+            </>
+          }
+        >
+          <TurnOffWarnings warnings={p.turn_off_warnings} first />
         </Dialog>
       )}
       {dependents && p && (

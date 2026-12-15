@@ -167,10 +167,10 @@ test('#25896 Markdown parses entity links and resolves bare cached to-do titles 
 // 3. #25815, #25881, #25856 — Requested model precedence & Assistant picker
 // ============================================================================
 
-test('#25815 sessionDisplayModel respects model > requested_model (including "") > optimistic > undefined', () => {
+test('#26576 sessionDisplayModel respects requested_model (including "") > legacy echo > optimistic > undefined', () => {
   assert.equal(
     composerIdentityMod.sessionDisplayModel({ model: 'claude-sonnet-4-9', requested_model: 'relay/ark/kuka-t' }, 'opus'),
-    'claude-sonnet-4-9'
+    'relay/ark/kuka-t'
   );
   assert.equal(
     composerIdentityMod.sessionDisplayModel({ requested_model: 'relay/ark/kuka-t' }, 'opus'),
@@ -509,7 +509,8 @@ test('Fix 3-7: Attachment batch/paste queue, collapsed field hold, supervision p
   assert.equal(conv.includes("Stack().width('100%').height('100%')"), false);
   assert.ok(conv.includes("id('chat.composer.hold_catcher')"));
   assert.ok(conv.includes(".zIndex(1)"));
-  assert.ok(conv.includes(".zIndex(2).onClick(() => this.expandDraftEditor()).id('chat.expand')"));
+  assert.ok(conv.includes("this.inlineExpandButton()"));
+  assert.ok(conv.includes(".onClick(() => this.expandDraftEditor()).id('chat.expand')"));
   assert.ok(conv.includes('SourceTool.Pen'));
   assert.ok(conv.includes('if (entry.item.message!.role === \'assistant\') AssistantMessage('));
   assert.ok(conv.includes('handleChatLink('));

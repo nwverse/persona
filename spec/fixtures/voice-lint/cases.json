@@ -62,6 +62,72 @@
         "definition": "VoiceAutoFixCode",
         "value": "cjk_latin_space"
       }
+    },
+    {
+      "name": "outbound voice gate mode off",
+      "expected": {
+        "definition": "OutboundVoiceGateMode",
+        "value": "off"
+      }
+    },
+    {
+      "name": "outbound voice gate mode advisory",
+      "expected": {
+        "definition": "OutboundVoiceGateMode",
+        "value": "advisory"
+      }
+    },
+    {
+      "name": "outbound voice gate mode strict",
+      "expected": {
+        "definition": "OutboundVoiceGateMode",
+        "value": "strict"
+      }
+    },
+    {
+      "name": "advisory downgraded entity swap and status hints",
+      "expected": {
+        "definition": "VoiceLintReport",
+        "value": {
+          "lang": "zh",
+          "soft_hints": [
+            {
+              "code": "ENTITY_NUM_SWAP",
+              "msg": "Possible swapped number for ClusterA: source has 2, draft has 8."
+            },
+            {
+              "code": "NEW_STATUS",
+              "msg": "Status claim not found in source."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "anonymous entity presentation observations report",
+      "expected": {
+        "definition": "VoiceLintReport",
+        "value": {
+          "lang": "zh",
+          "observations": [
+            {
+              "code": "REDUNDANT_URL_ID",
+              "count": 1
+            },
+            {
+              "code": "BARE_NUMERIC_ID",
+              "count": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "observation code raw internal handle",
+      "expected": {
+        "definition": "VoiceLintObservationCode",
+        "value": "RAW_INTERNAL_HANDLE"
+      }
     }
   ]
 }

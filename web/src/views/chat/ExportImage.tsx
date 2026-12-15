@@ -47,6 +47,7 @@ import {
   type ShareDomStats,
   type ShareRemovedTextOp,
 } from "./share-image-dom";
+import { checkImageClipboardAvailability, copyExportedImage } from "./share-image-clipboard";
 import {
   clampShareWidth,
   clearSavedRedactTerms,
@@ -695,9 +696,10 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
     recomputePagination();
   }, [open, messages, recomputePagination]);
 
-  // Re-sync automatically when async Markdown content (Mermaid SVG, highlighted code) settles inside staging.
+  // Re-sync when staged Markdown or a signed image URL arrives. Measure again after a preview image loads.
   useEffect(() => {
     const staging = sourceRef.current;
+    const preview = previewBodyRef.current;
     if (!open || !staging || !messages || typeof MutationObserver === "undefined") return;
     let raf = 0;
     const observer = new MutationObserver(() => {
@@ -707,12 +709,14 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
         syncPreview();
       });
     });
-    observer.observe(staging, { childList: true, subtree: true, characterData: true });
+    observer.observe(staging, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["src"] });
+    preview?.addEventListener("load", recomputePagination, true);
     return () => {
       observer.disconnect();
       if (raf) cancelAnimationFrame(raf);
+      preview?.removeEventListener("load", recomputePagination, true);
     };
-  }, [open, messages, syncPreview]);
+  }, [open, messages, syncPreview, recomputePagination]);
 
   // ── Live drag brush overlay & release-to-commit ──
   const addCustomTerms = useCallback((raw: string, skipUndo = false) => {
@@ -1031,6 +1035,10 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
     if (!liveSheet || !liveBody) throw new Error(t("chat-exportimage.failed"));
 
     const { toBlob, getFontEmbedCSS } = await import("html-to-image");
+    if (liveBody.querySelector("img")) {
+      await settle(liveBody);
+      recomputePagination();
+    }
     const captureHost = document.createElement("div");
     captureHost.setAttribute("aria-hidden", "true");
     captureHost.style.cssText = `position:fixed;left:-10000px;top:0;width:${metrics.canvasWidth}px;pointer-events:none;`;
@@ -1102,22 +1110,36 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
     } finally {
       captureHost.remove();
     }
-  }, [schemeAttr, prefs.themeMode, prefs.paging, metrics.canvasWidth, scale]);
+  }, [schemeAttr, prefs.themeMode, prefs.paging, metrics.canvasWidth, scale, recomputePagination]);
 
   const handleCopyImage = async () => {
     if (exporting || !messages || failed) return;
+    const availability = checkImageClipboardAvailability();
+    if (availability === "insecure_context") {
+      toast(t("chat-exportimage.copy_requires_secure_context"), "error");
+      return;
+    }
+    if (availability === "unsupported") {
+      toast(t("chat-exportimage.copy_unsupported"), "error");
+      return;
+    }
     setExporting("copy");
     try {
-      const blobs = await captureBlobs();
-      const first = blobs[0];
-      if (!first) throw new Error(t("chat-exportimage.failed"));
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": first })]);
-      toast(
-        blobs.length > 1 ? t("chat-exportimage.copied_first_page", { count: blobs.length }) : t("chat-exportimage.copied"),
-        "ok",
-      );
-    } catch {
-      toast(t("chat-exportimage.copy_failed"), "error");
+      const result = await copyExportedImage(captureBlobs);
+      if (result.ok) {
+        toast(
+          result.pageCount > 1
+            ? t("chat-exportimage.copied_first_page", { count: result.pageCount })
+            : t("chat-exportimage.copied"),
+          "ok",
+        );
+      } else if (result.reason === "insecure_context") {
+        toast(t("chat-exportimage.copy_requires_secure_context"), "error");
+      } else if (result.reason === "unsupported") {
+        toast(t("chat-exportimage.copy_unsupported"), "error");
+      } else {
+        toast(t("chat-exportimage.copy_failed"), "error");
+      }
     } finally {
       setExporting(null);
     }
@@ -2413,6 +2435,7 @@ function ExportMessageView({
   speakerLabels: { user: string; assistant: string };
 }) {
   if (m.role === "user") {
+    const singleImage = m.images.length === 1;
     return (
       <div
         data-export-block
@@ -2425,7 +2448,13 @@ function ExportMessageView({
         {m.images.length > 0 && (
           <div className="flex flex-wrap justify-end gap-1">
             {m.images.map((im) => (
-              <SignedImg key={im.id} src={imageURL(chat.mid, chat.sid, im.id)} alt="" className="size-24 rounded-control object-cover" />
+              <SignedImg
+                key={im.id}
+                src={imageURL(chat.mid, chat.sid, im.id)}
+                alt=""
+                className={singleImage ? "rounded-control object-contain" : "size-24 rounded-control object-cover"}
+                style={singleImage ? { maxWidth: "min(100%, 320px)", maxHeight: 240 } : undefined}
+              />
             ))}
           </div>
         )}

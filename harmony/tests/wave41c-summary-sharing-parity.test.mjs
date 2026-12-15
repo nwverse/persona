@@ -348,7 +348,7 @@ test('Wave41C Part2 (#25543): One-tap create, HTTP-only transport warning ack, a
   assert.deepEqual(agentSharing.buildOwnershipClaimConfirmPayload(), { confirmed: true });
 });
 
-test('Wave41C Part2 (#25560): Safe Markdown link filtering, excerpt block stripping, compact summary, and desc preview prepend', () => {
+test('Wave41C Part2 (#25560): Safe Markdown link filtering, lossless excerpt rendering, compact summary, and desc preview prepend', () => {
   assert.equal(agentSharing.isSafeShareLink('https://example.com/docs/path?q=1#s'), true);
   assert.equal(agentSharing.isSafeShareLink('http://localhost:3000/test'), true);
   assert.equal(agentSharing.isSafeShareLink('javascript:alert(1)'), false);
@@ -380,7 +380,7 @@ test('Wave41C Part2 (#25560): Safe Markdown link filtering, excerpt block stripp
 
   assert.equal(
     agentSharing.compactShareExcerpt('# Heading Title\n> Quoted reply\n- Bullet item'),
-    'Heading Title Quoted reply'
+    '# Heading Title\n> Quoted reply\n- Bullet item'
   );
   assert.equal(agentSharing.omissionLabelKey('unsupported_content'), 'share_omit_unsupported_content');
 
@@ -634,7 +634,7 @@ test('Wave41C Review Fixes: sub-page Back chrome, ConversationLine summaryViewKe
   assert.match(sheetSrc, /if \(this\.editingReplacingSelection && this\.catalog\)/);
   assert.match(sheetSrc, /\.id\('agent_share\.edit\.msg\.' \+ m\.message_id\)/);
   assert.match(sheetSrc, /\.accessibilitySelected\(this\.editingRemovedIds\.includes\(m\.message_id\)\)/);
-  assert.match(sheetSrc, /\.accessibilityText\(this\.roleLabel\(m\.role\) \+ ': ' \+ compactShareSnippet\(m\.text\)\)/);
+  assert.match(sheetSrc, /\.accessibilityText\(this\.roleLabel\(m\.role, this\.editingAgentLabel\) \+ ': ' \+ compactShareSnippet\(m\.text\)\)/);
   assert.match(sheetSrc, /this\.needsHttpRiskAck\(\)[^]*?\.constraintSize\(\{ minHeight: Tokens\.touch \}\)/);
 });
 

@@ -207,6 +207,8 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     upsertSession({ machine_id: "hub", session_id: "c1", title: "Persona", status: "done", state: "needs_you", assistant: true, agent: "claude" } as Session);
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
     await flush();
+    // SegmentView loads SourceMessage lazily, and SourceMessage loads some of its parts lazily too (#29142): wait for both.
+    for (let i = 0; i < 2; i++) await act(async () => vi.dynamicImportSettled());
 
     const source = host.querySelector('[data-message-source="conversation"]');
     const disclosure = source?.querySelector<HTMLButtonElement>("button[aria-expanded]");
@@ -376,11 +378,7 @@ describe("cards the chat's own turn waits on", () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
     await flush();
     act(() => above()!.querySelector<HTMLButtonElement>(`[aria-label="${t("assistant-tasks.next_decision")}"]`)!.click());
-    // a question keeps Skip in its ⋯ (#23278)
-    const more = card(skippableQuestion.id)?.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`);
-    expect(more?.disabled).toBe(false);
-    act(() => more!.click());
-    const skip = [...document.querySelectorAll<HTMLButtonElement>("[role=menuitem]")]
+    const skip = [...(card(skippableQuestion.id)?.querySelectorAll<HTMLButtonElement>("[data-card-actions] button") ?? [])]
       .find((b) => b.textContent?.trim() === t("chat-interactions.decision_skip_label"));
     expect(skip).toBeDefined();
     expect(skip?.disabled).toBe(false);

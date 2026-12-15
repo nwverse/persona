@@ -41,11 +41,15 @@ struct TodosSplitTests {
         let disabled = try JSONDecoder().decode(HubManager.self, from: Data(
             #"{"id":"assistant","online":true,"module_features":["modules"]}"#.utf8
         ))
+        let offline = try JSONDecoder().decode(HubManager.self, from: Data(
+            #"{"id":"assistant","online":false,"tasks_contracts_v1":true}"#.utf8
+        ))
         let staleHello: Set<String> = ["tasks_contracts_v1", "modules", "module.personal-todos"]
         #expect(TodosSplit.isOn(features: [], assistant: enabled))
         #expect(TodosSplit.hasPersonalTodos(features: [], assistant: enabled))
         #expect(!TodosSplit.isOn(features: staleHello, assistant: disabled))
         #expect(!TodosSplit.hasPersonalTodos(features: staleHello, assistant: disabled))
+        #expect(!TodosSplit.hasPersonalTodos(features: staleHello, assistant: offline))
         #expect(!TodosSplit.hasPersonalTodos(features: staleHello, isDefaultAssistant: false))
     }
 
@@ -81,6 +85,26 @@ struct TodosSplitTests {
         #expect(!turnedOff.isOn && turnedOff.isLoaded)
     }
 
+    @Test(arguments: [true, false])
+    func theEnableReceiptOpensOrRestartsOnlyTheSelectedAssistant(loaded: Bool) async throws {
+        let receipt = loaded
+            ? #"{"enabled":["personal-todos"],"disabled":["cold-module"],"loaded":["personal-todos"],"restart_required":true}"#
+            : #"{"enabled":["personal-todos"],"loaded":["weekly-review"],"restart_required":true}"#
+        let transport = TaskTransport(baseURL: URL(string: "https://example.com")!) { request in
+            #expect(request.httpMethod == "PUT")
+            #expect(request.url?.path == "/api/v1/assistant/modules")
+            #expect(request.value(forHTTPHeaderField: "X-Persona-Manager") == "personal-manager")
+            let response = HTTPURLResponse(url: try #require(request.url), statusCode: 200, httpVersion: nil, headerFields: nil)
+            return (Data(receipt.utf8), try #require(response))
+        }
+        let moduleSwitch = PersonalTodosModuleSwitch(transport: transport, manager: TaskManagerID(rawValue: "personal-manager"))
+        var actions: [String] = []
+        try await PersonalTodosStartingView.enable(moduleSwitch,
+                                                    onLoaded: { actions.append("open") },
+                                                    onRestart: { actions.append("restart") })
+        #expect(actions == [loaded ? "open" : "restart"])
+    }
+
     @Test func aRestartingAssistantIsWaitedForAndAnOlderOneToldToUpdate() {
         #expect(PersonalTodosStartingView.isOffline(TaskRequestError.http(status: 503, code: "assistant_offline", message: nil)))
         #expect(!PersonalTodosStartingView.isOffline(TaskRequestError.http(status: 409, code: "manager_quiesced", message: nil)))
@@ -114,7 +138,7 @@ struct TodosSplitTests {
         let request = TodosSurfaceRequest()
         var opened = false
         request.open(todo: "todo_never_read", personalTodosOn: false) { opened = true }
-        #expect(opened && request.surface == .core && request.detail == "todo_never_read")
+        #expect(opened && request.surface == .core && !request.allowsPersonalSetup && request.detail == "todo_never_read")
     }
 
     @Test func aCalendarLinkSelectsThePersonalSideBeforeOpening() {
@@ -128,9 +152,14 @@ struct TodosSplitTests {
         request.openCalendar {
             opened = true
             #expect(request.surface == .personal)
+            #expect(request.allowsPersonalSetup)
             #expect(mode.wrappedValue == .calendar)
         }
         #expect(opened)
+
+        request.open(.core) {}
+        #expect(request.surface == .core)
+        #expect(!request.allowsPersonalSetup)
     }
 
     /// A saved key across the split (#24893): a pinned To-dos is Tasks while split, a pinned Tasks or Personal To-dos is

@@ -76,7 +76,8 @@ internal fun nativeExtensionDisplay(state: NativeStreamState): ExtensionViewStat
         if (node["type"]?.jsonPrimitive?.content !in setOf("field", "composer", "segmented") || node["kind"] == JsonPrimitive("secret")) null
         else key to ((state.drafts[key]?.value ?: node["value"]) as? JsonPrimitive)?.content.orEmpty()
     }.toMap()
-    return ExtensionViewState(view = display, values = values, loading = state.phase != NativeStreamPhase.Ready)
+    val model = display.bindFields(view.model.orEmpty(), values.filterKeys { it in state.drafts })
+    return ExtensionViewState(view = display, values = values, visibilityModel = model, loading = state.phase != NativeStreamPhase.Ready)
 }
 
 /** Existing native renderer and design system only: no extension JS, effects, fetch or executable state. */
@@ -86,7 +87,9 @@ internal fun NativeExtensionStreamPage(adapter: NativeExtensionStreamAdapter, ti
     showBack: Boolean = true,
     onPush: (persona.core.contracts.api.ExtensionViewPush) -> Unit = {},
     presentations: kotlinx.coroutines.flow.Flow<NativeStreamPresentation>? = null,
-    onOpenTarget: ((AssistantOpenTarget) -> Unit)? = null) {
+    onOpenTarget: ((AssistantOpenTarget) -> Unit)? = null,
+    /** Opens Settings › Connectors › This Phone for the exact [ExtensionViewText.PHONE_SETTINGS_URL]; null: ignored. */
+    onPhoneSettings: (() -> Unit)? = null) {
     val session = adapter.session
     val native by session.state.collectAsState()
     val state = nativeExtensionDisplay(native)
@@ -97,6 +100,7 @@ internal fun NativeExtensionStreamPage(adapter: NativeExtensionStreamAdapter, ti
     val uri = LocalUriHandler.current
     val resources = LocalResources.current
     val feedback = LocalAppFeedback.current
+    val copy = extensionCopy()
     LaunchedEffect(local.rejected) {
         if (local.rejected && feedback != null) {
             feedback.notice(resources.getString(R.string.settings_ext_native_rejected))
@@ -106,6 +110,7 @@ internal fun NativeExtensionStreamPage(adapter: NativeExtensionStreamAdapter, ti
     val push by rememberUpdatedState(onPush)
     val back by rememberUpdatedState(onBack)
     val openTarget by rememberUpdatedState(onOpenTarget)
+    val phoneSettings by rememberUpdatedState(onPhoneSettings)
     LaunchedEffect(session, presentations, adapter.shown) {
         if (!adapter.shown) return@LaunchedEffect
         presentations?.collect { presentation ->
@@ -115,8 +120,11 @@ internal fun NativeExtensionStreamPage(adapter: NativeExtensionStreamAdapter, ti
                 if (tree === presentation.tree) done(nativeStreamTargetResult(presentation))
             }
             result.toast?.let { feedback?.notice(it) }
-            result.openUrl?.takeIf(ExtensionViewText::isHttps)?.let { runCatching { uri.openUri(it) } }
-            result.push?.let { push(persona.core.contracts.api.ExtensionViewPush(ui = it.ui, state = it.state, title = it.title)) }
+            result.openUrl?.let { url ->
+                if (ExtensionViewText.isPhoneSettings(url)) phoneSettings?.invoke()
+                else if (ExtensionViewText.isHttps(url)) { val _ = runCatching { uri.openUri(url) } }
+            }
+            result.push?.let { push(persona.core.contracts.api.ExtensionViewPush(ui = it.ui, state = it.state, title = it.title, presentation = it.presentation)) }
             if (result.pop == true) back()
         }
     }
@@ -187,8 +195,9 @@ internal fun NativeExtensionStreamPage(adapter: NativeExtensionStreamAdapter, ti
               done: ((persona.core.contracts.api.ExtensionUiResult?) -> Unit)? = null, commit: () -> Unit = {}) {
         fun refused() { done?.invoke(null); local.rejected = true }
         val tree = displayedTree ?: run { refused(); return }
-        val kind = tree.callbackEvent(key, action.id, event) ?: run { refused(); return }
         if (current.tree !== tree || !currentShown || native.phase != NativeStreamPhase.Ready) { refused(); return }
+        action.copy?.let { copy(it); return }
+        val kind = tree.callbackEvent(key, action.id, event) ?: run { refused(); return }
         val value = nativeStreamValues(native, key, action, own, local.roots)
         if (action.confirm.isNullOrBlank()) send(key, action, kind, value, tree, native.drafts[key], native.drafts, commit, done)
         else {
@@ -209,7 +218,7 @@ internal fun NativeExtensionStreamPage(adapter: NativeExtensionStreamAdapter, ti
     fun handle(key: String): ExtensionViewHandle {
         val review = CodeReviewState(null, local.review(key),
             onlyKey = key.takeUnless { it == displayedTree?.snapshot?.rootKey }, nodeMemory = local::review) { action, values, done ->
-            press(key, ExtensionViewItem(type = "button"), action, values, done = done)
+            if (action.copy != null) done(null) else press(key, ExtensionViewItem(type = "button"), action, values, done = done)
         }
         return ExtensionViewHandle(
             press = { item, action -> press(key, item, action) },
@@ -231,7 +240,7 @@ internal fun NativeExtensionStreamPage(adapter: NativeExtensionStreamAdapter, ti
                 rootSelection(key, tabs.name, tabs.action, value, own)
             } },
             more = { index, section -> displayedTree?.view?.sections?.getOrNull(index)?.key?.let { node -> section.more?.action?.let { press(node, ExtensionViewItem(type = "button"), it) } } },
-            reveal = { path -> displayedTree?.let { tree -> if (current.tree === tree) nativeDiffIndex(tree, path, drawnColumns[0])?.let { (node, index) ->
+            reveal = { path -> displayedTree?.let { tree -> if (current.tree === tree) nativeDiffIndex(state, path, drawnColumns[0], local)?.let { (node, index) ->
                 local.slot(node, "diff-open") { true }.value = true
                 scope.launch { local.list.scrollToItem(index) }
             } } },
@@ -252,6 +261,7 @@ internal fun NativeExtensionStreamPage(adapter: NativeExtensionStreamAdapter, ti
         ExtensionPageWidth(view) { columns, fullWidth ->
             SideEffect { drawnColumns[0] = columns }
             JListPage(title = view?.title?.takeIf { it.isNotBlank() } ?: title, onBack = if (showBack) onBack else null, largeTitle = false, state = local.list,
+                actions = { ExtensionSheetClose() },
                 refreshing = state.loading && view != null, onRefresh = { scope.launch { session.requestSnapshot() } }, fullWidth = fullWidth) {
                 if (view == null) item("native-loading") { JLoading() }
                 extensionViewItems("native-page", pageState, base, streamSectionKeys = displayedTree?.view?.sections?.map { it.key!! }, columns = columns)

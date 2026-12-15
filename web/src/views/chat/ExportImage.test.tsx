@@ -21,6 +21,7 @@ import {
 } from "./ExportImage";
 import { loadSharePrefs, saveSharePrefs, SHARE_IMAGE_PREFS_KEY } from "./share-image-prefs";
 import { openShareImage, openShareMessage, openShareSelection } from "./share-image";
+import { REPO_URL_TEXT, ShareBrandFooter } from "./ShareImageParts";
 
 const toBlobMock = vi.hoisted(() => vi.fn());
 const getFontEmbedCSSMock = vi.hoisted(() => vi.fn());
@@ -50,6 +51,7 @@ let root: Root;
 let blobSeq = 0;
 let clipboardText = "";
 let clipboardItems: unknown[] = [];
+let clipboardWriteMock: ReturnType<typeof vi.fn>;
 
 async function flushStudio(ready: () => boolean = () => Boolean(document.querySelector("[data-share-preview-body] [data-export-block]"))) {
   const until = Date.now() + 2000;
@@ -155,15 +157,26 @@ beforeEach(async () => {
   vi.spyOn(HTMLImageElement.prototype, "complete", "get").mockReturnValue(true);
 
   class FakeClipboardItem {
-    items: Record<string, Blob>;
-    constructor(data: Record<string, Blob>) { this.items = data; }
+    items: Record<string, Blob | Promise<Blob>>;
+    constructor(data: Record<string, Blob | Promise<Blob>>) { this.items = data; }
   }
+  Object.defineProperty(window, "isSecureContext", {
+    configurable: true,
+    value: true,
+  });
   (globalThis as { ClipboardItem?: unknown }).ClipboardItem = FakeClipboardItem;
+  clipboardWriteMock = vi.fn(async (data: unknown[]) => {
+    clipboardItems = data;
+    for (const entry of data as Array<{ items?: Record<string, Blob | Promise<Blob>> }>) {
+      const png = entry?.items?.["image/png"];
+      if (png instanceof Promise) await png;
+    }
+  });
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
     value: {
       writeText: vi.fn(async (txt: string) => { clipboardText = txt; }),
-      write: vi.fn(async (data: unknown[]) => { clipboardItems = data; }),
+      write: clipboardWriteMock,
     },
   });
 
@@ -185,6 +198,37 @@ afterEach(async () => {
 });
 
 describe("Share-Image Studio UI (#26357)", () => {
+  const previewImage = '[data-share-preview-body] [data-export-block-role="user"] img';
+  function screenshotSource(): ShareImageSource {
+    const picture: Item = { id: "u#2", seq: 2, role: "user", kind: "image", image: { mime: "image/png", lazy: true } };
+    const pick = { ...userPick, images: [picture] };
+    return { kind: "messages", chat: { ...chat, items: [items[0], picture] }, without: [pick], with: [pick] };
+  }
+
+  it("keeps a single screenshot whole in the exported user message", async () => {
+    act(() => root.render(<ExportImage source={screenshotSource()} onClose={() => {}} />));
+    await flushStudio(() => Boolean(document.querySelector(previewImage)));
+
+    const image = document.querySelector<HTMLImageElement>(previewImage);
+    expect(image).not.toBeNull();
+    expect(image!.classList.contains("object-contain")).toBe(true);
+    expect(image!.classList.contains("size-24")).toBe(false);
+  });
+
+  it("refreshes the export preview when an image URL arrives", async () => {
+    act(() => root.render(<ExportImage source={screenshotSource()} onClose={() => {}} />));
+    await flushStudio(() => Boolean(document.querySelector(previewImage)));
+    const staged = document.querySelector('[data-share-source-staging] [data-export-block-role="user"] img')!;
+    const url = "/sample-screenshot.png";
+
+    // The signed image renderer can set src after the preview has cloned the staging content.
+    act(() => staged.setAttribute("src", url));
+    const shownURL = () => document.querySelector(previewImage)?.getAttribute("src");
+    await flushStudio(() => shownURL() === url);
+
+    expect(shownURL()).toBe(url);
+  });
+
   it("renders and copies a user message's quote without either format of recovery block", async () => {
     const text = [
       '<persona-context kind="compaction-recovery" title="Compaction recovery" checkpoint="cp-1">[state | project] Private state</persona-context>',
@@ -218,8 +262,16 @@ describe("Share-Image Studio UI (#26357)", () => {
 
     const footer = sheet.querySelector<HTMLElement>("[data-export-brand-footer]")!;
     expect(footer.dataset.footerLayout).toBe("left");
-    expect(footer.textContent).toContain("Persona");
-    expect(footer.textContent).toContain("github.com/nwverse/persona");
+    expect(footer.querySelector(".share-footer-left-lines")).toBeNull();
+    const leftRow = footer.querySelector<HTMLElement>(".share-footer-left-row")!;
+    expect(leftRow).not.toBeNull();
+    expect(leftRow.classList.contains("min-w-0")).toBe(true);
+    expect(leftRow.classList.contains("flex-1")).toBe(true);
+    expect(leftRow.querySelector(".share-footer-left-brand")?.textContent).toBe("Persona");
+    expect(leftRow.querySelector(".share-footer-left-sep")?.textContent).toBe("·");
+    const leftNote = leftRow.querySelector<HTMLElement>(".share-footer-left-note")!;
+    expect(leftNote.textContent).toBe(REPO_URL_TEXT);
+    expect(leftNote.classList.contains("truncate")).toBe(true);
     expect(footer.textContent).not.toContain("· Asuna");
     const icon = footer.querySelector<HTMLImageElement>("[data-export-brand-icon]")!;
     expect(icon.dataset.exportBrandIcon).toBe("light");
@@ -251,6 +303,69 @@ describe("Share-Image Studio UI (#26357)", () => {
     expect(sheet.querySelector("[data-export-brand-footer]")?.getAttribute("data-footer-layout")).toBe("center");
     act(() => document.querySelector<HTMLButtonElement>('[data-fl="split"]')!.click());
     expect(sheet.querySelector("[data-export-brand-footer]")?.getAttribute("data-footer-layout")).toBe("split");
+  });
+
+  it("renders bottom-left brand footer as a single compact row with truncated long note and right-aligned pagination badge (#28227)", () => {
+    const longNote = "Weekly architecture review digest — shared with design and engineering teams across every workspace";
+    act(() => {
+      root.render(
+        <ShareBrandFooter
+          dark={false}
+          layout="left"
+          note={longNote}
+          page="1 / 3"
+        />,
+      );
+    });
+
+    const footer = host.querySelector<HTMLElement>('[data-export-brand-footer][data-footer-layout="left"]')!;
+    expect(footer).not.toBeNull();
+    expect(footer.querySelector(".share-footer-left-lines, .share-footer-primary-line, .share-footer-sub-line")).toBeNull();
+
+    const row = footer.querySelector<HTMLElement>(".share-footer-left-row")!;
+    expect(row).not.toBeNull();
+    expect(row.classList.contains("min-w-0")).toBe(true);
+    expect(row.classList.contains("flex-1")).toBe(true);
+
+    const icon = row.querySelector<HTMLImageElement>("[data-export-brand-icon]")!;
+    expect(icon.dataset.exportBrandIcon).toBe("light");
+    expect(icon.classList.contains("shrink-0")).toBe(true);
+
+    const brand = row.querySelector<HTMLElement>(".share-footer-left-brand")!;
+    expect(brand.textContent).toBe("Persona");
+    expect(brand.classList.contains("shrink-0")).toBe(true);
+
+    const sep = row.querySelector<HTMLElement>(".share-footer-left-sep")!;
+    expect(sep.textContent).toBe("·");
+    expect(sep.getAttribute("aria-hidden")).toBe("true");
+    expect(sep.classList.contains("shrink-0")).toBe(true);
+
+    const noteEl = row.querySelector<HTMLElement>(".share-footer-left-note")!;
+    expect(noteEl.textContent).toBe(longNote);
+    expect(noteEl.classList.contains("min-w-0")).toBe(true);
+    expect(noteEl.classList.contains("truncate")).toBe(true);
+
+    const pageTag = footer.querySelector<HTMLElement>(":scope > .share-page-tag")!;
+    expect(pageTag).not.toBeNull();
+    expect(pageTag.textContent).toBe("1 / 3");
+    expect(pageTag.classList.contains("shrink-0")).toBe(true);
+    expect(row.contains(pageTag)).toBe(false);
+
+    // Dark mode switches to dark brand icon and falls back to default repo URL when note is blank
+    act(() => {
+      root.render(
+        <ShareBrandFooter
+          dark
+          layout="left"
+          note="   "
+        />,
+      );
+    });
+    const darkFooter = host.querySelector<HTMLElement>('[data-export-brand-footer][data-footer-layout="left"]')!;
+    expect(darkFooter.querySelector<HTMLImageElement>("[data-export-brand-icon]")?.dataset.exportBrandIcon).toBe("dark");
+    expect(darkFooter.querySelector<HTMLImageElement>("[data-export-brand-icon]")?.getAttribute("src")).toContain("app-icon-dark-128.png");
+    expect(darkFooter.querySelector(".share-footer-left-note")?.textContent).toBe(REPO_URL_TEXT);
+    expect(darkFooter.querySelector(".share-page-tag")).toBeNull();
   });
 
   it("syncs 4 surface swatches with resolved light/dark theme, supports bidirectional theme & width switches, and triggers onPickInChat", async () => {
@@ -1201,6 +1316,224 @@ describe("unified lazy share-image entry (views/chat/share-image.ts)", () => {
         dropToastsSaying("Copied");
         dropToastsSaying("Copied redacted text");
       });
+    }
+  });
+});
+
+describe("Share-Image Studio clipboard copy (#31767)", () => {
+  function clearVisibleToasts() {
+    act(() => {
+      for (const span of document.querySelectorAll('[aria-live="polite"] > div span')) {
+        if (span.textContent) dropToastsSaying(span.textContent);
+      }
+    });
+  }
+
+  function visibleToasts(): string[] {
+    return [...document.querySelectorAll('[aria-live="polite"] > div')].map((el) => el.textContent ?? "");
+  }
+
+  it("shows an actionable HTTPS/localhost toast and skips rendering in non-secure HTTP contexts across locales", async () => {
+    Object.defineProperty(window, "isSecureContext", { configurable: true, value: false });
+
+    const expectedByLang = [
+      ["en", "Copying images requires HTTPS or localhost — use Download PNG instead"],
+      ["zh-Hans", "复制图片需要 HTTPS 或 localhost，请改用「下载 PNG」"],
+      ["ja", "画像のコピーには HTTPS または localhost が必要です。「PNG をダウンロード」をお使いください"],
+    ] as const;
+
+    for (const [lang, expected] of expectedByLang) {
+      await initI18n(lang);
+      act(() => root.render(<><ExportImage source={defaultSource} onClose={() => {}} /><Toasts /></>));
+      await flushStudio();
+      clearVisibleToasts();
+
+      const copyBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-copy"]')!;
+      await act(async () => {
+        copyBtn.click();
+        await Promise.resolve();
+      });
+
+      expect(toBlobMock).not.toHaveBeenCalled();
+      expect(clipboardWriteMock).not.toHaveBeenCalled();
+      expect(visibleToasts()).toContain(expected);
+      expect(copyBtn.disabled).toBe(false);
+
+      clearVisibleToasts();
+      act(() => root.render(null));
+    }
+  });
+
+  it("shows an actionable unsupported-browser toast when ClipboardItem or clipboard.write is missing", async () => {
+    (globalThis as { ClipboardItem?: unknown }).ClipboardItem = undefined;
+
+    act(() => root.render(<><ExportImage source={defaultSource} onClose={() => {}} /><Toasts /></>));
+    await flushStudio();
+    clearVisibleToasts();
+
+    const copyBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-copy"]')!;
+    await act(async () => {
+      copyBtn.click();
+      await Promise.resolve();
+    });
+
+    expect(toBlobMock).not.toHaveBeenCalled();
+    expect(clipboardWriteMock).not.toHaveBeenCalled();
+    expect(visibleToasts()).toContain("This browser can't copy images directly — use Download PNG instead");
+    expect(copyBtn.disabled).toBe(false);
+    clearVisibleToasts();
+  });
+
+  it("starts clipboard.write synchronously with Promise<Blob> during click for single-page export and resets state after resolution", async () => {
+    let resolveBlob!: (blob: Blob) => void;
+    toBlobMock.mockImplementationOnce(
+      () => new Promise<Blob>((resolve) => { resolveBlob = resolve; }),
+    );
+
+    act(() => root.render(<><ExportImage source={defaultSource} onClose={() => {}} /><Toasts /></>));
+    await flushStudio();
+    clearVisibleToasts();
+
+    const copyBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-copy"]')!;
+    // Trigger click synchronously: clipboard.write must be called before toBlob resolves.
+    act(() => {
+      copyBtn.click();
+    });
+
+    expect(clipboardWriteMock).toHaveBeenCalledTimes(1);
+    expect(clipboardItems).toHaveLength(1);
+    const firstItem = clipboardItems[0] as { items: Record<string, Blob | Promise<Blob>> };
+    expect(firstItem.items["image/png"]).toBeInstanceOf(Promise);
+    expect(copyBtn.disabled).toBe(true);
+    expect(visibleToasts()).toEqual([]);
+
+    await flushStudio(() => typeof resolveBlob === "function");
+    const renderedPng = new Blob(["rendered-png"], { type: "image/png" });
+    await act(async () => {
+      resolveBlob(renderedPng);
+      await Promise.resolve();
+    });
+    await flushStudio(() => !copyBtn.disabled && visibleToasts().includes("Image copied"));
+
+    await expect(firstItem.items["image/png"]).resolves.toBe(renderedPng);
+    expect(visibleToasts()).toContain("Image copied");
+    expect(copyBtn.disabled).toBe(false);
+    clearVisibleToasts();
+  });
+
+  it("preserves the multi-page copied_first_page toast when auto-paginated export produces multiple pages", async () => {
+    const longBlocks = Array.from({ length: 10 }, (_, i) => ({
+      id: `m#${i + 1}`,
+      seq: i + 1,
+      role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      kind: "text" as const,
+      text: `Long paragraph ${i + 1} `.repeat(12),
+      ts: `2026-12-08T09:${String(i).padStart(2, "0")}:00Z`,
+    }));
+    const longPicks: ForwardPick[] = longBlocks.map((m) => ({
+      itemId: m.id,
+      text: m.text,
+      isUser: m.role === "user",
+      ts: m.ts,
+    }));
+    const multiSource: ShareImageSource = {
+      kind: "messages",
+      chat: { ...chat, items: longBlocks },
+      without: longPicks,
+      with: longPicks,
+    };
+
+    const heightSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.hasAttribute("data-export-block") ? 800 : 44;
+    });
+    try {
+      act(() => root.render(<><ExportImage source={multiSource} onClose={() => {}} /><Toasts /></>));
+      await flushStudio(() => /^Download \d+$/.test(document.querySelector('[data-testid="export-download"]')?.textContent?.trim() ?? ""));
+      clearVisibleToasts();
+
+      const copyBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-copy"]')!;
+      await act(async () => {
+        copyBtn.click();
+      });
+      await flushStudio(() => !copyBtn.disabled && visibleToasts().some((msg) => msg.includes("Copied page 1 of")));
+
+      expect(clipboardWriteMock).toHaveBeenCalledTimes(1);
+      expect(toBlobMock.mock.calls.length).toBeGreaterThan(1);
+      expect(visibleToasts()).toContain(
+        `Copied page 1 of ${toBlobMock.mock.calls.length} (switch to Single image to copy all)`,
+      );
+      expect(copyBtn.disabled).toBe(false);
+      clearVisibleToasts();
+    } finally {
+      heightSpy.mockRestore();
+    }
+  });
+
+  it("falls back to writing the resolved Blob when ClipboardItem rejects Promise payloads", async () => {
+    class BlobOnlyClipboardItem {
+      items: Record<string, Blob>;
+      constructor(data: Record<string, Blob | Promise<Blob>>) {
+        for (const value of Object.values(data)) {
+          if (!(value instanceof Blob)) throw new TypeError("Blob required");
+        }
+        this.items = data as Record<string, Blob>;
+      }
+    }
+    (globalThis as { ClipboardItem?: unknown }).ClipboardItem = BlobOnlyClipboardItem;
+
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 20_000);
+    try {
+      act(() => root.render(<><ExportImage source={defaultSource} onClose={() => {}} /><Toasts /></>));
+      await flushStudio();
+      clearVisibleToasts();
+
+      const copyBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-copy"]')!;
+      await act(async () => {
+        copyBtn.click();
+      });
+      await flushStudio(() => !copyBtn.disabled && visibleToasts().includes("Image copied"));
+
+      expect(clipboardWriteMock).toHaveBeenCalledTimes(1);
+      const item = clipboardItems[0] as { items: Record<string, Blob> };
+      expect(item.items["image/png"]).toBeInstanceOf(Blob);
+      expect(visibleToasts()).toContain("Image copied");
+      expect(copyBtn.disabled).toBe(false);
+      clearVisibleToasts();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("shows copy_failed toast and resets exporting state when rendering fails or clipboard.write rejects", async () => {
+    const baseNow = Date.now() + 30_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    try {
+      toBlobMock.mockRejectedValueOnce(new Error("canvas render failed"));
+
+      act(() => root.render(<><ExportImage source={defaultSource} onClose={() => {}} /><Toasts /></>));
+      await flushStudio();
+      clearVisibleToasts();
+
+      const copyBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-copy"]')!;
+      await act(async () => {
+        copyBtn.click();
+      });
+      await flushStudio(() => !copyBtn.disabled && visibleToasts().includes("Couldn't copy the image"));
+      expect(visibleToasts()).toContain("Couldn't copy the image");
+      expect(copyBtn.disabled).toBe(false);
+
+      clearVisibleToasts();
+      nowSpy.mockReturnValue(baseNow + 10_000);
+      clipboardWriteMock.mockRejectedValueOnce(new DOMException("Permission denied", "NotAllowedError"));
+      await act(async () => {
+        copyBtn.click();
+      });
+      await flushStudio(() => !copyBtn.disabled && visibleToasts().includes("Couldn't copy the image"));
+      expect(visibleToasts()).toContain("Couldn't copy the image");
+      expect(copyBtn.disabled).toBe(false);
+      clearVisibleToasts();
+    } finally {
+      nowSpy.mockRestore();
     }
   });
 });

@@ -16,7 +16,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -163,7 +164,7 @@ func TestDurableHistoryLegacyTailCoverageAndIncompleteReferences(t *testing.T) {
 		t.Fatalf("legacy source %+v", p)
 	}
 	h, err := database.ConversationHistory(t.Context(), "server", "side-chat")
-	if err != nil || h == nil || conversationlog.Covers(h.Coverage, 0, 6) {
+	if err != nil || h == nil || logread.Covers(h.Coverage, 0, 6) {
 		t.Fatalf("partial tail misrepresented %+v %v", h, err)
 	}
 	rt.mu.Lock()
@@ -236,7 +237,7 @@ type gatedHistoryStore struct {
 	entered, release chan struct{}
 }
 
-func (st gatedHistoryStore) ConversationItems(ctx context.Context, machine, sid, history string, after, through, limit int, newest bool) ([]conversationlog.Item, error) {
+func (st gatedHistoryStore) ConversationItems(ctx context.Context, machine, sid, history string, after, through, limit int, newest bool) ([]logwire.Item, error) {
 	rows, err := st.DB.ConversationItems(ctx, machine, sid, history, after, through, limit, newest)
 	close(st.entered)
 	select {
@@ -401,27 +402,15 @@ func TestDurableHistoryBacksOffUnsupportedSourcesUntilNewActivity(t *testing.T) 
 	}
 }
 
-type contendedLogicalHistoryStore struct {
-	*logicalHistoryMemStore
-	revisionErr  error
-	observations int
-}
-
-func (st *contendedLogicalHistoryStore) ObserveConversationRevision(context.Context, string, string, int64) error {
-	st.observations++
-	return st.revisionErr
-}
-
 func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
 	active := placeholderSegment("main-segment", 0, "server", "main-chat", "", "active")
 	active.SourceHistory = "h1"
-	st := &contendedLogicalHistoryStore{
-		logicalHistoryMemStore: newLogicalHistoryMemStore(db.LogicalConversation{
-			MachineID: "server", SessionID: "main-chat", Epoch: 1, History: "h1",
-			Segments: []conversationlog.Segment{active},
-		}),
-		revisionErr: db.ErrConversationSwitchBusy,
-	}
+	st := newLogicalHistoryMemStore(db.LogicalConversation{
+		MachineID: "server", SessionID: "main-chat", Epoch: 1, History: "h1",
+		Segments: []logwire.Segment{active},
+	})
+	observations, revisionErr := 0, db.ErrConversationSwitchBusy
+	st.observe = func() error { observations++; return revisionErr }
 	f := newFakeHub().withMachine()
 	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(string, ...any) {}}))
 	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat" })
@@ -436,18 +425,18 @@ func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
 	durablehistory.UseClock(s.durableHistory(), func() time.Time { return now })
 
 	s.historySweep(t.Context(), st)
-	if st.observations != 1 {
-		t.Fatalf("fixture did not reach revision observation: %d calls", st.observations)
+	if observations != 1 {
+		t.Fatalf("fixture did not reach revision observation: %d calls", observations)
 	}
 	if backedOff := durablehistory.Retrying(s.durableHistory(), "server", "main-chat"); backedOff {
 		t.Fatal("transient observation lock contention installed a retry backoff")
 	}
 
 	// Once contention clears, the ordinary next sweep retries the observation.
-	st.revisionErr = nil
+	revisionErr = nil
 	s.historySweep(t.Context(), st)
-	if st.observations != 2 {
-		t.Fatalf("contention suppressed the next normal observation: %d calls", st.observations)
+	if observations != 2 {
+		t.Fatalf("contention suppressed the next normal observation: %d calls", observations)
 	}
 }
 
@@ -691,7 +680,7 @@ func TestConversationHistoryOfflineIdleProbeBackoff(t *testing.T) {
 	f.setSessions("server", offlineSess, activeSess, partialSess)
 	readHistory(t, s, partialSess.SessionID, map[string]any{"turns": 1, "lazy_images": true})
 	partialBefore, err := st.ConversationHistory(t.Context(), "server", partialSess.SessionID)
-	if err != nil || partialBefore == nil || partialBefore.TailSeq == nil || conversationlog.Covers(partialBefore.Coverage, 0, *partialBefore.TailSeq) {
+	if err != nil || partialBefore == nil || partialBefore.TailSeq == nil || logread.Covers(partialBefore.Coverage, 0, *partialBefore.TailSeq) {
 		t.Fatalf("expected partial coverage seed, got %+v %v", partialBefore, err)
 	}
 	durablehistory.MarkProbed(s.durableHistory(), "server", partialSess.SessionID, now.Add(-2*time.Minute))
@@ -703,29 +692,9 @@ func TestConversationHistoryOfflineIdleProbeBackoff(t *testing.T) {
 		t.Fatalf("uncovered offline session did not sync immediately: reads %d -> %d", beforePartial, got)
 	}
 	partialAfter, err := st.ConversationHistory(t.Context(), "server", partialSess.SessionID)
-	if err != nil || partialAfter == nil || partialAfter.TailSeq == nil || !conversationlog.Covers(partialAfter.Coverage, 0, *partialAfter.TailSeq) {
+	if err != nil || partialAfter == nil || partialAfter.TailSeq == nil || !logread.Covers(partialAfter.Coverage, 0, *partialAfter.TailSeq) {
 		t.Fatalf("uncovered offline session was not fully backfilled: %+v %v", partialAfter, err)
 	}
-}
-
-type deadlineCheckingHub struct {
-	Hub
-	delayMethod string
-	delay       time.Duration
-}
-
-func (h *deadlineCheckingHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-	if p.Method == h.delayMethod && h.delay > 0 {
-		select {
-		case <-time.After(h.delay):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return h.Hub.DeviceCall(ctx, p)
 }
 
 type deadlineHistoryStore struct {
@@ -747,11 +716,11 @@ func (m *deadlineHistoryStore) PutConversationPage(ctx context.Context, page db.
 	return nil
 }
 
-func (m *deadlineHistoryStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]conversationlog.Item, error) {
+func (m *deadlineHistoryStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]logwire.Item, error) {
 	return nil, ctx.Err()
 }
 
-func (m *deadlineHistoryStore) ConversationItem(ctx context.Context, _, _, _, _ string) (*conversationlog.Item, error) {
+func (m *deadlineHistoryStore) ConversationItem(ctx context.Context, _, _, _, _ string) (*logwire.Item, error) {
 	return nil, ctx.Err()
 }
 
@@ -767,7 +736,19 @@ func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
 	s := New(Options{
-		Hub:  &deadlineCheckingHub{Hub: f, delayMethod: "session.item", delay: 40 * time.Millisecond},
+		Hub: &hubOver{Hub: f, deviceCall: func(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+			if p.Method == "session.item" {
+				select {
+				case <-time.After(40 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return f.DeviceCall(ctx, p)
+		}},
 		Logf: func(string, ...any) {},
 	})
 	st := &deadlineHistoryStore{}
@@ -795,8 +776,8 @@ func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
 	callerCtx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
 
-	if err := s.historyRemember(callerCtx, st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 7); err != nil {
-		t.Fatalf("historyRemember failed under short caller deadline: %v", err)
+	if err := s.durableHistory().Remember(callerCtx, st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 7); err != nil {
+		t.Fatalf("Remember failed under short caller deadline: %v", err)
 	}
 	if !errors.Is(callerCtx.Err(), context.DeadlineExceeded) {
 		t.Fatalf("expected caller context to have expired during the 40ms upgrade, got %v", callerCtx.Err())
@@ -828,7 +809,7 @@ func TestHistoryRememberHonorsServiceShutdown(t *testing.T) {
 		FromSeq: &fromSeq,
 		ToSeq:   &toSeq,
 	}
-	err := s.historyRemember(t.Context(), st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 1)
+	err := s.durableHistory().Remember(t.Context(), st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 1)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled when service runCtx is canceled, got %v", err)
 	}
@@ -957,7 +938,7 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 		}
 	})
 
-	t.Run("fresh durable page with a clipped item is partial without fallback", func(t *testing.T) {
+	t.Run("fresh durable page with a clipped item has complete coverage", func(t *testing.T) {
 		s, f, st := setup(t)
 		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
 		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
@@ -976,8 +957,8 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 		}
 
 		p := readHistory(t, s, "main-chat", map[string]any{"turns": 1, "lazy_images": true})
-		if !p.Partial || p.Fallback || len(p.Items) != 2 || p.Items[1].Stored == nil || p.Items[1].Stored.Complete {
-			t.Fatalf("expected fresh partial page with an incomplete item: %+v", p)
+		if p.Partial || p.Fallback || len(p.Items) != 2 || p.Items[1].Stored == nil || p.Items[1].Stored.Complete || p.Items[1].FullSize != 100000 {
+			t.Fatalf("expected complete coverage with an incomplete item: %+v", p)
 		}
 	})
 
@@ -1060,7 +1041,7 @@ type stalledItemsStore struct {
 	stalled int
 }
 
-func (st *stalledItemsStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]conversationlog.Item, error) {
+func (st *stalledItemsStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]logwire.Item, error) {
 	st.mu.Lock()
 	st.stalled++
 	st.mu.Unlock()
@@ -1216,7 +1197,7 @@ func TestHistoryGenerationProbeDoesNotReturnAnIncrementalPage(t *testing.T) {
 
 	end := 1
 	page := historyPage{History: "h1", ToSeq: &end, Items: []proto.Item{{ID: "first", Seq: 1, Text: "preview", FullSize: 19}}}
-	if err := s.historyRemember(t.Context(), st, "server", agyHistoryTestSession, nil, historyParams{}, page, 100); err != nil {
+	if err := s.durableHistory().Remember(t.Context(), st, "server", agyHistoryTestSession, nil, historyParams{}, page, 100); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("generation probe: %d bytes in %d responses", probeBytes, probes)
@@ -1256,7 +1237,7 @@ func TestAgyHistoryGenerationProbeKeepsLegacyFallback(t *testing.T) {
 				}
 				return nil, fmt.Errorf("unexpected probe: %s", raw)
 			})
-			generation, err := s.historyGeneration(t.Context(), "server", agyHistoryTestSession, 7)
+			generation, err := s.durableHistory().Generation(t.Context(), "server", agyHistoryTestSession, 7)
 			if err != nil || generation != "replacement" || older != 1 || after != 1 {
 				t.Fatalf("generation %q error %v, older %d after %d", generation, err, older, after)
 			}
@@ -1271,7 +1252,7 @@ func TestStaleHistoryReadAnswersBeforeStoring(t *testing.T) {
 	var upgrades atomic.Int64
 	// The fake hub answers node calls under its own lock, so a slow node is held up in front of it.
 	s, _, database, rt := historyFixtureWithHub(t, testLogf(t), func(inner Hub) Hub {
-		return &firstToolsTimingHub{Hub: inner, beforeCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+		return &hubOver{Hub: inner, deviceCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 			if call.Method != "session.item" {
 				return inner.DeviceCall(ctx, call)
 			}
@@ -1340,7 +1321,7 @@ func TestHistorySharedReadReadsOnce(t *testing.T) {
 	gate := make(chan struct{})
 	var reads atomic.Int64
 	s, _, _, _ := historyFixtureWithHub(t, testLogf(t), func(inner Hub) Hub {
-		return &firstToolsTimingHub{Hub: inner, beforeCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+		return &hubOver{Hub: inner, deviceCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 			if call.Method == DeviceSessionItems {
 				reads.Add(1)
 				select {

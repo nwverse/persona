@@ -68,6 +68,24 @@ def run(cmd, cwd, env=None):
 
 
 class Model(unittest.TestCase):
+    def test_required_nullable_boolean_is_distinct_from_an_optional_boolean(self):
+        defs = definitions({
+            "Compatibility": {"type": "boolean", "x-tristate": "Compatibility"},
+            "Preview": {"type": "object", "required": ["compatible"], "x-decode": "strict",
+                        "properties": {"compatible": {"anyOf": [{"$ref": "#/$defs/Compatibility"}, {"type": "null"}]},
+                                       "previous": {"$ref": "#/$defs/Compatibility"}}}
+        })
+        go = generate("go", defs)
+        self.assertRegex(go, r'Compatible\s+Compatibility\s+`json:"compatible"`')
+        self.assertRegex(go, r'Previous\s+Compatibility\s+`json:"previous,omitzero"`')
+        self.assertIn("compatible: boolean | null;", generate("ts", defs))
+        self.assertIn("compatible: boolean | null;", generate("arkts", defs))
+        swift = generate("swift", defs)
+        self.assertIn("try c.decode(Bool?.self, forKey: .compatible)", swift)
+        self.assertIn("try c.encode(self.compatible, forKey: .compatible)", swift)
+        self.assertIn("val compatible: Boolean?,", generate("kotlin", defs))
+        self.assertIn("pub compatible: Option<bool>,", generate("rust", defs))
+
     def test_the_fixture_loads_each_keyword(self):
         defs = fixture_defs()
         self.assertEqual(defs["SessionID"].kind, "id")
@@ -114,8 +132,30 @@ class Model(unittest.TestCase):
             defs = GEN.load(Path(tmp), ["s.schema.json"])
         self.assertTrue(defs["A"].strict and defs["B"].strict)
 
+    def test_x_go_name_renames_only_the_go_field(self):
+        # A property whose Go name the wire-types ratchet counts as weak (an "error" text reads as a bare error) keeps
+        # its JSON name and takes another Go name; the other languages are as without it.
+        renamed = {"X": {"type": "object", "required": ["error"], "properties": {
+            "error": {"type": "string", "x-go-name": "Message"}, "code": {"type": "string"}}}}
+        plain = {"X": {"type": "object", "required": ["error"], "properties": {
+            "error": {"type": "string"}, "code": {"type": "string"}}}}
+        go = generate("go", definitions(renamed))
+        self.assertRegex(go, r'\n\tMessage +string +`json:"error"`')
+        self.assertNotRegex(go, r'\tError +string')
+        for language in ("ts", "arkts", "swift", "kotlin", "rust"):
+            with self.subTest(language):
+                self.assertEqual(generate(language, definitions(renamed)), generate(language, definitions(plain)))
+
     def test_misuse_is_refused_not_guessed(self):
         cases = {
+            "x-go-name is an exported Go identifier": {
+                "X": {"type": "object", "properties": {"error": {"type": "string", "x-go-name": "message"}}}},
+            "and not with x-go-field": {
+                "X": {"type": "object", "properties": {"error": {"type": "string", "x-go-name": "Message",
+                                                                 "x-go-field": "Err"}}}},
+            "is another field's Go name": {
+                "X": {"type": "object", "properties": {"error": {"type": "string", "x-go-name": "Message"},
+                                                       "message": {"type": "string"}}}},
             "repeats its name": {"X": {"type": "string", "x-id": "Y"}},
             "x-id goes on a string": {"X": {"type": "integer", "x-id": "X"}},
             "takes the reason": {"X": {"x-opaque": " "}},

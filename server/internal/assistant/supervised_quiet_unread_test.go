@@ -15,8 +15,8 @@ import (
 
 func TestAgyNodeConfigureSkipsOnColdStartDBFailureAndRetriesAfterConnect(t *testing.T) {
 	ctx := context.Background()
-	st := &settingFailing{fleetMem: newFleetMem()}
-	st.setFail(settingsKey)
+	st, setFail := settingFailing()
+	setFail(settingsKey)
 	f := newFakeHub()
 	f.hello.Assistant.MachineID, f.hello.Assistant.Machines = "mac", []string{"mac"}
 	d := newFleetDevs()
@@ -34,13 +34,11 @@ func TestAgyNodeConfigureSkipsOnColdStartDBFailureAndRetriesAfterConnect(t *test
 
 	// Recover DB with agy_idle_auto_compact=false.
 	off := false
-	st.setFail()
+	setFail()
 	if err := st.PutSetting(ctx, settingsKey, Settings{MachineID: "mac", AgyIdleAutoCompact: &off}); err != nil {
 		t.Fatal(err)
 	}
-	s.prefs.mu.Lock()
-	s.prefs.at = time.Time{}
-	s.prefs.mu.Unlock()
+	s.prefs.profile.Expire()
 
 	call, ok := s.agyNodeConfigureCall(ctx, "mac")
 	if !ok {

@@ -1,6 +1,7 @@
 {
   "supervision_done": "Handled in the background",
   "supervision_running": "Handling in the background…",
+  "background_progress": "Progress recorded",
   "supervision_input": "Original input",
   "recap_open_many_one": "{count} recap from while you were away. Click to view",
   "recap_open_many_other": "{count} recaps from while you were away. Click to view",
@@ -21,6 +22,9 @@
   "retry_title": "Continue the current task",
   "compact_and_resend": "Compact and send again",
   "compacting_to_resend": "Compacting…",
+  "continue_clean_context": "Continue in clean context",
+  "continuing_clean_context": "Preparing clean context…",
+  "clean_context_ready": "Switched to a clean context with a text summary. Completed steps were kept and not re-run.",
   "compact_resend_unrecoverable": "Couldn't recover the original attachments. Compact and resend manually.",
   "fix_it": "Fix it",
   "background_done": "Reported from the background",

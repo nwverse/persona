@@ -294,6 +294,41 @@ func (n *Node) agyIdlePolicyPath() string {
 	return filepath.Join(n.dir, "agy-idle-compaction.json")
 }
 
+var (
+	agyIdleReadFile        = os.ReadFile
+	agyIdleWritePolicyFile = writeAgyIdlePolicyFile
+)
+
+func writeAgyIdlePolicyFile(path string, raw []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".agy-idle-compaction-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func (n *Node) persistAgyIdlePolicy(p assistantwire.AgyIdleCompaction) {
 	path := n.agyIdlePolicyPath()
 	if path == "" {
@@ -306,11 +341,7 @@ func (n *Node) persistAgyIdlePolicy(p assistantwire.AgyIdleCompaction) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, path)
+	_ = agyIdleWritePolicyFile(path, raw)
 }
 
 func (n *Node) loadPersistedAgyIdlePolicy() *assistantwire.AgyIdleCompaction {
@@ -318,7 +349,7 @@ func (n *Node) loadPersistedAgyIdlePolicy() *assistantwire.AgyIdleCompaction {
 	if path == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := agyIdleReadFile(path)
 	if err != nil {
 		return nil
 	}
@@ -332,6 +363,8 @@ func (n *Node) loadPersistedAgyIdlePolicy() *assistantwire.AgyIdleCompaction {
 
 func (n *Node) setAgyIdleCompaction(p assistantwire.AgyIdleCompaction) {
 	norm := p.Normalize()
+	n.agyIdlePolicyMu.Lock()
+	defer n.agyIdlePolicyMu.Unlock()
 	n.agyIdleMu.Lock()
 	n.agyIdlePolicy = &norm
 	n.agyIdlePolicyLoaded = true
@@ -346,19 +379,33 @@ func (n *Node) agyIdleCompactionPolicy() assistantwire.AgyIdleCompaction {
 		n.agyIdleMu.Unlock()
 		return p
 	}
-	loaded := n.agyIdlePolicyLoaded
-	n.agyIdlePolicyLoaded = true
+	if n.agyIdlePolicyLoaded {
+		n.agyIdleMu.Unlock()
+		return assistantwire.DefaultAgyIdleCompaction()
+	}
 	n.agyIdleMu.Unlock()
-	if !loaded {
-		if persisted := n.loadPersistedAgyIdlePolicy(); persisted != nil {
-			n.agyIdleMu.Lock()
-			if n.agyIdlePolicy == nil {
-				n.agyIdlePolicy = persisted
-			}
-			p := n.agyIdlePolicy.Normalize()
-			n.agyIdleMu.Unlock()
-			return p
-		}
+
+	n.agyIdlePolicyMu.Lock()
+	defer n.agyIdlePolicyMu.Unlock()
+	n.agyIdleMu.Lock()
+	if n.agyIdlePolicy != nil {
+		p := n.agyIdlePolicy.Normalize()
+		n.agyIdleMu.Unlock()
+		return p
+	}
+	if n.agyIdlePolicyLoaded {
+		n.agyIdleMu.Unlock()
+		return assistantwire.DefaultAgyIdleCompaction()
+	}
+	n.agyIdleMu.Unlock()
+
+	persisted := n.loadPersistedAgyIdlePolicy()
+	n.agyIdleMu.Lock()
+	defer n.agyIdleMu.Unlock()
+	n.agyIdlePolicyLoaded = true
+	if persisted != nil {
+		n.agyIdlePolicy = persisted
+		return persisted.Normalize()
 	}
 	return assistantwire.DefaultAgyIdleCompaction()
 }
@@ -1067,7 +1114,7 @@ func isAgySkipPreInputCompactCommand(text string, images int) bool {
 
 // agyIdleCompactBeforeInput ensures a safe-idle Antigravity session over its idle thresholds—or an Assistant
 // conversation already at its warm compaction window—is compacted before delivering new input. If a silent
-// compaction is already in flight, it waits for it to finish so the input lands cleanly right after compaction.
+// compaction is in flight, a checkpoint lets the runtime queue or steer input while the prompt finishes.
 // Failures are logged and never block delivering the caller's message.
 func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id, text string, images []proto.Image, isAssistant, lockHeld bool) error {
 	if h == nil || h.agent() != agyAgent || id == "" {
@@ -1080,9 +1127,10 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 		return nil
 	}
 	// If an automatic silent compaction is already running (e.g. triggered by the idle sweep right before this input),
-	// wait for it to finish before taking the input lock or delivering the message.
+	// wait for its checkpoint or completion before taking the input lock or delivering the message.
 	if active := n.runtimes.activeCompaction(id); active != nil && active.silent {
 		select {
+		case <-active.checkpoint:
 		case <-active.done:
 		case <-ctx.Done():
 			return ctx.Err()
@@ -1104,6 +1152,7 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 		}
 		if active := n.runtimes.activeCompaction(id); active != nil && active.silent {
 			select {
+			case <-active.checkpoint:
 			case <-active.done:
 			case <-ctx.Done():
 				return ctx.Err()
@@ -1187,14 +1236,16 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 	select {
 	case <-compaction.done:
 		recordFailure()
+		return nil
+	case <-compaction.checkpoint:
 	case <-ctx.Done():
-		handOffSlot = true
-		go func() {
-			defer n.releaseAgyIdleSlot()
-			<-compaction.done
-			recordFailure()
-		}()
-		return ctx.Err()
 	}
-	return nil
+	// The prompt still owns the slot until its final result, even when input can proceed.
+	handOffSlot = true
+	go func() {
+		defer n.releaseAgyIdleSlot()
+		<-compaction.done
+		recordFailure()
+	}()
+	return ctx.Err()
 }

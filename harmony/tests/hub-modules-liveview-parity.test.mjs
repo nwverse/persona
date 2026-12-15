@@ -12,6 +12,7 @@ import {
   extractPublishedModules,
   hasRegisteredPushRoute,
   isHubModuleAllowed,
+  isHubPageHidden,
   parseHiddenHubPages,
   shouldEndLiveViewOnBackground
 } from '../entry/src/main/ets/core/HubModules.ts';
@@ -42,9 +43,9 @@ registerHooks({
         '../core/DictationLanguage', '../core/Markdown', '../core/PhoneInterfaceStyle',
         './Wire', './ClientBootstrap', './AgentAttention', './SessionArchive', './SessionRelations', './AssistantView', './DemoRepository', './NavigationContext',
         './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility',
-        './InteractionDecision', '../core/ClientLocale', '../core/WorkPresentation', '../core/Domain', '../core/HubModules',
+        './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/WorkPresentation', '../core/Domain', '../core/HubModules',
         '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent',
-        '../core/SessionSnapshot', '../core/HubAccess', '../core/HubCompat', '../core/TranscriptCache', '../core/XiaoYiActions', '../core/MessageImageGallery', '../core/ConversationPlan', '../core/AgentEvents', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder'
+        '../core/SessionSnapshot', '../core/HubAccess', '../core/HubCompat', '../core/TranscriptCache', '../core/XiaoYiActions', '../core/MessageImageGallery', '../core/ConversationPlan', '../core/AgentEvents', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery'
       ].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
@@ -205,6 +206,36 @@ const {
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
 const createClient = testFixture(ClientModel, stopClientTimers);
 
+test('the active client opts into placement events and refreshes the public owner while another assistant is shown', async () => {
+  const model = createClient();
+  model.profile.hubId = 'example-hub';
+  model.profile.manager = 'displayed-assistant';
+  const owner = { kind: 'hub_public', hub_scope: 'example-hub', manager_id: 'layout-manager' };
+  let gets = 0;
+  let advertised = [];
+  model.repository = {
+    transport: { hello(features) { advertised = features; } },
+    async publicUIPlacements() {
+      return {
+        layout: { owner, revision: 'layout-' + ++gets, baseline: [], overrides: [] },
+        recommendation: { digest: 'recommendation', baseline: [] },
+      };
+    },
+  };
+  model.reconcileWrites = async () => {};
+  model.hydrateSessionListAfterHello = async () => {};
+  model.flushNotification = async () => {};
+  model.event(JSON.stringify({
+    type: 'hello', hub_id: 'example-hub', features: ['ui_placements_v1'], ui_placements_owner: owner,
+  }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(advertised.includes('ui_placements_v1'));
+  assert.equal(model.publicPlacementRead?.layout.revision, 'layout-1');
+  model.event(JSON.stringify({ type: 'ui_placements_changed', owner, revision: 'layout-2', scopes: ['global'] }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(model.publicPlacementRead?.layout.revision, 'layout-2');
+});
+
 test('HubModules constants and module flag checks align with iOS HubModules.allows', () => {
   assert.equal(HUB_MODULES_MARKER, 'modules');
   assert.equal(HUB_MODULE_PREFIX, 'module.');
@@ -246,6 +277,17 @@ test('parseHiddenHubPages handles pages.hidden, hidden, hidden_pages, arrays, an
   assert.deepEqual([...parseHiddenHubPages('{"pages":{"hidden_pages":["inbox","todos"]}}')].sort(), ['inbox', 'todos']);
 });
 
+test('Hub page gates recognize both shared and native hidden page IDs', () => {
+  for (const [shared, native] of [['kb', 'knowledge'], ['routines', 'schedules']]) {
+    for (const stored of [shared, native]) {
+      const sidebarConfig = JSON.stringify({ pages: { hidden: [stored] } });
+      assert.equal(isHubPageHidden(native, sidebarConfig), true, `${stored} hides ${native}`);
+      assert.equal(isHubPageHidden(shared, sidebarConfig), true, `${stored} hides ${shared}`);
+      assert.equal(isHubPageHidden(native, sidebarConfig, true), false);
+    }
+  }
+});
+
 test('hasRegisteredPushRoute and shouldEndLiveViewOnBackground mirror iOS #16783 lifecycle without invented feature flags', () => {
   const hubModulesSrc = readFileSync(new URL('../entry/src/main/ets/core/HubModules.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(hubModulesSrc, /HUB_PUSH_ROUTE_FEATURES|hasHubPushRoute|hms_push|live_activity_push|notify_push|live_view_push|push_route/);
@@ -263,6 +305,7 @@ test('NativeLiveView.setForeground ends active non-demo LiveView on background w
   liveState.started = 0;
   liveState.stopped = 0;
   const lv = new NativeLiveView();
+  await lv.setEnabled(true);
   t.after(() => lv.stopNow());
   const ok = await lv.publishSample('working', 1_700_000_000_000);
   assert.equal(ok, true);
@@ -388,6 +431,21 @@ test('ClientModel exposes module, page visibility, push route helpers, and backg
   globalThis.__paritySetForegroundCalls = [];
   await model.background();
   assert.deepEqual(globalThis.__paritySetForegroundCalls, [[false, true, true]]);
+});
+
+test('ClientModel applies Knowledge visibility from both saved Harmony and shared navigation records', () => {
+  const model = createClient();
+  model.sidebarConfig = JSON.stringify({ pages: { hidden: ['knowledge'] } });
+  assert.equal(model.knowledgePageVisible(), false);
+
+  model.applyNavigationConfig({ pages: { hidden: ['kb'] } });
+  assert.equal(model.knowledgePageVisible(), false);
+
+  model.demo = true;
+  assert.equal(model.knowledgePageVisible(), true);
+  model.demo = false;
+  model.applyNavigationConfig({ pages: { hidden: [] } });
+  assert.equal(model.knowledgePageVisible(), true);
 });
 
 test('UI files wire module guards, keep lark extension visible, skip disabled channel/connector Hub loads, and guard openMailCompose', () => {

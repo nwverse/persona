@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -17,7 +18,8 @@ import (
 const featureTerminalReplay = "terminal_replay"
 
 func terminalLocalOutputEnabled() bool {
-	return os.Getenv("PERSONA_TERMINAL_LOCAL_OUTPUT") == "1"
+	value := strings.TrimSpace(os.Getenv("PERSONA_TERMINAL_LOCAL_OUTPUT"))
+	return value != "0" && !strings.EqualFold(value, "false")
 }
 
 // terminalOutputTarget identifies both hops. The Manager fences the second hop
@@ -39,7 +41,7 @@ func (h *Hub) terminalOutputTarget(m *Machine) terminalOutputTarget {
 		return terminalOutputTarget{}
 	}
 	if owner == "" {
-		owner = devicesOwner
+		owner = h.devicesOwner()
 	}
 	manager := h.busWithCapability(owner, devicewire.CapabilityTerminalOutput)
 	if manager == nil || h.machineOwner(m.cfg.ID) != owner || !h.devicesUpFor(owner) {

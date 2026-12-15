@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -141,16 +142,11 @@ func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runti
 	if dir == "" || !filepath.IsAbs(dir) {
 		return st, nil
 	}
-	top, err := git(ctx, dir, "rev-parse", "--show-toplevel")
-	if err != nil || strings.TrimSpace(top) == "" {
-		return st, nil
-	}
-	st.Path = strings.TrimSpace(top)
-	repo, err := repoAt(ctx, st.Path)
+	repo, err := repoAt(ctx, dir) // its root is git's top level, in native form
 	if err != nil {
 		return st, nil
 	}
-	st.Branch = repo.branch
+	st.Path, st.Branch = repo.root, repo.branch
 	var h host.Host
 	if runtime {
 		st.Checkouts = n.runtimeCheckoutsOf(ctx, rt, st.Path) // the runtime's folder ("" when it cannot say)
@@ -187,7 +183,7 @@ func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runti
 	if out, err := git(ctx, st.Path, "worktree", "list", "--porcelain"); err == nil {
 		for _, line := range strings.Split(out, "\n") {
 			if p, ok := strings.CutPrefix(line, "worktree "); ok {
-				st.Root = strings.TrimSpace(p)
+				st.Root = managedworkspace.GitPath(p)
 				break
 			}
 		}
@@ -203,9 +199,19 @@ func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runti
 			st.MainBranch = strings.TrimSpace(b)
 		}
 	}
-	if st.Branch != "" && st.MainBranch != "" && st.Branch != st.MainBranch {
-		if out, err := git(ctx, st.Path, "rev-list", "--count", st.MainBranch+".."+st.Branch); err == nil {
-			st.Unmerged, _ = strconv.Atoi(strings.TrimSpace(out))
+	if st.Branch != "" {
+		if st.MainBranch != "" {
+			if st.Branch != st.MainBranch {
+				if out, err := git(ctx, st.Path, "rev-list", "--count", "refs/heads/"+st.MainBranch+"..refs/heads/"+st.Branch, "--"); err == nil {
+					st.Unmerged, _ = strconv.Atoi(strings.TrimSpace(out))
+				}
+			}
+		} else if st.Root != "" {
+			// When the main checkout has a detached HEAD, git branch -d checks reachability against st.Root's HEAD;
+			// count unmerged commits against that HEAD so worktreeRemove refuses before deleting the worktree folder.
+			if out, err := git(ctx, st.Root, "rev-list", "--count", "HEAD..refs/heads/"+st.Branch, "--"); err == nil {
+				st.Unmerged, _ = strconv.Atoi(strings.TrimSpace(out))
+			}
 		}
 	}
 	return st, nil

@@ -13,6 +13,48 @@ import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 
 /**
+ * Opt-in outbound voice gate operating mode: off (default, silent SHA-256 tamper binding only), advisory
+ * (non-blocking collapsed soft hints), or strict (blocking acknowledgement lock on high-precision hard blocks). A
+ * value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = OutboundVoiceGateModeSerializer::class)
+sealed interface OutboundVoiceGateMode {
+    val raw: String
+
+    data object Off : OutboundVoiceGateMode { override val raw: String = "off" }
+    data object Advisory : OutboundVoiceGateMode { override val raw: String = "advisory" }
+    data object Strict : OutboundVoiceGateMode { override val raw: String = "strict" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : OutboundVoiceGateMode
+
+    companion object {
+        val ALL: List<OutboundVoiceGateMode> = listOf(OutboundVoiceGateMode.Off, OutboundVoiceGateMode.Advisory, OutboundVoiceGateMode.Strict)
+
+        fun of(raw: String): OutboundVoiceGateMode = when (raw) {
+            "off" -> OutboundVoiceGateMode.Off
+            "advisory" -> OutboundVoiceGateMode.Advisory
+            "strict" -> OutboundVoiceGateMode.Strict
+            else -> OutboundVoiceGateMode.Unknown(raw)
+        }
+    }
+}
+
+object OutboundVoiceGateModeSerializer : KSerializer<OutboundVoiceGateMode> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.OutboundVoiceGateMode", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): OutboundVoiceGateMode {
+        val raw = decoder.decodeString()
+        val value = OutboundVoiceGateMode.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: OutboundVoiceGateMode) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
  * Detected language of the outbound message draft. A value this app does not know decodes to Unknown with the raw
  * value, and encodes back as it came.
  */
@@ -150,8 +192,8 @@ object VoiceLintHardBlockCodeSerializer : KSerializer<VoiceLintHardBlockCode> {
 }
 
 /**
- * Non-blocking language-specific style or length advisory code. A value this app does not know decodes to Unknown
- * with the raw value, and encodes back as it came.
+ * Non-blocking advisory code covering style, length, downgraded fact/status heuristics, and advisory-mode findings. A
+ * value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
  */
 @Serializable(with = VoiceLintSoftHintCodeSerializer::class)
 sealed interface VoiceLintSoftHintCode {
@@ -171,12 +213,21 @@ sealed interface VoiceLintSoftHintCode {
     data object ENDASH : VoiceLintSoftHintCode { override val raw: String = "EN_DASH" }
     data object ENMSGLONG : VoiceLintSoftHintCode { override val raw: String = "EN_MSG_LONG" }
     data object ENMSGTOOLONG : VoiceLintSoftHintCode { override val raw: String = "EN_MSG_TOO_LONG" }
+    data object MISSINGURL : VoiceLintSoftHintCode { override val raw: String = "MISSING_URL" }
+    data object MISSINGMENTION : VoiceLintSoftHintCode { override val raw: String = "MISSING_MENTION" }
+    data object POLARITYFLIP : VoiceLintSoftHintCode { override val raw: String = "POLARITY_FLIP" }
+    data object FABRICATEDNEGATION : VoiceLintSoftHintCode { override val raw: String = "FABRICATED_NEGATION" }
+    data object NEWNUMBER : VoiceLintSoftHintCode { override val raw: String = "NEW_NUMBER" }
+    data object ENTITYNUMSWAP : VoiceLintSoftHintCode { override val raw: String = "ENTITY_NUM_SWAP" }
+    data object NEWSTATUS : VoiceLintSoftHintCode { override val raw: String = "NEW_STATUS" }
+    data object UNPROMPTEDCOMMITMENT : VoiceLintSoftHintCode { override val raw: String = "UNPROMPTED_COMMITMENT" }
+    data object MISSINGTIME : VoiceLintSoftHintCode { override val raw: String = "MISSING_TIME" }
 
     /** A value this app does not know, kept as it came. */
     data class Unknown(override val raw: String) : VoiceLintSoftHintCode
 
     companion object {
-        val ALL: List<VoiceLintSoftHintCode> = listOf(VoiceLintSoftHintCode.EMOJI, VoiceLintSoftHintCode.ZHMSGCLICHE, VoiceLintSoftHintCode.TRAILINGPERIOD, VoiceLintSoftHintCode.FORBIDDENSYM, VoiceLintSoftHintCode.EXCESSPARENS, VoiceLintSoftHintCode.CJKLATINSPACE, VoiceLintSoftHintCode.REDUNDANTHI, VoiceLintSoftHintCode.NOTIFYASKTAIL, VoiceLintSoftHintCode.ZHMSGLONG, VoiceLintSoftHintCode.ZHMSGTOOLONG, VoiceLintSoftHintCode.ENMSGFILLER, VoiceLintSoftHintCode.ENDASH, VoiceLintSoftHintCode.ENMSGLONG, VoiceLintSoftHintCode.ENMSGTOOLONG)
+        val ALL: List<VoiceLintSoftHintCode> = listOf(VoiceLintSoftHintCode.EMOJI, VoiceLintSoftHintCode.ZHMSGCLICHE, VoiceLintSoftHintCode.TRAILINGPERIOD, VoiceLintSoftHintCode.FORBIDDENSYM, VoiceLintSoftHintCode.EXCESSPARENS, VoiceLintSoftHintCode.CJKLATINSPACE, VoiceLintSoftHintCode.REDUNDANTHI, VoiceLintSoftHintCode.NOTIFYASKTAIL, VoiceLintSoftHintCode.ZHMSGLONG, VoiceLintSoftHintCode.ZHMSGTOOLONG, VoiceLintSoftHintCode.ENMSGFILLER, VoiceLintSoftHintCode.ENDASH, VoiceLintSoftHintCode.ENMSGLONG, VoiceLintSoftHintCode.ENMSGTOOLONG, VoiceLintSoftHintCode.MISSINGURL, VoiceLintSoftHintCode.MISSINGMENTION, VoiceLintSoftHintCode.POLARITYFLIP, VoiceLintSoftHintCode.FABRICATEDNEGATION, VoiceLintSoftHintCode.NEWNUMBER, VoiceLintSoftHintCode.ENTITYNUMSWAP, VoiceLintSoftHintCode.NEWSTATUS, VoiceLintSoftHintCode.UNPROMPTEDCOMMITMENT, VoiceLintSoftHintCode.MISSINGTIME)
 
         fun of(raw: String): VoiceLintSoftHintCode = when (raw) {
             "EMOJI" -> VoiceLintSoftHintCode.EMOJI
@@ -193,6 +244,15 @@ sealed interface VoiceLintSoftHintCode {
             "EN_DASH" -> VoiceLintSoftHintCode.ENDASH
             "EN_MSG_LONG" -> VoiceLintSoftHintCode.ENMSGLONG
             "EN_MSG_TOO_LONG" -> VoiceLintSoftHintCode.ENMSGTOOLONG
+            "MISSING_URL" -> VoiceLintSoftHintCode.MISSINGURL
+            "MISSING_MENTION" -> VoiceLintSoftHintCode.MISSINGMENTION
+            "POLARITY_FLIP" -> VoiceLintSoftHintCode.POLARITYFLIP
+            "FABRICATED_NEGATION" -> VoiceLintSoftHintCode.FABRICATEDNEGATION
+            "NEW_NUMBER" -> VoiceLintSoftHintCode.NEWNUMBER
+            "ENTITY_NUM_SWAP" -> VoiceLintSoftHintCode.ENTITYNUMSWAP
+            "NEW_STATUS" -> VoiceLintSoftHintCode.NEWSTATUS
+            "UNPROMPTED_COMMITMENT" -> VoiceLintSoftHintCode.UNPROMPTEDCOMMITMENT
+            "MISSING_TIME" -> VoiceLintSoftHintCode.MISSINGTIME
             else -> VoiceLintSoftHintCode.Unknown(raw)
         }
     }
@@ -252,6 +312,66 @@ object VoiceAutoFixCodeSerializer : KSerializer<VoiceAutoFixCode> {
 }
 
 /**
+ * Anonymous telemetry-only observation code classifying raw or redundant entity identifier presentation in outbound
+ * prose. A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = VoiceLintObservationCodeSerializer::class)
+sealed interface VoiceLintObservationCode {
+    val raw: String
+
+    data object REDUNDANTURLID : VoiceLintObservationCode { override val raw: String = "REDUNDANT_URL_ID" }
+    data object RAWINTERNALHANDLE : VoiceLintObservationCode { override val raw: String = "RAW_INTERNAL_HANDLE" }
+    data object BARELABELEDENTITYID : VoiceLintObservationCode { override val raw: String = "BARE_LABELED_ENTITY_ID" }
+    data object BARENUMERICID : VoiceLintObservationCode { override val raw: String = "BARE_NUMERIC_ID" }
+    data object BAREMRREF : VoiceLintObservationCode { override val raw: String = "BARE_MR_REF" }
+    data object BUILDVERSION4PART : VoiceLintObservationCode { override val raw: String = "BUILD_VERSION_4PART" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : VoiceLintObservationCode
+
+    companion object {
+        val ALL: List<VoiceLintObservationCode> = listOf(VoiceLintObservationCode.REDUNDANTURLID, VoiceLintObservationCode.RAWINTERNALHANDLE, VoiceLintObservationCode.BARELABELEDENTITYID, VoiceLintObservationCode.BARENUMERICID, VoiceLintObservationCode.BAREMRREF, VoiceLintObservationCode.BUILDVERSION4PART)
+
+        fun of(raw: String): VoiceLintObservationCode = when (raw) {
+            "REDUNDANT_URL_ID" -> VoiceLintObservationCode.REDUNDANTURLID
+            "RAW_INTERNAL_HANDLE" -> VoiceLintObservationCode.RAWINTERNALHANDLE
+            "BARE_LABELED_ENTITY_ID" -> VoiceLintObservationCode.BARELABELEDENTITYID
+            "BARE_NUMERIC_ID" -> VoiceLintObservationCode.BARENUMERICID
+            "BARE_MR_REF" -> VoiceLintObservationCode.BAREMRREF
+            "BUILD_VERSION_4PART" -> VoiceLintObservationCode.BUILDVERSION4PART
+            else -> VoiceLintObservationCode.Unknown(raw)
+        }
+    }
+}
+
+object VoiceLintObservationCodeSerializer : KSerializer<VoiceLintObservationCode> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.VoiceLintObservationCode", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): VoiceLintObservationCode {
+        val raw = decoder.decodeString()
+        val value = VoiceLintObservationCode.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: VoiceLintObservationCode) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * Anonymous telemetry-only count for one entity presentation observation code; carries no raw matched identifier or
+ * prose.
+ */
+@Serializable
+data class VoiceLintObservation(
+    val code: VoiceLintObservationCode = VoiceLintObservationCode.Unknown(""),
+    /**
+     * Number of occurrences of this observation code in the scanned text.
+     */
+    val count: Int = 0,
+)
+
+/**
  * One blocking integrity or fact warning requiring owner review and explicit acknowledgement before sending.
  */
 @Serializable
@@ -301,4 +421,9 @@ data class VoiceLintReport(
      * Zero-semantic-risk mechanical formatting fixes already applied to the frozen draft before card presentation.
      */
     @SerialName("auto_fixes") val autoFixes: List<VoiceAutoFixCode>? = null,
+    /**
+     * Anonymous server-side telemetry observations for outbound entity presentation; omitted from approval-card wire
+     * payloads.
+     */
+    val observations: List<VoiceLintObservation>? = null,
 )

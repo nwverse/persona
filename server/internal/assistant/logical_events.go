@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -62,8 +63,8 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 		if s.devs == nil {
 			return s.nodeEvent(machine, event, raw)
 		}
-		s.logicalChanged()
-		rows, _, err := s.readLogicalIndex(false)
+		s.logical.index.InvalidateCoalesced()
+		rows, _, err := s.readLogicalIndex(false, true)
 		if err != nil {
 			return false
 		}
@@ -108,7 +109,7 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 			if !ok {
 				return
 			}
-			s.logicalChanged()
+			s.logical.index.ApplyRevisions(machine, histguard.PhysicalRevisions(raw), byMachine)
 			for root, revs := range byMachine {
 				s.logicalEmit(root, event, map[string]any{"revs": revs})
 			}
@@ -149,8 +150,8 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 		}
 		if !histguard.ProjectItemsPayload(p, page.Items, page.FromSeq, page.ToSeq, page.CommittedToSeq, a.Offset, c.History, c.ClearFloorSeq,
 			func(it proto.Item) (proto.Item, bool, error) {
-				return a.Project(it, c.MachineID, c.SessionID, c.History)
-			}, a.Span) {
+				return logread.Project(a, it, c.MachineID, c.SessionID, c.History)
+			}, func(from, to int) (int, int, error) { return logread.Span(a, from, to) }) {
 			return false
 		}
 	}

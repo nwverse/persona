@@ -56,6 +56,19 @@ func (n *Node) sessionWorkspaceCwd(cwd string) string {
 	return real
 }
 
+// cachedSessionWorkspaceCwd is sessionWorkspaceCwd's last answer for cwd, however old, without reading the
+// filesystem: "" when nothing was cached (#29180, personal_folders.go).
+func (n *Node) cachedSessionWorkspaceCwd(cwd string) string {
+	path := n.resolvePath(cwd, "")
+	if path == "" || inICloud(path) {
+		return ""
+	}
+	c := &n.workspaceDirs
+	c.Lock()
+	defer c.Unlock()
+	return c.entries[path].cwd
+}
+
 // fillSpaceDirectories uses actual pane directories only when they agree. A
 // workspace may contain panes opened in unrelated folders, so no root is guessed.
 func fillSpaceDirectories(spaces []host.Space, panes []host.Agent) {
@@ -213,6 +226,9 @@ func rankNativePins(rows []proto.Workspace, untimed map[int]bool, first string) 
 	}
 }
 
+// workspaceDirectoryFromHandle lets tests exercise the fallback without a Windows junction.
+var workspaceDirectoryFromHandle = openWorkspaceDirectory
+
 // resolveWorkspace validates a directory binding on the machine that owns it.
 // It performs no host, terminal, agent, or Git operations. The id is the physical path; so is the cwd, unless terminal
 // asks for the spelling an Agent is started in: the home's own spelling of that directory when the home is a link
@@ -231,7 +247,10 @@ func (n *Node) resolveWorkspace(asked string, terminal bool) (proto.Workspace, e
 	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return proto.Workspace{}, fmt.Errorf("resolve workspace directory: %w", err)
+		real = workspaceDirectoryFromHandle(path)
+		if real == "" {
+			return proto.Workspace{}, fmt.Errorf("resolve workspace directory: %w", err)
+		}
 	}
 	if inICloud(real) {
 		return proto.Workspace{}, fmt.Errorf("iCloud Drive files are not readable remotely")

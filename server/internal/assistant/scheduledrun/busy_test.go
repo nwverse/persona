@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -24,7 +25,7 @@ func codedBusy(code, delivered, reason string, retryable *bool) error {
 	return &rpc.Error{Code: code, Message: "busy", Data: raw}
 }
 
-// TestIsBusyRefusalClassifiesTheBusyContract covers A-T4: the structured busy contract, the legacy node bare
+// TestIsBusyRefusalClassifiesTheBusyContract covers the structured busy contract, the legacy node bare
 // sentinel, the adapter/runtime busy codes, and the negative cases that must keep the conservative path.
 func TestIsBusyRefusalClassifiesTheBusyContract(t *testing.T) {
 	retry := true
@@ -48,7 +49,14 @@ func TestIsBusyRefusalClassifiesTheBusyContract(t *testing.T) {
 		{"agy pool full none", codedBusy(proto.CodeAgyPoolFull, "none", "pool", &retry), true},
 		{"agy upgrading none", codedBusy(proto.CodeAgyUpgrading, "none", "upgrade", nil), true},
 		{"agy cold start timeout none", codedBusy(proto.CodeAgyColdStartTimeout, "none", "cold", nil), true},
+		{"agy mcp unavailable none", codedBusy(proto.CodeAgyMCPUnavailable, "none", "receipt_unavailable", &retry), true},
 		{"runtimebusy generic retryable none", codedBusy("some_runtime_busy", "none", "x", &retry), true},
+		{"codex writer busy none", codedBusy(assistantwire.CodeCodexWriterBusy, "none", "writer", nil), true},
+		{"codex writer busy without delivery data", &rpc.Error{Code: assistantwire.CodeCodexWriterBusy, Message: "busy"}, true},
+		{"legacy node codex active writer text", &rpc.Error{Code: "internal",
+			Message: "codex (codex app-server) did not start: codex: thread example already has an active writer (-32600)"}, true},
+		{"legacy node codex active writer wrapped", fmt.Errorf("assistant.send: %w",
+			errors.New("codex: thread example already has an active writer (-32600)")), true},
 
 		{"nil", nil, false},
 		{"plain lost rpc error", errors.New("rpc: connection closed"), false},
@@ -60,11 +68,44 @@ func TestIsBusyRefusalClassifiesTheBusyContract(t *testing.T) {
 		{"model invalid confirmed none", codedBusy("err_model_invalid", "none", "model", nil), false},
 		{"setup code confirmed none", codedBusy("launcher_missing", "none", "setup", nil), false},
 		{"cancelled runtime", codedBusy("cancelled", "none", "cancel", nil), false},
+		{"codex writer busy but delivered", codedBusy(assistantwire.CodeCodexWriterBusy, "yes", "writer", nil), false},
+		{"codex writer busy delivery unknown", codedBusy(assistantwire.CodeCodexWriterBusy, "unknown", "writer", nil), false},
+		{"other codex invalid request", errors.New("codex: invalid request (-32600)"), false},
+		{"active writer text without the codex code", errors.New("thread example already has an active writer"), false},
+		{"active writer text after a lost reply", fmt.Errorf("codex: thread example already has an active writer (-32600): %w", context.DeadlineExceeded), false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsBusyRefusal(tc.err); got != tc.want {
 				t.Fatalf("IsBusyRefusal(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTargetConversationBusy(t *testing.T) {
+	retry := true
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"conversation busy", codedBusy(assistantwire.CodeConversationBusy, "none", "runner_still_running", &retry), true},
+		{"conversation compacting", codedBusy(assistantwire.CodeConversationCompacting, "none", "compaction", nil), true},
+		{"codex writer busy", codedBusy(assistantwire.CodeCodexWriterBusy, "none", "writer", nil), true},
+		{"legacy codex writer busy", errors.New("codex: thread example already has an active writer (-32600)"), true},
+		{"legacy runner busy", errors.New("runner conversation still running"), true},
+		{"agy pool full", codedBusy(proto.CodeAgyPoolFull, "none", "pool", &retry), false},
+		{"runtime away", codedBusy("runtime_away", "none", "away", nil), false},
+		{"generic retryable refusal", codedBusy("some_runtime_busy", "none", "x", &retry), false},
+		{"partial delivery", codedBusy(assistantwire.CodeConversationBusy, "partial", "runner_still_running", &retry), false},
+		{"missing delivery evidence", codedBusy(assistantwire.CodeConversationBusy, "", "runner_still_running", &retry), false},
+		{"nil", nil, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := TargetConversationBusy(tc.err); got != tc.want {
+				t.Fatalf("TargetConversationBusy(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}

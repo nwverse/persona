@@ -358,7 +358,7 @@ func (n *Node) restartClearedSession(ctx context.Context, p *sessionClearLaunch,
 	mark := n.personaTabLocked(a)
 	n.mu.Unlock()
 	// The cleared conversation restarts with a fresh session id; drop the old
-	// session's ST3b in-memory fold "Always" grants with it (fold_grants.go).
+	// session's in-memory fold "Always" grants with it (fold_grants.go).
 	n.foldGrants.ClearSession(p.id)
 
 	start, cancel := switchStartCtx(context.WithValue(ctx, sessionClearKey{}, p), a, h, ref, shells, dir, p.cwd)
@@ -476,7 +476,7 @@ func keepClearMetadata(ctx context.Context, st *sessionState) {
 	if p := clearingSession(ctx); p != nil {
 		old := p.previous
 		st.InheritedTitle = p.title
-		st.PersonaTab = old.PersonaTab
+		st.PersonaTab, st.DispatchReadonly = old.PersonaTab, st.DispatchReadonly || old.DispatchReadonly
 		st.TaskID, st.WorkspaceID, st.WorkspaceHost, st.WorkspaceLabel = old.TaskID, old.WorkspaceID, old.WorkspaceHost, old.WorkspaceLabel
 		st.SideOf, st.IsSubagent = old.SideOf, old.IsSubagent
 		st.ParentSessionID, st.ParentMachineID, st.SubagentOrigin = old.ParentSessionID, old.ParentMachineID, old.SubagentOrigin

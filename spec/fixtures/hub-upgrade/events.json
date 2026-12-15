@@ -22,13 +22,14 @@
             "build": 200,
             "newer": true,
             "bad": false,
-            "held": "The hub is waiting for a manual review before updating."
+            "held": "The Persona server is waiting for a manual review before updating."
           },
           "state": "available",
           "busy": [],
           "auto": true,
           "auto_update_nodes": false,
           "auto_notice": false,
+          "hide_update_notice": false,
           "confirmed": true,
           "process": {
             "started_at": "2026-11-01T00:00:00Z",
@@ -60,13 +61,14 @@
             "build": 200,
             "newer": true,
             "bad": false,
-            "held": "The hub is waiting for a manual review before updating."
+            "held": "The Persona server is waiting for a manual review before updating."
           },
           "state": "available",
           "busy": [],
           "auto": true,
           "auto_update_nodes": false,
           "auto_notice": false,
+          "hide_update_notice": false,
           "confirmed": true,
           "upgrade": {
             "epoch": "11111111111111111111111111111111",
@@ -132,13 +134,14 @@
             "build": 200,
             "newer": true,
             "bad": false,
-            "held": "The hub is waiting for a manual review before updating."
+            "held": "The Persona server is waiting for a manual review before updating."
           },
           "state": "downloading",
           "busy": [],
           "auto": true,
           "auto_update_nodes": false,
           "auto_notice": false,
+          "hide_update_notice": false,
           "confirmed": true,
           "upgrade": {
             "epoch": "11111111111111111111111111111111",
@@ -209,13 +212,14 @@
             "build": 200,
             "newer": true,
             "bad": false,
-            "held": "The hub is waiting for a manual review before updating."
+            "held": "The Persona server is waiting for a manual review before updating."
           },
           "state": "restarting",
           "busy": [],
           "auto": true,
           "auto_update_nodes": false,
           "auto_notice": false,
+          "hide_update_notice": false,
           "confirmed": true,
           "upgrade": {
             "epoch": "11111111111111111111111111111111",
@@ -285,13 +289,14 @@
             "build": 200,
             "newer": true,
             "bad": false,
-            "held": "The hub is waiting for a manual review before updating."
+            "held": "The Persona server is waiting for a manual review before updating."
           },
           "state": "confirming",
           "busy": [],
           "auto": true,
           "auto_update_nodes": false,
           "auto_notice": false,
+          "hide_update_notice": false,
           "confirmed": true,
           "upgrade": {
             "epoch": "11111111111111111111111111111111",
@@ -361,13 +366,14 @@
             "build": 200,
             "newer": true,
             "bad": false,
-            "held": "The hub is waiting for a manual review before updating."
+            "held": "The Persona server is waiting for a manual review before updating."
           },
           "state": "confirming",
           "busy": [],
           "auto": true,
           "auto_update_nodes": false,
           "auto_notice": false,
+          "hide_update_notice": false,
           "confirmed": true,
           "upgrade": {
             "epoch": "11111111111111111111111111111111",
@@ -432,19 +438,21 @@
           "build": 100,
           "channel": "release",
           "can_update": true,
+          "why_not": "The Persona server needs recovery. Check the recovery instructions on the computer running the Persona server.",
           "latest": {
             "version": "v2.0.0",
             "build": 200,
             "newer": true,
             "bad": false,
-            "held": "The hub is waiting for a manual review before updating."
+            "held": "The Persona server is waiting for a manual review before updating."
           },
           "state": "failed",
           "busy": [],
-          "error": "The hub needs recovery. Check the recovery instructions on the hub machine.",
+          "error": "The Persona server needs recovery. Check the recovery instructions on the computer running the Persona server.",
           "auto": true,
           "auto_update_nodes": false,
           "auto_notice": false,
+          "hide_update_notice": false,
           "confirmed": true,
           "upgrade": {
             "epoch": "11111111111111111111111111111111",
@@ -521,6 +529,7 @@
           "auto": false,
           "auto_update_nodes": false,
           "auto_notice": false,
+          "hide_update_notice": false,
           "confirmed": true,
           "image": {
             "name": "ghcr.io/nwverse/persona",

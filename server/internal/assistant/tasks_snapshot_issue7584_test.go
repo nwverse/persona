@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestLiveContextSnapshotIncludesOpenTodoRoster(t *testing.T) {
@@ -150,6 +152,7 @@ func TestSnapshotTaskDetailsPrioritizeOpenTodosAndKeepTwelveDetailLimit(t *testi
 			t.Fatal(err)
 		}
 		s.todos.mu.Lock()
+		s.todos.todos[id].Kind = db.KindConcern // a tracked task uses a detail slot beyond the unstarted preview
 		s.todos.todos[id].CreatedAt = now.Add(-time.Duration(i) * time.Hour)
 		s.todos.todos[id].UpdatedAt = now.Add(-30 * 24 * time.Hour)
 		s.todos.mu.Unlock()
@@ -222,7 +225,7 @@ func TestFitSnapshotCompactsOpenRosterBeforeOmittingTaskDetails(t *testing.T) {
 }
 
 // A question to-do stays out of the roster and the task list only while the snapshot's own question line shows it.
-// Once its ask record is pruned (askTodoKeep, askTodoMax) it is an ordinary to-do: listed and counted like any other,
+// Once its ask record is pruned (askround.Keep, askround.Max) it is an ordinary to-do: listed and counted like any other,
 // not lost from both.
 func TestSnapshotListsAQuestionTodoOnceItsAskRecordIsPruned(t *testing.T) {
 	s := newStorelessService(t, newFakeHub().withMachine())
@@ -233,11 +236,11 @@ func TestSnapshotListsAQuestionTodoOnceItsAskRecordIsPruned(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.keepAskTodo(ctx, askTodo{TodoID: live, Questions: []string{"Which one?"}, AskedAt: time.Now()}); err != nil {
+	if err := s.keepAskTodo(ctx, askTodo{TodoID: wireids.TodoID(live), Questions: []string{"Which one?"}, AskedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	// Asked longer ago than askTodoKeep: saving the records drops it at once, as pruning would.
-	if err := s.keepAskTodo(ctx, askTodo{TodoID: pruned, Questions: []string{"Old one?"}, AskedAt: time.Now().Add(-askTodoKeep - time.Hour)}); err != nil {
+	if err := s.keepAskTodo(ctx, askTodo{TodoID: wireids.TodoID(pruned), Questions: []string{"Old one?"}, AskedAt: time.Now().Add(-askTodoKeep - time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.askTodoOf(ctx, pruned); ok {

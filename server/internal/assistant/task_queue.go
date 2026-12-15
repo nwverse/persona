@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -11,7 +12,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/todo/queuedplans"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -142,7 +145,7 @@ func admissionQueueEntry(now time.Time, reason, key string, retry bool, before *
 func admissionResourceRefusal(key string) bool {
 	switch key {
 	case "assistant-tasks.admission_memory", "assistant-tasks.admission_swap", "assistant-tasks.admission_swap_memory", "assistant-tasks.admission_load",
-		admissionline.FreeDiskKey:
+		admissionline.FreeDiskKey, admissionline.FreeDiskUnknownKey:
 		return true
 	}
 	return false
@@ -161,6 +164,46 @@ func (s *Service) noticeAdmissionWait(ctx context.Context, planID string, t Plan
 		Key: admissionWaitKey(planID, &q), At: at,
 		Detail: i18n.T(s.lang(ctx), "assistant-tasks.admission_queue_supervision", i18n.Args{"reason": q.Reason}),
 	})
+}
+
+// noticeLongPrerequisiteQueue alerts once for an after/request-prerequisite episode queued for over fifteen minutes.
+func (s *Service) noticeLongPrerequisiteQueue(ctx context.Context, p *TaskPlan, t PlanTask, now time.Time) {
+	if t.Queue == nil || len(t.Queue.Blockers) == 0 || !dispatchguard.QueueReminderDue(t.Queue.QueuedAt, now) {
+		return
+	}
+	todo, ok := s.todoNow(t.TodoID)
+	if !ok || todo.DoneAt != nil || todo.Cancelled() || todo.Supervision == nil {
+		return
+	}
+	reason, labels := s.queuedPlanDetails(t)
+	detail := dispatchguard.QueuedReceipt(t.Title, reason, labels)
+	key := "prerequisite-wait:" + p.ID + "@" + t.Queue.QueuedAt.UTC().Format(time.RFC3339Nano)
+	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigAdmissionWait, Key: key, At: now, Detail: detail})
+}
+
+func (s *Service) queuedPlanDetails(t PlanTask) (reason string, labels []string) {
+	if t.Queue == nil {
+		return "", nil
+	}
+	labels = make([]string, 0, len(t.Queue.Blockers))
+	for _, id := range t.Queue.Blockers {
+		title := ""
+		if dep, ok := s.todoNow(id); ok {
+			title = dep.Title
+		}
+		labels = append(labels, dispatchguard.BlockerLabel(id, title))
+	}
+	return t.Queue.Reason, labels
+}
+
+// prerequisiteQueueSignalHolds verifies that the exact queue episode and blockers remain before delivery.
+func (s *Service) prerequisiteQueueSignalHolds(ctx context.Context, t Todo, g superviseSignal) bool {
+	p, i, err := s.currentPlanAssignment(ctx, t)
+	if err != nil || p.State != planStarted || i < 0 || i >= len(p.Tasks) {
+		return false
+	}
+	q := p.Tasks[i].Queue
+	return q != nil && len(q.Blockers) > 0 && g.Key == "prerequisite-wait:"+p.ID+"@"+q.QueuedAt.UTC().Format(time.RFC3339Nano)
 }
 
 func (s *Service) admissionWaitSignalHolds(ctx context.Context, t Todo, g superviseSignal) (holds bool, err error) {
@@ -339,6 +382,7 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 	for _, e := range entries {
 		p, i, pt := e.plan, e.idx, e.pt
 		q := pt.Queue
+		s.noticeLongPrerequisiteQueue(cctx, p, pt, now)
 		if pt.reconnectQueued() {
 			s.sweepReconnectStart(cctx, p, i, pt, now)
 			continue
@@ -446,7 +490,7 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 		"assistant-tasks.admission_memory",
 		"assistant-tasks.admission_swap",
 		"assistant-tasks.admission_swap_memory",
-		admissionline.FreeDiskKey,
+		admissionline.FreeDiskKey, admissionline.FreeDiskUnknownKey,
 		"assistant-tasks.admission_stale",
 		"assistant-tasks.admission_no_metrics",
 		"assistant-tasks.admission_no_cores",
@@ -678,4 +722,22 @@ func (s *Service) queuedTodoTasks(ctx context.Context) (map[string]*PlanTask, er
 		}
 	}
 	return tasks, nil
+}
+
+// queuedTodoTasksForIDs batch-reads bounded queue assignments. As in the single-id path, more than one matching plan
+// makes a to-do ambiguous (nil); repeated queue tasks in one plan keep the first in plan order.
+func (s *Service) queuedTodoTasksForIDs(ctx context.Context, ids []string) (map[string]*PlanTask, error) {
+	st, ok := s.store().(interface {
+		TaskPlansQueuedForTodos(context.Context, []string) ([]db.TaskPlanRow, error)
+	})
+	if !ok || len(ids) == 0 {
+		return map[string]*PlanTask{}, nil
+	}
+	rows, err := st.TaskPlansQueuedForTodos(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return queuedplans.Unique(rows, ids,
+		func(row db.TaskPlanRow) json.RawMessage { return row.Tasks },
+		func(row db.TaskPlanRow) []PlanTask { return planFromRow(row).Tasks }), nil
 }

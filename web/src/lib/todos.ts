@@ -20,7 +20,7 @@ import { parseAPIError, retryable, unrecoverableError } from "./api-errors";
 import { activityOf, stateOf } from "./format";
 import { foldedState } from "./child-sessions";
 import { foldRows, homeKey } from "./folded-rows";
-import { splitAgentSessions, type AgentGroup, type AgentMutes } from "./agent-groups";
+import { todoSessionOrder, splitAgentSessions, type AgentGroup, type AgentMutes } from "./agent-groups";
 import { supervisorHeld } from "./supervisor-held";
 import type { AgentState, Interaction, Machine, Question, Session } from "./types";
 import type { Route } from "./router";
@@ -188,6 +188,10 @@ export interface Todo {
   /** The to-do whose request this one is a piece of, and the pieces it waits for (docs/assistant/todos.md "Requests in
    *  pieces"); unset for a to-do that is no piece and from hubs without them. */
   part_of?: string;
+  /** #31238: another open task already carrying this task's remaining work; the hub records it via task_review. */
+  covered_by?: string;
+  /** Server-resolved title of the covered_by target, when the projection resolves it. */
+  covered_by_title?: string;
   /** Server-resolved parent title, also available when the parent is outside the list window. */
   parent_title?: string;
   /** The direction (leader conversation) this to-do is grouped under (#14704); unset for none. */
@@ -238,6 +242,8 @@ export interface Todo {
   start_error?: string;
   /** The main conversation supervises it (#3124): what done means and where its review stands (lib/supervision.ts). */
   supervision?: Supervision;
+  /** Compact collaboration-role stage state while the Labs switch is on; absent off, for older hubs and when none runs. */
+  role_pipeline?: import("./task-core-wire").RolePipelineSummary;
   /** How far the work got (`plan` / `develop` / `review` / `merge` / `deploy` / `verify`, #2776); unset on hubs that
    * don't send it, and unknown values draw nothing (lib/todo-stage.ts). */
   stage?: string;
@@ -266,6 +272,12 @@ export interface Todo {
   ask?: TodoAsk;
   /** Current task-review decision, including a receipt-scoped dismissal; absent on older hubs. */
   decision_review?: { review_at: string; dismissal_id?: string };
+  /** Observation-only lifecycle projection from the same LifecycleRows source as the Overview digest. Read
+   *  model only: these clocks/state never close a to-do; absent on older hubs or stores without the projection. */
+  lifecycle_state?: string;
+  review_at?: string | null;
+  expires_at?: string | null;
+  last_reviewed_at?: string | null;
   decision_later?: TodoDecisionLater;
   /** Nobody is working on it (#3618, docs/assistant/todos.md "Nobody is working on this"): every agent of this open
    *  to-do is gone and nothing brings one back. `reason`: `error` (closed after a model error), `offline` (its computer
@@ -346,7 +358,15 @@ export interface TodoAsk extends TodoDecisionAsk {
   questions?: Question[];
   /** Sanitized visual evidence supplied with a needs_user decision. */
   visual_evidence?: {
-    screenshots?: { label?: string; caption?: string; img_key?: string; preview_url?: string; image_url?: string }[];
+    screenshots?: {
+      label?: string;
+      caption?: string;
+      img_key?: string;
+      preview_url?: string;
+      image_url?: string;
+      /** The server deterministically rejected this image (outside roots, unreadable, too large, wrong type). */
+      unavailable?: boolean;
+    }[];
   };
 }
 
@@ -986,25 +1006,6 @@ export function mostUrgentAgent(
   return best;
 }
 
-function byDate(a: Session, b: Session): number {
-  const at = (s: Session) => (stateOf(s) === "working" ? s.state_since || s.updated_at : s.updated_at) ?? "";
-  const diff = byTime(at(b), at(a));
-  if (diff !== 0) return diff;
-  return a.session_id.localeCompare(b.session_id) || a.machine_id.localeCompare(b.machine_id);
-}
-
-function sessionRank(s: Session, mutes: AgentMutes): number {
-  const state = activityOf(s);
-  const waiting = ["idle", "unknown"].includes(state) && Boolean(s.loop || s.background?.length || s.subagents?.some((a) => a.running));
-  const isMuted = mutes.sessions.includes(`${s.machine_id}/${s.session_id}`) || Boolean(s.space_name && mutes.spaces.includes(`${s.machine_id}/${s.space_name}`));
-  if (state === "needs_you") return 0;
-  if (isMuted && (state === "working" || state === "unread" || waiting)) return 4;
-  if (state === "unread") return 1;
-  if (state === "working") return 2;
-  if (waiting) return 3;
-  return 5;
-}
-
 /**
  * Pure function for the Agents sidebar's "By to-do" grouping:
  * - one segment per unfinished todo with attached agents; the header is the todo's title and status, clicking it opens the todo
@@ -1044,12 +1045,7 @@ export function buildTodoAgentGroups(
   }
   const assignedSessionKeys = new Set(homeOf.keys());
   const groups: AgentGroup[] = [];
-  const byRank = compareSessions ?? ((a: Session, b: Session) => {
-    const rA = sessionRank(a, mutes);
-    const rB = sessionRank(b, mutes);
-    if (rA !== rB) return rA - rB;
-    return byDate(a, b);
-  });
+  const byRank = compareSessions ?? todoSessionOrder(mutes);
 
   for (const todo of openTodos) {
     // in the todo's agents order, then the sessions on it by their own todo only

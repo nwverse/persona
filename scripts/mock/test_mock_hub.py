@@ -41,8 +41,8 @@ def planted(code):
 
 class SwitchFreezeTests(unittest.TestCase):
     def test_mock_hub_reads_only_listed_switches(self):
-        failures, notices = mock_hub_switches.check(mock_hub_switches.HUB.read_text(),
-                                                    mock_hub_switches.LIST.read_text())
+        failures, notices = mock_hub_switches.check(mock_hub_switches.HUB.read_text(encoding="utf-8"),
+                                                    mock_hub_switches.LIST.read_text(encoding="utf-8"))
         for notice in notices:
             print("notice:", notice, file=sys.stderr)
         if failures:
@@ -96,7 +96,7 @@ class SwitchFreezeTests(unittest.TestCase):
         self.assertEqual((failures, notices), ([], []))
 
     def test_the_list_is_sorted_unique_and_well_formed(self):
-        self.assertEqual(mock_hub_switches.read_list(mock_hub_switches.LIST.read_text())[1], [])
+        self.assertEqual(mock_hub_switches.read_list(mock_hub_switches.LIST.read_text(encoding="utf-8"))[1], [])
         for text, problem in (("MOCK_B\nMOCK_A\n", "line 2 (MOCK_A) is out of order"),
                               ("MOCK_A\nMOCK_A\n", "line 2 repeats MOCK_A (line 1)"),
                               ("MOCK_A\nmock_b\n", "line 2 is neither a MOCK_* name"),
@@ -157,6 +157,30 @@ class TempDirectoryTests(unittest.TestCase):
         with patch.dict(os.environ, {**env, **switches}, clear=True), patch.object(sys, "path", sys.path.copy()):
             spec.loader.exec_module(hub)
         return hub
+
+    def test_app_handoff_page_has_the_three_maps_links(self):
+        hub = self.load_hub(MOCK_LINKS="1", PORT="18815")
+        self.assertTrue(any(
+            "[App handoff test page](http://[::ffff:127.0.0.1]:18815/mock/app-handoff)" in item.get("text", "")
+            for item in hub.ITEMS[hub.ASK1]
+        ))
+
+        handler = hub.H.__new__(hub.H)
+        handler.command = "GET"
+        handler.path = "/mock/app-handoff"
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler.wfile = Mock()
+        handler.do_GET()
+
+        handler.send_response.assert_called_once_with(200)
+        handler.send_header.assert_any_call("Content-Type", "text/html; charset=utf-8")
+        handler.wfile.write.assert_called_once()
+        page = handler.wfile.write.call_args.args[0]
+        self.assertIn(b'<a href="maps://?q=Cupertino"', page)
+        self.assertIn(b"<button type=\"button\" onclick=\"location.href = 'maps://?q=Cupertino'\"", page)
+        self.assertIn(b'<a href="maps://?q=Cupertino" target="_blank">', page)
 
     def test_upload_creates_its_directory_on_demand_and_cleanup_removes_it(self):
         hub = self.load_hub()

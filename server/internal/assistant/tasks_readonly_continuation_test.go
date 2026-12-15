@@ -197,7 +197,8 @@ func TestReadonlyOverlapExplainsScopeInsteadOfDuplicateDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.s.restage(context.Background(), todo.ID, func(stage *todoStage) { stage.Readonly = true })
-	err = e.s.overlapErrorForMatch(context.Background(), "m1", 0, PlanTask{}, todo, assistantwire.PlanOverlapCertaintyConfirmed, false, false)
+	match := e.s.makeOverlapMatch(t.Context(), 0, assistantwire.PlanOverlapCertaintyConfirmed, false, todo)
+	err = e.s.overlapErrorForMatch(t.Context(), "m1", PlanTask{}, match)
 	if err == nil || !strings.Contains(err.Error(), "needs_user") || !strings.Contains(err.Error(), "continues=") {
 		t.Fatalf("readonly overlap error = %v", err)
 	}
@@ -266,7 +267,7 @@ func TestReadonlyContinuationPermissionCeiling(t *testing.T) {
 			if tc.target == "agy" {
 				assertReadonlyUnsupported(t, err)
 				if starts := e.f.started(); len(starts) != 0 {
-					t.Fatalf("G19-refused agy continuation started %d agent(s)", len(starts))
+					t.Fatalf("read-only-refused agy continuation started %d agent(s)", len(starts))
 				}
 				return
 			}

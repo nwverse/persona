@@ -1,10 +1,110 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createConnection } from 'node:net'
+import { join } from 'node:path'
 import { createRuntime, interactionId, light, PAGE_TEXT, Peer, RpcError } from '../index.js'
+import { socketDir } from '../lib/identity.js'
 import { startFakeNode, until } from '../testing/fake-node.js'
 import { createEchoRuntime } from '../examples/echo-runtime.mjs'
 
 const minimal = (extra = {}) => ({ listSessions: async () => [{ session_id: 's1', status: 'idle' }], items: async () => ({ items: [], to_seq: 0 }), ...extra })
+const dialHint = process.platform === 'win32'
+  ? `; endpoint file: ${join(socketDir(), 'runtime.pipe')}; start the node as this user, or override with --socket / PERSONA_RUNTIME_SOCKET`
+  : ''
+
+function tempEndpoint(t) {
+  if (process.platform === 'win32') {
+    return { path: String.raw`\\.\pipe\jrt-${randomBytes(6).toString('hex')}`, unlink() {} }
+  }
+  const dir = mkdtempSync('/tmp/jrt-') // unix socket paths are short on macOS: not under $TMPDIR
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'runtime.sock')
+  return { path, unlink: () => rmSync(path, { force: true }) }
+}
+
+for (const first of ['sync', 'async']) {
+  test(`dial failures share a minute of rate limiting when the first is ${first}`, { timeout: 3000 }, async (t) => {
+    const node = await startFakeNode(t)
+    const hello = Promise.withResolvers()
+    const logs = []
+    const syncError = Object.assign(new Error('dial threw'), { errno: -22 })
+    const asyncError = Object.assign(new Error('dial refused'), { code: 'ECONNREFUSED', errno: -111 })
+    const syncLog = `persona: dial ${node.path} failed: -22${dialHint}`
+    const asyncLog = `persona: dial ${node.path} failed: ECONNREFUSED, -111${dialHint}`
+    let elapsed = 0
+    let outcome = first
+    let attempts = 0
+    t.mock.method(performance, 'now', () => elapsed)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const rt = createRuntime(minimal(), {
+      runtime: 'toy', socketPath: node.path, retryMs: 1, refreshMs: 0, log: (m) => logs.push(m), onHello: hello.resolve,
+      connect(path) {
+        attempts++
+        assert.equal(path, node.path)
+        if (outcome === 'ready') return createConnection(path)
+        if (outcome === 'sync') throw syncError
+        const socket = new EventEmitter()
+        queueMicrotask(() => {
+          socket.emit('error', asyncError)
+          socket.emit('close')
+        })
+        return socket
+      },
+    })
+    t.after(() => rt.stop())
+
+    const firstLog = first === 'sync' ? syncLog : asyncLog
+    const secondLog = first === 'sync' ? asyncLog : syncLog
+    await rt.start()
+    assert.deepEqual(logs, [firstLog], 'first failure at 0s')
+
+    elapsed = 59_000
+    outcome = first === 'sync' ? 'async' : 'sync'
+    t.mock.timers.runAll()
+    await Promise.resolve()
+    assert.equal(attempts, 2)
+    assert.deepEqual(logs, [firstLog], 'different failure at 59s is still rate limited')
+
+    elapsed = 60_000
+    t.mock.timers.runAll()
+    await Promise.resolve()
+    assert.equal(attempts, 3)
+    assert.deepEqual(logs, [firstLog, secondLog], 'retry at 60s logs exactly once')
+
+    outcome = 'ready'
+    t.mock.timers.runAll()
+    await hello.promise
+    assert.equal(rt.connected, true)
+    assert.deepEqual(logs, [firstLog, secondLog, 'persona: connected to the node'])
+    rt.stop()
+    outcome = 'async'
+    await rt.start()
+    assert.deepEqual(logs, [firstLog, secondLog, 'persona: connected to the node', asyncLog],
+      'a successful hello makes a new failure immediately visible')
+  })
+}
+
+test('dial diagnostics use the configured pipe name and are independent for each runtime instance', async (t) => {
+  const pipe = String.raw`\\.\pipe\persona-test-runtime`
+  const logs = []
+  t.mock.method(performance, 'now', () => 0)
+  for (const instance of ['one', 'two']) {
+    const rt = createRuntime(minimal(), {
+      runtime: 'toy', instance, socketPath: pipe, refreshMs: 0, log: (m) => logs.push(m),
+      connect(path) {
+        assert.equal(path, pipe)
+        throw Object.assign(new Error('pipe not found'), { code: 'ENOENT' })
+      },
+    })
+    t.after(() => rt.stop())
+    await rt.start()
+    rt.stop()
+  }
+  assert.deepEqual(logs, Array(2).fill(`persona: dial ${pipe} failed: ENOENT${dialHint}`))
+})
 
 test('hello names the runtime and declares only the caps whose driver methods exist', async (t) => {
   const n = await startFakeNode(t)
@@ -540,6 +640,93 @@ test('content committed while a watch catches up is held, then sent once without
   assert.deepEqual(live.items.map((i) => i.id), ['d'])
 })
 
+test('a rewatch preserves a committed reply waiting in the append batch', async (t) => {
+  const n = await startFakeNode(t)
+  const id = 'active-segment'
+  const reply = { id: 'reply', seq: 2, role: 'assistant', kind: 'text', text: 'The report is ready.' }
+  let saved = [{ id: 'input', seq: 1 }]
+  const rt = createRuntime(minimal({
+    cursor: () => ({ to_seq: saved.at(-1).seq, history: 'segment-history' }),
+    items: () => ({ items: saved, to_seq: saved.at(-1).seq, history: 'segment-history' }),
+  }), { runtime: 'toy', socketPath: n.path })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await n.peer.call('session.watch', { session_id: id })
+
+  // The first chunk is eligible immediately, before the throttle window.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  rt.stream(id, 'The report')
+  t.mock.timers.tick(0)
+  await n.peer.call('session.items', { session_id: id })
+  assert.equal(n.last('session.delta')?.text, 'The report')
+
+  // Leave the timer paused so the next watch reaches the runtime before the batch flush.
+  const before = n.events.length
+  saved = [...saved, reply]
+  assert.equal(rt.append(id, { items: [reply], fromSeq: 1, toSeq: 2, history: 'segment-history' }), true)
+  await n.peer.call('session.watch', { session_id: id })
+  rt.streamEnd(id)
+  t.mock.timers.runAll()
+  await n.peer.call('session.items', { session_id: id })
+
+  const frames = n.events.slice(before).filter(({ params }) => params.session_id === id)
+  assert.deepEqual(frames.map(({ event, params }) => [event, params.items ?? params.text]), [
+    ['session.items', [reply]],
+    ['session.delta', ''],
+  ])
+})
+
+for (const since of [0, 1]) test(`a stream clear follows the committed text held during watch catch-up (${since})`, async (t) => {
+  const n = await startFakeNode(t)
+  const id = 'active-segment'
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let initial = true
+  const read = async () => {
+    entered.resolve()
+    return release.promise
+  }
+  const rt = createRuntime(minimal({
+    cursor: () => {
+      if (!initial) return read()
+      initial = false
+      return { to_seq: 1, history: 'segment-history' }
+    },
+    items: read,
+  }), { runtime: 'toy', socketPath: n.path })
+  t.after(() => {
+    release.resolve({ items: [], to_seq: 1, history: 'segment-history' })
+    rt.stop()
+  })
+  rt.start()
+  await n.ready
+  await n.peer.call('session.watch', { session_id: id })
+  rt.stream(id, 'Checking')
+  await until('first live text', () => n.last('session.delta')?.text === 'Checking')
+
+  const before = n.events.length
+  const watch = n.peer.call('session.watch', { session_id: id, since_seq: since })
+  await entered.promise
+  const items = [
+    { id: 'note', seq: 2, role: 'assistant', kind: 'text', text: 'Checking the report.' },
+    { id: 'tool', seq: 3, role: 'assistant', kind: 'tool_use', tool_name: 'Read' },
+  ]
+  rt.stream(id, items[0].text)
+  assert.equal(rt.append(id, { items, fromSeq: 1, toSeq: 3, history: 'segment-history' }), true)
+  rt.streamEnd(id)
+  // A cursor-only watch saw the new tip but sent no transcript items about it.
+  release.resolve({ items: [], from_seq: 1, to_seq: since === 0 ? 3 : 1, history: 'segment-history' })
+  await watch
+  await until('the stream ended', () => n.last('session.delta')?.text === '')
+  if (since > 0) await until('the held items were sent', () => n.last('session.items')?.to_seq === 3)
+  const frames = n.events.slice(before).filter(({ params }) => params.session_id === id)
+  assert.deepEqual(frames.map(({ event, params }) => [event, params.items ?? params.text]), [
+    ['session.items', items],
+    ['session.delta', ''],
+  ])
+})
+
 test('asking the phone marks the session as needing you, and a withdrawn ask takes the card off', async (t) => {
   const n = await startFakeNode(t)
   const rt = createRuntime(minimal({ hasLocalClient: () => false }), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
@@ -655,9 +842,33 @@ test("a card up longer than the resume wait still waits for the hub that went aw
   n.setHub(false)
   const lostAt = Date.now()
   drop()
-  assert.deepEqual(await again, { dismiss: true })
+  const ended = await again
+  assert.equal(ended.dismiss, true)
+  assert.equal(ended.unavailable, true, 'an exhausted hub resume is unavailable, not a person handing the card back')
+  assert.equal(ended.error_code, 'node_gone')
   const waited = Date.now() - lostAt
   assert.ok(waited >= 350 && waited < 1500, `dismissed ${waited} ms after the hub went`)
+})
+
+test('an update-only or unavailable node is reported as unavailable, while a real dismissal stays a plain dismiss', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await until('listed', () => n.last('runtime.sessions'))
+
+  for (const code of ['runtime_conflict', 'runtime_unavailable', 'hub_away', 'unavailable']) {
+    n.resolve = () => { throw new RpcError(`temporary ${code}`, code) }
+    const res = await rt.ask({ id: `toy-${code}`, kind: 'permission', session_id: 's1', tool_name: 'Bash' })
+    assert.equal(res.dismiss, true)
+    assert.equal(res.unavailable, true, `${code} must not look like an ordinary dismissal`)
+    assert.equal(res.error_code, code)
+  }
+  assert.equal(n.asked.length, 4, 'these errors settle at once instead of retrying a non-resumable rejection')
+
+  n.resolve = () => ({ dismiss: true }) // the person handed the card back, or it expired on the hub
+  assert.deepEqual(await rt.ask({ id: 'toy-dismiss', kind: 'permission', session_id: 's1', tool_name: 'Bash' }), { dismiss: true })
 })
 
 test('rewrites held while a watch catches up go out in order: to another history and back', async (t) => {
@@ -826,7 +1037,7 @@ test('without a hub on the node the phone is not asked first; it is again once t
   assert.equal(rt.phoneFirst('s1'), false)
 })
 
-test('while the socket file is there (a node restarting) it retries every second, not on the long back-off', async (t) => {
+test('while the socket file is there (a node restarting) it retries every second, not on the long back-off', { skip: process.platform === 'win32' }, async (t) => {
   const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const dir = mkdtempSync('/tmp/jrt-')
@@ -886,11 +1097,7 @@ test('fold range pages keep sequence groups intact and cover gaps up to the tran
 })
 
 test('a runtime that requires a node feature stays off an older node until a new one replaces the socket', async (t) => {
-  const { mkdtempSync, rmSync } = await import('node:fs')
-  const { join } = await import('node:path')
-  const dir = mkdtempSync('/tmp/jrt-')
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const path = join(dir, 'runtime.sock')
+  const { path, unlink } = tempEndpoint(t)
   const old = await startFakeNode(t, { path, features: [] })
   const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: path, retryMs: 20, pushDelayMs: 5, requires: ['prefer_running'] })
   t.after(() => rt.stop())
@@ -901,7 +1108,7 @@ test('a runtime that requires a node feature stays off an older node until a new
   assert.equal(old.all('runtime.sessions').length, 0, 'nothing listed to an older node')
   assert.equal(old.hellos, 1, 'not reconnecting to the older node meanwhile')
   old.close() // the node restarts as a newer one: a new socket file at the same path
-  rmSync(path, { force: true })
+  unlink()
   const fresh = await startFakeNode(t, { path })
   await fresh.ready
   await until('listed to the new node', () => fresh.last('runtime.sessions'), 10_000)
@@ -957,11 +1164,7 @@ test('an in-doubt send stays cached, while an explicit non-delivery may go again
 })
 
 test('an in-doubt send stays cached across a node-only restart', async (t) => {
-  const { mkdtempSync, rmSync } = await import('node:fs')
-  const { join } = await import('node:path')
-  const dir = mkdtempSync('/tmp/jrt-')
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const path = join(dir, 'runtime.sock')
+  const { path, unlink } = tempEndpoint(t)
   const first = await startFakeNode(t, { path })
   let calls = 0
   const rt = createRuntime({ ...minimal(), send: async () => {
@@ -978,7 +1181,7 @@ test('an in-doubt send stays cached across a node-only restart', async (t) => {
   first.peer.close(new Error('node restarts'))
   await until('node disconnected', () => !rt.connected)
   first.close()
-  rmSync(path, { force: true })
+  unlink()
   const second = await startFakeNode(t, { path })
   await second.ready
   await send(second)
@@ -1479,9 +1682,10 @@ test('send_and_interrupt_say_queued_and_settled_as_the_driver_does', async (t) =
   const n = await startFakeNode(t)
   let queue = false
   let settle = false
+  let cancelling = false
   const rt = createRuntime(minimal({
     send: async () => (queue ? { queued: true } : undefined),
-    interrupt: async () => (settle ? { settled: true } : undefined),
+    interrupt: async () => (settle ? { settled: true } : cancelling ? { settled: false, state: 'cancelling' } : undefined),
   }), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
   t.after(() => rt.stop())
   rt.start()
@@ -1490,6 +1694,9 @@ test('send_and_interrupt_say_queued_and_settled_as_the_driver_does', async (t) =
   queue = true
   assert.deepEqual(await n.peer.call('session.send', { session_id: 's1', text: 'b' }), { ok: true, queued: true })
   assert.deepEqual(await n.peer.call('session.interrupt', { session_id: 's1' }), { ok: true }, 'a stop not confirmed says nothing more')
+  cancelling = true
+  assert.deepEqual(await n.peer.call('session.interrupt', { session_id: 's1' }), { ok: true, state: 'cancelling' }, 'an acknowledged cancel reaches the node')
+  cancelling = false
   settle = true
   assert.deepEqual(await n.peer.call('session.interrupt', { session_id: 's1' }), { ok: true, settled: true })
 })
@@ -1542,6 +1749,40 @@ test('supervision_policy and assistant_environment are explicit assistant-only c
   assert.equal(noSend.hello.caps.assistant, false)
   assert.equal(noSend.hello.caps.supervision_policy, undefined, 'never advertised when start/send are incomplete')
   assert.equal(noSend.hello.caps.assistant_environment, undefined)
+})
+
+test('session.send passes on context_reset and queued, and nothing else the driver returns', async (t) => {
+  const node = await startFakeNode(t)
+  const answers = [{ context_reset: true }, { queued: true, context_reset: true }, { context_reset: 'yes', secret: 1 }, undefined]
+  const rt = createRuntime(minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => answers.shift() }),
+    { runtime: 'reset-like', socketPath: node.path, retryMs: 20, assistant: true })
+  t.after(() => rt.stop())
+  rt.start()
+  await node.ready
+  const send = () => node.peer.call('session.send', { session_id: 's1', text: 'x' })
+  assert.deepEqual(await send(), { ok: true, context_reset: true })
+  assert.deepEqual(await send(), { ok: true, queued: true, context_reset: true })
+  assert.deepEqual(await send(), { ok: true })
+  assert.deepEqual(await send(), { ok: true })
+})
+
+test('supervision_policy_rotates is advertised only beside supervision_policy', async (t) => {
+  const send = async () => {}
+  const start = async () => ({ session: { session_id: 's1', status: 'idle' } })
+  const hello = async (options) => {
+    const node = await startFakeNode(t)
+    const rt = createRuntime(minimal({ start, send }), { runtime: 'rotating', socketPath: node.path, retryMs: 20, ...options })
+    t.after(() => rt.stop())
+    rt.start()
+    await node.ready
+    return node.hello.caps
+  }
+  const rotating = await hello({ assistant: true, supervisionPolicy: true, supervisionPolicyRotates: true })
+  assert.equal(rotating.supervision_policy, true)
+  assert.equal(rotating.supervision_policy_rotates, true)
+  assert.equal((await hello({ assistant: true, supervisionPolicy: true })).supervision_policy_rotates, undefined, 'absent unless opted in')
+  assert.equal((await hello({ assistant: true, supervisionPolicyRotates: true })).supervision_policy_rotates, undefined, 'never without a policy channel')
+  assert.equal((await hello({ assistant: false, supervisionPolicy: true, supervisionPolicyRotates: true })).supervision_policy_rotates, undefined)
 })
 
 test('remote_agent is an explicit assistant-only capability that excludes a local environment and listening', async (t) => {

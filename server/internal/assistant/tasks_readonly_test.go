@@ -40,7 +40,7 @@ func TestReadonlyTaskPlanLaunchPermissions(t *testing.T) {
 				}
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				if len(f.starts) != 1 || f.starts[0]["permission_mode"] != "bypassPermissions" {
+				if len(f.starts) != 1 || f.starts[0]["permission_mode"] != "bypassPermissions" || f.starts[0]["enforce_readonly"] != true {
 					t.Fatalf("read-only launch = %v", f.starts)
 				}
 				prompt, _ := f.starts[0]["prompt"].(string)
@@ -291,6 +291,7 @@ func TestReadonlyTaskExitPlanModeDoesNotAskUser(t *testing.T) {
 		t.Run(fmt.Sprintf("reuse=%v", reuse), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, f := readonlyTaskService(t)
+				f.hello.Locale = "en"
 				task := readonlyTestTask("")
 				if reuse {
 					todo, err := s.createTodo(context.Background(), "Inspect", "", "readonly-chat", "")
@@ -482,6 +483,7 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 				}
 				s, f := newTaskServiceOn(t, store)
 				f.ownModels = true
+				f.hello.Locale = "en"
 				setSettings(t, s, func(v *Settings) { v.Main = "reuse-chat" })
 				e := &todoEnv{t: t, s: s, f: f}
 				todo, err := s.createTodo(ctx, "Inspect and then fix", "", "reuse-chat", "")
@@ -536,9 +538,8 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 					t.Fatalf("historical plan was lost: %v", err)
 				}
 				if backend == "restart" {
-					s, _ = newTaskServiceOn(t, store)
-					// newTaskServiceOn installs fresh fixture settings; restore the
-					// reviewer that was configured before this simulated restart.
+					s, f = newTaskServiceOn(t, store)
+					f.hello.Locale = "en"
 					setSettings(t, s, func(v *Settings) { v.Main = "reuse-chat" })
 				}
 				callCtx, cancel := context.WithCancel(ctx)
@@ -580,7 +581,6 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 				if string(got) != string(want) {
 					t.Fatalf("writable user approval was lost: %+v", r)
 				}
-				// A subsequent read-only takeover keeps its own completion behavior without a card.
 				e.s = s
 				e.must("DELETE", "/api/v1/todos/"+todo.ID+"/agents/"+agent.MachineID+"/"+agent.SessionID, "")
 				task.Readonly = true
@@ -599,9 +599,8 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 					return false
 				})
 				if backend == "restart" {
-					s, _ = newTaskServiceOn(t, store)
-					// newTaskServiceOn installs fresh fixture settings; restore the
-					// reviewer that was configured before this simulated restart.
+					s, f = newTaskServiceOn(t, store)
+					f.hello.Locale = "en"
 					setSettings(t, s, func(v *Settings) { v.Main = "reuse-chat" })
 				}
 				denyCtx, stop := context.WithTimeout(ctx, time.Second)
@@ -624,10 +623,10 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 	}
 }
 
-// A read-only task for pi, cursor or agy is refused when it is planned, naming the launchers on that computer that take
+// A read-only task for pi or agy is refused when it is planned, naming the launchers on that computer that take
 // a read-only task: nothing is saved or started, and no other launcher is put in its place (#8316).
 func TestReadonlyTaskPlanRefusesLaunchersWithoutReadonly(t *testing.T) {
-	for _, launcher := range []string{"pi", "cursor", "agy"} {
+	for _, launcher := range []string{"pi", "agy"} {
 		t.Run(launcher, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, f := readonlyTaskService(t)
@@ -642,11 +641,11 @@ func TestReadonlyTaskPlanRefusesLaunchersWithoutReadonly(t *testing.T) {
 					t.Fatalf("read-only %s plan: error = %v, want readonly_unsupported", launcher, err)
 				}
 				if !strings.HasPrefix(err.Error(), "task 1: "+launcher+" on box ") || !strings.Contains(err.Error(), "readonly false") ||
-					!strings.HasSuffix(err.Error(), "launchers: claude, codex") {
+					!strings.HasSuffix(err.Error(), "launchers: claude, codex, cursor") {
 					t.Fatalf("refusal does not name the launcher, the way out and the read-only launchers: %v", err)
 				}
 				var data map[string]string
-				if json.Unmarshal(re.Data, &data) != nil || data["launcher"] != launcher || data["launchers"] != "claude, codex" ||
+				if json.Unmarshal(re.Data, &data) != nil || data["launcher"] != launcher || data["launchers"] != "claude, codex, cursor" ||
 					data["delivered"] != "none" {
 					t.Fatalf("refusal data = %s", re.Data)
 				}
@@ -664,10 +663,10 @@ func TestReadonlyTaskPlanRefusesLaunchersWithoutReadonly(t *testing.T) {
 	}
 }
 
-// Claude Code's and Codex's launchers still take a read-only task beside those three: Claude with Allow all and the
-// constraint in its first message, Codex in its plan sandbox.
+// Claude Code's, Codex's and Cursor's launchers take a read-only task: Claude with Allow all and the
+// constraint in its first message, Codex and Cursor in their plan mode.
 func TestReadonlyTaskPlanStartsClaudeAndCodex(t *testing.T) {
-	for _, tc := range []struct{ launcher, mode string }{{"claude", "bypassPermissions"}, {"codex", "plan"}} {
+	for _, tc := range []struct{ launcher, mode string }{{"claude", "bypassPermissions"}, {"codex", "plan"}, {"cursor", "plan"}} {
 		t.Run(tc.launcher, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, f := readonlyTaskService(t)
@@ -743,7 +742,7 @@ func TestReadonlyTaskStartRefusesLaunchersWithoutReadonly(t *testing.T) {
 		}
 		synctest.Wait()
 		saved, err := s.loadPlan(ctx, p.ID)
-		if err != nil || saved.Tasks[0].ErrorCode != "readonly_unsupported" || !strings.HasSuffix(saved.Tasks[0].Error, "launchers: claude, codex") {
+		if err != nil || saved.Tasks[0].ErrorCode != "readonly_unsupported" || !strings.HasSuffix(saved.Tasks[0].Error, "launchers: claude, codex, cursor") {
 			t.Fatalf("read-only pi start = %+v, error = %v", saved, err)
 		}
 		if todo := onlyTodo(s); todo.DoneAt == nil || todo.StartError != i18n.T(i18n.En, "rpc-errors.readonly_unsupported") {
@@ -866,7 +865,6 @@ func TestReadonlyAgyTaskStartsOnCompanion(t *testing.T) {
 				if strings.Count(prompt, prompts.RenderReadonlyTaskConstraint("")) != 1 {
 					t.Fatalf("read-only agy prompt missing single read-only constraint: %q", prompt)
 				}
-				// A companion that went away fails the task (no pane in its place); otherwise it runs.
 				if todo := onlyTodo(s); tc.away != (todo.StartError != "" && todo.DoneAt != nil) {
 					t.Fatalf("to-do = %+v (companion away: %v)", todo, tc.away)
 				}
@@ -988,6 +986,44 @@ func TestReadonlyAgyKeepsCodexSandboxAndWritableRegression(t *testing.T) {
 					t.Fatalf("retried task = %+v, want launcher=agy permission=bypassPermissions", task)
 				}
 			})
+		}
+	})
+}
+
+// A read-only task_plan naming runtime="cursor" (without channel or launcher) while the default model config
+// points to claude/native:claude must resolve to cursor/native:cursor and start in plan mode — never fail with
+// a misleading channel_unavailable error.
+func TestReadonlyTaskPlanCursorByRuntimeWithDefaultClaudeChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, f := readonlyTaskService(t)
+		f.hello.Locale = string(i18n.En)
+		f.launcherList = readonlyEngineLaunchers()
+		ctx := context.Background()
+		raw, err := json.Marshal(map[string]any{
+			"tasks": []map[string]any{{
+				"title":    "Inspect repository",
+				"prompt":   "Read the package layout and summarize it.",
+				"machine":  "box",
+				"cwd":      "/code/app",
+				"runtime":  "cursor",
+				"readonly": true,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.toolTaskPlan(ctx, "readonly-cursor-chat", raw); err != nil {
+			t.Fatalf("toolTaskPlan(runtime=cursor, readonly=true) failed: %v", err)
+		}
+		synctest.Wait()
+		p := readonlyFeedPlan(t, s, "readonly-cursor-chat")
+		if got := p.Tasks[0]; p.State != planStarted || got.Runtime != "cursor" || got.Permission != "plan" || got.Error != "" {
+			t.Fatalf("read-only cursor plan = %+v, want state=started runtime=cursor permission=plan", p)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.starts) != 1 || f.starts[0]["launcher"] != "cursor" || f.starts[0]["permission_mode"] != "plan" {
+			t.Fatalf("read-only cursor start = %v, want launcher=cursor permission_mode=plan", f.starts)
 		}
 	})
 }

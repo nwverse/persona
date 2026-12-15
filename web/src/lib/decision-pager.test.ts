@@ -123,6 +123,17 @@ describe("assistant decisions", () => {
     expect(decisionSource(question("missing", { tool_use_id: "missing" }), items, true)).toBeUndefined();
   });
 
+  it("finds the message before a wrapped Persona question without a call ID", () => {
+    const questions = [{ question: "Send the brief?", multi_select: false, options: [] }];
+    const items: Item[] = [
+      { id: "request", role: "user", kind: "text", seq: 1 },
+      { id: "reply", role: "assistant", kind: "text", text: "The brief is ready.", seq: 2 },
+      { id: "ask", role: "assistant", kind: "tool_use", tool_name: "persona_call", tool_input: { name: "ask_user", arguments: { questions } }, seq: 3 },
+    ];
+    expect(decisionSource(question("card", { questions }), items, false)).toBe("reply");
+    expect(decisionSource(question("terminal", { kind: "screen" }), items, true)).toBe("reply");
+  });
+
   it("finds the assistant message for a prose-reply fallback card", () => {
     const items: Item[] = [
       { id: "u1", role: "user", kind: "text", text: "Any blockers?", seq: 1 },
@@ -135,5 +146,16 @@ describe("assistant decisions", () => {
     });
     expect(decisionSource(fallback, items, false)).toBe("a2");
     expect(decisionSource(fallback, items, true)).toBe("a2");
+    expect(decisionSource(fallback, items.slice(0, 2), false)).toBeUndefined();
+    expect(decisionSource(fallback, items.slice(0, 2), true)).toBeUndefined();
+    expect(decisionSource(fallback, [...items.slice(0, 2), { ...items[2]!, withdrawn: true }], true)).toBeUndefined();
+  });
+
+  it("does not send an unanchored task permission to the task's last question", () => {
+    const items: Item[] = [
+      { id: "reply", role: "assistant", kind: "text", text: "The report is ready.", seq: 1 },
+      { id: "ask", role: "assistant", kind: "tool_use", tool_name: "ask_user", seq: 2 },
+    ];
+    expect(decisionSource(question("permission", { kind: "permission" }), items, true)).toBeUndefined();
   });
 });

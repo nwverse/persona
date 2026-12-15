@@ -9,15 +9,16 @@
 // engine needs a new conversation, and an agent that can't change its model while it runs (a Codex thread) keeps its
 // effort and speed only. Loaded with the panel, not with the composer.
 import { t } from "../i18n";
-import { activityOf, sessionCan } from "./format";
+import { activityOf, isStoppedAgent, sessionCan } from "./format";
 import { agentId, agentName, providerAgent } from "./agent-kind";
 import { ALL_EFFORTS, defaultModel, effortVariantBase, launcherAgent, modelName, typedModelOffered, type AgentModel, type LauncherModels } from "./launcher-models";
 import { launcherBlock } from "./launcher-health";
 import { validModelId } from "./model-id";
 import { modelRowDescription } from "./model-copy";
 import { cleanSetup, followDefaultRow, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
-import { canSwitchModel, isCurrentModel, modelBusy, sessionLauncher } from "./model-switch";
+import { canSwitchModel, isCurrentModel, modelBusy, sessionLauncher, stoppedClaudeModes } from "./model-switch";
 import { launcherTitle } from "./provider-names";
+import { modelQuotaReason } from "./quota";
 import { currentModelRow, defaultRunsName, engineSwitchable, modelLabel, pendingEngine, sessionDisplayModel, sessionEngine, sessionSwitches, type ModelList } from "./session-models";
 import { speedId, speedOptions, speedTier } from "./session-speed";
 import type { Launcher, Session } from "./types";
@@ -29,7 +30,7 @@ function rowEfforts(engine: string, m: AgentModel, listed: boolean, current: boo
   if (engine === "agy") return [];
   if (current && !sessionSwitches(s).effort) return [];
   if (current && s.efforts?.length) return s.efforts;
-  if (listed && !m.custom) return m.efforts ?? [];
+  if (listed && !m.custom) return m.effort_options !== undefined ? m.effort_options.map((o) => o.id) : (m.efforts ?? []);
   return engine === "claude" ? ALL_EFFORTS : [];
 }
 
@@ -49,6 +50,10 @@ function panelModel(m: AgentModel, engine: string, current: boolean, s: Session,
     if (speeds.length) out.speeds = engine === "claude" ? speeds.map((choice) => choice.id === "fast" ? { ...choice, description: t("ui-modelpanel.claude_fast") } : choice) : speeds;
   }
   if (current && s.context_window) out.context = s.context_window;
+  else if (m.context_window) out.context = m.context_window;
+  if (current && engine === "claude" && stoppedClaudeModes(s) && sessionSwitches(s).effort) {
+    out.effortNote = t("chat-sessiondialogs.next_start_detail");
+  }
   if (current && engine === "codex") {
     if (sessionSwitches(s).effort) out.effortNote = t("chat-modelpanel.effort_next_turn");
     else if (s.state === "offline" || s.status === "offline") out.effortUnavailable = t("chat-modelpanel.effort_offline");
@@ -82,7 +87,8 @@ export interface PanelOptions {
 /** Whether `s` may move to another launcher of its engine: on a hub that does it, a Claude Code Agent whose model the
  *  app switches in a terminal (a runtime's session, Paseo's too, switches only its model; the node refuses the rest,
  *  `switch_unsupported`, #8142). */
-export const switchesLauncher = (s: Session, o: PanelOptions): boolean => Boolean(o.switching) && !s.source_kind && sessionEngine(s) === "claude" && canSwitchModel(s);
+export const switchesLauncher = (s: Session, o: PanelOptions): boolean =>
+  Boolean(o.switching) && !s.source_kind && sessionEngine(s) === "claude" && activityOf(s) !== "offline" && !isStoppedAgent(s) && canSwitchModel(s);
 
 const SWITCH_ENGINES = new Set(["claude", "codex", "agy"]);
 
@@ -130,7 +136,11 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
       // as the old popover's tabs did with no list
       if (mine && shownModel) p.models = [panelModel({ id: shownModel, name: modelLabel(shownModel) }, kind, true, s, false)];
     } else {
-      let models = (e.list?.models ?? []).map((m) => followDefaultRow(panelModel(m, kind, mine && m === row, s), runs, { own: m.default }));
+      let models = (e.list?.models ?? []).map((m) => {
+        const entry = followDefaultRow(panelModel(m, kind, mine && m === row, s), runs, { own: m.default });
+        const unavailable = modelQuotaReason(e.list, m.id);
+        return unavailable ? { ...entry, unavailable } : entry;
+      });
       // a launcher that fixes its own --model takes no model with a switch: its default entry, only
       if (other && e.list?.locked) models = models.filter((m) => m.id === defaultModel(e.list?.models ?? [])?.id);
       // the model it runs, when the list doesn't name it (a list that couldn't be read, an older hub, a model it lacks)
@@ -161,6 +171,8 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
     state.pending = cleanSetup({ provider: ps.launcher, model: ps.model || defaultModel(listOf(ps.launcher).list?.models ?? [])?.id || "", effort: ps.effort });
     // to the other engine: Cindy's warning, only while such a switch waits (model-selector-unified.md 1.6)
     state.note = pendingEngine(s) ? t("chat-modelpanel.engine_note") : t("chat-modelpanel.pending_note", { provider: ps.launcher });
+  } else if (stoppedClaudeModes(s)) {
+    state.note = t("chat-sessiondialogs.next_start_detail");
   }
   const busy = modelSwitch ? modelBusy(s) : "";
   if (busy) state.busy = busy;

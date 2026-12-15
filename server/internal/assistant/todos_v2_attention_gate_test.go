@@ -24,7 +24,7 @@ func TestTodosV2SettingsBroadcastOnlyAfterEffectiveChanges(t *testing.T) {
 	st := &memStore{}
 	const manager = "m-0c0c0c"
 	s := New(Options{ID: manager, Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.tpush.after = func(time.Duration, func()) {} // observe the settings event separately from the settled to-do event
+	s.tpush.SetAfter(func(time.Duration, func()) {}) // observe the settings event separately from the settled to-do event
 	for _, tc := range []struct {
 		body  string
 		code  int
@@ -132,7 +132,7 @@ func TestTodosV2AttentionPrefsValidationAndPersistence(t *testing.T) {
 
 	// 4. persona_settings exposure (get + set + validation + todosChanged).
 	byKey := map[string]ownSetting{}
-	for _, st := range s.ownSettings() {
+	for _, st := range s.ownSettings(t.Context()) {
 		byKey[st.Key] = st
 	}
 	for _, key := range []string{todosV2QuietHoursSettingKey, todosV2DigestWindowMinutesSettingKey} {
@@ -205,7 +205,6 @@ func TestTodosV2AttentionPushGateQuietHoursAndImmunity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Configure quiet hours 22:00-08:00 in Asia/Shanghai, with todos_v2 initially OFF.
 	off := false
 	win30 := 30
 	if _, err := s.updateSettings(ctx, func(v *Settings) error {

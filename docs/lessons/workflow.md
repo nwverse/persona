@@ -2,6 +2,10 @@
 
 Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.md`; index in `docs/lessons/README.md`). Put new lessons in the matching section; if none fits, start a new one.
 
+- A host-wide union of placement IDs missed a phone-only binding moving to tablet and could not detect a changed
+  menu default (#28869). Compare each device scope after overlaying binding and visibility independently. Check
+  the same projection against the current target branch even when clients and the recommendation change together.
+
 - Permission-mode audits must observe each actual writer (#10308): assistant calls can bypass the hub, and plan
   hooks return `setMode` directly with a recorded `plan_then` fallback. Preserve authenticated actor metadata outside
   client bodies, and distinguish a returned hook decision from runtime confirmation.
@@ -57,6 +61,9 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   and reported "chat not loaded"): before starting a mock, check with `lsof -nP -iTCP:<port> -sTCP:LISTEN`; on failure read the mock's log, not just the test error.
   Stop your own mock by port (`kill $(lsof -t -iTCP:<port> -sTCP:LISTEN)`), not `pkill -f mock_hub.py`: it also kills mocks other lanes are using (hit on 2026-10-31).
   A remote `pkill -f <path>` over ssh also matches the `bash -c '…'` ssh itself started (its command line contains the same path), killing this ssh along with the commands after it: stop by the recorded pid / process group.
+- Transcript redaction needs consistent IDs across records, but only the replacements in the current text need
+  protection from word substitution. Building a pattern from the entire session for each field made the time to
+  redact plain messages grow quadratically. Test repeated references with a mapping that refuses a full scan (#30792).
 - Scripts must run on macOS's bundled Python 3.9 (#579: an `X | None` annotation blocked a TestFlight release). `scripts/test/test_script_layout.py` parses them as 3.9 and requires `from __future__ import annotations` for `X | Y` annotations; it cannot see `|` outside annotations (`isinstance(x, int | str)`, `A = int | None`): use a tuple / `Optional`. On 3.9 `datetime.fromisoformat` takes only 3 or 6 fractional digits; pad Go's RFC 3339 times to 6 (`ts` in `redact_transcript.py`).
 - Worktrees for deploying the site / releasing must be created on a freshly fetched `origin/main` (2026-11-04): `git worktree add --detach … origin/main` uses the locally recorded `origin/main`,
   which can be behind after a few minutes without a fetch. That time the `SITE_ONLY=1 publish.sh` worktree was 7 minutes older than #1164 (Hong Kong entry, relay trusting the IP forwarded by the entry); `wrangler deploy` replaced the live
@@ -246,6 +253,11 @@ tag's ref, which PRs cannot read. Without a recent `workflow_dispatch` run on
 `main`, PR builds are cold; dispatch one on `main` after a large dependency or
 Dockerfile change if PR build time matters. Re-runs of the same PR also no
 longer reuse that PR's previous build.
+
+When `server/go.mod` replaces a dependency with a local module, copy that module's `go.mod` into the image
+before `go mod download` (#31852). Go reads it even when the module uses only the standard library.
+Copying `server/extensions/` covers new local replacements without maintaining a second list in the Dockerfile.
+Changes to that directory invalidate the download layer, while edits under `server/internal/` still reuse it.
 
 Capture short `docker compose exec` output before checking it with `grep -q`.
 An early-closing grep can make Docker's output forwarding fail with exit 255
@@ -484,3 +496,21 @@ these checks is run by `scripts/hooks/merge-pr.sh`, so the merge saw nothing:
   lines into the minutes input, and `internal/assistant` `TestHubTranscriptionEndToEnd` still asserted that the
   sentence stayed out. `git grep` the behaviour's texts and helpers outside the changed package, and update an
   expectation the change makes out of date in the same PR, saying why.
+
+## A baseline lowered on an older `main` turns `main` red once it merges (2026-12-10, #28023)
+
+A branch whose last commit lowered `server/internal/archguard/testdata/assistant_root.txt` to its own counts was
+checked against a `main` that had grown the root package since, without touching that file. The merge held `main`'s
+larger count to the branch's lower baseline, 20 test lines over, and `merge_assistant_root.py` passed it: no count was
+above the merge base's, so it took the failure for `main`'s own, though `main` passed by itself. It now has the base's
+ratchet count the base alone and refuses a failure the base does not have. Lower a baseline as the last commit, on the
+current `main`; when `main` moves before the merge, drop the lowering commit, rebase and run
+`python3 scripts/ci/lower_baselines.py --only assistant-root` again.
+
+## Check changes to controls across Core UI (#28869)
+
+A new Web component could once exempt its own controls with a comment (#31234). The same check mistook
+a conditional link to a related task for a permanent toolbar action (#31265). Compare the actual actions
+and visibility in both Git trees, including controls outside declared slots. Before removing an obsolete
+inventory, run the [trusted base checker](../architecture/core-ui-governance.md#incremental-enforcement)
+against the proposed deletion. The PR workflow uses the base revision of that checker.

@@ -7,12 +7,15 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/shellread"
 )
 
 // ClassifyParkWatchCommand recognizes a deliberately small shell grammar, not a
 // sandbox. Execution still needs the watch runner's timeout and permissions.
 func ClassifyParkWatchCommand(command string) (risk string, reason string) {
-	stages, problem := ParkWatchWords(command)
+	base := parkWatchWithoutSinkRedirects(command)
+	stages, problem := ParkWatchWords(base)
 	// Scan even rejected input for explicit destructive operations and secrets.
 	for _, word := range strings.FieldsFunc(strings.ToLower(command), func(r rune) bool { return strings.ContainsRune(" \t\r\n'\";|&()<>", r) }) {
 		if parkWatchSecret(word) {
@@ -23,8 +26,8 @@ func ClassifyParkWatchCommand(command string) (risk string, reason string) {
 			return "forbidden", "destructive or privileged command"
 		}
 	}
-	if strings.ContainsAny(command, "><") {
-		return "forbidden", "shell redirection is forbidden"
+	if strings.ContainsAny(base, "><") || strings.TrimRight(command, " \t") != base && problem != "" {
+		return "forbidden", "shell redirection is forbidden except trailing 2>/dev/null, 2>&1 or >/dev/null"
 	}
 	for i, words := range stages {
 		for _, word := range words {
@@ -46,6 +49,15 @@ func ClassifyParkWatchCommand(command string) (risk string, reason string) {
 	if problem != "" {
 		return "high", problem
 	}
+	if len(stages) > 2 {
+		return "forbidden", "too many pipeline stages"
+	}
+	if len(stages) == 2 && shellread.StreamFilter(stages[1]) && shellread.Static(base) {
+		w := stages[0]
+		if parkWatchRead(w) || watchStatusQuery(w) {
+			return "low", "read-only probe with a stream filter"
+		}
+	}
 	if len(stages) != 1 {
 		return "high", "pipelines require owner approval"
 	}
@@ -53,6 +65,24 @@ func ClassifyParkWatchCommand(command string) (risk string, reason string) {
 		return "high", "command is not an approved read-only form"
 	}
 	return "low", "explicit read-only command"
+}
+
+// Only standalone trailing sink redirects are allowed. The remaining command must still pass the shell grammar.
+// The original command is retained for approval and execution.
+func parkWatchWithoutSinkRedirects(command string) string {
+	base := strings.TrimRight(command, " \t")
+	for {
+		end := strings.LastIndexAny(base, " \t")
+		if end < 0 {
+			return base
+		}
+		switch base[end+1:] {
+		case "2>/dev/null", "2>&1", ">/dev/null":
+			base = strings.TrimRight(base[:end], " \t")
+		default:
+			return base
+		}
+	}
 }
 
 // ParkWatchWords splits a simple single-line command without shell expansion or control syntax.
@@ -138,6 +168,12 @@ func parkWatchSecret(word string) bool {
 		word = strings.ToLower(decoded)
 	}
 	word = path.Clean(word)
+	for _, part := range strings.Split(word, "/") {
+		switch part {
+		case ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".git-credentials":
+			return true
+		}
+	}
 	if word == ".persona/hub.json" || word == ".lark-cli" || strings.HasPrefix(word, ".lark-cli/") || strings.Contains(word, "/.persona/hub.json") || strings.Contains(word, "/.lark-cli") || strings.Contains(word, "/proc/") && strings.HasSuffix(word, "/environ") {
 		return true
 	}

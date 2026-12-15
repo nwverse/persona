@@ -36,11 +36,10 @@ type Facts struct {
 
 // AddRuntime adds one runtime capability declaration with default host/policy context.
 func (f *Facts) AddRuntime(cap proto.RuntimeCapability) {
-	f.AddRuntimeFor(cap, "", false)
+	f.addRuntimeFor(cap, assistantwire.LaunchFactsSnapshot{})
 }
 
-// AddRuntimeFor adds one runtime capability declaration using the effective target host and caller effort-refusal policy.
-func (f *Facts) AddRuntimeFor(cap proto.RuntimeCapability, effectiveHost string, deferNoModeExplicitEffort bool) {
+func (f *Facts) addRuntimeFor(cap proto.RuntimeCapability, snap assistantwire.LaunchFactsSnapshot) {
 	rt, rf := outcome.Unpack(launch.ParseRuntimeName(cap.Runtime))
 	if rf != nil {
 		return
@@ -74,8 +73,11 @@ func (f *Facts) AddRuntimeFor(cap proto.RuntimeCapability, effectiveHost string,
 	case "codex":
 		fast = launch.FastSpeedUltrafast()
 	}
+	// Claude Code, Codex, and Cursor have hook/sandbox or native plan-mode enforcement for dispatch readonly starts;
+	// prompt-only work agents (agy, pi, etc.) do not. Other runtimes keep their existing declaration here and may still
+	// be refused by the node's own start-time readonly argument checks.
 	ro := launch.ReadonlyEnforced()
-	if rt.Wire() == "agy" || proto.IsWorkAgentType(rt.Wire()) {
+	if rt.Wire() == "agy" || (proto.IsWorkAgentType(rt.Wire()) && rt.Wire() != "cursor") {
 		ro = launch.ReadonlyPromptOnly()
 	}
 	effortVia := toEffortWire(cap.EffortVia)
@@ -87,12 +89,14 @@ func (f *Facts) AddRuntimeFor(cap proto.RuntimeCapability, effectiveHost string,
 		}
 		effortPolicy = launch.EffortPolicyDrop()
 	case proto.IsNoModeAgentType(rt.Wire()) && effortVia == launch.EffortWireNone():
-		nonNativeHost := effectiveHost != "" && effectiveHost != proto.EngineHerdr && effectiveHost != proto.EngineOrca
+		nonNativeHost := snap.EffectiveHost != "" && snap.EffectiveHost != proto.EngineHerdr && snap.EffectiveHost != proto.EngineOrca
 		if nonNativeHost {
 			effortVia = launch.EffortWireCLIFlag()
-		} else if deferNoModeExplicitEffort {
+		} else if snap.DeferNoModeExplicitEffort {
 			effortPolicy = launch.EffortPolicyPassthroughExplicit()
 		}
+	case snap.RequireCompatibleEffort:
+		effortPolicy = launch.EffortPolicyRequireSupported()
 	}
 	decl, df := outcome.Unpack(
 		launch.NewRuntimeDeclBuilder(rt).
@@ -496,6 +500,24 @@ func toModelOffers(models []proto.ChannelModel, aliases map[string]string) []lau
 		}
 		if m.EffortWire != nil {
 			ew = toEffortWire(m.EffortWire.Via)
+			if len(m.EffortWire.Map) > 0 {
+				keys := make([]string, 0, len(m.EffortWire.Map))
+				for k := range m.EffortWire.Map {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				var mappings []launch.EffortModelMapping
+				for _, k := range keys {
+					eff, ef := outcome.Unpack(launch.ParseEffort(k))
+					mid, mf := outcome.Unpack(launch.ParseModelID(m.EffortWire.Map[k]))
+					if ef == nil && mf == nil {
+						mappings = append(mappings, launch.NewEffortModelMapping(eff, mid))
+					}
+				}
+				if len(mappings) > 0 {
+					b = b.WithEffortModels(launch.NewEffortModelList(mappings))
+				}
+			}
 		}
 		b = b.WithWire(tier, wireModel, ew)
 		offer, of := outcome.Unpack(b.Build())
@@ -518,6 +540,10 @@ func toChannelKind(k proto.ChannelKind) launch.ChannelKind {
 }
 
 func toModelPolicy(p *proto.ModelPolicy, models []proto.ChannelModel) launch.ModelPolicy {
+	// Discovery fills the model list; it does not replace an explicit passthrough mode, whose list is only a recommendation.
+	if p != nil && p.Mode == proto.ModelPolicyPassthrough {
+		return launch.ModelPolicyPassthrough()
+	}
 	if p != nil && p.Discover != nil {
 		return launch.ModelPolicyDiscover()
 	}
@@ -827,15 +853,23 @@ func readEffortList(list launch.EffortList) []string {
 
 type effortWord struct{ s string }
 
-func (w *effortWord) VisitEffortAuto()    { w.s = "auto" }
-func (w *effortWord) VisitEffortNone()    { w.s = "none" }
+func (w *effortWord) VisitEffortAuto() { w.s = "auto" }
+
+func (w *effortWord) VisitEffortNone() { w.s = "none" }
+
 func (w *effortWord) VisitEffortMinimal() { w.s = "minimal" }
-func (w *effortWord) VisitEffortLow()     { w.s = "low" }
-func (w *effortWord) VisitEffortMedium()  { w.s = "medium" }
-func (w *effortWord) VisitEffortHigh()    { w.s = "high" }
-func (w *effortWord) VisitEffortXHigh()   { w.s = "xhigh" }
-func (w *effortWord) VisitEffortMax()     { w.s = "max" }
-func (w *effortWord) VisitEffortUltra()   { w.s = "ultra" }
+
+func (w *effortWord) VisitEffortLow() { w.s = "low" }
+
+func (w *effortWord) VisitEffortMedium() { w.s = "medium" }
+
+func (w *effortWord) VisitEffortHigh() { w.s = "high" }
+
+func (w *effortWord) VisitEffortXHigh() { w.s = "xhigh" }
+
+func (w *effortWord) VisitEffortMax() { w.s = "max" }
+
+func (w *effortWord) VisitEffortUltra() { w.s = "ultra" }
 
 func readEffort(e launch.Effort) string {
 	var w effortWord
@@ -845,8 +879,10 @@ func readEffort(e launch.Effort) string {
 
 type edgeTierWord struct{ t proto.EdgeTier }
 
-func (w *edgeTierWord) VisitEdgeNative()              { w.t = proto.EdgeNative }
-func (w *edgeTierWord) VisitEdgeBridgedStable()       { w.t = proto.EdgeBridgedStable }
+func (w *edgeTierWord) VisitEdgeNative() { w.t = proto.EdgeNative }
+
+func (w *edgeTierWord) VisitEdgeBridgedStable() { w.t = proto.EdgeBridgedStable }
+
 func (w *edgeTierWord) VisitEdgeBridgedExperimental() { w.t = proto.EdgeBridgedExperimental }
 
 func readEdgeTier(t launch.EdgeTier) proto.EdgeTier {
@@ -857,8 +893,10 @@ func readEdgeTier(t launch.EdgeTier) proto.EdgeTier {
 
 type channelKindWord struct{ k proto.ChannelKind }
 
-func (w *channelKindWord) VisitChannelNative()        { w.k = proto.ChannelNative }
-func (w *channelKindWord) VisitChannelManaged()       { w.k = proto.ChannelManaged }
+func (w *channelKindWord) VisitChannelNative() { w.k = proto.ChannelNative }
+
+func (w *channelKindWord) VisitChannelManaged() { w.k = proto.ChannelManaged }
+
 func (w *channelKindWord) VisitChannelExternalShell() { w.k = proto.ChannelExternalShell }
 
 func readChannelKind(k launch.ChannelKind) proto.ChannelKind {
@@ -869,9 +907,11 @@ func readChannelKind(k launch.ChannelKind) proto.ChannelKind {
 
 type modelPolicyWord struct{ p proto.ModelPolicyMode }
 
-func (w *modelPolicyWord) VisitModelPolicyFixed()       { w.p = proto.ModelPolicyFixed }
+func (w *modelPolicyWord) VisitModelPolicyFixed() { w.p = proto.ModelPolicyFixed }
+
 func (w *modelPolicyWord) VisitModelPolicyPassthrough() { w.p = proto.ModelPolicyPassthrough }
-func (w *modelPolicyWord) VisitModelPolicyDiscover()    { w.p = proto.ModelPolicyFixed }
+
+func (w *modelPolicyWord) VisitModelPolicyDiscover() { w.p = proto.ModelPolicyFixed }
 
 func readModelPolicy(p launch.ModelPolicy) proto.ModelPolicyMode {
 	var w modelPolicyWord
@@ -883,29 +923,40 @@ type failureKindWord struct {
 	c assistantwire.LaunchFailureCode
 }
 
-func (w *failureKindWord) VisitFailureInvalid()        { w.c = assistantwire.LaunchFailInvalid }
-func (w *failureKindWord) VisitFailureModelNotFound()  { w.c = assistantwire.LaunchFailModelNotFound }
+func (w *failureKindWord) VisitFailureInvalid() { w.c = assistantwire.LaunchFailInvalid }
+
+func (w *failureKindWord) VisitFailureModelNotFound() { w.c = assistantwire.LaunchFailModelNotFound }
+
 func (w *failureKindWord) VisitFailureModelAmbiguous() { w.c = assistantwire.LaunchFailModelAmbiguous }
+
 func (w *failureKindWord) VisitFailureEffortConflict() { w.c = assistantwire.LaunchFailEffortConflict }
+
 func (w *failureKindWord) VisitFailureEffortUnsupported() {
 	w.c = assistantwire.LaunchFailEffortUnsupported
 }
+
 func (w *failureKindWord) VisitFailureMachineUnavailable() {
 	w.c = assistantwire.LaunchFailMachineUnavailable
 }
+
 func (w *failureKindWord) VisitFailureRuntimeUnavailable() {
 	w.c = assistantwire.LaunchFailRuntimeUnavailable
 }
+
 func (w *failureKindWord) VisitFailureChannelUnavailable() {
 	w.c = assistantwire.LaunchFailChannelUnavailable
 }
+
 func (w *failureKindWord) VisitFailureCapabilityExceeded() {
 	w.c = assistantwire.LaunchFailCapabilityExceeded
 }
+
 func (w *failureKindWord) VisitFailureSpeedUnsupported() {
 	w.c = assistantwire.LaunchFailSpeedUnsupported
 }
+
 func (w *failureKindWord) VisitFailurePresetUnknown() { w.c = assistantwire.LaunchFailPresetUnknown }
+
 func (w *failureKindWord) VisitFailureLauncherUnknown() {
 	w.c = assistantwire.LaunchFailLauncherUnknown
 }
@@ -918,8 +969,10 @@ func readFailureKind(k launch.FailureKind) assistantwire.LaunchFailureCode {
 
 type machineBlockWord struct{ s string }
 
-func (w *machineBlockWord) VisitMachineUnknown()     { w.s = "unknown" }
-func (w *machineBlockWord) VisitMachineOffline()     { w.s = "offline" }
+func (w *machineBlockWord) VisitMachineUnknown() { w.s = "unknown" }
+
+func (w *machineBlockWord) VisitMachineOffline() { w.s = "offline" }
+
 func (w *machineBlockWord) VisitMachineNoCandidate() { w.s = "no_candidate" }
 
 func readMachineBlock(r launch.MachineBlock) string {
@@ -930,8 +983,10 @@ func readMachineBlock(r launch.MachineBlock) string {
 
 type runtimeBlockWord struct{ s string }
 
-func (w *runtimeBlockWord) VisitRuntimeUnknown()             { w.s = "unknown" }
-func (w *runtimeBlockWord) VisitRuntimeNotInstalled()        { w.s = "not_installed" }
+func (w *runtimeBlockWord) VisitRuntimeUnknown() { w.s = "unknown" }
+
+func (w *runtimeBlockWord) VisitRuntimeNotInstalled() { w.s = "not_installed" }
+
 func (w *runtimeBlockWord) VisitRuntimeReadonlyUnsupported() { w.s = "readonly_unsupported" }
 
 func readRuntimeBlock(r launch.RuntimeBlock) string {
@@ -942,10 +997,14 @@ func readRuntimeBlock(r launch.RuntimeBlock) string {
 
 type channelBlockWord struct{ s string }
 
-func (w *channelBlockWord) VisitChannelUnknown()      { w.s = "unknown" }
-func (w *channelBlockWord) VisitChannelNotLoggedIn()  { w.s = "not_logged_in" }
-func (w *channelBlockWord) VisitChannelOutOfScope()   { w.s = "out_of_scope" }
-func (w *channelBlockWord) VisitChannelNotReady()     { w.s = "not_ready" }
+func (w *channelBlockWord) VisitChannelUnknown() { w.s = "unknown" }
+
+func (w *channelBlockWord) VisitChannelNotLoggedIn() { w.s = "not_logged_in" }
+
+func (w *channelBlockWord) VisitChannelOutOfScope() { w.s = "out_of_scope" }
+
+func (w *channelBlockWord) VisitChannelNotReady() { w.s = "not_ready" }
+
 func (w *channelBlockWord) VisitChannelIncompatible() { w.s = "incompatible" }
 
 func readChannelBlock(r launch.ChannelBlock) string {
@@ -956,9 +1015,11 @@ func readChannelBlock(r launch.ChannelBlock) string {
 
 type capWord struct{ s string }
 
-func (w *capWord) VisitCapabilityReadonly()  { w.s = "readonly" }
+func (w *capWord) VisitCapabilityReadonly() { w.s = "readonly" }
+
 func (w *capWord) VisitCapabilityWorkspace() { w.s = "workspace" }
-func (w *capWord) VisitCapabilityFull()      { w.s = "full" }
+
+func (w *capWord) VisitCapabilityFull() { w.s = "full" }
 
 func readCapability(c launch.Capability) string {
 	var w capWord

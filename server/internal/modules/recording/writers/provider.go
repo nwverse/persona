@@ -206,6 +206,7 @@ func (w *Writers) RecordOf(rawID string) ([]RecordingSegment, error) {
 }
 
 var _ recordingwire.Provider = (*Writers)(nil)
+var _ recordingwire.EnhancementProvider = (*Writers)(nil)
 
 // The requests of the module's routes and jobs about the upload, a day's appends, the live log, meeting.json and the
 // material of an answer: each is the writer of the same name (recordings.go, recording_day.go, live.go, meeting.go,
@@ -257,6 +258,9 @@ func (w *Writers) UpdateCapturePageToken(rawID, pageToken string) error {
 func (w *Writers) UpdateCaptureCard(rawID string, messageID recordingwire.CaptureCardID, chatID recordingwire.CaptureChatID) error {
 	return w.engine().UpdateCaptureCard(rawID, messageID, chatID)
 }
+func (w *Writers) UpdateCaptureOwnerAsked(rawID string, at time.Time) error {
+	return w.engine().UpdateCaptureOwnerAsked(rawID, at)
+}
 func (w *Writers) ActiveCaptures(kind recordingwire.CaptureKind) []recordingwire.ActiveCapture {
 	return w.engine().ActiveCaptures(kind)
 }
@@ -272,12 +276,21 @@ func (w *Writers) ArtifactsRev(rawID string) int64 {
 func (w *Writers) ArtifactTexts(rawID string) []ArtifactText {
 	return w.engine().ArtifactTexts(rawID)
 }
+func (w *Writers) ArtifactsForRoom(rawID string) []recordingwire.RoomArtifact {
+	return w.engine().ArtifactsForRoom(rawID)
+}
+func (w *Writers) ArtifactForwarded(rawID string, n, version int) error {
+	return w.engine().ArtifactForwarded(rawID, n, version)
+}
 func (w *Writers) MeetingMaterial(rawID, question string) (MeetingMaterial, error) {
 	return w.engine().MeetingMaterial(rawID, question)
 }
 func (w *Writers) EarlierMaterial(rawID, query string) ([]EarlierMeeting, error) {
 	return w.engine().EarlierMaterial(rawID, query)
 }
+
+// ReadOnly reports whether the store behind these writers was opened read-only.
+func (w *Writers) ReadOnly() bool { return w.core.ReadOnly() }
 
 // HasMinutes: recording id has minutes that can be read.
 func (w *Writers) HasMinutes(id string) bool { return w.store().HasMinutes(id) }

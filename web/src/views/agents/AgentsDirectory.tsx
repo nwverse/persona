@@ -9,10 +9,13 @@ import { href, navigate, type Route } from "../../lib/router";
 import { rowLine } from "../../lib/row-line";
 import { runtimeAgents, runtimeOrder, supportsPagedAgents } from "../../lib/runtime-list";
 import { useAgentSessions } from "../../lib/sessions";
+import { useHomeShells } from "../../lib/shell-entry";
 import { spaceLabel } from "../../lib/space-name";
 import { stateName } from "../../lib/state-labels";
 import { rememberSessionRow, useStore } from "../../lib/store";
 import type { Interaction, Session } from "../../lib/types";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { PHONE, useMedia } from "../../lib/viewport";
 import { Button, cx, IconButton, StatePill } from "../../ui/atoms";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { Icon } from "../../ui/icons";
@@ -23,9 +26,18 @@ import { lazyDialog } from "../LazyOverlay";
 import { NoComputers, useAddComputer } from "../machines/AddComputerEntry";
 import { HISTORY_ICON } from "../SidebarParts";
 import { unreadShown } from "../SidebarRows";
+import {
+  AGENTS_DIR_FILTERS,
+  AGENTS_DIR_NEW_AGENT,
+  AGENTS_DIR_NEW_TERMINAL,
+  AGENTS_DIR_SHELL,
+  AGENTS_DIR_TERMINAL_HISTORY,
+  projectAgentsDirectory,
+} from "./agents-directory-placements";
 
 const LinkTodoDialog = memo(lazyDialog(() => import("../LinkTodoDialog").then((m) => m.LinkTodoDialog)));
 const MoveToDirectionDialog = memo(lazyDialog(() => import("../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog)));
+const NewTerminalDialog = memo(lazyDialog(() => import("../terminal/NewTerminalDialog").then((m) => m.NewTerminalDialog)));
 
 type FilterKind = "all" | "needs" | "working" | "unread";
 
@@ -72,7 +84,14 @@ export function AgentsDirectory({
   }, [paged, pagedSnap.loaded]);
 
   const adding = useAddComputer();
+  const panes = features.includes("terminal_panes");
+  const homeShells = useHomeShells();
+  const publicPlacements = usePublicUIPlacements();
+  const formFactor = useMedia(PHONE) ? "compact" : "regular";
+  const dirPlacements = useMemo(() => projectAgentsDirectory(publicPlacements, formFactor), [publicPlacements, formFactor]);
   const [filter, setFilter] = useState<FilterKind>("all");
+  const effectiveFilter: FilterKind = dirPlacements.showFilters ? filter : "all";
+  const [newTerminalOpen, setNewTerminalOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState<{ s: Session; anchor: HTMLElement } | null>(null);
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
@@ -120,15 +139,15 @@ export function AgentsDirectory({
   }, [sessions, interactions]);
 
   const filtered = useMemo(() => {
-    if (filter === "all") return sessions;
+    if (effectiveFilter === "all") return sessions;
     return sessions.filter((s) => {
       const st = stateOf(s);
-      if (filter === "needs") return st === "needs_you" || pendingApprovalsFor(s, interactions) > 0;
-      if (filter === "working") return st === "working";
-      if (filter === "unread") return unreadShown(s);
+      if (effectiveFilter === "needs") return st === "needs_you" || pendingApprovalsFor(s, interactions) > 0;
+      if (effectiveFilter === "working") return st === "working";
+      if (effectiveFilter === "unread") return unreadShown(s);
       return true;
     });
-  }, [sessions, filter, interactions]);
+  }, [sessions, effectiveFilter, interactions]);
 
   const totalCount = paged && pagedSnap.loaded && pagedSnap.total > sessions.length ? pagedSnap.total : sessions.length;
   const noComputers = sessions.length === 0 && loaded && machines.length === 0 && !hasLaunches;
@@ -149,9 +168,9 @@ export function AgentsDirectory({
 
   const filterChips: { id: FilterKind; label: string; count: number; show: boolean }[] = [
     { id: "all", label: t("agentspage.dir_filter_all"), count: counts.all, show: true },
-    { id: "needs", label: stateName("needs_you"), count: counts.needs, show: counts.needs > 0 || filter === "needs" },
-    { id: "working", label: stateName("working"), count: counts.working, show: counts.working > 0 || filter === "working" },
-    { id: "unread", label: stateName("unread"), count: counts.unread, show: counts.unread > 0 || filter === "unread" },
+    { id: "needs", label: stateName("needs_you"), count: counts.needs, show: counts.needs > 0 || effectiveFilter === "needs" },
+    { id: "working", label: stateName("working"), count: counts.working, show: counts.working > 0 || effectiveFilter === "working" },
+    { id: "unread", label: stateName("unread"), count: counts.unread, show: counts.unread > 0 || effectiveFilter === "unread" },
   ];
 
   const activeSessionKey = route.name === "session" ? `${route.mid}/${route.sid}` : "";
@@ -164,11 +183,12 @@ export function AgentsDirectory({
           <span data-session-total className="text-meta font-medium text-ink-2 tabular-nums">
             {t("paged-agents.count", { count: totalCount })}
           </span>
-          {sessions.length > 0 && (
-            <div role="group" aria-label={t("agentspage.title")} className="inline-flex flex-wrap items-center gap-1 rounded-full bg-inset p-0.5 shadow-hairline">
+          {dirPlacements.showFilters && sessions.length > 0 && (
+            <div role="group" aria-label={t("agentspage.title")} data-ui-placement={AGENTS_DIR_FILTERS} className="inline-flex flex-wrap items-center gap-1 rounded-full bg-inset p-0.5 shadow-hairline">
               {filterChips.filter((c) => c.show).map((chip) => {
-                const selected = filter === chip.id;
+                const selected = effectiveFilter === chip.id;
                 return (
+                  /* projected core/agents.directory-filters chip */
                   <button
                     key={chip.id}
                     type="button"
@@ -176,7 +196,7 @@ export function AgentsDirectory({
                     aria-pressed={selected}
                     onClick={() => setFilter(chip.id)}
                     className={cx(
-                      "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-label font-medium whitespace-nowrap transition-colors",
+                      "inline-flex min-h-7 items-center gap-1.5 rounded-full px-2.5 py-1 text-label font-medium whitespace-nowrap transition-colors",
                       selected
                         ? "bg-surface text-ink shadow-btn"
                         : "text-ink-2 hover:bg-hover hover:text-ink",
@@ -195,26 +215,75 @@ export function AgentsDirectory({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2" data-testid="agents-directory-toolbar">
           {hiddenControl}
-          <Button
-            tone="secondary"
-            size="sm"
-            icon={HISTORY_ICON}
-            onClick={() => navigate({ name: "terminal" })}
-            className="rounded-control whitespace-nowrap"
-          >
-            {t("agentspage.dir_history")}
-          </Button>
-          <Button
-            tone="primary"
-            size="sm"
-            icon="plus"
-            onClick={onNewAgent}
-            className="rounded-control whitespace-nowrap max-sm:hidden"
-          >
-            {t("agentspage.new_agent")}
-          </Button>
+          {dirPlacements.toolbarOrder.map((id) => {
+            if (id === AGENTS_DIR_TERMINAL_HISTORY) {
+              return (
+                /* projected core/agents.directory-terminal-history button */
+                <Button
+                  key={id}
+                  tone="secondary"
+                  size="sm"
+                  icon={HISTORY_ICON}
+                  data-ui-placement={id}
+                  onClick={() => navigate({ name: "terminal" })}
+                  className="rounded-control whitespace-nowrap"
+                >
+                  {t("agentspage.dir_history")}
+                </Button>
+              );
+            }
+            if (id === AGENTS_DIR_NEW_AGENT) {
+              return (
+                /* projected core/agents.directory-new-agent button */
+                <Button
+                  key={id}
+                  tone="primary"
+                  size="sm"
+                  icon="plus"
+                  data-ui-placement={id}
+                  onClick={onNewAgent}
+                  className={cx("rounded-control whitespace-nowrap", !dirPlacements.live && "max-sm:hidden")}
+                >
+                  {t("agentspage.new_agent")}
+                </Button>
+              );
+            }
+            if (id === AGENTS_DIR_NEW_TERMINAL && panes) {
+              return (
+                /* projected core/agents.directory-new-terminal button */
+                <Button
+                  key={id}
+                  tone="secondary"
+                  size="sm"
+                  icon="terminal"
+                  data-ui-placement={id}
+                  onClick={() => setNewTerminalOpen(true)}
+                  className="rounded-control whitespace-nowrap"
+                >
+                  {t("terminal-terminalpage.new_terminal")}
+                </Button>
+              );
+            }
+            if (id === AGENTS_DIR_SHELL && panes) {
+              return (
+                /* projected core/agents.directory-shell button */
+                <Button
+                  key={id}
+                  tone="secondary"
+                  size="sm"
+                  icon={homeShells ? "terminal" : "list"}
+                  data-ui-placement={id}
+                  onClick={() => navigate(homeShells ? { name: "shell" } : { name: "terminal", view: "terminals" })}
+                  className="rounded-control whitespace-nowrap"
+                >
+                  {homeShells ? t("sidebar.nav_shell") : t("session-history.open_terminals")}
+                </Button>
+              );
+            }
+            return null;
+          })}
         </div>
       </div>
 
@@ -224,6 +293,7 @@ export function AgentsDirectory({
           <p className="text-card-title font-medium text-ink">{t("agentspage.dir_empty_title")}</p>
           <p className="mx-auto mt-1.5 max-w-md text-meta text-ink-3">{t("agentspage.dir_empty_body")}</p>
           <div className="mt-4 flex justify-center">
+            {/* host-protected empty-state primary creation CTA */}
             <Button tone="primary" icon="plus" onClick={onNewAgent} className="rounded-control whitespace-nowrap">
               {t("agentspage.new_agent")}
             </Button>
@@ -233,6 +303,7 @@ export function AgentsDirectory({
         <div className="rounded-card bg-surface px-5 py-8 text-center shadow-hairline">
           <p className="text-meta text-ink-2">{t("agentspage.dir_filter_empty")}</p>
           <div className="mt-3 flex justify-center">
+            {/* host-protected reset button for empty filtered list */}
             <Button tone="secondary" size="sm" onClick={() => setFilter("all")} className="rounded-control whitespace-nowrap">
               {t("agentspage.dir_filter_all")}
             </Button>
@@ -258,7 +329,6 @@ export function AgentsDirectory({
             const preview = rawPreview && !rawPreview.lead && fallbackPreview && rawPreview.text === stateName(st)
               ? undefined
               : rawPreview;
-            const hasPreview = Boolean(preview?.lead || preview?.text || fallbackPreview);
             const isActive = activeSessionKey === key;
             const sessionHref = href({ name: "session", mid: s.machine_id, sid: s.session_id });
 
@@ -299,7 +369,7 @@ export function AgentsDirectory({
                       </span>
                     )}
                     {s.todo?.title && (
-                      <span className="inline-flex max-w-48 items-center truncate rounded-full bg-field px-2 py-0.5 text-submeta text-ink-2">
+                      <span className="inline-block max-w-full sm:max-w-48 truncate align-middle rounded-full bg-field px-2 py-0.5 text-submeta text-ink-2">
                         {s.todo.title}
                       </span>
                     )}
@@ -321,7 +391,7 @@ export function AgentsDirectory({
                     )}
                   </div>
 
-                  <p className={cx("mt-1.5 truncate text-meta", hasPreview ? "text-ink-3" : "text-ink-3/70")}>
+                  <p className="mt-1.5 truncate text-meta text-ink-3">
                     {preview ? (
                       <>
                         {preview.lead && (
@@ -339,6 +409,7 @@ export function AgentsDirectory({
                   {s.updated_at && (
                     <When at={s.updated_at} className="hidden text-submeta whitespace-nowrap text-ink-3 sm:inline" />
                   )}
+                  {/* host-protected row overflow trigger */}
                   <IconButton
                     icon="more"
                     size={28}
@@ -357,6 +428,7 @@ export function AgentsDirectory({
 
       {paged && pagedSnap.hasMore && (
         <div className="mt-4 flex justify-center">
+          {/* host-protected pagination button */}
           <Button
             tone="secondary"
             size="sm"
@@ -391,6 +463,7 @@ export function AgentsDirectory({
       )}
       <LinkTodoDialog open={Boolean(linkTarget)} session={linkTarget ?? undefined} onClose={() => setLinkTarget(null)} />
       <MoveToDirectionDialog open={Boolean(moveTarget)} session={moveTarget} onClose={() => setMoveTarget(null)} />
+      <NewTerminalDialog open={newTerminalOpen} onClose={() => setNewTerminalOpen(false)} />
       {adding.dialog}
     </div>
   );

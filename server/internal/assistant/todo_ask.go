@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
@@ -18,7 +19,7 @@ import (
 // The ask a to-do waits on, on the to-do itself (#2056, docs/assistant/todos.md "Waiting for the owner"): the apps list
 // the to-dos, not the briefing, and a to-do whose conclusion needs the owner's decision is where they show the
 // recommendation and take it with one tap (POST /api/v1/todos/{id}/accept, todo_accept_route.go). It is the briefing's
-// `accept[]` row (modules/briefing/feed.go), read from the same book (awaitingAcceptance): a "Please verify" ask, or a supervised
+// `accept[]` row (briefingadapt/feed.go), read from the same book (awaitingAcceptance): a "Please verify" ask, or a supervised
 // task's conclusion (conclusion.go). A decision that recommends an option is also pushed with that option, and the
 // push's OK takes it the same way (pushDecision).
 
@@ -78,6 +79,7 @@ type listedTodo struct {
 	ItemType               string                               `json:"item_type,omitempty"`
 	ChildSummary           *assistantwire.TodoChildSummary      `json:"child_summary,omitempty"`
 	ParentTitle            string                               `json:"parent_title,omitempty"`
+	CoveredByTitle         string                               `json:"covered_by_title,omitempty"`
 	EffectiveDirectionID   string                               `json:"effective_direction_id,omitempty"`
 	EffectiveDirectionName string                               `json:"effective_direction_name,omitempty"`
 }
@@ -183,13 +185,13 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 					agents = task.Agents
 					for _, option := range w.ask.Options {
 						if target := decisionTerminal(task, option.Label, w.ask.AskedAt); target != nil {
-							a.ResumeTerminal, a.TerminalOption = decisionAskTerminal(*target), option.Label
+							a.ResumeTerminal, a.TerminalOption = boardview.DecisionTerminal(target.MachineID, target.SessionID), option.Label
 							break
 						}
 					}
 					if ref := w.ask.ResumeTerminal; a.ResumeTerminal == nil && ref != nil {
 						if ag, bound := findActiveLinkedAgent(task, ref.MachineID, ref.SessionID); bound && !ag.LinkedAt.After(w.ask.AskedAt) {
-							a.ResumeTerminal = decisionAskTerminal(*ref)
+							a.ResumeTerminal = boardview.DecisionTerminal(ref.MachineID, ref.SessionID)
 						}
 					}
 				}
@@ -223,7 +225,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 				a.From, a.Stands, a.Outside = nil, w.ask.OutsideBackground, &assistantwire.TodoDecisionOutside{Kind: outsideKind(&w.ask), Name: w.ask.OutsideSource}
 			}
 			if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
-				a.Suggestion = decisionAskSuggestion(*suggestion)
+				a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 			}
 			switch {
 			case !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents) && !answerBlocked(&w.ask):

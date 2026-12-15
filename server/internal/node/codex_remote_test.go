@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -412,8 +413,20 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	f.response = nil // older server rejects the queue method
 	f.reject = "turn/steer"
 	f.mu.Unlock()
-	err := n.send(context.Background(), id, "合成插话", nil, sendOpts{})
-	if err == nil || f.count("thread/queue/add") != 3 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
+	if err := n.send(t.Context(), id, "blocked", nil, sendOpts{Steer: true}); err == nil || f.count("turn/steer") != 0 {
+		t.Fatalf("rejected queue crossed a blocked card: %v", err)
+	}
+	c.mu.Lock()
+	thread := c.threads[remoteRaw]
+	thread.status = proto.StatusWorking
+	c.threads[remoteRaw] = thread
+	c.mu.Unlock()
+	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "wait", "steer": false})
+	if err == nil || f.count("thread/queue/add") != 4 || f.count("turn/steer") != 0 {
+		t.Fatalf("explicit Queue fell through to steer: %v", err)
+	}
+	err = n.send(context.Background(), id, "合成插话", nil, sendOpts{})
+	if err == nil || f.count("thread/queue/add") != 5 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
 		t.Fatalf("steer fallback: %v", err)
 	}
 	if err := n.interruptCodex(context.Background(), id); err != nil {
@@ -645,13 +658,14 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 			marked: true, wantParent: true, decision: "decline"},
 		{name: "rollout-parent", method: command, parent: "parent-managed", answeredBy: proto.AnsweredByAssistant,
 			rollout: true, marked: true, allow: true, wantParent: true, decision: "accept"},
-		{name: "unmarked", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant,
-			allow: true, wantParent: true},
+		{name: "unmarked", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant, allow: true, wantParent: true},
 		{name: "standalone", method: command, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true},
+		{name: "standalone-deny", method: edit, answeredBy: proto.AnsweredByAssistant, marked: true},
+		{name: "owner-file-allow", method: edit, allow: true, decision: "accept"},
+		{name: "owner-file-deny", method: edit, decision: "decline"},
 		{name: "parent-unknown", method: command, parent: "parent-managed", answeredBy: proto.AnsweredByAssistant,
 			marked: true, allow: true},
-		{name: "self-parent", method: command, parent: remoteRaw, answeredBy: proto.AnsweredByAssistant,
-			marked: true, allow: true},
+		{name: "self-parent", method: command, parent: remoteRaw, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true},
 		{name: "terminal-actor", method: command, parent: remoteOther, answeredBy: proto.AnsweredByTerminal,
 			marked: true, allow: true, wantParent: true},
 		{name: "no-standing-grant", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant,
@@ -706,9 +720,8 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 				}{proto.Resolution{Allow: &tc.allow, AnsweredBy: tc.answeredBy, Always: tc.always}, tc.marked}
 			}
 			hub.mu.Unlock()
-			f.push(map[string]any{"id": 71, "method": tc.method, "params": map[string]any{
-				"threadId": remoteRaw, "itemId": "change-1", "command": "printf synthetic",
-			}})
+			params := map[string]any{"threadId": remoteRaw, "itemId": "change-1", "command": "printf synthetic"}
+			f.push(map[string]any{"id": 71, "method": tc.method, "params": params})
 			wantParent := ""
 			if tc.wantParent {
 				wantParent = parentID
@@ -731,11 +744,11 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 			})
 			if tc.decision == "" {
 				if finished || f.replyCount() != 0 {
-					t.Fatal("observer answered without a live supervisor decision for a verified child")
+					t.Fatal("observer answered without a valid owner or supervisor decision")
 				}
 				return
 			}
-			waitFor(t, "app-server receives the supervisor's decision", func() bool { return f.replyCount() == 1 })
+			waitFor(t, "app-server receives the decision", func() bool { return f.replyCount() == 1 })
 			f.mu.Lock()
 			result := f.replies[0]
 			f.mu.Unlock()
@@ -784,15 +797,22 @@ func TestCodexDiscoverySpacesAliasesAndRememberedHomes(t *testing.T) {
 	}
 }
 
+// makePrivateDir makes a directory this user's alone where mode bits can't say it (EnsurePrivateDir on Windows, set by
+// runtimepipe_windows_test.go).
+var makePrivateDir func(dir string) error
+
 func TestCodexRemotePrivateUnixWebSocket(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	// A Unix socket path must fit sun_path (104 bytes on macOS); TempDir under /var/folders with this test's name does not.
-	dir, err := os.MkdirTemp("/tmp", "cxr")
-	if err != nil {
-		t.Fatal(err)
+	// On Windows /tmp is \tmp on the current drive: no absolute path, and not this user's alone (#32723).
+	dir := shortTempDir(t)
+	if makePrivateDir != nil { // Windows: %TEMP% may grant others too, and the node takes only a socket of this user's alone
+		dir = filepath.Join(dir, "s")
+		if err := makePrivateDir(dir); err != nil {
+			t.Fatal(err)
+		}
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
 	socket := filepath.Join(dir, "server.sock")
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
@@ -818,9 +838,12 @@ func TestCodexRemotePrivateUnixWebSocket(t *testing.T) {
 	if f.count("initialize") != 1 || f.count("thread/resume") != 0 {
 		t.Fatal("Unix transport did not initialize exactly once")
 	}
-	_ = os.Chmod(socket, 0666)
-	if _, _, err := validateCodexEndpoint("unix://" + socket); err == nil {
-		t.Fatal("accepted insecure socket")
+	// Windows has no mode bits: privateSocket reads the access list there (codex_remote_windows.go), which chmod leaves.
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(socket, 0666)
+		if _, _, err := validateCodexEndpoint("unix://" + socket); err == nil {
+			t.Fatal("accepted insecure socket")
+		}
 	}
 	for _, endpoint := range []string{"ws://example.com:80", "ws://127.0.0.1:80/?token=secret", "ws://user:pass@127.0.0.1:80"} {
 		if _, _, err := validateCodexEndpoint(endpoint); err == nil {

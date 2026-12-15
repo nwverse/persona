@@ -231,6 +231,14 @@ def task_contracts(schema):
             yield c["expected"]["definition"], where, c["expected"]["value"]
 
 
+def capabilities_catalogs():
+    """Catalog and detail samples for the assistant's Capabilities API."""
+    for where, c in domain_cases("capabilities-catalog"):
+        for key, name in (("catalog", "CapabilityCatalog"), ("detail", "CapabilityDetail")):
+            if key in c["expected"]:
+                yield name, f"{where}.expected.{key}", c["expected"][key]
+
+
 def integrations_projections():
     """Catalog and detail samples for the owning assistant's Integrations API."""
     for where, c in domain_cases("integrations-projection"):
@@ -246,6 +254,28 @@ def machine_handoffs():
         yield "MachineHandoffJob", f"{where}.expected.job", c["expected"]["job"]
 
 
+def model_inheritance():
+    fixture = json.loads((FIXTURES / "model-inheritance/catalogs.json").read_text())
+    catalog = fixture["inheritance"]
+    yield "ModelInheritanceCatalog", "catalog", {
+        key: catalog[key] for key in ("layout_version", "overrides_revision", "counts")
+    }
+    for row in catalog["purposes"]:
+        yield "ModelPurposeInheritance", row["id"], row["inheritance"]
+    yield "ModelPurposeInheritance", "purpose detail", fixture["detail"]["purpose"]["inheritance"]
+    commands = json.loads((FIXTURES / "model-inheritance/commands.json").read_text())
+    for definition, samples in commands.items():
+        for i, sample in enumerate(samples):
+            yield definition, f"commands.json {definition}[{i}]", sample
+
+
+def model_switch_all():
+    commands = json.loads((FIXTURES / "model-switch-all/commands.json").read_text())
+    for definition, samples in commands.items():
+        for i, sample in enumerate(samples):
+            yield definition, f"model-switch-all/commands.json {definition}[{i}]", sample
+
+
 def plan_starts():
     """(definition, sample) of every open-plan start presentation plan-start expects (#17853)."""
     for where, c in domain_cases("plan-start"):
@@ -258,6 +288,14 @@ def prompt_caches():
     """(definition, sample) of every session's prompt cache prompt-cache replays (#18249)."""
     for where, c in domain_cases("prompt-cache"):
         yield "PromptCache", f"{where}.input.prompt_cache", c["input"]["prompt_cache"]
+
+
+def plan_snapshots():
+    """(definition, sample) of every plan plan-snapshot expects a plan call's result to carry (#29553)."""
+    for where, c in domain_cases("plan-snapshot"):
+        for i, plan in enumerate(c["expected"]["plan_snapshots"]):
+            if plan is not None:
+                yield "PlanSnapshot", f"{where}.expected.plan_snapshots[{i}]", plan
 
 
 def weekly_reviews():
@@ -286,6 +324,12 @@ def device_pref_frames():
 def live_calls_values():
     """(definition, sample) of every value of the calls going on now (#21320)."""
     for where, c in domain_cases("live-calls"):
+        yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
+
+
+def lark_meeting_join_values():
+    """(definition, sample) of every value of joining a Feishu meeting the owner picks."""
+    for where, c in domain_cases("lark-meeting-join"):
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
 
@@ -323,7 +367,11 @@ def session_clear_support():
 
 def hub_upgrade_statuses():
     for where, c in domain_cases("hub-upgrade"):
-        if status := c["event"]["update"].get("upgrade"):
+        if "http" in c:
+            yield "HubUpgradeStatus", where, c["http"]["upgrade"]
+        elif status := c["event"]["update"].get("upgrade"):
+            if "affected_clients" in status:
+                raise AssertionError(f"{where}: device details must not enter hub_update")
             yield "HubUpgradeStatus", where, status
 
 
@@ -347,6 +395,11 @@ def memory_dream_statuses():
         yield "MemoryDreamStatus", where, case["expected"]
 
 
+def memory_quality_values():
+    for where, case in domain_cases("memory-quality"):
+        yield case["expected"]["definition"], f"{where}.expected.value", case["expected"]["value"]
+
+
 def memory_dream_proposals():
     for where, case in domain_cases("memory-dream-proposals"):
         yield case["expected"]["definition"], f"{where}.expected.value", case["expected"]["value"]
@@ -357,7 +410,21 @@ def voice_lint_values():
         yield case["expected"]["definition"], f"{where}.expected.value", case["expected"]["value"]
 
 
+def ui_placements():
+    for c in cases("ui-placements/wire.json"):
+        for side, members in (
+            ("input", {"layout": "UIPlacementLayout", "recommendation": "UIPlacementRecommendation", "patch": "UIPlacementPatch"}),
+            ("expected", {"receipt": "UIPlacementReceipt", "invalidation": "UIPlacementInvalidation", "rejection": "UIPlacementRejection"}),
+        ):
+            for key, definition in members.items():
+                yield definition, f"{c['name']}.{side}.{key}", c[side][key]
+    for case in cases("ui-placements/entry-presentation.json"):
+        yield "UIPlacementRecommendation", f"{case['name']}.input.recommendation", case["input"]["recommendation"]
+        yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
+
+
 SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
+           "capabilities-catalog.schema.json": capabilities_catalogs,
            "card-actions.schema.json": card_actions,
            "card-links.schema.json": card_links,
            "criterion-evidence.schema.json": criterion_evidence,
@@ -369,16 +436,22 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "hub-upgrade.schema.json": hub_upgrade_statuses,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,
+           "lark-meeting-join.schema.json": lark_meeting_join_values,
            "machine-handoff.schema.json": machine_handoffs, "map-tiles.schema.json": map_tiles, "memory-dream.schema.json": memory_dream_statuses, "memory-dream-proposals.schema.json": memory_dream_proposals, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
+           "memory-quality.schema.json": memory_quality_values,
+           "model-inheritance.schema.json": model_inheritance,
+           "model-switch-all.schema.json": model_switch_all,
            "recents.schema.json": recent_setups, "session-clear-support.schema.json": session_clear_support,
            "speech-setup.schema.json": speech_setups,
            "urgent-call.schema.json": urgent_call_values,
            "task-core.schema.json": functools.partial(task_contracts, "task-core"),
            "task-external-run.schema.json": functools.partial(task_contracts, "task-external-run"),
            "task-wait.schema.json": functools.partial(task_contracts, "task-wait"),
+           "plan-snapshot.schema.json": plan_snapshots,
            "todo-board.schema.json": todo_boards,
            "todo-external-run.schema.json": todo_external_runs,
            "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits,
+           "ui-placements.schema.json": ui_placements,
            "voice-lint.schema.json": voice_lint_values,
            "weekly-review.schema.json": weekly_reviews}
 
@@ -590,6 +663,33 @@ class WireSchema(unittest.TestCase):
             self.assertGreater(count, 0, fname)
         for fname, doc in docs.items():
             self.assertEqual(sorted(set(doc["$defs"]) - reached[fname]), [], f"{fname}: definitions no sample reaches")
+
+    def test_ui_placement_scope_ids(self):
+        scope = wire_schemas()["ui-placements.schema.json"]["$defs"]["UIPlacementScope"]
+        self.assertEqual(scope["x-id"], "UIPlacementScope")
+        self.assertNotIn("enum", scope)
+        for case in cases("ui-placements/scope-ids.json"):
+            raw = case["input"]
+            with self.subTest(scope=raw):
+                self.assertEqual(re.fullmatch(scope["pattern"], raw) is not None, case["valid"])
+
+    def test_ui_placement_entry_presentation(self):
+        docs = wire_schemas()
+        name = "ui-placements.schema.json"
+        defs = docs[name]["$defs"]
+        validator = ext.Validator(docs)
+        sample = cases("ui-placements/entry-presentation.json")[0]["input"]
+        choice = sample["recommendation"]["entry_choices"][0]
+        for key in ("scope", "region_id", "id"):
+            with self.subTest(missing=key):
+                incomplete = {field: value for field, value in choice.items() if field != key}
+                self.assertTrue(validator.errors(defs["UIPlacementEntryChoices"], incomplete, name))
+        for tag, field in (("set_slot", "slot"), ("set_entry_variant", "variant")):
+            with self.subTest(op=tag):
+                operation = {"op": tag, "target": {key: choice[key] for key in ("scope", "region_id", "id")}}
+                self.assertTrue(validator.errors(defs["UIPlacementOp"], operation, name))
+                self.assertTrue(validator.errors(defs["UIPlacementOp"], operation | {field: ""}, name))
+                self.assertEqual(validator.errors(defs["UIPlacementOp"], operation | {field: "future-mode"}, name), [])
 
     def test_places_carry_the_list_counts(self):
         for where, c in domain_cases("todo-counts"):

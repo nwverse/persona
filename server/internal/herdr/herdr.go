@@ -22,6 +22,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/host"
 )
 
 type Client struct {
@@ -36,8 +38,9 @@ type Client struct {
 	// Snapshot also logs once per streak of truncated session snapshots.
 	Log func(format string, args ...any)
 
-	seq   atomic.Int64
-	trips episode
+	seq     atomic.Int64
+	peerPID atomic.Int64
+	trips   episode
 	// noServer backs off the CLI while it, too, finds no server (call).
 	noServer cliBackoff
 	// lists keeps a `herdr session list` that found nothing running while that cannot have changed (sessionlist.go).
@@ -87,6 +90,15 @@ func (c *Client) note(method string, err error) {
 }
 
 func New() *Client { return &Client{Bin: "herdr", Socket: SocketPath(), Session: Session()} }
+
+// PeerPID returns the PID of the herdr server process as observed on the last unix socket RPC (in the caller's PID
+// namespace on Linux), or 0 when unavailable or on non-Linux platforms.
+func (c *Client) PeerPID() int {
+	if c == nil {
+		return 0
+	}
+	return int(c.peerPID.Load())
+}
 
 // ReloadConfig applies the existing config to this server without restarting it
 // or replacing any terminal. Use the supported CLI so older servers fail clearly.
@@ -296,6 +308,7 @@ func (c *Client) rpcOnce(ctx context.Context, method string, params any, out any
 		return fmt.Errorf("%w: %w", errNoSocket, err)
 	}
 	defer conn.Close()
+	c.recordPeerPID(conn)
 	return c.rpcConn(dctx, conn, method, params, out)
 }
 
@@ -568,16 +581,14 @@ func (c *Client) PaneShell(ctx context.Context, pane string) (Process, error) {
 	return Process{}, nil
 }
 
-// PaneProcesses returns the pids of a pane's foreground processes, Claude Code's own first (claudeRank). herdr lists
-// the foreground group's leader first: a wrapper when the launcher runs claude under one ("<wrapper> run -- <claude
-// arguments>"), and the port scan takes the first pid for the agent itself, whose own listeners are no server it runs
-// (node ports.go).
+// PaneProcesses puts the Agent first so the port scan skips its own listeners.
+// The foreground group leader can be a launcher wrapper.
 func (c *Client) PaneProcesses(ctx context.Context, pane string) ([]int, error) {
 	procs, err := c.PaneForeground(ctx, pane)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortStableFunc(procs, func(a, b Process) int { return claudeRank(a) - claudeRank(b) })
+	slices.SortStableFunc(procs, func(a, b Process) int { return agentRank(a) - agentRank(b) })
 	pids := make([]int, len(procs))
 	for i, p := range procs {
 		pids[i] = p.PID
@@ -585,35 +596,23 @@ func (c *Client) PaneProcesses(ctx context.Context, pane string) ([]int, error) 
 	return pids, nil
 }
 
-// claudeRank is how surely p is Claude Code itself, 0 surest: a process named after a version, as Claude Code names
-// itself ("2.1.312"); then one whose name or program file says claude, not a folder on the way to it (a wrapper may
-// live in one named after claude); then anything else.
-func claudeRank(p Process) int {
-	if versionName(p.Name) {
+// Prefer Claude Code's version name even over a wrapper named claude. Exact
+// executable matches outrank the older fuzzy Claude match.
+func agentRank(p Process) int {
+	if host.ClaudeVersionName(p.Name) {
 		return 0
 	}
 	started := p.Argv0
 	if started == "" && len(p.Argv) > 0 {
 		started = p.Argv[0]
 	}
-	if strings.Contains(p.Name, "claude") || strings.Contains(filepath.Base(started), "claude") {
+	if host.AgentProgram(p.Name) != "" || host.AgentProgram(started) != "" {
 		return 1
 	}
-	return 2
-}
-
-// versionName: name is a version number, three or more dot-separated runs of digits ("2.1.312").
-func versionName(name string) bool {
-	parts := strings.Split(name, ".")
-	if len(parts) < 3 {
-		return false
+	if strings.Contains(p.Name, "claude") || strings.Contains(filepath.Base(started), "claude") {
+		return 2
 	}
-	for _, part := range parts {
-		if part == "" || strings.Trim(part, "0123456789") != "" {
-			return false
-		}
-	}
-	return true
+	return 3
 }
 
 func (a Agent) SessionID() string {

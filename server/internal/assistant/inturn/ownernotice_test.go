@@ -28,7 +28,7 @@ func TestOwnerWaitingNoticeBoundedSize(t *testing.T) {
 
 // A sender title made of 4-byte UTF-8 runes (emoji / supplementary CJK) capped by rune count alone still consumes
 // ~195 bytes inside the %q-quoted title field; the renderer must budget bytes (and the %q escaping) so the whole
-// block never exceeds 500 bytes (#18732 review P2).
+// block never exceeds 500 bytes (#18732).
 func TestOwnerWaitingNoticeBoundedSizeFourByteTitle(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	// 48 four-byte runes = 192 bytes; the rune cap allows all 48 (plus the ellipsis path is not taken at exactly 48).
@@ -81,7 +81,7 @@ func TestOwnerWaitingNoticeBoundedSizeEscapableQuote(t *testing.T) {
 }
 
 // Property-style sweep over adversarial titles and quotes: for every input family the rendered block must respect
-// the 500-byte cap and stay valid UTF-8. This pins the invariant the P2 review found missing.
+// the 500-byte cap and stay valid UTF-8. This pins the missing invariant.
 func TestOwnerWaitingNoticeBoundedSizeAdversarialSweep(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	titles := []string{
@@ -168,5 +168,30 @@ func TestNewestByTimeOwnerNoticeReorder(t *testing.T) {
 	tie := NewestByTime([]quoteSample{tieEarlier, tieLater}, func(q quoteSample) time.Time { return q.at })
 	if tie.text != "tie later in slice" {
 		t.Fatalf("equal At must tie-break to the later slice element: %+v", tie)
+	}
+}
+
+func TestFreshQuotes(t *testing.T) {
+	key := func(session, id string) string { return session + "/" + id }
+	var marks map[string]struct{}
+	ids := []string{"one", "two"}
+	if FreshQuotes(nil, "a", ids, key) != nil || FreshQuotes(&marks, "a", ids, nil) != nil || marks != nil {
+		t.Fatal("invalid arguments must not announce or mutate state")
+	}
+	check := func(session string, quotes []string, want string) {
+		t.Helper()
+		if got := strings.Join(FreshQuotes(&marks, session, quotes, key), ","); got != want {
+			t.Fatalf("%s: got %q, want %q", session, got, want)
+		}
+	}
+	check("a", ids, "one,two")
+	check("ab", ids, "one,two")
+	check("a", []string{"two", "one"}, "")
+	check("a", []string{"two", "three", "three"}, "three")
+	check("a", ids, "one")
+	check("a", nil, "")
+	check("ab", ids, "")
+	if len(marks) != 2 {
+		t.Fatalf("clearing one session left stale marks: %v", marks)
 	}
 }

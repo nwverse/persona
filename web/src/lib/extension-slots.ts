@@ -5,7 +5,7 @@ import { credentialOwner, subscribeCredentialOwner } from "./api";
 import { extIdOf, hubHasExt, newRoutes } from "./extension-api";
 import { applyBadge, inboxItemPlace, placeOf, placesOf, uiPlaces, type BadgeEvent, type SlotName, type UIPlace } from "./extension-ui-slots";
 import { feedCacheScope, scopedKey } from "./feed-cache";
-import { messageManager, useKnownDefault } from "./manager-choice";
+import { knownDefaultManager, messageManager, useKnownDefault } from "./manager-choice";
 import { isResumed } from "./reconnect";
 import { safeUiPage } from "./settings/safe-ui";
 import { getState, onHubEvent, useStore } from "./store";
@@ -156,6 +156,24 @@ function useSlotSnapshot(manager?: string): SlotSnapshot {
   return on === false ? UNSUPPORTED : snapshot;
 }
 
+const subscribePassive = (listener: () => void) => {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+};
+
+/** Side-effect-free read of already-loaded/cached extension places without starting network refreshes. */
+export function useLoadedExtensionSlot(placement: SlotName, manager?: string): UIPlace[] {
+  const defaultId = useKnownDefault();
+  const on = useStore((s) => (safeUiPage ? false : s.features.length ? hasSlots(s.features) : null));
+  const target = on === false ? undefined : manager ?? defaultId;
+  const snapshot = useSyncExternalStore(
+    subscribePassive,
+    () => (target ? bucketFor(target).snapshot : EMPTY),
+    () => EMPTY,
+  );
+  return useMemo(() => (on === false ? [] : placesOf(snapshot.places, placement)), [on, snapshot.places, placement]);
+}
+
 /** The places of one slot, in the hub's order, for the named manager or the resolved default. */
 export function useExtensionSlot(placement: SlotName, manager?: string): UIPlace[] {
   const { places } = useSlotSnapshot(manager);
@@ -182,4 +200,11 @@ export function useExtensionPlacesLoaded(manager?: string): boolean {
 export function useInboxItemPlace(source?: string, manager?: string): UIPlace | undefined {
   const items = useExtensionSlot("inbox_item", manager);
   return useMemo(() => inboxItemPlace(items, source), [items, source]);
+}
+
+/** One place as already discovered (no request, no subscription): what a press reads at once, inside the user's gesture
+ *  (an action's upload, lib/extension-upload.ts). */
+export function knownPlace(extension: string, id: string, manager?: string): UIPlace | undefined {
+  const target = manager || knownDefaultManager();
+  return target ? buckets.get(target)?.snapshot.places.find((u) => u.extension === extension && u.id === id) : undefined;
 }

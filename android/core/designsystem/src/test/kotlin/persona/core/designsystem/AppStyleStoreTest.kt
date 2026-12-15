@@ -29,6 +29,31 @@ class AppStyleStoreTest {
         reopen()
     }
 
+    @Test fun nativeTerminalDefaultsOffAndPersistsBothChoices() {
+        val store = reopen()
+        assertEquals(false, store.terminalNativeVt.value)
+
+        store.setTerminalNativeVt(true)
+        assertEquals(true, store.terminalNativeVt.value)
+        val restored = reopen()
+        assertEquals(true, restored.terminalNativeVt.value)
+
+        restored.setTerminalNativeVt(false)
+        assertEquals(false, restored.terminalNativeVt.value)
+        assertEquals(false, reopen().terminalNativeVt.value)
+    }
+
+    @Test fun nativeTerminalAndNativeInboxAreIndependent() {
+        val store = reopen()
+        store.setNativeInboxChats(false)
+        store.setTerminalNativeVt(true)
+
+        assertEquals(false, store.nativeInboxChats.value)
+        assertEquals(true, store.terminalNativeVt.value)
+        assertEquals(false, reopen().nativeInboxChats.value)
+        assertEquals(true, reopen().terminalNativeVt.value)
+    }
+
     @Test fun learnedCeilingSurvivesReopeningAndLowersOneStepAtATime() {
         reopen()
         assertEquals(GlassLevel.Liquid, GlassThrottle.ceiling.value)
@@ -127,6 +152,52 @@ class AppStyleStoreTest {
 
         reopen()
         assertEquals(GlassLevel.Solid, GlassThrottle.ceiling.value)
+    }
+
+    @Test fun putInTerminalDefaultsOnAndPersistsAcrossRestarts() {
+        val first = reopen()
+        assertEquals(true, first.putInTerminalEnabled.value)
+
+        first.setPutInTerminalEnabled(false)
+        assertEquals(false, first.putInTerminalEnabled.value)
+
+        val second = reopen()
+        assertEquals(false, second.putInTerminalEnabled.value)
+
+        second.setPutInTerminalEnabled(true)
+        assertEquals(true, second.putInTerminalEnabled.value)
+
+        val third = reopen()
+        assertEquals(true, third.putInTerminalEnabled.value)
+    }
+
+    @Test fun screenshotBannerDefaultsOff() {
+        assertEquals(false, reopen().screenshotBannerEnabled.value)
+    }
+
+    @Test fun screenshotBannerIgnoresNonBooleanPreference() {
+        preferences.edit().putString("screenshot_banner", "true").commit()
+        assertEquals(false, reopen().screenshotBannerEnabled.value)
+    }
+
+    @Test fun screenshotBannerPersistsBothChoicesAcrossRestarts() {
+        val store = reopen()
+        store.setScreenshotBannerEnabled(true)
+        assertEquals(true, store.screenshotBannerEnabled.value)
+        assertEquals(true, preferences.all["screenshot_banner"])
+
+        val restored = reopen()
+        assertEquals(true, restored.screenshotBannerEnabled.value)
+        restored.setScreenshotBannerEnabled(false)
+        assertEquals(false, restored.screenshotBannerEnabled.value)
+        assertEquals(false, preferences.all["screenshot_banner"])
+        assertEquals(false, reopen().screenshotBannerEnabled.value)
+    }
+
+    @Test fun screenshotBannerSupportRequiresApi34() {
+        assertEquals(false, isScreenshotBannerSupported(Build.VERSION_CODES.TIRAMISU))
+        assertEquals(true, isScreenshotBannerSupported(Build.VERSION_CODES.UPSIDE_DOWN_CAKE))
+        assertEquals(true, isScreenshotBannerSupported(Build.VERSION_CODES.VANILLA_ICE_CREAM))
     }
 
     private fun reopen() = AppStyleStore(context).apply { restoreGlassThrottle() }

@@ -33,21 +33,28 @@ const settle = async () => {
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
 };
 
-type Sock = { binaryType: string; readyState: number; onopen: ((e: unknown) => void) | null; onmessage: ((e: { data: unknown }) => void) | null; onclose: ((e: unknown) => void) | null; sent: (string | ArrayBuffer)[]; url: string; send(d: string | ArrayBuffer): void; close(): void };
+type Sock = { binaryType: string; readyState: number; onopen: ((e: unknown) => void) | null; onmessage: ((e: { data: unknown }) => void) | null; onclose: ((e: unknown) => void) | null; sent: (string | ArrayBuffer)[]; url: string; send(d: string | ArrayBuffer): void; close: ReturnType<typeof vi.fn<() => void>> };
 
 function harness(transcription = "hub") {
   const sockets: Sock[] = [];
   const uploads: Record<string, unknown>[] = [];
   const timers: { f: () => void; ms: number }[] = [];
   let frame: ((pcm: Int16Array, level: number) => void) | null = null;
+  const shareEnded: (() => void)[] = [];
   const store = memoryKept();
   const log: string[] = [];
-  const audio: MeetingAudio = { shared: false, start: async (f) => void (frame = f), pause: vi.fn(), onShareEnded: () => {}, close: vi.fn() };
+  const audio: MeetingAudio = {
+    shared: false,
+    start: async (f) => void (frame = f),
+    pause: vi.fn(),
+    onShareEnded: (cb) => void shareEnded.push(cb),
+    close: vi.fn(),
+  };
   const deps = {
     openAudio: vi.fn(async () => audio),
     socketURL: (id: string) => `ws://hub.example/api/v1/recordings/${id}/audio`,
     openSocket: (url: string) => {
-      const s: Sock = { binaryType: "", readyState: 1, onopen: null, onmessage: null, onclose: null, sent: [], url, send: (d) => void s.sent.push(d), close: () => {} };
+      const s: Sock = { binaryType: "", readyState: 1, onopen: null, onmessage: null, onclose: null, sent: [], url, send: (d) => void s.sent.push(d), close: vi.fn<() => void>() };
       sockets.push(s);
       return s;
     },
@@ -61,7 +68,7 @@ function harness(transcription = "hub") {
       log.push(`audio ${at}+${pcm.length / 16_000}`);
       return { gaps: [] as [number, number][] };
     }),
-    locks: null,
+    locks: null as Pick<LockManager, "request"> | null,
     keep: vi.fn(async (_id: string, _reason: string) => ({ kept: true })),
     now: () => 1_764_000_000_000,
     uuid: () => "0d3c2b1a-0000-4000-8000-000000000001",
@@ -70,7 +77,7 @@ function harness(transcription = "hub") {
   };
   const speak = (seconds: number) => frame?.(new Int16Array(16_000 * seconds), 0.4);
   const say = (s: Sock, m: Record<string, unknown>) => s.onmessage?.({ data: JSON.stringify(m) });
-  return { deps, sockets, uploads, timers, audio, speak, say, store, log };
+  return { deps, sockets, uploads, timers, audio, shareEnded, speak, say, store, log };
 }
 
 beforeEach(() => vi.resetModules());
@@ -468,5 +475,536 @@ describe("ended elsewhere through the hub", () => {
     expect(nv.reloadHeld()).toBeTruthy();
     await r.stopRecording();
     expect(nv.reloadHeld()).toBeUndefined();
+  });
+});
+
+describe("socket teardown and stale cross-recording guards (#29203)", () => {
+  it("closes the socket when a meeting ends and does not send start on a late-opening connecting socket", async () => {
+    const h = harness();
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "First");
+    const s1 = h.sockets[0];
+    s1.onopen?.({});
+    h.say(s1, { type: "ready", from: 0, gaps: [], next: 0 });
+    await r.stopRecording();
+    expect(s1.close).toHaveBeenCalledTimes(1);
+
+    // A socket still connecting (readyState === 0) is closed on stop and never sends start if onopen fires late.
+    let seq = 1;
+    h.deps.uuid = () => `0d3c2b1a-0000-4000-8000-00000000000${++seq}`;
+    await r.startRecording("mic", "Second");
+    const s2 = h.sockets[1];
+    s2.readyState = 0;
+    await r.stopRecording();
+    expect(s2.close).toHaveBeenCalledTimes(1);
+    s2.onopen?.({});
+    expect(s2.sent).toEqual([]);
+  });
+
+  it("ignores messages and late onopen from replaced sockets across reconnects and new recordings", async () => {
+    const h = harness();
+    let seq = 0;
+    h.deps.uuid = () => `0d3c2b1a-0000-4000-8000-00000000000${++seq}`;
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "First");
+    const first = h.sockets[0];
+    first.onopen?.({});
+    h.say(first, { type: "ready", from: 0, gaps: [], next: 0 });
+
+    // Reconnect replaces `first` with `second`; late traffic on `first` must be ignored.
+    first.onclose?.({});
+    h.timers.find((t) => t.ms === 1_000)!.f();
+    const second = h.sockets[1];
+    second.onopen?.({});
+    h.say(second, { type: "ready", from: 0, gaps: [], next: 0 });
+
+    const beforeSent = first.sent.length;
+    first.onopen?.({});
+    expect(first.sent.length).toBe(beforeSent);
+    expect(first.close).toHaveBeenCalled();
+
+    h.say(first, { type: "interim", start: 1, text: "stale interim" });
+    h.say(first, { type: "line", n: 99, start: 1, end: 2, text: "stale line" });
+    h.say(first, { type: "problem", code: "upstream_busy" });
+    h.say(first, { type: "reminder", reason: "quiet", minutes: 30 });
+    h.say(first, { type: "stop" });
+    h.say(first, { type: "error", code: "failed", fatal: true });
+    await settle();
+    expect(r.recording()).toMatchObject({
+      phase: "recording",
+      lines: [],
+      interim: null,
+      problem: null,
+      error: null,
+      link: "live",
+    });
+    expect(r.recording()?.reminder).toBeUndefined();
+    expect(r.recording()?.endedElsewhere).toBeUndefined();
+
+    // Start a second meeting directly from ended without clearRecording(); messages from meeting #1's socket cannot affect #2.
+    await r.stopRecording();
+    await r.startRecording("mic", "Second");
+    const third = h.sockets[2];
+    third.onopen?.({});
+    h.say(third, { type: "ready", from: 0, gaps: [], next: 0 });
+
+    h.say(second, { type: "line", n: 1, start: 0, end: 1, text: "from meeting 1" });
+    h.say(second, { type: "stop" });
+    await settle();
+    expect(r.recording()).toMatchObject({
+      id: "0d3c2b1a-0000-4000-8000-000000000002",
+      phase: "recording",
+      lines: [],
+    });
+    expect(r.recording()?.endedElsewhere).toBeUndefined();
+  });
+
+  it("does not let an in-flight fillHoles from an earlier recording mutate holes, drop kept sound, or release filling of a new recording", async () => {
+    const h = harness();
+    let seq = 0;
+    h.deps.uuid = () => `0d3c2b1a-0000-4000-8000-00000000000${++seq}`;
+
+    let resolveFirstFill!: (v: { gaps: [number, number][] }) => void;
+    let resolveSecondFill!: (v: { gaps: [number, number][] }) => void;
+    let blockedFirst = false;
+    let blockedSecond = false;
+    h.deps.uploadAudio.mockImplementation(async (id: string, at: number, pcm: Int16Array) => {
+      h.log.push(`audio ${id.slice(-1)} ${at}+${pcm.length / 16_000}`);
+      if (id.endsWith("1") && at === 0 && !blockedFirst) {
+        blockedFirst = true;
+        return await new Promise((res) => (resolveFirstFill = res));
+      }
+      if (id.endsWith("2") && at === 0 && !blockedSecond) {
+        blockedSecond = true;
+        return await new Promise((res) => (resolveSecondFill = res));
+      }
+      return { gaps: [] as [number, number][] };
+    });
+
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+
+    // Meeting #1: record 2s and start an in-flight fillHoles for [0, 1].
+    await r.startRecording("mic", "First");
+    h.speak(2);
+    await settle();
+    h.say(h.sockets[0], { type: "ready", from: 2, gaps: [[0, 1]], next: 0 });
+    await settle();
+    expect(blockedFirst).toBe(true);
+
+    // Stop meeting #1 (its stopRecording uploadAudio resolves immediately via default branch) and start meeting #2.
+    await r.stopRecording();
+    await r.startRecording("mic", "Second");
+    const id2 = r.recording()!.id;
+    h.speak(2);
+    await settle();
+    // Meeting #2 has the same hole [0, 1] and ack=2; its own fillHoles is now in-flight.
+    h.say(h.sockets[1], { type: "ready", from: 2, gaps: [[0, 1]], next: 0 });
+    h.say(h.sockets[1], { type: "ack", at: 2 });
+    await settle();
+    expect(blockedSecond).toBe(true);
+    expect(h.store.seconds(id2)).toEqual([0, 1]);
+
+    // Now Meeting #1's stale fillHoles finishes: it must NOT drop Meeting #2's kept audio or clear Meeting #2's `filling` lock.
+    resolveFirstFill({ gaps: [] });
+    await settle();
+    expect(h.store.seconds(id2)).toEqual([0, 1]);
+
+    // Triggering another ready on Meeting #2 while its fillHoles is still in-flight must NOT start a duplicate concurrent uploadAudio.
+    const callsBefore = h.deps.uploadAudio.mock.calls.filter(([id]) => id === id2).length;
+    h.say(h.sockets[1], { type: "ready", from: 2, gaps: [[0, 1]], next: 0 });
+    await settle();
+    expect(h.deps.uploadAudio.mock.calls.filter(([id]) => id === id2).length).toBe(callsBefore);
+
+    // Now finish Meeting #2's fillHoles: kept audio is dropped cleanly.
+    resolveSecondFill({ gaps: [] });
+    await settle();
+    expect(h.store.seconds(id2)).toEqual([]);
+  });
+
+  it("ignores stale periodic upload stop responses and share-ended callbacks from an earlier recording", async () => {
+    const h = harness();
+    let seq = 0;
+    h.deps.uuid = () => `0d3c2b1a-0000-4000-8000-00000000000${++seq}`;
+    h.deps.openAudio.mockImplementation(async () => ({ ...h.audio, shared: true, grab: async () => null }));
+
+    let resolveStaleUpload!: (v: { transcription: string; stop?: boolean }) => void;
+    let periodicTriggered = false;
+    h.deps.upload.mockImplementation(async (id: string, body: Record<string, unknown>) => {
+      h.uploads.push(body);
+      if (id.endsWith("1") && !body.complete && periodicTriggered) {
+        periodicTriggered = false;
+        return await new Promise((res) => (resolveStaleUpload = res));
+      }
+      return { transcription: "hub" };
+    });
+
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+
+    await r.startRecording("tab", "First");
+    const firstShareEnded = h.shareEnded[0];
+    periodicTriggered = true;
+    h.timers.find((t) => t.ms === 30_000)!.f();
+
+    await r.stopRecording();
+    await r.startRecording("tab", "Second");
+    expect(r.recording()).toMatchObject({ phase: "recording", shared: true, screen: true });
+
+    // Meeting #1's stale upload returns stop: true and its share-ended fires.
+    resolveStaleUpload({ transcription: "hub", stop: true });
+    firstShareEnded();
+    await settle();
+
+    expect(r.recording()).toMatchObject({
+      id: "0d3c2b1a-0000-4000-8000-000000000002",
+      phase: "recording",
+      shared: true,
+      screen: true,
+    });
+    expect(r.recording()?.endedElsewhere).toBeUndefined();
+  });
+});
+
+describe("page-leave complete/forget concurrency and audio.start rollback", () => {
+  function fakeLocks() {
+    const held = new Set<string>();
+    const request: LockManager["request"] = (async (name: string, optionsOrCb: unknown, maybeCb?: unknown) => {
+      const opts = typeof optionsOrCb === "function" ? undefined : (optionsOrCb as LockOptions | undefined);
+      const cb = (typeof optionsOrCb === "function" ? optionsOrCb : maybeCb) as LockGrantedCallback<unknown>;
+      if (held.has(name)) {
+        if (opts?.ifAvailable) return await cb(null);
+        throw new Error(`unexpected contention on ${name}`);
+      }
+      held.add(name);
+      try {
+        return await cb({ name, mode: opts?.mode ?? "exclusive" });
+      } finally {
+        held.delete(name);
+      }
+    }) as LockManager["request"];
+    return { locks: { request }, held };
+  }
+
+  it("defers kept.forget until leaveRecording's complete upload resolves and keeps the lock while in flight", async () => {
+    const h = harness();
+    const { locks, held } = fakeLocks();
+    h.deps.locks = locks;
+    const forgetSpy = vi.spyOn(h.store.kept, "forget");
+
+    let resolveComplete!: (v: { transcription: string }) => void;
+    h.deps.upload.mockImplementation(async (_id: string, body: Record<string, unknown>) => {
+      h.uploads.push(body);
+      if (body.complete) {
+        return await new Promise((res) => (resolveComplete = res));
+      }
+      return { transcription: "hub" };
+    });
+
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "Board review");
+    const id = r.recording()!.id;
+    const s = h.sockets[0];
+    h.say(s, { type: "ready", from: 0, gaps: [], next: 0 });
+    h.speak(2.5);
+    await settle();
+
+    r.leaveRecording();
+    await settle();
+
+    // Complete upload is still in flight: local row + flushed tail chunk must remain intact and locked.
+    expect(h.deps.upload.mock.calls.at(-1)?.[2]).toEqual({ keepalive: true });
+    expect(forgetSpy).not.toHaveBeenCalled();
+    expect(h.store.rows.get(id)).toMatchObject({ title: "Board review", ended: true, seconds: 2.5 });
+    expect(h.store.seconds(id)).toEqual([0, 1, 2]);
+    expect(r.recording()?.phase).toBe("ending");
+    expect(held.size).toBe(1);
+
+    // Concurrent leave/stop/finishKeptMeetings must neither duplicate uploads nor touch the in-flight meeting.
+    const uploadsBefore = h.uploads.length;
+    r.leaveRecording();
+    await r.stopRecording();
+    await r.finishKeptMeetings();
+    expect(h.uploads.length).toBe(uploadsBefore);
+    expect(forgetSpy).not.toHaveBeenCalled();
+    expect(h.store.rows.get(id)).toBeDefined();
+
+    // Once the complete upload succeeds, kept audio is forgotten cleanly and the lock is released.
+    resolveComplete({ transcription: "hub" });
+    await settle();
+    expect(forgetSpy).toHaveBeenCalledTimes(1);
+    expect(h.store.rows.size).toBe(0);
+    expect(h.store.seconds(id)).toEqual([]);
+    expect(r.recording()?.phase).toBe("ended");
+    expect(r.finishingMeetings()).toEqual([]);
+    expect(held.size).toBe(0);
+  });
+
+  it("keeps meeting metadata and audio when leaveRecording's complete upload fails, then recovers via finishKeptMeetings", async () => {
+    const h = harness();
+    const { locks, held } = fakeLocks();
+    h.deps.locks = locks;
+    const forgetSpy = vi.spyOn(h.store.kept, "forget");
+
+    let failOnce = true;
+    h.deps.upload.mockImplementation(async (_id: string, body: Record<string, unknown>) => {
+      h.uploads.push(body);
+      if (body.complete && failOnce) {
+        failOnce = false;
+        throw new TypeError("Failed to fetch");
+      }
+      return { transcription: "hub" };
+    });
+
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "Design sync");
+    const id = r.recording()!.id;
+    const s = h.sockets[0];
+    h.say(s, { type: "ready", from: 0, gaps: [], next: 0 });
+    h.speak(2.5);
+    await settle();
+
+    r.leaveRecording();
+    await settle();
+
+    expect(forgetSpy).not.toHaveBeenCalled();
+    expect(h.store.rows.get(id)).toMatchObject({ title: "Design sync", ended: true, seconds: 2.5 });
+    expect(h.store.seconds(id)).toEqual([0, 1, 2]);
+    expect(r.recording()?.phase).toBe("ended");
+    expect(r.finishingMeetings()).toEqual([{ id, title: "Design sync", state: "waiting", seconds: 0 }]);
+    expect(held.size).toBe(0);
+
+    // Next recovery pass finishes uploading kept audio + complete and forgets it only then.
+    await r.finishKeptMeetings();
+    expect(forgetSpy).toHaveBeenCalledTimes(1);
+    expect(h.store.rows.size).toBe(0);
+    expect(h.store.seconds(id)).toEqual([]);
+    expect(r.finishingMeetings()).toEqual([{ id, title: "Design sync", state: "sent", seconds: 0 }]);
+  });
+
+  it("forgets local copy on leaveRecording when the hub answers the complete upload with a permanent refusal", async () => {
+    const h = harness();
+    h.deps.upload.mockImplementation(async (_id: string, body: Record<string, unknown>) => {
+      h.uploads.push(body);
+      if (body.complete) throw Object.assign(new Error("stopped"), { status: 409, code: "recording_stopped" });
+      return { transcription: "hub" };
+    });
+
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "Stopped elsewhere");
+    const id = r.recording()!.id;
+    h.say(h.sockets[0], { type: "ready", from: 0, gaps: [], next: 0 });
+    h.speak(1);
+    await settle();
+
+    r.leaveRecording();
+    await settle();
+
+    expect(h.store.rows.size).toBe(0);
+    expect(h.store.seconds(id)).toEqual([]);
+    expect(r.recording()?.phase).toBe("ended");
+    expect(r.finishingMeetings()).toEqual([]);
+  });
+
+  it("protects an in-flight stopRecording complete upload from concurrent leaveRecording and finishKeptMeetings", async () => {
+    const h = harness();
+    const { locks } = fakeLocks();
+    h.deps.locks = locks;
+    const forgetSpy = vi.spyOn(h.store.kept, "forget");
+
+    let rejectStopComplete!: (err: Error) => void;
+    let stopCompleteAttempted = false;
+    h.deps.upload.mockImplementation(async (_id: string, body: Record<string, unknown>) => {
+      h.uploads.push(body);
+      if (body.complete && !stopCompleteAttempted) {
+        stopCompleteAttempted = true;
+        return await new Promise((_res, rej) => (rejectStopComplete = rej));
+      }
+      return { transcription: "hub" };
+    });
+
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "Q4 planning");
+    const id = r.recording()!.id;
+    h.say(h.sockets[0], { type: "ready", from: 0, gaps: [], next: 0 });
+    h.speak(2);
+    await settle();
+
+    const stopping = r.stopRecording();
+    await settle();
+    expect(stopCompleteAttempted).toBe(true);
+    expect(r.recording()?.phase).toBe("ending");
+
+    // Pagehide and a concurrent recovery trigger arrive while complete is in flight.
+    r.leaveRecording();
+    await r.finishKeptMeetings();
+    expect(h.uploads.filter((u) => u.complete)).toHaveLength(1);
+    expect(forgetSpy).not.toHaveBeenCalled();
+    expect(h.store.rows.get(id)).toMatchObject({ ended: true, seconds: 2 });
+
+    // Network drops on the complete upload: kept record stays intact and waiting.
+    rejectStopComplete(new TypeError("Failed to fetch"));
+    await stopping;
+    expect(forgetSpy).not.toHaveBeenCalled();
+    expect(h.store.rows.get(id)).toMatchObject({ ended: true, seconds: 2 });
+    expect(r.finishingMeetings()).toEqual([{ id, title: "Q4 planning", state: "waiting", seconds: 0 }]);
+
+    // Subsequent retry succeeds and cleans up.
+    await r.finishKeptMeetings();
+    expect(forgetSpy).toHaveBeenCalledTimes(1);
+    expect(h.store.rows.size).toBe(0);
+    expect(r.finishingMeetings()).toEqual([{ id, title: "Q4 planning", state: "sent", seconds: 0 }]);
+  });
+
+  it("skips premature complete upload in stopRecording when uploading kept audio fails transiently", async () => {
+    const h = harness();
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "Offline stop");
+    const id = r.recording()!.id;
+    h.speak(2);
+    h.deps.uploadAudio.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+
+    await r.stopRecording();
+    expect(h.uploads.some((u) => u.complete)).toBe(false);
+    expect(h.store.rows.get(id)).toMatchObject({ ended: true, seconds: 2 });
+    expect(r.finishingMeetings()).toEqual([{ id, title: "Offline stop", state: "waiting", seconds: 0 }]);
+
+    await r.finishKeptMeetings();
+    expect(h.uploads.filter((u) => u.complete)).toHaveLength(1);
+    expect(h.store.rows.size).toBe(0);
+  });
+
+  it("releases an asynchronously granted Web Lock when stopRecording finishes before the lock callback runs", async () => {
+    const h = harness();
+    let grantCallback: (() => Promise<void>) | null = null;
+    h.deps.locks = {
+      request: ((_name: string, cb: () => Promise<void>) => {
+        grantCallback = cb;
+        return Promise.resolve();
+      }) as LockManager["request"],
+    };
+
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "Fast stop");
+    await r.stopRecording();
+
+    expect(grantCallback).not.toBeNull();
+    let settled = false;
+    await grantCallback!().then(() => {
+      settled = true;
+    });
+    expect(settled).toBe(true);
+  });
+
+  it("aborts cleanly when leaveRecording fires during starting and closes late-resolving audio", async () => {
+    const h = harness();
+    let resolveAudio!: (a: MeetingAudio) => void;
+    h.deps.openAudio.mockImplementationOnce(() => new Promise((res) => (resolveAudio = res)));
+
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    const starting = r.startRecording("mic", "Early exit");
+    expect(r.recording()?.phase).toBe("starting");
+
+    r.leaveRecording();
+    expect(r.recording()).toMatchObject({ phase: "failed", error: null, link: "down" });
+
+    resolveAudio(h.audio);
+    await starting;
+    expect(h.audio.close).toHaveBeenCalledTimes(1);
+    expect(h.uploads).toHaveLength(0);
+    expect(h.sockets).toHaveLength(0);
+  });
+
+  it("rolls back cleanly on async and sync audio.start failures without fake recording state or leaks, then recovers on retry", async () => {
+    const beforeUnloadListeners = new Set<EventListenerOrEventListenerObject>();
+    const sentTray: { recording?: { name: string; paused: boolean } }[] = [];
+    vi.stubGlobal("window", {
+      personaDesktop: { setLive: (l: (typeof sentTray)[number]) => void sentTray.push(l), onLiveAction: () => () => {} },
+      addEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+        if (type === "beforeunload") beforeUnloadListeners.add(fn);
+      },
+      removeEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+        if (type === "beforeunload") beforeUnloadListeners.delete(fn);
+      },
+    });
+
+    const h = harness();
+    let seq = 0;
+    h.deps.uuid = () => `0d3c2b1a-0000-4000-8000-00000000000${++seq}`;
+    const originalStart = h.audio.start;
+    const nv = await import("../../../lib/new-version");
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+
+    // 1. Async rejection from audio.start (e.g., AudioWorklet or AudioContext resume failure)
+    h.audio.start = vi.fn(async () => {
+      throw new Error("worklet_load_failed");
+    });
+    await expect(r.startRecording("mic", "Async fail")).resolves.toBeUndefined();
+    expect(r.recording()).toMatchObject({ phase: "failed", error: "audio_capture", link: "down" });
+    expect(h.audio.close).toHaveBeenCalledTimes(1);
+    expect(h.uploads).toHaveLength(0);
+    expect(h.sockets).toHaveLength(0);
+    expect(h.timers).toHaveLength(0);
+    expect(h.store.rows.size).toBe(0);
+    expect(beforeUnloadListeners.size).toBe(0);
+    expect(nv.reloadHeld()).toBeUndefined();
+    expect(r.meterLevel.current).toBe(0);
+    expect(sentTray.some((l) => l.recording)).toBe(false);
+
+    // 2. Synchronous throw from audio.start with permission error
+    h.audio.start = vi.fn(() => {
+      throw Object.assign(new Error("permission denied"), { name: "NotAllowedError" });
+    });
+    await expect(r.startRecording("mic", "Sync permission fail")).resolves.toBeUndefined();
+    expect(r.recording()).toMatchObject({ phase: "failed", error: "not_allowed", link: "down" });
+    expect(h.audio.close).toHaveBeenCalledTimes(2);
+    expect(h.uploads).toHaveLength(0);
+    expect(h.sockets).toHaveLength(0);
+    expect(beforeUnloadListeners.size).toBe(0);
+
+    // 3. Async rejection with NotFoundError (device unavailable)
+    h.audio.start = vi.fn(async () => {
+      throw Object.assign(new Error("device missing"), { name: "NotFoundError" });
+    });
+    await expect(r.startRecording("mic", "Device missing")).resolves.toBeUndefined();
+    expect(r.recording()).toMatchObject({ phase: "failed", error: "no_audio", link: "down" });
+    expect(h.audio.close).toHaveBeenCalledTimes(3);
+
+    // 4. Synchronous throw from openAudio
+    h.deps.openAudio.mockImplementationOnce(() => {
+      throw new TypeError("mediaDevices unavailable");
+    });
+    await expect(r.startRecording("mic", "Sync open fail")).resolves.toBeUndefined();
+    expect(r.recording()).toMatchObject({ phase: "failed", error: "no_audio", link: "down" });
+
+    // 5. Retry after failures recovers cleanly without requiring manual clearRecording
+    h.audio.start = originalStart;
+    await r.startRecording("mic", "Recovered meeting");
+    expect(r.recording()).toMatchObject({ phase: "recording", title: "Recovered meeting", error: null });
+    expect(beforeUnloadListeners.size).toBe(1);
+    expect(nv.reloadHeld()).toBeTruthy();
+    expect(sentTray.at(-1)?.recording).toEqual({ name: "Recovered meeting", paused: false });
+
+    const sock = h.sockets[0];
+    sock.onopen?.({});
+    h.say(sock, { type: "ready", from: 0, gaps: [], next: 0 });
+    h.speak(1);
+    expect(r.recording()?.seconds).toBeCloseTo(1);
+
+    await r.stopRecording();
+    expect(r.recording()?.phase).toBe("ended");
+    expect(beforeUnloadListeners.size).toBe(0);
+    expect(nv.reloadHeld()).toBeUndefined();
+    expect(h.store.rows.size).toBe(0);
   });
 });

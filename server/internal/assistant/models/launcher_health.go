@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -148,7 +149,8 @@ type LauncherHealth struct {
 	// none: the limit names no family, and any model's answer shows it is over (recordHealth's merge rules).
 	LimitModels []string `json:"limit_models,omitempty"`
 	// ModelCooldowns keeps each AGY model's retry independent of other models and estimated resets.
-	ModelCooldowns map[string]modelQuotaCooldown `json:"model_cooldowns,omitempty"`
+	ModelCooldowns   map[string]modelQuotaCooldown `json:"model_cooldowns,omitempty"`
+	ModelSucceededAt map[string]time.Time          `json:"model_succeeded_at,omitempty"`
 	// LimitResets: when each of LimitModels resets, for those whose reset is known. Without it a known ResetsAt is every
 	// family's reset (limitResets: records from before it).
 	LimitResets map[string]time.Time `json:"limit_resets,omitempty"`
@@ -684,6 +686,8 @@ func sanitizeAccountQuotaLimit(limit AccountQuotaLimit) (AccountQuotaLimit, bool
 	}
 	limit.Machine = clean(limit.Machine)
 	limit.Scope = clean(limit.Scope)
+	limit.Model = clean(limit.Model)
+	limit.FallbackLauncher = clean(limit.FallbackLauncher)
 	limit.Launcher = clean(limit.Launcher)
 	limit.Error = clean(limit.Error)
 	return limit, changed
@@ -727,6 +731,10 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 	migrated := hasNULMapKey(stored.TransientMisses) || hasNULMapKey(stored.SignedOut)
 	for i := range stored.Records {
 		r := stored.Records[i]
+		if scope := proto.AgyAccountScope(r.Launcher, r.QuotaScope); scope != r.QuotaScope {
+			r.QuotaScope = scope
+			migrated = true
+		}
 		rawMachine := r.Machine
 		hadChannel := r.Channel != "" && r.ChannelKind != ""
 		inferStoredHealthChannel(&r)
@@ -852,7 +860,10 @@ func (c *Component) healthSaveLocked(ctx context.Context) {
 	}
 	sort.Slice(out.QuotaLimits, func(i, j int) bool {
 		a, b := out.QuotaLimits[i], out.QuotaLimits[j]
-		return HealthKey(a.Machine, a.Scope) < HealthKey(b.Machine, b.Scope)
+		return cmp.Or(
+			cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Scope, b.Scope),
+			cmp.Compare(a.FallbackLauncher, b.FallbackLauncher), cmp.Compare(a.Model, b.Model),
+		) < 0
 	})
 	for _, r := range b.Repairs {
 		cleanRep, _ := sanitizeMachineRepair(*r)
@@ -1194,7 +1205,9 @@ func (c *Component) LauncherHealthSnapshot(ctx context.Context) ([]LauncherHealt
 	}
 	limits := make([]AccountQuotaLimit, 0, len(b.QuotaLimits))
 	for _, limit := range b.QuotaLimits {
-		limits = append(limits, limit)
+		if limit.Model == "" {
+			limits = append(limits, limit)
+		}
 	}
 	b.Mu.Unlock()
 	return recs, limits
@@ -1361,13 +1374,20 @@ func (r LauncherHealth) resetNote() string {
 
 // LauncherUnusable is launcher's record on machine when it does not work.
 func (c *Component) LauncherUnusable(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
+	r, ok := c.launcherHealthWithSessionLimits(ctx, machine, launcher)
+	return r, ok && r.Unusable() && !r.AgyQuota()
+}
+
+func (c *Component) launcherHealthWithSessionLimits(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
 	r, ok := c.LauncherHealth(ctx, machine, launcher)
 	// A limit may predate this hub connection, so no turn-ended event will record it. Read only the cached
 	// matching sessions; a newer successful check must not be undone by an old stopped turn.
 	limited, _ := c.host.NodeSessionsWhere(machine, func(sess *proto.Session) bool {
-		return sess.QuotaScope() == "" && sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit &&
-			sess.TurnError != "" && (sess.Agent == "agy" || launcher == "agy" || sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&
-			(!ok || r.State != HealthOK || sess.UpdatedAt.After(r.CheckedAt))
+		agy := sess.Agent == "agy" || proto.IsAgyAccountLauncher(launcher)
+		return sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit && sess.TurnError != "" &&
+			(agy || sess.QuotaScope() == "" && sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&
+			(agy || !ok || r.State != HealthOK || sess.UpdatedAt.After(r.CheckedAt) ||
+				gatewayQuotaModel(sess) != "" && !strings.EqualFold(sess.Model, r.Model))
 	})
 	for _, sess := range limited {
 		c.RecordLauncherSessionLimit(ctx, machine, sess)
@@ -1375,7 +1395,7 @@ func (c *Component) LauncherUnusable(ctx context.Context, machine, launcher stri
 	if len(limited) > 0 {
 		r, ok = c.LauncherHealth(ctx, machine, launcher)
 	}
-	return r, ok && r.Unusable() && !r.AgyQuota()
+	return r, ok
 }
 
 // ---- classifying ----
@@ -1418,6 +1438,25 @@ func ClassifyLauncherError(text string) string {
 		}
 	}
 	return ErrKindOther
+}
+
+// isTransientRateLimitError reports whether text describes a transient gateway
+// HTTP 429 or rate-limit burst rather than a subscription usage limit, hard
+// quota/billing exhaustion, auth failure, model route defect, or unreachable
+// endpoint. Single transient 429 bursts must not poison a healthy channel into
+// HealthFailing or launch a local repair loop.
+func isTransientRateLimitError(text string) bool {
+	if ClassifyLauncherError(text) != ErrKindOther {
+		return false
+	}
+	if !modelretry.RateLimited(text) || modelretry.Permanent(text) {
+		return false
+	}
+	low := strings.ToLower(text)
+	return !strings.Contains(low, "quota") &&
+		!strings.Contains(low, "credit") &&
+		!strings.Contains(low, "billing") &&
+		!strings.Contains(low, "budget")
 }
 
 var nativeNotLoggedInRe = lazyre.New(`(?i)not logged in|please run /login|missing bearer|401\s+unauthori[sz]ed|\bunauthori[sz]ed\b|unauthenticated|auth_required|authentication[ _-]?required|no oauth token|no \w+ auth token|requires \w+ auth|auth login|codex_not_logged_in|sign in|please log in|authentication_error|invalid (or missing )?(api[ _-]?key|x-api-key|token|bearer)|token (has )?expired`)
@@ -1472,6 +1511,9 @@ func (r LauncherHealth) RepairNow() bool {
 		return false
 	case ErrKindModelRoute, ErrKindAuth, ErrKindCLIOutdated:
 		return true
+	}
+	if r.Kind == ErrKindOther && isTransientRateLimitError(r.Error) {
+		return false
 	}
 	return r.Fails >= 2
 }
@@ -1548,7 +1590,7 @@ func (c *Component) LauncherHealthRoutes() {
 		cfg := c.HealthConfig(ctx)
 		cfg.Interval = 0 // everything is due
 		var out []LauncherHealth
-		for _, d := range c.host.Devices(ctx) {
+		for _, d := range c.host.DeviceList(ctx) {
 			if (machine != "" && d.ID != machine) || !d.Reachable {
 				continue
 			}
@@ -1573,7 +1615,7 @@ func (c *Component) LauncherHealthRoutes() {
 		cfg := c.HealthConfig(ctx)
 		cfg.Interval = 0 // everything is due
 		var out []LauncherHealth
-		for _, d := range c.host.Devices(ctx) {
+		for _, d := range c.host.DeviceList(ctx) {
 			if (machine != "" && d.ID != machine) || !d.Reachable {
 				continue
 			}

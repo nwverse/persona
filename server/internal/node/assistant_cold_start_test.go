@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,19 +15,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
-// A real interactive shell takes twelve seconds before it can invoke the CLI.
-// The CLI then takes four seconds to ACK: the old deadline killed it at 15s.
+// A slow shell and a delayed CLI acknowledgment must not trip the startup deadline.
 func TestAssistantColdStartSlowShell(t *testing.T) {
 	testkit.Slow(t, "a shell that takes 12 s to start and a CLI that takes 4 s to answer")
 	f := cliTest(t)
 	writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), `if [[ "$ZSH_EXECUTION_STRING" = *'__PERSONA_ASSISTANT_SHELL_READY__'* ]]; then echo 'shell plugin initialization' >&2; sleep 12; fi`+"\n")
 	script := strings.Replace(fakeCLI, "while IFS= read -r line; do", "sleep 4\nwhile IFS= read -r line; do", 1)
-	writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script)
-	if err := os.Chmod(filepath.Join(os.Getenv("HOME"), "bin", "claude"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script, 0o700)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -68,7 +66,8 @@ func TestAssistantColdStartControlTimeoutRetries(t *testing.T) {
 }
 
 func testAssistantColdStartControlTimeoutRetries(t *testing.T, text string) {
-	f := cliTest(t)
+	f := cliTestBash(t)
+	f.fh.setCatalog("retry", nil)
 	shortControlWaits(t)
 	prefix := `if [ "$PERSONA_ASSISTANT" = 1 ]; then
  echo start >> "$CLI_FAKE_DIR/starts"
@@ -83,12 +82,15 @@ fi
 fi
 `
 	// The new profile's sign-in check runs claude auth status as an assistant (#14458): answer it before counting starts.
-	writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLIAuthStatus+prefix+fakeCLI)
+	fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLIAuthStatus+prefix+fakeCLI, 0o700)
 	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", text, nil, "acceptEdits", "high", cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
+	if f.proc(id).startupCatalog() != "retry" {
+		t.Fatal("retry dropped the startup catalog")
+	}
 	controlTranscript(t, f, id)
 	checkControlState(t, f, id, "acceptEdits", "high")
 	if got := strings.Count(f.file("starts"), "start"); got != 2 {
@@ -118,7 +120,7 @@ func TestAssistantColdStartTimeoutStages(t *testing.T) {
 				script = "echo '{\"type\":\"system\",\"subtype\":\"init\"}'\n" + script
 			}
 			// As in testAssistantColdStartControlTimeoutRetries: the sign-in check is no start.
-			writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLIAuthStatus+script)
+			fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLIAuthStatus+script, 0o700)
 			_, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "acceptEdits", "high", cliExec())
 			var re *rpc.Error
 			if !errors.As(err, &re) || re.Code != "assistant_control_failed" {
@@ -170,7 +172,7 @@ func TestAssistantColdStartStopLeavesNoLateWriter(t *testing.T) {
 			`if [[ "$ZSH_EXECUTION_STRING" = *'__PERSONA_ASSISTANT_SHELL_READY__'* ]]; then echo shell >> "$CLI_FAKE_DIR/shell-starts"; sleep 30; fi`+"\n")
 		script := fakeCLIAuthStatus +
 			"if [ \"$PERSONA_ASSISTANT\" = 1 ]; then echo start >> \"$CLI_FAKE_DIR/starts\"; echo late > late-write; fi\nread line\nsleep 30\n"
-		writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script)
+		fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script, 0o700)
 
 		cwd := t.TempDir()
 		_, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "hello", nil, "acceptEdits", "high", cliExec())
@@ -222,7 +224,7 @@ while IFS= read -r line; do
 done
 while :; do sleep 0.05; done
 `
-		writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script)
+		fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script, 0o700)
 
 		cwd := t.TempDir()
 		id, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "hello", nil, "acceptEdits", "high", cliExec())
@@ -376,10 +378,7 @@ func TestAssistantColdStartCallerDeadlineKeepsCause(t *testing.T) {
 	}
 }
 
-// A caller deadline that passes while the send prepares its start (here a launcher whose probe takes half a second)
-// is named so when the start's first settings request then fails, with the time the send had waited: not a bare
-// "context deadline exceeded", nor a shell stage it never reached (#27938). The send goes on as before: the process
-// starts, and the node stops it without writing the message.
+// A caller deadline during a launcher probe names the failed probe and starts nothing.
 func TestAssistantColdStartDeadlineInPreparationNamesTheStage(t *testing.T) {
 	f := cliTest(t)
 	home := os.Getenv("HOME")
@@ -388,24 +387,50 @@ func TestAssistantColdStartDeadlineInPreparationNamesTheStage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	_, err := f.n.assistantSend(ctx, "", t.TempDir(), "slow", "hello", nil, "acceptEdits", "high", cliExec())
-	var re *rpc.Error
-	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &re) {
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "probe did not answer") || !strings.Contains(err.Error(), "slow") {
 		t.Fatalf("deadline error = %#v", err)
 	}
-	for _, want := range []string{"停止了助手", "启动准备超时", "已等"} {
-		if !strings.Contains(re.Message, want) {
-			t.Fatalf("deadline error missing %q: %s", want, re.Message)
-		}
-	}
-	if strings.Contains(re.Message, "context deadline exceeded") || strings.Contains(re.Message, "shell") {
-		t.Fatalf("deadline error names no preparation: %s", re.Message)
-	}
-	if strings.Contains(f.file("stdin.jsonl"), `"type":"user"`) {
-		t.Fatal("the message was written after its deadline")
+	if f.file("cli-argv") != "" || strings.Contains(f.file("stdin.jsonl"), `"type":"user"`) {
+		t.Fatal("the failed probe started a process or delivered input")
 	}
 	// The probe's shell goes on without the caller: let it finish before the home goes away.
 	if _, err := f.n.keptProbe(context.Background(), "slow"); err != nil {
 		t.Fatalf("probe: %v", err)
+	}
+}
+
+func TestAssistantPreStartDeadlineRefusesWithoutStarting(t *testing.T) {
+	slowAuth := "case \" $* \" in *\" auth status \"*) echo 1 > \"$CLI_FAKE_DIR/auth-waiting\"; sleep 2; exit 0 ;; esac\n" + fakeCLI
+	for _, tc := range []struct {
+		name, mode, effort string
+		cancelOnly         bool
+	}{{"no_settings_deadline", "", "", false}, {"with_settings_deadline", "acceptEdits", "high", false}, {"pre_start_canceled", "", "", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cliTest(t)
+			fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+slowAuth, 0o700)
+			if _, err := f.n.keptProbe(context.Background(), "claude"); err != nil {
+				t.Fatal(err)
+			}
+			ctx, trigger := context.WithCancel(context.Background())
+			if !tc.cancelOnly {
+				ctx, trigger = newManualDeadlineContext(context.Background())
+			}
+			defer trigger()
+			go func() { cliWait(t, "auth probe", func() bool { return f.file("auth-waiting") != "" }); trigger() }()
+			_, err := f.n.assistantSend(ctx, "", t.TempDir(), "claude", "hello", nil, tc.mode, tc.effort, cliExec())
+			var re *rpc.Error
+			var data map[string]any
+			if !errors.As(err, &re) || re.Code != "deadline" || json.Unmarshal(re.Data, &data) != nil {
+				t.Fatalf("err = %#v, want coded deadline rpc.Error", err)
+			}
+			wantRetry := !tc.cancelOnly
+			if data["delivered"] != "none" || data["retryable"] != wantRetry || (wantRetry && data["stage"] != "preparation_timeout") {
+				t.Fatalf("data = %v", data)
+			}
+			if f.file("cli-argv") != "" || f.file("stdin.jsonl") != "" {
+				t.Fatalf("started process or wrote input after ctx ended: argv=%q stdin=%q", f.file("cli-argv"), f.file("stdin.jsonl"))
+			}
+		})
 	}
 }
 
@@ -453,7 +478,7 @@ func TestAssistantColdStartRoundFallbackKeepsRequestedSettings(t *testing.T) {
   exit 0 ;;
 esac
 ` + fakeCLI
-	writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script)
+	fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script, 0o700)
 	out := sendRound(t, n, "timeout-round")
 	if out["context"] != roundKept || out["why"] != roundWhyStartFailed {
 		t.Fatalf("round fallback = %v", out)

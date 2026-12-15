@@ -2,6 +2,28 @@
 // Outbound voice lint: Deterministic outbound voice and fact lint findings attached to approval cards and optional owner edit reasons shared across all clients.
 
 /**
+ * Opt-in outbound voice gate operating mode: off (default, silent SHA-256 tamper binding only), advisory
+ * (non-blocking collapsed soft hints), or strict (blocking acknowledgement lock on high-precision hard blocks).
+ */
+export type OutboundVoiceGateMode = "off" | "advisory" | "strict";
+export const OUTBOUND_VOICE_GATE_MODES: readonly OutboundVoiceGateMode[] = ["off", "advisory", "strict"];
+
+/** A OutboundVoiceGateMode this app does not know, kept as it came. */
+export interface UnknownOutboundVoiceGateMode {
+  unknown: string;
+}
+
+/** A raw OutboundVoiceGateMode: one this app knows, or UnknownOutboundVoiceGateMode with the raw value. */
+export function parseOutboundVoiceGateMode(raw: string): OutboundVoiceGateMode | UnknownOutboundVoiceGateMode {
+  const known = OUTBOUND_VOICE_GATE_MODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownOutboundVoiceGateMode = { unknown: raw };
+  return unknown;
+}
+
+/**
  * Detected language of the outbound message draft.
  */
 export type VoiceLintLang = "zh" | "en";
@@ -65,10 +87,10 @@ export function parseVoiceLintHardBlockCode(raw: string): VoiceLintHardBlockCode
 }
 
 /**
- * Non-blocking language-specific style or length advisory code.
+ * Non-blocking advisory code covering style, length, downgraded fact/status heuristics, and advisory-mode findings.
  */
-export type VoiceLintSoftHintCode = "EMOJI" | "ZH_MSG_CLICHE" | "TRAILING_PERIOD" | "FORBIDDEN_SYM" | "EXCESS_PARENS" | "CJK_LATIN_SPACE" | "REDUNDANT_HI" | "NOTIFY_ASK_TAIL" | "ZH_MSG_LONG" | "ZH_MSG_TOO_LONG" | "EN_MSG_FILLER" | "EN_DASH" | "EN_MSG_LONG" | "EN_MSG_TOO_LONG";
-export const VOICE_LINT_SOFT_HINT_CODES: readonly VoiceLintSoftHintCode[] = ["EMOJI", "ZH_MSG_CLICHE", "TRAILING_PERIOD", "FORBIDDEN_SYM", "EXCESS_PARENS", "CJK_LATIN_SPACE", "REDUNDANT_HI", "NOTIFY_ASK_TAIL", "ZH_MSG_LONG", "ZH_MSG_TOO_LONG", "EN_MSG_FILLER", "EN_DASH", "EN_MSG_LONG", "EN_MSG_TOO_LONG"];
+export type VoiceLintSoftHintCode = "EMOJI" | "ZH_MSG_CLICHE" | "TRAILING_PERIOD" | "FORBIDDEN_SYM" | "EXCESS_PARENS" | "CJK_LATIN_SPACE" | "REDUNDANT_HI" | "NOTIFY_ASK_TAIL" | "ZH_MSG_LONG" | "ZH_MSG_TOO_LONG" | "EN_MSG_FILLER" | "EN_DASH" | "EN_MSG_LONG" | "EN_MSG_TOO_LONG" | "MISSING_URL" | "MISSING_MENTION" | "POLARITY_FLIP" | "FABRICATED_NEGATION" | "NEW_NUMBER" | "ENTITY_NUM_SWAP" | "NEW_STATUS" | "UNPROMPTED_COMMITMENT" | "MISSING_TIME";
+export const VOICE_LINT_SOFT_HINT_CODES: readonly VoiceLintSoftHintCode[] = ["EMOJI", "ZH_MSG_CLICHE", "TRAILING_PERIOD", "FORBIDDEN_SYM", "EXCESS_PARENS", "CJK_LATIN_SPACE", "REDUNDANT_HI", "NOTIFY_ASK_TAIL", "ZH_MSG_LONG", "ZH_MSG_TOO_LONG", "EN_MSG_FILLER", "EN_DASH", "EN_MSG_LONG", "EN_MSG_TOO_LONG", "MISSING_URL", "MISSING_MENTION", "POLARITY_FLIP", "FABRICATED_NEGATION", "NEW_NUMBER", "ENTITY_NUM_SWAP", "NEW_STATUS", "UNPROMPTED_COMMITMENT", "MISSING_TIME"];
 
 /** A VoiceLintSoftHintCode this app does not know, kept as it came. */
 export interface UnknownVoiceLintSoftHintCode {
@@ -107,6 +129,38 @@ export function parseVoiceAutoFixCode(raw: string): VoiceAutoFixCode | UnknownVo
 }
 
 /**
+ * Anonymous telemetry-only observation code classifying raw or redundant entity identifier presentation in outbound
+ * prose.
+ */
+export type VoiceLintObservationCode = "REDUNDANT_URL_ID" | "RAW_INTERNAL_HANDLE" | "BARE_LABELED_ENTITY_ID" | "BARE_NUMERIC_ID" | "BARE_MR_REF" | "BUILD_VERSION_4PART";
+export const VOICE_LINT_OBSERVATION_CODES: readonly VoiceLintObservationCode[] = ["REDUNDANT_URL_ID", "RAW_INTERNAL_HANDLE", "BARE_LABELED_ENTITY_ID", "BARE_NUMERIC_ID", "BARE_MR_REF", "BUILD_VERSION_4PART"];
+
+/** A VoiceLintObservationCode this app does not know, kept as it came. */
+export interface UnknownVoiceLintObservationCode {
+  unknown: string;
+}
+
+/** A raw VoiceLintObservationCode: one this app knows, or UnknownVoiceLintObservationCode with the raw value. */
+export function parseVoiceLintObservationCode(raw: string): VoiceLintObservationCode | UnknownVoiceLintObservationCode {
+  const known = VOICE_LINT_OBSERVATION_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownVoiceLintObservationCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Anonymous telemetry-only count for one entity presentation observation code; carries no raw matched identifier or
+ * prose.
+ */
+export interface VoiceLintObservation {
+  code: VoiceLintObservationCode;
+  /** Number of occurrences of this observation code in the scanned text. */
+  count: number;
+}
+
+/**
  * One blocking integrity or fact warning requiring owner review and explicit acknowledgement before sending.
  */
 export interface VoiceLintHardBlock {
@@ -139,4 +193,9 @@ export interface VoiceLintReport {
   soft_hints?: VoiceLintSoftHint[];
   /** Zero-semantic-risk mechanical formatting fixes already applied to the frozen draft before card presentation. */
   auto_fixes?: VoiceAutoFixCode[];
+  /**
+   * Anonymous server-side telemetry observations for outbound entity presentation; omitted from approval-card wire
+   * payloads.
+   */
+  observations?: VoiceLintObservation[];
 }

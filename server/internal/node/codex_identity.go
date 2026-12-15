@@ -24,8 +24,51 @@ func (n *Node) ownedAssistantSource(id string) bool {
 	return false
 }
 
+// assistantCodexParent reports whether parent is a live or owned headless assistant thread. Codex origin records the
+// raw parent thread id in the child's home; non-legacy homes expose the hashed source id instead, so check both.
+func (n *Node) assistantCodexParent(home, parent string, pass *codexListPass) bool {
+	if parent == "" {
+		return false
+	}
+	if n.isAssistantSessionIn(parent, pass) || n.ownedAssistantSource(parent) {
+		return true
+	}
+	if n.codices == nil || home == "" {
+		return false
+	}
+	r := n.codices
+	r.mu.Lock()
+	legacy := r.config.LegacyHome
+	r.mu.Unlock()
+	if legacy == "" {
+		return false
+	}
+	id := codexSourceID(home, parent, legacy)
+	return id != parent && (n.isAssistantSessionIn(id, pass) || n.ownedAssistantSource(id))
+}
+
 // A legacy id shared with another product must not redirect old outbox entries to that product.
 func (n *Node) codexBlocked(id string) bool {
+	return n.codexBlockedIn(id, nil)
+}
+
+func (n *Node) codexBlockedIn(id string, pass *codexListPass) bool {
+	if pass != nil {
+		if b, ok := pass.codexBlocked[id]; ok {
+			return b
+		}
+	}
+	blocked := n.computeCodexBlocked(id)
+	if pass != nil {
+		if pass.codexBlocked == nil {
+			pass.codexBlocked = make(map[string]bool)
+		}
+		pass.codexBlocked[id] = blocked
+	}
+	return blocked
+}
+
+func (n *Node) computeCodexBlocked(id string) bool {
 	r := n.codices
 	if r == nil || id == "" {
 		return false
@@ -39,7 +82,7 @@ func (n *Node) codexBlocked(id string) bool {
 	if blocked {
 		return true
 	}
-	if !known || !sameHome || src.thread != id || n.ownedAssistantSource(id) {
+	if !known || !sameHome || src.thread != id {
 		return false
 	}
 	n.mu.Lock()
@@ -47,6 +90,9 @@ func (n *Node) codexBlocked(id string) bool {
 	path := n.paths[id]
 	n.mu.Unlock()
 	if !otherFile && !(live && a.Agent != "codex") && !strings.Contains(path, "/projects/") {
+		return false
+	}
+	if n.ownedAssistantSource(id) {
 		return false
 	}
 	r.mu.Lock()

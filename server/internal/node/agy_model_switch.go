@@ -63,7 +63,7 @@ func recordAgyModelCatalog(models []proto.AgentModel) bool {
 		if proto.IsOrchestratorModelID(m.ID) {
 			continue
 		}
-		if base := trimAgyEffortSuffix(m.ID); base != "" {
+		if base, _, ok := proto.SplitModelEffortSuffix(proto.TrimModelWindow(m.ID)); ok {
 			if _, exists := agyModelCatalogCache.byID[strings.ToLower(base)]; !exists && len(m.Efforts) > 0 {
 				put(base, agyCatalogEntry{efforts: m.Efforts})
 			}
@@ -92,8 +92,8 @@ func lookupAgyCatalogEntry(models []proto.AgentModel, model string) (agyCatalogE
 			continue
 		}
 		for _, m := range models {
-			base := strings.ToLower(trimAgyEffortSuffix(m.ID))
-			if base != "" && base == target {
+			base, _, ok := proto.SplitModelEffortSuffix(proto.TrimModelWindow(m.ID))
+			if ok && strings.EqualFold(base, target) {
 				return agyCatalogEntry{efforts: slices.Clone(m.Efforts)}, true
 			}
 		}
@@ -118,7 +118,7 @@ func (n *Node) agyCatalogFor(launcher, model string) (agyCatalogEntry, bool) {
 				return entry, true
 			}
 		}
-		if name != agyAgent && n.runtimes != nil {
+		if n.runtimes != nil {
 			if res, ok := launcherModelsOf(n.runtimes.launcherRuntime(name), name); ok && (res.Agent == "" || res.Agent == agyAgent) && len(res.Models) > 0 {
 				if entry, found := lookupAgyCatalogEntry(res.Models, model); found {
 					return entry, true
@@ -150,14 +150,51 @@ func (n *Node) agyCatalogFor(launcher, model string) (agyCatalogEntry, bool) {
 
 // agyModelEffort extracts the trailing effort tier from a suffixed agy model ID, or "" if none.
 func agyModelEffort(model string) string {
-	trimmed := strings.TrimSpace(proto.TrimModelWindow(model))
-	lower := strings.ToLower(trimmed)
-	for _, level := range proto.EffortLevels {
-		if strings.HasSuffix(lower, "-"+level) && len(trimmed) > len(level)+1 {
-			return level
+	_, level, _ := proto.SplitModelEffortSuffix(proto.TrimModelWindow(model))
+	return level
+}
+
+func (n *Node) agyCatalogModels(launcher string) []proto.AgentModel {
+	if n == nil {
+		return nil
+	}
+	name := cmp.Or(strings.TrimSpace(launcher), agyAgent)
+	key := n.home + "\x00" + name + "\x00" + agyAgent + "\x00" + n.catalogFingerprint(name)
+	launcherModelsCache.Lock()
+	cached, ok := launcherModelsCache.got[key]
+	launcherModelsCache.Unlock()
+	if ok && len(cached.Models) > 0 {
+		return cached.Models
+	}
+	if n.runtimes != nil {
+		if res, ok := launcherModelsOf(n.runtimes.launcherRuntime(name), name); ok && (res.Agent == "" || res.Agent == agyAgent) && len(res.Models) > 0 {
+			return res.Models
+		}
+		if name != agyAgent {
+			if res, ok := launcherModelsOf(n.runtimes.launcherRuntime(agyAgent), agyAgent); ok && len(res.Models) > 0 {
+				return res.Models
+			}
 		}
 	}
-	return ""
+	return nil
+}
+
+// agyRuntimeModelEffort uses the companion's concrete rows. Older companions
+// without a catalog can only resolve a model that already carries a suffix.
+func (n *Node) agyRuntimeModelEffort(launcher, model, effort string) (string, string) {
+	model, effort = strings.TrimSpace(model), strings.TrimSpace(effort)
+	if model == "" {
+		return model, effort
+	}
+	if rows := n.agyCatalogModels(launcher); len(rows) > 0 {
+		match := proto.ResolveCatalogModelEffort(rows, model, effort, proto.CatalogResolveOptions{AllowDefaultEffort: true})
+		if match.Matched {
+			return match.ConcreteModel, match.WireEffort
+		}
+	} else if resolved, ok := proto.ResolveEffortVariantModel(model, effort); ok {
+		return resolved, ""
+	}
+	return model, effort
 }
 
 func agySameModel(a, b string) bool {
@@ -208,7 +245,7 @@ func (n *Node) agyPaneControls(s *proto.Session, id string) {
 		s.Effort = agyShownEffort(m, activeModel, fromTranscript)
 	}
 	if s.Effort == "" {
-		if e := agyModelEffort(s.Model); e != "" {
+		if e := agyModelEffort(activeModel); e != "" {
 			s.Effort = e
 		}
 	}
@@ -516,13 +553,26 @@ func (n *Node) agyPaneModesCall(ctx context.Context, id string, a host.Agent, pa
 	return n.setAgyPaneModes(ctx, id, a, p.Model, p.PermissionMode, p.Effort)
 }
 
+func (n *Node) agyPanePermissionModeState(id string) string {
+	var stMode string
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok {
+			stMode = st.AppMode
+		}
+	}
+	n.mu.Lock()
+	m := n.modes[id]
+	n.mu.Unlock()
+	return cmp.Or(m.Mode, stMode)
+}
+
 // setAgyPaneModes switches model, effort or permission mode on a live terminal agy session.
 func (n *Node) setAgyPaneModes(ctx context.Context, id string, a host.Agent, model, mode, effort string) error {
 	model = strings.TrimSpace(model)
 	mode = strings.TrimSpace(mode)
 	effort = strings.TrimSpace(effort)
 
-	if mode != "" && mode != proto.ModeDefault && mode != proto.ModePlan {
+	if mode != "" && (mode != proto.ModeDefault && mode != proto.ModePlan || n.agyPanePermissionModeState(id) == proto.ModeBypass) {
 		return refusal(proto.CodeModesUnsupported, i18n.T(i18n.Default, "rpc-errors.modes_unsupported"), nil)
 	}
 	if model == "" && effort == "" && mode == "" {
@@ -613,7 +663,7 @@ func (n *Node) setAgyPaneModes(ctx context.Context, id string, a host.Agent, mod
 		active := cmp.Or(model, curModel)
 		nextModel, effortModel := "", active
 		if active != "" {
-			if variant := agyEffortModel(active, effort); variant != active {
+			if variant, _ := n.agyRuntimeModelEffort(launcher, active, effort); variant != active {
 				nextModel = variant
 				effortModel = variant
 			}

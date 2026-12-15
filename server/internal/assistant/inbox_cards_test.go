@@ -37,8 +37,8 @@ func TestMessageCardStaysSent(t *testing.T) {
 	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/example:1/reply", string(body)); code != 200 || out["done_by"] != "replied" {
 		t.Fatalf("reply: %d %v", code, out)
 	}
-	if len(rc.got) != 1 || rc.got[0].Text != "确实是 bug，谢谢指出（改过）" {
-		t.Fatalf("sent = %+v", rc.got)
+	if d := h.in.drafts; len(rc.got) != 1 || rc.got[0].Text != "确实是 bug，谢谢指出（改过）" || len(d) != 1 || d[0].Surface != "task_draft" || d[0].Authored != "model_edited" { // #28305: the card's draft goes to the ledger
+		t.Fatalf("sent = %+v, drafts %+v", rc.got, d)
 	}
 	// The clients hear the card changed; a reload draws it sent, with what went out; so does a client that has it
 	// already and asks for what came since.
@@ -446,8 +446,7 @@ func cardLockCount(h *inboxHub) int {
 	return h.Service.inbox.cardSends.len()
 }
 
-// A card's "Send" lock is let go once its send is over: the long-running assistant keeps none for the cards it
-// sent.
+// A card's "Send" lock is let go once its send is over: the long-running assistant keeps none for the cards it sent.
 func TestCardSendLockReleased(t *testing.T) {
 	h, rc, _ := cardHub(t)
 	draft(t, h, "在修了")

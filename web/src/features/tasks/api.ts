@@ -6,6 +6,7 @@
 import { api, apiBlob, ApiError, credentialOwner, enc } from "../../lib/api";
 import { uuid } from "../../lib/format";
 import { currentHeaders, MANAGER_HEADER } from "../../lib/manager-choice";
+import { apiOp, isTransient } from "../../lib/ops";
 import type { Manager, ManagerList } from "../../lib/managers";
 import type { AssistantInfo } from "../../lib/types";
 import type {
@@ -50,14 +51,15 @@ import {
   CAPABILITY_TASKS_CONTRACTS,
   CAPABILITY_TASKS_INBOX,
   CAPABILITY_TASKS_WRITE_ROUTES,
-  CODE_ASSISTANT_OFFLINE,
   CODE_TASK_NOT_FOUND,
-  CODE_TASKS_CONTRACTS_UNAVAILABLE,
   CODE_TASK_SEARCH_UNAVAILABLE,
   TASK_REVISION_HEADER,
 } from "./types";
 
 import type { TaskListApiFilter } from "./cache";
+
+// Kept apart so the first screen can tell these refusals apart without loading this client.
+export { isTaskManagerOfflineError, isTasksContractsUnavailableError } from "./errors";
 
 export interface TasksListReadOptions {
   /** Target a specific manager via X-Persona-Manager; omit to follow the current scope. */
@@ -169,11 +171,6 @@ export function isTaskNotFoundError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404 && err.code === CODE_TASK_NOT_FOUND;
 }
 
-/** Whether the error indicates Task Kernel / Core Task routes are turned off or unsupported on the target Manager. */
-export function isTasksContractsUnavailableError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 409 && err.code === CODE_TASKS_CONTRACTS_UNAVAILABLE;
-}
-
 /** Whether the hub refused a search a manager it would ask cannot serve (#25604): search the loaded rows instead. */
 export function isTaskSearchUnavailableError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 409 && err.code === CODE_TASK_SEARCH_UNAVAILABLE;
@@ -193,11 +190,6 @@ export function tasksSearchOnHub({ roster, targetManager }: { roster?: ManagerLi
   }
   const online = roster.managers.filter((m) => m.online);
   return online.length > 0 && online.every((m) => m.tasks_search_v1 === true);
-}
-
-/** Whether the error indicates the owning Manager is currently offline. */
-export function isTaskManagerOfflineError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 503 && err.code === CODE_ASSISTANT_OFFLINE;
 }
 
 // ── Thin flat list & revision reads (never requests `board`) ─────────────────
@@ -332,13 +324,54 @@ export function readTaskImageBlob(
 // ── Core Task write operations ───────────────────────────────────────────────
 
 // The hub keeps a receipt for a create or an answer under its X-Persona-Op-Id and takes only a bare UUID there.
-export async function createTask(input: TaskCreateInput, manager?: string, opId = uuid()): Promise<TaskWriteReply> {
-  const headers: Record<string, string> = { ...(managerHeaders(manager) ?? {}), "X-Persona-Op-Id": opId };
-  return api<TaskWriteReply>("/tasks", {
-    method: "POST",
-    headers,
-    json: { title: input.title, ...(input.notes !== undefined ? { notes: input.notes } : {}) },
-  });
+export interface TaskCreateRetry {
+  /** Uncertain creates by immutable draft-and-credential signature; one draft settling never clears another's operation id. */
+  pending?: Record<string, string>;
+  /** The credential partition `pending` belongs to; signing out or pairing again starts it over. */
+  owner?: string;
+}
+
+export async function createTask(input: TaskCreateInput, manager?: string, opId = uuid(), retry?: TaskCreateRetry): Promise<TaskWriteReply> {
+  const owner = credentialOwner();
+  const headers = managerHeaders(manager);
+  // A hub receipt is stored per principal, so ids from a replaced credential are never retried under the new one.
+  if (retry && retry.owner !== owner) {
+    retry.owner = owner;
+    delete retry.pending;
+  }
+  const signature = JSON.stringify([owner, [...new Headers(headers)], input.title, input.notes ?? null]);
+  const id = retry?.pending?.[signature] ?? opId;
+  try {
+    const result = await apiOp<TaskWriteReply>("/tasks", {
+      method: "POST",
+      headers: { ...headers, "X-Persona-Op-Id": id },
+      json: { title: input.title, ...(input.notes !== undefined ? { notes: input.notes } : {}) },
+      opId: id,
+      isAuthContextCurrent: authFence(owner),
+    });
+    if (retry) {
+      if (retry.owner === owner && credentialOwner() !== owner) {
+        delete retry.pending;
+        delete retry.owner;
+      } else if (retry.pending?.[signature] === id) {
+        delete retry.pending[signature];
+      }
+    }
+    return result;
+  } catch (e) {
+    if (retry) {
+      if (retry.owner === owner && credentialOwner() !== owner) {
+        delete retry.pending;
+        delete retry.owner;
+      } else if (!isTransient(e)) {
+        if (retry.pending?.[signature] === id) delete retry.pending[signature];
+      } else if (retry.owner === owner) {
+        // A late failure from a replaced credential must not seed the new owner's map.
+        (retry.pending ??= {})[signature] = id;
+      }
+    }
+    throw e;
+  }
 }
 
 export async function editTask(id: string, patch: TaskEditInput, manager?: string): Promise<TaskWriteReply> {

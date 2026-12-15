@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -28,7 +29,7 @@ func (c *Component) ApplyModelBinding(ctx context.Context, id string, params map
 		return err
 	}
 	var record *ModelRecord
-	if id == PurposeSupervise {
+	if id == PurposeSupervise || id == kb.PurposeMeetingRoom {
 		read, err := c.ModelRecord(ctx, id)
 		if err != nil {
 			return err
@@ -273,6 +274,28 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 	}
 	if _, done := params["exec"]; !done && !ExternalProvider(b.Provider) {
 		c.WithBindingTurn(ctx, params, name, b.Model, b.Effort)
+	}
+	// Project only the outgoing pair. Keep the requested spec intact for
+	// conversation picks, attribution and older clients. A missing machine id
+	// still allows the cold-catalog suffix fold (normalize skips the node probe
+	// without a machine), matching the pre-#32231 contract for direct sends.
+	if b.Model != "" && !ExternalProvider(b.Provider) {
+		machine, _ := params["machine_id"].(string)
+		turn, hasTurn := params["exec"].(proto.ExecTurn)
+		model, effort := c.normalizeAgyVariantOn(ctx, machine, name, turn.Spec.Runtime, b.Model, b.Effort)
+		if model != b.Model || effort != b.Effort {
+			b.Model, b.Effort = model, effort
+			params["model"] = model
+			if effort == "" {
+				delete(params, "effort")
+			} else {
+				params["effort"] = effort
+			}
+			if hasTurn {
+				turn.WireModel, turn.WireEffort = model, effort
+				params["exec"] = turn
+			}
+		}
 	}
 	c.stampBindingFingerprints(ctx, params, b)
 	return nil

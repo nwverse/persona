@@ -45,12 +45,14 @@ type Host interface {
 }
 
 // Component is owner style on a Host, with the state the Service held before the move: the tone adaptation's model
-// (nil: the inbox.triage purpose's direct API client) and its cap on adaptations in flight. A Service gets it at its
-// first use (the root's ownerstyle_wire.go).
+// (nil: the inbox.triage purpose's direct API client) and its cap on adaptations in flight; and the tone cards'
+// resolver (tone.go; nil: no card applies). A Service gets it at its first use (the root's ownerstyle_wire.go).
 type Component struct {
 	host             Host
 	toneAdaptLimiter outboundToneLimiter
 	toneAdaptModel   outboundToneChatModel
+	tone             func(context.Context, assistantwire.TonePlace) assistantwire.ToneResolution
+	adaptedCards     adaptedCards // the cards recent tone adaptations wrote with (adapted.go)
 }
 
 // New is owner style on h, with no adaptation in flight and the purpose's model, as the Service's fields were.

@@ -9,13 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 // A todo's plan (#1683, docs/assistant/todos.md "Due date, reminder, priority"): when it is due (a moment, or a day in the
@@ -43,12 +44,13 @@ func (t *Todo) setPlan(row db.TodoRow) {
 	t.InboxItem = row.InboxItem
 	t.PartOf, t.After = row.PartOf, slices.Clone(row.After)
 	t.RequireAcceptedAfter = row.RequireAcceptedAfter
-	t.Responsible = cloneResponsible(row.Responsible)
+	t.Responsible = todolist.CloneResponsible(row.Responsible)
 	t.Audience = row.Audience
 	t.DirectionID, t.directionStored = row.DirectionID, row.DirectionStored
 	t.ConversationID = row.ConversationID
 	t.WaitingKind, t.WaitingOn = row.WaitingKind, row.WaitingOn
 	t.SplitFrom, t.MergedInto = row.SplitFrom, row.MergedInto
+	t.CoveredBy = row.CoveredBy
 	t.ItemType = row.ItemType
 	t.Quiet = row.Quiet
 }
@@ -70,12 +72,13 @@ func (t *Todo) keepPlan(row *db.TodoRow) {
 	row.InboxItem = t.InboxItem
 	row.PartOf, row.After = t.PartOf, slices.Clone(t.After)
 	row.RequireAcceptedAfter = t.RequireAcceptedAfter
-	row.Responsible = cloneResponsible(t.Responsible)
+	row.Responsible = todolist.CloneResponsible(t.Responsible)
 	row.Audience = t.Audience
 	row.DirectionID, row.DirectionStored = t.DirectionID, t.directionStored
 	row.ConversationID = t.ConversationID
 	row.WaitingKind, row.WaitingOn = t.WaitingKind, t.WaitingOn
 	row.SplitFrom, row.MergedInto = t.SplitFrom, t.MergedInto
+	row.CoveredBy = t.CoveredBy
 	row.ItemType = t.ItemType
 	row.Quiet = t.Quiet
 }
@@ -218,18 +221,7 @@ func utcPtr(t *time.Time) *time.Time {
 	return &u
 }
 
-// todoPriority is priority as it is stored: "" for normal (or none given), high, low.
-func todoPriority(p string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(p)) {
-	case "", "normal":
-		return "", nil
-	case db.PriorityHigh:
-		return db.PriorityHigh, nil
-	case db.PriorityLow:
-		return db.PriorityLow, nil
-	}
-	return "", fmt.Errorf("priority must be high, normal or low, not %q", p)
-}
+func todoPriority(p string) (string, error) { return tododir.Priority(p) }
 
 // todoAudience validates an optional to-do audience: "", "human", or "autonomous" (#14619).
 func todoAudience(a string) (string, error) {
@@ -277,11 +269,7 @@ func (s *Service) createTodoFromWithImages(ctx context.Context, title, notes, in
 }
 
 func newPlannedTodo(title, notes string, plan db.TodoEdit) db.TodoRow {
-	now := time.Now().UTC()
-	row := db.TodoRow{ID: "todo_" + randomHex(8), Title: title, Notes: notes, CreatedAt: now, UpdatedAt: now}
-	plan.Title, plan.Notes, plan.Done = nil, nil, nil
-	plan.Apply(&row, now)
-	return row
+	return lifecycle.PlannedTodo("todo_"+randomHex(8), title, notes, plan, time.Now().UTC())
 }
 
 // createDirectionTodo makes a piece of leader's direction (#5846): a todo with plan's due date, reminder, priority and
@@ -477,18 +465,17 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		}
 		row = &r
 	}
-	var beforeWrite func(*Todo) bool
 	var hold error
-	if closeGuard != nil && s.todoDB() == nil || e.Origin != nil {
-		beforeWrite = func(live *Todo) bool {
-			if closeGuard != nil && s.todoDB() == nil {
-				hold = closeGuard(*live)
-			}
-			if hold == nil && e.Origin != nil {
-				live.Origin = row.Origin
-			}
-			return hold == nil
+	wasOpen := false
+	beforeWrite := func(live *Todo) bool {
+		wasOpen = live.DoneAt == nil
+		if closeGuard != nil && s.todoDB() == nil {
+			hold = closeGuard(*live)
 		}
+		if hold == nil && e.Origin != nil {
+			live.Origin = row.Origin
+		}
+		return hold == nil
 	}
 	out, doneKeys, applied := s.setTodoRow(id, *row, beforeWrite)
 	unlock()
@@ -503,13 +490,15 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		if cur.failedStart() && !out.failedStart() {
 			s.republishTodoPlan(ctx, cur)
 			if row.DoneAt != nil {
+				s.evaluateTodoAfterDependents(ctx, id)
 				s.evaluateParentCloseoutForChild(ctx, id)
 			}
 		}
 	}
-	if cur.DoneAt == nil && row.DoneAt != nil {
-		// Done by the user: what the task came to goes in its decisions and its projects' timelines (#2820). cur
-		// still has the agents that were working on it.
+	if wasOpen && row.DoneAt != nil {
+		// Done by THIS edit (the live row was open under the writer lock just before): what the task came to goes in
+		// its decisions and its projects' timelines (#2820). cur still has the agents that were working on it. A close
+		// that won first leaves wasOpen false, so its own edit tells and this one's mark cannot silence it (#18759).
 		var runningReviewID string
 		if out.Supervision != nil && out.Supervision.AutoReview != nil && out.Supervision.AutoReview.State == autoRunning {
 			runningReviewID = out.Supervision.AutoReview.ID
@@ -526,9 +515,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		s.askTodoClosed(context.WithoutCancel(ctx), id, row.Title) // a question's to-do closed unanswered (ask_todo.go)
 		maySatisfyAfter := row.StartError == "" && row.DoneBy != db.DoneByCancelled
 		s.onTodoWorkspaceReleased(ctx, cur, maySatisfyAfter)
-		if maySatisfyAfter {
-			s.evaluateTodoAfterDependents(ctx, id)
-		}
+		s.evaluateTodoAfterDependents(ctx, id)
 		s.evaluateParentCloseoutForChild(ctx, id)
 	}
 	if reopening && row.DoneAt == nil && (cur.DoneAt != nil || e.RestartWorkAt != nil ||
@@ -620,22 +607,10 @@ func (s *Service) remindSoon() {
 	}
 }
 
-// startTodoReminders starts the shared loop after recovery, with the legacy runner for builds and settings without
-// a module job.
-func (s *Service) startTodoReminders(ctx context.Context) {
-	for _, job := range s.modules.BackgroundJobs() {
-		if job.Name == modapi.TodoRemindersJob {
-			go s.runModuleJob(ctx, job)
-			return
-		}
-	}
-	go s.remindLoop(ctx)
-}
-
 // remindLoop pushes the todos' reminders when they are due, sleeping until the next one.
 func (s *Service) remindLoop(ctx context.Context) {
 	wake := s.todos.remindWakeup()
-	for {
+	for ctx.Err() == nil {
 		wait := remindIdle
 		if s.todoDB() != nil && s.ensureTodosLoaded(ctx) == nil || s.todosLoaded() {
 			if next := s.remindDue(ctx, time.Now()); !next.IsZero() {

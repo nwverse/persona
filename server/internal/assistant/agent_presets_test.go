@@ -9,11 +9,12 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Agent presets for Agents (#14672, agent_presets.go): an Agent starts another on a tier of the profile in use, as
-// the assistant does with agent_start, and reads beforehand which presets each computer can start.
+// Agent presets for Agents (#14672, models/agent_presets.go): an Agent starts another on a tier of the profile in
+// use, as the assistant does with agent_start, and reads beforehand which presets each computer can start.
 
 // presetsA2AFixture is memA2AFixture (an Agent on mac, A2A on its default scope) with Agent dispatch on and the starts
 // answered: mac has Claude Code and box a Codex wrapper, gateway. The profile in use has review, which runs gateway
@@ -45,8 +46,10 @@ func presetsA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2aCa
 	return s, h, st, parent
 }
 
-// presetsCall is the Agent's call of an Agent tool (A2A or dispatch).
 func presetsCall(ctx context.Context, s *Service, parent a2aCaller, tool, args string) proto.ToolResult {
+	if tool == "dispatch_start" {
+		ctx = devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, tool, json.RawMessage(args), "bypass"))
+	}
 	return s.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, tool, json.RawMessage(args), false)
 }
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -21,7 +22,7 @@ import (
 // a section, and their Undo (docs/assistant/inbox.md"Clean up all"). Done stays in Persona, as for one item: Feishu, the mail
 // servers and the connectors are not told.
 
-// inboxBulkMax caps one request (the list holds a few hundred items at most).
+// inboxBulkMax caps Add to to-dos (an item makes a to-do); filing is bounded by its body's size (inboxreconcile, #31188).
 const inboxBulkMax = 1000
 
 // Why an item of a bulk request was left as it was.
@@ -181,15 +182,22 @@ func (s *Service) setInboxBulkTodos(ctx context.Context, action string, targets 
 	}
 	b.mu.Unlock()
 	failed := s.saveInboxFilings(ctx, writes)
+	var settledIDs []string
 	b.mu.Lock()
 	for _, w := range writes {
 		if failed[w.it.ID] {
 			res.Failed = append(res.Failed, w.it.ID)
 		} else {
 			res.Changed = append(res.Changed, w.it.listed())
+			if done && (action == bulkDone || action == bulkDismiss) {
+				settledIDs = append(settledIDs, w.it.ID)
+			}
 		}
 	}
 	b.mu.Unlock()
+	for _, id := range settledIDs {
+		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
+	}
 	slices.Sort(res.Failed)
 	return res
 }

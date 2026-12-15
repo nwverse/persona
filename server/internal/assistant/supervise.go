@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -58,8 +60,7 @@ const (
 	reworkLowROIEdge     = "low_roi_edge"
 )
 
-func validReworkKind(kind string) bool     { return taskapp.ValidReworkKind(kind) }
-func isStalledReworkKind(kind string) bool { return taskapp.IsStalledReworkKind(kind) }
+func validReworkKind(kind string) bool { return taskapp.ValidReworkKind(kind) }
 
 // Supervision is a supervised task's ledger, as the apps get it on the todo (supervision).
 type Supervision struct {
@@ -95,6 +96,7 @@ type Supervision struct {
 	// owner with no card they can answer (supervise_cardless.go); one hand-back per review round, nil outside
 	// pending_review and on every new review round.
 	CardlessToldAt *time.Time `json:"cardless_told_at,omitempty"`
+	ResumedAt      *time.Time `json:"resumed_at,omitempty"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 	// Progress: what its agent last reported to the supervisor (report_to_supervisor, agent_control.go). A live
 	// reading kept in memory only (the next report brings it back after a restart), and apart from UpdatedAt, which
@@ -104,6 +106,10 @@ type Supervision struct {
 	// OwnerWork keeps the latest authenticated owner instruction and Persona assignment per linked Agent session.
 	// The instruction excerpts stay private to the ledger.
 	OwnerWork []ownerSessionWork `json:"-"`
+	// Transient validated bytes for this process's next ledger write; never marshaled. row()
+	// attaches them only while the latest review is still the one they were prepared for.
+	decisionAskKey string
+	decisionImages []db.DecisionImageInput
 }
 
 // assigned records a current ownership decision, rather than a pre-policy legacy ledger.
@@ -148,17 +154,19 @@ type TaskReview struct {
 	Note                string           `json:"note,omitempty"`
 	// UserCheck: an accepted review that still wants the owner to look themselves (task_review user_check): its
 	// "Please verify" waits for them instead of being passed by the supervisor (acceptance_supervisor.go, #3240).
-	UserCheck bool         `json:"user_check,omitempty"`
-	Links     []visualLink `json:"links,omitempty"`
-	Link      string       `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
-	// VerifiedDelivery keeps the checked delivery when acceptance is deferred to the owner's Pass.
-	VerifiedDelivery *reviewDelivery  `json:"verified_delivery,omitempty"`
-	DeliveryRecheck  *deliveryRecheck `json:"delivery_recheck,omitempty"`
+	UserCheck            bool                                `json:"user_check,omitempty"`
+	Links                []visualLink                        `json:"links,omitempty"`
+	Link                 string                              `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
+	Cannot               bool                                `json:"cannot,omitempty"`
+	VerifiedDelivery     *reviewDelivery                     `json:"verified_delivery,omitempty"`
+	DeliveryRecheck      *deliveryRecheck                    `json:"delivery_recheck,omitempty"`
+	DeliveryVerification *assistantwire.DeliveryVerification `json:"delivery_verification,omitempty"`
 	// UnconfirmedOwnerInstructions records the number of linked sessions with an owner instruction outside the last assignment.
 	UnconfirmedOwnerInstructions int `json:"unconfirmed_owner_instructions,omitempty"`
-	// DeferredScope and FollowUpTodoID record what an accepted review handed back or assigned separately.
+	// DeferredScope, FollowUpTodoID, and FollowUpMode record what an accepted review handed back or disposed of separately.
 	DeferredScope  string `json:"deferred_scope,omitempty"`
 	FollowUpTodoID string `json:"follow_up_todo_id,omitempty"`
+	FollowUpMode   string `json:"follow_up_mode,omitempty"`
 	// A needs_user review's decision (#3804, decision.go): why only the owner can decide, what is to be decided, the
 	// option recommended, the options (the recommended first) and what waiting costs.
 	WhyOwner       string           `json:"why_owner,omitempty"`
@@ -192,6 +200,8 @@ type TaskReview struct {
 	DeployObservation parkDeploymentObservation `json:"deploy_observation,omitzero"`
 	// ParkEndedAt is recorded when this wait is replaced or resolved, so its time is excluded from stalled checks.
 	ParkEndedAt time.Time `json:"park_ended_at,omitzero"`
+	// ParkRestoredAt records the last unrelated turn that returned this review to waiting.
+	ParkRestoredAt time.Time `json:"park_restored_at,omitzero"`
 	// Evidence is absent on legacy parks. A new park records its external wait, inspected source receipt and
 	// recording conversation here, in the existing Reviews JSON; it needs no new state store.
 	Evidence *ParkEvidence `json:"evidence,omitempty"`
@@ -236,7 +246,8 @@ type TaskReview struct {
 // says is the owner's: when it was judged and the judge's reason. It goes to the supervisor, never straight to the
 // owner (noteOwnerWait). PushPending and NotifiedAt are what earlier versions recorded of their own push to the owner;
 // they are read and kept, never set. CardlessToldAt records this wait's own card-less hand-back independently of the
-// pending_review round marker on Supervision.
+// pending_review round marker on Supervision. InteractionID names the exact pending ask_user card this wait is bound
+// to; the answer to that card ends the wait.
 type OwnerWait struct {
 	Work           time.Time  `json:"work"`
 	At             time.Time  `json:"at"`
@@ -244,6 +255,7 @@ type OwnerWait struct {
 	PushPending    bool       `json:"push_pending,omitempty"`
 	NotifiedAt     *time.Time `json:"notified_at,omitempty"`
 	CardlessToldAt *time.Time `json:"cardless_told_at,omitempty"`
+	InteractionID  string     `json:"interaction_id,omitempty"`
 }
 
 type ReviewCheck = assistantwire.ReviewCheck
@@ -253,6 +265,7 @@ func (v *Supervision) clone() *Supervision {
 		return nil
 	}
 	out := *v
+	out.decisionAskKey, out.decisionImages = "", nil
 	out.AcceptanceRecheck = nil
 	if p := pendingDeliveryRecheck(v); p != nil {
 		out.AcceptanceRecheck = &acceptanceRecheckStatus{Reason: p.Reason, RequestedAt: p.At, Queued: p.QueuedAt != nil}
@@ -336,28 +349,14 @@ func (v *Supervision) clone() *Supervision {
 	out.AutoReviewRunning = out.AutoReview != nil && out.AutoReview.State == autoRunning
 	if v.Waits != nil {
 		w := *v.Waits
-		if v.Waits.NotifiedAt != nil {
-			at := *v.Waits.NotifiedAt
-			w.NotifiedAt = &at
-		}
-		if v.Waits.CardlessToldAt != nil {
-			at := *v.Waits.CardlessToldAt
-			w.CardlessToldAt = &at
-		}
+		w.NotifiedAt = taskapp.CloneTime(v.Waits.NotifiedAt)
+		w.CardlessToldAt = taskapp.CloneTime(v.Waits.CardlessToldAt)
 		out.Waits = &w
 	}
-	if v.PendingSince != nil {
-		at := *v.PendingSince
-		out.PendingSince = &at
-	}
-	if v.FollowedUpAt != nil {
-		at := *v.FollowedUpAt
-		out.FollowedUpAt = &at
-	}
-	if v.CardlessToldAt != nil {
-		at := *v.CardlessToldAt
-		out.CardlessToldAt = &at
-	}
+	out.PendingSince = taskapp.CloneTime(v.PendingSince)
+	out.FollowedUpAt = taskapp.CloneTime(v.FollowedUpAt)
+	out.CardlessToldAt = taskapp.CloneTime(v.CardlessToldAt)
+	out.ResumedAt = taskapp.CloneTime(v.ResumedAt)
 	out.Investigation = v.Investigation.clone()
 	out.Parked = out.parked()
 	return &out
@@ -379,20 +378,10 @@ func (v *Supervision) reviewerReworkRounds(reopenedAt *time.Time) int {
 	if v == nil {
 		return 0
 	}
-	n := 0
-	for i := len(v.Reviews) - 1; i >= 0; i-- {
+	return taskapp.ReviewerReworkRounds(reopenedAt, len(v.Reviews), func(i int) (time.Time, string, string, bool) {
 		r := v.Reviews[i]
-		if reopenedAt != nil && r.At.Before(*reopenedAt) {
-			break
-		}
-		if (r.Verdict == reviewAccepted && !r.UserCheck) || r.Verdict == reviewCancelled {
-			break
-		}
-		if r.By == reviewerBy && r.Verdict == reviewRework {
-			n++
-		}
-	}
-	return n
+		return r.At, r.Verdict, r.By, r.UserCheck
+	})
 }
 
 // resetReopenedUserCheck mirrors the store's reopen and also reads rows written before the ledger reset was atomic.
@@ -414,6 +403,119 @@ func (t *Todo) resetReopenedUserCheck(resetAt time.Time) {
 	}
 }
 
+// activeTimeSince discounts owner-wait intervals; the interval classification is ownerwait.Interval, and the
+// overlap arithmetic stays in taskapp.ActiveTimeOutsideParks.
+func (v *Supervision) activeTimeSince(since, now time.Time) time.Duration {
+	return taskapp.ActiveTimeOutsideParks(since, now, len(v.Reviews), func(i int) (time.Time, time.Time) {
+		r := v.Reviews[i]
+		next, hasNext := time.Time{}, i+1 < len(v.Reviews)
+		if hasNext {
+			next = v.Reviews[i+1].At
+		}
+		return ownerwait.Interval(r.Verdict, r.UserCheck, r.At, r.ParkEndedAt, next, hasNext, v.State, v.UpdatedAt, now)
+	})
+}
+
+func (s *Service) registerAskUserOwnerWait(ctx context.Context, id, ixID, reason string) {
+	if id == "" || ixID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+		work, ok := ownerwait.RegisterDecision(v.Waits != nil, v.State, v.UpdatedAt, now, ixID)
+		if !ok {
+			return false
+		}
+		v.Waits = &OwnerWait{Work: work, At: now, Reason: ownerwait.ClipReason(reason), InteractionID: ixID}
+		return true
+	}); err != nil {
+		s.logf("task %s: register ask_user owner wait %s: %v", id, ixID, err)
+	}
+}
+
+func (s *Service) clearAskUserOwnerWait(ctx context.Context, ix proto.Interaction, r proto.Resolution) bool {
+	id := string(ix.TodoID)
+	if id == "" {
+		return false
+	}
+	cleared := false
+	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+		bound := ""
+		if v.Waits != nil {
+			bound = v.Waits.InteractionID
+		}
+		if !ownerwait.MatchesAnswer(bound, ix, r) {
+			return false
+		}
+		v.Waits, cleared = nil, true
+		return true
+	}); err != nil {
+		s.logf("task %s: clear ask_user owner wait %s: %v", id, ix.ID, err)
+		return false
+	}
+	return cleared
+}
+
+func (s *Service) bindExplicitAskTodo(ctx context.Context, machine, session, explicit string) (string, bool) {
+	id := strings.TrimSpace(explicit)
+	if id == "" || s.ensureTodosLoaded(ctx) != nil {
+		return "", false
+	}
+	t, ok := s.todoNow(id)
+	if !ok || t.DoneAt != nil || t.Cancelled() {
+		return "", false
+	}
+	// A task may not yet have a supervision ledger row; canReviewLedger handles a nil ledger, and the active-agent
+	// match below still binds the calling worker.
+	if t.Supervision != nil && s.canReviewLedger(ctx, session, t, t.Supervision) {
+		return id, true
+	}
+	for _, a := range t.Agents {
+		if a.SessionID == session && a.MachineID == machine && a.active() {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+func parkedDueReminder(r *TaskReview, key string) (int, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return taskapp.ParkReminderReceipt(key, parkKey(r), !r.DueAt.IsZero(), r.DueResends)
+}
+
+func (s *Service) restoreParkAfterSideTurn(ctx context.Context, id string, work time.Time) {
+	now := time.Now().UTC()
+	absorb := false
+	_, changed, err := s.updateSupervisionAt(ctx, id, now, func(v *Supervision) bool {
+		if len(v.Reviews) == 0 {
+			return false
+		}
+		r := &v.Reviews[len(v.Reviews)-1]
+		blocked := r.Verdict != reviewParked || r.AgentWait != nil || r.Handoff != nil || r.Decided != "" || r.Reply != nil ||
+			r.ExternalPR != nil && r.ExternalPR.wakes(r) || r.ExternalIssue != nil && r.ExternalIssue.State == "closed" ||
+			r.DeployObservation.Commit != "" || r.WatchObservation != nil && r.WatchObservation.Hit ||
+			r.Evidence != nil && r.Evidence.WakeOn != nil && r.Evidence.WakeOn.Woke != nil
+		var restored bool
+		restored, absorb = taskapp.RestoreParkAfterSideTurn(&v.State, r.Until, work, now, &r.ParkEndedAt, &r.ParkRestoredAt, blocked)
+		if restored {
+			v.ResumedAt = nil
+		}
+		return restored
+	})
+	if err != nil {
+		s.logf("task %s: restore park after unrelated side turn: %v", id, err)
+		return
+	}
+	if changed {
+		s.logf("task %s: unrelated turn ended; restored the original park", id)
+	}
+	if absorb && s.storeTaskCheck(ctx, id, nil) {
+		s.todosChanged(ctx)
+	}
+}
+
 // supervisionStore is what the ledgers keep in the database; a store without it keeps them in memory only.
 type supervisionStore interface {
 	ListTodoSupervision(ctx context.Context) ([]db.TodoSupervisionRow, error)
@@ -431,7 +533,7 @@ func (s *Service) supervisionDB() supervisionStore {
 
 func supervisionFromRow(r db.TodoSupervisionRow) *Supervision {
 	v := &Supervision{Supervisor: r.Supervisor, SupervisorSource: r.SupervisorSource, DoneWhen: r.DoneWhen, Criteria: r.Criteria, ExpectMinutes: r.ExpectMinutes, State: r.State, Round: r.Round,
-		PendingSince: r.PendingSince, CardlessToldAt: r.CardlessToldAt, FollowedUpAt: r.FollowedUpAt, UpdatedAt: r.UpdatedAt}
+		PendingSince: r.PendingSince, CardlessToldAt: r.CardlessToldAt, FollowedUpAt: r.FollowedUpAt, ResumedAt: r.ResumedAt, UpdatedAt: r.UpdatedAt}
 	_ = json.Unmarshal(r.Reviews, &v.Reviews)
 	if len(r.OwnerWork) > 0 {
 		_ = json.Unmarshal(r.OwnerWork, &v.OwnerWork)
@@ -467,12 +569,6 @@ func (v *Supervision) stalledReworkRounds() int {
 	})
 }
 
-// reworkBlocked checks whether a rework of kind is blocked by either the overall safety valve
-// (maxTotalReworkRounds) or the strict stalled/low-ROI circuit breaker (maxReworkRounds).
-func (v *Supervision) reworkBlocked(kind string) (blocked, safetyCap bool, count int) {
-	return v.reworkBlockedForPolicy(kind, false)
-}
-
 func (v *Supervision) reworkBlockedForPolicy(kind string, modelLed bool) (blocked, safetyCap bool, count int) {
 	return v.reworkBlockedWithLimit(kind, modelLed, maxReworkRounds)
 }
@@ -505,10 +601,17 @@ func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
 	if v.Investigation != nil {
 		investigation, _ = json.Marshal(v.Investigation)
 	}
-	return db.TodoSupervisionRow{TodoID: todoID, InvestigationFindings: investigation, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
+	row := db.TodoSupervisionRow{TodoID: todoID, InvestigationFindings: investigation, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
 		State: v.State, Round: v.Round, Reviews: raw, AutoReview: auto, Waits: waits, OwnerWork: ownerWork,
-		PendingSince: v.PendingSince, CardlessToldAt: v.CardlessToldAt, FollowedUpAt: v.FollowedUpAt, UpdatedAt: v.UpdatedAt,
+		PendingSince: v.PendingSince, CardlessToldAt: v.CardlessToldAt, FollowedUpAt: v.FollowedUpAt, ResumedAt: v.ResumedAt, UpdatedAt: v.UpdatedAt,
 		StateGuard: db.TodoSupervisionGuard{PriorAt: &v.UpdatedAt}}
+	if len(v.Reviews) > 0 && v.decisionAskKey != "" {
+		last := v.Reviews[len(v.Reviews)-1]
+		if last.Verdict == reviewNeedsUser {
+			row.DecisionAskKey, row.DecisionImages = v.decisionAskKey, v.decisionImages
+		}
+	}
+	return row
 }
 
 func cleanDoneWhen(list []string) []string { return taskapp.CleanDoneWhen(list) }
@@ -554,7 +657,7 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		changed := false
 		if v.State == reviewAccepted || v.State == reviewCancelled {
-			v.State, v.Round, v.StalledReworkRounds, v.Waits = "", 0, 0, nil
+			v.State, v.Round, v.StalledReworkRounds, v.Waits, v.ResumedAt = "", 0, 0, nil, nil
 			changed = true
 		}
 		// A new Agent round is distinct evidence even when a scope already cleared the terminal state, so there is no
@@ -624,6 +727,11 @@ func (s *Service) updateSupervisionWithCloseBody(ctx context.Context, id string,
 		}
 	}()
 	v, changed, err := func() (Supervision, bool, error) {
+		if closing.accepted {
+			// Serialize accepted reviews with turn starts (completionMu -> todos.writing -> supervise.writeMu).
+			s.tasks.completionMu.Lock()
+			defer s.tasks.completionMu.Unlock()
+		}
 		// Match guarded supervision writes: the to-do writer must be acquired before the ledger writer.
 		s.todos.writing.Lock()
 		defer s.todos.writing.Unlock()
@@ -730,6 +838,9 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 				r.ParkEndedAt = v.UpdatedAt
 				if i+1 < len(v.Reviews) {
 					r.ParkEndedAt = v.Reviews[i+1].At
+					if r.AgentWait != nil && taskapp.FenceSupersededAgentWait(r.AgentWait.Outcome, r.AgentWait.WakeSentAt, r.Until, r.ParkEndedAt) {
+						r.WatchStopped, r.AgentWait.Outcome, r.AgentWait.WakeSentAt = true, agentWaitOutcomeCancelled, r.ParkEndedAt
+					}
 				}
 				break
 			}

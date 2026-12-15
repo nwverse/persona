@@ -17,7 +17,7 @@ import (
 
 // The owner's choice of the memory extension's standing budget is validated by the profile and applied by memoryapp.StandingBudget; the assembly cases below cover the byte behavior.
 
-// The assembler takes as many bytes of standing entries as each choice allows, newest (most important) first, never more than the largest tier (32768 after H5) whatever it is told.
+// The assembler takes as many bytes of standing entries as each choice allows, newest (most important) first, never more than the largest tier, whatever it is told.
 func TestMemoryExtensionStandingChoiceAssembles(t *testing.T) {
 	ext := budgetEntries(memoryExtensionIDPrefix+"qa-", 40, 500) // 20000 bytes
 	for _, c := range []struct {
@@ -222,7 +222,7 @@ func TestMemoryExtensionStandingSettingTool(t *testing.T) {
 	ctx := context.Background()
 	s := newServiceOn(t, newFakeHub().withMachine(), &memStore{})
 	var st ownSetting
-	for _, o := range s.ownSettings() {
+	for _, o := range s.ownSettings(t.Context()) {
 		if o.Key == "assistant.memory_extension_standing_bytes" {
 			st = o
 		}

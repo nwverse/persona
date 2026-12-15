@@ -115,7 +115,7 @@ func TestAgentSessionArchiveActivityPermanentlyRestores(t *testing.T) {
 func TestFleetReadsPersistArchiveActivityRestore(t *testing.T) {
 	for name, read := range map[string]func(*Service){
 		"publish": func(s *Service) { s.publishList("mac") },
-		"live":    func(s *Service) { s.fleetInputsForRound(map[string][]proto.Session{}, nil) },
+		"live":    func(s *Service) { s.fleetLive().FleetInputsForRound(map[string][]proto.Session{}, nil) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			ft, rows := archiveTestService(t)
@@ -250,8 +250,8 @@ func TestAgentSessionArchiveValidation(t *testing.T) {
 		}
 	}
 	// A finished turn awaiting the user's reply is idle: archiving it is the user's answer ("Delete chat" took it too).
-	if agentArchiveBusy(proto.Session{AwaitsReply: true, Status: proto.StatusIdle}) {
-		t.Fatal("an idle agent awaiting a reply counted as busy")
+	if agentArchiveBusy(proto.Session{AwaitsReply: true, Status: proto.StatusIdle, Background: []proto.BackgroundTask{{Kind: "shell", Daemon: true}}}) {
+		t.Fatal("an idle agent awaiting a reply with only a daemon counted as busy")
 	}
 	for _, variant := range []struct {
 		row  proto.Session

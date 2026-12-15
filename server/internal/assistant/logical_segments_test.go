@@ -17,7 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,7 +54,7 @@ func TestLogicalUserInputsKeepsExcerptsWithinVisibleSegments(t *testing.T) {
 		inputs := transcript.UserInputPositions(items)
 		return proto.UserInputIndex{Total: len(inputs), History: "h1", Inputs: inputs}, nil
 	})
-	raw, err := s.logicalHistoryCall(t.Context(), d, c, DeviceSessionItems, json.RawMessage(`{"user_inputs":true}`))
+	raw, err := s.logicalHistory().Call(t.Context(), d, c, DeviceSessionItems, json.RawMessage(`{"user_inputs":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestLogicalHistoryProjectsDatabaseAcrossSegmentsAndFrozenTail(t *testing.T)
 	}
 	c := activatePair(t, d)
 	after := 0
-	page, err := s.logicalHistoryPage(ctx, d, c, historyParams{After: &after, LazyImages: true})
+	page, err := s.logicalHistory().Page(ctx, d, c, historyParams{After: &after, LazyImages: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,16 +99,16 @@ func TestLogicalHistoryProjectsDatabaseAcrossSegmentsAndFrozenTail(t *testing.T)
 	if err = d.PutSetting(ctx, conversationHistoryKey, map[string]bool{"enabled": false}); err != nil {
 		t.Fatal(err)
 	}
-	page, err = s.logicalHistoryPage(ctx, d, c, historyParams{After: &after, LazyImages: true})
+	page, err = s.logicalHistory().Page(ctx, d, c, historyParams{After: &after, LazyImages: true})
 	if err != nil || len(page.Items) != 4 {
 		t.Fatalf("phase-1 rollback disabled logical reads: %+v %v", page, err)
 	}
-	raw, err := s.logicalFullItem(ctx, c, "session.image", historyParams{ItemID: "segment:two:line4#0"})
+	raw, err := s.logicalHistory().FullItem(ctx, c, "session.image", historyParams{ItemID: "segment:two:line4#0"})
 	if err != nil || !strings.Contains(string(raw), "eA==") {
 		t.Fatalf("logical image: %s %v", raw, err)
 	}
 	before := 8
-	page, err = s.logicalHistoryPage(ctx, d, c, historyParams{Before: &before, Turns: 2, FoldWork: true})
+	page, err = s.logicalHistory().Page(ctx, d, c, historyParams{Before: &before, Turns: 2, FoldWork: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -636,7 +636,7 @@ func TestLogicalRootTransportSurvivesItsPhysicalMachine(t *testing.T) {
 	if err := d.BeginConversationSwitch(ctx, "removed-source", "retained-chat", db.ConversationSwitch{OperationID: "switch", ExpectedEpoch: 1, SourceSegment: "retained-first", Request: json.RawMessage(`{}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, "removed-source", "retained-chat", "switch", conversationlog.Segment{ID: "retained-second", MachineID: "server", SessionID: "active-retained", Engine: "codex"}, db.SegmentRoute{}, 7); err != nil {
+	if err := d.PrepareConversationSegment(ctx, "removed-source", "retained-chat", "switch", logwire.Segment{ID: "retained-second", MachineID: "server", SessionID: "active-retained", Engine: "codex"}, db.SegmentRoute{}, 7); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.ActivateConversationSegment(ctx, "removed-source", "retained-chat", "switch", 1); err != nil {
@@ -683,7 +683,7 @@ func TestLogicalForwardRollbackRestoresALaterSourceSegment(t *testing.T) {
 	if err := d.PutConversationHandoff(ctx, "server", "side-chat", "second-switch", json.RawMessage(`{"summary":"second summary"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, "server", "side-chat", "second-switch", conversationlog.Segment{ID: "three", MachineID: "server", SessionID: "third-chat", Engine: "pi", Launcher: "pi"}, db.SegmentRoute{}, 3); err != nil {
+	if err := d.PrepareConversationSegment(ctx, "server", "side-chat", "second-switch", logwire.Segment{ID: "three", MachineID: "server", SessionID: "third-chat", Engine: "pi", Launcher: "pi"}, db.SegmentRoute{}, 3); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.ActivateConversationSegment(ctx, "server", "side-chat", "second-switch", 2); err != nil {
@@ -797,6 +797,7 @@ func TestLogicalPhysicalDeliveryRequiresPositiveRefusalEvidence(t *testing.T) {
 		refused bool
 	}{
 		{errors.New("connection lost after physical dispatch"), false},
+		{&rpc.Error{Message: "the process is gone after physical dispatch"}, false},
 		{context.DeadlineExceeded, false},
 		{rpc.ErrClosed, false},
 		{apierr.ErrOffline, true},
@@ -1391,7 +1392,7 @@ func TestLogicalProviderScopeUsesTheActualExecutionMachine(t *testing.T) {
 	if err := d.BeginConversationSwitch(ctx, "former-machine", "stable-chat", db.ConversationSwitch{OperationID: "switch", ExpectedEpoch: 1, SourceSegment: "scoped-source", Request: json.RawMessage(`{}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, "former-machine", "stable-chat", "switch", conversationlog.Segment{ID: "scoped-target", MachineID: "server", SessionID: "physical-scoped", Engine: "codex", Launcher: "target-only"}, db.SegmentRoute{}, 2); err != nil {
+	if err := d.PrepareConversationSegment(ctx, "former-machine", "stable-chat", "switch", logwire.Segment{ID: "scoped-target", MachineID: "server", SessionID: "physical-scoped", Engine: "codex", Launcher: "target-only"}, db.SegmentRoute{}, 2); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.ActivateConversationSegment(ctx, "former-machine", "stable-chat", "switch", 1); err != nil {
@@ -1606,7 +1607,7 @@ func TestLogicalHistoryFoldRangeSkipsPriorFrozenSegmentsAndBoundsMore(t *testing
 		}, nil
 	})
 	from, through := 8, 10
-	page, err := s.logicalHistoryPage(ctx, d, c, historyParams{From: &from, Through: &through, LazyImages: true})
+	page, err := s.logicalHistory().Page(ctx, d, c, historyParams{From: &from, Through: &through, LazyImages: true})
 	if err != nil {
 		t.Fatalf("segment 2 fold read failed: %v", err)
 	}
@@ -1619,7 +1620,7 @@ func TestLogicalHistoryFoldRangeSkipsPriorFrozenSegmentsAndBoundsMore(t *testing
 	// Expanding a fold strictly inside retired segment 1 (2..4 within FrozenEnd=6) must not report more=true.
 	called = nil
 	seg1From, seg1Through := 2, 4
-	seg1Page, err := s.logicalHistoryPage(ctx, d, c, historyParams{From: &seg1From, Through: &seg1Through, LazyImages: true})
+	seg1Page, err := s.logicalHistory().Page(ctx, d, c, historyParams{From: &seg1From, Through: &seg1Through, LazyImages: true})
 	if err != nil {
 		t.Fatalf("segment 1 fold read failed: %v", err)
 	}
@@ -1651,7 +1652,7 @@ func TestLogicalHistoryFoldRangeFinishesFrozenSegmentBeforeSuccessor(t *testing.
 		}, nil
 	})
 	from, through := 2, 9
-	page, err := service.logicalHistoryPage(t.Context(), store, conversation, historyParams{From: &from, Through: &through, LazyImages: true})
+	page, err := service.logicalHistory().Page(t.Context(), store, conversation, historyParams{From: &from, Through: &through, LazyImages: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1667,7 +1668,7 @@ func TestLogicalMultiSegmentActiveSendsPassRestoreAndQueueWithoutUndelivered(t *
 	seg2.Launcher, seg2.SourceHistory = "codex", "h2"
 	st := newLogicalHistoryMemStore(db.LogicalConversation{
 		MachineID: "server", SessionID: "side-chat", Epoch: 2, History: "logical-multi", Revision: 2,
-		Segments: []conversationlog.Segment{seg1, seg2},
+		Segments: []logwire.Segment{seg1, seg2},
 	})
 	s, f := newQuietServiceOn(t, st)
 	ctx := t.Context()

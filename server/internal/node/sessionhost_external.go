@@ -72,7 +72,7 @@ func launchHostedProcess(parent context.Context, dataDir, conv, runtime string, 
 	if err := runnerSlots.acquireRunnerSlot(parent, conv, r); err != nil {
 		return nil, err
 	}
-	release := func() { runnerSlots.release(conv, r) }
+	release := func() { runnerSlots.release(r) }
 	r.cleanup = release
 	if _, err := noderunner.Reclaim(parent, dataDir, conv); err != nil {
 		r.cleanup()
@@ -320,7 +320,7 @@ func adoptRunner(e sessionhost.Hosted, s *runnerHostStream) (*runnerProcess, err
 	if err := runnerSlots.acquireRunnerSlot(context.Background(), conv, r); err != nil {
 		return nil, err
 	}
-	r.cleanup = func() { runnerSlots.release(conv, r) }
+	r.cleanup = func() { runnerSlots.release(r) }
 	r.attach(s.client, s.meta, e.OutSeq)
 	return r, nil
 }
@@ -436,11 +436,6 @@ func (c *agyCompanion) supervise(dataDir, socket string) {
 	}
 }
 
-// agyCompanionDataDir is the data directory whose runners hold the Antigravity companion: the runtime socket's
-// directory, which is the node's data directory (identity.SocketDir), so the session host the handover lists is the
-// same one.
-var agyCompanionDataDir = func(rh *RuntimeHost) string { return filepath.Dir(rh.path) }
-
 // newAgyCompanionConv names a companion's runner: short, since the runner's socket path must fit a Unix socket
 // address, and new for every launch, so a companion stopping never holds up the next one.
 func newAgyCompanionConv() string { return "agyc-" + randHex(4) }
@@ -451,7 +446,7 @@ func (rh *RuntimeHost) launchAgyCompanion(ctx context.Context, agyBin, instance 
 	if err != nil {
 		return nil, err
 	}
-	r, err := launchHostedProcess(ctx, agyCompanionDataDir(rh), newAgyCompanionConv(), agyCompanionRuntime, noderunner.CommandSpec(cmd))
+	r, err := launchHostedProcess(ctx, rh.dataDir, newAgyCompanionConv(), agyCompanionRuntime, noderunner.CommandSpec(cmd))
 	if err != nil {
 		return nil, fmt.Errorf("start: %w", err)
 	}
@@ -480,6 +475,7 @@ func (rh *RuntimeHost) expectAgyCompanion() {
 		rh.agy.mu.Lock()
 		rh.agy.expected = string(e.Conv)
 		rh.agy.instance, rh.agy.pid, rh.agy.bin = state.Instance, e.ChildPID, state.AgyBin
+		rh.agy.hello = companionHello{}
 		rh.agy.mu.Unlock()
 		return
 	}

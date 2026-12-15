@@ -7,7 +7,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestHoldForSession(t *testing.T) {
+	row := proto.Session{Status: proto.StatusIdle, TurnErrorCode: proto.TurnErrorContextStalled}
+	if !HoldForSession(&row, true, false) || HoldForSession(&row, false, false) {
+		t.Fatal("a stalled context should hold only supervision")
+	}
+	row.TurnErrorCode = ""
+	if HoldForSession(&row, true, false) {
+		t.Fatal("supervision must resume after recovery")
+	}
+	row.Status = proto.StatusBlocked
+	if !HoldForSession(&row, false, true) || HoldForSession(&row, true, false) {
+		t.Fatal("a blocked request should hold only its continuation")
+	}
+}
 
 func TestRelayRankInWithUrgentPriority(t *testing.T) {
 	if !(RankAnswer < RankDecision && RankDecision < RankUrgentP0 && RankUrgentP0 < RankUrgent &&
@@ -28,6 +44,45 @@ func TestRelayRankInWithUrgentPriority(t *testing.T) {
 	}
 	if got := RelayRankInWith("notice", "ask_answer", "notice", "", false, false, relaypriority.P0, true); got != RankReport {
 		t.Fatalf("notice rank = %d, want RankReport (%d)", got, RankReport)
+	}
+}
+
+func TestRelayRanksByMessageKind(t *testing.T) {
+	const answer, supervise, notice = "ask_answer", "supervise", "task_notice"
+	for _, tc := range []struct {
+		tool, state string
+		urgent      bool
+		rank        int
+	}{
+		{answer, "", false, RankAnswer},
+		{supervise, "", true, RankDecision},
+		{notice, "needs", false, RankDecision},
+		{notice, "interrupted", false, RankDecision},
+		{notice, "failed", false, RankDecision},
+		{notice, "done", false, RankReport},
+		{supervise, "", false, RankOther},
+		{"conversation_send", "", false, RankOther},
+		{"spawn_notice", "", false, RankOther},
+		{"task_end", "", false, RankOther},
+	} {
+		decision := DecisionWaiting(tc.tool, tc.state, answer, supervise, notice, tc.urgent, false)
+		if decision != (tc.rank == RankAnswer || tc.rank == RankDecision) {
+			t.Errorf("%s %q: waits on a decision = %v", tc.tool, tc.state, decision)
+		}
+		for _, lead := range []bool{false, true} {
+			if got := RelayRankInWith(tc.tool, answer, notice, "", decision, lead, "", false); got != tc.rank {
+				t.Errorf("%s %q (lead=%v): rank = %d, want %d", tc.tool, tc.state, lead, got, tc.rank)
+			}
+		}
+	}
+	for _, lead := range []bool{false, true} {
+		want := RankOther
+		if lead {
+			want = RankHandover
+		}
+		if got := RelayRankInWith("conversation_send", answer, notice, "handover_1", false, lead, "", false); got != want {
+			t.Errorf("handover (lead=%v): rank = %d, want %d", lead, got, want)
+		}
 	}
 }
 
@@ -178,7 +233,7 @@ func TestRenderRelayQueueTimeoutLocales(t *testing.T) {
 		out := RenderRelayQueueTimeout(
 			tc.lang, tc.promptLang, time.UTC,
 			"conv-2", "Worker", "check deploy status", t0, 5*time.Minute,
-			true, false, false, false, false, false, 2, 3,
+			true, false, false, false, false, false, 2, 3, "",
 		)
 		if !strings.Contains(out, "conv-2") || !strings.Contains(out, "check deploy status") || !strings.Contains(out, tc.want) {
 			t.Fatalf("RenderRelayQueueTimeout(%v) = %q, want conv-2, excerpt, and %q", tc.lang, out, tc.want)
@@ -196,5 +251,28 @@ func TestMsgBackoffPrecedence(t *testing.T) {
 	}
 	if got := MsgBackoff(0, 30*time.Second, 0, false, time.Time{}, t0.Add(-10*time.Second), t0); got != 20*time.Second {
 		t.Fatalf("msgFailedAt backoff = %v, want 20s", got)
+	}
+}
+
+func TestRelayDeliveryQueuedGapSchedule(t *testing.T) {
+	const relayLookGap = 10 * time.Second
+
+	cases := []struct {
+		elapsed time.Duration
+		want    time.Duration
+	}{
+		{0, relayLookGap},
+		{59 * time.Second, relayLookGap},
+		{time.Minute, 30 * time.Second},
+		{4*time.Minute + 59*time.Second, 30 * time.Second},
+		{5 * time.Minute, time.Minute},
+		{9 * time.Minute, time.Minute},
+		{9*time.Minute + 30*time.Second, 30 * time.Second},
+		{9*time.Minute + 55*time.Second, relayLookGap},
+	}
+	for _, tc := range cases {
+		if got := DeliveryQueuedGap(tc.elapsed, relayLookGap, 10*time.Minute); got != tc.want {
+			t.Errorf("DeliveryQueuedGap(%s) = %s, want %s", tc.elapsed, got, tc.want)
+		}
 	}
 }

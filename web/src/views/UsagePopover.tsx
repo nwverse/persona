@@ -13,10 +13,9 @@ import { balanceEmpty, balanceText } from "../lib/usage-balance";
 import { useCloseOnBack } from "../lib/back-close";
 import { useUsageAlertAt } from "../lib/sidebar-usage";
 import { refreshUsageWindows } from "../lib/usage-refresh";
-import { queryAGYQuota } from "../lib/manual-quota";
-import { QuotaRecheckButton } from "../ui/QuotaRecheckButton";
+import { AGY_QUOTA_COOLDOWN_MS, checkAGYQuota, readUsageWindows } from "../lib/manual-quota";
 import { accountPace } from "../lib/usage-pace";
-import { groupByProvider, planNote, providerTitle, remainingText, TIMELINE_CAP_MS, TIMELINE_TICKS_HOURS, timelinePosition, type PopoverAccount, type ProviderGroup } from "../lib/usage-popover";
+import { groupByProvider, planNote, popoverResetLabel as resetLabel, providerTitle, remainingText, TIMELINE_CAP_MS, TIMELINE_TICKS_HOURS, timelinePosition, type PopoverAccount, type ProviderGroup } from "../lib/usage-popover";
 import {
   buildUsageTable,
   createUsageAliasStore,
@@ -27,6 +26,7 @@ import {
   setUsageTimelineOpen,
   setUsageViewMode,
   shouldMergeSingleAccountHeader,
+  shortPoolLabel,
   tableWindowSubLabel,
   useUsageTimelineOpen,
   useUsageViewMode,
@@ -35,7 +35,7 @@ import {
   type UsageViewMode,
 } from "../lib/usage-popover-model";
 import { isWindowPaused, unifiedTimeline, type TimelineLane, type UnifiedTimelineRow } from "../lib/usage-timeline";
-import { canAliasUsageAccount, canonicalUsageProvider, isBalanceAccount, isPinnableUsageAccount, liveAccounts, protectReserve, remainingPercent, remainingTone, resetLabel, resetPinnedUsageAccounts, sampleAge, selectSidebarUsageItems, setUsagePercentScale, sourceNames, togglePinnedUsageAccount, usageCanRefresh, usageWindowPinId, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, windowKey, type UnconnectedProvider, type UsageAccount, type UsagePercentScale, type UsageWindow } from "../lib/usage-windows";
+import { canAliasUsageAccount, canonicalUsageProvider, isBalanceAccount, isPinnableUsageAccount, liveAccounts, protectReserve, remainingPercent, remainingTone, resetPinnedUsageAccounts, sampleAge, selectSidebarUsageItems, setUsagePercentScale, sourceNames, togglePinnedUsageAccount, usageCanRefresh, usageWindowPinId, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, windowKey, type UnconnectedProvider, type UsageAccount, type UsagePercentScale, type UsageWindow } from "../lib/usage-windows";
 import { mediaMatches, NARROW } from "../lib/viewport";
 import { AgentMark } from "../ui/AgentMark";
 import { Collapse, cx, IconButton } from "../ui/atoms";
@@ -47,6 +47,16 @@ import { NARROW_QUERY, returnFocus, useMedia } from "../ui/overlay";
 import { PanelHeader } from "../ui/PanelHeader";
 import { TONE_BG, TONE_TEXT } from "./UsageBars";
 import { UsageUnconnectedLoader } from "./UsageUnconnectedLoader";
+import { usePublicUIPlacements } from "../lib/ui-placements-client";
+import {
+  projectUsagePopover,
+  USAGE_PINNED_BAR,
+  USAGE_REFRESH,
+  USAGE_RESET_TIMELINE,
+  USAGE_SCALE_TOGGLE,
+  USAGE_UNCONNECTED,
+  USAGE_VIEW_TOGGLE,
+} from "./usage-popover-placements";
 import "./usage-popover.css";
 
 const percent = (p: number) => Math.min(100, Math.max(0, p));
@@ -404,16 +414,7 @@ export function visibleTimelineTickHours(axisWidthPx: number | null, labelWidths
 export function compactResetText(resetsAt: string | undefined, now: number): string {
   const at = resetsAt ? Date.parse(resetsAt) : NaN;
   if (!Number.isFinite(at)) return "";
-  const ms = at - now;
-  if (ms <= 0) return tr("usage.due");
-  const mins = Math.ceil(ms / 60_000);
-  if (mins < 60) return tr("usage.tick_minutes", { m: Math.max(1, mins) });
-  const hours = ms / HOUR_MS;
-  if (hours < DAY_HOURS) return tr("usage.tick_hours", { h: Math.round(hours * 10) / 10 });
-  const d = Math.floor(hours / DAY_HOURS);
-  const h = Math.round(hours - d * DAY_HOURS);
-  if (h >= DAY_HOURS) return tr("usage.tick_days", { d: d + 1 });
-  return h === 0 ? tr("usage.tick_days", { d }) : tr("usage.tick_days_hours", { d, h });
+  return remainingText(at - now, true);
 }
 
 function problemText(a: UsageAccount): string {
@@ -535,11 +536,20 @@ const detailsKey = (accounts: readonly UsageAccount[], samples = false) =>
     .sort()
     .join("\n");
 
+function hasAGYQuotaTarget(accounts: readonly UsageAccount[], unconnected: readonly UnconnectedProvider[]): boolean {
+  return accounts.some((a) => canonicalUsageProvider(a.provider) === "antigravity")
+    || unconnected.some((p) => canonicalUsageProvider(p.agent ?? "") === "antigravity" || canonicalUsageProvider(p.id) === "antigravity");
+}
+
 /** The dialog's account details and Refresh now (docs/server/usage-windows.md "Account details", "Refresh now").
  *  While it is open and an account has details, it asks the details route and names those accounts by the email and
  *  plan there; they stay in this dialog, for the credential they were read with, and never reach the shared store.
  *  `detailsUnavailable`: they were asked for and could not be read (the usual names are shown). */
-function useUsageDialogDetails(given: UsageAccount[], open: boolean) {
+function useUsageDialogDetails(
+  given: UsageAccount[],
+  open: boolean,
+  options: { refreshWindows: boolean; checkAGY: boolean },
+) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   // `ids`: the accounts the rows were read for. Once they change, an ID may now be another seat's (two seats that
   // share a reset second are numbered), so the usual names show until the new rows come.
@@ -553,6 +563,8 @@ function useUsageDialogDetails(given: UsageAccount[], open: boolean) {
   const fresh = useRef<string | null>(null);
   // The press in flight, for the credential it was made with: signing in elsewhere does not wait for it.
   const pending = useRef<{ owner: string; request: Promise<void> } | null>(null);
+  // Client-side 30s cooldown for native AGY quota checks so repeated global refreshes don't re-probe AGY.
+  const agyCooldownUntil = useRef<{ owner: string; until: number } | null>(null);
   useEffect(() => () => void (pending.current = null), []);
   useEffect(() => {
     if (!open) fresh.current = null;
@@ -576,25 +588,92 @@ function useUsageDialogDetails(given: UsageAccount[], open: boolean) {
   const refreshNow = () => {
     if (pending.current?.owner === owner) return pending.current.request;
     const mine = owner;
-    const request = refreshUsageWindows((r) => {
+    const runWindows = options.refreshWindows;
+    const agyCooling = agyCooldownUntil.current?.owner === mine && Date.now() < agyCooldownUntil.current.until;
+    const runAGY = options.checkAGY && !agyCooling;
+    const isAbort = (err: unknown) => err instanceof DOMException && err.name === "AbortError";
+
+    let request!: Promise<void>;
+    const run = async () => {
+      if (!runWindows) {
+        if (runAGY) {
+          await checkAGYQuota();
+          if (pending.current?.request !== request) return;
+          agyCooldownUntil.current = { owner: mine, until: Date.now() + AGY_QUOTA_COOLDOWN_MS };
+        }
+        await readUsageWindows(mine);
+        if (pending.current?.request !== request) return;
+        setRefresh({ owner: mine, status: "success" });
+        return;
+      }
+
+      const windowsPromise = refreshUsageWindows((r) => {
+        if (pending.current?.request !== request) return;
+        asking.current?.abort(); // an older details answer must not land over these
+        const accounts = r.accounts ?? [];
+        fresh.current = `${mine}\n${detailsKey(accounts, true)}`;
+        setReply({ owner: mine, ids: detailsKey(accounts), rows: r.details ?? null });
+      });
+
+      if (!runAGY) {
+        await windowsPromise;
+        if (pending.current?.request !== request) return;
+        setRefresh({ owner: mine, status: "success" });
+        return;
+      }
+
+      const [windowsOutcome, agyOutcome] = await Promise.allSettled([
+        windowsPromise,
+        checkAGYQuota(),
+      ]);
       if (pending.current?.request !== request) return;
-      asking.current?.abort(); // an older details answer must not land over these
-      const accounts = r.accounts ?? [];
-      fresh.current = `${mine}\n${detailsKey(accounts, true)}`;
-      setReply({ owner: mine, ids: detailsKey(accounts), rows: r.details ?? null });
-      setRefresh({ owner: mine, status: "success" });
-    });
-    pending.current = { owner: mine, request };
-    setRefresh({ owner: mine, status: "loading" });
-    return request
+
+      if (
+        (windowsOutcome.status === "rejected" && isAbort(windowsOutcome.reason))
+        || (agyOutcome.status === "rejected" && isAbort(agyOutcome.reason))
+      ) {
+        setRefresh(undefined);
+        return;
+      }
+
+      if (agyOutcome.status === "fulfilled") {
+        agyCooldownUntil.current = { owner: mine, until: Date.now() + AGY_QUOTA_COOLDOWN_MS };
+        try {
+          await readUsageWindows(mine);
+          if (pending.current?.request !== request) return;
+        } catch (err) {
+          if (pending.current?.request !== request) return;
+          if (isAbort(err)) {
+            setRefresh(undefined);
+            return;
+          }
+          // Non-AGY windows already refreshed; degrade gracefully if the post-AGY readback fails.
+          if (windowsOutcome.status !== "fulfilled") throw err;
+        }
+        setRefresh({ owner: mine, status: "success" });
+        return;
+      }
+
+      // AGY check failed; keep the global refresh successful if general windows refreshed.
+      if (windowsOutcome.status === "fulfilled") {
+        setRefresh({ owner: mine, status: "success" });
+        return;
+      }
+      throw windowsOutcome.reason;
+    };
+
+    request = run()
       .catch((e: unknown) => {
         if (pending.current?.request !== request) return;
         // Superseded (the user signed in elsewhere, the strip went away): nothing to report.
-        setRefresh(e instanceof DOMException && e.name === "AbortError" ? undefined : { owner: mine, status: "error" });
+        setRefresh(isAbort(e) ? undefined : { owner: mine, status: "error" });
       })
       .finally(() => {
         if (pending.current?.request === request) pending.current = null;
       });
+    pending.current = { owner: mine, request };
+    setRefresh({ owner: mine, status: "loading" });
+    return request;
   };
 
   const rows = reply?.owner === owner && reply.ids === key ? reply.rows : undefined;
@@ -666,10 +745,19 @@ export function UsagePopover({
       setTick(Date.now());
     } else if (phase === "open") setPhase("closing");
   }
-  const { accounts, detailsUnavailable, refreshStatus, refreshNow } = useUsageDialogDetails(given, open);
+  const hasAGY = hasAGYQuotaTarget(given, unconnected);
+  const { accounts, detailsUnavailable, refreshStatus, refreshNow } = useUsageDialogDetails(given, open, {
+    refreshWindows: given.length > 0 && refreshable,
+    checkAGY: hasAGY,
+  });
   useUsageAlertAt(); // the bars' tones follow the alert level (lib/sidebar-usage.ts)
   const dialogRef = useRef<HTMLDivElement>(null);
   const narrow = useMedia(NARROW_QUERY);
+  const publicPlacements = usePublicUIPlacements();
+  const usagePlacement = useMemo(
+    () => projectUsagePopover(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   const close = useCallback(() => onClose?.(), [onClose]);
   // On a narrow screen Back closes the popover before the drawer under it (lib/back-close.ts).
   useCloseOnBack(open, close, narrow);
@@ -850,7 +938,7 @@ export function UsagePopover({
       vv?.removeEventListener("resize", onResize);
       ro?.disconnect();
     };
-  }, [phase, recompute, accounts.length, unconnected.length, pinnedIds.length, effectiveViewMode, timelineOpen, unconnectedOpen]);
+  }, [phase, recompute, accounts.length, unconnected.length, pinnedIds.length, effectiveViewMode, timelineOpen, unconnectedOpen, usagePlacement]);
 
   useLayoutEffect(() => {
     if (phase === "open") updateScrollEdges(layout.availH);
@@ -929,21 +1017,30 @@ export function UsagePopover({
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
-                    {refreshable && (
-                      <span data-usage-refresh className="shrink-0">
-                        <IconButton icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />
-                      </span>
-                    )}
-                    {!flushCards && hasAnyScaleData && (
-                      <UsageScaleToggle scale={percentScale} onPick={pickPercentScale} />
-                    )}
-                    <UsageViewToggle viewMode={viewMode} onPick={pickViewMode} />
+                    {usagePlacement.headerActionOrder.map((id) => {
+                      if (id === USAGE_REFRESH) {
+                        return refreshable || hasAGY ? (
+                          <span key={id} data-usage-refresh data-ui-placement={id} className="shrink-0">
+                            <IconButton icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />
+                          </span>
+                        ) : null;
+                      }
+                      if (id === USAGE_SCALE_TOGGLE) {
+                        return !flushCards && hasAnyScaleData ? (
+                          <UsageScaleToggle key={id} placementId={id} scale={percentScale} onPick={pickPercentScale} />
+                        ) : null;
+                      }
+                      if (id === USAGE_VIEW_TOGGLE) {
+                        return <UsageViewToggle key={id} placementId={id} viewMode={viewMode} onPick={pickViewMode} />;
+                      }
+                      return null;
+                    })}
                     {fitAnchor && onClose && (
                       <IconButton icon="x" size={24} iconSize={13} label={tr("ui-atoms.close")} onClick={close} />
                     )}
                   </div>
                 </div>
-                {flushCards && (hasAnyWindows || hasAnyScaleData) && (
+                {flushCards && (hasAnyWindows || (usagePlacement.showScaleToggle && hasAnyScaleData)) && (
                   <div className="flex items-center justify-between gap-2">
                     {hasAnyWindows ? (
                       <p data-usage-sort-subtitle className="min-w-0 flex-1 truncate text-submeta text-ink-3" title={sortSubtitle}>
@@ -952,23 +1049,37 @@ export function UsagePopover({
                     ) : (
                       <span className="flex-1" />
                     )}
-                    {hasAnyScaleData && <UsageScaleToggle scale={percentScale} onPick={pickPercentScale} />}
+                    {usagePlacement.showScaleToggle && hasAnyScaleData && (
+                      <UsageScaleToggle placementId={USAGE_SCALE_TOGGLE} scale={percentScale} onPick={pickPercentScale} />
+                    )}
                   </div>
                 )}
               </header>
             ) : unconnected.length > 0 ? (
-              <header data-usage-header className="usage-popover-span usage-popover-header flex items-center justify-between gap-2 border-b border-line pb-2">
-                <div className="flex min-w-0 items-baseline gap-2">
-                  <h2 className="truncate text-meta font-semibold text-ink">{tr("usage.title")}</h2>
-                  <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{tr("usage.unconnected_title")}</span>
+              <header data-usage-header className="usage-popover-span usage-popover-header flex flex-col gap-1 border-b border-line pb-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-baseline gap-2">
+                    <h2 className="truncate text-meta font-semibold text-ink">{tr("usage.title")}</h2>
+                    <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{tr("usage.unconnected_title")}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {usagePlacement.showRefresh && hasAGY && (
+                      <span data-usage-refresh data-ui-placement={USAGE_REFRESH} className="shrink-0">
+                        <IconButton icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />
+                      </span>
+                    )}
+                    {fitAnchor && onClose && (
+                      <IconButton icon="x" size={24} iconSize={13} label={tr("ui-atoms.close")} onClick={close} />
+                    )}
+                  </div>
                 </div>
-                {fitAnchor && onClose && (
-                  <IconButton icon="x" size={24} iconSize={13} label={tr("ui-atoms.close")} onClick={close} />
-                )}
+                <p role="status" aria-live="polite" data-usage-refresh-status={refreshStatus} className={cx("text-submeta empty:hidden", refreshStatus === "error" ? "text-orange" : "text-ink-3")}>
+                  {refreshText(refreshStatus)}
+                </p>
               </header>
             ) : null}
-            {pinnedIds.length > 0 && (accounts.length > 0 || unconnected.length > 0) && (
-              <div data-usage-pinned-bar className="usage-popover-span usage-popover-pinned flex items-center justify-between gap-2 border-b border-line pb-2 text-submeta">
+            {usagePlacement.showPinnedBar && pinnedIds.length > 0 && (accounts.length > 0 || unconnected.length > 0) && (
+              <div data-usage-pinned-bar data-ui-placement={USAGE_PINNED_BAR} className="usage-popover-span usage-popover-pinned flex items-center justify-between gap-2 border-b border-line pb-2 text-submeta">
                 <span className="min-w-0 truncate text-ink-3">
                   {livePinnedCount > 0 ? tr("usage.pinned_summary", { count: livePinnedCount }) : tr("usage.pinned_fallback")}
                 </span>
@@ -994,10 +1105,14 @@ export function UsagePopover({
                 <ProviderCard key={g.provider} g={g} now={now} pinnedSet={pinnedSet} overlaps={overlaps} onEditAlias={editAlias} scale={percentScale} compact={flushCards} />
               ))
             )}
-            {(timelineRows.length > 0 || unconnected.length > 0) && (
+            {((usagePlacement.showResetTimeline && timelineRows.length > 0) || (usagePlacement.showUnconnected && unconnected.length > 0)) && (
               <div className={cx("usage-popover-span flex flex-col gap-0.5", accounts.length > 0 && "usage-popover-footer")}>
-                <UnifiedTimelineSection groups={groups} rows={timelineRows} open={timelineOpen} onToggle={toggleTimeline} now={now} compact={flushCards} />
-                <UnconnectedSection providers={unconnected} collapsible={accounts.length > 0} open={unconnectedOpen} onToggle={toggleUnconnected} onConnect={askAssistant} />
+                {usagePlacement.showResetTimeline && (
+                  <UnifiedTimelineSection groups={groups} rows={timelineRows} open={timelineOpen} onToggle={toggleTimeline} now={now} compact={flushCards} />
+                )}
+                {usagePlacement.showUnconnected && (
+                  <UnconnectedSection providers={unconnected} collapsible={accounts.length > 0} open={unconnectedOpen} onToggle={toggleUnconnected} onConnect={askAssistant} />
+                )}
               </div>
             )}
             {accounts.length > 0 && (
@@ -1028,12 +1143,13 @@ export function UsagePopover({
 
 const EMPTY_PANEL_UNCONNECTED: readonly UnconnectedProvider[] = [];
 
-function UsageScaleToggle({ scale, onPick }: { scale: UsagePercentScale; onPick: (scale: UsagePercentScale) => void }) {
+function UsageScaleToggle({ scale, onPick, placementId }: { scale: UsagePercentScale; onPick: (scale: UsagePercentScale) => void; placementId?: string }) {
   return (
     <div
       role="group"
       aria-label={tr("usage.scale_label")}
       data-usage-scale-toggle
+      data-ui-placement={placementId}
       className="inline-flex shrink-0 items-center rounded-control border border-line bg-inset p-0.5 text-submeta"
     >
       {(["remaining", "used"] as const).map((mode) => {
@@ -1058,12 +1174,13 @@ function UsageScaleToggle({ scale, onPick }: { scale: UsagePercentScale; onPick:
   );
 }
 
-function UsageViewToggle({ viewMode, onPick }: { viewMode: UsageViewMode; onPick: (mode: UsageViewMode) => void }) {
+function UsageViewToggle({ viewMode, onPick, placementId }: { viewMode: UsageViewMode; onPick: (mode: UsageViewMode) => void; placementId?: string }) {
   return (
     <div
       role="group"
       aria-label={tr("usage.view_label")}
       data-usage-view-toggle
+      data-ui-placement={placementId}
       className="inline-flex shrink-0 items-center rounded-control border border-line bg-inset p-0.5 text-submeta"
     >
       {(["cards", "table"] as const).map((mode) => {
@@ -1236,8 +1353,18 @@ export function UsagePanel({
   );
   const unconnected = controlledUnconnected ?? loadedUnconnected;
 
-  const { accounts, detailsUnavailable, refreshStatus, refreshNow } = useUsageDialogDetails(given, true);
+  const hasAGY = hasAGYQuotaTarget(given, unconnected);
+  const { accounts, detailsUnavailable, refreshStatus, refreshNow } = useUsageDialogDetails(given, true, {
+    refreshWindows: given.length > 0 && refreshable,
+    checkAGY: hasAGY,
+  });
   useUsageAlertAt();
+  const narrow = useMedia(NARROW_QUERY);
+  const publicPlacements = usePublicUIPlacements();
+  const usagePlacement = useMemo(
+    () => projectUsagePopover(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
 
   const persistedViewMode = useUsageViewMode();
   const [localViewMode, setLocalViewMode] = useState<UsageViewMode | undefined>(defaultViewMode);
@@ -1313,14 +1440,26 @@ export function UsagePanel({
       {(() => {
         const actions = (
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-            {(accounts.some((a) => canonicalUsageProvider(a.provider) === "antigravity") || unconnected.some((p) => canonicalUsageProvider(p.agent ?? "") === "antigravity" || canonicalUsageProvider(p.id) === "antigravity")) && <QuotaRecheckButton onCheck={queryAGYQuota} />}
-            {accounts.length > 0 && refreshable && (
-              <span data-usage-refresh className="shrink-0">
-                <IconButton icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />
-              </span>
-            )}
-            {hasAnyScaleData && <UsageScaleToggle scale={percentScale} onPick={pickPercentScale} />}
-            {accounts.length > 0 && <UsageViewToggle viewMode={viewMode} onPick={pickViewMode} />}
+            {usagePlacement.headerActionOrder.map((id) => {
+              if (id === USAGE_REFRESH) {
+                return (accounts.length > 0 && refreshable) || hasAGY ? (
+                  <span key={id} data-usage-refresh data-ui-placement={id} className="shrink-0">
+                    <IconButton icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />
+                  </span>
+                ) : null;
+              }
+              if (id === USAGE_SCALE_TOGGLE) {
+                return hasAnyScaleData ? (
+                  <UsageScaleToggle key={id} placementId={id} scale={percentScale} onPick={pickPercentScale} />
+                ) : null;
+              }
+              if (id === USAGE_VIEW_TOGGLE) {
+                return accounts.length > 0 ? (
+                  <UsageViewToggle key={id} placementId={id} viewMode={viewMode} onPick={pickViewMode} />
+                ) : null;
+              }
+              return null;
+            })}
           </div>
         );
         if (inPage) return <div className="flex items-center justify-end gap-1.5 pb-2">{actions}</div>;
@@ -1348,8 +1487,8 @@ export function UsagePanel({
               )}
             </div>
           )}
-          {pinnedIds.length > 0 && (accounts.length > 0 || unconnected.length > 0) && (
-            <div data-usage-pinned-bar className="flex items-center justify-between gap-2 border-b border-line pb-2 text-submeta">
+          {usagePlacement.showPinnedBar && pinnedIds.length > 0 && (accounts.length > 0 || unconnected.length > 0) && (
+            <div data-usage-pinned-bar data-ui-placement={USAGE_PINNED_BAR} className="flex items-center justify-between gap-2 border-b border-line pb-2 text-submeta">
               <span className="min-w-0 truncate text-ink-3">
                 {livePinnedCount > 0 ? tr("usage.pinned_summary", { count: livePinnedCount }) : tr("usage.pinned_fallback")}
               </span>
@@ -1377,10 +1516,14 @@ export function UsagePanel({
               ))}
             </div>
           ) : null}
-          {(timelineRows.length > 0 || unconnected.length > 0) && (
+          {((usagePlacement.showResetTimeline && timelineRows.length > 0) || (usagePlacement.showUnconnected && unconnected.length > 0)) && (
             <div className="flex flex-col gap-0.5">
-              <UnifiedTimelineSection groups={groups} rows={timelineRows} open={timelineOpen} onToggle={toggleTimeline} now={now} />
-              <UnconnectedSection providers={unconnected} collapsible={accounts.length > 0} open={unconnectedOpen} onToggle={toggleUnconnected} onConnect={askAssistant} />
+              {usagePlacement.showResetTimeline && (
+                <UnifiedTimelineSection groups={groups} rows={timelineRows} open={timelineOpen} onToggle={toggleTimeline} now={now} />
+              )}
+              {usagePlacement.showUnconnected && (
+                <UnconnectedSection providers={unconnected} collapsible={accounts.length > 0} open={unconnectedOpen} onToggle={toggleUnconnected} onConnect={askAssistant} />
+              )}
             </div>
           )}
         </div>
@@ -1710,7 +1853,7 @@ function AccountSection({
     );
   }
 
-  const hasSubMeta = from.length > 0 || showAge || Boolean(overlapWith || problem || a.headline?.trim() || a.notice?.trim());
+  const hasSubMeta = from.length > 0 || showAge || Boolean(a.account_label || overlapWith || problem || a.headline?.trim() || a.notice?.trim());
   return (
     <section
       aria-label={name}
@@ -1748,6 +1891,7 @@ function AccountSection({
               )}
             </div>
           )}
+          {a.account_label && <div data-usage-account-label className="truncate text-submeta text-ink-2" title={a.account_label}>{a.account_label}</div>}
           {(from.length > 0 || showAge) && (
             <div className="flex min-w-0 items-baseline justify-between gap-2 text-submeta text-ink-3">
               {from.length > 0 ? (
@@ -1951,6 +2095,7 @@ function UsageTable({
                           </div>
                         )}
                       </div>
+                      {a.account_label && <div data-usage-account-label className="truncate text-submeta text-ink-2" title={a.account_label}>{a.account_label}</div>}
                       {(plan || metaLine) && (
                         <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-submeta text-ink-3">
                           {plan && (
@@ -2248,7 +2393,7 @@ function UnifiedTimelineSection({
   if (!rows.length) return null;
   const next = nextTimelineReset(rows);
   return (
-    <div data-usage-timeline-section className="usage-popover-span">
+    <div data-usage-timeline-section data-ui-placement={USAGE_RESET_TIMELINE} className="usage-popover-span">
       <button
         type="button"
         data-usage-timeline-toggle
@@ -2344,10 +2489,10 @@ function UnconnectedSection({
     </div>
   );
 
-  if (!collapsible) return <div data-usage-unconnected-section className="usage-popover-span">{list}</div>;
+  if (!collapsible) return <div data-usage-unconnected-section data-ui-placement={USAGE_UNCONNECTED} className="usage-popover-span">{list}</div>;
 
   return (
-    <div data-usage-unconnected-section className="usage-popover-span">
+    <div data-usage-unconnected-section data-ui-placement={USAGE_UNCONNECTED} className="usage-popover-span">
       <button
         type="button"
         data-usage-unconnected-toggle
@@ -2439,32 +2584,42 @@ export function UnifiedTimeline({
         {rows.map((r, i) => {
           const providerBreak = i > 0 && rows[i - 1].provider !== r.provider;
           const parts = r.lanes.map((l) => formatLaneSummary(l, now));
+          const firstPool = i === 0 || rows[i - 1].account.id !== r.account.id || providerBreak;
+          const poolName = r.pool ? r.pool.name || tr("usage.table_plan_window") : "";
           const plan = planNote(r.account);
           const name = r.account.alias ?? r.account.name;
           const shaded = i % 2 === 0;
           return (
             <div
-              key={r.account.id}
+              key={JSON.stringify([r.provider, r.account.id, r.pool?.key])}
               data-timeline-row={r.account.id}
               data-timeline-provider={r.provider}
               data-timeline-paused={r.paused ? "true" : undefined}
               role="img"
-              aria-label={`${name}: ${parts.join("; ")}`}
-              title={parts.join("\n")}
+              aria-label={`${[name, poolName].filter(Boolean).join(" · ")}: ${parts.join("; ")}`}
+              title={[poolName, ...parts].filter(Boolean).join("\n")}
               className={cx("usage-timeline-grid relative min-h-7 items-center py-0.5", shaded && "rounded-md bg-inset")}
             >
               {providerBreak && <span aria-hidden data-timeline-provider-divider className="absolute inset-x-0 top-0 z-[2] border-t border-line" />}
               <span className="z-[1] flex min-w-0 flex-col justify-center pr-2 pl-1.5 text-submeta leading-tight text-ink-2">
-                <span className="flex min-w-0 items-center gap-1.5" title={name}>
-                  <span aria-hidden data-timeline-provider-dot={r.provider} className="size-1.5 shrink-0 rounded-full" style={{ background: providerHue(r.provider) }} />
-                  <span data-timeline-account-name className="min-w-0 truncate">{r.displayName}</span>
-                </span>
-                {plan && <small className="truncate pl-3 text-ink-3">{plan}</small>}
+                {firstPool && (
+                  <>
+                    <span className="flex min-w-0 items-center gap-1.5" title={name}>
+                      <span aria-hidden data-timeline-provider-dot={r.provider} className="size-1.5 shrink-0 rounded-full" style={{ background: providerHue(r.provider) }} />
+                      <span data-timeline-account-name className="min-w-0 truncate">{r.displayName}</span>
+                    </span>
+                    {r.account.account_label && <small data-usage-account-label className="truncate pl-3 text-ink-2" title={r.account.account_label}>{r.account.account_label}</small>}
+                    {plan && <small className="truncate pl-3 text-ink-3">{plan}</small>}
+                  </>
+                )}
+                {r.pool && <span data-timeline-pool className="break-words pl-3" title={poolName}>{shortPoolLabel(poolName)}</span>}
               </span>
               <div className="relative z-[2] flex min-w-0 flex-col justify-center gap-0.5">
                 {r.lanes.map((l) => {
                   const color = l.long ? LANE_COLOR.long : LANE_COLOR.short;
                   const end = `${l.end * 100}%`;
+                  const dotRadius = "calc(var(--spacing) * 1.25)";
+                  const dotCenter = `clamp(${dotRadius}, ${end}, calc(100% - ${dotRadius}))`;
                   return (
                     <span key={l.key} data-timeline-lane={l.label} aria-hidden className="relative block">
                       <span className="mx-1 grid" style={{ gridTemplateColumns: `${l.end}fr auto ${1 - l.end}fr` }}>
@@ -2477,7 +2632,7 @@ export function UnifiedTimeline({
                         <span
                           data-timeline-dot={l.paused ? "paused" : "active"}
                           className="absolute top-0 size-2.5 -translate-x-1/2 rounded-full border-2 bg-surface"
-                          style={l.paused ? { left: end, borderColor: "var(--orange)", background: "var(--orange)" } : { left: end, borderColor: color }}
+                          style={l.paused ? { left: dotCenter, borderColor: "var(--orange)", background: "var(--orange)" } : { left: dotCenter, borderColor: color }}
                         />
                       </span>
                     </span>

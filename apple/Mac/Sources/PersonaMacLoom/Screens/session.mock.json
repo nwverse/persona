@@ -8,7 +8,10 @@
     }
   },
   "libraries": {
+    "app.savedPromptDraft": "Review the plan.",
+    "app.selectPromptConversation": null,
     "hub.clientID": "c-1",
+    "hub.followUpSteer": null,
     "hub.get": {
       "sequence": [
         {
@@ -300,6 +303,7 @@
     },
     "app.openWeb": null,
     "app.open": null,
+    "app.openTerminalMenu": null,
     "hub.watch": null
   },
   "scenarios": {

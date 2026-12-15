@@ -46,7 +46,7 @@ A new line is written when usage changes too. A `null` `goal` means cleared. The
   maps to `complete`, `met: false` to `active`, and the check's reason goes into `reason`. Achievement and Codex's non-active statuses produce a `notice` in the chat, only when the status changes.
 - **node**: a goal may be set at the start of a transcript hundreds of MB long, which the quick meta (reading only the last 384 KB) cannot see. So `bgScan` reads it, together with `/loop` and background tasks:
   the whole file once, then only appended data, parsing only lines containing a marker (`goal_status`, `Goal set: `, `Goal cleared`, `thread_goal_updated`).
-  The session list carries `goal`, and the list signature (`listKey` / `listKeySized` in `node/listkey.go`) includes the goal, status, and reason, so any change triggers a push.
+  The session list carries `goal`, and the list signature (`ListKey` in `node/nodekit/listkey.go`) includes the goal, status, and reason, so any change triggers a push.
 - **Protocol**: `Session.goal`, see `docs/protocol/protocol.md`. Fields are only added; old clients that don't know it simply don't show it.
 - **Clients**: `GoalBar` on iOS / Mac (`Views/Session/SessionPanes.swift`) and the `GoalSheet` details; on the web a bar over the composer (`views/chat/GoalBar.tsx`, #5421, cindy's goal indicator) that opens the details.
   Android (#2888): `Session.goal` (`GoalInfo`) in `core:contracts`, `ChatGoalBar` below the chat's top bar (`feature/chat/ChatGoal.kt`, the design system's `JActivityBar`), tapping opens `ChatGoalSheet`;
@@ -83,7 +83,26 @@ one, is more specific).
   a task whose agent reported to the supervisor after the plan last changed shows only the report.
 - **Web**: the task card has a line "3/5 · current" under the step (`data-plan-line`, `lib/plan.ts`) unless a newer
   `supervision.progress` stands; an agent row (sidebar, Agents page) has the same line while the agent works or items
-  are left. iOS and Android follow separately.
+  are left. The Assistant tray's In progress row says "3/5 done · current · <what it is doing>"
+  (`views/assistant/TaskRows.tsx`): `done` counts finished items, never the item under way, so it is not worded
+  "Step 3/5", which a progress report's `step` keeps. iOS and Android follow separately. In the chat, the plan card and
+  pill (#5156, #29276) draw the plan the hub sends with each plan call that changed it (`plan_snapshot`, below); the
+  web folds no calls itself. An exchange's card sits at its latest call that changed the plan, and the plan draws a
+  card or the pill only with two or more items.
+  The newest such call decides the pill: a plan of fewer than two items is no plan, and an older one does not come
+  back. From an older node (no snapshot) a task call stays a row and draws no card, and the pill shows `Session.plan`;
+  a `TodoWrite` draws its own list as before. The iPhone and iPad chat use the same snapshots and counts in the work
+  card, composer pill and plan sheet (#29276).
+- **Snapshot per call** (#29553, `proto.PlanSnapshot`, `schema/wire/plan-snapshot.schema.json`): `Meta.trackPlan`
+  returns the plan as each successful plan call's result left it, and the parser puts it on that result as
+  `Item.PlanSnapshot` (`plan_snapshot`): every item (at most 100, each text at most 400 characters), and `done`, `total`
+  and `current` counted by the same `planCounts` as `Meta.Plan`, so the chat says what the sidebar says. The order is
+  the plan's own: the order the items were made, a `TodoWrite`'s items after the task items once it rewrites them. A
+  folded run carries its last one (`Fold.PlanSnapshot`). A big transcript opened cold from a window at its end
+  (`transcript/window.go`) is seeded with the plan as a full read has it at the window's first line (`planSeed`): the
+  line scan also notes the plan calls' lines, with markers that do not start with a quote (a quoted marker made the cold
+  scan of a 96 MB transcript 55–95% slower; these add a few percent), and the seed parses those lines and the
+  results that answer them. A call whose result does not come within 2,000 lines counts as unanswered there.
 - Not persisted: it is read from the transcript on each scan, and after a node restart by the first full scan.
 
 ## A goal set at the start
@@ -166,6 +185,8 @@ start the node observed, and the recovered-turn path reads the same marker from 
 manager reconciles that machine's current tasks once; a failed generation is not retried merely because the connection
 returned.
 
+New `task_review parked` admissions require `next_actor=external` plus an observable object (URL, sent contact, PR/deploy/event binding or runnable watch); a target label and clock alone are insufficient. A watch is preflighted after command approval, and the task's linked Agent must be stopped: a starting/working session, queued input or running background work rejects the park, as does an unreachable session whose stop cannot be confirmed. Internal-date postponements already awaiting an owner's consent keep their legacy approval-card path, but new requests cannot use that path to bypass the external-wait rule.
+
 On the node (`server/internal/node/codex_goal_sync.go`):
 
 - **Pause** an `active` goal when its task enters a wait.
@@ -179,10 +200,41 @@ Where the thread has an app-server owner, the node reads `thread/goal/get` and t
 bounded `/goal pause` or `/goal resume` fallback, under the session typing lock and with rollout confirmation; Codex
 0.172 or later is required for those slash commands.
 
-A failed read or mutation is attempted once for that task generation, logged with the session, and reported once to the
-task's supervisor through the existing check-error channel. It is not retried on the next session-list tick, so a
-missing or corrupted goal row cannot produce an endless sequence of TUI errors. A new wait generation, or an explicit
-operator action, is a new attempt.
+A failed **pause** read or mutation is attempted once for that task generation, logged with the session, and reported
+once to the task's supervisor through the existing check-error channel. It is not retried on the next session-list
+tick, so a missing or corrupted goal row cannot produce an endless sequence of TUI errors. A new wait generation, or
+an explicit operator action, is a new attempt.
+
+A **wake recovery** has a different budget. Before a wake message is sent, the manager asks the node to clear the
+guard-owned pause and confirm an actual resume as active; the documented non-owned/terminal `unchanged` states are not converted into an active-goal claim and retain their existing send policy. On a terminal Codex route the same request also checks that the
+pane can accept input: a folder-trust prompt, hooks review, permission/approval card or another modal dialog fails the
+recovery instead of allowing the message to be typed into the dialog. A missing goal, a user-paused goal, and Codex's
+blocked/complete/usage/budget-limited states remain unchanged and do not authorize touching somebody else's goal; an
+app-server session does not receive the terminal pane check. Failed wake recovery is retried once per minute, at most
+three attempts for the same wake generation. The third failure reports once that the Agent could not be resumed, with
+the session and sanitized node error, and the wake text is not sent as if delivery had succeeded. A later explicit
+wake has a new generation and a fresh budget. Generation, reserved attempts, last error, next retry time, terminal
+outcome and alert marker persist in `codex_wake_recovery` by machine and session. A manager restart continues the same
+budget on the next recovery call; there is no worker that reconstructs and replays an arbitrary original wake message,
+so the existing send/watch retry still owns that delivery and passes through this barrier.
+
+A confirmed resume arms an in-memory **wake fence** (`codexgoal.WakeFenceBook`) keyed by the bare wait generation (the
+`wake:` namespace and any `:retryN` suffix are normalized away). A coalesced pause sync that still observes the old
+parked state and carries the same generation is suppressed while the fence is live, including a same-process node
+reconnect reconciliation, because the wait outcome, the runtime clear and the turn-start write are committed a few
+seconds apart and a late pause otherwise re-pauses the goal 1–3 s into the wake turn; the Agent then reads
+"goal paused" and ends the task (#30468). The fence matches the exact wait identity, so a genuinely new wait gets a
+new generation and is paused normally; the fence is cleared when a later sync observes the task outside the wait and
+expires after ten minutes as a lost-event safety net. A manager restart drops the in-memory fence, after which the
+post-restart reconnect reconciliation authoritatively re-applies the current wait state. If the goal was paused on
+entry and the barrier did not resume it (`unchanged`: the pause is the owner's manual one, or an old node without goal
+sync), the wake text gets one idempotent note that a paused goal does not pause the task; owner card answers are never
+annotated.
+
+Watch `match` remains one literal byte substring. New admission directs ambiguous `|` alternatives to `match_any` (up to 32
+nonempty literal substrings, any hit) or `match_regex` (Go RE2, compiled at admission). Use the corresponding trigger
+and field. Historical stored conditions keep their literal semantics. The node matches across full command output;
+regex checks fail if output exceeds 1 MiB. New modes require the node's `park_watch_patterns_v1` capability.
 
 This replaced the earlier guard that polled `NodeGoalWait` every five seconds and inferred waiting from `Status:
 blocked`, `Waiting:` and repeated work reports. `NodeGoalWait` remains for rolling-upgrade compatibility with older

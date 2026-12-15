@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -159,6 +160,8 @@ type Machine struct {
 	flaps                      int
 	timings                    tailcatTimings
 	deployRetry                time.Duration // how long a node update waits before asking a busy node again (tests: shorter)
+	deployIdleCheckTimeout     time.Duration // per-probe sessions.list timeout while waiting for idle (deploy_idle.go; tests: shorter)
+	deployIdleLogEvery         time.Duration // how often at most the wait for idle logs a change of what holds it (deploy_idle.go)
 	reconnectGrace             time.Duration // shown as it was this long after its node disconnected (warm.go; tests: shorter)
 	reloadUntil                time.Time     // a resident announced exec; never extends display/reconnect grace
 	storeWait                  time.Duration // how long a node event waits on the store (nodeStoreWait; tests: shorter)
@@ -168,11 +171,12 @@ type Machine struct {
 	stateWriter     *nodeStateWriter
 	stateWriterMu   sync.Mutex // guards stateWriter for state.load, which reads it off the read loop
 	// eventQueueOnce/eventQueue move all non-stream node events off Peer.Serve's read loop onto one
-	// ordered worker goroutine per Machine (machine_event_queue.go, #18578 PR-3).
+	// ordered worker goroutine per Machine (machine_event_queue.go, #18578).
 	eventQueueOnce  sync.Once
 	eventQueue      *machineEventQueue
 	eventQueueMu    sync.Mutex // guards eventQueue for state.load's flush barrier
 	engineMu        sync.Mutex
+	configureMu     sync.Mutex // orders relayed node.configure calls with the hub's part of the handshake
 	personaFilterMu sync.Mutex // orders live node.configure updates with full handoffs
 	// personaFilterCounts is the node's latest sessions.list accounting of the Persona-only filter
 	// (total/shown/hidden). It is a lock-free atomic pointer so the filter GET never waits on the
@@ -255,7 +259,7 @@ type Machine struct {
 
 func newMachine(d *Devices, cfg MachineConfig) *Machine {
 	m := &Machine{cfg: cfg, d: d, watched: map[string]bool{}, lastSeq: map[string]int{}, kick: make(chan struct{}, 1),
-		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, reconnectGrace: reconnectGrace,
+		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, deployIdleLogEvery: deployIdleLogEvery, reconnectGrace: reconnectGrace,
 		linkUp: make(chan struct{}, 1), first: make(chan struct{}), attWake: make(chan struct{}, 1), storeWait: nodeStoreWait}
 	m.setName(cfg.Name)
 	if dial := d.opts.DialNode; dial != nil {
@@ -419,7 +423,7 @@ func (m *Machine) reconnect() {
 	p := m.peer
 	m.mu.Unlock()
 	if p != nil {
-		p.Close(errors.New("reconnect requested"))
+		p.Close(errReconnect)
 	}
 	select {
 	case m.kick <- struct{}{}:
@@ -435,6 +439,9 @@ func (m *Machine) command(ctx context.Context) *exec.Cmd {
 		return m.nodeCmd(ctx)
 	}
 	if m.cfg.Kind == "local" {
+		if bin := m.d.opts.LocalNodeExecutable; bin != "" {
+			return exec.CommandContext(ctx, bin, "node", "--stdio")
+		}
 		self, _ := os.Executable()
 		return exec.CommandContext(ctx, m.localNode(ctx, self, nil), "node", "--stdio")
 	}
@@ -456,15 +463,16 @@ func (m *Machine) command(ctx context.Context) *exec.Cmd {
 		"--", host, bin+" node --stdio")
 }
 
-// localNode is the program the node of the hub's computer runs as (docs/server/server.md "Programs"): persona-node
-// beside self when it is self's build, else personad beside self when it is self's build (so the node and what it
-// writes into hooks stay off the manager's program), else self. update.SplitEnv 0 keeps self. version is
-// update.BuildOf when nil.
+// localNode prefers a matching persona-node beside self, then the host package published by the Hub, then a matching
+// personad beside self, else self. update.SplitEnv 0 keeps self. version is update.BuildOf when nil.
 func (m *Machine) localNode(ctx context.Context, self string, version func(context.Context, string) (string, error)) string {
 	if update.SplitOff() {
 		return self
 	}
 	p, note := update.SplitBeside(ctx, self, nodeproto.ProgramPersonaNode, version)
+	if p == "" {
+		p = m.localNodePackage(ctx, self, version)
+	}
 	name := strings.TrimSuffix(filepath.Base(self), filepath.Ext(self))
 	if p == "" && name != nodeproto.ProgramPersonad && name != compat.DaemonBinary {
 		var also string
@@ -488,6 +496,26 @@ func (m *Machine) localNode(ctx context.Context, self string, version func(conte
 		m.d.logf("[%s] %s: the node runs as %s", m.cfg.ID, note, filepath.Base(p))
 	}
 	return p
+}
+
+func (m *Machine) localNodePackage(ctx context.Context, self string, version func(context.Context, string) (string, error)) string {
+	name := nodeBinaryName(nodeproto.ProgramPersonaNode, runtime.GOOS+"-"+runtime.GOARCH)
+	pkg := update.PackagePath(nodeBinaryDir(), name)
+	if pkg == "" || checkPackagePlatform(pkg, runtime.GOOS, runtime.GOARCH, nodeproto.ProgramPersonaNode) != nil ||
+		checkPackageEdition(pkg, m.d.edition()) != nil {
+		return ""
+	}
+	if version == nil {
+		version = update.BuildOf
+	}
+	build, err := version(ctx, pkg)
+	if err != nil || build == "" {
+		return ""
+	}
+	if own, err := version(ctx, self); err != nil || own != build {
+		return ""
+	}
+	return pkg
 }
 
 // nodePipe is one way to a node: what it says, where to write, and why it failed (ssh's last stderr line). It is an
@@ -904,7 +932,9 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 			return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "rpc-errors.node_outdated"), Data: data}
 		}
 	}
-	if method == "node.configure" {
+	if method == nodeproto.MethodConfigure {
+		m.configureMu.Lock()
+		defer m.configureMu.Unlock()
 		params = m.withClaudeDirs(ctx, params)
 	}
 	if snapshot != nil {
@@ -1185,9 +1215,11 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	if event == "hook.event" && m.spooled.repeat(params) {
 		return // replayed twice by a resident node (spooldedupe.go)
 	}
+	var patchedList []proto.Session
+	var patchedRaws []string
 	patched := false
 	if event == nodeproto.EventSessionsPatch { // the rows that changed: taken as the whole list they make (session_list_patch.go)
-		full, ask := m.listBase.apply(params)
+		full, list, raws, ask := m.listBase.apply(params)
 		if full == nil {
 			if ask {
 				m.d.logf("[%s] a sessions.patch did not apply to the last list: asking the node for its whole list", m.cfg.ID)
@@ -1195,7 +1227,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			}
 			return
 		}
-		event, params, patched = "sessions.changed", full, true
+		event, params, patched, patchedList, patchedRaws = "sessions.changed", full, true, list, raws
 	}
 	m.noteClosed(event, params)
 	switch event {
@@ -1217,7 +1249,15 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	case "sessions.changed":
 		m.sessionsEventMu.Lock()
 		defer m.sessionsEventMu.Unlock() // held through OnEvent and forward below
-		if list, raws, ok := m.decodeSessions(params); !ok {
+		var list []proto.Session
+		var raws []string
+		var ok bool
+		if patched && patchedList != nil {
+			list, raws, ok = patchedList, patchedRaws, true
+		} else {
+			list, raws, ok = m.decodeSessions(params)
+		}
+		if !ok {
 			m.listBase.forget()
 		} else {
 			m.listBase.take(list, raws, patched)
@@ -1286,6 +1326,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		return // the manager keeps the record; no app broadcast
 	case proto.EventModeRestart: // what became of a queued restart into a mode (mode_changes.go)
 		m.onModeRestart(params)
+		return // the manager's alone
+	case proto.EventModeObserved: // a runtime observed a mode different from the request (mode_changes.go)
+		m.onModeObserved(params)
 		return // the manager's alone
 	case "claude.dirs":
 		m.rememberClaudeDirs(params)
@@ -1385,7 +1428,12 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		return answer, nil
 	case "usage.features": // what this manager keeps of the usage a node meters (usage_projects.go)
 		// temp_dirs: a temporary folder by its path, resolved like any directory (#16827), not only as :temp.
-		return map[string]any{"dirs": true, "temp_dirs": true}, nil
+		features := map[string]any{"dirs": true, "temp_dirs": true}
+		// The memory-only fallback keeps no membership data.
+		if _, ok := m.d.usageStore().(usageBatchStore); ok && m.d.opts.UsageOwners != nil {
+			features["sessions"] = true
+		}
+		return features, nil
 	case "usage.resplit.status": // the last week split by directory once (usage_resplit.go)
 		return m.d.usageResplitStatus(ctx, m.cfg.ID, params, time.Now())
 	case "usage.resplit":

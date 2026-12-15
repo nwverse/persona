@@ -51,7 +51,7 @@ func TestTodoResponsibleAPIAndPersistence(t *testing.T) {
 		if !strings.Contains(getOut, `responsible: session "deploy-watch" (host-1/sess-9)`) {
 			t.Fatalf("toolTodoGet missing responsible: %s", getOut)
 		}
-		listOut, err := e.s.toolTodoList(context.Background(), mustMarshalJSON(t, map[string]any{}))
+		listOut, err := e.s.toolTodoListFor(context.Background(), "", mustMarshalJSON(t, map[string]any{}))
 		if err != nil {
 			t.Fatalf("toolTodoList: %v", err)
 		}
@@ -119,9 +119,9 @@ func TestTodoResponsibleAPIAndPersistence(t *testing.T) {
 			`{"responsible":"ops"}`,
 			`{"responsible":123}`,
 			`{"responsible":{}}`,
-			`{"responsible":{"kind":"session","name":"` + strings.Repeat("a", responsibleNameMax+1) + `"}}`,
-			`{"responsible":{"kind":"session","name":"ops","machine_id":"` + strings.Repeat("m", responsibleHintMax+1) + `"}}`,
-			`{"responsible":{"kind":"session","name":"ops","session_id":"` + strings.Repeat("s", responsibleHintMax+1) + `"}}`,
+			`{"responsible":{"kind":"session","name":"` + strings.Repeat("a", 200+1) + `"}}`,
+			`{"responsible":{"kind":"session","name":"ops","machine_id":"` + strings.Repeat("m", 256+1) + `"}}`,
+			`{"responsible":{"kind":"session","name":"ops","session_id":"` + strings.Repeat("s", 256+1) + `"}}`,
 		}
 		for _, body := range badPayloads {
 			if w := e.do("PATCH", "/api/v1/todos/"+created.Todo.ID, body); w.Code != http.StatusBadRequest {

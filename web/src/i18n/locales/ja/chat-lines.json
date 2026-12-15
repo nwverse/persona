@@ -1,6 +1,7 @@
 {
   "supervision_done": "バックグラウンドで処理済み",
   "supervision_running": "バックグラウンドで処理中…",
+  "background_progress": "進捗あり",
   "supervision_input": "元の入力",
   "recap_open_many_other": "不在中のまとめ{count}件。クリックして表示",
   "recap_open": "不在中のまとめ。クリックして表示",
@@ -18,6 +19,9 @@
   "retry_title": "現在のタスクを続行",
   "compact_and_resend": "圧縮して再送信",
   "compacting_to_resend": "圧縮中…",
+  "continue_clean_context": "新しいコンテキストで続行",
+  "continuing_clean_context": "新しいコンテキストを準備中…",
+  "clean_context_ready": "テキスト要約を引き継いで新しいコンテキストに切り替えました。完了済みの操作は保持され、再実行されません。",
   "compact_resend_unrecoverable": "元のメッセージの添付ファイルを復元できませんでした。手動で圧縮してから再送信してください。",
   "fix_it": "直す",
   "background_done": "バックグラウンドからの報告",

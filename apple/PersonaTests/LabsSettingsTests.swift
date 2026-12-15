@@ -8,6 +8,30 @@ import PersonaWire
 /// older hubs, and registers Labs under Settings › Advanced.
 @MainActor
 struct LabsSettingsTests {
+    #if os(iOS)
+    @Test func terminalNativeVTDefaultsOffAndPersistsBothSwitchValues() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let section = DeviceLabsSection(defaults: defaults)
+        let terminal = StoredValue(wrappedValue: false, TerminalPrefs.nativeVT, store: defaults)
+        let toggle = section.$terminalNativeVT
+        #expect(defaults.object(forKey: "terminalNativeVT") == nil)
+        #expect(!toggle.wrappedValue && !terminal.wrappedValue)
+
+        toggle.wrappedValue = true
+        #expect(terminal.wrappedValue)
+        #expect(defaults.persistentDomain(forName: suite)?["terminalNativeVT"] as? Bool == true)
+        #expect(DeviceLabsSection(defaults: defaults).terminalNativeVT)
+
+        toggle.wrappedValue = false
+        #expect(!terminal.wrappedValue)
+        #expect(defaults.persistentDomain(forName: suite)?["terminalNativeVT"] as? Bool == false)
+        #expect(!DeviceLabsSection(defaults: defaults).terminalNativeVT)
+    }
+    #endif
+
     private static let offState = #"""
     {"machine_id":"box","launcher":"claude","cwd":"/a","conversations":[],"manager":"assistant","agents_highlights":false,"worktree_build_cache":false,"settings_v2":true}
     """#
@@ -46,7 +70,6 @@ struct LabsSettingsTests {
         let page = makeModel(hub, seen: seen)
         await page.load()
 
-        #expect(page.state?.settingsV2 == true)
         #expect(page.isSupported(.agentsHighlights))
         #expect(page.value(for: .agentsHighlights) == false)
         #expect(page.conflictMessage == nil && page.error == nil)
@@ -191,13 +214,14 @@ struct LabsSettingsTests {
         #expect(conflictSeen.saved.last?.worktreeBuildCache == true)
     }
 
-    @Test func settingsV2RemainsAnOptionalReadField() throws {
+    @Test func assistantStateIgnoresRetiredLayoutValues() throws {
         for enabled in [true, false] {
             let state = try JSONDecoder().decode(APIClient.AssistantState.self, from: Data(Self.settingsV2State(enabled).utf8))
-            #expect(state.settingsV2 == enabled)
+            #expect(state.manager == "work")
+            let encoded = try JSONEncoder().encode(state)
+            let body = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            #expect(body["settings_v2"] == nil)
         }
-        let older = try JSONDecoder().decode(APIClient.AssistantState.self, from: Data(Self.olderHubState.utf8))
-        #expect(older.settingsV2 == nil)
     }
 
     @Test func labsWriteBodiesOmitSettingsV2() throws {

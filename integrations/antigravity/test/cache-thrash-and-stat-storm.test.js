@@ -8,7 +8,6 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { AgyAcpClient } from '../lib/acp.js'
 import {
   captureTranscriptCursor,
   clearExtOutputSizeCache,
@@ -660,7 +659,7 @@ test('cold list scans do not evict watched sessions from rollingTails and mid-fi
     'deferred verification must detect same-length mid-file edit on unchanged fileMeta and clear stale transcriptCache')
 })
 
-test('P1-1: turn.pollTimer runs calibrateTurnLive and observePromptReport even after syncLiveWake consumes delta to unchanged', async (t) => {
+test('active export keeps token calibration and task reports after the wake reader advances the cursor', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-p1-1-poll-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const agyDir = join(dir, 'agy')
@@ -669,22 +668,15 @@ test('P1-1: turn.pollTimer runs calibrateTurnLive and observePromptReport even a
   const logDir = join(brainDir, '.system_generated', 'logs')
   mkdirSync(logDir, { recursive: true })
   const transcriptPath = join(logDir, 'transcript_full.jsonl')
-  writeFileSync(transcriptPath, JSON.stringify({
-    step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-02T10:00:00Z', content: 'seed',
-  }) + '\n')
+  const count = 19_140
+  writeFileSync(transcriptPath, makeSteps(count, 6720).map(step => JSON.stringify(step)).join('\n') + '\n')
+  assert.ok(statSync(transcriptPath).size > 64 * 1024 * 1024)
   const updatesFile = join(dir, 'updates.jsonl')
   writeFileSync(updatesFile, '')
   writeFileSync(join(dir, 'calls.jsonl'), '')
   const binary = join(dir, 'agy-fake')
   writeFileSync(binary, `#!/bin/sh\nexec '${process.execPath}' '${FAKE_ACP}' '${dir}' "$@"\n`)
   chmodSync(binary, 0o700)
-
-  const unpaused = []
-  const origSetPromptPaused = AgyAcpClient.prototype.setPromptPaused
-  t.mock.method(AgyAcpClient.prototype, 'setPromptPaused', function (sessionId, paused) {
-    if (sessionId === rawId && paused === false) unpaused.push(sessionId)
-    return origSetPromptPaused.call(this, sessionId, paused)
-  })
 
   const node = await startFakeNode(t)
   const runtime = createAgyRuntime({
@@ -707,7 +699,7 @@ test('P1-1: turn.pollTimer runs calibrateTurnLive and observePromptReport even a
 
   const pid = `agy-${rawId}`
   await node.peer.call('session.start', { cwd: dir, launcher: 'agy', prompt: 'run background check' })
-  await node.peer.call('session.watch', { session_id: pid, since_seq: 0 })
+  await node.peer.call('session.watch', { session_id: pid, since_seq: count })
 
   // Evict our active turn's transcript from transcriptCache via 128 tiny tier-4 entries so pollTurnExportDeltaSync runs.
   const releases = []
@@ -722,6 +714,7 @@ test('P1-1: turn.pollTimer runs calibrateTurnLive and observePromptReport even a
   }
   assert.equal(hasCachedTranscript(transcriptPath), false, 'active transcript must be evicted so pollTurnExportDeltaSync is exercised')
 
+  const meter = installIoMeter(t, brainDir)
   const pushUpdate = (obj) => writeFileSync(updatesFile, `${JSON.stringify(obj)}\n`, { flag: 'a' })
   pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Initial live chunk.' } })
   await until('initial live event emitted', () => node.all('session.live').some((e) => e.session_id === pid && e.live?.tokens_down > 0), 5000)
@@ -729,10 +722,10 @@ test('P1-1: turn.pollTimer runs calibrateTurnLive and observePromptReport even a
   // Append token-bearing reply + background report, then immediately trigger agent_message_chunk so syncLiveWake
   // consumes turn.exportCursor's "delta" into "unchanged" before turn.pollTimer fires.
   appendFileSync(transcriptPath, [
-    JSON.stringify({ step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-02T10:01:00Z', content: 'run background check' }),
-    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-02T10:01:01Z', model: 'test-model', output_tokens: 777, content: 'Working on task.' }),
+    JSON.stringify({ step_index: count, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-02T10:01:00Z', content: 'run background check' }),
+    JSON.stringify({ step_index: count + 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-02T10:01:01Z', model: 'test-model', output_tokens: 777, content: 'Working on task.' }),
     JSON.stringify({
-      step_index: 3,
+      step_index: count + 2,
       type: 'SYSTEM_MESSAGE',
       status: 'DONE',
       created_at: '2026-12-02T10:01:02Z',
@@ -744,9 +737,16 @@ test('P1-1: turn.pollTimer runs calibrateTurnLive and observePromptReport even a
 
   await until('pollTimer calibrates live tokens on unchanged delta.steps', () =>
     node.all('session.live').some((e) => e.session_id === pid && e.live?.tokens_down >= 777), 5000)
-  await until('pollTimer observes background report and unpauses prompt on unchanged delta.steps', () =>
-    unpaused.length > 0, 5000)
-  assert.ok(unpaused.includes(rawId), 'observePromptReport must unpause prompt even when syncLiveWake consumed delta first')
+  const page = await node.peer.call('session.items', { session_id: pid, limit: 30 })
+  assert.ok(page.items.some(item => item.wake), 'the background wake survives delta consumption')
+  for (const title of ['First refresh', 'Second refresh']) {
+    await node.peer.call('session.rename', { session_id: pid, title })
+    await until('list includes the active session', () => node.last('runtime.sessions')?.sessions.some(
+      row => row.session_id === pid && row.title === title))
+  }
+  t.diagnostic(`After eviction, read ${meter.stats.transcriptBytesRead} of ${statSync(transcriptPath).size} bytes`)
+  assert.ok(meter.stats.transcriptBytesRead < 1024 * 1024,
+    `live polls, page and list refreshes read ${meter.stats.transcriptBytesRead} bytes after eviction`)
 })
 
 test('P1-2: concurrent advanceRollingTailAsync and advanceListedIncAsync never resurrect closed/stopped entries or corrupt byte ledgers', async (t) => {

@@ -29,6 +29,8 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -57,6 +59,7 @@ func (h *Hub) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/health", h.health)
 	mux.HandleFunc("GET /api/v1/ready", h.ready)
 	mux.HandleFunc("GET /api/v1/health/deep", h.healthDeep)
+	mux.HandleFunc("GET /healthz", h.healthz)
 	passwordAPI := h.passwordLoginHandler()
 	browserAPI := h.browserLoginHandler()
 	h.registerPasswordLoginRoutes(mux, passwordAPI)
@@ -64,6 +67,29 @@ func (h *Hub) routes() http.Handler {
 	h.extensionLoopbackAuthRoutes(mux)
 	api := http.NewServeMux()
 	h.apiMux = api
+	h.registerAPIRoutes(api)
+	// Members check ingress before forwarding to the center's shared API.
+	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
+	h.mesh.localAuthedAPI.Store(authedAPI)
+	protected := h.centerArtifacts(h.centerSharing(h.auth(authedAPI)))
+	centerAPI := h.centerSignInIdentity(httpauth.CenterLogins(browserAPI, passwordAPI, protected))
+	h.mesh.centerAPI.Store(centerAPI)
+	appAPI := h.gate(h.memberForward(centerAPI))
+	h.busRoutes(mux)
+	h.managerJoinRoutes(mux)
+	h.managerInstallRoutes(mux) // GET /i/<code>: the install script (managers_install.go)
+	h.reviewPageRoutes(mux)
+	mux.Handle("/api/", appAPI)
+	mux.Handle("/", h.adminRoutes(mux, appAPI, h.webHandler(filepath.Join(h.cfg.dir, "web"))))
+	local := h.plaintextLoopbackOnly(h.linkTunnelDispatcher(jsonRouteErrors(mux)))
+	shared := h.artifactsDispatcher(h.sharingDispatcher(local))
+	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(shared)))
+	tunnelBase := idleBodies(root)
+	h.tunnel.handler.Store(&tunnelBase)
+	return root
+}
+
+func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	if h.upd != nil {
 		h.upd.routes(api)
 	}
@@ -100,74 +126,16 @@ func (h *Hub) routes() http.Handler {
 	register(h.pushRoutes, h.webPushRoutes, h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
 	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes, h.fleetAutonomyRoutes)
 	register(h.personaRoutes, h.lookRoutes, h.lookUploadRoutes)
-	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed)
+	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed, h.contentSearchRouteRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
 	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.previewRoutes, h.pairRoutes)
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
-	// Members check ingress before forwarding to the center's shared API.
-	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
-	h.mesh.localAuthedAPI.Store(authedAPI)
-	centerAPI := h.centerSignInIdentity(h.centerBrowserLogin(browserAPI, h.centerPasswordLogin(passwordAPI, h.centerArtifacts(h.centerSharing(h.auth(authedAPI))))))
-	h.mesh.centerAPI.Store(centerAPI)
-	appAPI := h.gate(h.memberForward(centerAPI))
-	h.busRoutes(mux)
-	h.managerJoinRoutes(mux)
-	h.managerInstallRoutes(mux) // GET /i/<code>: the install script (managers_install.go)
-	h.reviewPageRoutes(mux)
-	mux.Handle("/api/", appAPI)
-	mux.Handle("/", h.adminRoutes(mux, appAPI, h.webHandler(filepath.Join(h.cfg.dir, "web"))))
-	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(h.artifactsDispatcher(h.sharingDispatcher(h.plaintextLoopbackOnly(h.linkTunnelDispatcher(jsonRouteErrors(mux))))))))
-	tunnelBase := idleBodies(root)
-	h.tunnel.handler.Store(&tunnelBase)
-	return root
+	register(h.componentRoutes)
 }
 
 func (h *Hub) outerLayers(routes http.Handler) http.Handler {
-	return authMarks(compatibilityRequests(gzipResponses(h.logf, logRequests(h, recoverPanics(h, routes)))))
+	return httpauth.AuthMarks(compatibilityRequests(gzipResponses(h.logf, logRequests(h, recoverPanics(h, routes)))))
 }
-
-// authMarks removes forged auth-refusal headers when the final headers actually leave gzip.
-func authMarks(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mark := &authRefusal{}
-		next.ServeHTTP(&markedWriter{ResponseWriter: w, mark: mark},
-			r.WithContext(context.WithValue(r.Context(), authRefusalKey{}, mark)))
-	})
-}
-
-type markedWriter struct {
-	http.ResponseWriter
-	mark *authRefusal
-	sent bool // the final head is out
-}
-
-func (m *markedWriter) head(final bool) {
-	if m.sent {
-		return
-	}
-	if !m.mark.refused.Load() {
-		m.ResponseWriter.Header().Del(extwire.HeaderAuthRefused) // a manager's or an extension's: never the hub's word
-	}
-	m.sent = final
-}
-
-func (m *markedWriter) WriteHeader(code int) {
-	m.head(code >= 200) // (an informational answer goes, and the final head is still to come)
-	m.ResponseWriter.WriteHeader(code)
-}
-
-func (m *markedWriter) Write(p []byte) (int, error) {
-	m.head(true)
-	return m.ResponseWriter.Write(p)
-}
-
-func (m *markedWriter) FlushError() error {
-	m.head(true)
-	return http.NewResponseController(m.ResponseWriter).Flush()
-}
-
-// Unwrap lets the handlers reach the underlying writer's Hijacker and deadlines.
-func (m *markedWriter) Unwrap() http.ResponseWriter { return m.ResponseWriter }
 
 func (h *Hub) authRateLimited(w http.ResponseWriter, r *http.Request, extension bool) bool {
 	key, now := authSourceKey(r), time.Now()
@@ -204,9 +172,17 @@ func (h *Hub) authFailed(r *http.Request, extension bool) int {
 // authFailure is what every failed credential from the internet goes through, once the credential has been checked
 // (#25557): a blocked source or proxy is refused 429 (refused true, the response written); otherwise the failure is
 // counted and failures is the source's count for the caller's refusal. Requests that are not public, and those a mesh
-// member forwarded (it counts them itself, peer_http.go memberForward), are neither refused nor counted here.
-func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension bool) (failures int, refused bool) {
-	if _, forwarded := forwardedOf(r); forwarded || h.sourceOf(r) != sourcePublic {
+// member forwarded (it counts them itself, peer_http.go memberForward), are neither refused nor counted here. presented:
+// the request carried a credential this hub read and refused (not a request without one); only then is the member
+// told to count it (peerAuthRefused).
+func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension, presented bool) (failures int, refused bool) {
+	if _, forwarded := forwardedOf(r); forwarded {
+		if presented {
+			notePeerAuthRefused(r.Context())
+		}
+		return 0, false
+	}
+	if h.sourceOf(r) != sourcePublic {
 		return 0, false
 	}
 	if h.authRateLimited(w, r, extension) {
@@ -217,21 +193,18 @@ func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension bool
 
 func (h *Hub) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		public := h.sourceOf(r) == sourcePublic
-		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		wsSubTok, r2, hasWSSubTok := extractWSSubprotocolToken(r)
-		if hasWSSubTok {
-			r = r2
-			if tok == "" {
-				tok = wsSubTok
+		if r.Method == http.MethodPost && r.URL.Path == extwire.ComponentNotifyPath &&
+			strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+busTokenPrefix) {
+			ident, ok := h.busCaller(w, r, bus.RoleComponent)
+			if ok {
+				w.Header().Set("Cache-Control", "no-store")
+				p := principal{ID: ident.ID, Name: ident.Name, Role: ident.Role}
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
 			}
+			return
 		}
-		signedAuth := false
-		if tok == "" && hasQueryParam(r.URL.RawQuery, urlSignParam) {
-			signedAuth = true
-		} else if tok == "" && !hasWSSubTok {
-			tok = r.URL.Query().Get("token")
-		}
+		public := h.sourceOf(r) == sourcePublic
+		tok, signedAuth, r := httpauth.Credential(r)
 		if tok == "" && isReadOnlySessionsRoute(r.URL.Path) {
 			if r2, handled, authorized := h.tryAdminReadOnlyAuth(w, r); handled {
 				if !authorized {
@@ -250,15 +223,11 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			return
 		}
 		// A manager's proof is read here and goes no further: not to a manager, a log or anything that copies headers.
-		proof := r.Header.Get(extwire.HeaderManagerProof)
-		if _, there := r.Header[http.CanonicalHeaderKey(extwire.HeaderManagerProof)]; there {
-			r = r.Clone(r.Context())
-			r.Header.Del(extwire.HeaderManagerProof)
-		}
+		proof, r := httpauth.TakeManagerProof(r)
 		// An offline manager cannot verify its extension proof. Return a retryable result without charging the address.
 		if ext && public && h.proofOfAManagerAway(r.Context(), proof) {
 			retryAfter(w, 5*time.Second)
-			authRefused(w, r, extwire.RefusedManagerOffline)
+			httpauth.MarkRefused(w, r, extwire.RefusedManagerOffline)
 			h.securityError(w, r, http.StatusServiceUnavailable, codeManagerOffline, 0)
 			return
 		}
@@ -291,7 +260,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			return
 		}
 		if !ok {
-			failures, refused := h.authFailure(w, r, ext)
+			failures, refused := h.authFailure(w, r, ext, tok != "" || signedAuth)
 			if refused {
 				return
 			}
@@ -299,9 +268,9 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 				if h.proofNamesAnAwayManager(r.Context(), proof) {
 					// Still enrolled but unreachable: the relay may turn the 401 into a retryable 503. Revocation
 					// removes the roster identity first, so its token refusal stays terminal.
-					authRefused(w, r, extwire.RefusedManagerOffline)
+					httpauth.MarkRefused(w, r, extwire.RefusedManagerOffline)
 				} else {
-					authRefused(w, r, extwire.RefusedToken)
+					httpauth.MarkRefused(w, r, extwire.RefusedToken)
 				}
 			}
 			h.securityError(w, r, http.StatusUnauthorized, "", failures)
@@ -331,7 +300,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 					h.securityError(w, r, http.StatusTooManyRequests, codeProofBusy, 0)
 					return
 				default:
-					failures, refused := h.authFailure(w, r, ext)
+					failures, refused := h.authFailure(w, r, ext, true)
 					if refused {
 						return
 					}
@@ -383,12 +352,13 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		if refuseMessagingWrite(w, r, p) {
 			return
 		}
-		notePeerAuth(r.Context(), p)
-		ctx := context.WithValue(r.Context(), principalKey{}, p)
-		if signedAuth {
-			ctx = context.WithValue(ctx, signedURLKey{}, true)
+		if r = h.admitClient(w, r, p); r == nil {
+			return
 		}
-		r = r.WithContext(ctx)
+		if p.registeredDevice && !signedAuth {
+			h.touchDeviceToken(p.ID)
+		}
+		notePeerAuth(r.Context(), p)
 		if p.PairHash != "" && r.URL.Path == "/api/v1/ws" {
 			ctx, cancel := h.pairContext(r.Context(), p)
 			defer cancel()
@@ -399,12 +369,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			r = r.WithContext(ctx)
 		}
 		// Live responses default to no-store. Media can opt back into caching unless authenticated by a short-lived signed URL.
-		if signedAuth {
-			w.Header().Set("Cache-Control", signedNoStoreHeader)
-			w = &signedNoStoreWriter{ResponseWriter: w}
-		} else {
-			w.Header().Set("Cache-Control", "no-store")
-		}
+		w = httpauth.AuthenticatedWriter(w, signedAuth)
 		h.observeClientRequest(next, w, r, p)
 	})
 }
@@ -426,19 +391,6 @@ func (s *statusWriter) NoteError(status int, body map[string]any) {
 	}
 }
 
-// authRefusal is a request's mark that the hub's own auth layer refused it (authMarks puts it in the context).
-type authRefusal struct{ refused atomic.Bool }
-
-type authRefusalKey struct{}
-
-// authRefused marks a refusal as originating in the hub's auth layer.
-func authRefused(w http.ResponseWriter, r *http.Request, what string) {
-	if m, ok := r.Context().Value(authRefusalKey{}).(*authRefusal); ok {
-		m.refused.Store(true)
-	}
-	w.Header().Set(extwire.HeaderAuthRefused, what)
-}
-
 // Lang is the request's language: apierr writes an i18n.Message error in it.
 func (s *statusWriter) Lang() i18n.Lang { return s.lang }
 
@@ -449,11 +401,7 @@ func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 func logRequests(h *Hub, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		client := requestClient{}
-		if !compat.HeaderConflict(r.Header, "X-Persona-Client") {
-			client = parseRequestClient(compat.Header(r.Header, "X-Persona-Client"))
-		}
-		client.Instance = parseRequestClientInstance(r.Header.Get("X-Persona-Client-Instance"))
+		client := headerClient(r)
 		r = r.WithContext(context.WithValue(r.Context(), requestClientKey{}, client))
 		id := requestID(r.Header.Get("X-Client-Request-Id"))
 		w.Header().Set("X-Request-Id", id)
@@ -466,7 +414,7 @@ func logRequests(h *Hub, next http.Handler) http.Handler {
 		if !sw.securityFailure && (sw.status >= 400 || (!longLived(r) && time.Since(start) > 2*time.Second)) {
 			path, hideQuery := requestLogPath(r.URL.Path)
 			if !hideQuery {
-				path = r.URL.EscapedPath() + loggedQueryShape(r.URL.RawQuery)
+				path = r.URL.EscapedPath() + httpauth.LoggedQueryShape(r.URL.RawQuery)
 			}
 			why := ""
 			if sw.status >= 500 {
@@ -528,7 +476,7 @@ func loggedPath(p string) string {
 
 // requestLogPath also tells the request logger when to omit the query on a credential-bearing route.
 func requestLogPath(p string) (path string, hideQuery bool) {
-	for _, prefix := range []string{"/share/", publicSharePrefix, publicArtifactSitePrefix, publicArtifactPreviewPrefix} {
+	for _, prefix := range []string{"/share/", publicSharePrefix, publicArtifactSitePrefix, publicArtifactPreviewPrefix, assistantwire.HealthCatalogMediaPrefix} {
 		if strings.HasPrefix(p, prefix) {
 			return prefix + "<capability>", true
 		}
@@ -718,7 +666,7 @@ func (h *Hub) proxy(method string, params func(*http.Request) any) http.HandlerF
 func (h *Hub) formatHTTPItems(r *http.Request, rows []proto.Item) []proto.Item {
 	lang := h.requestLang(r)
 	return clientItemsCompat(lang, h.requestWants(r, featureCardRing), h.requestWants(r, featureMarkdownCloseout),
-		h.requestWants(r, proto.FeatureToolViews), localizedItems(lang, h.withInjected(rows)))
+		h.requestWants(r, proto.FeatureToolViews), transcripttext.Items(lang, h.withInjected(rows)))
 }
 
 // sessionItems serves lazy images only when requested.
@@ -928,7 +876,7 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 		if signedURLOf(r.Context()) {
 			query.Del(urlSignParam)
 			u.RawQuery = query.Encode()
-			signed, _, signErr := h.signURLForPrincipal(principalOf(r.Context()), u.RequestURI(), time.Now().UTC())
+			signed, _, signErr := h.signURLForPrincipal(principalOf(ctx), requestClientOf(ctx), u.RequestURI(), time.Now().UTC())
 			if signErr != nil {
 				writeErr(w, http.StatusForbidden, signErr)
 				return
@@ -1026,14 +974,14 @@ func (h *Hub) proxyBodyFor(method string, timeout time.Duration, mutate ...func(
 	})
 }
 
-// interruptSession also retires pending follow-ups through the manager.
+// interruptSession also retires pending follow-ups through the manager; this is the apps' Stop, so the node may answer first.
 func (h *Hub) interruptSession(w http.ResponseWriter, r *http.Request, m *Machine) {
 	p, ok := optionalObject(w, r, 32<<20)
 	if !ok {
 		return
 	}
 	sid := r.PathValue("sid")
-	p["session_id"] = sid
+	p["session_id"], p["interactive"] = sid, true
 	r = h.captureHumanSubmission(r, "")
 	out, ok := h.callNode(w, r, m, "session.interrupt", p, 90*time.Second, "", nil)
 	if !ok {
@@ -1747,7 +1695,11 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		// Agents Highlights). Only a start the owner makes now: a held start played again when its computer is back may
 		// come hours later, while they are away. The assistant's own starts come as device calls and never pass here.
 		h.asstOf(h.sessionOwner(m.cfg.ID, res.Session.SessionID)).userSpoke(context.WithoutCancel(r.Context()),
-			assistantwire.UserSpokeParams{SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: res.Session.SessionID}, At: time.Now().UTC()})
+			assistantwire.UserSpokeParams{
+				SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: res.Session.SessionID},
+				At:         time.Now().UTC(),
+				Sender:     assistantwire.UserSpokeSenderPerson,
+			})
 	}
 	if poolReservation != "" {
 		if async && res.Session.SessionID != "" && res.Session.Starting && (!listed || namingSession.Starting) {
@@ -2370,7 +2322,7 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 	framesFor := func(v variant) [][]byte {
 		frames, ok := msgs[v.form]
 		if !ok {
-			its := clientItemsCompat(v.lang, v.ring, v.markdownCloseout, v.toolViews, localizedItems(v.lang, items))
+			its := clientItemsCompat(v.lang, v.ring, v.markdownCloseout, v.toolViews, transcripttext.Items(v.lang, items))
 			if v.lazy {
 				its = proto.WithoutImageData(its)
 			}
@@ -2432,7 +2384,7 @@ func (h *Hub) phoneClient(tool ...string) *client {
 }
 
 func (h *Hub) socketUnavailableLocked(c *client) bool {
-	return h.wsStopping || h.isDeviceRevoked(c.device) || c.role == roleReadOnly && !h.readOnlyPrincipalAllowed(c.kind)
+	return h.wsStopping || h.stopping.Load() || h.quiesce.switching.Load() || h.isDeviceRevoked(c.device) || c.role == roleReadOnly && !h.readOnlyPrincipalAllowed(c.kind)
 }
 
 func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -2442,7 +2394,13 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.wsHandlers.Done()
 	upgrade := &wsUpgrade{ResponseWriter: w}
-	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: []string{wsAuthSubprotocol}})
+	// Independent deflate per message (RFC 7692) shrinks JSON broadcasts like sessions and task_plan
+	// without keeping per-socket compression windows in memory; clients that do not advertise it fall back to plain frames.
+	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+		Subprotocols:       []string{wsAuthSubprotocol},
+		CompressionMode:    websocket.CompressionNoContextTakeover,
+	})
 	if err != nil {
 		return
 	}
@@ -2470,7 +2428,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		device: who.ID, role: who.Role, kind: who.Kind, scopes: slices.Clone(who.Scopes), expiresAt: who.ExpiresAt,
 		delta:    who.Role != roleScoped && who.Role != roleReadOnly && wantsFeature(r, featureSessionsDelta),
 		listMode: who.Role != roleScoped && wantsFeature(r, featureSessionsList), have: map[string]map[string][]byte{},
-		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: clientMeta{updates: make(chan heartbeatConfig, 1), done: ctx.Done()}}
+		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: requestClientOf(r.Context()).socketMeta(ctx.Done())}
 	c.devicePrefs.target.Name = clip(who.Name, 80)
 	appCtx := ctx
 	if c.role == roleReadOnly {
@@ -2487,7 +2445,6 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	stream, after, resuming := resumeOf(r)
 	c.out = make(chan []byte, 512)
 	c.bootstrap = &socketBootstrap{batches: make(chan [][]byte, 2)}
 	c.traffic = h.requestTrafficAttribution(r, who)
@@ -2545,27 +2502,12 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		session.ctx = r.Context()
 		c.deviceSessionID = session.id
 	}
-	// Register and queue replay under one lock so live events cannot overtake the hello.
-	hello := h.helloFor(who)
-	h.mu.Lock()
-	// Check under the registration lock so revocation either rejects this client or sees it to close it.
-	if h.socketUnavailableLocked(c) {
-		h.mu.Unlock()
+	if !h.registerAndReplay(r, c, h.helloFor(who)) {
 		if c.role == roleReadOnly {
 			_ = conn.Close(wsCloseReadOnlyExpired, "read-only session unavailable")
 		}
 		return
 	}
-	a := h.audienceLocked()
-	h.clients[c] = struct{}{}
-	a.add(c)
-	if c.role == roleScoped {
-		c.sendJSON(hello)
-	} else {
-		h.helloLocked(c, hello, stream, after, resuming)
-	}
-	c.bootstrap.publish(c.out, false) // the writer can send hello and replay immediately
-	h.mu.Unlock()
 	if c.role != roleReadOnly {
 		go h.fleetClientsChanged() // an app that takes elicitations (fleet_link.go)
 	}
@@ -2618,8 +2560,23 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		if c.meter != nil {
 			c.meter.read.add(int64(len(data)))
 		}
-		h.onClientMessage(appCtx, c, data)
+		if !h.dispatchClientFrame(appCtx, c, data) {
+			_ = conn.Close(websocket.StatusGoingAway, "hub restarting")
+			return
+		}
 	}
+}
+
+func (h *Hub) dispatchClientFrame(ctx context.Context, client *client, data []byte) bool {
+	if h.quiesce.begin() {
+		defer h.quiesce.end()
+		ctx = withQuiesceHeld(ctx)
+	}
+	if h.stopping.Load() || h.quiesce.switching.Load() {
+		return false
+	}
+	h.onClientMessage(ctx, client, data)
+	return true
 }
 
 func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
@@ -2889,7 +2846,7 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			return
 		}
 		h.noteInlineViewPage(m.cfg.ID, sid, res.Items, res.History, res.MoreAfter)
-		res.Items = clientItemsCompat(c.lang(), c.has(featureCardRing), c.has(featureMarkdownCloseout), c.has(proto.FeatureToolViews), localizedItems(c.lang(), h.withInjected(res.Items)))
+		res.Items = clientItemsCompat(c.lang(), c.has(featureCardRing), c.has(featureMarkdownCloseout), c.has(proto.FeatureToolViews), transcripttext.Items(c.lang(), h.withInjected(res.Items)))
 		if lazy {
 			res.Items = proto.WithoutImageData(res.Items)
 		}

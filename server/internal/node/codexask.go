@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -156,13 +157,18 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	n.cx.publication.Lock()
 	defer n.cx.publication.Unlock()
 	var cards []proto.Interaction
+	skippable := map[string]bool{}
 	for _, c := range n.codexCardsNow(ctx, "") {
 		cards = append(cards, c.ix)
+		if c.ix.IsNativeCodexQuestion() && c.ask.HasStableOccurrence(c.desktop != nil && c.desktop.path == "") {
+			skippable[c.ix.ID] = true
+		}
 	}
 	// The questions of Claude sessions outside Persona's terminals ride along: the hub keeps them as it keeps these
 	// (claudeoutside_ask.go). So do the commands waiting for input in agy panes (agyinput.go).
 	cards = append(cards, n.outsideAskCards()...)
 	cards = append(cards, n.commandInputCards(ctx)...)
+	cards = append(cards, n.cursorApprovalCards(ctx)...) // Cursor panes' approval boxes (cursorask.go)
 	cards = append(cards, n.runtimes.inputCards()...)
 	// Matching blocked folders may resolve a symlink on the filesystem.
 	cards = slices.DeleteFunc(cards, func(ix proto.Interaction) bool { return n.sessionBlocked(ix.SessionID, ix.Cwd) })
@@ -172,6 +178,7 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	n.cx.mu.Lock()
 	var list []proto.Interaction
 	var ids []string
+	var skipIDs []proto.CodexQuestionID
 	var occurrences []string
 	var outsideAsks map[string]string
 	for _, ix := range cards {
@@ -191,6 +198,10 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 		}
 		if ix.TerminalOnly {
 			occurrence += ":terminal"
+		}
+		if skippable[ix.ID] {
+			skipIDs = append(skipIDs, proto.CodexQuestionID(ix.ID))
+			occurrence += ":skippable"
 		}
 		occurrences = append(occurrences, occurrence)
 		if strings.HasPrefix(ix.ID, outsideAskPrefix) {
@@ -239,7 +250,9 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 		if list == nil {
 			list = []proto.Interaction{}
 		}
-		if err := n.peer.Notify("codex.interactions", map[string]any{"interactions": list, "native_evidence": true, "question_facts": facts}); err == nil {
+		if err := n.peer.Notify("codex.interactions", proto.CodexInteractions{
+			Interactions: list, NativeEvidence: true, Facts: facts, SkippableQuestions: skipIDs,
+		}); err == nil {
 			n.cx.mu.Lock()
 			n.cx.sentOccurrences = key
 			n.cx.lastNativePublish = now
@@ -305,7 +318,7 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 				continue
 			}
 			waiting = waiting || !ask.Async
-			ix := askCard(id, a, title, ask)
+			ix := ask.QuestionCard(id, a.kind, a.cwd, title, time.Now().Add(24*time.Hour))
 			ix.CanQueueAnswer = ask.Async && a.kind == "codex"
 			ix.QuestionSourceUnavailable = ix.IsNativeCodexQuestion() && !read
 			ix.CanAnswerWorking = ix.CanQueueAnswer
@@ -355,7 +368,7 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 			if !ask.Async || !ask.At.IsZero() && time.Since(ask.At) > codexAskMaxAge {
 				continue
 			}
-			ix := askCard(id, a, row.Title, ask)
+			ix := ask.QuestionCard(id, a.kind, a.cwd, row.Title, time.Now().Add(24*time.Hour))
 			ix.CanQueueAnswer, ix.CanAnswerWorking = true, true
 			ix.QuestionSourceUnavailable = !read
 			ix.TerminalOnly = read && row.SessionID != "" && (row.Capabilities == nil || !row.Capabilities.AnswerQuestions)
@@ -542,6 +555,7 @@ func (c *codexCards) readAsks(id, path string, readNow bool) ([]transcript.Codex
 		}
 		c.askOccurrences[key] = occurrence
 		open[i].At = occurrence.at
+		open[i].SyntheticAt = true
 		t.asks.StampOpen(open[i].CallID, occurrence.at)
 		seen[key] = true
 	}
@@ -628,6 +642,15 @@ func (c *codexCards) hasOutsideAsk(session string) bool {
 }
 
 func (t *codexTail) read() bool {
+	if t.file != nil && t.off >= 0 {
+		if st, err := os.Stat(t.path); err == nil && st.Mode().IsRegular() &&
+			os.SameFile(st, t.file) && st.Size() == t.off &&
+			st.ModTime().Equal(t.file.ModTime()) &&
+			fileChangeTime(st).Equal(fileChangeTime(t.file)) &&
+			nodekit.SettledFileInfo(st, time.Now()) {
+			return true
+		}
+	}
 	f, err := os.Open(t.path)
 	if err != nil {
 		return false
@@ -668,39 +691,6 @@ func (t *codexTail) read() bool {
 	}
 	t.part = append([]byte(nil), data...)
 	return true
-}
-
-// askCard is the question card of an open call. Its id changes with the questions still open (a reply may answer
-// one of several), so an answered one never carries over.
-func askCard(session string, a codexAgent, title string, ask transcript.CodexAsk) proto.Interaction {
-	key := session + "\x00" + ask.CallID
-	tool := "request_user_input"
-	if ask.Async {
-		tool = "request_user_input_async"
-	}
-	ix := proto.Interaction{
-		SessionID: session, SessionTitle: title, Cwd: a.cwd, Kind: proto.IxQuestion, CreatedAt: ask.At.UTC(),
-		ExpiresAt: time.Now().Add(24 * time.Hour).UTC(), ToolName: tool, ToolUseID: ask.CallID, Agent: a.kind,
-	}
-	for _, q := range ask.Questions {
-		if ask.Async && a.kind == "codex" {
-			ix.NativeQuestionIndices = append(ix.NativeQuestionIndices, q.Index)
-		}
-		key += fmt.Sprintf("\x00%d", q.Index)
-		options := q.Options
-		if options == nil {
-			options = []proto.QuestionOption{}
-		}
-		ix.Questions = append(ix.Questions, proto.Question{Question: q.Question, Header: q.Header, Options: options})
-	}
-	if ix.CreatedAt.IsZero() {
-		// A rollout line without a timestamp still needs one stable, nonzero
-		// occurrence on the wire. Wall-clock now would replace the same open
-		// question on every scan and reject an answer to the displayed card.
-		ix.CreatedAt = time.Unix(0, 0).UTC()
-	}
-	ix.ID = "cxq_" + shortHash(key)
-	return ix
 }
 
 // approvalCard is the permission card of an approval on screen: the command (or the edits, the permissions) asked
@@ -852,8 +842,13 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 	if strings.HasPrefix(id, proto.CommandInputPrefix) {
 		return n.commandInputAnswer(ctx, session, id, r) // a command waiting for input in an agy pane
 	}
+	if strings.HasPrefix(id, cursorApprovalPrefix) {
+		return n.cursorAnswer(ctx, session, id, createdAt, r) // an approval box in a Cursor pane (cursorask.go)
+	}
 	if r.Cancel {
-		return fmt.Errorf("question cancellation is unavailable for terminal-only questions")
+		// Skipping an async rollout card is a Persona action. There is no question-only
+		// cancellation through the rollout, terminal, or desktop reply transport.
+		return fmt.Errorf("question cancellation is unavailable through this Codex answer route")
 	}
 	if waitUntilIdle {
 		unlock, ok := n.typing.tryLock(session)

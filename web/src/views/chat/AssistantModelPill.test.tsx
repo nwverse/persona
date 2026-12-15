@@ -303,6 +303,25 @@ describe("a Persona chat's pill on a hub that keeps picks", () => {
     expect(pill().textContent).toContain("Haiku 5.5");
   });
 
+  it("shows a scheduled task's pinned model in its composer once the hub seeds the conversation pick", async () => {
+    // The task runs on its own launcher/model (here Haiku), while Main chat's default is Opus. The hub seeds the new
+    // task conversation with that binding as model_pick; the pill must show the pick, not the inherited default.
+    await show(chat({
+      origin: "task",
+      origin_ref: "fu_watch",
+      launcher: "claude",
+      model: "haiku",
+      effort: "high",
+      model_pick: { launcher: "claude", model: "haiku", effort: "high" },
+    }));
+    expect(pill().textContent).toContain("Haiku 5.5");
+    expect(pill().textContent).not.toContain("Opus 5.5");
+    await open();
+    expect(strip()!.getAttribute("data-pick-strip")).toBe("pick");
+    act(() => root.render(<></>));
+    await flush();
+  });
+
   it("shows the background supervisor what its own model purpose runs, not Main chat's (#9248)", async () => {
     Object.assign(getState().assistant!, { main: "other", background_supervisor: "c1" });
     superviseSetup = { provider: "claude", model: "haiku", effort: "low" }; // Model configuration set the supervisor apart: Haiku, Main chat stays Opus
@@ -475,7 +494,7 @@ describe("an older hub and the new-conversation page", () => {
 
     expect(await act(() => panel.props!.onPick({ provider: "codex", model: "gpt-fast" }))).toBe(true);
     expect(await act(() => panel.props!.onApplyCurrent!({ speed: "ultrafast" }))).toBe(false);
-    expect(pickedServiceTier()).toBeUndefined();
+    expect(pickedServiceTier()).toBe("default");
     expect(pill().querySelector("[data-pill-speed]")).toBeNull();
   });
 
@@ -509,7 +528,7 @@ describe("an older hub and the new-conversation page", () => {
     expect(pickedLauncher(NEW_CONVERSATION)).toBe("codex");
     expect(pickedModel(NEW_CONVERSATION)).toBe("gpt-fast");
     expect(pickedEffort(NEW_CONVERSATION)).toBe("low");
-    expect(pickedServiceTier()).toBeUndefined();
+    expect(pickedServiceTier()).toBe("default");
     await act(async () => strip()!.querySelector("button")!.click());
     expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual([undefined, undefined, undefined]);
     expect(pickedServiceTier()).toBeUndefined();
@@ -532,6 +551,26 @@ describe("an older hub and the new-conversation page", () => {
     expect(recent?.setup).toEqual({ provider: "codex", model: "gpt-fast", effort: "low", speed: "fast" });
     expect(await act(() => panel.props!.onPick(recent!.setup))).toBe(true);
     expect(pickedServiceTier()).toBe("priority");
+    expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual(["codex", "gpt-fast", "low"]);
+  });
+
+  it("a Recent row for a fast-capable Codex model at Standard speed sends default service_tier (#32546)", async () => {
+    await show(undefined);
+    await open();
+    const recent = panelSections({
+      providers: panel.props!.providers,
+      state: panel.props!.state,
+      view: { kind: "recent" },
+      query: "",
+      favorites: [],
+      recent: [{ provider: "codex", model: "gpt-fast", effort: "low" }],
+      overrides: {},
+    }).flatMap((s) => s.rows).find((r) => r.kind === "recent");
+    expect(recent?.provider.unavailable).toBeUndefined();
+    expect(recent?.setup).toEqual({ provider: "codex", model: "gpt-fast", effort: "low", speed: "standard" });
+    expect(await act(() => panel.props!.onPick(recent!.setup))).toBe(true);
+    expect(pickedServiceTier()).toBe("default");
+    expect(pill().querySelector("[data-pill-speed]")).toBeNull();
     expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual(["codex", "gpt-fast", "low"]);
   });
 
@@ -628,7 +667,7 @@ describe("an older hub and the new-conversation page", () => {
     // An older node's display placeholder means the launcher's default, never a model ID or English row label.
     expect(newModels.some(([id, name]) => id === "默认" || name === "默认")).toBe(false);
     expect(mainProviders.flatMap((p) => p.models ?? []).some((m) => m.id === "默认" || m.name === "默认")).toBe(false);
-    expect(panel.props!.state.current).toBeNull();
+    expect(panel.props!.state.current).toEqual({ provider: "runtime", model: "default", effort: "high" });
     expect(calls.every((c) => !c.url.includes("/launchers?") || c.url.includes("purpose=assistant"))).toBe(true);
   });
 });
@@ -789,6 +828,27 @@ it("keeps the shared default when an older hub returns no main-purpose binding",
   expect(panel.props!.state.current?.model).toBe("haiku");
 });
 describe("explicit logical conversation switch", () => {
+  it.each([true, false])("tries the AGY pick before offering handoff (loaded=%s)", async loaded => {
+    getState().features.push("assistant_segments");
+    const original = fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/launchers?purpose=assistant")) return Promise.resolve(json({
+        launchers: [{ name: "agy", source: "agy", agent: "agy", assistant: true },
+          { name: "work", source: "path", agent: "agy", assistant: true }],
+        default: { provider: "agy" },
+      }));
+      return original(input, init);
+    });
+    await show(chat({ agent: "agy", launcher: "agy", source_kind: "runtime", source_instance_id: "agy" }));
+    await open();
+    if (!loaded) pickAnswer = () => json({ error: "Switch required", reason: "explicit_switch_required", delivered: "none" }, 409);
+    expect(await act(() => panel.props!.onPick({ provider: "work", model: "default" }))).toBe(loaded);
+    expect(sent("PUT")).toEqual([{ launcher: "work", machine_id: mid() }]);
+    expect(getSession(mid(), "c1")?.model_pick?.launcher).toBe(loaded ? "work" : undefined);
+    expect(panel.props!.held).toBe(!loaded);
+    expect(calls.some(c => c.url.endsWith("/switch"))).toBe(false);
+  });
+
   it("shows other engines on a capable hub and sends nothing before confirmation", async () => {
     getState().features.push("assistant_segments");
     await show(chat());
@@ -801,6 +861,53 @@ describe("explicit logical conversation switch", () => {
     await act(() => cancel.click());
     expect(sent("PUT")).toEqual([]);
     expect(calls.some((c) => c.url.endsWith("/switch"))).toBe(false);
+  });
+  it("keeps the requested variant separate from the current connection until the new pick arrives", async () => {
+    getState().features.push("assistant_segments");
+    const original = fetch;
+    const model = "gemini-4-hydrogen-medium";
+    Object.assign(getState().assistant!, { main: "main", launcher: "codex" });
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/launchers?purpose=assistant")) return Promise.resolve(json({
+        launchers: [{ name: "codex", source: "builtin", agent: "codex" }, { name: "agy", source: "builtin", agent: "agy", assistant: true, display_name: "Antigravity" }],
+        default: { provider: "codex" },
+      }));
+      if (url.includes("/agy/models")) return Promise.resolve(json({ agent: "agy", models: [
+        { id: model, name: "Gemini 4 Hydrogen (Medium)", default_effort: "medium" },
+        { id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)", default_effort: "high" },
+      ] }));
+      return original(input, init);
+    });
+    const session = chat({ agent: "codex", launcher: "codex", model: "gpt-fast" });
+    await show(session);
+    await open();
+    await act(() => panel.props!.onPick({ provider: "agy", model }));
+    const dialog = document.querySelector("[role=dialog]")!;
+    expect(dialog.textContent).toContain("Codex");
+    expect(dialog.textContent).toContain("Antigravity");
+    expect(dialog.textContent).toContain("Gemini 4 Hydrogen");
+    expect(dialog.textContent).toContain(t("lib-session-actions.effort_medium"));
+    const confirm = [...dialog.querySelectorAll("button")].find((b) => b.textContent === t("chat-modelpanel.switch_confirm"))!;
+    switchAnswer = () => json({ error: "Switch refused", delivered: "none" }, 409);
+    await act(() => confirm.click());
+    await flush();
+    expect(dialog.querySelector("[role=alert]")?.textContent).toContain("Switch refused");
+    expect(pill().dataset.modelPill).not.toBe("pending");
+    switchAnswer = () => json({ phase: "preparing" });
+    await act(() => confirm.click());
+    await flush();
+    expect(pill().dataset.modelPill).toBe("pending");
+    expect(calls.find((c) => c.url.endsWith("/switch"))?.body).toMatchObject({ launcher: "agy", model });
+    await open();
+    const status = () => document.querySelector("[data-testid=panel] [role=status]");
+    expect(status()?.textContent).toContain("Codex");
+    expect(status()?.textContent).toContain("Gemini 4 Hydrogen");
+    expect(status()?.textContent).toContain(t("lib-session-actions.effort_medium"));
+    expect(panel.props!.state.current?.provider).toBe("codex");
+    await act(async () => show({ ...session, model_pick: { launcher: "agy", model } }));
+    expect(status()).toBeNull();
+    expect(panel.props!.state.current?.provider).toBe("agy");
   });
   it("uses the explicit operation and preserves it after an unknown response", async () => {
     getState().features.push("assistant_segments");
@@ -924,6 +1031,39 @@ it("never fetches /launchers/execution:... models or quota when a session holds 
   });
   await flush();
   expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
+});
+
+it("renders the neutral direct API globe mark and display_name when the selected provider exists only in info.unavailable", async () => {
+  defaultSetup = { provider: "opencode", model: "gpt-5.4", effort: "" };
+  mainSetup = { provider: "opencode", model: "gpt-5.4", effort: "" };
+  const original = fetch;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/launchers?purpose=assistant") && !url.includes("purpose=assistant.main") && !url.includes("purpose=assistant.supervise")) {
+      return json({
+        launchers: [{ name: "claude", source: "builtin" }],
+        default: defaultSetup,
+        unavailable: [
+          { name: "opencode", display_name: "OpenCode Direct", kind: "api", agent: "", api: "chat", code: "api_protocol", reason: "Chat Completions API" },
+        ],
+      });
+    }
+    return original(input, init);
+  }));
+
+  await show(chat());
+  expect(pill().querySelector("[data-pill-engine]")?.getAttribute("data-pill-engine")).toBe("api");
+  expect(pill().querySelector("[data-agent-mark]")?.getAttribute("data-agent-mark")).toBe("api");
+  expect(pill().querySelector('[data-agent-mark="api"] svg')).not.toBeNull();
+  expect(pill().title).toContain("OpenCode Direct");
+  expect(pill().title).not.toContain("Claude Code");
+  expect(pill().textContent).toContain("GPT-5.4");
+
+  await show(undefined);
+  expect(pill().querySelector("[data-pill-engine]")?.getAttribute("data-pill-engine")).toBe("api");
+  expect(pill().querySelector("[data-agent-mark]")?.getAttribute("data-agent-mark")).toBe("api");
+  expect(pill().title).toContain("OpenCode Direct");
+  expect(pill().title).not.toContain("Claude Code");
 });
 
 describe("the model pill on a cold main conversation", () => {

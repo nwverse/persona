@@ -148,12 +148,40 @@ jobs:
           path: ${{ runner.temp }}/android-source-evidence/receipt-${{ matrix.lane }}.json
           if-no-files-found: error
           retention-days: 2
-      - name: Save shared Gradle downloads
-        # The lint/build lane resolves the widest set of dependencies. Seed only from the dispatched main source.
+      - name: Check the Gradle download cache budget
+        id: gradle-cache-budget
+        # Lint and tests can fail after Gradle has downloaded dependencies.
         if: >-
-          success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
           steps.source.outputs.commit == github.sha && matrix.lane == 'lint-build-test-0' &&
-          steps.gradle-deps.outputs.cache-hit != 'true'
+          steps.gradle-deps.outputs.cache-hit != 'true' &&
+          (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          gradle_home="$HOME/.gradle"
+          modules="$gradle_home/caches/modules-2/files-2.1"
+          if [[ ! -d "$modules" || -z "$(find "$modules" -type f -print -quit)" ]]; then
+            exit 0
+          fi
+          paths=("$modules" "$gradle_home"/caches/modules-2/metadata-*)
+          if [[ -d "$gradle_home/wrapper/dists" ]]; then
+            paths+=("$gradle_home/wrapper/dists")
+          fi
+          if ! sizes=$(du -sb --total -- "${paths[@]}"); then
+            echo '::warning::Could not measure Gradle downloads. Skipping the cache save.'
+            exit 0
+          fi
+          bytes=${sizes##*$'\n'}
+          bytes=${bytes%%$'\t'*}
+          printf 'Gradle downloads before compression: %s bytes\n' "$bytes"
+          if (( bytes <= 1536 * 1024 * 1024 )); then
+            echo 'save=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::Gradle downloads exceed 1.5 GiB. Skipping the cache save.'
+          fi
+      - name: Save shared Gradle downloads
+        if: ${{ !cancelled() && steps.gradle-cache-budget.outputs.save == 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |

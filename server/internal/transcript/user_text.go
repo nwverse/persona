@@ -64,8 +64,11 @@ func (m *Meta) applyQueue(op, content string) {
 	}
 	m.Queue = nil
 	for _, q := range m.queued {
-		if !q.notice {
-			m.Queue = append(m.Queue, q.text)
+		if q.notice {
+			continue
+		}
+		if text := StripAutomaticPromptContext(q.text); text != "" {
+			m.Queue = append(m.Queue, text)
 		}
 	}
 }
@@ -113,7 +116,7 @@ func noticeKeyOf(s string) noticeKey {
 }
 
 func userText(mk func(int, string, string) proto.Item, s string, meta *Meta) []proto.Item {
-	s = StripInterject(s)
+	s = StripInterject(withoutT3CodeNote(s, meta.Entrypoint))
 	s = dropTagged(caveatRe, "<local-command-caveat>", dropTagged(pastedRe, "pasted_content", StripSnapshot(dropTagged(ViewErrorsRe, "<persona-view-errors", s))))
 	trimmed := legacyLarkAgent(strings.TrimSpace(s))
 	if trimmed == "" {
@@ -242,12 +245,13 @@ func userText(mk func(int, string, string) proto.Item, s string, meta *Meta) []p
 		it.Text = InterruptedNotice
 		return []proto.Item{it}
 	}
-	text := strings.TrimSpace(tagRe.ReplaceAllStringFunc(trimmed, func(m string) string {
+	text := tagRe.ReplaceAllStringFunc(trimmed, func(m string) string {
 		if strings.HasPrefix(m, "<system-reminder>") {
 			return ""
 		}
 		return m
-	}))
+	})
+	text = strings.TrimSpace(StripAutomaticPromptContext(text))
 	if text == "" {
 		return nil
 	}

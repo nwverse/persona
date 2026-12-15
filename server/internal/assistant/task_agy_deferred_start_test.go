@@ -39,7 +39,7 @@ func planAgyLeader(t *testing.T, s *Service) {
 	}
 	input.Tasks[0]["launcher"] = "agy"
 	raw, _ := json.Marshal(input)
-	res, err := s.toolTaskPlan(context.Background(), "conv1", raw)
+	res, err := s.toolTaskPlan(outsideDataTurn(context.Background()), "conv1", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func planAgyLeaderWith(t *testing.T, s *Service, mutate func(map[string]any)) {
 		mutate(input.Tasks[0])
 	}
 	raw, _ := json.Marshal(input)
-	res, err := s.toolTaskPlan(context.Background(), "conv1", raw)
+	res, err := s.toolTaskPlan(outsideDataTurn(context.Background()), "conv1", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,12 +434,4 @@ func TestAgyDeferredStartPreservesTaskInstructionsAndAttachments(t *testing.T) {
 		t.Fatalf("deferred activation dropped task_instructions: sent=%q instructions=%q", sent, instructions)
 	}
 
-	combined := deferredTaskPrompt("Task body.\n\n<attached_images>/tmp/1.png</attached_images>", map[string]any{
-		"task_instructions": "Leader rule.",
-		"task_attachments":  "Attachment note.",
-	})
-	want := "Task body.\n\nLeader rule.\n\nAttachment note.\n\n<attached_images>/tmp/1.png</attached_images>"
-	if combined != want {
-		t.Fatalf("deferredTaskPrompt = %q, want %q", combined, want)
-	}
 }

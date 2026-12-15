@@ -4,6 +4,13 @@ import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 
+const placementsState = vi.hoisted(() => ({ value: undefined as PublicPlacements | undefined }));
+
+vi.mock("../../lib/ui-placements-client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/ui-placements-client")>();
+  return { ...actual, usePublicUIPlacements: () => placementsState.value };
+});
+
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   globalThis.IntersectionObserver ??= class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } } as unknown as typeof IntersectionObserver;
@@ -15,13 +22,19 @@ import { closePanel, getPanel, openPanel, popPanel, type Panel } from "../../lib
 import { href } from "../../lib/router";
 import { navigateClearedSession } from "../../lib/session-clear";
 import { handoffFrom } from "../../lib/handoff";
-import { applyCompleteSessions, getState, refreshTodos, reset } from "../../lib/store";
+import { applyCompleteSessions, getState, patchAssistant, refreshTodos, reset } from "../../lib/store";
 import { TODO_STATUS_INFO, isOverdue, todoDueText, type Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 import { loadFeed, type TaskPlan } from "../../lib/feed";
 import { defaultManager } from "../../lib/manager-choice";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
+import {
+  uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope,
+  type UIPlacementVisibility,
+} from "../../lib/ui-placements-wire";
 import { SidePanel } from "../SidePanel";
 import { Toasts } from "../../ui/atoms";
+import { TASKS_DETAIL_TOOLBAR_REGION, TASKS_ROLE_PIPELINE } from "../tasks/tasks-detail-toolbar-placements";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const at = "2026-11-10T08:00:00Z";
@@ -30,6 +43,18 @@ const second: Session = { ...first, machine_id: "example-other", session_id: "ot
 const task = (sessions = [first]): Todo => ({
   id: "example-task", title: "Example task", origin: "example-conversation", created_at: at, updated_at: at,
   agents: sessions.map((s) => ({ machine_id: s.machine_id, session_id: s.session_id, title: s.title, linked_at: at })),
+});
+const detailPlacementSnapshot = (visibility: UIPlacementVisibility): PublicPlacements => ({
+  layout: {
+    owner: { kind: "hub_public", hub_scope: "hub-test", manager_id: uIPlacementManagerID("default") },
+    revision: uIPlacementRevision("rev-1"), baseline: [], overrides: [],
+  },
+  recommendation: { digest: "digest-1", baseline: [] },
+  effective: [{
+    scope: uIPlacementScope("web:regular"),
+    region_id: uIPlacementRegionID(TASKS_DETAIL_TOOLBAR_REGION),
+    entries: [{ id: uIPlacementID(TASKS_ROLE_PIPELINE), visibility, binding: { hosts: ["web"] } }],
+  }],
 });
 let servedTodo: Todo;
 let servedListRow: Todo | undefined;
@@ -49,6 +74,7 @@ beforeAll(async () => {
 beforeEach(() => {
   servedPlans = {};
   servedListRow = undefined;
+  placementsState.value = undefined;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (servedTodo.pr_url && String(url).endsWith(`/todos/${servedTodo.id}/repositories`)) {
       return new Response("not found", { status: 404 });
@@ -117,8 +143,8 @@ async function clickMenu(label: string) {
 }
 async function expectSessionWindow(s = first) {
   await clickMore();
-  expect(document.querySelector('[role="menuitem"]')?.textContent).toBe(t("assistant-taskpanel.open_in_new_window"));
-  await clickMenu(t("assistant-taskpanel.open_in_new_window"));
+  expect(document.querySelector('[role="menuitem"]')?.textContent).toBe(t("conversation-menu.open_in_new_tab"));
+  await clickMenu(t("conversation-menu.open_in_new_tab"));
   expect(newWindow).toHaveBeenLastCalledWith(href({ name: "session", mid: s.machine_id, sid: s.session_id }), "_blank", "noopener");
   expect(newWindow.mock.calls.at(-1)?.[0]).not.toContain("/todos");
 }
@@ -259,16 +285,45 @@ describe("Agent panel new-window destination", () => {
     await expectSessionWindow();
   });
 
+  it("says Open in new window in the desktop app, which has no tabs", async () => {
+    (window as { personaDesktop?: unknown }).personaDesktop = {};
+    try {
+      await open({ kind: "agent", mid: first.machine_id, sid: first.session_id });
+      await clickMore();
+      expect(document.querySelector('[role="menuitem"]')?.textContent).toBe(t("assistant-taskpanel.open_in_new_window"));
+    } finally {
+      delete (window as { personaDesktop?: unknown }).personaDesktop;
+    }
+  });
+
   it("keeps a single-Agent panel's window command first, with only one destructive action on top", async () => {
     const session: Session = { ...first, status: "idle", state: "idle" };
     await open({ kind: "agent", mid: session.machine_id, sid: session.session_id }, task(), [session]);
     await clickMore();
     const labels = () => [...document.querySelectorAll('[role="menuitem"]')].map((row) => row.querySelector("span")?.textContent);
-    const top = [t("assistant-taskpanel.open_in_new_window"), t("chat-chatview.rename"), t("chat-chatview.pin"), t("sidebar.more"), t("agentmenus.close")];
+    const top = [t("conversation-menu.open_in_new_tab"), t("chat-chatview.rename"), t("chat-chatview.pin"), t("sidebar.more"), t("agentmenus.close")];
     expect(labels()).toEqual(top);
     await clickMenu(t("sidebar.more"));
     expect(labels().slice(top.length)).toContain(t("chat-chatview.delete_chat"));
     expect(new Set(labels()).size).toBe(labels().length);
+  });
+
+  it("lists a task Agent's every action in sections, the window command first and Close… last (the user, 2026-12-11)", async () => {
+    await open({ kind: "task", todo: "example-task" }, task(), [first]);
+    await clickMore();
+    const rows = [...document.querySelectorAll<HTMLElement>('[role="menuitem"], [role="presentation"]')]
+      .filter((row) => row.closest('[role="menu"]'));
+    const labels = rows.filter((row) => row.getAttribute("role") === "menuitem").map((row) => row.querySelector("span")?.textContent);
+    const headings = rows.filter((row) => row.getAttribute("role") === "presentation").map((row) => row.textContent);
+    expect(labels[0]).toBe(t("conversation-menu.open_in_new_tab"));
+    expect(labels).not.toContain(t("sidebar.more"));
+    expect(labels.at(-1)).toBe(t("agentmenus.close"));
+    expect(labels.indexOf(t("chat-chatview.interrupt"))).toBeLessThan(labels.indexOf(t("chat-chatview.share")));
+    expect(labels.indexOf(t("chat-chatview.share"))).toBeLessThan(labels.indexOf(t("chat-chatview.export")));
+    expect(labels.indexOf(t("chat-chatview.export"))).toBeLessThan(labels.indexOf(t("chat-chatview.unlink_todo")));
+    expect(labels.indexOf(t("chat-chatview.copy_session_id"))).toBeGreaterThan(labels.indexOf(t("chat-chatview.mute")));
+    expect(headings).toEqual([t("agentmenus.section_conversation"), t("agentmenus.section_organize"), t("agentmenus.developer")]);
+    expect(new Set(labels).size).toBe(labels.length);
   });
 
   it("keeps the open conversation and its focused draft when another task Agent becomes more urgent", async () => {
@@ -329,7 +384,7 @@ describe("Agent panel new-window destination", () => {
   it("opens the task only while the panel has no unreleased Agent to show", async () => {
     await open({ kind: "task", todo: "example-task" }, task([]), []);
     await clickMore();
-    await clickMenu(t("assistant-taskpanel.open_in_new_window"));
+    await clickMenu(t("conversation-menu.open_in_new_tab"));
     expect(newWindow).toHaveBeenCalledExactlyOnceWith(href({ name: "todos", id: "example-task" }), "_blank", "noopener");
   });
 
@@ -610,5 +665,68 @@ describe("task panel dispatch feedback (#7552)", () => {
     expect(openCover).not.toBeNull();
     act(() => openCover.click());
     expect(getPanel()).toEqual({ kind: "task", todo: "cover-task" });
+  });
+});
+
+describe("under the right-hand workspace's tabs (#30419)", () => {
+  it("beside a Persona chat, draws a slim bar with the Agent picker over its chat, which has no header of its own", async () => {
+    const before = location.href;
+    localStorage.setItem("persona.labs.side_workspace", "1");
+    history.replaceState(null, "", "/persona/example-conversation");
+    try {
+      await open({ kind: "task", todo: "example-task" });
+      const aside = host.querySelector("aside")!;
+      await vi.waitFor(() => expect(aside.querySelector("[data-workspace-tabs]")).not.toBeNull());
+      expect(aside.querySelector('[data-panel-header="compact"]')).not.toBeNull();
+      expect(aside.querySelector("[data-workspace-subject]")?.getAttribute("data-workspace-subject")).toBe(`${first.machine_id}/${first.session_id}`);
+      expect(aside.querySelector("[data-chat-header]")).toBeNull();
+      expect(aside.querySelector(`header button[aria-label="${t("sidepanel.open_agent_page")}"]`)).not.toBeNull();
+    } finally {
+      localStorage.removeItem("persona.labs.side_workspace");
+      history.replaceState({}, "", before);
+    }
+  });
+});
+
+describe("collaboration-role pipeline upgrade (Labs)", () => {
+  it("leaves an ordinary single-Agent task free of any pipeline banner", async () => {
+    Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: true, conversations: [] } });
+    await act(async () => { patchAssistant({ collaboration_roles: true }); });
+    await open({ kind: "task", todo: "example-task" }, task(), [first]);
+    expect(host.querySelector("[data-role-pipeline]")).toBeNull();
+    expect(host.textContent).not.toContain(t("role-pipeline.start_title"));
+  });
+
+  it("keeps the upgrade hidden until its placement is visible", async () => {
+    Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: true, conversations: [] } });
+    await act(async () => { patchAssistant({ collaboration_roles: true }); });
+    await open({ kind: "task", todo: "example-task" }, task([]), []);
+    await clickMore();
+    const labels = [...document.querySelectorAll('[role="menuitem"]')].map((row) => row.querySelector("span")?.textContent);
+    expect(labels).not.toContain(t("assistant-taskpanel.start_role_pipeline"));
+  });
+
+  it.each(["more", "pinned"] as const)("offers the upgrade in ⋯ when its placement is %s and opens the composer in a dialog", async (visibility) => {
+    Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: true, conversations: [] } });
+    await act(async () => { patchAssistant({ collaboration_roles: true }); });
+    placementsState.value = detailPlacementSnapshot(visibility);
+    await open({ kind: "task", todo: "example-task" }, task([]), []);
+    await clickMore();
+    await clickMenu(t("assistant-taskpanel.start_role_pipeline"));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await vi.waitFor(() => {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+      expect(dialog?.textContent).toContain(t("role-pipeline.start_title"));
+      expect(dialog?.textContent).toContain(t("role-pipeline.start_hint"));
+    }, { timeout: 15000, interval: 20 });
+  }, 20000);
+
+  it("shows no upgrade item while the Labs switch is off", async () => {
+    Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: false, conversations: [] } });
+    await act(async () => { patchAssistant({ collaboration_roles: false }); });
+    await open({ kind: "task", todo: "example-task" }, task(), [first]);
+    await clickMore();
+    const labels = [...document.querySelectorAll('[role="menuitem"]')].map((row) => row.querySelector("span")?.textContent);
+    expect(labels).not.toContain(t("assistant-taskpanel.start_role_pipeline"));
   });
 });

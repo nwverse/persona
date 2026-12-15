@@ -2,9 +2,9 @@
 // intermediate narration and flat action groups, with one rail and one latest-text slot (#10247).
 import { lazy, memo, type ReactNode, type RefObject, Suspense, useContext, useEffect, useMemo, useState } from "react";
 import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/child-cards";
-import { useSessionLive } from "../../lib/live";
+import { useSessionLive, useSessionLiveRetry } from "../../lib/live";
 import type { Item } from "../../lib/types";
-import { actionSummary, groupTitle, isThinkingOnlyGroup, thinkingOnlyTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isCollaborationStep, isPlanStep, isRowStep, isWorkflowStep, planTodos, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
+import { actionSummary, groupTitle, isThinkingOnlyGroup, thinkingOnlyTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isCollaborationStep, isPlanStep, isRowStep, isWorkflowStep, stepPlan, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
 import type { WorkflowCalls } from "../../lib/workflows";
 import type { Step } from "../../lib/turns";
 import { Collapse, cx, Spinner } from "../../ui/atoms";
@@ -27,6 +27,7 @@ import { TurnStatusCapsule } from "./TurnStatusCapsule";
 import { TaskCardGroup } from "./TaskCard";
 import { WorkflowCallCard } from "./WorkflowCard";
 import { LiveThinking as LiveThinkingLine } from "./ThinkingCard";
+import { retryWords } from "./running-status-words";
 import { t } from "../../i18n";
 
 // Subagent cards load when their row is drawn, including standalone collaboration rows.
@@ -51,8 +52,6 @@ export interface WorkProps {
   workflowCalls?: WorkflowCalls;
   /** An action group inside the manually opened summary; it shares the outer rail and indentation. */
   nested?: boolean;
-  /** Inline edits belong only to the current action run inside the manually opened trace. */
-  currentRun?: boolean;
   /** Inside an open group: whether its outermost group is live. A call without its result spins while it is, in every
    *  inner group, a finished one too (the run was over, the call may not be); nested groups keep their outer's. */
   rowsLive?: boolean;
@@ -63,6 +62,7 @@ export interface WorkProps {
   /** How its work lines open (work-groups.ts workLineOpen): "assistant" in a Persona conversation; "agents" when unset. */
   lineStyle?: WorkLineStyle;
   collaborationRoles?: boolean;
+  manager?: string;
   /** The exchange these steps are of is still running. */
   turnLive?: boolean;
   /** The step that draws the exchange's plan card (work-groups.ts planCardStep; "" for none): its other plan updates are
@@ -72,6 +72,10 @@ export interface WorkProps {
   foldFailed?: boolean;
   /** Semantic stage label for a live foreground turn header, passed from ChatView's current RunStep. */
   liveLabel?: string;
+  /** Suppress live thinking indicator when `core/message.thinking-block` is hidden or rendered in its own block. */
+  hideThinking?: boolean;
+  /** Render a top-level thinking-only group using the Thinking heading. */
+  thinkingBlock?: boolean;
 }
 
 /** A Workflow call that draws its run's card (the hub lists the run); one that does not is the row it always was. */
@@ -79,7 +83,8 @@ const workflowCard = (s: ToolStep, p: WorkProps) => isWorkflowStep(s) && Boolean
 
 /** A step drawn as an action row, sitting with the rows next to it. */
 const drawnAsRow = (s: Step, p: WorkProps): s is ToolStep =>
-  (p.trace && s.kind === "tool") || (isRowStep(s) && !(p.collaborationRoles && isCollaborationStep(s))) || (isWorkflowStep(s) && !workflowCard(s, p)) || (isPlanStep(s) && p.plan !== undefined && s.id !== p.plan);
+  !(p.collaborationRoles && isCollaborationStep(s)) &&
+  ((p.trace && s.kind === "tool") || isRowStep(s) || (isWorkflowStep(s) && !workflowCard(s, p)) || (isPlanStep(s) && p.plan !== undefined && s.id !== p.plan));
 
 /** A step drawn as a task the agent started (TaskCard): a subagent, a child session or a workflow run. Those next to
  *  each other are rows of one card (#24666, P6 Q3), in the order they were started. */
@@ -181,9 +186,13 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
   // A finished nested run of only thinking steps gets the static Thinking label
   // instead of the duration title, avoiding a redundant "Worked for Ns" wrapper
   // under a live "Working…" capsule (#20097).
-  const thinkingOnly = p.nested && isThinkingOnlyGroup(g);
+  const thinkingOnly = (p.nested || p.thinkingBlock) && isThinkingOnlyGroup(g);
   const thinkingOnlyHeading = thinkingOnly ? thinkingOnlyTitle() : "";
-  const heading = p.nested && actions?.text ? actions.text : topLiveCapsule && p.liveLabel ? p.liveLabel : thinkingOnlyHeading || groupTitle(g);
+  // In a Persona conversation the dock bar is hidden, so a model retry shows here instead of "Replying…" (#30411).
+  const liveRetry = useSessionLiveRetry(p.mid, p.sid, topLiveCapsule && style === "assistant");
+  const retryHeading = liveRetry ? retryWords(liveRetry) : null;
+  const liveHeading = retryHeading || p.liveLabel;
+  const heading = p.nested && actions?.text ? actions.text : topLiveCapsule && liveHeading ? liveHeading : thinkingOnlyHeading || groupTitle(g);
   const [loading, setLoading] = useState(false);
   // a fetch that failed (the hub restarting, the network): the group says so, and "Retry" runs it again
   const [failed, setFailed] = useState(false);
@@ -192,7 +201,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
   const open = workLineOpen({ style, turnLive, remembered, liveOverride }) && opens;
   const rowsLive = p.nested ? Boolean(p.rowsLive) : g.live;
   const foldFailed = p.nested ? Boolean(p.foldFailed) : failed && !loading;
-  const inside = useMemo(() => ({ ...p, nested: true, rowsLive, currentRun: g.live, foldFailed }), [p, rowsLive, g.live, foldFailed]);
+  const inside = useMemo(() => ({ ...p, nested: true, rowsLive, foldFailed }), [p, rowsLive, foldFailed]);
   const toggle = () => {
     const next = !open;
     setOpen(next);
@@ -262,7 +271,12 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
       : thinkingOnly ? <Icon name="light" size={14} /> : null;
   const titleText = p.nested && actions?.text ? actions.text : g.clock ? t(g.clock === "run" ? "chat-workgroup.run_clock" : "chat-workgroup.exchange_clock") : undefined;
   return (
-    <div className="flex w-full min-w-0 flex-col" data-work-group={g.live ? "live" : "done"} data-group-id={g.id}>
+    <div
+      className="flex w-full min-w-0 flex-col"
+      data-work-group={g.live ? "live" : "done"}
+      data-group-id={g.id}
+      data-ui-placement={!p.nested ? (p.thinkingBlock ? "core/message.thinking-block" : "core/message.work-steps") : undefined}
+    >
       {topLiveCapsule ? (
         <TurnStatusCapsule
           mode={style === "assistant" ? "assistant" : "agents"}
@@ -272,6 +286,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
           liveGroup={g}
           meta={loading ? <Spinner size={11} /> : undefined}
           metaDivider
+          metaYields={Boolean(retryHeading)}
           disclosure={disclosure || chevron}
           opens={opens}
           open={open}
@@ -307,7 +322,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
             <div className={cx("flex min-w-0 flex-col gap-2 pl-3", liveAnswerTarget ? "pt-1 pb-[2px]" : "mt-1 py-[2px]", !p.nested && !liveAnswerTarget && WORK_RAIL)} data-work-detail={!liveAnswerTarget || undefined}>
               <WorkNodes nodes={g.children} p={inside} live={rowsLive} limit={drawn} />
               {/* once, in the innermost live group: a live timeline's last run is live too */}
-              {g.live && !g.children.some((c) => c.kind === "group" && c.live) && <LiveThinking mid={p.mid} sid={p.sid} />}
+              {!p.hideThinking && g.live && !g.children.some((c) => c.kind === "group" && c.live) && <LiveThinking mid={p.mid} sid={p.sid} />}
             </div>
           </Collapse>
           {/* Keep the current words visible while the earlier steps expand above them. */}
@@ -431,7 +446,7 @@ export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { n
         Array.isArray(run) ? (
           <div key={run[0].id} className="flex min-w-0 flex-col">
             {run.map((s) => (
-              <ActionRow key={s.id} step={s} running={live && !s.result} mid={p.mid} sid={p.sid} trace={p.trace} inlineDiff={Boolean(p.nested && p.currentRun && p.rowsLive)} awaitingApproval={awaitingKeys.has(s.id)} />
+              <ActionRow key={s.id} step={s} running={live && !s.result} mid={p.mid} sid={p.sid} trace={p.trace} awaitingApproval={awaitingKeys.has(s.id)} />
             ))}
           </div>
         ) : run.kind === "tasks" ? (
@@ -473,10 +488,16 @@ const FreshAnswer = memo(function FreshAnswer({ item, mid, sid }: { item: Item; 
 export const StepView = memo(function StepView({ step, p, live, fade, awaitingApproval }: { step: Step; p: WorkProps; live?: boolean; fade?: boolean; awaitingApproval?: boolean }) {
   switch (step.kind) {
     case "tool":
+      if (p.collaborationRoles && isCollaborationStep(step)) return <Suspense fallback={null}><SubagentCard step={step} status={p.agentStatus(step)} mid={p.mid} sid={p.sid} scope={p.scope} collaborationRoles manager={p.manager} quiet={p.nested || p.trace} /></Suspense>;
       if (p.trace) return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} trace awaitingApproval={awaitingApproval} />;
       if (isChildSessionStep(step)) return <Suspense fallback={null}><ChildSessionCard mid={childMachineOf(step, p.mid)} sid={childSessionOf(step)} parentMid={p.mid} parentSid={p.sid} scope={p.scope} /></Suspense>;
-      if (isAgentStep(step) || (p.collaborationRoles && isCollaborationStep(step))) return <Suspense fallback={null}><SubagentCard step={step} status={p.agentStatus(step)} mid={p.mid} sid={p.sid} scope={p.scope} collaborationRoles={p.collaborationRoles} /></Suspense>;
-      if (isPlanStep(step)) return <Suspense fallback={null}><PlanCard id={step.id} todos={planTodos(step)} live={live} /></Suspense>;
+      if (isAgentStep(step)) return <Suspense fallback={null}><SubagentCard step={step} status={p.agentStatus(step)} mid={p.mid} sid={p.sid} scope={p.scope} /></Suspense>;
+      if (isPlanStep(step)) {
+        // the plan as the call left it, the hub's (work-groups.ts stepPlan); a call with none (a task call from an older
+        // hub, one that changed nothing) is a row
+        const plan = stepPlan(step);
+        if (plan?.todos.length) return <Suspense fallback={null}><PlanCard id={step.id} todos={plan.todos} done={plan.done} total={plan.total} live={live} /></Suspense>;
+      }
       if (workflowCard(step, p)) return <WorkflowCallCard step={step} mid={p.mid} sid={p.sid} scope={p.scope} />;
       return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} awaitingApproval={awaitingApproval} />;
     case "thinking":

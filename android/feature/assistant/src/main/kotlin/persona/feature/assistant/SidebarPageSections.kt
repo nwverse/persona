@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -46,6 +47,9 @@ internal data class SidebarPageEntry(
     val onClick: () -> Unit,
 )
 
+/** Ambient callback for opening Published Pages from the sidebar when Web Publishing is enabled on the Hub. */
+internal val LocalSidebarPublishedPagesAction = compositionLocalOf<(() -> Unit)?> { null }
+
 @Composable
 internal fun buildSidebarPageEntries(
     onInbox: (() -> Unit)?,
@@ -67,6 +71,8 @@ internal fun buildSidebarPageEntries(
     overviewCount: Int = 0,
     overviewDot: Boolean = false,
     tasksSplit: SidebarTasksSplit? = null,
+    onHomeTerminal: (() -> Unit)? = null,
+    onPublishedPages: (() -> Unit)? = null,
 ): List<SidebarPageEntry> = buildList {
     if (onOverview != null) {
         add(SidebarPageEntry(
@@ -146,6 +152,25 @@ internal fun buildSidebarPageEntries(
             onClick = onHealth,
         ))
     }
+    if (onHomeTerminal != null) {
+        add(SidebarPageEntry(
+            navKey = "terminal",
+            label = stringResource(R.string.assistant_terminal),
+            icon = PersonaIcons.terminal,
+            selected = shadedPlace == AssistantSidebarShade.Terminal,
+            onClick = onHomeTerminal,
+        ))
+    }
+    val effectivePublishedPages = onPublishedPages ?: LocalSidebarPublishedPagesAction.current
+    if (effectivePublishedPages != null) {
+        add(SidebarPageEntry(
+            navKey = "published",
+            label = stringResource(persona.core.designsystem.R.string.designsystem_web_publishing_page_title),
+            icon = PersonaIcons.servedPage,
+            selected = shadedPlace == AssistantSidebarShade.Published,
+            onClick = effectivePublishedPages,
+        ))
+    }
     pages.forEach { page ->
         val navKey = canonicalSidebarPageKey(page.key)
         val group = page.groupId?.takeIf(String::isNotEmpty)?.let { id ->
@@ -187,14 +212,21 @@ internal fun LazyListScope.sidebarPageSections(
     merged: Boolean,
     moreExpanded: Boolean,
     iconMode: SidebarIconMode? = null,
+    sidebarOmitted: List<String> = emptyList(),
+    narrowDrawer: Boolean = false,
     onToggleMore: () -> Unit,
 ) {
+    if (narrowDrawer) {
+        sidebarNavGridSections(entries, prefs, moreExpanded, iconMode, sidebarOmitted, onToggleMore)
+        return
+    }
     val arranged = arrangeSidebarSections(
         pages = entries,
         prefs = prefs,
         keyOf = { it.navKey },
         groupOf = { it.group },
         topOf = { it.top },
+        sidebarOmitted = sidebarOmitted,
     )
     val visibleSections = arranged.sections.filter { section ->
         section.pages.isNotEmpty() || (section.id == "" && arranged.more.isNotEmpty())

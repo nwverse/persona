@@ -48,7 +48,7 @@ func StripNodeOwnedFields(ix proto.Interaction) proto.Interaction {
 	ix.NoHandBack = false
 	ix.OutwardWrite = ix.OutwardWrite && ix.Kind == proto.IxPermission
 	if ix.Kind != proto.IxPermission {
-		ix.GatedCommand = nil
+		ix.GatedCommand, ix.MessagePreview = nil, nil
 	}
 	ix.DecisionClass, ix.ContextView, ix.ReadOnlyCommand = "", nil, false
 	ix = ix.WithoutQuestionBodies()
@@ -189,7 +189,10 @@ func EvaluateResult(ix proto.Interaction, intent *db.CodexQuestionIntent, facts 
 }
 
 // DisplayInteraction overlays manager-owned delivery/source status onto a pending interaction copy.
-func DisplayInteraction(ix proto.Interaction, delivery proto.AnswerDelivery, terminalOnly, sourceUnknown bool, waitReason string, interruptRequested bool) proto.Interaction {
+func DisplayInteraction(ix proto.Interaction, delivery proto.AnswerDelivery, terminalOnly, sourceUnknown bool, waitReason string, interruptRequested, canSkip bool) proto.Interaction {
+	if ix.IsNativeCodexQuestion() {
+		ix.CanCancel = canSkip
+	}
 	ix.AnswerState = delivery
 	ix.TerminalOnly = ix.TerminalOnly || terminalOnly
 	ix.QuestionSourceUnavailable = sourceUnknown || ix.QuestionSourceUnavailable

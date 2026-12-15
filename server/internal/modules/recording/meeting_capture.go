@@ -14,7 +14,6 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -24,9 +23,9 @@ import (
 // (such as the Feishu / Lark meeting bot) to upload recording state, stream 16 kHz mono PCM16 audio into hub
 // transcription, stop meetings, and manage capture metadata without device credentials.
 
-// putKBRecording stores an upload into knowledge base e through the same writer, transcription readiness, wake,
+// putKBRecording stores an upload through the same writer, transcription readiness, wake,
 // and hub-mode upload path as PUT /api/v1/recordings/{id}.
-func (s *Recordings) putKBRecording(e *kb.Engine, id string, u recordingwire.RecordingUpload) (recordingwire.RecordingPut, error) {
+func (s *Recordings) putKBRecording(store transcriptionStore, id string, u recordingwire.RecordingUpload) (recordingwire.RecordingPut, error) {
 	meeting := strings.EqualFold(strings.TrimSpace(string(u.Kind)), string(recordingwire.RecordingMeeting))
 	if meeting {
 		// Whether hub transcription is ready is read under the knowledge base's locks (the first upload naming the
@@ -34,7 +33,7 @@ func (s *Recordings) putKBRecording(e *kb.Engine, id string, u recordingwire.Rec
 		// so a probe in flight never makes a ready hub look unavailable.
 		s.transcriptionReadyAwait()
 	}
-	put, err := writersOf(e).PutRecording(id, u, time.Now())
+	put, err := store.writers.PutRecording(id, u, time.Now())
 	if err != nil {
 		return put, err
 	}
@@ -45,7 +44,7 @@ func (s *Recordings) putKBRecording(e *kb.Engine, id string, u recordingwire.Rec
 		s.kbWake()
 	}
 	if put.Status == recordingwire.RecordingStored && put.Transcription == recordingwire.TranscriptionHub {
-		s.hubUploaded(e, rid, put.Segments, u.Complete) // the timeline, the recorder's text (as stored), the fallback
+		s.hubUploaded(store, rid, put.Segments, u.Complete) // the timeline, the recorder's text (as stored), the fallback
 	}
 	return put, nil
 }
@@ -65,7 +64,7 @@ func (c capturePort) Put(ctx context.Context, id string, u recordingwire.Recordi
 	if !c.s.meetingWritable(ctx, e) {
 		return recordingwire.RecordingPut{}, kbwire.ErrReadOnly
 	}
-	return c.s.putKBRecording(e, id, u)
+	return c.s.putKBRecording(transcriptionOf(e), id, u)
 }
 
 func (c capturePort) OpenFeed(ctx context.Context, id string, cb recordingwire.CaptureCallbacks) (recordingwire.CaptureFeed, error) {
@@ -73,19 +72,20 @@ func (c capturePort) OpenFeed(ctx context.Context, id string, cb recordingwire.C
 	if err != nil {
 		return nil, err
 	}
-	aw, err := writersOf(e).AudioOpen(id)
-	if code := c.s.audioRefusal(ctx, e, err); code != "" {
+	store := transcriptionOf(e)
+	aw, err := store.writers.AudioOpen(id)
+	if code := c.s.audioRefusal(c.s.meetingWritable(ctx, e), err); code != "" {
 		if aw != nil {
 			_ = aw.Close()
 		}
 		return nil, &recordingwire.CaptureFeedError{Code: code, Err: audioRefusalErr(code, err)}
 	}
 	rid, _ := recordingwire.RecordingID(id)
-	if _, rec, err := writersOf(e).MeetingRead(rid); err == nil && rec.Stopped() {
+	if _, rec, err := store.writers.MeetingRead(rid); err == nil && rec.Stopped() {
 		_ = aw.Close()
 		return nil, &recordingwire.CaptureFeedError{Code: codeRecordingStopped, Err: recordingwire.ErrRecordingStopped}
 	}
-	run := c.s.hubRunFor(e, rid)
+	run := c.s.hubRunFor(store, rid)
 	if run == nil {
 		_ = aw.Close()
 		return nil, &recordingwire.CaptureFeedError{Code: codeTranscriptionFinal, Err: recordingwire.ErrTranscriptionFinal}
@@ -97,7 +97,7 @@ func (c capturePort) OpenFeed(ctx context.Context, id string, cb recordingwire.C
 	}
 	f := &captureFeed{
 		s:        c.s,
-		e:        e,
+		writers:  store.writers,
 		rid:      rid,
 		aw:       aw,
 		run:      run,
@@ -114,7 +114,7 @@ func (c capturePort) Stop(ctx context.Context, id string) (recordingwire.Capture
 	if err != nil {
 		return "", err
 	}
-	return c.s.stopMeeting(ctx, e, id)
+	return c.s.stopMeeting(ctx, transcriptionOf(e), id)
 }
 
 func (c capturePort) SetAttendance(ctx context.Context, id, attendance string) error {
@@ -125,7 +125,9 @@ func (c capturePort) SetAttendance(ctx context.Context, id, attendance string) e
 	if !c.s.meetingWritable(ctx, e) {
 		return kbwire.ErrReadOnly
 	}
-	_, err = writersOf(e).SetAttendance(id, attendance)
+	if _, err = writersOf(e).SetAttendance(id, attendance); err == nil {
+		c.s.meetingKick(id) // the room is told its new role (roomRole)
+	}
 	return err
 }
 
@@ -169,6 +171,47 @@ func (c capturePort) AppendLive(ctx context.Context, id string, from int, segs [
 	}
 	l, _, err := writersOf(e).LiveAppend(id, from, segs)
 	return len(l.Segments), err
+}
+
+// MarkCaptureOwnerAsked keeps in recording id's capture that its owner was sent the card authorizing hearing the
+// meeting as them (meetingbot owner_identity.go), so a restarted hub sends no second one.
+func (c capturePort) MarkCaptureOwnerAsked(ctx context.Context, id string, at time.Time) error {
+	e, err := c.s.kbGet(ctx)
+	if err != nil {
+		return err
+	}
+	if !c.s.meetingWritable(ctx, e) {
+		return kbwire.ErrReadOnly
+	}
+	return writersOf(e).UpdateCaptureOwnerAsked(id, at)
+}
+
+// AskFromCaptions asks recording id's meeting about a caption that named Persona, ending at at (seconds on its
+// timeline): a heard question (as POST …/ask with at, the lines before it its context) that a meeting bot hearing the
+// meeting only through its captions asks (meetingbot captions_ask.go). It is answered only when the caption speaks to
+// Persona itself; a mention of Persona, or a question for the owner or anyone else, ends no_answer. askID (a UUID)
+// makes it once: asking again with it gives the stored question. It waits for the answer until ctx ends and gives the
+// question as it stands then (pending when the answer is still coming).
+func (c capturePort) AskFromCaptions(ctx context.Context, id, askID string, at float64) (recordingwire.LiveAsk, error) {
+	e, err := c.s.kbGet(ctx)
+	if err != nil {
+		return recordingwire.LiveAsk{}, err
+	}
+	w := writersOf(e)
+	a, done, err := c.s.askStart(ctx, w, id, askRequest{ID: askID, At: &at, Captions: true}, string(c.s.lang(ctx)))
+	if err != nil {
+		return a, err
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	if now, ok := c.s.askNow(w, id, a.ID); ok {
+		a = now
+	}
+	return a, nil
 }
 
 func (c capturePort) LiveSnapshot(ctx context.Context, id string) (recordingwire.CaptureLiveSnapshot, error) {
@@ -227,7 +270,7 @@ func (c capturePort) LiveSnapshot(ctx context.Context, id string) (recordingwire
 		}
 	}
 	if rec.MinutesState == recordingwire.MinutesReady {
-		if m, merr := e.Store.ReadMinutes(string(rec.ID)); merr == nil && m != nil {
+		if m, merr := e.RecordingCore().ReadMinutes(rec.ID); merr == nil && m != nil {
 			cp := *m
 			snap.Minutes = &cp
 		}
@@ -249,6 +292,82 @@ func (c capturePort) RegisterMinutesHandler(kind recordingwire.CaptureKind, fn f
 		c.s.minutesHandlers[kind] = fn
 	}
 	c.s.minutesHandlersMu.Unlock()
+}
+
+func (c capturePort) RegisterDocReader(kind recordingwire.CaptureKind, fn recordingwire.CaptureDocReader) {
+	if c.s == nil || kind == "" {
+		return
+	}
+	c.s.docReadersMu.Lock()
+	if c.s.docReaders == nil {
+		c.s.docReaders = map[recordingwire.CaptureKind]recordingwire.CaptureDocReader{}
+	}
+	if fn == nil {
+		delete(c.s.docReaders, kind)
+	} else {
+		c.s.docReaders[kind] = fn
+	}
+	c.s.docReadersMu.Unlock()
+}
+
+func (c capturePort) RegisterWaitStopper(kind recordingwire.CaptureKind, fn recordingwire.CaptureWaitStopper) {
+	if c.s == nil || kind == "" {
+		return
+	}
+	c.s.waitStoppersMu.Lock()
+	if c.s.waitStoppers == nil {
+		c.s.waitStoppers = map[recordingwire.CaptureKind]recordingwire.CaptureWaitStopper{}
+	}
+	if fn == nil {
+		delete(c.s.waitStoppers, kind)
+	} else {
+		c.s.waitStoppers[kind] = fn
+	}
+	c.s.waitStoppersMu.Unlock()
+}
+
+// stopWaiting asks the registered capture kinds to end recording id, one they hold before it is written: whether one
+// did.
+func (s *Recordings) stopWaiting(ctx context.Context, id string) bool {
+	s.waitStoppersMu.RLock()
+	stoppers := make([]recordingwire.CaptureWaitStopper, 0, len(s.waitStoppers))
+	for _, fn := range s.waitStoppers {
+		if fn != nil {
+			stoppers = append(stoppers, fn)
+		}
+	}
+	s.waitStoppersMu.RUnlock()
+	for _, fn := range stoppers {
+		if fn(ctx, id) {
+			return true
+		}
+	}
+	return false
+}
+
+// readCaptureDoc invokes registered read-only document readers (preferring rec's capture kind first) to read rawURL.
+func (s *Recordings) readCaptureDoc(ctx context.Context, rec recordingwire.Recording, rawURL string, allowOwnerFallback bool) (recordingwire.CaptureDoc, bool, error) {
+	preferred := captureKindForRecording(rec)
+	s.docReadersMu.RLock()
+	var readers []recordingwire.CaptureDocReader
+	if preferred != "" {
+		if fn := s.docReaders[preferred]; fn != nil {
+			readers = append(readers, fn)
+		}
+	}
+	for k, fn := range s.docReaders {
+		if k != preferred && fn != nil {
+			readers = append(readers, fn)
+		}
+	}
+	s.docReadersMu.RUnlock()
+	for _, fn := range readers {
+		doc, ok, err := fn(ctx, rawURL, allowOwnerFallback)
+		if ok || err != nil {
+			return doc, ok, err
+		}
+	}
+	return recordingwire.CaptureDoc{}, false, nil
 }
 
 func (s *Recordings) deliverCaptureMinutes(ctx context.Context, r recordingwire.Recording, m recordingwire.Minutes) bool {
@@ -283,11 +402,19 @@ func (c capturePort) UpsertArtifact(ctx context.Context, id string, in recording
 	if !c.s.meetingWritable(ctx, e) {
 		return recordingwire.Artifact{}, false, kbwire.ErrReadOnly
 	}
+	if in.UsedOwnerToken {
+		var sensitive bool
+		in.Content, sensitive = e.FilterMeetingDocument(in.Content, in.URL)
+		if sensitive {
+			in.UnreadableReason = sensitiveMeetingDocReason
+		}
+	}
 	art, material, err := writersOf(e).ArtifactUpsert(id, in)
 	if err != nil {
 		return recordingwire.Artifact{}, false, err
 	}
 	if material {
+		c.s.meetingKick(id) // deliver new or updated shared artifact into the live meeting room
 		c.s.kbWake()
 	}
 	return art, material, nil
@@ -600,12 +727,12 @@ func cloneGaps(v any) [][2]float64 {
 
 // captureFeed implements recordingwire.CaptureFeed over an attached capturePeer, AudioWriter, and hubRun.
 type captureFeed struct {
-	s    *Recordings
-	e    *kb.Engine
-	rid  string
-	aw   *writers.AudioWriter
-	run  *hubRun
-	peer *capturePeer
+	s       *Recordings
+	writers *writers.Writers
+	rid     string
+	aw      *writers.AudioWriter
+	run     *hubRun
+	peer    *capturePeer
 
 	mu        sync.Mutex
 	started   bool
@@ -646,7 +773,7 @@ func (f *captureFeed) Start(timeline *recordingwire.Timeline) error {
 		tl = &cp
 	}
 	from := f.aw.HeldTo()
-	held, _ := writersOf(f.e).AudioHeld(f.rid)
+	held, _ := f.writers.AudioHeld(f.rid)
 	gaps := recordingwire.GapsIn(held, 0, from)
 	if gaps == nil {
 		gaps = [][2]float64{}
@@ -810,6 +937,26 @@ func (f *captureFeed) SetCanSpeak(canSpeak bool) {
 			"recording_id": rid,
 			"changed":      []string{recordingwire.PartRoom},
 		})
+		s.meetingKick(rid) // the room is told whether it may be heard (roomRole)
+	}
+}
+
+// SetSpeakUnavailable keeps why the source cannot speak on the run, for the live view's room part (#28501).
+func (f *captureFeed) SetSpeakUnavailable(why recordingwire.SpeakUnavailable) {
+	f.mu.Lock()
+	closed := f.closed || f.peer.isClosed()
+	run, peer, s, rid := f.run, f.peer, f.s, f.rid
+	f.mu.Unlock()
+	if closed || run == nil {
+		return
+	}
+	if run.setSpeakUnavailable(peer, why) {
+		s.event(context.WithoutCancel(s.runCtx()), map[string]any{
+			"type":         "meeting_live",
+			"recording_id": rid,
+			"changed":      []string{recordingwire.PartRoom},
+		})
+		s.meetingKick(rid) // the room is told whether it may be heard (roomRole)
 	}
 }
 
@@ -838,7 +985,7 @@ func (f *captureFeed) End(at float64) error {
 	if ackDone != nil {
 		<-ackDone
 	}
-	f.s.audioEnd(f.e, f.run, f.peer, f.aw, f.rid, at)
+	f.s.audioEnd(f.writers, f.run, f.peer, f.aw, f.rid, at)
 	f.detach(true)
 	<-f.peer.done
 	if code := f.peer.errorCode(); code != "" {

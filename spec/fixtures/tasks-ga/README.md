@@ -7,7 +7,7 @@ regression samples serve people upgrading Persona and maintainers checking compa
 ## Release notes
 
 - Tasks is available by default. The Web Labs switches for To-dos v2 and Task Kernel and the old writable To-dos page
-  have been retired. Turn on Personal To-dos or Task Workspace independently in Settings › Modules. The six settings
+  have been retired. Turn on Personal To-dos or Task Workspace from its detail in Settings › Integrations. The six settings
   for automatic seen status, review timing, can-wait timing, folding subtasks, quiet hours, and digest timing are in
   Settings › Automation.
 - On a fresh installation, Personal To-dos and Task Workspace are both off. If a Manager database previously saved
@@ -27,7 +27,7 @@ regression samples serve people upgrading Persona and maintainers checking compa
 the corresponding `expected_todos_v2: false` or `expected_tasks_kernel: false` returns `409 configuration_conflict`.
 Each conflict contains a nonempty `error` message. The fixture includes a launcher, a conversation opened by an
 extension, and a time zone in the same patch. Rejection takes place before model saves, conversation-origin changes,
-settings writes, broadcasts, or snapshot publication. [Integrations handler](../../../server/internal/assistant/integrations_compat.go) · [HTTP fixture](../../../server/internal/hub/tasks_ga_baseline_test.go)
+settings writes, broadcasts, or snapshot publication. [Integrations handler](../../../server/internal/assistant/integrationscompat/integrations_compat.go) · [HTTP fixture](../../../server/internal/hub/tasks_ga_baseline_test.go)
 
 An accepted `true` write or a `tasks_kernel: null` reset can accompany other settings edits while preserving the saved
 Labs values. The six attention preferences are independently writable. [Profile lifecycle](../../../server/internal/assistant/profile_tasks_kernel_test.go)
@@ -37,7 +37,7 @@ usage. The first GA boot seeds the choices and inherits both optional modules wh
 separate case keeps Task Workspace off when it was explicitly disabled. A second boot retains the inherited choice
 after removal of the evidence. Both boots preserve the saved `false` values. The broader seeding test also covers
 fresh databases, undated plain-text items, and saved directions without notes.
-[Upgrade fixture](../../../server/internal/assistant/task/taskapp/tasks_ga_inheritance_baseline_test.go) · [Module seeding tests](../../../server/internal/assistant/task/taskapp/module_seeding_integration_test.go) · [HTTP rollback regression](../../../server/internal/hub/todo_v2_rollback_e2e_test.go)
+[Upgrade fixture](../../../server/internal/assistant/task/taskapp/integration/tasks_ga_inheritance_baseline_test.go) · [Module seeding tests](../../../server/internal/assistant/task/taskapp/integration/module_seeding_integration_test.go) · [HTTP rollback regression](../../../server/internal/hub/todo_v2_rollback_e2e_test.go)
 
 ## Manager and address samples
 
@@ -60,7 +60,7 @@ release gates. [Phase 2B handoff](https://github.com/nwverse/persona/issues/2489
 | Area | GA contract |
 | --- | --- |
 | Labs rollback and navigation | Web has retired both experiment switches. Tasks keeps its page key and needs-you badge. Personal To-dos appears when its Manager module is loaded and visible in the browser. Binary rollback reads the saved Labs values. [Labs retirement](https://github.com/nwverse/persona/pull/27813) |
-| Module controls and attention settings | Settings › Modules saves each choice on the selected Manager and handles pending restart, reload, and retry. Browser visibility is a separate preference. The six attention controls are in Settings › Automation. [Manager module controls](../../../web/src/views/settings/ManagerModulesPanel.tsx) · [Attention settings](../../../web/src/views/settings-v2/AutomationPage.tsx) |
+| Module controls and attention settings | Settings › Integrations saves each built-in switch on the named Manager and shows whether it applies live or needs a restart. The detail has a separate browser visibility preference. The six attention controls are in Settings › Automation. [Manager module controls](../../../web/src/views/settings/integrations/ModuleLifecycleControls.tsx) · [Attention settings](../../../web/src/views/settings-v2/AutomationPage.tsx) |
 | Saved links and page selection | `/todos*` resolves by the target Manager and preserves conversation, direction, calendar mode and date, and `(manager, id)`. Tasks receives the saved To-dos start page and ordinary module-off links. Explicit calendar requests offer setup for their target. [Split gate](../../../web/src/views/TodosSplitGate.tsx) · [Link normalization](https://github.com/nwverse/persona/pull/27498) |
 | Read-only legacy adapter | Confirmed legacy Managers use a thin read-only adapter. The Web client keeps capability pending, offline, and forbidden states distinct within the target scope. Writes require advertised support. [Legacy adapter](../../../web/src/views/TodosLinkPages.tsx) · [Capability negotiation](../../../server/internal/hub/task_reads.go) |
 | Legacy API and shared Web flows | Shared flows moved out of `features/todos/`, and the writable shell was removed. Core Task Details uses the Core Tasks API to defer and restore decisions. Older clients keep using `/api/v1/todos*` on the shared ledger through Phase 5. [Shell retirement](https://github.com/nwverse/persona/pull/27863) · [Core decision endpoints](https://github.com/nwverse/persona/pull/27853) |

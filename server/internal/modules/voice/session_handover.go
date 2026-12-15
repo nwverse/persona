@@ -16,6 +16,15 @@ import (
 // (ask_persona, send_to_agent) waits for the user-speech gate, as it was at the call.
 func (c *conversation) runTool(gen int, e event) {
 	e.name = compat.Tool(e.name)
+	if e.name == lookTool && c.av != nil {
+		// Answered whatever the service declares now: a session that declared it is told why not (avatar_controls.go).
+		c.runLookTool(gen, e)
+		return
+	}
+	if e.name == expressionTool && c.av != nil {
+		c.runExpressionTool(gen, e) // as change_look: answered whatever the service declares now
+		return
+	}
 	if !slices.Contains(c.toolSet(), e.name) {
 		c.logf("call %s: %s is a tool this session did not declare: ignored", firstNonEmpty(e.callID, "-"), e.name)
 		return
@@ -34,11 +43,13 @@ func (c *conversation) runTool(gen int, e event) {
 		c.logf("call %s: remain_silent (%s)", firstNonEmpty(e.callID, "-"), clipRunes(strings.TrimSpace(in.Reason), 120))
 		delete(c.delegations, e.id)
 		now := time.Now()
+		c.cancelMeetingHoldingLocked()
+		c.cancelUnvoicedHoldingTurnLocked()
 		c.silencedTurn = true
 		c.asst = nil
 		if c.tts != nil {
 			c.ttsDropText = true
-			if c.ttsCurGen != 0 || c.ttsPlaying(now) {
+			if c.ttsCurGen != 0 || c.ttsReplyHadTurn {
 				c.ttsCutLocked(now, true)
 				c.pace.playEnd = now
 				c.barge = barge{}
@@ -48,7 +59,7 @@ func (c *conversation) runTool(gen int, e event) {
 			if c.replyVoiced {
 				c.pace.playEnd = now
 				c.barge = barge{}
-				c.sendApp(map[string]any{"type": "clear"})
+				c.clearApp()
 				c.closeReply(true)
 			} else if c.replyOpen {
 				c.closeReply(false)
@@ -266,6 +277,13 @@ func (c *conversation) tell(r *voiceRun, w words, final, agent bool) {
 	if final && r.Delegation != "" {
 		delegation = c.claim(r.Delegation, r.Gen)
 		r.Delegation = ""
+	}
+	if final && c.meeting != nil && c.meeting.continuous {
+		if agent {
+			c.noteMeetingAnswerDeliveredLocked(time.Now())
+		} else {
+			c.noteMeetingRefusalDeliveredLocked(time.Now())
+		}
 	}
 	if r.ID != "" {
 		// What is said of the run now says more than a heartbeat of it still waiting to be said.

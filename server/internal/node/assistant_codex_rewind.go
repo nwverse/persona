@@ -96,11 +96,12 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 			Effort:                  st.ModelEffort,
 			UseEffort:               st.ModelFingerprint != "",
 			Fingerprint:             st.ModelFingerprint,
-			IsMain:                  st.IsMain,
+			IsMain:                  st.IsMain || n.hasWriteLaunchKept(id), // a kept boundary: its main process left it
 			MainCompactWindow:       st.MainCompactWindow,
 			ConfigDir:               st.ConfigDir,
 			SupervisionInstructions: st.SupervisionInstructions,
 			SupervisionRole:         st.SupervisionRole,
+			StyleInstructions:       st.StyleInstructions,
 			Origin:                  st.Origin,
 			OriginKnown:             st.OriginKnown,
 			FollowsSetting:          st.FollowsSetting,

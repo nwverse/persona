@@ -2,6 +2,7 @@ import { MANAGER_HEADER } from "./manager-choice";
 import { api, ApiError, enc } from "./api";
 import type { OrchestratorConfig } from "./launcher-models";
 import type { ModelBinding, ResolvedBinding } from "./model-config";
+import type { RoleStageContract, RoleStageKind } from "./role-pipeline";
 
 /** The six model categories a profile can bind (server/internal/assistant/models/models.go ModelCategoryIDs). */
 export const PROFILE_CATEGORY_IDS = ["assistant", "agent.new", "kb", "inbox.triage", "agent.delegate", "translate"] as const;
@@ -74,12 +75,28 @@ export interface ModelProfileTier {
   aliases?: string[];
   host?: string;
   candidate_policy?: string;
+  /** "always": the assistant hands this role's work to an Agent on it. Omitted means the default "prefer". */
+  delegation_mode?: string;
+  /** A hard role constraint: every dispatch on it runs read-only and a write request is refused. */
+  readonly?: boolean;
+  /** Stage defaults a collaboration pipeline reads from this role; omitted keeps inference from the role. "" clears it. */
+  pipeline_kind?: RoleStageKind | "";
+  /** An isolated worktree for the stage. Server-normalized to false for a read-only or review/verify role. */
+  pipeline_worktree?: boolean;
+  pipeline_contract?: RoleStageContract;
 }
 
 export interface ModelRole extends ModelProfileTier {
+  role_kind?: "worker" | "system";
   built_in?: boolean;
   inherited?: boolean;
   effective_resolved?: ResolvedBinding;
+}
+
+/** Older hubs mark the reserved role as built in instead of publishing its kind. */
+export function modelRoleKind(id: string, role?: ModelRole): "worker" | "system" {
+  if (role?.role_kind === "system" || role?.role_kind === "worker") return role.role_kind;
+  return role?.built_in || id === "supervise" ? "system" : "worker";
 }
 
 export interface ModelRoles {

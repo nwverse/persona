@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
-	"github.com/nwverse/persona/server/internal/assistant/readonlycmd"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -25,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/readonlycmd"
 )
 
 // An Agent's card is settled in three steps (unified dispatch and supervision, section 3.3.2):
@@ -74,9 +74,9 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 		allow := true
 		r = proto.Resolution{Allow: &allow}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
-		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, prompts.RenderReadonlyTaskPlanExit())
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, cardreceipt.ReadonlyPolicyText(s.lang(ctx), rule.Reason))
 	case rule.Verdict == "deny":
-		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, prompts.RenderReadonlyTaskPlanExit())
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, cardreceipt.ReadonlyPolicyText(s.lang(ctx), rule.Reason))
 	default:
 		return proto.Resolution{}, false, nil
 	}
@@ -103,21 +103,10 @@ func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (strin
 }
 
 func (s *Service) directSessionLevel(ctx context.Context, ix proto.Interaction) (string, error) {
-	if todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
-		plans, err := s.conversationPlans(ctx, todo.Origin)
-		if err != nil {
-			return "", err
-		}
-		for _, plan := range plans {
-			if plan.State != planStarted {
-				continue
-			}
-			for _, task := range plan.Tasks {
-				if task.TodoID == todo.ID && task.Readonly {
-					return capabilityadapt.Level(true, "").Level, nil
-				}
-			}
-		}
+	if readonly, err := s.isReadonlyTaskSession(ctx, ix.MachineID, ix.SessionID); err != nil {
+		return "", err
+	} else if readonly {
+		return capabilityadapt.Level(true, "").Level, nil
 	}
 	machine := s.canonical(ix.MachineID)
 	if !s.dispatchedAgent(ctx, machine, ix.SessionID) {
@@ -157,7 +146,7 @@ func (s *Service) cardAnswerActor(ctx context.Context, ix proto.Interaction, sel
 // dispatchedAgent says whether a party (a conversation or another agent) started the agent machine/session, so a
 // custody record names it; an agent the owner started by hand has none.
 func (s *Service) dispatchedAgent(ctx context.Context, machine, session string) bool {
-	if session == "" || s.settings(ctx).supervisorConversation(session) {
+	if session == "" || s.supervisorConversation(ctx, session) {
 		return false
 	}
 	return len(s.custodyRows(ctx, s.canonical(machine), session)) > 0
@@ -175,10 +164,7 @@ func (s *Service) cardDispatch(ctx context.Context, ix proto.Interaction) string
 // dispatchForCard reports the recorded dispatch and whether the Node requires an owner answer.
 func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (dispatch string, ownerOnly bool) {
 	machine, session := s.canonical(ix.MachineID), ix.SessionID
-	if s.dispatchedAgent(ctx, machine, session) {
-		return session, false
-	}
-	if session == "" || s.settings(ctx).supervisorConversation(session) {
+	if session == "" || s.supervisorConversation(ctx, session) {
 		return "", false
 	}
 	parent := s.nativeCodexParent(ctx, ix)
@@ -186,7 +172,10 @@ func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (di
 	unverifiedObserver := parent == "" && ix.Agent == "codex" && (strings.HasPrefix(ix.ID, "codex-") ||
 		ix.Kind == proto.IxPlan && ix.ToolName == "ExitPlanMode" && strings.HasPrefix(ix.ID, "ix_"))
 	if unverifiedObserver && ix.Kind == proto.IxPermission {
-		return "", false // Preserve the observer permission boundary for Nodes that omit the parent.
+		return "", true // Even a direct dispatch cannot deliver a supervisor decision without a native parent.
+	}
+	if s.dispatchedAgent(ctx, machine, session) {
+		return session, false
 	}
 	dispatch = cardpolicy.CodexDispatchAncestor(session, parent, custodyDepth, func(id string) (proto.Session, bool) {
 		return s.nodeSession(machine, id)
@@ -203,8 +192,7 @@ func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (di
 
 type nativeCodexCardKey struct{}
 
-// nativeCodexCard binds the node's native parent to the original request and records whether the pending card
-// was claimed by interaction_answer. This provenance stays outside the app and history Resolution contract.
+// nativeCodexCard binds the parent and supervisor decision to one node request, outside the public Resolution.
 type nativeCodexCard struct {
 	parent     string
 	supervised atomic.Bool
@@ -570,8 +558,8 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 }
 
 // relayChainCard hands card ix to conversation to on computer machine as a relay tied to the rung it reached at held,
-// so a relay left from an earlier rung cannot answer it. A relay that cannot be queued durably leaves the card where it
-// is: its rung's hold still runs out and hands it up.
+// so a relay left from an earlier rung cannot answer it. A relay that cannot be queued durably marks this rung failed:
+// its hold runs even while the rung looks busy and then hands the card up.
 func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, machine string, held time.Time) {
 	task := ""
 	s.fleet.mu.Lock()
@@ -589,6 +577,7 @@ func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, 
 	msg := routedCardRelay(ix, src, held, prompts.RoutedCard{Language: string(s.lang(ctx))})
 	msg.CardRouted = true
 	if _, err := s.queueRelayDurable(to, msg); err != nil {
+		s.chainCardRelayFailed(ix.ID, held)
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_chain_delivery_failed", map[string]any{"id": ix.ID, "to": to, "reason": "queue_not_durable"})
 		return
 	}
@@ -638,6 +627,7 @@ func (s *Service) chainCardToAgent(ctx context.Context, ix proto.Interaction, ta
 		}
 	}
 	if err != nil {
+		s.chainCardRelayFailed(ix.ID, held)
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_chain_delivery_failed", map[string]any{"id": ix.ID, "to": to, "reason": err.Error()})
 		return
 	}
@@ -679,6 +669,15 @@ func (s *Service) answerChainCardOnA2A(ctx context.Context, st a2aStore, cfg ass
 		return a2aAppendOnce(t, a2aEvent{ID: msgID, Kind: "status", State: a2aWorking})
 	})
 	return map[string]any{"task_id": id, "card": ix.ID, "answered": out}, true, nil
+}
+
+// chainCardRelayFailed marks rung held's relay failed; the marker equals held, so moving rung clears it.
+func (s *Service) chainCardRelayFailed(id string, held time.Time) {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	if p := s.fleet.interactions[id]; p != nil && p.route != nil && p.route.held.Equal(held) {
+		p.route.deliveryFailedAt = held
+	}
 }
 
 // chainCardDelivered marks chain card id, relayed at at, as shown to conversation to: its rung's hold starts now.
@@ -829,10 +828,11 @@ func (s *Service) escalateChainAskLocked(ctx context.Context, p *pending, self s
 // A chain card is relayed as any rung of its chain is (relayChainCard), a to-do's card signalled (signalAsk).
 func (s *Service) climbTaskAsks(ctx context.Context, todo, self string, ids []string, d proto.Delegate) (string, error) {
 	cfg := s.settings(ctx)
-	up := []string{cmp.Or(s.spaceLeadAbove(ctx, self), cfg.Main)}
-	if up[0] != cfg.Main && cfg.Main != "" {
-		up = append(up, cfg.Main)
+	chain := s.supervisionChainAbove(ctx, self)
+	if len(chain) < 2 {
+		return "", errDirectionUnavailable
 	}
+	up := chain[1:]
 	upMachines, now := s.askLadderMachines(ctx, up, cfg.MachineID), time.Now()
 	type climbed struct {
 		ix      proto.Interaction

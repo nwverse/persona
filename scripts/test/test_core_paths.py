@@ -42,11 +42,13 @@ SAMPLES = {
         "android/platform/notify/src/main/kotlin/A.kt",
         "apple/Persona/Views/Chat/ChatView.swift", "apple/Shared/Design/Theme.swift", "apple/Vision/V.swift",
         "apple/Packages/PersonaSSH/Sources/A.swift",
+        "harmony/entry/src/main/ets/core/HubModules.ts", "harmony/entry/src/main/ets/widget/pages/PersonaWidgetCard.ets",
     ],
     "module": [
         "server/internal/modules/voice/voice.go", "server/internal/modules/voice/module.json",
         "web/src/modules/lark/module.ts", "android/module/voice/src/main/kotlin/A.kt", "apple/Modules/Health/H.swift",
         "apple/Persona/Views/Mail/MailView.swift", "apple/Persona/Voice/V.swift",
+        "harmony/entry/src/main/ets/platform/device/VoiceAudioBridge.ets",
     ],
     "other": ["docs/architecture/core-and-modules.md", "README.md", "apple/project.yml", "web/package.json",
               "android/build.gradle.kts"],
@@ -77,7 +79,7 @@ class CorePathsTests(unittest.TestCase):
 
     def test_bad_lines_are_refused(self):
         base = ("classified core go server\nclassified panel web web/src\nclassified panel gradle android\n"
-                "classified panel apple apple\n")
+                "classified panel apple apple\nclassified panel harmony harmony/entry/src/main/ets\n")
         for bad in ("nonsense x\n", "core\n", "core /abs\n", "headless a/../b\n", "classified core go server\n",
                     "classified middle go server\n"):
             with self.assertRaises(cp.FormatError, msg=bad):
@@ -112,6 +114,9 @@ class CorePathsTests(unittest.TestCase):
         for f in mods:
             if f.startswith("server/internal/modules/all/") or f.count("/") < 4 and f.startswith("web/src/modules/"):
                 continue  # the composition roots and the module list, which are core
+            if f in ("server/internal/modules/CLAUDE.md", "server/internal/modules/AGENTS.md"):
+                self.assertTrue(cp.is_core(f), f)  # These rules apply to every server module.
+                continue
             self.assertFalse(cp.is_core(f), f)
             self.assertFalse(cp.is_panel(f), f)
 
@@ -197,7 +202,7 @@ class CorePathsTests(unittest.TestCase):
 
     def test_the_core_is_a_minority_of_the_clients(self):
         counts = cp.tier_counts(FILES)
-        for area in ("web", "apple"):  # the interface is most of each of these clients
+        for area in ("web", "apple", "harmony"):  # the interface is most of each of these clients
             self.assertGreater(counts.get(("panel", area), 0), 3 * counts.get(("core", area), 0), area)
         self.assertGreater(counts.get(("panel", "android"), 0), counts.get(("core", "android"), 0))
         self.assertGreater(counts[("core", "server")], 1000)

@@ -10,6 +10,7 @@ import { PersonalTodosGate, TodosSplitGate } from "./views/TodosSplitGate";
 import { PageBoundary } from "./views/PageBoundary";
 import { PerAssistant } from "./views/PerAssistant";
 import { lazyDialog, OverlayBoundary, useOpened } from "./views/LazyOverlay";
+import { SidePanel } from "./views/side-panel-chunks";
 import { navigationCrumb } from "./lib/error-hook";
 import { isMainFirstScreenPending, openFirstScreenGate, openFirstScreenGateForRoute, openRestCatalogGate } from "./lib/first-screen-gate";
 import { needFullInbox } from "./lib/inbox";
@@ -73,7 +74,7 @@ import { IncomingCallHost } from "./views/assistant/IncomingCallHost";
 import { NodePrompt } from "./views/NodePrompt";
 import { SidebarResize } from "./views/SidebarResize";
 import { SidebarRowHoverHost } from "./views/SidebarRowHover";
-import { closePanel, usePanel, useSidePanelHost } from "./lib/panel";
+import { closePanel, registerSidePanelPreloader, usePanel, useSidePanelHost } from "./lib/panel";
 import { ExtensionNavPage } from "./views/extensions/ExtensionSlots";
 import { useExtensionPlace } from "./lib/extension-slots";
 import { AttentionSignals } from "./lib/attention-signals";
@@ -81,7 +82,7 @@ import { clearDesktopIsland, DesktopIslandSignals } from "./lib/desktop-island";
 import { TextLookupHost } from "./text-lookup/host";
 import { openStartPage } from "./lib/start-page";
 import { conversationRoute, spacePage } from "./lib/conversation-page";
-import { useTrackTitle } from "./lib/tracks";
+import { useTrackTitle } from "./lib/tracks-store";
 import { homeSession } from "./lib/space-name";
 import { healthModuleOff, healthReadOnly } from "./lib/health-archive";
 import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } from "./core/module-host";
@@ -144,9 +145,9 @@ const ScopedTasksPage = lazyPage(() => import("./views/TodosLinkPages").then((m)
 const NotFound = lazyPage(() => import("./views/NotFound").then((m) => m.NotFound));
 // Keep the shortcut palette warm. The new-agent dialog loads only when opened.
 // A closed side panel is not part of startup. Keep it mounted after first use so its hooks preserve focus and layout.
-const SidePanel = lazyPage(() => import("./views/SidePanel").then((m) => m.SidePanel));
 function SidePanelHost() {
   useSidePanelHost();
+  useEffect(() => registerSidePanelPreloader(() => { void SidePanel.preload(); }), []);
   const open = Boolean(usePanel());
   if (!useOpened(open)) return null;
   return (

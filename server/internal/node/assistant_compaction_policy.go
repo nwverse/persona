@@ -46,6 +46,9 @@ type assistantCompaction struct {
 	endpoint                     string
 	endpointKnown, ownToolSearch bool
 	toolSearchOff                bool
+	// direct: a conversation under the direct prompt profile (direct_prompt.go) keeps Claude Code's bundled skills and
+	// its own skills on.
+	direct bool
 	// probe holds the kept probe already read for an unmanaged Claude launcher so
 	// cache-proxy setup can resolve its effective proxy environment without re-probing.
 	probe *Probe
@@ -494,7 +497,9 @@ func (n *Node) assistantCompactionSettings(id, cwd, settings string, c assistant
 
 	// Keep the assistant's project/user instructions, data skills and auto-memory. Only the development workflows and
 	// providers it does not use are hidden; bundled-skill and per-skill switches preserve explicitly enabled integrations.
-	env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] = "1"
+	if !c.direct {
+		env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] = "1"
+	}
 	plugins, _ := s["enabledPlugins"].(map[string]any)
 	if plugins == nil {
 		plugins = map[string]any{}
@@ -511,14 +516,16 @@ func (n *Node) assistantCompactionSettings(id, cwd, settings string, c assistant
 	if overrides == nil {
 		overrides = map[string]any{}
 	}
-	for _, name := range []string{"design", "doctor", "plugin-authoring", "ui-ux-pro-max"} {
-		overrides[name] = "off"
+	if !c.direct {
+		for _, name := range []string{"design", "doctor", "plugin-authoring", "ui-ux-pro-max"} {
+			overrides[name] = "off"
+		}
 	}
 	s["skillOverrides"] = overrides
 	n.assistantUserSetup(s, cwd, c.profile) // a private profile: ~/.claude's instructions out, the user's skill switches in
 	// Inbox AI-twin conversations never use shared auto-memory (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, no
 	// autoMemoryDirectory) so untrusted external messages cannot pollute memory or trigger approval cards (#21454).
-	if c.origin == originInbox || (!c.originKnown && n.assistantOrigin(id) == originInbox) {
+	if c.origin == originInbox || (!c.originKnown && n.assistantOrigin(id) == originInbox) || (oneMemory(cwd) && n.assistantLark(context.Background()).AutoMemoryOff) {
 		delete(s, "autoMemoryDirectory")
 		env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
 		s["env"] = env

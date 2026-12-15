@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,7 +36,7 @@ func (s *Service) noteOwnerAgentInput(ref SessionRef, text, inputSource, clientM
 	}
 }
 
-// ownerWordsHost is source.Host and triage.Host: the Service's platform.Base and what only the assistant answers.
+// ownerWordsHost is source.Host, triage.Host and triage.Waker: the Service's platform.Base and what only the assistant answers.
 type ownerWordsHost struct {
 	platform.Base
 	s *Service
@@ -44,8 +45,31 @@ type ownerWordsHost struct {
 func (h ownerWordsHost) Canonical(id string) string             { return h.s.canonical(id) }
 func (h ownerWordsHost) PurposeModel(id string) *ai.Client      { return h.s.models().PurposeModel(id) }
 func (h ownerWordsHost) TasksKernelOn(ctx context.Context) bool { return h.s.tasksKernelEnabled(ctx) }
-func (h ownerWordsHost) TriageSetting(ctx context.Context) []byte {
-	return moduleStored(h.s.settings(ctx), modapi.OwnerWordsTriageEnabledKey)
+func (h ownerWordsHost) TriageSetting(ctx context.Context, key string) []byte {
+	return moduleStored(h.s.settings(ctx), key)
+}
+
+// sigOwnerWords tells a supervisor the owner's new words the triage attached to its task waiting on the owner (#29394).
+const sigOwnerWords = "owner_words"
+
+// Supervisor is where a supervision message about task goes ("" unsupervised); WakeSupervisor sends one (triage/wake.go).
+func (h ownerWordsHost) Supervisor(ctx context.Context, task string) string {
+	if t, ok := h.s.todoNow(task); ok && t.Supervision != nil {
+		return h.s.digestTarget(ctx, h.s.settings(ctx), superviseSignal{Todo: task, Kind: sigOwnerWords})
+	}
+	return ""
+}
+func (h ownerWordsHost) WakeSupervisor(task, key, detail string) {
+	h.s.signal(superviseSignal{Todo: task, Kind: sigOwnerWords, Key: key, Detail: detail})
+}
+
+// TellLeader sends a direction's leader conversation the same message with no task (a standing instruction, #29466).
+func (h ownerWordsHost) TellLeader(ctx context.Context, direction, key, detail string) bool {
+	ok := h.s.validateSupervisorLead(ctx, direction) == nil // a current leader with a conversation of its own
+	if ok {
+		h.s.signal(superviseSignal{Kind: sigOwnerWords, To: direction, Key: key, Detail: detail})
+	}
+	return ok
 }
 
 // CreateTask is task_create's create path, with the triage's id for the task.
@@ -57,7 +81,7 @@ func (h ownerWordsHost) CreateTask(ctx context.Context, id, title, notes, projec
 }
 
 func (h ownerWordsHost) PersonaConversations(ctx context.Context, since time.Time) []proto.Session {
-	list, main := h.s.searchConversations(ctx) // the older ones too: the live list keeps a week (#25046)
+	list, main := h.s.searchIndex().Conversations(ctx) // the older ones too: the live list keeps a week (#25046)
 	out := list[:0]
 	for _, c := range list {
 		if (c.UpdatedAt.IsZero() || !c.UpdatedAt.Before(since)) && runSpace(c) != SpaceHealth {
@@ -75,6 +99,39 @@ func (h ownerWordsHost) AgentSessions(machine string, since time.Time) []proto.S
 			(c.UpdatedAt.IsZero() || !c.UpdatedAt.Before(since)) && runSpace(*c) != SpaceHealth
 	})
 	return rows
+}
+
+func (h ownerWordsHost) ActivityVisible(ctx context.Context, session proto.Session) bool {
+	return !h.activityReader().hides(ctx, session)
+}
+
+func (h ownerWordsHost) activityReader() conversationReader {
+	return conversationReader{service: h.s, excludeSensitive: true}
+}
+
+func (h ownerWordsHost) ActivityConversations(ctx context.Context) (map[[2]string]string, error) {
+	list, main, err := h.activityReader().list(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	titles := make(map[[2]string]string, len(list))
+	for _, session := range list {
+		titles[[2]string{session.MachineID, session.SessionID}] = conversationName(session, main)
+	}
+	return titles, nil
+}
+
+func (h ownerWordsHost) ActivityAgent(ctx context.Context, machine, session string) (string, string, bool) {
+	row, listed := h.s.nodeSession(machine, session)
+	fleet, known := h.s.fleetMachine(machine)
+	if !listed || runSpace(row) != "" || assistantRow(row, fleet, known) || row.IsSubagent || row.LogicalPlaceholder || row.IsDeleted() || !h.ActivityVisible(ctx, row) {
+		return "", "", false
+	}
+	return ownTitle(row), row.Cwd, true
+}
+
+func (h ownerWordsHost) ActivityKnowledge(ctx context.Context) (*kb.Engine, error) {
+	return h.s.knowledge.Get(ctx)
 }
 
 // OwnersOwn: a call from one of the owner's own conversations: not a guest, none that writes to other people, never
@@ -114,20 +171,20 @@ func (h ownerWordsHost) DrawCard(ctx context.Context, machine, conversation, id 
 	return err
 }
 
-// TaskViews are ids' to-do views as a list read works them out, with the to-dos they read (ownerwords/progress, #23246).
-func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map[string]assistantwire.TodoSummary, error) {
+// TaskViews are ids' to-do views and the main chat tray's In progress entry (ownerwords/progress, #23246, #23240).
+func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map[string]assistantwire.TodoSummary, *assistantwire.ConversationTrayEntry, error) {
 	if err := h.s.ensureTodosLoaded(ctx); err != nil || len(ids) == 0 {
-		return nil, err
+		return nil, nil, err
 	}
 	h.s.todos.mu.RLock()
 	around := h.s.todosAroundLocked(ids)
 	h.s.todos.mu.RUnlock()
 	p, err := h.s.todoViewsOf(ctx, around, h.s.todoViewNow())
-	return p.byID(), err
+	return p.byID(), h.s.fleet.live.trays.RunningOf(h.s.settings(ctx).Main), err
 }
 
 func (h ownerWordsHost) StartConversation(ctx context.Context, text string, src *proto.MessageSource, title string) (string, string, error) {
-	c, err := h.s.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: OriginTask, Source: src})
+	c, err := h.s.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: OriginTask, OriginRef: progress.Purpose, Source: src})
 	if err == nil {
 		h.s.titleSet(c.MachineID, c.SessionID, title, titleByAssistant)
 	}

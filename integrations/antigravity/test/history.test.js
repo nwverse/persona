@@ -1,4 +1,4 @@
-// Wave 1 (runtime coverage audit B1): driver.listHistory for the Antigravity CLI (`agy`) and the Antigravity
+// History listing: driver.listHistory for the Antigravity CLI (`agy`) and the Antigravity
 // Desktop companion (`antigravity-desktop`). All fixtures are synthetic temp directories and fake node RPCs;
 // no real Antigravity binary, account or conversation is touched.
 import assert from 'node:assert/strict'
@@ -203,13 +203,19 @@ test('antigravity-desktop history includes hub-archived conversations with archi
     discover: async () => ({ httpPort: 1, csrfToken: 'synthetic-token', dir }),
     conversationCall, call,
   })
+  const historyCallsStart = listCalls.length
   const page = await n.peer.call('sessions.history', { since: iso(NOW - 60 * DAY), until: iso(NOW + DAY) })
   const row = page.rows.find((r) => r.session_id === 'desktop-agy-' + id)
   assert.ok(row, 'the hub-archived conversation is listed by history')
   assert.equal(row.archived, true)
   assert.equal(row.title, 'Archived desktop chat')
   assert.equal(page.complete, true)
-  assert.ok(listCalls.at(-1) === true, 'the history enrichment asks ListConversations with includeArchived:true')
+  // A background live-list refresh can append includeArchived:false after the history scan's request, so
+  // assert on the calls made by this history RPC rather than on the final element of the shared call log.
+  assert.ok(
+    listCalls.slice(historyCallsStart).some((includeArchived) => includeArchived === true),
+    `the history enrichment asks ListConversations with includeArchived:true; calls=${JSON.stringify(listCalls)}`,
+  )
   // The live list still hides the archived conversation (its existing behavior is unchanged).
   await waitUntil('initial runtime.sessions push', () => n.last('runtime.sessions'), 3000)
   const live = n.last('runtime.sessions')?.sessions ?? []
@@ -247,6 +253,29 @@ test('historyMs rejects Go zero times including the space form V8 mis-parses as 
   assert.equal(historyMs(new Date(real)), Date.parse(real))
   assert.equal(historyMs(Date.parse(real)), Date.parse(real))
   assert.equal(historyMs(Number.NaN), 0)
+})
+
+test('historyMs normalizes pre-epoch, zero, negative, and out-of-range Date and number timestamps to 0', () => {
+  for (const bad of [
+    new Date('0001-01-01T00:00:00Z'),
+    new Date('0000-12-31T00:00:00Z'),
+    new Date(0),
+    new Date(-1),
+    new Date(Number.NaN),
+    -62135596800000,
+    -1,
+    0,
+    -0,
+    8.64e15 + 1,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]) {
+    const got = historyMs(bad)
+    assert.equal(Object.is(got, 0), true, `non-positive/invalid timestamp ${String(bad)} must normalize to +0, got ${got}`)
+  }
+  assert.equal(historyMs(1), 1)
+  assert.equal(historyMs(8.64e15), 8.64e15)
+  assert.equal(historyMs(new Date(1)), 1)
 })
 
 function rawSummaryWithInteractionMode(mode) {

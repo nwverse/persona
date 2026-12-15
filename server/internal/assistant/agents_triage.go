@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/closeout"
@@ -258,37 +257,6 @@ func (s *Service) triageRead(ctx context.Context, machine string, c proto.Sessio
 	return ask, reply
 }
 
-// clipMiddleRunes keeps a long text's first and last n runes: a last answer says what was done first and what is
-// left last.
-func clipMiddleRunes(s string, n int) string {
-	if utf8.RuneCountInString(s) <= 2*n {
-		return s
-	}
-	r := []rune(s)
-	return string(r[:n]) + "\n…\n" + string(r[len(r)-n:])
-}
-
-// lastTurnOf is a session's latest turn: what the user asked in it ("" when none) and its last reply ("" when none);
-// err when the turn could not be read.
-func (s *Service) lastTurnOf(ctx context.Context, machine, sid string) (ask, answer string, err error) {
-	ask, answer, _, err = s.lastTurnRead(ctx, machine, sid)
-	return ask, answer, err
-}
-
-// lastTurnRead also retains the exact items, so a later asynchronous step cannot mistake a newer turn for this one.
-func (s *Service) lastTurnRead(ctx context.Context, machine, sid string) (ask, answer string, items []proto.Item, err error) {
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 1, "lazy_images": true}, &res); err != nil {
-		return "", "", nil, err
-	}
-	ask, answer = turnread.Exchange(res.Items)
-	return ask, answer, res.Items, nil
-}
-
 func first[T any](s []T, n int) []T {
 	if len(s) > n {
 		return s[:n]
@@ -316,8 +284,4 @@ func renderDelegatedAnswer(items []agentAnswerItem, reason string, language stri
 		a.Items = append(a.Items, prompts.AgentAnswerItem{Question: oneLine(it.question), Answer: it.answer})
 	}
 	return prompts.RenderAgentAnswer(a)
-}
-
-func renderAuthRelayed(app string, language string) string {
-	return prompts.RenderAgentAuthRelayed(prompts.AgentAuthRelayed{Language: language, App: app})
 }

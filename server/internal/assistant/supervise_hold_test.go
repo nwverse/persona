@@ -76,7 +76,7 @@ func TestSupervisionHoldAcrossRestart(t *testing.T) {
 			if got := restarted.supervising(session); got != tc.held {
 				t.Errorf("supervising after restart = %t, want %t", got, tc.held)
 			}
-			shown := slices.ContainsFunc(restarted.snapshot(ctx).Sessions, func(v SessionView) bool {
+			shown := slices.ContainsFunc(restarted.snapshotWithCards(ctx).Sessions, func(v SessionView) bool {
 				return v.SessionID == session && v.Supervising
 			})
 			if shown != tc.held {
@@ -244,7 +244,7 @@ func TestQueuedOwnerInputSupervisionPromotion(t *testing.T) {
 	for _, tc := range []struct{ tool, args string }{
 		{"supervision_finish", `{"visibility":"user","summary":"Owner input needed."}`},
 		{"notify_user", `{"title":"Example result","body":"Ready to inspect."}`},
-		{"ask_user", `{"why_owner":"priority","wait":false,"questions":[{"question":"Publish now?","options":[{"label":"Publish"},{"label":"Wait"}]}]}`},
+		{"ask_user", `{"prior_decision":"none","new_context":"new case","why_owner":"priority","wait":false,"questions":[{"recommend":"Publish","question":"Publish now?","options":[{"label":"Publish"},{"label":"Wait"}]}]}`},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			ctx := t.Context()

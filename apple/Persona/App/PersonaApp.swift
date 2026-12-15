@@ -8,10 +8,35 @@ struct PersonaApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel.shared
     @Environment(\.scenePhase) private var phase
+    #if DEBUG
+    private static let webBundleSample = UserDefaults.standard.string(forKey: "webBundleSample")
+    private static let streamScrollScenario = UserDefaults.standard.string(forKey: "streamScrollFixture")
+        .flatMap(StreamScrollFixture.Scenario.init(rawValue:))
+    #endif
+
+    @ViewBuilder private var appRoot: some View {
+        #if DEBUG
+        if let scenario = Self.streamScrollScenario {
+            StreamScrollFixture.Launch(scenario: scenario)
+        } else {
+            #if os(iOS)
+            if let mode = Self.webBundleSample {
+                WebBundleSample(mode: mode)
+            } else {
+                RootView()
+            }
+            #else
+            RootView()
+            #endif
+        }
+        #else
+        RootView()
+        #endif
+    }
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            appRoot
                 #if os(iOS)
                 .personaCallCover() // the call to Persona's page and the bar back to it (#9290, CallScreen.swift)
                 .urgentCallCover() // an answered urgent call's page, over everything (UrgentCallView.swift)
@@ -25,6 +50,9 @@ struct PersonaApp: App {
                 .modifier(TreeSwapFlip()) // `-swapTreeAway YES` (#2836)
                 .overlay { HomeGalleryOverlay() } // `-showHomeWidgets YES`: every widget, every size (docs/apple/home-widgets.md)
                 .overlay { ButtonContrastOverlay() } // `-showButtonContrast YES`: secondary buttons on every surface (#6157)
+                #endif
+                #if os(iOS)
+                .modifier(WorkspacePresenter())
                 #endif
                 .environment(model)
                 // A link to one of Persona's pages opens in the app on every screen that has no link handling of its own
@@ -155,6 +183,9 @@ struct PersonaApp: App {
                 Task { await HealthIntakeSync.shared.refresh(model: model) }
                 SiriCalls.askOnce(paired: model.hub != nil) // a build with app.siri_calls only (#9290)
                 BackgroundLocation.shared.cameToFront() // offers Always once after a read refused in the background
+                // A system call this app or an earlier process of it left on the call UI (the in-call screen, the Dynamic
+                // Island) ends now (#28350); with nothing left over no call manager is made.
+                PersonaCalls.shared.recoverLeftovers()
                 #endif
             } else if new == .background {
                 #if os(iOS)
@@ -270,10 +301,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // words and why it ended, instead of the sample's own (long texts for the screenshots). `-showCallSampleLook
         // package|uploaded|<id>`: that look's avatar (waits up to 30 s for it to be on the phone; the mock's
         // MOCK_PERSONAS=builtin MOCK_LOOK=nwverse has a package). `-showCallSampleAgent YES`: a call to an Agent session.
+        // `-showCallSampleAvatar portrait|square|poster|noposter`: a talking-head avatar of abstract shapes, no hub
+        // (`CallSampleAvatar`, #30533); its display mode is the device's kept one.
         if let sample = d.string(forKey: "showCallSample").flatMap(PersonaCalls.Sample.init(rawValue:)) {
             let name = d.string(forKey: "showCallSampleName"), caption = d.string(forKey: "showCallSampleCaption")
             let reason = d.string(forKey: "showCallSampleReason"), wanted = d.string(forKey: "showCallSampleLook")
             let agent = d.bool(forKey: "showCallSampleAgent")
+            let avatar = d.string(forKey: "showCallSampleAvatar").flatMap(CallSampleAvatar.Kind.init(rawValue:))
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(2))
                 var look: Persona?
@@ -284,7 +318,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                         try? await Task.sleep(for: .milliseconds(500))
                     }
                 }
-                PersonaCalls.shared.showSample(sample, name: name, caption: caption, reason: reason, look: look, agent: agent)
+                PersonaCalls.shared.showSample(sample, name: name, caption: caption, reason: reason, look: look, agent: agent,
+                                               avatar: avatar)
             }
         }
         #endif
@@ -366,9 +401,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             AppModel.shared.openExternal(path: open, latestAnswer: d.bool(forKey: "openFromDoneNotice"))
         }
         if d.string(forKey: "showLark") != nil { AppModel.shared.selectedTab = .mail }
+        let longDraft = d.bool(forKey: "checkpointLongDraft") ? String(repeating: "x", count: 4096) : nil
         if let open = d.string(forKey: "openAssistant"), let key = AppModel.shared.resolve(path: open) {
             AppModel.shared.selectedTab = .assistant
             AppModel.shared.assistantCurrent = key
+            if let longDraft { AppModel.shared.drafts[key] = longDraft }
         }
         // `-openHub <group id or 1-based index>`: the hub-level pages show that group (several groups).
         if let g = d.string(forKey: "openHub") {
@@ -378,6 +415,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         if d.bool(forKey: "newAssistant") {
             AppModel.shared.selectedTab = .assistant
             AppModel.shared.assistantCurrent = nil
+            if let longDraft { AppModel.shared.starterDraft("").text = longDraft }
         }
         #if os(iOS)
         // `-openDictationControl YES`: the Dictate to Persona control's intent, including its cold-start request.
@@ -674,6 +712,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let endMeeting = MeetingGuardPush.endRequest(category: response.notification.request.content.categoryIdentifier,
                                                      action: action, info: info)
         let endMeetingRouting = endMeeting == nil ? [:] : MeetingGuardPush.routing(info) // its hub, as Sendable strings
+        let workspaceRoute = action == UNNotificationDefaultActionIdentifier && ref == nil && !extensionNotice
+            ? WorkspaceRoute.notification(info) : nil
         #endif
         let pushedLink = PushLink.url(info) // the page the push opens (#19126)
         let noteID = response.notification.request.identifier
@@ -763,6 +803,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     let model = AppModel.shared
                     model.openExternal(machineID: ref.machine, sessionID: ref.session, group: ref.sourceGroup(model), latestAnswer: ixID == nil)
                 }
+                #if os(iOS)
+                if let workspaceRoute {
+                    WorkspaceStore.shared.openNotification(workspaceRoute, origin: waterOrigin, model: AppModel.shared)
+                }
+                #endif
                 done()
             }
         }

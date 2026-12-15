@@ -22,7 +22,10 @@ import { onShownHint } from "../../lib/shown-hints";
 import { useFolded } from "../../lib/use-folded";
 import { nestUnderParents, type StableRowOrder } from "../../lib/side-sessions";
 import { useHeldOrder } from "../../lib/sidebar-engaged";
-import { Button, Collapse, cx, Menu, sidebarFoldMotion } from "../../ui/atoms";
+import { useSidebarTimeSort, useStabilizedTimeOrder } from "../../lib/sidebar-time-sort";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { PHONE, useMedia } from "../../lib/viewport";
+import { Button, Collapse, cx, Menu, SidebarFoldChevron } from "../../ui/atoms";
 import type { MenuAt } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
 import { SESSION_LIST_METRICS, SESSION_LIST_STYLE } from "../../ui/list-metrics";
@@ -31,6 +34,8 @@ import { HeadingMenuButton } from "../SidebarTree";
 import { GroupCount, NeedsCount, Section, ShowMoreRow, SidebarGroup } from "../SidebarSection";
 import ClearSeenButton from "./ClearSeenButton";
 import { ListLoading } from "../../ui/ListError";
+import { SidebarOrderMark } from "../SidebarOrderMark";
+import { projectAgentsDirectory } from "./agents-directory-placements";
 
 /** Held-seen rows kept in their state sections during a visit (#12585): merged into open sections and offered to Clear seen. */
 export interface HeldSeenGroups<T> {
@@ -57,6 +62,10 @@ export interface GroupedSource<T> {
   rowOrder?: StableRowOrder<T>;
   /** Keep an open section's rows in the order they are drawn in while the sidebar is in use (the activity order). */
   hold?: boolean;
+  /** Whether recent-activity ordering is active (eligible for opt-in stabilized time-bucket sorting). */
+  byUpdate?: boolean;
+  /** Row activity timestamp in epoch ms for stabilized time-bucket ordering. */
+  activeAt?: (row: T) => number;
   /** Row identities excluded from rendered section rows (e.g. in-flight launches shown under Starting). */
   excludeIdentities?: ReadonlySet<string>;
   /** The list's own noteRows: hears each page of rows a section reads. */
@@ -166,15 +175,20 @@ function scheduleSectionLoad(priority: number, run: () => Promise<void>, signal:
   });
 }
 
-type SectionProps<T> = Pick<GroupedSessionsProps<T>, "dimension" | "kind" | "scope" | "source" | "renderRow" | "groupName" | "groupLead" | "groupTip" | "machineName" | "open" | "isOpen" | "locating" | "onLocateMiss" | "foldScope" | "heldSeen" | "placeOf" | "justFinished" | "chipless"> & { closeSpaces: boolean };
+type SectionProps<T> = Pick<GroupedSessionsProps<T>, "dimension" | "kind" | "scope" | "source" | "renderRow" | "groupName" | "groupLead" | "groupTip" | "machineName" | "open" | "isOpen" | "locating" | "onLocateMiss" | "foldScope" | "heldSeen" | "placeOf" | "justFinished" | "chipless"> & { closeSpaces: boolean; allowNewInGroup: boolean };
 type SidebarMachine = ReturnType<typeof selectSidebarMachines>[number];
 
 export function GroupedSessions<T>({ groups, byComputer = false, machineOrder, ...p }: GroupedSessionsProps<T>) {
   const hasSpaceClose = useStore((s) => s.features?.includes(SPACE_CLOSE_FEATURE) === true);
-  const closeSpaces = useFullDeviceAccess(hasSpaceClose && p.kind === "runtime" && p.dimension === "group");
+  const fullAccess = useFullDeviceAccess(hasSpaceClose && p.kind === "runtime" && p.dimension === "group");
+  const publicPlacements = usePublicUIPlacements();
+  const formFactor = useMedia(PHONE) ? "compact" : "regular";
+  const dirPlacements = useMemo(() => projectAgentsDirectory(publicPlacements, formFactor), [publicPlacements, formFactor]);
+  const closeSpaces = fullAccess && dirPlacements.showGroupActions;
+  const allowNewInGroup = dirPlacements.showNewInGroup;
   return (
     <div data-session-groups={p.dimension}>
-      {byComputer ? <Computers groups={groups} machineOrder={machineOrder} closeSpaces={closeSpaces} {...p} /> : <GroupList groups={groups} closeSpaces={closeSpaces} {...p} />}
+      {byComputer ? <Computers groups={groups} machineOrder={machineOrder} closeSpaces={closeSpaces} allowNewInGroup={allowNewInGroup} {...p} /> : <GroupList groups={groups} closeSpaces={closeSpaces} allowNewInGroup={allowNewInGroup} {...p} />}
     </div>
   );
 }
@@ -190,7 +204,7 @@ function startIn(group: SessionGroup, kind: string, dimension: GroupDimension, m
 }
 
 /** A run of sections, a bounded number of them at first (a computer's spaces, or the whole list). */
-function GroupList<T>({ groups, onExcluded, dimension, kind, scope, source, renderRow, groupName, groupLead, groupTip, machineName, open, isOpen, locating, onLocateMiss, foldScope, heldSeen, placeOf, closeSpaces, nested = false }: SectionProps<T> & { groups: readonly SessionGroup[]; onExcluded?: (key: string, n: number) => void; nested?: boolean }) {
+function GroupList<T>({ groups, onExcluded, dimension, kind, scope, source, renderRow, groupName, groupLead, groupTip, machineName, open, isOpen, locating, onLocateMiss, foldScope, heldSeen, placeOf, closeSpaces, allowNewInGroup, nested = false }: SectionProps<T> & { groups: readonly SessionGroup[]; onExcluded?: (key: string, n: number) => void; nested?: boolean }) {
   const machines = useStore(selectSidebarMachines);
   const [all, setAll] = useState(false);
   const adjusted = groups;
@@ -214,7 +228,7 @@ function GroupList<T>({ groups, onExcluded, dimension, kind, scope, source, rend
         heldRows={sectionHeld} hideIds={hideIds} onClearSeen={heldSeen?.onClear} onRows={heldSeen?.onRows}
         closeSpaces={closeSpaces && !group.rest && Boolean(group.spaceId || group.filters.group && group.filters.machine_id)
           && machines.some((machine) => machine.online && machine.id === (group.places[0]?.machine || group.filters.machine_id))}
-        start={startIn(group, kind, dimension, machines)} />;
+        start={allowNewInGroup ? startIn(group, kind, dimension, machines) : undefined} />;
     })}
     {adjusted.length > shown.length && (
       <ShowMoreRow label={t("paged-agents.more_groups", { count: adjusted.length - shown.length })} onClick={() => setAll(true)} />
@@ -250,11 +264,12 @@ function ComputerGroup<T>({ section, first, machine, ...p }: SectionProps<T> & {
     <div data-session-computer={section.machine} data-group-open={!folded}>
       <SidebarGroup className={first ? "mt-1" : "mt-3"} heading={
         <div className="group/sec relative flex select-none items-center gap-1 px-2 pb-1">
+          {/* folds a computer's grouped section in place */}
           <button type="button" aria-expanded={!folded} onClick={toggle} className="touch-hit relative z-10 flex min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap text-left">
             <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", online ? "bg-green" : "bg-line-strong")} />
             <span className={cx("min-w-0 truncate text-label font-semibold", online ? "text-ink" : "text-ink-3")}>{p.machineName(section.machine)}</span>
             <span className="sr-only">{state}</span>
-            <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 text-ink-3 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
+            <SidebarFoldChevron open={!folded} className="shrink-0 text-ink-3 transition-transform" />
           </button>
           {!online && <span aria-hidden className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{state}</span>}
           <NeedsCount n={section.needs} />
@@ -319,6 +334,8 @@ function GroupSection<T>({ group, first, startsOpen, dimension, kind, scope, sou
   const title = <>{name}{group.qualifier ? <span className="font-normal"> · {group.qualifier}</span> : computer && <span className="font-normal"> · {computer}</span>}</>;
   return (
     <div data-session-group={group.key} data-group-open={!folded}>
+      {/* where it starts, for Forward to's order (in the sidebar only); a folded group's rows are not read yet */}
+      <SidebarOrderMark title={[name, group.qualifier || computer].filter(Boolean).join(" · ")} />
       <Section first={first} folded={folded} onToggle={toggle}
         onMenu={showMenu ? (at) => openMenu(at) : undefined}
         title={lead || tip ? <span className="flex min-w-0 items-center gap-1.5">{lead}<span className="min-w-0 truncate" title={tip}>{title}</span></span> : title}
@@ -342,9 +359,15 @@ function GroupSection<T>({ group, first, startsOpen, dimension, kind, scope, sou
           <GroupRows group={group} dimension={dimension} scope={scope} source={source} renderRow={renderRow} onExcluded={setExcluded} heldRows={heldRows} hideIds={hideIds} onRows={onRows} priority={group.needs > 0 || holds ? 1 : 0} isOpen={holdsOpen ? isOpen : undefined} locating={Boolean(holdsOpen && locating)} onLocateMiss={holdsOpen ? onLocateMiss : undefined} />
         </>}
       </Section>
-      {showMenu && menu && <Menu anchor={menu.at.anchor ?? null} point={menu.at.point} header={actionName} headerAsWritten onClose={() => setMenu(undefined)}
-        items={[{ key: "close-space", label: t("close-space.menu"), icon: "x", danger: true,
-          onSelect: () => openCloseSpace(menu.target, menu.scope) }]} />}
+      {showMenu && menu && (
+        /* projected core/agents.directory-group-actions menu */
+        <Menu anchor={menu.at.anchor ?? null} point={menu.at.point} header={actionName} headerAsWritten onClose={() => setMenu(undefined)}
+          items={[
+            // projected core/agents.directory-group-actions close-space row
+            { key: "close-space", label: t("close-space.menu"), icon: "x", danger: true,
+              onSelect: () => openCloseSpace(menu.target, menu.scope) },
+          ]} />
+      )}
     </div>
   );
 }
@@ -441,7 +464,20 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
     if (!extras.length) return base;
     return [...base, ...extras].sort(rowOrder?.compare ?? compare);
   }, [unheldRows, hideIds, heldRows, excludeIdentities, identity, rowOrder, compare]);
-  const visibleRows = useHeldOrder(shownBase, identity, hold) as T[];
+  const timeSort = useSidebarTimeSort();
+  const rowTimeSort = source.byUpdate && source.activeAt ? timeSort : "off";
+  const stabilizeRows = rowTimeSort !== "off";
+  const stabilizedRows = useStabilizedTimeOrder(
+    shownBase,
+    identity,
+    (row) => source.activeAt?.(row) ?? 0,
+    {
+      mode: rowTimeSort,
+      frozen: hold,
+    },
+  );
+  const heldRowsOrder = useHeldOrder(shownBase, identity, hold && !stabilizeRows) as T[];
+  const visibleRows = (stabilizeRows ? stabilizedRows : heldRowsOrder) as T[];
   useEffect(() => {
     onExcluded?.(excluded);
     return () => onExcluded?.(0);
@@ -482,7 +518,7 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
       {nesting?.nested.has(row) ? <div data-nested-session className={SESSION_LIST_STYLE.nestedRow}>{renderRow(row, dimension, group)}</div> : renderRow(row, dimension, group)}
     </div>)}
     {page.loading && (!page.loaded || page.loadingMore) && !rows.length && <ListLoading />}
-    {page.error && <div className="px-2 py-1"><p role="alert" className="text-xs text-red">{page.error}</p><Button onClick={() => void list.retry().catch(() => {})}>{t("sidebar.retry")}</Button></div>}
+    {page.error && <div className="px-2 py-1"><p role="alert" className="text-xs text-red">{page.error}</p>{/* host-protected retry for failed section read */}<Button onClick={() => void list.retry().catch(() => {})}>{t("sidebar.retry")}</Button></div>}
     {page.loaded && !page.loading && !page.error && !visibleRows.length && <p className="px-2 py-1 text-xs text-ink-3">{t("sidebar.no_match")}</p>}
     {/* not hidden by a background refresh (only `loading`): on a busy fleet one is nearly always out, and the button
         vanished under the pointer (#9215). A click during one queues its page. */}

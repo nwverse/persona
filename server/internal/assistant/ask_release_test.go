@@ -92,7 +92,7 @@ func TestAWaitingQuestionLetsGoOfItsTurnForAMessageFromAnotherConversation(t *te
 	if card.ID != ix.ID || !card.Resumable || len(card.Questions) != 1 {
 		t.Fatalf("saved released card = %+v", card)
 	}
-	if q := card.Questions[0]; q.Question != "Merge the release PR now?" || q.Body != askLaterBody || q.BodyFormat != "markdown" {
+	if q := card.Questions[0]; q.Question != "Merge the release PR now?" || !strings.HasPrefix(q.Body, askLaterBody) || q.BodyFormat != "markdown" {
 		t.Fatalf("saved released question = %+v", q)
 	}
 	if got := e.told("c1x1x1"); len(got) != 0 {
@@ -272,7 +272,7 @@ func TestALetGoQuestionsCardOutlivesItsTurnOnTheQueue(t *testing.T) {
 		t.Fatalf("%d pushes, want the card's one", n)
 	}
 
-	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs{a.d, a.nudgeRig}}))
+	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs(a.d, a.nudgeRig)}))
 	p := &pending{ix: recs[0].Interaction, done: make(chan proto.Resolution, 1)} // as restoreInteractions takes it back
 	next.fleet.mu.Lock()
 	next.fleet.interactions = map[string]*pending{ix.ID: p}
@@ -336,9 +336,9 @@ func pushesUnderWay() func() int {
 // askLaterSpokeOrKept: a record of question id is kept among the questions asked without waiting (ask_later.go).
 func (s *Service) askLaterSpokeOrKept(id string) bool {
 	b := &s.askLaters
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, a := range b.list {
+	b.Lock()
+	defer b.Unlock()
+	for _, a := range b.List() {
 		if a.Interaction.ID == id {
 			return a.Interaction.Resumable
 		}

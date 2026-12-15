@@ -39,8 +39,10 @@ var errNoQueue = errors.New("owner words: no queue to keep the lines in")
 // line is also looked for there (sessions.senders) and kept only when that computer searched through and found none;
 // when it could not, the batch fails and the node sends it again. It answers how many it took, every line, so the node
 // lets them go; it fails, and the node sends the batch again, only when there is nowhere to keep them or the request
-// cannot be read. A line the queue refuses is left out and logged, as at arrival.
-func (w Words) NodeLines(ctx context.Context, machine, assistantMachine string, params json.RawMessage) (assistantwire.OwnerLinesResponse, error) {
+// cannot be read. A line the queue refuses is left out and logged, as at arrival. judged (nil: none) hears every line
+// judged once the batch is searched through, for the prompts held for their lines (PromptHold): the owner's, and those
+// of another sender; an unverified line is nobody's there, so its prompt is taken for the owner's when its hold ends.
+func (w Words) NodeLines(ctx context.Context, machine, assistantMachine string, params json.RawMessage, judged LineJudged) (assistantwire.OwnerLinesResponse, error) {
 	var req assistantwire.OwnerLinesRequest
 	if err := json.Unmarshal(params, &req); err != nil {
 		return assistantwire.OwnerLinesResponse{}, fmt.Errorf("%s: %w", assistantwire.MethodOwnerLines, err)
@@ -54,35 +56,50 @@ func (w Words) NodeLines(ctx context.Context, machine, assistantMachine string, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
 	defer cancel()
-	var typed []assistantwire.OwnerLine
+	var typed, others []assistantwire.OwnerLine
 	for _, l := range req.Lines {
-		if src, _, skip := source.ReportedLine(l); !skip && src == source.OwnerTyped && l.SessionID != "" && l.Item != "" && !l.At.IsZero() {
+		src, _, skip := source.ReportedLine(l)
+		switch {
+		case skip || l.SessionID == "" || l.At.IsZero():
+		case src == source.OwnerTyped && l.Item != "":
 			typed = append(typed, l)
+		case src != source.OwnerTyped && src != source.Unverified:
+			others = append(others, l)
 		}
 	}
 	sent, searched := w.sentFrom(ctx, machine, assistantMachine, typed)
 	if !searched { // the node keeps the batch and sends it again: nothing is lost, nothing is kept unproven
 		return assistantwire.OwnerLinesResponse{}, fmt.Errorf("%s: the assistant's computer could not be searched for senders", assistantwire.MethodOwnerLines)
 	}
+	tell := func(l assistantwire.OwnerLine, owner bool) {
+		if judged != nil {
+			judged(machine, l.SessionID.String(), l.At, owner, l.Text)
+		}
+	}
+	for _, l := range others {
+		tell(l, false)
+	}
 	for _, l := range typed {
+		tell(l, !sent[string(l.Item)])
 		if sent[string(l.Item)] {
 			continue // one of the assistant's conversations sent it (agent_send)
 		}
 		w.put(ctx, st, utteranceadapt.Record{At: l.At, Channel: string(modapi.OwnerUtteranceChannelTerminal),
 			Source: string(modapi.OwnerUtteranceSourceOwnerTyped), Machine: machine, Session: l.SessionID.String(),
-			Item: string(l.Item), TabTitle: l.Tab, Directory: l.Cwd, ConversationTitle: l.Title, Text: l.Text},
+			Item: string(l.Item), TabTitle: l.Tab, Directory: l.Cwd, ConversationTitle: l.Title, Text: l.Text, Reply: l.Reply},
 			modapi.OwnerUtteranceEvidence{Rule: modapi.OwnerUtteranceRuleNodeReport})
 	}
 	return assistantwire.OwnerLinesResponse{Taken: len(req.Lines)}, nil
 }
 
 // sentFrom asks the assistant's computer which of lines one of its sessions sent (by their items), and whether it
-// searched through; a line too short to tell by its words is no one's. Nothing to ask (no line, or the lines arrived on
-// the assistant's own computer, whose node looked already) is searched; a host or node that cannot be asked is not.
+// searched through; a line under six runes is asked about whole, counting only the calls that may have gone to its
+// session (proto.LineSenderQueryFor, #28730). Nothing to ask (no line, or the lines arrived on the assistant's own
+// computer, whose node looked already) is searched; a host or node that cannot be asked is not.
 func (w Words) sentFrom(ctx context.Context, machine, assistantMachine string, lines []assistantwire.OwnerLine) (map[string]bool, bool) {
 	var qs []proto.SenderQuery
 	for _, l := range lines {
-		if q, ok := proto.SenderQueryFor(string(l.Item), l.At, l.SessionID.String(), "", l.Text); ok {
+		if q, ok := proto.LineSenderQueryFor(string(l.Item), l.At, l.SessionID.String(), "", l.Text); ok {
 			qs = append(qs, q)
 		}
 	}
@@ -118,8 +135,7 @@ type nodeAnnouncer interface {
 // (assistantwire.ManagerFeatureOwnerLines), when the node announced it can send them (nodeproto.OwnerLines) and the
 // manager has a queue; none otherwise. nodes is the devices' layer.
 func (w Words) NodeConfigureCall(machine string, nodes any) (devicewire.NodeCall, bool) {
-	a, ok := nodes.(nodeAnnouncer)
-	if !ok || w.store() == nil || !a.NodeAnnounced(machine, nodeproto.OwnerLines) {
+	if w.store() == nil || !w.LinesReported(machine, nodes) {
 		return devicewire.NodeCall{}, false
 	}
 	raw, err := json.Marshal(map[string][]string{"manager_features": {assistantwire.ManagerFeatureOwnerLines}})
@@ -127,4 +143,11 @@ func (w Words) NodeConfigureCall(machine string, nodes any) (devicewire.NodeCall
 		return devicewire.NodeCall{}, false
 	}
 	return devicewire.NodeCall{MachineID: machine, Method: "node.configure", Params: raw}, true
+}
+
+// LinesReported says whether machine's node announced it reports its Agents' lines (NodeConfigureCall asks for them
+// when the manager has a queue). nodes is the devices' layer.
+func (w Words) LinesReported(machine string, nodes any) bool {
+	a, ok := nodes.(nodeAnnouncer)
+	return ok && a.NodeAnnounced(machine, nodeproto.OwnerLines)
 }

@@ -17,10 +17,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/mcptoolgolden"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/toolschema"
@@ -643,16 +645,21 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 
 func TestWebPublishToolSchemaPortableForGemini(t *testing.T) {
 	h := newTestHub(t)
+	fakeExtOf(h).installations = integration.Manager(t)
 	h.cfg.Artifacts = &ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	connectAssistantWithModulesOff(t, h, assistant.ReadModuleSwitch(t.Context(), nil, t.Logf))
 	var found *proto.Tool
+	var reviews []proto.Tool
 	for _, tl := range h.mcpTools(true) {
+		if tl.Name == "review_shares_list" || tl.Name == "review_comments_get" {
+			reviews = append(reviews, tl)
+		}
 		if tl.Name == assistantwire.ArtifactToolName {
 			cp := tl
 			found = &cp
-			break
 		}
 	}
+	mcptoolgolden.CheckList(t, mcptoolgolden.Dir, "publishing-reviews", reviews)
 	if found == nil {
 		t.Fatal("web_publish tool not offered when artifacts.public_origin is configured")
 	}

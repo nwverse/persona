@@ -28,6 +28,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -38,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
+	"github.com/nwverse/persona/server/internal/spendcap"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -69,6 +71,9 @@ type Options struct {
 	Edition nodeproto.Edition
 	// ProjectState lets the owning manager retain transport identities independently of computers.
 	ProjectState func(devicewire.States) devicewire.States
+	// UsageOwners snapshots direction membership once per background write batch.
+	// Managers without the assistant never ask a node for session identities.
+	UsageOwners func(context.Context) (UsageOwnerLookup, error)
 	// PackageHub supplies the bound address, TLS transport and manager credential for confirmed development packages.
 	PackageHub func() *bus.Client
 	Hub        Host
@@ -99,6 +104,8 @@ type Options struct {
 	// DialNode replaces every way to a machine's node with a connection to an in-process one (tests; nil for a
 	// machine: its own ways).
 	DialNode func(machine string) func(context.Context) (net.Conn, error)
+	// LocalNodeExecutable runs a local machine's node when the host binary has no node command.
+	LocalNodeExecutable string
 	// Event takes a node's event (and a session list the manager passes on again) before the hub would: what is the
 	// manager's of it (the interactions, the sessions' states, the pushes: docs/server/machines.md "Who handles computer events"); false:
 	// the hub does not get it. nil: every event goes to the hub.
@@ -156,6 +163,9 @@ type Options struct {
 	// SyncAssistantHistory performs an on-demand catch-up sync of one physical
 	// assistant conversation segment into the Manager ledger before sharing reads.
 	SyncAssistantHistory func(ctx context.Context, machine, session string)
+	// SpendCap overrides the global spending cap limiter used for Agent run
+	// admission and node usage accounting (nil uses spendcap.Default()).
+	SpendCap *spendcap.Limiter
 }
 
 // Devices is every computer the manager carries.
@@ -192,9 +202,11 @@ type Devices struct {
 	byID      map[string]*Machine
 	warm      *savedWarm // taken at start, for the machines when they come
 
-	fleet   fleet
-	tailcat tailcatDialer
-	engines engineChoices
+	fleet fleet
+	// fleetUpdates: the automatic node updates waiting for their turn, one machine at a time (fleet_updates.go).
+	fleetUpdates fleetUpdates
+	tailcat      tailcatDialer
+	engines      engineChoices
 	// clipboard: the machines the user turned clipboard sharing on for (clipboard.go).
 	clipboard clipboardSwitches
 	// fileTransfer: the machines the user turned file transfer on for (transfer_settings.go).
@@ -757,6 +769,10 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	if reservedOwnerControl(p.Method) {
 		return nil, errReservedOwnerControl
 	}
+	switch p.Method {
+	case assistantwire.AgyProfilesAddRPC, assistantwire.AgyProfilesPatchRPC, assistantwire.AgyProfilesDeleteRPC:
+		return nil, errReservedOwnerControl
+	}
 	if p.Method == proto.MethodSessionSendUnseen {
 		return nil, &rpc.Error{Code: "forbidden", Message: "session.send_unseen is reserved for held-message delivery"}
 	}
@@ -830,6 +846,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	}
 	if refusesHandoff(p.Method, params) { // and on what actually goes (prepareShareCall re-marshals it)
 		return nil, errHandoffRefused
+	}
+	if capErr := d.admitAgentRun(ctx, m.cfg.ID, p.Method, trustedHumanInput(p)); capErr != nil {
+		return nil, capErr
 	}
 	var snapshot *sessionSnapshot
 	if p.Method == "sessions.list" {
@@ -1041,11 +1060,10 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 	m.mu.Lock()
 	s := Summary{ID: m.cfg.ID, Name: m.name(), Kind: m.cfg.Kind, SSHHost: m.cfg.SSHHost, Home: m.info.Home,
 		HomeReal: m.info.HomeReal, DataDir: m.info.DataDir, Executable: m.info.Executable,
-		Online:                m.online || m.warmLocked(time.Now()),
-		RepoAdapters:          m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
-		WebBundleReviewModels: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.WebBundleReviewModels),
-		TodoCreationID:        m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID),
-		GoalSync:              m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.GoalSync)}
+		Online:         m.online || m.warmLocked(time.Now()),
+		RepoAdapters:   m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
+		TodoCreationID: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID),
+		GoalSync:       m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.GoalSync)}
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
 	return s
@@ -1149,12 +1167,11 @@ type Summary struct {
 	// Executable is the file its node runs from (proto.NodeInfo.Executable), as the node.info its connection began with
 	// said: the same for as long as that connection lasts. "" from a node that does not say. The assistant names it to
 	// the Agents there without asking the node again (assistant/task_handoff.go, nodeExecutable).
-	Executable            string
-	Online, Reachable     bool
-	RepoAdapters          bool // the online node advertised a local repository adapter
-	WebBundleReviewModels bool
-	TodoCreationID        bool
-	GoalSync              bool
+	Executable        string
+	Online, Reachable bool
+	RepoAdapters      bool // the online node advertised a local repository adapter
+	TodoCreationID    bool
+	GoalSync          bool
 }
 
 // Shown is how a machine's sessions are shown now, for a reader that takes them as the computer's word (the assistant's
@@ -1298,6 +1315,9 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 			return nil, prepareErr
 		}
 		shareNC = &nc
+	}
+	if capErr := d.admitAgentRun(ctx, m.cfg.ID, method, devicewire.IsOwnerAnswer(ctx)); capErr != nil {
+		return nil, capErr
 	}
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)

@@ -556,6 +556,11 @@ export interface ContextRef {
 // i18n-ignore: a marker inside <persona-context>, the app (QuoteViews.swift) matches it
 export const WHOLE = "（整篇）";
 
+/** Localized display label for a context reference's text, translating the cross-client WHOLE wire marker. */
+export function contextTextLabel(text: string): string {
+  return text === WHOLE ? t("lib-links.whole_document") : text;
+}
+
 // writing the tags: lib/context-xml.ts (no store, no router: New agent and the tests take it alone)
 export { contextXML, withContexts } from "./context-xml";
 
@@ -598,6 +603,15 @@ export function removeContext(key: string, id: string) {
   const next = getContexts(key).filter((c) => c.id !== id);
   if (next.length) pending.set(key, next);
   else pending.delete(key);
+  emitContexts();
+}
+
+export function moveContexts(from: string, to: string) {
+  if (from === to || conversationKeyDeleted(to)) return;
+  const source = getContexts(from);
+  if (!source.length) return;
+  pending.delete(from);
+  for (const ref of source) addContext(to, ref);
   emitContexts();
 }
 

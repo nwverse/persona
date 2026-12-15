@@ -348,10 +348,29 @@ func (n *Node) ultracodeHook(req sockRequest, in hookInput) {
 // row reads its transcript: an offline one shows what was last seen of its process, and no version of the past. pass
 // is the list's (codexListPass; nil: each lookup made again).
 func (n *Node) ultracodeRow(s *proto.Session, pass *codexListPass) {
-	if s.Agent != "claude" || n.isAssistantSessionIn(s.SessionID, pass) {
+	if s.Agent != "claude" {
 		return
 	}
 	running := s.PaneID != "" && s.Status != proto.StatusOffline
+	if !running && s.Ultracode == nil && s.UltracodeNote == "" && !s.UltracodePending && s.UltracodeLostAt == nil {
+		// An offline row with no in-memory or stored ultracode state leaves all fields zero and triggers no work.
+		// Check this before isAssistantSessionIn so offline Claude sessions do not stat transcript paths every list pass.
+		n.mu.Lock()
+		u := n.modes[s.SessionID].Ultracode
+		hasMem := u != nil && (u.ultracodeRecord != (ultracodeRecord{}) || u.note != "" || u.pending != nil || u.dirty)
+		n.mu.Unlock()
+		if !hasMem {
+			if n.state == nil || n.state.isLoading() {
+				return
+			}
+			if _, stored := n.state.ultracode(s.SessionID); !stored {
+				return
+			}
+		}
+	}
+	if n.isAssistantSessionIn(s.SessionID, pass) {
+		return
+	}
 	var m quickMeta
 	if running {
 		m = n.ultracodeMetaIn(s.SessionID, pass)
@@ -421,29 +440,6 @@ func (n *Node) retryUltracode(id, pane string) {
 	_ = n.applyPendingUltracode(ctx, id, pane)
 }
 
-func writeUltracodeKey(w *keyWriter, s *proto.Session) {
-	if s.Ultracode == nil && s.UltracodeNote == "" && !s.UltracodePending && s.UltracodeLostAt == nil {
-		return
-	}
-	w.b.WriteString("ultracode:")
-	switch {
-	case s.Ultracode == nil:
-		w.str("unknown", '/')
-	case *s.Ultracode:
-		w.str("on", '/')
-	default:
-		w.str("off", '/')
-	}
-	w.quote(s.UltracodeNote, '/')
-	if s.UltracodePending {
-		w.b.WriteByte('p')
-	}
-	if s.UltracodeLostAt != nil {
-		w.int(s.UltracodeLostAt.UnixNano(), '/')
-	}
-	w.b.WriteByte('\n')
-}
-
 // setUltracode queues a busy agent's request; a resting agent takes it now. A request that has to wait (a turn at
 // work, a draft or a dialog in the way) is accepted and shows as ultracode_pending, with the reason in its note.
 func (n *Node) setUltracode(ctx context.Context, id string, on *bool, dismiss bool) error {
@@ -457,7 +453,7 @@ func (n *Node) setUltracode(ctx context.Context, id string, on *bool, dismiss bo
 	// (ultracodeLocked), and a dismissal or a verdict answered as done would be undone by the record it was meant to
 	// change. Not in line for the input yet, so the messages behind do not wait for the load.
 	if err := n.awaitStateLoaded(ctx); err != nil {
-		return fmt.Errorf("这台电脑上的 node 刚启动，会话状态还没载入，稍后再试: %w", err)
+		return fmt.Errorf("这台电脑上的 Persona 刚启动，会话状态还没载入，稍后再试: %w", err)
 	}
 	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
 		return ultracodeUnsupported("guest conversations do not support ultracode")

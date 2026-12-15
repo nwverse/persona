@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { t } from "../i18n";
 import { api, enc, errorText, fileDownloadURL, isAbort } from "../lib/api";
-import { dirName, fileName, resolveRef } from "../lib/files";
+import { dirName, fileName } from "../lib/files";
 import { navigate, type Route } from "../lib/router";
 import { safeApiPath } from "../lib/safe-media-url";
 import { downloadHubFile, signURL } from "../lib/url-sign";
@@ -37,7 +37,8 @@ type Phase =
 
 function validatedTarget(route: FileOpenRoute): { apiURL: string; name: string; inlineNavigate: boolean; machine?: { mid: string; path: string } } | null {
   if (route.mid && route.path) {
-    const resolved = resolveRef(route.cwd ?? "", route.path) || route.path;
+    // The handoff already carries a decoded filename, not a Markdown reference.
+    const resolved = route.path;
     const name = route.fileName || fileName(resolved) || resolved;
     const apiURL = fileDownloadURL(route.mid, resolved, route.cwd, route.inline && !route.download ? { inline: true } : undefined);
     const inlineNavigate = Boolean(route.inline && !route.download && INLINE_PREVIEW_EXT.test(resolved));
@@ -160,10 +161,12 @@ export function FileOpenPage({ route }: { route: FileOpenRoute }) {
             <p className="text-meta text-ink-2">{t("file-open.download_started")}</p>
             <p className="text-submeta text-ink-3">{t("file-open.download_hint")}</p>
             <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+              {/* primary retry-download handoff action on standalone /file page */}
               <Button tone="primary" icon="download" busy={downloading} onClick={() => void redownload()}>
                 {t("file-open.download_again")}
               </Button>
               {resolved?.machine && (
+                // standalone /file handoff return-to-app navigation
                 <Button tone="secondary" icon="folder" onClick={openInApp}>
                   {t("file-open.open_in_app")}
                 </Button>
@@ -175,6 +178,7 @@ export function FileOpenPage({ route }: { route: FileOpenRoute }) {
           <div className="flex flex-col items-center gap-3">
             <Icon name="info" size={20} className="text-ink-3" />
             <p className="text-meta text-ink-2">{t("file-open.invalid_link")}</p>
+            {/* invalid-link recovery navigation */}
             <Button tone="secondary" onClick={() => navigate({ name: "home" }, true)}>
               {t("file-open.back_home")}
             </Button>
@@ -185,9 +189,11 @@ export function FileOpenPage({ route }: { route: FileOpenRoute }) {
             <Icon name="info" size={20} className="text-red" />
             <p className="text-meta text-red" role="alert">{t("file-open.open_failed", { error: phase.message })}</p>
             <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+              {/* error recovery retry on standalone /file page */}
               <Button tone="primary" onClick={() => setAttempt((n) => n + 1)}>
                 {t("file-open.retry")}
               </Button>
+              {/* error recovery navigation back home */}
               <Button tone="secondary" onClick={() => navigate({ name: "home" }, true)}>
                 {t("file-open.back_home")}
               </Button>

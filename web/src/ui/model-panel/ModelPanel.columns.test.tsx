@@ -9,6 +9,7 @@ import type { LauncherModels } from "../../lib/launcher-models";
 import type { PanelModel, PanelProvider, PanelState } from "../../lib/model-panel";
 import type { Session } from "../../lib/types";
 import { t } from "../../i18n";
+import { modelQuotaReason } from "../../lib/quota";
 import { LauncherRow } from "./LauncherRow";
 
 vi.hoisted(() => {
@@ -509,7 +510,7 @@ describe("four independent dimensions (engine, channel, model, effort)", () => {
   });
 });
 
-describe("the columns after a switch (live defects)", () => {
+describe("the columns after a switch", () => {
   it("keeps the effort column filled with the new engine's default model when the one that runs isn't there", async () => {
     await open();
     expect(levels().length).toBeGreaterThan(0);
@@ -656,17 +657,52 @@ it("keeps AGY available when only one model is quota exhausted", async () => {
   expect(onPick).toHaveBeenCalled();
 });
 
-it("does not disable healthy effort variants when one AGY tier is exhausted", async () => {
+it("keeps an elapsed quota estimate disabled in its family until the catalog confirms recovery", async () => {
   const onPick = vi.fn(async () => true);
-  const provider: PanelProvider = { ...agy, models: agy.models!.map((m) => m.defaultEffort === "high" ? { ...m, unavailable: "Quota exhausted" } : m) };
-  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={{ ...state, current: { provider: "agy", model: "gemini-4-neon-low" } }} scope="assistant" onPick={onPick} />));
+  const current = { provider: "agy", model: "gemini-4-neon-medium" };
+  const render = (limits: Record<string, string | null>) => {
+    const list: LauncherModels = { agent: "agy", models: [], unavailable_models: limits };
+    const provider = { ...agy, models: agy.models!.map((m) => ({ ...m, unavailable: modelQuotaReason(list, m.id) })) };
+    act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={{ ...state, current }} scope="assistant" onPick={onPick} />));
+  };
+  render({ "gemini-4-neon-high": new Date(Date.now() - 3600_000).toISOString() });
   await flush();
-  const exhausted = rows().find((r) => r.dataset.panelRow === "model:agy\ngemini-4-neon-high")!;
-  expect(exhausted.getAttribute("aria-disabled")).toBe("true");
-  expect(levels().map((b) => b.dataset.panelLevel)).toEqual(["low", "medium", "xhigh"]);
-  act(() => levels().find((b) => b.dataset.panelLevel === "xhigh")!.click());
+  expect(rows().map((r) => r.dataset.panelRow)).toEqual(["model:agy\ngemini-4-neon"]);
+  expect(levels().map((b) => b.dataset.panelLevel)).toEqual(LEVELS);
+  expect(levels().map((b) => b.disabled)).toEqual([false, false, true, false]);
+  const high = levels()[2];
+  expect(high.querySelector("[data-panel-axis-reason]")?.textContent).toBe(t("ui-modelpanel.quota_reset_pending"));
+  act(() => high.click());
+  expect(onPick).not.toHaveBeenCalled();
+  act(() => levels()[3].click());
   await flush();
   expect(onPick).toHaveBeenCalledWith({ provider: "agy", model: "gemini-4-neon-xhigh" });
+
+  render({});
+  await flush();
+  expect(levels()[2].disabled).toBe(false);
+  expect(levels()[2].textContent).toBe("High");
+  act(() => levels()[2].click());
+  await flush();
+  expect(onPick).toHaveBeenCalledWith({ provider: "agy", model: "gemini-4-neon-high" });
+});
+
+it("does not show another launcher's pending quota check under a failed catalog", async () => {
+  const other = { ...agy, id: "other", name: "Other", models: null, error: "Gemini HTTP 404" };
+  let finish!: () => void;
+  const onCheckQuota = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[agy, other]} state={state} scope="assistant" onPick={async () => true} onCheckQuota={onCheckQuota} />));
+  await flush();
+  const check = () => document.body.querySelector<HTMLButtonElement>("[data-quota-recheck] button")!;
+  act(() => check().click());
+  expect(check().textContent).toContain(t("ui-modelpanel.quota_checking"));
+  act(() => side("other").click());
+  await flush();
+  expect(document.body.querySelector("[data-panel-side-note]")?.textContent).toContain(other.error);
+  expect(check().disabled).toBe(false);
+  expect(check().textContent).toContain(t("ui-modelpanel.quota_check_now"));
+  await act(async () => finish());
+  expect(document.body.textContent).not.toContain(t("ui-modelpanel.quota_check_done"));
 });
 
 it("offers an immediate quota check beside the AGY launcher while a model is exhausted", async () => {
@@ -701,4 +737,136 @@ it("does not mark an AGY launcher unavailable from an estimated reset alone", as
   await flush();
   expect(side("agy").getAttribute("aria-description")).toBeNull();
   expect(side("agy").getAttribute("aria-disabled")).not.toBe("true");
+});
+
+it("keeps the current launcher visible and hides an unavailable launcher on only the chosen computer", async () => {
+  const mount = async (machineId: string) => {
+    act(() => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={[agy, claude, codex]} state={state}
+      scope="assistant" machineId={machineId} onPick={vi.fn()} />));
+    await flush();
+  };
+  await mount("first");
+  expect(document.querySelector('[data-panel-hide-launcher="agy"]')).toBeNull();
+  act(() => document.querySelector<HTMLButtonElement>('[data-panel-hide-launcher="claude"]')!.click());
+  expect(side("claude")).toBeNull();
+  expect(document.querySelector("[data-panel-hidden-launchers]")).not.toBeNull();
+  await mount("second");
+  expect(side("claude")).not.toBeNull();
+  await mount("first");
+  expect(side("claude")).toBeNull();
+  act(() => document.querySelector<HTMLButtonElement>("[data-panel-hidden-launchers]")!.click());
+  await flush();
+  act(() => document.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click());
+  expect(side("claude")).not.toBeNull();
+  expect(document.querySelector("[data-panel-hidden-launchers]")).toBeNull();
+});
+
+describe("direct API provider visual distinction", () => {
+  const opencodeRuntime: PanelProvider = {
+    id: "opencode-rt",
+    name: "OpenCode",
+    engine: "opencode",
+    models: [{ id: "opencode/model-a", name: "Model A", efforts: [] }],
+  };
+  const opencodeDirect: PanelProvider = {
+    id: "opencode-api",
+    name: "opencode",
+    engine: "api",
+    direct: true,
+    models: null,
+    unavailable: "Chat Completions direct API cannot run main chat",
+  };
+  const claudeRelay: PanelProvider = {
+    id: "claude-relay",
+    name: "Team Claude",
+    engine: "claude",
+    models: [{ id: "sonnet", name: "Sonnet", efforts: [] }],
+  };
+
+  it("separates direct API providers from Claude Code in LauncherColumn with generic API mark and API badge, and preserves both in HiddenLaunchersButton", async () => {
+    act(() => root.render(
+      <ModelPanel
+        anchor={anchor}
+        onClose={vi.fn()}
+        providers={[claude, claudeRelay, opencodeRuntime, opencodeDirect]}
+        state={{ current: { provider: "claude", model: "opus" }, recommended: ["claude"] }}
+        scope="assistant"
+        machineId="machine-direct"
+        onPick={vi.fn()}
+      />,
+    ));
+    await flush();
+
+    // Direct API gets its own launcher group ("api"), never merged into Claude Code ("claude") or OpenCode ("opencode").
+    expect([...document.body.querySelectorAll<HTMLElement>("[data-panel-launcher-group]")].map((g) => g.dataset.panelLauncherGroup)).toEqual(["claude", "opencode", "api"]);
+    expect(document.body.querySelector('[data-panel-launcher-group="claude"] [data-panel-side="opencode-api"]')).toBeNull();
+    expect(document.body.querySelector('[data-panel-launcher-group="api"] [data-panel-side="opencode-api"]')).not.toBeNull();
+
+    // Direct API shows generic API icon + API badge; same-named OpenCode runtime keeps its own brand mark and no API badge.
+    const directBtn = side("opencode-api");
+    expect(directBtn.querySelector('[data-agent-mark="api"]')).not.toBeNull();
+    expect(directBtn.querySelector('[data-agent-mark="claude"]')).toBeNull();
+    expect(directBtn.querySelector("[data-direct-api-badge]")?.textContent).toBe(t("ui-modelpanel.direct_api_badge"));
+
+    const runtimeBtn = side("opencode-rt");
+    expect(runtimeBtn.querySelector('[data-agent-mark="opencode"]')).not.toBeNull();
+    expect(runtimeBtn.querySelector("[data-direct-api-badge]")).toBeNull();
+
+    // Hide both direct API and OpenCode runtime, then verify the hidden-launchers restore menu distinguishes them.
+    act(() => document.querySelector<HTMLButtonElement>('[data-panel-hide-launcher="opencode-api"]')!.click());
+    act(() => document.querySelector<HTMLButtonElement>('[data-panel-hide-launcher="opencode-rt"]')!.click());
+    await flush();
+    act(() => document.querySelector<HTMLButtonElement>("[data-panel-hidden-launchers]")!.click());
+    await flush();
+
+    const menuItems = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    const directItem = menuItems.find((el) => el.querySelector('[data-agent-mark="api"]'));
+    const runtimeItem = menuItems.find((el) => el.querySelector('[data-agent-mark="opencode"]'));
+    expect(directItem).toBeDefined();
+    expect(directItem?.textContent).toContain("opencode");
+    expect(directItem?.textContent).toContain(t("ui-modelpanel.direct_api_badge"));
+    expect(runtimeItem).toBeDefined();
+    expect(runtimeItem?.textContent).toContain("OpenCode");
+    expect(runtimeItem?.textContent).not.toContain(t("ui-modelpanel.direct_api_badge"));
+  });
+
+  it("renders generic API icon, API badge, and Direct API summary in narrow LauncherRow without saying Claude Code", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const localRoot = createRoot(host);
+    try {
+      act(() => localRoot.render(
+        <div>
+          <LauncherRow
+            provider={opencodeDirect}
+            state={{ current: { provider: "claude", model: "opus" }, recommended: [] }}
+            expanded={false}
+            frozen={false}
+            onToggle={vi.fn()}
+          />
+          <LauncherRow
+            provider={opencodeRuntime}
+            state={{ current: { provider: "claude", model: "opus" }, recommended: [] }}
+            expanded={false}
+            frozen={false}
+            onToggle={vi.fn()}
+          />
+        </div>,
+      ));
+      const directRow = host.querySelector<HTMLButtonElement>('[data-panel-launcher="opencode-api"]')!;
+      expect(directRow.querySelector('[data-agent-mark="api"]')).not.toBeNull();
+      expect(directRow.querySelector('[data-agent-mark="claude"]')).toBeNull();
+      expect(directRow.querySelector("[data-direct-api-badge]")?.textContent).toBe(t("ui-modelpanel.direct_api_badge"));
+      expect(directRow.textContent).toContain(t("ui-modelpanel.direct_api"));
+      expect(directRow.textContent).not.toContain("Claude Code");
+
+      const runtimeRow = host.querySelector<HTMLButtonElement>('[data-panel-launcher="opencode-rt"]')!;
+      expect(runtimeRow.querySelector('[data-agent-mark="opencode"]')).not.toBeNull();
+      expect(runtimeRow.querySelector("[data-direct-api-badge]")).toBeNull();
+      expect(runtimeRow.textContent).toContain("OpenCode");
+    } finally {
+      act(() => localRoot.unmount());
+      host.remove();
+    }
+  });
 });

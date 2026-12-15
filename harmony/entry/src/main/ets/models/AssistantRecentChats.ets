@@ -2,6 +2,8 @@ import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import { phoneWhenText } from '../core/PhoneDate';
 import { sortByConversationOrder } from '../core/ConversationOrder';
+import { effectiveConversationPins } from '../core/ConversationPins';
+import type { ConversationPin } from '../core/ConversationPins';
 
 export interface CoreRecentSetupRecord {
   machine: string;
@@ -294,6 +296,7 @@ export class ScheduledChatOrigins {
 export class SidebarChats {
   recent: ResourceRow[] = [];
   directions: ResourceRow[] = [];
+  pinned: ResourceRow[] = [];
 }
 
 function sidebarOrigin(row: ResourceRow, data: Record<string,Object>, history: ScheduledChatOrigins): string {
@@ -317,7 +320,7 @@ const stateKeys: Record<string,string> = {
 const allChatSources: string[] = ['inbox', 'task', 'lark_agent', 'spawned', 'extension', 'other'];
 
 export function assistantChatSource(row: ResourceRow, history: ScheduledChatOrigins): string {
-  const source = sidebarOrigin(row, row.data(), history);
+  const source = sidebarOrigin(row, row.readData(), history);
   return !source || allChatSources.includes(source) ? source : 'other';
 }
 
@@ -350,19 +353,25 @@ export function assistantChatTitleParts(title: string): string[] {
   return topic ? [parts[0] + ' | ' + parts[1] + ' | ', topic] : ['', title];
 }
 
-function updatedAt(row: ResourceRow): number {
-  const value = Wire.text(row.data(), 'updated_at'), stamp = Date.parse(value);
-  const fraction = value.match(/:\d{2}\.\d{3}(\d+)/);
+type ChatOrderPurpose = 'display' | 'arrange';
+
+function updatedAt(row: ResourceRow, purpose: ChatOrderPurpose): number {
+  const data = row.readData();
+  const value = Wire.text(data, 'updated_at', purpose === 'arrange' ? Wire.text(data, 'created_at') : '');
+  const stamp = Date.parse(value), fraction = value.match(/:\d{2}\.\d{3}(\d+)/);
   return Number.isFinite(stamp) ? stamp + (fraction ? Number('0.' + fraction[1]) : 0) : Number.NEGATIVE_INFINITY;
 }
 
-function newestChats(rows: ResourceRow[]): ResourceRow[] {
+function newestChats(rows: ResourceRow[], purpose: ChatOrderPurpose = 'display'): ResourceRow[] {
   const activity = new Map<ResourceRow,number>();
-  for (const row of rows) activity.set(row,updatedAt(row));
+  for (const row of rows) activity.set(row,updatedAt(row, purpose));
   return rows.sort((a: ResourceRow,b: ResourceRow) => {
-    const order = activity.get(b)! - activity.get(a)!;
+    const first = activity.get(a)!, second = activity.get(b)!;
+    if (first !== second) return second - first;
+    // With no activity timestamp, the full write order preserves the incoming roster order.
+    if (purpose === 'arrange' && !Number.isFinite(first)) return 0;
     const left = a.session || a.id, right = b.session || b.id;
-    return order || (left < right ? -1 : left > right ? 1 : 0);
+    return left < right ? -1 : left > right ? 1 : 0;
   });
 }
 
@@ -372,15 +381,20 @@ export class AllChatGroup {
   constructor(id: string, rows: ResourceRow[]) { this.id = id; this.rows = rows; }
 }
 
+export function orderedOpenConversationRows(conversations: ResourceRow[], main: string, mainMachine: string,
+  group: string, manager: string, order: readonly string[], purpose: ChatOrderPurpose = 'display'): ResourceRow[] {
+  const open = conversations.filter((row: ResourceRow) => {
+    const id = row.session || row.id;
+    const data = row.readData();
+    return id.length > 0 && (!row.group || row.group === group) && (!row.manager || row.manager === manager) &&
+      !(id === main && (!mainMachine || row.machine === mainMachine)) && !Wire.bool(data, 'archived') && !isAsideOrigin(data);
+  });
+  return sortByConversationOrder(newestChats(open, purpose), order, (row: ResourceRow): string => row.session || row.id);
+}
+
 export function allAssistantChatGroups(conversations: ResourceRow[], main: string, mainMachine: string, group: string,
   manager: string, supportsOrigin: boolean, history: ScheduledChatOrigins, order: readonly string[] = []): AllChatGroup[] {
-  const all = sortByConversationOrder(newestChats(conversations.filter((row: ResourceRow) => {
-    const id = row.session || row.id;
-    const data = row.data();
-    return id.length > 0 && (!row.group || row.group === group) && (!row.manager || row.manager === manager) &&
-      !(id === main && (!mainMachine || row.machine === mainMachine)) && !Wire.bool(data, 'archived') &&
-      !isAsideOrigin(data);
-  })), order, (row: ResourceRow): string => row.session || row.id);
+  const all = orderedOpenConversationRows(conversations, main, mainMachine, group, manager, order);
   const supported = supportsOrigin || all.some((row: ResourceRow) => typeof row.data()['origin'] === 'string');
   const mine: ResourceRow[] = [], bySource = new Map<string,ResourceRow[]>();
   for (const row of all) {
@@ -416,11 +430,15 @@ export function sidebarConversationLabel(row: ResourceRow, history: ScheduledCha
 
 export function assistantSidebarChats(conversations: ResourceRow[], main: string, mainMachine: string,
   options: Record<string,Object>, history: ScheduledChatOrigins, group: string, manager: string,
-  order: readonly string[] = []): SidebarChats {
+  order: readonly string[] = [], runningIds?: ReadonlySet<string>): SidebarChats {
   const result = new SidebarChats();
   const leaders = Wire.strings(options,'leaders'), background = Wire.text(options,'background_supervisor');
+  const pinEntries = effectiveConversationPins(options);
+  const pinnedById = new Map<string, ConversationPin>();
+  for (const pin of pinEntries) pinnedById.set(pin.conversation_id, pin);
   const showScheduled = Wire.bool(options,'recent_task_chats');
   const leadRows = new Map<string,ResourceRow>();
+  const pinnedRows = new Map<string,ResourceRow>();
   for (const row of conversations) {
     const id = row.session || row.id;
     if (!id || row.group && row.group !== group || row.manager && row.manager !== manager ||
@@ -431,6 +449,14 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
       if (!leadRows.has(id)) leadRows.set(id,row);
       continue;
     }
+    const pin = pinnedById.get(id);
+    if (pin && id !== main && id !== background) {
+      const existing = pinnedRows.get(id);
+      if (!existing || (pin.machine_id && row.machine === pin.machine_id && existing.machine !== pin.machine_id)) {
+        pinnedRows.set(id, row);
+      }
+      continue;
+    }
     if (!showScheduled && (id === background || sidebarOrigin(row,data,history) === 'task')) continue;
     result.recent.push(row);
   }
@@ -438,7 +464,15 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
     const row = leadRows.get(id);
     if (row) { result.directions.push(row); leadRows.delete(id); }
   }
-  result.recent = sortByConversationOrder(newestChats(result.recent), order, (row: ResourceRow): string => row.session || row.id).slice(0, 5);
+  for (const pin of pinEntries) {
+    const row = pinnedRows.get(pin.conversation_id);
+    if (row) { result.pinned.push(row); pinnedRows.delete(pin.conversation_id); }
+  }
+  const ordered = sortByConversationOrder(newestChats(result.recent), order, (row: ResourceRow): string => row.session || row.id);
+  result.recent = runningIds ? ordered.filter((row: ResourceRow, index: number) => {
+    const state = assistantChatState(row);
+    return index < 5 || runningIds.has(row.session || row.id) || state === 'working' || state === 'running';
+  }) : ordered.slice(0, 5);
   return result;
 }
 

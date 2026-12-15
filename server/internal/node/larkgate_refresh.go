@@ -14,10 +14,14 @@ func init() {
 	nodeRPC(assistantwire.MethodAssistantLarkInvalidate, (*Node).invalidateAssistantLark)
 }
 
-func (n *Node) invalidateAssistantLark(context.Context, buswire.None) (buswire.None, error) {
+func (n *Node) invalidateAssistantLark(ctx context.Context, _ buswire.None) (buswire.None, error) {
+	_, _ = n.invalidateToolVisibility(ctx, struct{}{})
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	n.invalidateAssistantLarkLocked()
+	n.mu.Unlock()
+	if n.runtimeWriteProfilesConnected() {
+		go n.assistantLark(context.WithoutCancel(ctx))
+	}
 	return buswire.None{}, nil
 }
 
@@ -28,7 +32,7 @@ func (n *Node) invalidateAssistantLarkLocked() {
 	n.larkCfgGen++
 	n.larkCfgAt = time.Time{}
 	n.larkCfgTryAt = time.Time{}
-	n.larkCfgInvalid = true
+	n.larkCfgInvalid = n.larkCfgFetched || !n.writeSeed.active // only a boundary read from the record, never fetched: nothing to invalidate
 	n.larkCfg = denyAssistantLark(n.larkCfg)
 }
 

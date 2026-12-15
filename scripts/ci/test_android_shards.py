@@ -4,8 +4,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -139,7 +143,7 @@ class ShardTests(unittest.TestCase):
         self.assertIn("name: android-source-result-${{ steps.source.outputs.commit }}-${{ github.run_id }}-${{ github.run_attempt }}", aggregate)
         self.assertIn("if-no-files-found: error", aggregate)
 
-    def test_gradle_dependencies_have_one_successful_main_writer(self):
+    def test_gradle_dependencies_have_one_bounded_main_writer(self):
         # The portable Android lane runs these checks with the Python standard library.
         workflow = (ROOT / ".github/workflows/android-test.yml").read_text()
         lane = workflow.split("\n  result:\n", 1)[0]
@@ -162,12 +166,20 @@ class ShardTests(unittest.TestCase):
         self.assertNotIn("matrix.", key)
         self.assertNotIn("github.sha", key)
         self.assertIn("\n          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}\n", save)
+        budget = steps[-2]
+        self.assertIn("\n        id: gradle-cache-budget\n", budget)
         self.assertIn(
             "\n        if: >-\n"
-            "          success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&\n"
+            "          ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&\n"
             "          steps.source.outputs.commit == github.sha && matrix.lane == 'lint-build-test-0' &&\n"
-            "          steps.gradle-deps.outputs.cache-hit != 'true'\n"
-            "        uses: ",
+            "          steps.gradle-deps.outputs.cache-hit != 'true' &&\n"
+            "          (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}\n"
+            "        shell: bash\n",
+            budget,
+        )
+        self.assertIn("bytes <= 1536 * 1024 * 1024", budget)
+        self.assertIn(
+            "\n        if: ${{ !cancelled() && steps.gradle-cache-budget.outputs.save == 'true' }}\n",
             save,
         )
 
@@ -248,7 +260,7 @@ class ShellLaneTests(unittest.TestCase):
     def run_lane(self, *args):
         self.log.unlink(missing_ok=True)
         self.hub_log.unlink(missing_ok=True)
-        return subprocess.run(["bash", str(self.root / "scripts/ci/android.sh"), *args],
+        return subprocess.run([host_bash.bash(), str(self.root / "scripts/ci/android.sh"), *args],
                               env=self.env, capture_output=True, text=True, timeout=30)
 
     def test_default_full_and_every_lane_use_expected_tasks(self):
@@ -287,6 +299,28 @@ class ShellLaneTests(unittest.TestCase):
                     self.assertIn("--android-dir", self.hub_log.read_text())
                     self.assertIn("--evidence", self.hub_log.read_text())
                 self.assertIn("run 1.98.0 cargo --version", (self.root / "rustup-arguments").read_text())
+
+    def test_compile_release_lane_compiles_only_the_release_kotlin(self):
+        # #27133's PR check: the release APK's Kotlin compile, with no NDK, Rust, checkers, tests or hub.
+        shutil.rmtree(self.root / "sdk/ndk")
+        result = self.run_lane("--lane", "compile-release")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 1, calls)
+        arguments = calls[0]
+        self.assertEqual(arguments[-1], ":app:compileReleaseKotlin")
+        self.assertNotIn("-Ppersona.releaseUnitTests=true", arguments)
+        for flag in ("-PpersonaApplicationId=com.example.persona", "-PpersonaGoogleOAuthScheme=persona.oauth.unset",
+                     "--max-workers=2", "--no-daemon"):
+            self.assertIn(flag, arguments)
+        self.assertFalse((self.root / "rustup-arguments").exists())
+        self.assertFalse(self.hub_log.exists())
+        self.assertNotIn("checker tests", result.stdout)
+        self.assertIn("PASSED (lane compile-release)", result.stdout)
+        self.env["MOCK_GRADLE_STATUS"] = "1"
+        result = self.run_lane("--lane", "compile-release")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAILED (Gradle compile-release", result.stderr)
 
     def test_profile_and_gradle_failure_are_preserved(self):
         self.env["MOCK_GRADLE_STATUS"] = "1"

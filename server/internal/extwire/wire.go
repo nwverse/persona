@@ -17,18 +17,22 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+const webBundleConsumeCopyRoute = "POST " + webBundleRuntimePath + "/copy-refs/{ref}/consume"
+
 // Routes are the routes the manager answers (net/http patterns): the hub relays each request on them to the manager
 // over a relay stream (RelayKind), so a response streams (SSE, a WebSocket) as it did. The manager registers these
 // and no others (extmgr.TestRoutesAreTheWireOnes).
 var Routes = []string{
 	"/api/v1/extensions",
 	"/api/v1/extensions/",
+	"GET /api/v1/extensions/-/discover",
 	"GET " + webBundlePath,
-	"POST " + webBundlePath + "/review",
 	"POST " + webBundlePath + "/authorize",
 	"POST " + webBundlePath + "/revoke",
 	"GET " + webBundleRuntimePath + "/payload",
 	"POST " + webBundleRuntimePath + "/actions/{action}",
+	webBundleConsumeCopyRoute,
+	"POST " + webBundleRuntimePath + "/queries/{query}",
 	"/api/v1/extensions/-/web-shells",
 	RouteThemeTokens,
 	RouteWebSurfaces,
@@ -40,6 +44,11 @@ var Routes = []string{
 	"/api/v1/connectors",
 	"/api/v1/connectors/",
 	"/api/v1/bots/",
+	// The meeting the owner sends the Feishu meeting bot into (feature lark_meeting_join).
+	"POST /api/v1/meetings/lark/join",
+	"GET /api/v1/meetings/lark/join/{id}",
+	"GET /api/v1/meetings/lark/upcoming",
+	"POST /api/v1/meetings/lark/calendar-grant",
 	"/api/v1/channels/{id}/bind",
 	"/api/v1/mail/",
 	"GET /api/v1/settings/inbox-twin",
@@ -89,6 +98,9 @@ var Routes = []string{
 	// A Feishu document for the native reader, read through the manager's lark-cli (feature lark_docs, #22873). A Lark
 	// gateway extension that takes the lark prefix answers it instead (migratablePrefixes).
 	"GET /api/v1/lark/raw/documents/read",
+	// The cross-extension read-only cursor (assistantwire.AggregateCursorPath): registered only while
+	// assistant.aggregate_cursor is on; an extension's token reads it with agents.read.
+	"GET /api/v1/assistant/extensions/aggregate-cursor",
 }
 
 // KeptRoutes are GET routes whose last answer the hub keeps and gives while the manager is away, so the apps keep
@@ -108,8 +120,9 @@ var KeptRoutes = []string{
 // Headers the hub sets on a relayed request: who asked, as its auth found it. Any the client sent are dropped.
 const (
 	HeaderHub            = "X-Persona-Hub"
-	HeaderClient         = "X-Persona-Client"          // sanitized client platform/version ("web/1", "ios-app/3.0+400", …)
-	HeaderUIPlatform     = "X-Persona-UI-Platform"     // the platform in the hub's kept UI list key
+	HeaderClient         = "X-Persona-Client"      // sanitized client platform/version ("web/1", "ios-app/3.0+400", …)
+	HeaderUIPlatform     = "X-Persona-UI-Platform" // the platform in the hub's kept UI list key
+	HeaderUICapabilities = "X-Persona-UI-Capabilities"
 	HeaderDevice         = "X-Persona-Device"          // the device token's id ("" for the master token)
 	HeaderDeviceName     = "X-Persona-Device-Name"     // its name
 	HeaderRole           = wire.HeaderRole             // full | answer | extension | … (the Go SDK has it too)
@@ -121,6 +134,10 @@ const (
 	HeaderRemote         = "X-Persona-Remote"          // the caller's address
 	HeaderLoopbackOrigin = "X-Persona-Loopback-Origin" // loopback http://<host>:<port> origin, set only by the hub for local plaintext requests
 	HeaderLang           = wire.HeaderLang             // the language the hub would answer it in
+	// HeaderVoiceOriginDevice is sent by a voice extension on a live user-spoken delegation (POST .../messages or
+	// POST /api/v1/assistant/conversations) to name the paired user device on the active voice WebSocket. The hub
+	// strips it before relaying and accepts it only after verifying an active live voice /ws for that paired device.
+	HeaderVoiceOriginDevice = "X-Persona-Voice-Origin-Device"
 )
 
 // Hub → manager.
@@ -183,11 +200,12 @@ type Authorize struct {
 // Authorized is MethodAuthorize's answer. OK false with Extension set: a live token without the scope (Scope says
 // which); Extension "": no such token.
 type Authorized struct {
-	OK        bool     `json:"ok"`
-	Extension string   `json:"extension,omitempty"`
-	Name      string   `json:"name,omitempty"`
-	Scopes    []string `json:"scopes,omitempty"`
-	Scope     string   `json:"scope,omitempty"`
+	NotifyInstallation string   `json:"notify_installation,omitempty"`
+	OK                 bool     `json:"ok"`
+	Extension          string   `json:"extension,omitempty"`
+	Name               string   `json:"name,omitempty"`
+	Scopes             []string `json:"scopes,omitempty"`
+	Scope              string   `json:"scope,omitempty"`
 	// Owner is the token's Assistant's current trust verdict, if reported.
 	Owner OwnerVerdict `json:"owner,omitzero"`
 }
@@ -304,6 +322,12 @@ type Report struct {
 	// push level. An older manager omits both fields, so the hub checks categories neither and accepts them as today.
 	NotifyCategoriesDeclared bool                     `json:"notify_categories_declared,omitempty"`
 	NotifyCategories         []ExtensionAlertCategory `json:"notify_categories,omitempty"`
+	// VoiceExtensionsDeclared: VoiceExtensions lists every enabled extension on this manager whose kind is "voice"
+	// (built-in voice, hub.json voice, or installed voice package). The hub uses this list so only genuine voice
+	// extensions can track live voice WebSocket calls and attribute voice-delegated turns to the live paired device.
+	// Older managers omit VoiceExtensionsDeclared and fall back to matching only "voice".
+	VoiceExtensionsDeclared bool     `json:"voice_extensions_declared,omitempty"`
+	VoiceExtensions         []string `json:"voice_extensions,omitempty"`
 }
 
 // ModuleID is a module's id (module.<id> is its flag).

@@ -1,13 +1,21 @@
+import { supervisionInput, supervisionRun } from './SupervisionActivity.ts';
+import type { SupervisionActivity } from './SupervisionActivity.ts';
 import type { JsonObject, JsonValue, TranscriptItem } from './Domain';
 import { legacyContextTag, legacyProduct } from './WireCompatibility.ts';
 import { sanitizeMarkdownForSpeech } from './ReplySpeechText.ts';
 
+export interface AuditTime {
+  readonly at: number;
+  readonly nanosWithinMs: number;
+}
+
 export interface BackgroundRound {
   readonly id: string;
-  readonly start: number;
-  readonly until: number;
+  readonly start: AuditTime;
+  readonly until?: AuditTime;
   readonly items: readonly TranscriptItem[];
   readonly summary?: BackgroundSummary;
+  readonly supervisionActivity?: SupervisionActivity;
   readonly sourceKind?: string;
   readonly sourceTitle?: string;
 }
@@ -40,9 +48,25 @@ function visibilityTool(raw: JsonValue | undefined): string {
   return new RegExp('^mcp__(?:plugin_)?(?:persona|' + legacyProduct + ')__([a-z][a-z0-9_]*)$').exec(raw)?.[1] || '';
 }
 
-function timeOf(item: TranscriptItem): number {
-  if (typeof item.ts === 'number') return item.ts < 100000000000 ? item.ts * 1000 : item.ts;
-  return typeof item.ts === 'string' ? Date.parse(item.ts) : NaN;
+// Compare Go's RFC3339Nano timestamps without storing epoch nanoseconds in a JavaScript number.
+export function auditTime(stamp: string | number): AuditTime {
+  if (typeof stamp === 'number') return { at: stamp < 100000000000 ? stamp * 1000 : stamp, nanosWithinMs: 0 };
+  const fraction = /\.(\d{1,9})(Z|[+-]\d\d:\d\d)$/.exec(stamp);
+  if (!fraction) return { at: Date.parse(stamp), nanosWithinMs: 0 };
+  const digits = fraction[1].padEnd(9, '0');
+  const millis = stamp.slice(0, stamp.indexOf('.')) + '.' + digits.slice(0, 3) + fraction[2];
+  return { at: Date.parse(millis), nanosWithinMs: Number(digits.slice(3)) };
+}
+
+export function compareAuditTime(left: AuditTime, right: AuditTime): number {
+  const leftFinite = Number.isFinite(left.at), rightFinite = Number.isFinite(right.at);
+  if (leftFinite !== rightFinite) return leftFinite ? -1 : 1;
+  return leftFinite ? left.at - right.at || left.nanosWithinMs - right.nanosWithinMs : 0;
+}
+
+function timeOf(item: TranscriptItem): AuditTime {
+  const stamp = item.ts;
+  return auditTime(typeof stamp === 'number' || typeof stamp === 'string' ? stamp : NaN);
 }
 
 const leadingContext = new RegExp('^\\s*<(persona-context|' + legacyContextTag + ')\\b([^>]*)>([\\s\\S]*?)<\\/\\1>\\s*');
@@ -83,7 +107,8 @@ function answerBullets(text: string): string[] {
 
 /** Recognize the complete owner answer receipt in a trusted Persona notice from an older hub. */
 function historicalCardAnswer(item: TranscriptItem, persisted: JsonObject | null | undefined): boolean {
-  if (item.from || persisted === null || (item.client_msg_id && !relayID.test(item.client_msg_id))) return false;
+  const clientId = item.client_msg_id;
+  if (item.from || persisted === null || (clientId && (typeof clientId !== 'string' || !relayID.test(clientId)))) return false;
   let body = item.text || '';
   for (let prefix = leadingContext.exec(body); prefix; prefix = leadingContext.exec(body)) {
     body = body.slice(prefix[0].length);
@@ -105,7 +130,8 @@ function backgroundInput(item: TranscriptItem): boolean {
   const body = item.text || '';
   const explicit = object(item.source);
   const persisted = persistedSource(body);
-  const hasRelayID = !!item.client_msg_id && relayID.test(item.client_msg_id);
+  const clientId = item.client_msg_id;
+  const hasRelayID = typeof clientId === 'string' && relayID.test(clientId);
   const source = explicit || ((!item.client_msg_id || hasRelayID) && !item.from ? persisted : undefined);
   const injected = object(item.injected);
   if (source?.owner_subscribed === true || source?.owner_quoted === true) return false;
@@ -205,7 +231,9 @@ function backgroundSummary(items: readonly TranscriptItem[], results: ReadonlyMa
 }
 
 /** Only a completed, unpromoted round leaves Main. Results may arrive on a later history page. */
-export function splitBackgroundRounds(items: readonly TranscriptItem[], running: boolean): BackgroundProjection {
+export function splitBackgroundRounds(
+  items: readonly TranscriptItem[], running: boolean, collaborationRoles: boolean = false
+): BackgroundProjection {
   const results = new Map<string, TranscriptItem>();
   for (const item of items) {
     const id = item.tool_use_id || item.toolUseId;
@@ -218,14 +246,16 @@ export function splitBackgroundRounds(items: readonly TranscriptItem[], running:
     if (end <= start) return;
     const input = items[start];
     const group = items.slice(start, end);
-    if ((!running || end < items.length) && backgroundInput(input) && completedSilent(group, results)) {
+    const supervision = supervisionInput(input, collaborationRoles);
+    if ((!running || end < items.length) && (supervision || backgroundInput(input)) && completedSilent(group, results)) {
       const source = object(input.source) || persistedSource(input.text || '');
       const injected = object(input.injected);
       const rawTitle = summaryText(source?.title ?? injected?.title);
       const sourceTitle = rawTitle && !['Persona', 'Supervision'].includes(rawTitle) ? rawTitle : undefined;
       const sourceKind = typeof source?.kind === 'string' ? source.kind : injected?.state === 'supervise' ? 'supervision' : undefined;
-      rounds.push({ id: input.id, start: timeOf(input), until: end < items.length ? timeOf(items[end]) : NaN,
-        items: group, sourceKind, sourceTitle, summary: backgroundSummary(group, results, sourceTitle) });
+      rounds.push({ id: input.id, start: timeOf(input), until: end < items.length ? timeOf(items[end]) : undefined,
+        items: group, sourceKind, sourceTitle, summary: backgroundSummary(group, results, sourceTitle),
+        ...(supervision ? { supervisionActivity: { ...supervision, ...supervisionRun(group, false) } } : {}) });
     } else {
       for (const item of group) timeline.push(item);
     }
@@ -237,8 +267,10 @@ export function splitBackgroundRounds(items: readonly TranscriptItem[], running:
   return { timeline, rounds };
 }
 
-export function activityFeedRound(rounds: readonly BackgroundRound[], kind: string, at: number): string {
-  if (!['task', 'routed', 'answered'].includes(kind) || !Number.isFinite(at)) return '';
-  return rounds.find(round => Number.isFinite(round.start) && at >= round.start &&
-    (!Number.isFinite(round.until) || at < round.until))?.id || '';
+export function activityFeedRound(rounds: readonly BackgroundRound[], kind: string, time: number | AuditTime): string {
+  if (!['task', 'routed', 'answered'].includes(kind) || !Number.isFinite(typeof time === 'number' ? time : time.at)) return '';
+  // A caller with only milliseconds retains millisecond boundaries; the audit sheet has both wire instants.
+  const compare = (edge: AuditTime): number => typeof time === 'number' ? time - edge.at : compareAuditTime(time, edge);
+  return rounds.find(round => Number.isFinite(round.start.at) && compare(round.start) >= 0 &&
+    (!round.until || !Number.isFinite(round.until.at) || compare(round.until) < 0))?.id || '';
 }

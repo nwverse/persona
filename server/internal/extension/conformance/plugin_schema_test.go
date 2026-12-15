@@ -36,7 +36,13 @@ const schemaDir = "../../../../schema/extension"
 // goTypes are the Go types each definition a call names is on the wire. Params under the plugin protocol carry the
 // contribution besides (extension.Targeted adds it).
 var goTypes = map[string]any{
-	"Empty": struct{}{},
+	"SupervisorProjectionTrackSupervisor": assistantwire.TrackSupervisor{},
+	"SpaceSupervisorProjection":           wire.SpaceSupervisorProjection{},
+	"ScopedSupervisorProjection":          wire.ScopedSupervisorProjection{},
+	"Empty":                               struct{}{},
+
+	"UIQueryParams": wire.UIQueryParams{},
+	"UIQueryResult": wire.UIQueryResult{},
 
 	"ConnectorParams":                extension.Target{},
 	"ConnectorStatus":                connector.Status{},
@@ -114,24 +120,32 @@ var goTypes = map[string]any{
 	"ChannelTypingParams":  channel.TypingParams{},
 	"ChannelEditParams":    channel.EditParams{},
 
-	"KBListParams":         assistantwire.KBListParams{},
-	"KBListResult":         assistantwire.KBListResult{},
-	"KBGetParams":          assistantwire.KBGetParams{},
-	"KBGetResult":          assistantwire.KBGetResult{},
-	"KBDayParams":          assistantwire.KBDayParams{},
-	"KBDayResult":          assistantwire.KBDayResult{},
-	"KBSearchParams":       assistantwire.KBSearchParams{},
-	"KBSearchResult":       assistantwire.KBSearchResult{},
-	"KBUpdateParams":       assistantwire.KBUpdateParams{},
-	"KBUpdateResult":       assistantwire.KBUpdateResult{},
-	"KBRecentParams":       assistantwire.KBRecentParams{},
-	"KBRecentResult":       assistantwire.KBRecentResult{},
-	"KBOwnerParams":        struct{}{},
-	"KBPutRecordingParams": recordingwire.RecordingWrite{},
-	"KBPutRecordingResult": recordingwire.RecordingWriteResult{},
-	"KBPutDocParams":       kbwire.DocWrite{},
-	"KBPutDocResult":       kbwire.DocWriteResult{},
-	"KBOwner":              assistantwire.KBOwner{},
+	"KBListParams":               assistantwire.KBListParams{},
+	"KBListResult":               assistantwire.KBListResult{},
+	"KBGetParams":                assistantwire.KBGetParams{},
+	"KBGetResult":                assistantwire.KBGetResult{},
+	"KBDayParams":                assistantwire.KBDayParams{},
+	"KBDayResult":                assistantwire.KBDayResult{},
+	"KBSearchParams":             assistantwire.KBSearchParams{},
+	"KBSearchResult":             assistantwire.KBSearchResult{},
+	"KBUpdateParams":             assistantwire.KBUpdateParams{},
+	"KBUpdateResult":             assistantwire.KBUpdateResult{},
+	"KBRecentParams":             assistantwire.KBRecentParams{},
+	"KBRecentResult":             assistantwire.KBRecentResult{},
+	"KBOwnerParams":              struct{}{},
+	"KBPutRecordingParams":       recordingwire.RecordingWrite{},
+	"KBPutRecordingResult":       recordingwire.RecordingWriteResult{},
+	"KBPutDocParams":             kbwire.DocWrite{},
+	"KBPutDocResult":             kbwire.DocWriteResult{},
+	"KBPutSpeakerTurnsParams":    assistantwire.KBPutSpeakerTurnsParams{},
+	"KBPutSpeakerTurnsResult":    assistantwire.KBPutSpeakerTurnsResult{},
+	"KBReadRecordingAudioParams": assistantwire.KBReadRecordingAudioParams{},
+	"KBReadRecordingAudioResult": assistantwire.KBReadRecordingAudioResult{},
+	"KBAckRecordingAudioParams":  assistantwire.KBAckRecordingAudioParams{},
+	"KBRegenerateRecapParams":    assistantwire.KBRegenerateRecapParams{},
+	"KBAckRecordingAudioResult":  assistantwire.KBAckRecordingAudioResult{},
+	"KBRegenerateRecapResult":    assistantwire.KBRegenerateRecapResult{},
+	"KBOwner":                    assistantwire.KBOwner{},
 	// The selected import provider's reads (extmgr/extension_kb_provider.go): the manager decodes kb.sent_markers'
 	// params into assistantwire.KBImportQuery, takes kb.import_checkpoint's only as an empty object, and the assistant
 	// answers both with the generated wire results (assistant/knowledge/kb_provider.go).
@@ -178,6 +192,27 @@ var goTypes = map[string]any{
 	"AssistantGateRulesParams":        wire.AssistantGateRulesParams{},
 	"AssistantGateRulesResult":        wire.AssistantGateRulesResult{},
 
+	"ActivityReadParams":      wire.ActivityReadParams{},
+	"ActivityReadResult":      wire.ActivityReadResult{},
+	"AppointmentQuery":        wire.AppointmentQuery{},
+	"AppointmentAvailability": wire.AppointmentAvailability{},
+	"AppointmentBookParams":   wire.AppointmentBookParams{},
+	"AppointmentBooking":      wire.AppointmentBooking{},
+	"AppointmentOccurrence":   wire.AppointmentOccurrence{},
+
+	"AppointmentRingParams":   wire.AppointmentRingParams{},
+	"AppointmentRingResult":   wire.AppointmentRingResult{},
+	"AppointmentStatusParams": wire.AppointmentStatusParams{},
+	"AppointmentCallStatus":   wire.AppointmentCallStatus{},
+
+	"StylePlace":          assistantwire.TonePlace{},
+	"StyleResolution":     assistantwire.ToneResolution{},
+	"StyleCurrentQuery":   assistantwire.ToneCurrentQuery{},
+	"StyleSet":            assistantwire.ToneSet{},
+	"StyleProposal":       assistantwire.ToneProposal{},
+	"StyleProposalQuery":  assistantwire.ToneProposalQuery{},
+	"StyleProposalStatus": assistantwire.ToneProposalStatus{},
+
 	"ModelCompleteParams":        assistantwire.ModelCompleteParams{},
 	"ModelCompleteResult":        assistantwire.ModelCompleteResult{},
 	"ModelPause":                 assistantwire.ModelPause{},
@@ -209,6 +244,13 @@ var goTypes = map[string]any{
 	"RepoDescribeResult": wire.RepoDescribeResult{},
 	"RepoPRStatusParams": wire.RepoPRStatusParams{},
 	"RepoPRStatusResult": wire.RepoPRStatusResult{},
+
+	"LarkTenantTokenParams": wire.LarkTenantTokenParams{},
+	"LarkTenantTokenResult": wire.LarkTenantTokenResult{},
+	"LarkUserTokenParams":   wire.LarkUserTokenParams{},
+	"LarkUserTokenResult":   wire.LarkUserTokenResult{},
+	"LarkEndpointParams":    wire.LarkEndpointParams{},
+	"LarkEndpointResult":    wire.LarkEndpointResult{},
 
 	// The manager calls a disk_offload provider with the generated wire types and reads its answers into them
 	// (extmgr/extension_offload.go), re-checking each answer before it is used.
@@ -271,6 +313,13 @@ var goTypes = map[string]any{
 	"MachinesPairLinkResult": wire.MachinesPairLinkResult{},
 	"MachinesStatusParams":   wire.MachinesStatusParams{},
 	"MachinesStatusResult":   wire.MachinesStatusResult{},
+	"MachineUsageParams":     wire.MachineUsageParams{},
+	"MachineUsageSnapshot":   wire.MachineUsageSnapshot{},
+	"ReviewRunParams":        wire.ReviewRunParams{},
+	"ReviewRunResult":        wire.ReviewRunResult{},
+	"SpeechProvider":         wire.SpeechProvider{},
+	"SpeechInfo":             wire.SpeechInfo{},
+	"SpeechSpeakParams":      wire.SpeechSpeakParams{},
 
 	// The manager decodes an extension's browser calls into the generated wire types and answers with them
 	// (extmgr/extension_browser.go).
@@ -287,6 +336,14 @@ var goTypes = map[string]any{
 	"DeviceRelayCallResult":    wire.DeviceRelayCallResult{},
 	"DeviceRelayCancelParams":  wire.DeviceRelayCancelParams{},
 	"DeviceRelayCancelResult":  wire.DeviceRelayCancelResult{},
+
+	"SecretsKeyParams":    wire.SecretsKeyParams{},
+	"SecretsGetResult":    wire.SecretsGetResult{},
+	"SecretsPutParams":    wire.SecretsPutParams{},
+	"SecretsPutResult":    wire.SecretsPutResult{},
+	"SecretsDeleteResult": wire.SecretsDeleteResult{},
+	"SecretsListParams":   wire.SecretsListParams{},
+	"SecretsListResult":   wire.SecretsListResult{},
 
 	// Storage params are the actual manager-engine decoder types. Dynamic result
 	// objects are validated against these wire DTOs before committing/acknowledging.
@@ -342,6 +399,7 @@ var channelCalls = []string{channel.MReceive, channel.MStatus, channel.MSend, ch
 var kbCalls = []string{assistantwire.MethodKBList, assistantwire.MethodKBGet, assistantwire.MethodKBDay,
 	assistantwire.MethodKBSearch, assistantwire.MethodKBUpdate, assistantwire.MethodKBOwner, assistantwire.MethodKBRecent,
 	assistantwire.MethodKBPutRecording, assistantwire.MethodKBPutDoc,
+	assistantwire.MethodKBPutSpeakerTurns, assistantwire.MethodKBReadRecordingAudio, assistantwire.MethodKBAckRecordingAudio, assistantwire.MethodKBRegenerateRecap,
 	// The selected import provider's reads; extmgr answers them itself (extmgr/extension_kb_provider.go).
 	"kb.import_checkpoint", "kb.sent_markers",
 	"event." + assistantwire.EventKBChanged, "event." + assistantwire.EventKBForgotten}
@@ -361,6 +419,14 @@ var assistantCalls = []string{assistantwire.MethodAssistantConversations, assist
 	assistantwire.MethodAssistantMemoryDeliveriesList, "event." + assistantwire.EventAssistantEntriesChanged,
 	assistantwire.MethodAssistantRulebooksList, assistantwire.MethodAssistantEntriesWrite, assistantwire.MethodAssistantEntriesWithdraw,
 	assistantwire.MethodAssistantEvent, extwire.MethodAssistantGateRules}
+
+// The tone cards' calls for extensions granted style.read or style.write (style.schema.json).
+var styleCalls = []string{assistantwire.MethodStyleResolve, assistantwire.MethodStyleCurrent, assistantwire.MethodStylePropose,
+	assistantwire.MethodStyleProposal}
+
+var appointmentCalls = []string{assistantwire.MethodAppointmentsAvailability, assistantwire.MethodAppointmentsBook,
+	assistantwire.MethodAppointmentsCancel, assistantwire.MethodAppointmentsFinish,
+	assistantwire.MethodAppointmentsRing, assistantwire.MethodAppointmentsStatus}
 
 // The to-do events the hub tells the extensions granted todos.read (todos.schema.json).
 var todoCalls = []string{"event." + assistantwire.EventTodoChanged, "event." + assistantwire.EventTodoDecision}
@@ -422,6 +488,8 @@ func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	want = append(want, codeIntelCalls...)
 	want = append(want, routineCalls...)
 	want = append(want, modelChannelCalls...)
+	want = append(want, styleCalls...)
+	want = append(want, appointmentCalls...)
 	for _, name := range want {
 		if _, ok := wire.Calls[name]; !ok {
 			t.Errorf("%s: the server has it, schema/extension does not list it (x-methods / x-events)", name)
@@ -429,7 +497,7 @@ func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	}
 	for name := range wire.Calls {
 		if (strings.HasPrefix(name, serve.Namespace+".") || strings.HasPrefix(name, channel.Namespace+".") ||
-			strings.HasPrefix(name, "kb.") || strings.HasPrefix(name, "event.kb.") || strings.HasPrefix(name, "event.todo.") || strings.HasPrefix(name, "event.leader.") || strings.HasPrefix(name, "sent.") || strings.HasPrefix(name, "model.") || strings.HasPrefix(name, "model_channel.") || strings.HasPrefix(name, "transcription.") || strings.HasPrefix(name, "assistant.") || strings.HasPrefix(name, "storage.") || strings.HasPrefix(name, "device.relay.") || strings.HasPrefix(name, ext.RepositoryNamespace+".") || strings.HasPrefix(name, ext.OffloadNamespace+".") || strings.HasPrefix(name, ext.CloudNamespace+".") || strings.HasPrefix(name, ext.CodeIntelNamespace+".") || strings.HasPrefix(name, "routine_facts.")) &&
+			strings.HasPrefix(name, "kb.") || strings.HasPrefix(name, "event.kb.") || strings.HasPrefix(name, "event.todo.") || strings.HasPrefix(name, "event.leader.") || strings.HasPrefix(name, "sent.") || strings.HasPrefix(name, "model.") || strings.HasPrefix(name, "model_channel.") || strings.HasPrefix(name, "transcription.") || strings.HasPrefix(name, "assistant.") || strings.HasPrefix(name, "storage.") || strings.HasPrefix(name, "device.relay.") || strings.HasPrefix(name, ext.RepositoryNamespace+".") || strings.HasPrefix(name, ext.OffloadNamespace+".") || strings.HasPrefix(name, ext.CloudNamespace+".") || strings.HasPrefix(name, ext.CodeIntelNamespace+".") || strings.HasPrefix(name, "routine_facts.") || strings.HasPrefix(name, "style.") || strings.HasPrefix(name, "appointments.")) &&
 			!slices.Contains(want, name) {
 			t.Errorf("%s: schema/extension lists it, the server has no such call", name)
 		}
@@ -462,6 +530,12 @@ func TestPluginSchemasFollowTheGoTypes(t *testing.T) {
 		}
 	}
 	defs["ConnectorInitParams"] = true
+	defs["SpeechProvider"] = true
+	defs["SpaceSupervisorProjection"] = true
+	defs["SupervisorProjectionTrackSupervisor"] = true
+	defs["ScopedSupervisorProjection"] = true
+	defs["SpeechInfo"] = true
+	defs["SpeechSpeakParams"] = true
 	names := make([]string, 0, len(defs))
 	for d := range defs {
 		names = append(names, d)

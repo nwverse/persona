@@ -5,9 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/kbwire"
-	"github.com/nwverse/persona/server/internal/modules/recording/writers"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"io"
 	"math"
 	"net/http"
@@ -18,7 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/modules/recording/writers"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // Attending a recorded meeting (docs/assistant/meeting-minutes.md "Attending a meeting", writers/live.go): the phone's
@@ -101,7 +100,7 @@ func (s *Recordings) meetingRoutes() {
 			return
 		}
 		from, hasFrom, fromOK := liveFrom(r)
-		l, rec, err := s.asksRead(e, r.PathValue("id"))
+		l, rec, err := s.asksRead(writersOf(e), r.PathValue("id"))
 		if err != nil {
 			writeMeetingError(w, err)
 			return
@@ -112,6 +111,9 @@ func (s *Recordings) meetingRoutes() {
 		}
 		asks := make([]askView, 0, len(l.Asks))
 		for _, a := range l.Asks {
+			if a.Captions && a.State != askAnswered {
+				continue // a caption question shows only once answered: one not for Persona is nobody's business
+			}
 			asks = append(asks, viewAsk(a))
 		}
 		view := s.liveView(r.Context(), l, rec, asks)
@@ -157,20 +159,26 @@ func meetingCaller(w http.ResponseWriter, r *http.Request) bool {
 // meetingEngine is the knowledge base for an attending route: 503 kb_disabled or kb_unavailable when it is not there,
 // as the other knowledge-base routes answer. Unlike theirs it lets a read-only one through: the contract refuses
 // changes there only after the body and the recording are checked (meetingWritable).
-func (s *Recordings) meetingEngine(w http.ResponseWriter, r *http.Request) *kb.Engine {
+func (s *Recordings) meetingEngine(w http.ResponseWriter, r *http.Request) recordingwire.MeetingStore {
 	e, err := s.kbGet(r.Context())
-	switch {
-	case s.h.KBOff(err):
-		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeKBDisabled, errKBRouteOff)
-	case err != nil:
-		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeKBUnavailable, errKBRouteNotOpen)
+	if err != nil {
+		s.writeMeetingOpenError(w, err)
+		return nil
 	}
 	return e
 }
 
+func (s *Recordings) writeMeetingOpenError(w http.ResponseWriter, err error) {
+	if s.h.KBOff(err) {
+		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeKBDisabled, errKBRouteOff)
+	} else {
+		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeKBUnavailable, errKBRouteNotOpen)
+	}
+}
+
 // meetingWritable: the knowledge base takes changes now (not read-only, in the settings or as opened).
-func (s *Recordings) meetingWritable(ctx context.Context, e *kb.Engine) bool {
-	return !s.kbReadOnly(ctx) && !e.Store.ReadOnly()
+func (s *Recordings) meetingWritable(ctx context.Context, e recordingwire.UploadStore) bool {
+	return !s.kbReadOnly(ctx) && !e.RecordingCore().ReadOnly()
 }
 
 // meetingBody is the request's body, at most most bytes; over it has been answered 413 too_large (said as size).
@@ -189,7 +197,7 @@ func meetingBody(w http.ResponseWriter, r *http.Request, most int64, size string
 
 // meetingRecording is recording id with its live log; else 410 recording_deleted or 404 recording_not_found has been
 // answered.
-func meetingRecording(w http.ResponseWriter, e *kb.Engine, id string) (recordingwire.Live, recordingwire.Recording, bool) {
+func meetingRecording(w http.ResponseWriter, e recordingwire.UploadStore, id string) (recordingwire.Live, recordingwire.Recording, bool) {
 	l, rec, err := writersOf(e).LiveRead(id)
 	if err != nil {
 		writeMeetingError(w, err)
@@ -367,6 +375,9 @@ type meetingLiveView struct {
 	Interim       *liveInterim                     `json:"interim,omitempty"`
 	// CanSpeak is true only while a live server-hosted meeting bot has bidirectional speaking support active.
 	CanSpeak bool `json:"can_speak,omitempty"`
+	// SpeakUnavailable is why it cannot, while it cannot and its source says (#28501): the apps keep the attendance
+	// switch on Listener, disabled, with the reason.
+	SpeakUnavailable recordingwire.SpeakUnavailable `json:"speak_unavailable,omitempty"`
 }
 
 // only is v cut to parts (GET …/live?parts=asks,room): those of them it has, with their revisions.
@@ -389,6 +400,9 @@ func (v meetingLiveView) only(parts []string) map[string]any {
 			}
 			if v.CanSpeak {
 				out["can_speak"] = true
+			}
+			if v.SpeakUnavailable != "" {
+				out["speak_unavailable"] = v.SpeakUnavailable
 			}
 		case recordingwire.PartPrivate:
 			if v.Private != nil {
@@ -455,8 +469,8 @@ type attendeeView struct {
 func (s *Recordings) liveView(ctx context.Context, l recordingwire.Live, rec recordingwire.Recording, asks []askView) meetingLiveView {
 	out := meetingLiveView{Next: len(l.Segments), Attendance: rec.AttendanceRole(), Fed: min(l.Fed, len(l.Segments))}
 	if asks != nil && !rec.Complete && rec.EndedAt == nil && !rec.Stopped() {
-		if run := s.hubRunOf(string(rec.ID)); run != nil && run.isCanSpeak() {
-			out.CanSpeak = true
+		if run := s.hubRunOf(string(rec.ID)); run != nil {
+			out.CanSpeak, out.SpeakUnavailable = run.speakState()
 		}
 	}
 	if asks != nil {

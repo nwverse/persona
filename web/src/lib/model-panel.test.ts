@@ -11,6 +11,7 @@ import {
   copySetup,
   effortColor,
   effortColorAt,
+  engineSetup,
   flyoutPlace,
   followDefaultRow,
   levelSetup,
@@ -449,6 +450,30 @@ describe("a model listed per thinking level (#12315)", () => {
     expect(rows[3].model).toEqual(single);
   });
 
+  it("skips blocked defaults and overrides without losing the levels or their reasons", () => {
+    const models = neon.map((m) => m.defaultEffort === "high" || m.defaultEffort === "medium" ? { ...m, unavailable: "Quota exhausted" } : m);
+    const [row] = rowsOf({ providers: [agy({ models })], overrides: { [overrideKey("agy", "gemini-4-neon")]: { effort: "high" } } });
+    expect(modelCount(models)).toBe(1);
+    expect(row.model.efforts).toEqual(LEVELS);
+    expect(row.setup.model).toBe("gemini-4-neon-xhigh");
+    expect(row.model.variants?.first).toBe("xhigh");
+    expect(levelSetup(row, "high")).toBeUndefined();
+    expect(engineSetup(row, { provider: "other", model: "other", effort: "medium" })).toEqual(row.setup);
+    expect(levelSetup(row, "low")?.model).toBe("gemini-4-neon-low");
+  });
+
+  it("allows switching away from a blocked current effort unless all siblings are blocked", () => {
+    const current = { provider: "agy", model: "gemini-4-neon-high" };
+    const blocked = (all: boolean) => rowsOf({
+      providers: [agy({ models: neon.map((m) => all || m.id === current.model ? { ...m, unavailable: "Quota exhausted" } : m) })],
+      state: { current, recommended: [] },
+    })[0];
+    expect(blocked(false).setup).toEqual(current);
+    expect(rowCustomizable(blocked(false), {}, true)).toBe(true);
+    expect(rowCustomizable(blocked(true), {}, true)).toBe(false);
+    expect(levelSetup(blocked(true), "low")).toBeUndefined();
+  });
+
   it("counts each model once", () => {
     expect(modelCount(agy().models!)).toBe(4);
     expect(variantGroups(agy().models!).map((g) => g.length)).toEqual([4, 1, 3, 1]);
@@ -531,6 +556,22 @@ describe("a model listed per thinking level (#12315)", () => {
     const odd = [level("m", "One", "low"), { ...level("m", "Two", "high") }];
     const [row] = rowsOf({ providers: [agy({ models: odd })] });
     expect(row.model.name).toBe("m");
+  });
+
+  it("reconciles a legacy misaligned current setup (medium + xhigh) to the matching xhigh level", () => {
+    const [row] = rowsOf({ state: { current: { provider: "agy", model: "gemini-4-neon-medium", effort: "xhigh" }, recommended: [] } });
+    expect(row.current).toBe(true);
+    expect(row.model.id).toBe("gemini-4-neon-xhigh");
+    expect(row.model.defaultEffort).toBe("xhigh");
+    expect(row.setup).toEqual({ provider: "agy", model: "gemini-4-neon-xhigh" });
+  });
+
+  it("engineSetup resolves a folded variant row to the matching effort ID without a separate effort", () => {
+    const [row] = rowsOf();
+    expect(engineSetup({ provider: row.provider, model: row.model }, { provider: "claude", model: "claude-opus-5-5", effort: "xhigh" }))
+      .toEqual({ provider: "agy", model: "gemini-4-neon-xhigh" });
+    expect(engineSetup({ provider: row.provider, model: row.model }, { provider: "claude", model: "claude-opus-5-5", effort: "max" }))
+      .toEqual({ provider: "agy", model: "gemini-4-neon-medium" });
   });
 });
 

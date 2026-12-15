@@ -179,6 +179,29 @@ func (r *sshRig) installed(t *testing.T) string {
 	return r.n.version()
 }
 
+func TestSSHUpdateRequestedReconnectHasNoBackoff(t *testing.T) {
+	oldRetry := pathRetry
+	pathRetry = time.Second
+	t.Cleanup(func() { pathRetry = oldRetry })
+	r := newSSHRig(t, false, false)
+	if err := r.d.Redeploy(context.Background(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	if r.installed(t) != "hub-build" || !r.m.reachable() {
+		t.Fatal("updated node did not reconnect on the target build")
+	}
+	p := r.m.activePath()
+	r.d.fleet.mu.Lock()
+	h := *r.d.fleet.healthLocked(p.key)
+	r.d.fleet.mu.Unlock()
+	if h.fails != 0 || !h.failUntil.IsZero() || h.err != "" {
+		t.Fatalf("SSH update penalized its requested reconnect: %+v", h)
+	}
+	if chosen, wait := r.d.choosePath(r.m); chosen == nil || chosen.key != p.key || wait != 0 {
+		t.Fatalf("updated path is not immediately eligible: path=%v wait=%s", chosen, wait)
+	}
+}
+
 // Work that starts during the transfer holds the restart: the update looks again after the install and reconnects
 // only once the node is idle.
 func TestAutomaticSSHUpdateLooksAgainBeforeRestarting(t *testing.T) {
@@ -291,6 +314,14 @@ func TestFleetUpdateGoesOnPastAComputerWaitingForIdle(t *testing.T) {
 func TestFleetUpdateStillGoesOneByOne(t *testing.T) {
 	r := newSSHRig(t, false, false, "box2")
 	r.n.down.Store(true) // box's next connection fails until let through
+	// The fleet loop alone: each machine's connect handler runs updateOnConnect on a goroutine of its own, which could
+	// read the switch below as on and send box2 its build beside the loop (#28256). A record of the build tried already
+	// makes it pass, whenever it runs; the loop deploys regardless of the record.
+	for _, m := range r.ms {
+		if err := r.d.opts.Store.(*memStore).PutSetting(t.Context(), m.deployRecordKey(), nodeDeployRecord{Target: "hub-build", State: "failed", At: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	r.d.mu.Lock()
 	r.d.cfg.AutoUpdateNodes = true
 	r.d.mu.Unlock()

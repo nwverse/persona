@@ -245,6 +245,7 @@ nonisolated enum Theme {
         static let l: CGFloat = 16
         static let xl: CGFloat = 24
         static let xxl: CGFloat = 32
+        static let indentUnit: CGFloat = xs
         /// Between the lines of one row: title, preview, meta.
         static let lines: CGFloat = xs
         /// From a title to the content under it.
@@ -690,6 +691,10 @@ nonisolated enum Theme {
         static let codeSideColumn: CGFloat = 300
         /// The width from which an extension's code page puts its side column beside the main one (#2961).
         static let codeSplitMin: CGFloat = 700
+        /// The side-by-side extension collaboration panel's width on wide windows (iPad, Mac).
+        static let extensionConversationPanel: CGFloat = 380
+        /// Minimum container width to place the extension collaboration panel beside the extension page (`splitPageMin` + panel).
+        static let extensionConversationSplitMin: CGFloat = 780
         // An extension's tiles (UI version 6's grid and carousel, #827).
         /// A grid's narrowest tile: two to a phone, more on wider screens.
         static let tileMin: CGFloat = 150
@@ -954,6 +959,8 @@ nonisolated enum Theme {
 
     enum Motion {
         static let state = Animation.snappy(duration: 0.25)
+        /// A soft button compresses promptly on contact and releases with `state`.
+        static let pressDown = Animation.easeOut(duration: 0.08)
         static let layout = Animation.smooth(duration: 0.3)
         /// Opening and closing things (a work card, a menu, a section): a state change, 0.25 s (it was the system's
         /// default snappy, 0.5 s, which trailed behind the finger).

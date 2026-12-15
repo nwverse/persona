@@ -87,6 +87,8 @@ export interface ProviderView extends ScopeView {
   key_reference?: SecretReference;
   auth?: AuthMethod;
   models?: ProviderModel[];
+  /** Full gateway catalog for the settings browser; models is the durable checked selection. */
+  catalog_models?: ProviderModel[];
   model_sync?: ProviderModelSync;
   opus_model?: string;
   sonnet_model?: string;
@@ -245,10 +247,28 @@ export const chosenAuth = (f: ProviderForm): "" | AuthMethod => (f.auth === "aut
 export const asksAuth = (f: Pick<ProviderForm, "kind" | "agent" | "api">): boolean =>
   f.kind === "api" ? f.api === "messages" : f.agent !== "codex" && f.agent !== "agy";
 
-/** The form an existing provider opens with: its models checked, the default among them even when not listed. */
+/** The form an existing provider opens with: the full gateway catalog as rows, each checked only when it is in
+ *  the durable selection (v.models); the default among them even when not listed. Older servers send no
+ *  catalog_models, so models doubles as the row universe and keeps the previous all-checked behavior. */
 export function formFromView(v: ProviderView): ProviderForm {
-  const models = (v.models ?? []).map((m) => formModel(m));
-  if (v.model && !models.some((m) => m.id === v.model)) models.unshift(formModel({ id: v.model }));
+  const selectedIds = new Set((v.models ?? []).map((m) => m.id));
+  if (v.model) selectedIds.add(v.model);
+  const universe = v.catalog_models && v.catalog_models.length > 0 ? v.catalog_models : (v.models ?? []);
+  const models: ProviderForm["models"] = [];
+  const seen = new Set<string>();
+  for (const m of universe) {
+    if (!m.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    models.push(formModel(m, selectedIds.has(m.id)));
+  }
+  // Keep selected rows the catalog omitted (hand-entered / "not listed by gateway") as checked.
+  for (const m of v.models ?? []) {
+    if (m.id && !seen.has(m.id)) {
+      seen.add(m.id);
+      models.push(formModel(m, true));
+    }
+  }
+  if (v.model && !models.some((m) => m.id === v.model)) models.unshift(formModel({ id: v.model }, true));
   return {
     ...newForm(),
     kind: v.kind ?? "launcher",
@@ -602,7 +622,9 @@ export function providerBody(f: ProviderForm, old: ProviderView | null, clearLeg
     display_name: f.display_name.trim(),
     kind: f.kind,
     ...(f.kind !== "api" && f.agent && f.agent !== "claude" ? { agent: f.agent } : {}),
-    api: api ? f.api : "messages",
+    // Engine launchers do not show the protocol picker, so map the runtime to
+    // its wire protocol here: Codex speaks Responses; the others use Messages.
+    api: api ? f.api : f.agent === "codex" ? "responses" : "messages",
     base_url: f.base_url.trim(),
     model: f.model.trim(),
     small_model: api ? "" : f.small_model.trim(),
