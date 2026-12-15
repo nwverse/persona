@@ -5967,7 +5967,7 @@ final class AppModel {
     var assistantModels: [SessionKey: String] = [:]
 
     /// A missing preference is the hub's compatibility signal. The node chooses how to deliver a steer.
-    func followUpSteer(_ key: SessionKey, text: String, choice: Bool? = nil) -> Bool? {
+    func followUpSteer(_ key: SessionKey, text: String = "", choice: Bool? = nil) -> Bool? {
         guard let row = latest(key), row.canSend, text != "/clear", text != "/compact" else { return nil }
         let settings = key.group == (hub?.group ?? "") ? assistantConfig : heldAssistant(key.group)
         guard let preference = settings?.interjectBackground,
