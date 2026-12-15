@@ -306,23 +306,9 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return settings.NormalizeExtensionInstructionsMode(s.settings(ctx).ExtensionInstructionsMode), nil
 			},
 			set: s.setExtensionInstructionsMode},
-		{Setting: settings.ManagerEntry(settings.CompactInstructionsModeKey, getSet),
-			get: func(ctx context.Context) (string, error) { return settings.ReadCompact(ctx, s.store()).Mode, nil },
-			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-				return s.setCompactSetting(ctx, settings.CompactInstructionsModeKey, raw)
-			}},
-		{Setting: settings.ManagerEntry(settings.CompactInstructionsCustomKey, getSet),
-			get: func(ctx context.Context) (string, error) { return settings.ReadCompact(ctx, s.store()).Custom, nil },
-			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-				return s.setCompactSetting(ctx, settings.CompactInstructionsCustomKey, raw)
-			}},
-		{Setting: settings.ManagerEntry(settings.CompactSummaryMaxBytesKey, getSet),
-			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(settings.ReadCompact(ctx, s.store()).MaxBytes), nil
-			},
-			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-				return s.setCompactSetting(ctx, settings.CompactSummaryMaxBytesKey, raw)
-			}},
+		s.compactSetting(settings.CompactInstructionsModeKey, func(c prompts.CompactInstructionsConfig) string { return c.Mode }),
+		s.compactSetting(settings.CompactInstructionsCustomKey, func(c prompts.CompactInstructionsConfig) string { return c.Custom }),
+		s.compactSetting(settings.CompactSummaryMaxBytesKey, func(c prompts.CompactInstructionsConfig) string { return fmt.Sprint(c.MaxBytes) }),
 		s.offByDefaultBoolSetting("assistant.conversation_topics_context", "assistant-settings_tool.change_conversation_topics_context", getSet,
 			func(v *Settings) **bool { return &v.ConversationTopicsContext }),
 		s.offByDefaultBoolSetting("assistant.conversation_topics_auto", "assistant-settings_tool.change_conversation_topics_auto", getSet,
@@ -2699,31 +2685,34 @@ func (s *Service) setModelTiers(ctx context.Context, raw json.RawMessage) (*ownC
 	return ch, nil
 }
 
-// setCompactSetting validates and persists one independent-key compact setting (#32648); logic lives in settings.
-func (s *Service) setCompactSetting(ctx context.Context, key string, raw json.RawMessage) (*ownChange, error) {
-	if s.store() == nil {
-		return nil, errors.New("no database on this manager")
-	}
-	cs, err := settings.PrepareCompactSet(ctx, s.store(), key, raw)
-	if err != nil {
-		return nil, err
-	}
-	if !cs.Changed {
-		if cs.UnchangedKey != "" {
-			return &ownChange{summary: i18n.T(s.lang(ctx), cs.UnchangedKey)}, nil
-		}
-		return &ownChange{summary: key + " is unchanged"}, nil
-	}
-	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, cs.CardKey, i18n.Args(cs.CardArgs))
-	}, apply: func(ctx context.Context) (string, error) {
-		if err := settings.PersistCompactSet(ctx, s.store(), cs); err != nil {
-			return "", err
-		}
-		s.settingsChanged(ctx)
-		if cs.SavedKey != "" {
-			return i18n.T(s.lang(ctx), cs.SavedKey), nil
-		}
-		return key + " is " + cs.After, nil
-	}}, nil
+// compactSetting binds one independent-key compact setting; validation and card text live in the settings package (#32648).
+func (s *Service) compactSetting(key string, get func(prompts.CompactInstructionsConfig) string) ownSetting {
+	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}),
+		get: func(ctx context.Context) (string, error) { return get(settings.ReadCompact(ctx, s.store())), nil },
+		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			if s.store() == nil {
+				return nil, errors.New("no database on this manager")
+			}
+			cs, err := settings.PrepareCompactSet(ctx, s.store(), key, raw)
+			if err != nil {
+				return nil, err
+			}
+			if !cs.Changed() {
+				if u := cs.UnchangedKey(); u != "" {
+					return &ownChange{summary: i18n.T(s.lang(ctx), u)}, nil
+				}
+				return &ownChange{summary: key + " is unchanged"}, nil
+			}
+			return &ownChange{cardText: func(l i18n.Lang) string { return i18n.T(l, cs.CardKey(), i18n.Args(cs.CardArgs())) },
+				apply: func(ctx context.Context) (string, error) {
+					if err := settings.PersistCompactSet(ctx, s.store(), cs); err != nil {
+						return "", err
+					}
+					s.settingsChanged(ctx)
+					if k := cs.SavedKey(); k != "" {
+						return i18n.T(s.lang(ctx), k), nil
+					}
+					return key + " is " + cs.After(), nil
+				}}, nil
+		}}
 }

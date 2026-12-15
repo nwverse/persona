@@ -84,16 +84,10 @@ type CompactStore interface {
 	PutSetting(ctx context.Context, key string, value any) error
 }
 
-// CompactValues is the resolved owner configuration for the additional compact instruction.
-type CompactValues struct {
-	Mode     string
-	Custom   string
-	MaxBytes int
-}
-
-// ReadCompact loads the three independent keys, applying the upstream defaults. A nil store yields defaults.
-func ReadCompact(ctx context.Context, st CompactStore) CompactValues {
-	v := CompactValues{Mode: CompactInstructionsModeDefault, MaxBytes: DefaultCompactSummaryMaxBytes}
+// ReadCompact loads the three independent keys into the prompts config (Language left unset), applying defaults.
+// A nil store yields defaults.
+func ReadCompact(ctx context.Context, st CompactStore) prompts.CompactInstructionsConfig {
+	v := prompts.CompactInstructionsConfig{Mode: CompactInstructionsModeDefault, MaxBytes: DefaultCompactSummaryMaxBytes}
 	if st == nil {
 		return v
 	}
@@ -115,77 +109,71 @@ func ReadCompact(ctx context.Context, st CompactStore) CompactValues {
 // RenderCompact renders the configured additional instruction for a language.
 func RenderCompact(ctx context.Context, st CompactStore, language string) string {
 	v := ReadCompact(ctx, st)
-	return prompts.RenderConfiguredCompactInstructions(prompts.CompactInstructionsConfig{
-		Language: language, Mode: v.Mode, Custom: v.Custom, MaxBytes: v.MaxBytes,
-	})
-}
-
-// RenderCompactPtr returns the instruction as a non-nil pointer so the wire distinguishes an intentional empty
-// value ("none" mode) from a field an older hub omitted.
-func RenderCompactPtr(ctx context.Context, st CompactStore, language string) *string {
-	s := RenderCompact(ctx, st, language)
-	return &s
+	v.Language = language
+	return prompts.RenderConfiguredCompactInstructions(v)
 }
 
 // CompactStringPtr is the presence marker used by the wire result.
 func CompactStringPtr(s string) *string { return &s }
 
-// CompactSet is the validated intent of one compact setting write, ready for the root approval card and store.
-type CompactSet struct {
-	Key          string
-	Before       string
-	After        string
-	Changed      bool
-	CardKey      string
-	CardArgs     map[string]any
-	SavedKey     string
-	UnchangedKey string
-	IsInt        bool
-	IntValue     int
+// compactSet is the validated intent of one write. It stays unexported so the domain layer gains no new exported
+// record; callers receive it from PrepareCompactSet and use the exported accessors.
+type compactSet struct {
+	key, after, cardKey, savedKey, unchangedKey string
+	cardArgs                                    map[string]any
+	changed, isInt                              bool
+	intValue                                    int
 }
 
+func (c compactSet) Changed() bool            { return c.changed }
+func (c compactSet) After() string            { return c.after }
+func (c compactSet) CardKey() string          { return c.cardKey }
+func (c compactSet) CardArgs() map[string]any { return c.cardArgs }
+func (c compactSet) SavedKey() string         { return c.savedKey }
+func (c compactSet) UnchangedKey() string     { return c.unchangedKey }
+
 // PrepareCompactSet validates raw JSON for one of the three keys and resolves before/after and card localization.
-func PrepareCompactSet(ctx context.Context, st CompactStore, key string, raw json.RawMessage) (CompactSet, error) {
+func PrepareCompactSet(ctx context.Context, st CompactStore, key string, raw json.RawMessage) (compactSet, error) {
 	cur := ReadCompact(ctx, st)
 	switch key {
 	case CompactInstructionsModeKey:
 		mode, err := ParseCompactInstructionsModeSetting(raw)
 		if err != nil {
-			return CompactSet{}, err
+			return compactSet{}, err
 		}
-		return CompactSet{Key: key, Before: cur.Mode, After: mode, Changed: mode != cur.Mode,
-			CardKey: "assistant-settings_tool.change_compact_instructions_mode", CardArgs: map[string]any{"before": cur.Mode, "after": mode}}, nil
+		return compactSet{key: key, after: mode, changed: mode != cur.Mode,
+			cardKey: "assistant-settings_tool.change_compact_instructions_mode", cardArgs: map[string]any{"before": cur.Mode, "after": mode}}, nil
 	case CompactInstructionsCustomKey:
 		var text string
 		if err := json.Unmarshal(raw, &text); err != nil {
-			return CompactSet{}, i18n.Err("assistant-settings_tool.bad_compact_instructions_custom")
+			return compactSet{}, i18n.Err("assistant-settings_tool.bad_compact_instructions_custom")
 		}
 		text, err := ValidateCompactInstructionsCustom(text)
 		if err != nil {
-			return CompactSet{}, err
+			return compactSet{}, err
 		}
 		b, a := ChangedExcerpt(cur.Custom, text)
-		return CompactSet{Key: key, Before: cur.Custom, After: text, Changed: text != cur.Custom,
-			CardKey: "assistant-settings_tool.change_compact_instructions_custom", CardArgs: map[string]any{"before": b, "after": a}}, nil
+		return compactSet{key: key, after: text, changed: text != cur.Custom,
+			cardKey: "assistant-settings_tool.change_compact_instructions_custom", cardArgs: map[string]any{"before": b, "after": a}}, nil
 	default:
 		var n int
 		if err := json.Unmarshal(raw, &n); err != nil || !ValidCompactSummaryMaxBytes(n) {
-			return CompactSet{}, i18n.Err("assistant-settings_tool.bad_compact_summary_max_bytes")
+			return compactSet{}, i18n.Err("assistant-settings_tool.bad_compact_summary_max_bytes")
 		}
-		return CompactSet{Key: key, Before: strconv.Itoa(cur.MaxBytes), After: strconv.Itoa(n), Changed: n != cur.MaxBytes,
-			CardKey:      "assistant-settings_tool.change_compact_summary_max_bytes",
-			CardArgs:     map[string]any{"before": strconv.Itoa(cur.MaxBytes), "after": strconv.Itoa(n)},
-			SavedKey:     "assistant-settings_tool.saved_compact_summary_max_bytes",
-			UnchangedKey: "assistant-settings_tool.compact_summary_max_bytes_unchanged", IsInt: true, IntValue: n}, nil
+		return compactSet{key: key, after: strconv.Itoa(n), changed: n != cur.MaxBytes, isInt: true, intValue: n,
+			cardKey:      "assistant-settings_tool.change_compact_summary_max_bytes",
+			cardArgs:     map[string]any{"before": strconv.Itoa(cur.MaxBytes), "after": strconv.Itoa(n)},
+			savedKey:     "assistant-settings_tool.saved_compact_summary_max_bytes",
+			unchangedKey: "assistant-settings_tool.compact_summary_max_bytes_unchanged"}, nil
 	}
 }
 
 // PersistCompactSet writes the validated value through the independent settings key.
-func PersistCompactSet(ctx context.Context, st CompactStore, cs CompactSet) error {
-	if cs.IsInt {
-		return st.PutSetting(ctx, cs.Key, cs.IntValue)
+func PersistCompactSet(ctx context.Context, st CompactStore, cs compactSet) error {
+	if cs.isInt {
+		return st.PutSetting(ctx, cs.key, cs.intValue)
 	}
-	return st.PutSetting(ctx, cs.Key, cs.After)
+	return st.PutSetting(ctx, cs.key, cs.after)
 }
 
 // ValidateCompactInstructionsCustom trims and validates owner text.

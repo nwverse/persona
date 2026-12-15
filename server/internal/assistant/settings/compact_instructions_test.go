@@ -55,7 +55,7 @@ func TestCompactPrepareAndPersist(t *testing.T) {
 	st := &compactStore{values: map[string]any{}}
 
 	mode, err := PrepareCompactSet(ctx, st, CompactInstructionsModeKey, json.RawMessage(`"none"`))
-	if err != nil || !mode.Changed || mode.After != "none" {
+	if err != nil || !mode.changed || mode.after != "none" {
 		t.Fatalf("prepare mode: %+v err=%v", mode, err)
 	}
 	if err := PersistCompactSet(ctx, st, mode); err != nil {
@@ -66,7 +66,7 @@ func TestCompactPrepareAndPersist(t *testing.T) {
 	}
 
 	zero, err := PrepareCompactSet(ctx, st, CompactSummaryMaxBytesKey, json.RawMessage(`0`))
-	if err != nil || !zero.IsInt || zero.IntValue != 0 {
+	if err != nil || !zero.isInt || zero.intValue != 0 {
 		t.Fatalf("prepare zero cap: %+v err=%v", zero, err)
 	}
 	if err := PersistCompactSet(ctx, st, zero); err != nil {
@@ -83,7 +83,7 @@ func TestCompactPrepareAndPersist(t *testing.T) {
 		t.Fatal("bogus mode must be rejected")
 	}
 	custom, err := PrepareCompactSet(ctx, st, CompactInstructionsCustomKey, json.RawMessage(`"  RULE  "`))
-	if err != nil || custom.After != "RULE" {
+	if err != nil || custom.After() != "RULE" {
 		t.Fatalf("custom trim: %+v err=%v", custom, err)
 	}
 }

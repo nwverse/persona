@@ -658,14 +658,12 @@ func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
 		n.logger.Printf("assistant context: %v", err)
 		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	}
-	// A non-nil pointer syncs: explicit "" is owner "none" and clears; nil (older/recovery hub) keeps the cache (#32648).
 	if res.CompactInstructions != nil {
-		instructions := *res.CompactInstructions
 		n.state.update(id, func(v *sessionState) bool {
-			if v.CompactInstructions == instructions {
+			if v.CompactInstructions == *res.CompactInstructions {
 				return false
 			}
-			v.CompactInstructions = instructions
+			v.CompactInstructions = *res.CompactInstructions
 			return true
 		})
 	}
