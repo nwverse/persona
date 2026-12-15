@@ -14,10 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/spendcap"
 )
 
-// cardSpendingCap is the ledger source the root records for the spending-cap owner notice; it must match the
-// cardSpendingCap constant in the assistant root's card_layers.go.
-const cardSpendingCap = "spending_cap"
-
 // withCard tags a push's card-ledger source through the shared platform context key the assistant root reads.
 func withCard(ctx context.Context, source string) context.Context {
 	return platform.WithCardSource(ctx, source)
@@ -131,7 +127,7 @@ func (c *Component) notifySpendingCap(ctx context.Context, notice assistantwire.
 		RelatedKey: "spending_cap:" + notice.Window,
 		GateClass:  assistantwire.PushGateUrgent,
 	}
-	c.host.Push(withCard(ctx, cardSpendingCap), n)
+	c.host.Push(withCard(ctx, platform.CardSourceSpendingCap), n)
 	c.host.Event(ctx, map[string]any{
 		"type":   assistantwire.EventSpendingCapExceeded,
 		"notice": notice,
