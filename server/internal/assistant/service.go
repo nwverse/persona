@@ -1558,10 +1558,7 @@ func (s *Service) buildSnapshot(ctx context.Context) Snapshot {
 	// The same canonical name as the direction tree is the active conversation's
 	// identity on every client. Keep its stored ordinary title for when it ends.
 	for id, name := range s.directionSessionNames(ctx, cfg, titles) {
-		if d := s.directionOf(id); d != nil && d.Outside != nil {
-			continue // this is a direction, not a conversation to decorate
-		}
-		if name != "" {
+		if d := s.directionOf(id); name != "" && (d == nil || d.Outside == nil) {
 			view(id, s.directionMachine(ctx, cfg, id)).Title = name
 		}
 	}
