@@ -342,7 +342,8 @@ func TestLoadHandoffSpoofedAndPrivateMarketRemainFailClosed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r, _, id, logs := loadStandardConflict(t, edit)
 			p := r.Snapshot(id)
-			if p.Record.Enabled || p.Record.VerifiedBuiltinPredecessor() || !p.ReadOnly() || !errors.Is(p.problemErr, ErrIdentity) ||
+			if p.Record.Enabled || p.Record.VerifiedBuiltinPredecessor() || p.Record.TrustedBuiltin() || r.ContributionProvider(t.Context(), p) ||
+				!p.ReadOnly() || !errors.Is(p.problemErr, ErrIdentity) ||
 				!strings.Contains(logs, "source=unofficial_or_unsigned") {
 				t.Fatalf("expected isolation: %s %s", p.Problem, logs)
 			}

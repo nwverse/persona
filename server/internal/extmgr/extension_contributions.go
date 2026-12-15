@@ -100,11 +100,13 @@ func (h *Manager) contributionRoutes(api *http.ServeMux) {
 			return
 		}
 		if code, err := p.ReadOnlyError(); err != nil {
+			if code == "read_only" {
+				err = i18n.Err("hub-extension_contributions.read_only", i18n.Args{"id": p.Record.ID})
+			}
 			writeExtensionResponseError(w, r, http.StatusConflict, code, err)
 			return
 		}
-		switch {
-		case p.Full.SwitchedElsewhere(point, cid):
+		if p.Full.SwitchedElsewhere(point, cid) {
 			connectorID := cid
 			if point == "channel" {
 				for _, c := range p.Full.Channels() {
@@ -121,7 +123,7 @@ func (h *Manager) contributionRoutes(api *http.ServeMux) {
 				writeErr(w, http.StatusInternalServerError, err)
 				return
 			}
-		default:
+		} else {
 			if err := ps.reg.SetContribution(r.Context(), p.Record.ID, point, cid, *in.Enabled, actor(r)); err != nil {
 				writeErrCode(w, http.StatusConflict, "read_only", err)
 				return
