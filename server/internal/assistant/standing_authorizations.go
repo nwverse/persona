@@ -297,8 +297,8 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 		applyChecksProposal: true,
 		decisionClass:       standingChangeDecisionClass(before.Authorizations, after.Authorizations),
 		preview: &settingChangePreview{
-			before: redactJSONForPreview(oldJSON),
-			after:  redactJSONForPreview(newJSON),
+			before: settings.RedactJSONForPreview(oldJSON),
+			after:  settings.RedactJSONForPreview(newJSON),
 		},
 		proposalDigest: settingProposalDigest(standingAuthorizationsKey, "set", string(oldJSON), string(newJSON)),
 		cardDiff: func(l i18n.Lang) *settings.CardDiff {

@@ -132,6 +132,25 @@ func (c compactSet) CardArgs() map[string]any { return c.cardArgs }
 func (c compactSet) SavedKey() string         { return c.savedKey }
 func (c compactSet) UnchangedKey() string     { return c.unchangedKey }
 
+// CardText is the approval-card text in l. It matches ownChange.cardText's signature.
+func (c compactSet) CardText(l i18n.Lang) string { return i18n.T(l, c.cardKey, i18n.Args(c.cardArgs)) }
+
+// UnchangedText is the no-op summary in l.
+func (c compactSet) UnchangedText(l i18n.Lang, key string) string {
+	if c.unchangedKey != "" {
+		return i18n.T(l, c.unchangedKey)
+	}
+	return key + " is unchanged"
+}
+
+// SavedText is the post-apply result line in l.
+func (c compactSet) SavedText(l i18n.Lang, key string) string {
+	if c.savedKey != "" {
+		return i18n.T(l, c.savedKey)
+	}
+	return key + " is " + c.after
+}
+
 // PrepareCompactSet validates raw JSON for one of the three keys and resolves before/after and card localization.
 func PrepareCompactSet(ctx context.Context, st CompactStore, key string, raw json.RawMessage) (compactSet, error) {
 	cur := ReadCompact(ctx, st)

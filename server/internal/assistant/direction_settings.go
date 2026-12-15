@@ -98,7 +98,7 @@ func directionPromptEdit(before string, raw json.RawMessage) (string, error) {
 // directionPromptChanged returns the changed text with nearby context, so a late edit remains visible after the
 // card's display clip instead of showing the same unchanged prefix on both sides. Inputs are valid UTF-8.
 func directionPromptChanged(before, after string) (string, string) {
-	return changedExcerpt(before, after)
+	return settings.ChangedExcerpt(before, after)
 }
 
 // setDirectionPromptSetting prepares a card against the exact notes_at read. Approval applies that same computed edit,

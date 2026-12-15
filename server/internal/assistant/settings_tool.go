@@ -120,13 +120,6 @@ func (c *ownChange) effectiveDigest(key, action, cardText string) string {
 }
 
 func isSensitiveSettingKey(key string) bool { return settings.SensitiveKey(key) }
-func changedExcerpt(before, after string) (string, string) {
-	return settings.ChangedExcerpt(before, after)
-}
-func redactJSONForPreview(raw json.RawMessage) string { return settings.RedactJSONForPreview(raw) }
-func redactSensitiveSummary(title, action string) string {
-	return settings.RedactSensitiveSummary(title, action)
-}
 
 func (c *ownChange) approvalPreview(l i18n.Lang, title, footer string, sensitive bool) *settings.Preview {
 	if sensitive {
@@ -886,7 +879,7 @@ func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key
 	title := settingCardTitle(o, l)
 	cardSummary := proposal
 	if sensitive {
-		cardSummary = redactSensitiveSummary(title, action)
+		cardSummary = settings.RedactSensitiveSummary(title, action)
 	}
 	prev := ch.approvalPreview(l, title, "", sensitive)
 	class := ch.decisionClass
@@ -995,7 +988,7 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	title := settingCardTitle(o, l)
 	cardSummary := proposal
 	if sensitive {
-		cardSummary = redactSensitiveSummary(title, action)
+		cardSummary = settings.RedactSensitiveSummary(title, action)
 	}
 	if execution != nil {
 		if change.apply == nil || !ownerChangeMatches(change, cardSummary, expectedDigest, execution.Item) {
@@ -1360,7 +1353,7 @@ func (s *Service) setNotes(ctx context.Context, v json.RawMessage) (*ownChange, 
 	if s.store() == nil {
 		return nil, errors.New("no database on this hub")
 	}
-	shownBefore, shownAfter := changedExcerpt(before, text)
+	shownBefore, shownAfter := settings.ChangedExcerpt(before, text)
 	applyFn := func(ctx context.Context) (string, error) {
 		if _, err := s.updateSettingsChecked(ctx, func(v *Settings) error {
 			v.Notes = &text
@@ -2685,34 +2678,27 @@ func (s *Service) setModelTiers(ctx context.Context, raw json.RawMessage) (*ownC
 	return ch, nil
 }
 
-// compactSetting binds one independent-key compact setting; validation and card text live in the settings package (#32648).
+// compactSetting binds one independent-key compact setting; validation and card text live in settings (#32648).
 func (s *Service) compactSetting(key string, get func(prompts.CompactInstructionsConfig) string) ownSetting {
-	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}),
-		get: func(ctx context.Context) (string, error) { return get(settings.ReadCompact(ctx, s.store())), nil },
-		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-			if s.store() == nil {
-				return nil, errors.New("no database on this manager")
+	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}), get: func(ctx context.Context) (string, error) {
+		return get(settings.ReadCompact(ctx, s.store())), nil
+	}, set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+		if s.store() == nil {
+			return nil, errors.New("no database on this manager")
+		}
+		cs, err := settings.PrepareCompactSet(ctx, s.store(), key, raw)
+		if err != nil {
+			return nil, err
+		}
+		if !cs.Changed() {
+			return &ownChange{summary: cs.UnchangedText(s.lang(ctx), key)}, nil
+		}
+		return &ownChange{cardText: cs.CardText, apply: func(ctx context.Context) (string, error) {
+			if err := settings.PersistCompactSet(ctx, s.store(), cs); err != nil {
+				return "", err
 			}
-			cs, err := settings.PrepareCompactSet(ctx, s.store(), key, raw)
-			if err != nil {
-				return nil, err
-			}
-			if !cs.Changed() {
-				if u := cs.UnchangedKey(); u != "" {
-					return &ownChange{summary: i18n.T(s.lang(ctx), u)}, nil
-				}
-				return &ownChange{summary: key + " is unchanged"}, nil
-			}
-			return &ownChange{cardText: func(l i18n.Lang) string { return i18n.T(l, cs.CardKey(), i18n.Args(cs.CardArgs())) },
-				apply: func(ctx context.Context) (string, error) {
-					if err := settings.PersistCompactSet(ctx, s.store(), cs); err != nil {
-						return "", err
-					}
-					s.settingsChanged(ctx)
-					if k := cs.SavedKey(); k != "" {
-						return i18n.T(s.lang(ctx), k), nil
-					}
-					return key + " is " + cs.After(), nil
-				}}, nil
-		}}
+			s.settingsChanged(ctx)
+			return cs.SavedText(s.lang(ctx), key), nil
+		}}, nil
+	}}
 }
