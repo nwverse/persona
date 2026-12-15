@@ -4,11 +4,54 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+// HookSnippet bounds and flattens text before it enters a hook event or permission card.
+func HookSnippet(s string, most int) string {
+	s = wire.AssistantCardText(s)
+	// One pass instead of strings.Fields, Join and []rune over the whole reply: runs of white space become one space,
+	// leading and trailing space go, and the walk stops once there is more than most runes to show.
+	var out strings.Builder
+	out.Grow(min(len(s), most*utf8.UTFMax))
+	runes, space := 0, false
+	for i, r := range s {
+		if unicode.IsSpace(r) {
+			space = out.Len() > 0
+			continue
+		}
+		if space {
+			if runes == most {
+				return truncatedSnippet(out.String())
+			}
+			out.WriteByte(' ')
+			runes++
+			space = false
+		}
+		if runes == most {
+			return truncatedSnippet(out.String())
+		}
+		_, n := utf8.DecodeRuneInString(s[i:])
+		out.WriteString(s[i : i+n])
+		runes++
+	}
+	return out.String()
+}
+
+// truncatedSnippet ends a cut snippet with "…". Like the string([]rune) it replaces, a cut snippet has each
+// invalid UTF-8 byte as U+FFFD; an uncut one keeps the bytes it had.
+func truncatedSnippet(s string) string {
+	if !utf8.ValidString(s) {
+		s = string([]rune(s))
+	}
+	return s + "…"
+}
 
 // StopSignature identifies the same final reply across repeated Stop hooks.
 func StopSignature(reply string) string {

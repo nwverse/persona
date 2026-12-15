@@ -37,6 +37,30 @@ type FeedReportBody struct {
 	Later bool `json:"later,omitempty"`
 }
 
+// WorkerReportFields is the content and runtime request shared by worker reports.
+type WorkerReportFields struct {
+	Kind        string         `json:"kind"`
+	Text        string         `json:"text"`
+	Evidence    []string       `json:"evidence"`
+	Step        int            `json:"step"`
+	Steps       int            `json:"steps"`
+	Urgent      *bool          `json:"urgent"`
+	Phase       *TaskPhase     `json:"phase"`
+	Wait        *TaskWaitState `json:"wait_state"`
+	PR          string         `json:"delivery_pr"`
+	Head        string         `json:"head"`
+	ArtifactRef string         `json:"artifact_ref"`
+	Verdict     string         `json:"verdict"`
+}
+
+func (r WorkerReportFields) ValidKind() bool {
+	switch r.Kind {
+	case "progress", "question", "blocked", "done":
+		return true
+	}
+	return false
+}
+
 // FeedAnsweredBody is the body of a line of kind "answered", the conversation's record of a task's card the user dealt
 // with (internal/assistant/cardanswer.FeedBody writes it): a line for the collapsed row, and every question with its
 // answer in full for when the row is opened (#1231). Question and Answer stay one clipped line each: older apps draw

@@ -1011,8 +1011,15 @@ class CoreUIGovernanceTests(CommandCase):
         manifest = "browser-extension/manifest.json"
         catalog = slots.local()
         files = {path: (ROOT / path).read_text(encoding="utf-8") for path in (popup, manifest)}
-        controls = discovery.system_entries(popup, files[popup])
-        self.assertLessEqual(catalog.roles[popup]["bindings"], {key[0] for _, key, _ in controls})
+        # The catalog retains bindings when a control becomes an opt-in preference.
+        markup = discovery.Markup(popup)
+        preferences = markup.preferences.copy()
+        markup.feed(files[popup])
+        markup.close()
+        self.assertFalse(markup.preferences, "Expected an unchecked input for each popup preference")
+        controls = {key[0] for _, key, _ in markup.entries}
+        self.assertFalse(controls & preferences)
+        self.assertLessEqual(catalog.roles[popup]["bindings"], controls | preferences)
         data = json.loads(files[manifest])
         self.assertLessEqual(set.union(*catalog.roles[manifest].values()), set(data))
 
@@ -1024,12 +1031,13 @@ class CoreUIGovernanceTests(CommandCase):
         self.git("merge", "-q", "main")
         data["commands"]["inspect"] = {"description": "Inspect"}
         self.write(manifest, json.dumps(data))
-        self.write(popup, files[popup] + '<input type="checkbox" id="export">')
-        self.commit("Add an extension switch and a command")
+        self.write(popup, files[popup] + '<input type="checkbox" id="export"><button id="publish">Publish</button>')
+        self.commit("Add an extension switch, button and command")
         code, _, error = self.ui()
         self.assertEqual(code, 1, error)
         self.assertIn("inspect", error)
         self.assertIn("export", error)
+        self.assertIn("publish", error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_core_mounts_of_optional_modules_count(self):
@@ -1223,6 +1231,18 @@ class CoreUIGovernanceTests(CommandCase):
             for path, (_, _, kind) in hosts.items():
                 self.assertTrue(any(line.startswith(path + ':') and '1 new ' + kind in line
                                     for line in error.splitlines()), error)
+
+    def test_loom_screen_discovery_in_git_delta(self):
+        path = "apple/Mac/Sources/PersonaMacLoom/Screens/new.loom"
+        self.write(path.replace(".loom", ".test.loom"), 'Button("Fixture") { emit("mock") }')
+        self.commit("Add a Loom fixture")
+        self.assertEqual(self.ui()[0], 0)
+        self.write(path, 'slot actions { Button(title) { emit("export") } }')
+        self.commit("Introduce a Loom screen")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn(path, error)
+        self.assertIn("export", error)
 
     def check_single_native_action(self, path, anchor):
         source = (ROOT / path).read_text(encoding="utf-8")

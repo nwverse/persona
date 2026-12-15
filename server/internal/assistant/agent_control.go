@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -1103,10 +1101,7 @@ func criteriaWords(list []string, v *Supervision) string {
 	if len(list) == 0 && v != nil {
 		list = v.DoneWhen
 	}
-	if len(list) == 0 {
-		return "not set (judge by what the task is for; set it with task_scope)"
-	}
-	return strconv.Quote(strings.Join(list, "; "))
+	return supervisequeue.CriteriaWords(list)
 }
 
 type reportBody = assistantwire.FeedReportBody
@@ -1119,11 +1114,9 @@ const (
 	upReportDone     = "done"
 )
 
-// reportLimit / reportWindow bound how often one agent reports (each report can start a turn of the main
-// conversation: it is not to be flooded).
 const (
-	reportLimit  = 10
-	reportWindow = 10 * time.Minute
+	reportLimit  = supervisequeue.WorkerReportLimit
+	reportWindow = supervisequeue.WorkerReportWindow
 )
 
 // joinReports is two reports of the same kind waiting together (cur first, then g): what both said and showed, so
@@ -1136,9 +1129,7 @@ func joinReports(cur, g superviseSignal) superviseSignal {
 	g.At = cur.At
 	// A call's permission observation cannot vouch for a report made by another call.
 	g.SourcePermission = proto.SourcePermission{}
-	if cur.Detail != "" && cur.Detail != g.Detail {
-		g.Detail = clipMiddle(cur.Detail+"\n—\n"+g.Detail, 3000)
-	}
+	g.Detail = supervisequeue.JoinReportDetail(cur.Detail, g.Detail)
 	g.Evidence = supervisequeue.JoinReportEvidence(cur.Evidence, g.Evidence)
 	if g.Step == 0 {
 		g.Step, g.Steps = cur.Step, cur.Steps
@@ -1203,8 +1194,7 @@ type queuedReportDeliveryKey struct{}
 // same feed identity on retry, including after a manager restart.
 func (s *Service) appendReportFeed(ctx context.Context, conversation, todo string, body reportBody) error {
 	if key, _ := ctx.Value(queuedReportDeliveryKey{}).(string); key != "" {
-		id := fmt.Sprintf("feed_report_%x", sha256.Sum256([]byte(key)))
-		_, err := s.appendFeedOnce(ctx, id, conversation, feedReport, todo, body)
+		_, err := s.appendFeedOnce(ctx, supervisequeue.ReportFeedID(key), conversation, feedReport, todo, body)
 		return err
 	}
 	_, err := s.appendFeed(ctx, conversation, feedReport, todo, body)
@@ -1220,27 +1210,14 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	var a struct {
 		assistantwire.ReadonlyStopDetails
-		ReportID   string                       `json:"report_id"`
-		ReportTask string                       `json:"report_todo_id"`
-		ReportedAt time.Time                    `json:"reported_at"`
-		Kind       string                       `json:"kind"`
-		Text       string                       `json:"text"`
-		Evidence   []string                     `json:"evidence"`
-		Step       int                          `json:"step"`
-		Steps      int                          `json:"steps"`
-		Urgent     *bool                        `json:"urgent"`
-		Criteria   []criterionReport            `json:"criteria"`
-		Handoff    *taskHandoffReceipt          `json:"handoff_receipt"`
-		Findings   *[]investigationFinding      `json:"findings"`
-		Phase      *assistantwire.TaskPhase     `json:"phase"`
-		Wait       *assistantwire.TaskWaitState `json:"wait_state"`
-		PR         string                       `json:"delivery_pr"`
-		Watch      *agentParkWatchRequest       `json:"watch"`
-		// The collaboration pipeline's stage contract (role_pipeline.go): the commit this stage produced or
-		// checked, the artifact it hands on, and a review's verdict.
-		Head        string `json:"head"`
-		ArtifactRef string `json:"artifact_ref"`
-		Verdict     string `json:"verdict"`
+		assistantwire.WorkerReportFields
+		ReportID   string                  `json:"report_id"`
+		ReportTask string                  `json:"report_todo_id"`
+		ReportedAt time.Time               `json:"reported_at"`
+		Criteria   []criterionReport       `json:"criteria"`
+		Handoff    *taskHandoffReceipt     `json:"handoff_receipt"`
+		Findings   *[]investigationFinding `json:"findings"`
+		Watch      *agentParkWatchRequest  `json:"watch"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", supervisequeue.FormatReportArgsError(err)
@@ -1252,9 +1229,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 		a.Kind, a.Text = upReportBlocked, supervisequeue.ReadonlyStopText(s.lang(ctx), a.ReadonlyStopDetails)
 	}
-	switch a.Kind {
-	case upReportProgress, upReportQuestion, upReportBlocked, upReportDone:
-	default:
+	if !a.ValidKind() {
 		return "", fmt.Errorf("kind must be progress, question, blocked or done")
 	}
 	if a.Kind == upReportBlocked {

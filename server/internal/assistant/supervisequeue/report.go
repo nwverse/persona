@@ -1,19 +1,46 @@
 package supervisequeue
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const ReadonlyStopKey = "readonly-stop:"
+
+// Worker reports and decision notes share the same rate limits.
+const (
+	WorkerReportLimit  = 10
+	WorkerReportWindow = 10 * time.Minute
+)
+
+func CriteriaWords(list []string) string {
+	if len(list) == 0 {
+		return "not set (judge by what the task is for; set it with task_scope)"
+	}
+	return strconv.Quote(strings.Join(list, "; "))
+}
+
+func JoinReportDetail(previous, next string) string {
+	if previous == "" || previous == next {
+		return next
+	}
+	return textfmt.ClipMiddle(previous+"\n—\n"+next, 3000)
+}
+
+func ReportFeedID(receiptKey string) string {
+	return fmt.Sprintf("feed_report_%x", sha256.Sum256([]byte(receiptKey)))
+}
 
 func ReadonlyStopText(lang i18n.Lang, input assistantwire.ReadonlyStopDetails) string {
 	details := assistantwire.NewReadonlyStopDetails(string(input.Tool), string(input.Reason))

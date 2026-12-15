@@ -3,7 +3,6 @@ package node
 import (
 	"cmp"
 	"context"
-	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"net"
@@ -14,9 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func reportRefused() proto.ToolResult {
-	return proto.ErrorResult(proto.ToolErrorDeclined, "This report could not be accepted for the current worker session.", 0)
-}
+var reportRefused = nodeclient.ReportRefused
 
 // submitWorkerReport handles only a worker's report. A pane or thread supplied
 // by the client must agree with the caller identified from the socket peer.
@@ -115,22 +112,19 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	var tag []byte
-	if json.Unmarshal(r.Input, &tag) != nil || !hmac.Equal(expected, tag) {
+	if !nodeclient.VerifyBoundReportTag(r.Input, expected) {
 		return json.Marshal(reportRefused())
 	}
 	session := n.cliAgentCaller(r)
-	var a struct {
-		Todo string `json:"report_todo_id"`
-	}
-	if json.Unmarshal(r.Args, &a) != nil {
+	todo, err := nodeclient.BoundReportTodo(r.Args)
+	if err != nil {
 		return json.Marshal(reportRefused())
 	}
 	// A completed worker may have exited before reconnect: only its persisted task binding stands in for a missing row.
-	if a.Todo != "" {
+	if todo != "" {
 		if current := n.reportTodo(r.SessionID); current == "" {
 			return nil, errors.New("worker task binding is not available")
-		} else if current != a.Todo {
+		} else if current != todo {
 			return json.Marshal(reportRefused())
 		}
 		session = cmp.Or(session, r.SessionID)
@@ -146,18 +140,8 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 	if session != r.SessionID || !n.workerReportAllowed(session) {
 		return json.Marshal(reportRefused())
 	}
-	params := map[string]any{"name": r.Name, "args": r.Args, "session_id": session, "assistant": false, "guest": false}
-	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	var result proto.ToolResult
-	method := "mcp.call"
-	if r.Kind == nodeclient.ReadonlyStopReport {
-		method = assistantwire.NodeReadonlyStop
-	}
-	if err := n.peer.Call(callCtx, method, params, &result); err != nil {
-		if nodeclient.ReadonlyStopUnsupported(r.Kind, err) {
-			return json.Marshal(reportRefused())
-		}
+	result, err := nodeclient.CallBoundReport(ctx, r, session, n.peer.Call)
+	if err != nil {
 		return nil, err
 	}
 	n.toolViews.stripResult(session, r.Name, &result)
