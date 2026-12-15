@@ -79,7 +79,11 @@ func (r Registry) resolveSteps(track db.MigrationTrack, receipts []db.MigrationR
 	}
 	// A catalog entry proves historical identity even when the installation
 	// hasn't registered that step for execution.
-	for _, m := range db.MigrationSteps(track) {
+	catalog := r.catalog
+	if catalog == nil {
+		catalog = db.MigrationSteps
+	}
+	for _, m := range catalog(track) {
 		unit, registered := byFrom[m.FromGeneration]
 		from, known := byID[m.ID]
 		if (registered && unit.ID() != m.ID) || (known && from != m.FromGeneration) {

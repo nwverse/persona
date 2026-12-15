@@ -70,11 +70,16 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 	}
 	out.NodePackagesURL, out.NodePackagesProxy = h.nodePackages()
 	if h.upd != nil {
-		if id != assistantwire.AssistantID {
-			out.ManagerFromGeneration = publishedManagerPredecessor()
-		}
 		target, hold := h.upd.confirmedDevelopment()
-		if h.managerCan(id, devicewire.PublishedPackagesCapability) {
+		if id != assistantwire.AssistantID {
+			var err error
+			out.ManagerFromGeneration, err = managerPredecessor()
+			if err != nil {
+				h.logf("holding Manager update: %v", err)
+				target, hold = nil, true
+			}
+		}
+		if !hold && h.managerCan(id, devicewire.PublishedPackagesCapability) {
 			out.PublishedTarget = h.upd.publishedBuild()
 		}
 		if target != nil && id != assistantwire.AssistantID {
