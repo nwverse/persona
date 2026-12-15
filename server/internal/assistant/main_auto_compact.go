@@ -5,24 +5,77 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autocompact"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Automatic idle compaction for the main conversation (#14686): policy, transcript-load evaluation, and per-session
-// state live in internal/assistant/maincompact, and autocompact.go runs it. This file reads the settings for it (the
-// policy, each conversation's role, the conversations to track on a machine) and holds what other files call.
+// Automatic idle compaction for the main conversation and the direction leads (#14686): the policy, the
+// transcript-load evaluation and the per-session book live in internal/assistant/maincompact, and
+// internal/assistant/autocompact runs it. This file reads the settings for it (the policy, each conversation's role,
+// the conversations to track on a machine), answers its Host, and holds what other files call.
+
+// autoCompact is automatic compaction over the Service's book. The component holds no state of its own, so it is made
+// at each call.
+func (s *Service) autoCompact() *autocompact.Component {
+	return autocompact.New(autoCompactHost{s}, &s.mainAutoCompact)
+}
+
+// autoCompactHost is autocompact's Host, the Service in a field.
+type autoCompactHost struct{ s *Service }
+
+var _ autocompact.Host = autoCompactHost{}
+
+func (h autoCompactHost) Call(ctx context.Context, device, method string, params, out any) error {
+	return h.s.call(ctx, device, method, params, out)
+}
+func (h autoCompactHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
+
+// Settings reads the settings once: the policy, and compactRole on them for a conversation.
+func (h autoCompactHost) Settings(ctx context.Context) autocompact.View {
+	cfg := h.s.settings(ctx)
+	return autocompact.NewView(mainAutoCompactPolicyOf(cfg), func(machine, sid string) string {
+		return h.s.compactRole(ctx, cfg, machine, sid)
+	})
+}
+
+func (h autoCompactHost) ReadSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
+	return h.s.readMainSession(ctx, machine, sid)
+}
+func (h autoCompactHost) BackgroundRunning(sess proto.Session) bool { return backgroundRunning(sess) }
+func (h autoCompactHost) HasNonPreemptibleQueuedRelay(id string) bool {
+	return h.s.hasNonPreemptibleQueuedRelay(id)
+}
+func (h autoCompactHost) QueuedFor(id string) int { return h.s.queuedFor(id) }
+func (h autoCompactHost) MeetingTurnNow(machine, session string) bool {
+	return h.s.meetingTurnNow(machine, session)
+}
+func (h autoCompactHost) PendingQuestions() []proto.Interaction    { return h.s.pendingQuestions() }
+func (h autoCompactHost) FleetOn() bool                            { return h.s.fleetOn() }
+func (h autoCompactHost) PendingInteractions() []proto.Interaction { return h.s.pendingInteractions() }
+func (h autoCompactHost) SettleDelay(ctx context.Context) time.Duration {
+	return h.s.settleDelay(ctx)
+}
+func (h autoCompactHost) SchedulePendingSupervision() { h.s.schedulePendingSupervision() }
+
+// The names service.go, start.go and the root's tests call (the component's NoteInput, NoteTurnEnded, Schedule and
+// TurnSettled).
+
+func (s *Service) noteMainAutoCompactInput(machine, sid string) {
+	s.autoCompact().NoteInput(machine, sid)
+}
+func (s *Service) noteMainAutoCompactTurnEnded(ctx context.Context, machine, sid string) {
+	s.autoCompact().NoteTurnEnded(ctx, machine, sid)
+}
+func (s *Service) scheduleMainAutoCompact(ctx context.Context, settled func(context.Context, string, string), machine, sid string) {
+	s.autoCompact().Schedule(ctx, settled, machine, sid)
+}
+func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid string) {
+	s.autoCompact().TurnSettled(ctx, machine, sid)
+}
 
 func mainAutoCompactPolicyOf(cfg Settings) maincompact.Policy {
 	return maincompact.NewPolicy(idleAutoCompactOf(cfg), mainAutoCompactTurnEndOf(cfg), mainAutoCompactTokensOf(cfg), mainCompactWindowOf(cfg))
-}
-
-// mainAutoCompactSettings is the settings as automatic compaction reads them, at one read (mainAutoCompactView).
-func (s *Service) mainAutoCompactSettings(ctx context.Context) mainAutoCompactView {
-	cfg := s.settings(ctx)
-	return mainAutoCompactView{policy: mainAutoCompactPolicyOf(cfg), role: func(machine, sid string) string {
-		return s.compactRole(ctx, cfg, machine, sid)
-	}}
 }
 
 // isMainSession reports whether (machine, sid) is the currently configured main conversation.
@@ -68,7 +121,7 @@ func (s *Service) mainAutoCompactSessions(ctx context.Context, machine string, l
 			sids = append(sids, sid)
 		}
 	}
-	s.observeMainAutoCompactSessions(ctx, machine, sids, list)
+	s.autoCompact().ObserveSessions(ctx, machine, sids, list)
 }
 
 func (s *Service) mainAutoCompactInFlight(machine, sid string) bool {
@@ -92,7 +145,7 @@ func (s *Service) maybeCompactMainBeforeRelay(ctx context.Context, machine, sid 
 	if machine == "" || sid == "" || !isMainAutoCompactPreemptibleRelay(msg, queued) {
 		return 0, false, false
 	}
-	return s.compactMainBeforeRelay(ctx, machine, sid)
+	return s.autoCompact().BeforeRelay(ctx, machine, sid)
 }
 
 func (s *Service) readMainSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
