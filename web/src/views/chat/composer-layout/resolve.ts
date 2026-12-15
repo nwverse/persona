@@ -11,6 +11,8 @@ import {
   type ComposerStatusBarEntryID,
 } from "../composer-status-bar-placements";
 
+import { attachmentsMenuPlacementBinding, composerTrailingPlacementBinding, fixedChatKeys } from "../fixed-chat-placements";
+
 const meter = "core/composer.context-meter";
 const trigger = "core/composer.open-attachments";
 const permission = "core/composer.permission-mode";
@@ -34,6 +36,8 @@ export interface ComposerLayoutPlan {
   needsOverflowTrigger: boolean;
   leadingPermission: boolean;
   live: boolean;
+  resourceKinds: ReadonlySet<string>;
+  trailingActions: ReadonlySet<string>;
   plusMenuOrder: readonly ComposerPlusMenuEntryID[];
   visibility: Readonly<Record<ComposerEntryID, UIPlacementVisibility>>;
   variants: Readonly<Partial<Record<ComposerEntryID, string>>>;
@@ -104,6 +108,8 @@ export function planComposerBuckets(buckets: readonly UIPlacementBucket[], scene
     inComposer, bottomBar, overflow, hidden, needsOverflowTrigger,
     leadingPermission: visibility[permission] === "pinned" && (!unified || scene === "standalone" || !accepted.get(permission)?.slot),
     live: COMPOSER_ACTIONS_ENTRY_IDS.some((id) => accepted.has(id)),
+    resourceKinds: fixedChatKeys(buckets, attachmentsMenuPlacementBinding),
+    trailingActions: fixedChatKeys(buckets, composerTrailingPlacementBinding),
     visibility, variants, plusMenuOrder: order.filter(isMenuAction),
   };
 }

@@ -13,13 +13,20 @@
     },
     "builders": {
       "offers": "offeredHeaderActions",
-      "menu": ["own", "overflow", "overflowMenuItems"],
+      "menu": ["own", "overflow", "overflowMenuItems", "menuItems", "panelItems", "sessionItems", "archiveMenuItems"],
       "arrays": {
         "web/src/views/ConversationMenuItems.tsx": { "conversationMenuItems": "own" },
         "web/src/views/ConversationRowMenu.tsx": { "ConversationRowMenuBody": "baseItems" },
         "web/src/views/Sidebar.tsx": { "agentListItems": "items" },
         "web/src/views/agents/LocalAgentsTab.tsx": { "agentListItems": "items" },
         "web/src/views/tasks/TaskDetailView.tsx": { "TaskDetailView": "headerActions" },
+        "web/src/views/agent-menu-layout.ts": {
+          "groupAgentMenu": "top",
+          "groupAssistantMenu": "places",
+          "listAgentMenu": "head",
+          "archiveCloseItems": "items"
+        },
+        "web/src/views/assistant/AssistantChat.tsx": { "useAssistantMenu": "items" },
         "web/src/views/chat/MessageActions.tsx": {
           "messageActions": "out",
           "messageContextActions": "out"
@@ -67,6 +74,10 @@
         "web/src/views/agents/LocalAgentsTab.tsx": ["MarkSeenButton"],
         "web/src/views/ShellSwitch.tsx": ["ShellHeaderSlots", "ShellHeaderSlotsView", "ShellSwitchView"],
         "web/src/views/chat/ChatHeaderActions.tsx": ["ChatHeaderActions", "ChatHeaderActionItem"],
+        "web/src/views/chat/Composer.tsx": ["ComposerBody", "OverflowDictationButton"],
+        "web/src/views/chat/ComposerPanel.tsx": ["ComposerPanelView"],
+        "web/src/views/chat/SessionReviewMenuItem.tsx": ["SessionReviewMenuItem"],
+        "web/src/views/chat/TimelineHighlightsMenuItem.tsx": ["TimelineHighlightsMenuItem"],
         "web/src/views/chat/ComposerPinnedTool.tsx": ["ComposerPinnedTool"],
         "web/src/views/chat/MessageActions.tsx": ["MessageActions"],
         "web/src/views/chat/ReplyBar.tsx": ["MessageMenu", "ReplyBar", "TouchReplyBar"]

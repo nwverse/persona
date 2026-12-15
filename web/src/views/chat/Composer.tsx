@@ -211,7 +211,7 @@ function ComposerBody({
   planMode,
   onFocusChange,
   blocked,
-  action,
+  action: offeredAction,
   top,
 }: {
   draftKey: string;
@@ -758,6 +758,7 @@ function ComposerBody({
   const quickPrompts = useQuickPrompts(draft.startsWith("/"));
   const activeManager = useShownManager();
   const composerPlacements = useContext(ComposerLayout)!;
+  const action = offeredAction && composerPlacements.trailingActions.has(offeredAction.placementId) ? offeredAction : undefined;
   const privatePlacements = usePrivateUIPlacements();
   const privateGeneration = usePrivateUIPlacementsGeneration();
   const phoneViewport = useMedia(PHONE);
@@ -1353,7 +1354,7 @@ function ComposerBody({
             attach={editor ? undefined : machineId ? "files" : "images"}
             plan={planMode}
             menuPlacements={composerPlacements}
-            overflowControls={composerPlacements.overflow.filter(({ id }) => !isMenuAction(id)).map((entry) => {
+            renderOverflowControl={(entry) => {
               const { id } = entry;
               if (id === "module/voice/dictation") return !compact && !editor && !disabled && !blocked && !loadingDraft && (
                 <OverflowDictationButton key={id} onStart={() => {
@@ -1362,9 +1363,10 @@ function ComposerBody({
                 }} />
               );
               if (isStatusControl(id)) return <StatusControl key={id} entry={entry} />;
-              const control = id === "core/composer.model" ? trailing : leading;
-              return <Fragment key={id}>{control}</Fragment>;
-            })}
+              if (id === "core/composer.model") return <Fragment key={id}>{trailing}</Fragment>;
+              if (id === "core/composer.permission-mode") return <Fragment key={id}>{leading}</Fragment>;
+              return null;
+            }}
             onPick={(p) => pickPanel(p, null)}
             onClose={closePlus}
           />

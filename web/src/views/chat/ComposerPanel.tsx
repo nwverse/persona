@@ -36,7 +36,7 @@ import { StatusMark } from "../../ui/StatusMark";
 import { t } from "../../i18n";
 import { matchingSkills, type MentionSkill, type SkillSource } from "../../lib/skill-mentions";
 import type { ComposerPlusMenuEntryID } from "./composer-actions-placements";
-import type { ComposerLayoutPlan } from "./composer-layout/resolve";
+import { isMenuAction, planComposerBuckets, type ComposerEntry, type ComposerLayoutPlan } from "./composer-layout/resolve";
 
 export type { SkillCatalogState };
 
@@ -111,7 +111,7 @@ export interface ComposerPanelProps {
   /** Whether a narrow-screen Back gesture closes the `from="plus"` panel; defaults to true. */
   closeOnBack?: boolean;
   menuPlacements?: ComposerLayoutPlan;
-  overflowControls?: ReactNode[];
+  renderOverflowControl?: (entry: ComposerEntry) => ReactNode;
 }
 
 export interface MentionSource {
@@ -591,6 +591,14 @@ interface ComposerPanelViewProps extends MentionRowsBridgeProps {
   hiddenCount: number;
 }
 
+const nativeMenu = planComposerBuckets([], "standalone", false);
+
+function rowPlacement(kind: MentionRow["kind"]): ComposerPlusMenuEntryID | undefined {
+  if (kind === "file") return "core/composer.reference-file";
+  if (kind === "session") return "core/composer.reference-session";
+  if (kind === "skill") return "core/composer.reference-skill";
+}
+
 function ComposerPanelView({
   from,
   source,
@@ -604,7 +612,7 @@ function ComposerPanelView({
   onStatusChange,
   closeOnBack = true,
   menuPlacements,
-  overflowControls,
+  renderOverflowControl,
   hasSkillStatus,
   q,
   currentSearch,
@@ -614,7 +622,10 @@ function ComposerPanelView({
   hiddenCount,
   skillStatus,
 }: ComposerPanelViewProps) {
-  const plusPlacements = from === "plus" ? menuPlacements : undefined;
+  const plusPlacements = from === "plus" ? menuPlacements ?? nativeMenu : undefined;
+  const overflowControls = renderOverflowControl && plusPlacements?.overflow
+    .filter(({ id }) => !isMenuAction(id))
+    .map(renderOverflowControl);
   const searchLabel = t(source?.directions ? "chat-composerpanel.search_assistant" : source?.skills || hasSkillStatus ? "chat-composerpanel.search_skills" : "chat-composerpanel.search");
   const browsing = Boolean(source && browseTarget(q, source.cwd));
   const empty = !q.trim();
@@ -622,57 +633,30 @@ function ComposerPanelView({
 
   const entries = useMemo<Entry[]>(() => {
     const actions: Extract<Entry, { kind: "action" }>[] = [];
-    const activePlus = plusPlacements?.live ? plusPlacements : undefined;
-    if (activePlus) {
-      for (const id of activePlus.plusMenuOrder) {
-        if (id === "core/composer.attach-local" && attach && activePlus.visibility[id] === "more") {
-          actions.push({ kind: "action", action: "attach", label: t(attach === "files" ? "chat-composerpanel.add_files" : "chat-composerpanel.add_images"), icon: "clip", hint: attach === "files" ? t("chat-composerpanel.add_files_hint") : undefined });
-        } else if (id === "core/composer.attach-plan" && plan && activePlus.visibility[id] === "more") {
-          actions.push({ kind: "action", action: "plan", label: modeTitle("plan"), icon: permissionModeLook("plan").icon, checked: plan.on });
-        }
-      }
-    } else {
-      if (attach) {
+    const layout = plusPlacements ?? nativeMenu;
+    for (const id of layout.plusMenuOrder) {
+      if (layout.visibility[id] !== "more") continue;
+      if (id === "core/composer.attach-local" && attach) {
         actions.push({ kind: "action", action: "attach", label: t(attach === "files" ? "chat-composerpanel.add_files" : "chat-composerpanel.add_images"), icon: "clip", hint: attach === "files" ? t("chat-composerpanel.add_files_hint") : undefined });
+      } else if (id === "core/composer.attach-plan" && plan) {
+        actions.push({ kind: "action", action: "plan", label: modeTitle("plan"), icon: permissionModeLook("plan").icon, checked: plan.on });
       }
-      if (plan) actions.push({ kind: "action", action: "plan", label: modeTitle("plan"), icon: permissionModeLook("plan").icon, checked: plan.on });
     }
-    const rowPlacement = (row: MentionRow): ComposerPlusMenuEntryID | undefined => {
-      if (row.kind === "file") return "core/composer.reference-file";
-      if (row.kind === "session") return "core/composer.reference-session";
-      if (row.kind === "skill") return "core/composer.reference-skill";
-      return undefined;
-    };
-    const filteredRows = activePlus
-      ? rows.filter((row) => {
-          const pid = rowPlacement(row);
-          return !pid || activePlus.visibility[pid] !== "hidden";
-        })
-      : rows;
-    const orderedRows = activePlus && empty
-      ? (() => {
-          const managedRank = new Map<ComposerPlusMenuEntryID, number>();
-          activePlus.plusMenuOrder.forEach((id, idx) => {
-            if (id === "core/composer.reference-file" || id === "core/composer.reference-session" || id === "core/composer.reference-skill") {
-              managedRank.set(id, idx);
-            }
-          });
-          const byGroup = new Map<ComposerPlusMenuEntryID, MentionRow[]>();
-          const unmanaged: MentionRow[] = [];
-          for (const row of filteredRows) {
-            const pid = rowPlacement(row);
-            if (!pid) {
-              unmanaged.push(row);
-              continue;
-            }
-            const list = byGroup.get(pid);
-            if (list) list.push(row);
-            else byGroup.set(pid, [row]);
-          }
-          const sortedGroups = [...byGroup.keys()].sort((a, b) => (managedRank.get(a) ?? 0) - (managedRank.get(b) ?? 0));
-          return [...unmanaged, ...sortedGroups.flatMap((id) => byGroup.get(id) ?? [])];
-        })()
-      : filteredRows;
+
+    // The + menu accepts only registered categories. Keep individual matches and the typed @ picker in source order.
+    const orderedRows = plusPlacements ? rows.filter(({ kind }) => {
+      const id = rowPlacement(kind);
+      if (!id) return layout.resourceKinds.has(kind);
+      return layout.visibility[id] === "more" || layout.visibility[id] === "pinned";
+    }) : rows;
+    if (plusPlacements?.live && empty) {
+      // The shipped Assistant groups precede the movable groups. Stable sorting preserves order within each group.
+      const rank = (row: MentionRow) => {
+        const id = rowPlacement(row.kind);
+        return id ? layout.plusMenuOrder.indexOf(id) : -1;
+      };
+      orderedRows.sort((a, b) => rank(a) - rank(b));
+    }
     const resources: Extract<Entry, { kind: "row" }>[] = orderedRows.map((row) => ({ kind: "row", row }));
     if (browsing) return resources;
     if (from === "at" && empty) {
