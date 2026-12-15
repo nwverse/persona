@@ -76,6 +76,18 @@ func TestSixFullSections(t *testing.T) {
 	}
 }
 
+func TestOmittedWaitStillPreventsEmptyClaim(t *testing.T) {
+	d := prompts.CompactRecovery{Waits: []prompts.RecoveryEntry{{Source: strings.Repeat("&", 6144), Text: "ask"}}}
+	for _, tc := range []struct{ lang, more, zero string }{
+		{"en", "1 more.", "actions: 0"}, {"ja", "残り 1 件", "0件です"}, {"zh-Hans", "另有 1 条", "0 张"},
+	} {
+		got := Assemble(tc.lang, "checkpoint", d, 3072, false)
+		if !strings.Contains(got, tc.more) || strings.Contains(got, tc.zero) {
+			t.Fatal(got)
+		}
+	}
+}
+
 func TestDomainRules(t *testing.T) { domainrules.Check(t) }
 
 func TestWorkerAndA2AAlternatives(t *testing.T) {

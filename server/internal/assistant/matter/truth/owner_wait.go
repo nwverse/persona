@@ -64,7 +64,12 @@ func (p *Projection) add(id, kind string) {
 	p.ids[id] = true
 	p.cards = append(p.cards, prompts.RecoveryEntry{Source: id, Text: kind})
 }
-func (p *Projection) Ask(id string)      { p.add(id, "ask") }
+func (p *Projection) Ask(id string, related ...string) {
+	p.add(id, "ask")
+	for _, task := range related {
+		p.ids[task] = true
+	}
+}
 func (p *Projection) Plan(id string)     { p.add(id, "plan_start") }
 func (p *Projection) Approval(id string) { p.add(id, "approval") }
 func (p *Projection) Acceptance(id string, decision, briefing bool) {

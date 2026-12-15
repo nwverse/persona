@@ -358,3 +358,52 @@ func TestCompactRecoveryPinsSkipSlashCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactRecoveryOriginlessQuestion(t *testing.T) {
+	e := newAskTodoEnv(t, nil)
+	e.expire()
+	todo := e.onlyAskTodo()
+	if todo.Origin != "" {
+		t.Fatal("expected a question without a task origin")
+	}
+	for _, tc := range []struct {
+		sid          string
+		hidden, want bool
+	}{
+		{"c1x1x1", false, true}, {"other", false, false}, {"m1", false, true}, {"m1", true, false},
+	} {
+		h := waitHost{s: e.s, machine: "server", sid: tc.sid, hidden: map[string]bool{"c1x1x1": tc.hidden}}
+		var d prompts.CompactRecovery
+		truth.Read(t.Context(), h).Apply(&d)
+		found := false
+		for _, w := range d.Waits {
+			if w.Source == todo.ID && w.Text == "ask" {
+				found = true
+			}
+		}
+		if found != tc.want {
+			t.Errorf("session %s hidden=%t got %v", tc.sid, tc.hidden, d.Waits)
+		}
+	}
+}
+
+func TestCompactRecoveryUnreachableWorker(t *testing.T) {
+	e := newTodoEnv(t, newMemA2AStore())
+	e.f.mu.Lock()
+	e.f.sessionsFail["box"] = 100
+	e.f.mu.Unlock()
+	todo := Todo{ID: "task", Agents: []TodoAgent{{MachineID: "box", SessionID: "worker"}}}
+	p := truth.Read(t.Context(), waitHost{s: e.s, machine: "server", sid: "main", todos: []Todo{todo}})
+	var d prompts.CompactRecovery
+	p.Apply(&d)
+	got := truth.Assemble("zh-Hans", "checkpoint", d, 6144, false)
+	if !strings.Contains(d.Unknown, "agents") || strings.Contains(got, "0 张") || !strings.Contains(got, "未能完整读取") {
+		t.Fatal(got)
+	}
+	item := truth.NewHandoff(todo.ID, "task", "waiting", "", time.Time{}, time.Time{})
+	item.Wait("owner", "check")
+	if b := truth.Pointer(p, item, func(_, _, _, b string, _ time.Time) string { return b }); b != "check" {
+		t.Fatal(b)
+	}
+	p.AuditSummary("waiting for user approval", func(string, ...any) { t.Fatal("unreachable worker triggered audit") })
+}

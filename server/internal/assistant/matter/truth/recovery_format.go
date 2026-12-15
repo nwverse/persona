@@ -15,7 +15,7 @@ import (
 )
 
 func Assemble(language, id string, data prompts.CompactRecovery, budget int, dedup bool) string {
-	d := prompts.CompactRecovery{Language: language, ID: id, Unknown: data.Unknown}
+	d := prompts.CompactRecovery{Language: language, ID: id, Unknown: data.Unknown, WaitCount: len(data.Waits)}
 	budget = min(budget, 6144)
 	render := func() string { return prompts.RenderCompactRecovery(d) }
 	if len(render()) > budget {

@@ -46,7 +46,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	var todos []Todo
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
-		if isWorker && (t.ID == worker.ID || isAskTodo(t.ID) && t.Origin == p.SessionID) || !isWorker && recoveryTodoInScope(*t, p.SessionID, main) {
+		if isWorker && t.ID == worker.ID || !isWorker && recoveryTodoInScope(*t, p.SessionID, main) {
 			todos = append(todos, copyTodoLocked(t))
 		}
 	}
@@ -336,7 +336,6 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	}
 	questions := slices.Clone(s.askTodos.List())
 	s.askTodos.Unlock()
-	open := map[string]bool{}
 	lists := machineSessions{}
 	refs := map[a2aRef][]string{{h.machine, h.sid}: {h.sid}}
 	cfg := s.settings(ctx)
@@ -362,7 +361,6 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		if t.DoneAt != nil {
 			continue
 		}
-		open[t.ID] = true
 		if t.Origin != "" && currentDelivery(t).waitsForOwner() {
 			p.Approval(t.ID)
 		}
@@ -381,10 +379,19 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 			p.Worker(t.ID, c, group == snapshotAgentAwaiting, group == snapshotAgentUnread)
 		}
 	}
-	for _, a := range askround.SnapshotLines(questions, time.UTC, time.Now(), len(questions), func(id string) bool { return open[id] }, func(askTodo) bool { return false }) {
-		p.Ask(a.TodoID)
-	}
+	// Question to-dos deliberately have no origin. Scope them by the asker
+	// recorded in the question book, including workers of visible tasks.
 	main := cfg.Main
+	open := func(id string) bool {
+		t, ok := s.todoNow(id)
+		return ok && t.DoneAt == nil && t.CancelledAt == nil
+	}
+	for _, a := range askround.SnapshotLines(questions, time.UTC, time.Now(), len(questions), open, func(askTodo) bool { return false }) {
+		related := refs[a2aRef{a.AskerMachine, a.Asker}]
+		if !h.hidden[a.Asker] && (len(related) > 0 || h.sid == main && h.machine == cfg.mainRouteMachine()) {
+			p.Ask(a.TodoID, related...)
+		}
+	}
 	if main != "" {
 		items, plans, err := s.feed(ctx, main, time.Now().Add(-7*24*time.Hour))
 		if err != nil {
