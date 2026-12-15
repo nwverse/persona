@@ -35,6 +35,7 @@ import persona.core.designsystem.JAction
 import persona.core.designsystem.JMenu
 import persona.core.moduleapi.SecondaryAction.TaskFind
 import persona.core.moduleapi.SecondaryAction.TaskOpen
+import persona.core.moduleapi.SecondaryAction.TaskWorkspace
 import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.core.moduleapi.rememberSecondaryPlacement
 import persona.core.contracts.api.CoreTaskFilter
@@ -176,7 +177,7 @@ fun CoreTasksScreen(
     val filter by controller.filter.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
     var revealSearch by rememberSaveable { mutableStateOf(false) }
-    var searchMenu by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
     val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.TasksBoard)
     val searchVisible = placement.pinned(TaskFind) || placement.more(TaskFind) && revealSearch
     val activeQuery = if (searchVisible) query else ""
@@ -211,11 +212,20 @@ fun CoreTasksScreen(
         refreshing = refreshing,
         onRefresh = { scope.launch { controller.refresh() } },
         actions = {
-            if (placement.more(TaskFind)) Box {
-                JIconButton(PersonaIcons.moreMenu, moreLabel, { searchMenu = true })
-                JMenu(searchMenu, { searchMenu = false }, listOf(JAction(searchLabel, PersonaIcons.search, checked = revealSearch) {
-                    revealSearch = !revealSearch
-                }))
+            val menu = placement.menu(buildList {
+                if (placement.more(TaskFind)) {
+                    add(TaskFind to JAction(searchLabel, PersonaIcons.search, checked = revealSearch) {
+                        revealSearch = !revealSearch
+                    })
+                }
+                if (onOpenTaskWorkspace != null && placement.more(TaskWorkspace)) {
+                    add(TaskWorkspace to JAction(stringResource(R.string.agents_tasks_kernel_workspace_title),
+                        PersonaIcons.workflow, onClick = onOpenTaskWorkspace))
+                }
+            })
+            if (menu.isNotEmpty()) Box {
+                JIconButton(PersonaIcons.moreMenu, moreLabel, { menuOpen = true })
+                JMenu(menuOpen, { menuOpen = false }, menu)
             }
             if (onOpenPersonalTodos != null) {
                 JIconButton(
@@ -235,7 +245,7 @@ fun CoreTasksScreen(
             }
         },
     ) {
-        if (onOpenTaskWorkspace != null) {
+        if (onOpenTaskWorkspace != null && placement.pinned(TaskWorkspace)) {
             item(key = "core-tasks-workspace-entry") {
                 JGroupItem(GroupPosition.Single) {
                     JRow(

@@ -236,6 +236,9 @@ internal fun AgentsScreen(
     val searchVisibleState = rememberSaveable { mutableStateOf(false) }
     var searchVisible by searchVisibleState
     val directory = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentsDirectory)
+    if (page.includeHidden && !directory.shown(DirectoryIncludeHidden)) {
+        LaunchedEffect(model) { model.setIncludeHidden(false) }
+    }
     val worktreePlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentWorktree)
     val homeChrome = sidebar != null || LocalHomeChrome.current != null
     val isGlass = PersonaTheme.style == AppStyle.Glass
@@ -721,7 +724,8 @@ internal fun AgentsScreen(
             if (starPrompt != null && starState != null && page.loaded && page.list.groups.isEmpty() && firstRun && showsStarPill(starState)) {
                 item("star-pill") { StarPill(onStar = { starPrompt.star(context) }, onHide = starPrompt::hidePill) }
             }
-            agentsDirectoryBarItem(sidebar != null, page, model::toggleIncludeHidden)
+            agentsDirectoryBarItem(sidebar != null, page,
+                if (directory.pinned(DirectoryIncludeHidden)) model::toggleIncludeHidden else null)
             if (page.pagination.hasPrevious) item("sessions-previous", contentType = "pagination") {
                 JTextButton(stringResource(R.string.agents_page_previous), model::loadPrevious)
             }
@@ -1491,6 +1495,10 @@ internal fun AgentsListSettingsMenu(
             onClick = { navigator.navigate(persona.core.navigation.HomeTerminalRoute()) }))
         if (terminalPanes && directory.more(DirectoryTerminalHistory)) add(DirectoryTerminalHistory to JAction(stringResource(R.string.agents_menu_terminals), icon = PhIcons.TerminalWindow,
             onClick = { navigator.navigate(persona.core.navigation.TerminalPanesRoute) }))
+        if (sidebar == null && page.loaded && directory.more(DirectoryIncludeHidden)) {
+            add(DirectoryIncludeHidden to JAction(stringResource(R.string.agents_include_hidden_sessions),
+                PersonaIcons.folder, checked = page.includeHidden, onClick = model::toggleIncludeHidden))
+        }
         if (requestsInMenu) add(null to JAction(stringResource(R.string.agents_requests_history), icon = PersonaIcons.waitsForYou,
             onClick = { allRequests = true }))
         })

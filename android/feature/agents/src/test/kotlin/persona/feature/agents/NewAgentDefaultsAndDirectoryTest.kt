@@ -22,6 +22,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import persona.core.moduleapi.LocalUIPlacementState
+import persona.core.moduleapi.SecondaryAction
+import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.Interaction
 import persona.core.contracts.Machine
 import persona.core.contracts.Resolution
@@ -146,10 +149,11 @@ class NewAgentDefaultsAndDirectoryTest {
             override suspend fun refresh() = Unit
             override suspend fun resolve(id: String, resolution: Resolution) = Unit
         }
+        val placement = MutableStateFlow(UIPlacementEditorState())
         val model = AgentsViewModel(deps.sessions(), center, deps.connection(), deps.sender(), deps.preferences())
         rule.setContent {
             PersonaTheme(reduceMotion = true) {
-                CompositionLocalProvider(LocalHomeChrome provides HomeChrome(emptyList(), "Agents", onSelect = {}, leading = {})) {
+                CompositionLocalProvider(LocalUIPlacementState provides placement, LocalHomeChrome provides HomeChrome(emptyList(), "Agents", onSelect = {}, leading = {})) {
                     AgentsScreen(model, NoNavigation, AgentsMetadata())
                 }
             }
@@ -168,6 +172,8 @@ class NewAgentDefaultsAndDirectoryTest {
         rule.onAllNodesWithText("Secret folder run").assertCountEquals(0)
         assertFalse(model.page.value.includeHidden)
 
+        rule.onNodeWithTag("agents-include-hidden").assertDoesNotExist()
+        rule.runOnIdle { placement.value = agentPlacement(SecondaryAction.DirectoryIncludeHidden) }
         // Toggle "Include hidden sessions" secondary button -> reveals hidden session and updates plural count to 3 sessions.
         rule.onNodeWithTag("agents-include-hidden").assertIsDisplayed().performClick()
         rule.waitUntil(5_000) { model.page.value.includeHidden }
@@ -176,6 +182,12 @@ class NewAgentDefaultsAndDirectoryTest {
         rule.onNodeWithText("3 sessions").assertIsDisplayed()
         rule.onNodeWithText("Secret folder run").assertIsDisplayed()
         rule.onNodeWithTag("agents-hidden-note").assertIsDisplayed()
+
+        // A new window layout must not strand the list in its temporary mode.
+        rule.runOnIdle { placement.value = UIPlacementEditorState() }
+        rule.waitUntil(5_000) { !model.page.value.includeHidden }
+        rule.onNodeWithTag("agents-include-hidden").assertDoesNotExist()
+        rule.onAllNodesWithText("Secret folder run").assertCountEquals(0)
 
         // Verify singular pluralization ("1 session").
         val res = rule.activity.resources

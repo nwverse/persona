@@ -26,7 +26,7 @@ import persona.core.domain.sort.isNestedSubtask
 internal fun LazyListScope.agentsDirectoryBarItem(
     sidebar: Boolean,
     page: AgentsPageState,
-    onToggleIncludeHidden: () -> Unit,
+    onToggleIncludeHidden: (() -> Unit)?,
 ) {
     if (sidebar || !page.loaded) return
     val count = if (page.pagination.paged && page.settings.quick == AgentQuickFilter.All &&
@@ -55,7 +55,7 @@ internal fun LazyListScope.agentsDirectoryBarItem(
 internal fun AgentsDirectoryBar(
     sessionCount: Int,
     includeHidden: Boolean,
-    onToggleIncludeHidden: () -> Unit,
+    onToggleIncludeHidden: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val palette = PersonaTheme.palette
@@ -78,7 +78,7 @@ internal fun AgentsDirectoryBar(
                 style = PersonaTheme.type.caption,
                 color = palette.ink2,
             )
-            JButton(
+            if (onToggleIncludeHidden != null) JButton(
                 text = stringResource(
                     if (includeHidden) R.string.agents_showing_hidden_sessions
                     else R.string.agents_include_hidden_sessions,

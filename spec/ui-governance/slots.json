@@ -142,6 +142,7 @@
       "containers": ["CoreTaskDetailScreen.trailingHeaderActions"]
     },
     "android/feature/agents/src/main/kotlin/persona/feature/agents/taskskernel/CoreTasksScreen.kt": {
+      "bindings": ["CoreTasksScreen"],
       "containers": ["JListPage.actions"]
     },
     "android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt": {
@@ -172,6 +173,18 @@
     },
     "android/feature/chat/src/main/kotlin/persona/feature/chat/ConversationHeaderPlacement.kt": {
       "bindings": ["headerPlacements"]
+    },
+    "android/feature/agents/src/main/kotlin/persona/feature/agents/TodosScreen.kt": {
+      "builders": ["TodosScreen"]
+    },
+    "android/feature/agents/src/main/kotlin/persona/feature/agents/TodoCalendar.kt": {
+      "bindings": ["CalendarOptionsButton"]
+    },
+    "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsDirectoryBar.kt": {
+      "bindings": ["AgentsDirectoryBar"]
+    },
+    "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsScreen.kt": {
+      "builders": ["AgentsListSettingsMenu"]
     }
   },
   "harmony": {
