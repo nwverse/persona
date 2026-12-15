@@ -24,7 +24,7 @@ const loader = (lookup = true, cached: Session | null = row(), sid = "row/with/s
   made.push(model);
   return model;
 };
-const RETIRED_IDS = ["ext.ses_retired_001", "enkeep.ses_offline_001"];
+const RETIRED_IDS = ["ext.ses_retired_001", "legacy.ses_offline_001"];
 const retiredRow = (sid: string): Session => ({
   ...row("Retired runtime history"), session_id: sid, status: "offline", state: "offline",
   agent: undefined, agent_label: undefined, source_kind: undefined, launcher: undefined,

@@ -39,7 +39,7 @@ func TestArchivedExactLookupSearchAndInfoOverlay(t *testing.T) {
 	}
 	arch := proto.Session{
 		MachineID:        "box",
-		SessionID:        "enkeep.ses_offline_001",
+		SessionID:        "legacy.ses_offline_001",
 		Title:            "Quarterly release archived",
 		Cwd:              "/work/app",
 		Agent:            "codex",
@@ -67,13 +67,13 @@ func TestArchivedExactLookupSearchAndInfoOverlay(t *testing.T) {
 	m.setArchived(assistantwire.AssistantID, []proto.Session{arch, deletedArch})
 
 	// 1. Exact lookup without include_archived returns empty for archived session.
-	miss := runtimePage(t, h, "summary=0&limit=50&machine_id=box&session_id=enkeep.ses_offline_001")
+	miss := runtimePage(t, h, "summary=0&limit=50&machine_id=box&session_id=legacy.ses_offline_001")
 	if miss.Total != 0 || len(miss.Sessions) != 0 {
 		t.Fatalf("exact lookup without include_archived returned %+v", miss)
 	}
 
 	// 2. Exact lookup with include_archived=1 returns the archived session with archive_source.
-	hit := runtimePage(t, h, "summary=0&limit=50&machine_id=box&session_id=enkeep.ses_offline_001&include_archived=1")
+	hit := runtimePage(t, h, "summary=0&limit=50&machine_id=box&session_id=legacy.ses_offline_001&include_archived=1")
 	if hit.Total != 1 || len(hit.Sessions) != 1 || !hit.Sessions[0].Archived || !hit.Sessions[0].ArchiveSource().Equal(src) {
 		t.Fatalf("exact lookup with include_archived=1 = %+v", hit)
 	}
@@ -91,18 +91,18 @@ func TestArchivedExactLookupSearchAndInfoOverlay(t *testing.T) {
 		t.Fatalf("active-only search = %+v", activeOnly)
 	}
 	withArch := searchRuntime(t, h, qBase+"&include_archived=1")
-	if withArch.Total != 2 || withArch.Sessions[0].SessionID != "live-1" || withArch.Sessions[1].SessionID != "enkeep.ses_offline_001" || !withArch.Sessions[1].Archived {
+	if withArch.Total != 2 || withArch.Sessions[0].SessionID != "live-1" || withArch.Sessions[1].SessionID != "legacy.ses_offline_001" || !withArch.Sessions[1].Archived {
 		t.Fatalf("search with include_archived=1 = %+v", withArch)
 	}
 	onlyArch := searchRuntime(t, h, "search="+url.QueryEscape("is:archived Quarterly")+"&summary=1&roots=1&limit=40&include_archived=1")
-	if onlyArch.Total != 1 || onlyArch.Sessions[0].SessionID != "enkeep.ses_offline_001" {
+	if onlyArch.Total != 1 || onlyArch.Sessions[0].SessionID != "legacy.ses_offline_001" {
 		t.Fatalf("is:archived search = %+v", onlyArch)
 	}
 
 	// 5. GET /api/v1/sessions/{mid}/{sid}/info falls back to archived snapshot when machine is offline.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/box/enkeep.ses_offline_001/info", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/box/legacy.ses_offline_001/info", nil)
 	req.SetPathValue("mid", "box")
-	req.SetPathValue("sid", "enkeep.ses_offline_001")
+	req.SetPathValue("sid", "legacy.ses_offline_001")
 	w := httptest.NewRecorder()
 	h.extensionReadable(h.withMachine(h.sessionInfo))(w, req)
 	if w.Code != http.StatusOK {
@@ -124,7 +124,7 @@ func TestArchivedExactLookupSearchAndInfoOverlay(t *testing.T) {
 	nodeSide := rpc.New("n", n2hW)
 	nodeSide.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
 		if method == "session.info" {
-			return map[string]any{"session_id": "enkeep.ses_offline_001", "model": "gpt-5", "cwd": "/work/app"}, nil
+			return map[string]any{"session_id": "legacy.ses_offline_001", "model": "gpt-5", "cwd": "/work/app"}, nil
 		}
 		return nil, &rpc.Error{Code: "unknown_method", Message: method}
 	}
