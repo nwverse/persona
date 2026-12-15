@@ -559,22 +559,23 @@ class ConversationPlacementSettingsTest {
 
     @Test fun existingMenuToolsStayVisibleUntilTheUserHidesOne() {
         showSecondaryPages(secondarySnapshot("old", accepted = false))
-        open("Agents")
-        open("Agent menu")
+        fun toggle(title: String) { rule.onNodeWithText(title).performScrollTo().performClick() }
+        toggle("Agents")
+        toggle("Agent menu")
         capture("agent-menu") { row("Branch to new chat", "Move to More").performScrollTo().assertIsEnabled() }
         row("Share conversation", "Move to More").assertIsEnabled()
-        open("Agents")
-        open("Files and Git")
-        open("File preview")
+        toggle("Agents")
+        toggle("Files and Git")
+        toggle("File preview")
         capture("file-preview") { row("Share", "Move to More").performScrollTo().assertIsEnabled() }
-        open("File preview")
-        open("File browser")
+        toggle("File preview")
+        toggle("File browser")
         capture("file-browser") { row("Share", "Move to More").performScrollTo().assertIsEnabled() }
         for (tool in listOf("Open terminal here", "Download folder as ZIP", "Compress")) {
             row(tool, "Move to More").assertIsEnabled()
         }
-        open("Files and Git")
-        open("Web and document previews")
+        toggle("Files and Git")
+        toggle("Web and document previews")
         capture("link-preview") { row("Share", "Move to More").performScrollTo().assertIsEnabled() }
         row("Open in Lark", "Move to More").assertIsEnabled()
         select("Share", "Hide")
