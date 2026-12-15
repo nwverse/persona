@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/spendcap"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -44,6 +45,9 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 	}
 	terminalKey := terminalCooldownKey{Provider: healthKey.Provider, Model: healthKey.Model}
 	client := s.AiClient(c)
+	if purpose != "" {
+		client = client.WithSpendSource("purpose:" + purpose)
+	}
 	if isProbe || terminalProbe {
 		client = client.WithPanicCleanup(func() {
 			if isProbe {
@@ -60,7 +64,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 		var cliRateLimit *modelRateLimitError
 		cliRan := errors.As(err, &cliQuota) || errors.As(err, &cliRateLimit)
 		paused, _ := modelPaused(err)
-		if u == (ai.Usage{}) && ((paused && !cliRan) || ai.IsNotConfigured(err) || errors.Is(err, context.Canceled)) {
+		if u == (ai.Usage{}) && ((paused && !cliRan) || ai.IsNotConfigured(err) || spendcap.IsExceeded(err) || errors.Is(err, context.Canceled)) {
 			if isProbe {
 				s.purposeHealth.ReleaseProbe(healthKey, probeToken)
 			}
