@@ -242,7 +242,7 @@ import { codedFailure, knownAction, refreshReadiness, type CodedFailure } from "
 import { FALLBACK_UNAVAILABLE, recoveryExhausted } from "../../lib/model-fallback";
 import { BASE } from "../../lib/base";
 import { usageLimitLabel } from "../../lib/usage-limit";
-import { displayLines, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../lib/feed";
+import { displayLines, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../lib/feed";
 import { foldsLeaderChatBackground, foldsMainChatBackground } from "../../lib/main-chat-fold";
 import { splitBackgroundActivity } from "../../lib/quiet-activity";
 import { CardConversation } from "../../ui/AssistantCard";
@@ -325,6 +325,8 @@ const BackgroundActivity = lazyDialog(() => import("./BackgroundActivity").then(
 // In-place editing and read-only history branch viewer load lazily off the first screen (#18238).
 const RewindEditController = lazy(() => import("./RewindEditController"));
 const LeaderTimelineBar = lazy(() => import("./LeaderTimelineBar"));
+// Candidate checkpoint fork bar loads lazily only while the workspace_checkpoint_rewind Labs switch is on.
+const CheckpointForkBar = lazy(() => import("./CheckpointForkBar").then((m) => ({ default: m.CheckpointForkBar })));
 
 const NO_FEED: FeedItem[] = [];
 const NO_DISPLAY_LINES: DisplayLine[] = [];
@@ -1138,6 +1140,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // "Rewind to here" and in-place bubble editing (#2436, #18238, #22457): capability-driven across Agent and Assistant chats.
   // Live block code changes on every turn without re-rendering every message's actions; localized lazily off the first screen.
   const isAssistantChat = Boolean(assistant || session?.assistant);
+  const workspaceCheckpointFork = assistantInfo?.workspace_checkpoint_rewind === true;
   const composerLayout = useMemo(() => resolveComposerLayout(publicPlacements, phoneViewport ? "compact" : "regular", isAssistantChat ? "assistant" : "agent"),
     [publicPlacements, phoneViewport, isAssistantChat]);
   // the replies' shell code blocks offer Put in terminal on a hub that opens My terminals, never to a read-only link;
@@ -1301,6 +1304,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         editInPlace: editInPlaceCap,
         assistant: isAssistantChat,
         run: (messageId, text, restore) => new Promise<void>((resolve, reject) => dispatchReIntent({ kind: "rewind_to", messageId, text, restore, resolve, reject })),
+        checkpointFork: (turn: number) => {
+          const current = getState().assistant;
+          if (current?.workspace_checkpoint_rewind !== true) return;
+          void import("./CheckpointForkDialog").then(
+            (m) => m.openCheckpointForkDialog({
+              mid, sid, turn,
+              manager: session?.manager ?? mainCache?.manager,
+              assistant: Boolean(assistant),
+              rolesEnabled: current.collaboration_roles === true,
+            }),
+            (e: unknown) => toast(errorText(e), "error"),
+          );
+        },
       } : undefined,
       inPlaceEdit: inPlaceEditActions,
       viewingHistory,
@@ -2586,6 +2602,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const send = useCallback((out: Outgoing) => sendNow.current(out), []);
   // Keep one-click /compact aligned with the composer's send preconditions (no active task route, no setup gate block).
   const hasTaskRoute = useFeed((s) => Boolean(s.routes[sid]));
+  useEffect(() => {
+    if (assistant && hasTaskRoute) void preloadRoutedAnswer();
+  }, [assistant, hasTaskRoute]);
   const compactSession = useCallback(async (): Promise<boolean> => {
     if (blockedRef.current) {
       blockedRef.current.onClick?.();
@@ -4581,6 +4600,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {chromePlacements.showRelationBar && derivedNav && !embedded && !isMain && !notFound && session && (
         <Suspense fallback={null}>
           <SessionRelationBar session={session} assistant={assistantInfo} />
+        </Suspense>
+      )}
+      {workspaceCheckpointFork && !embedded && !notFound && session && (
+        <Suspense fallback={null}>
+          <CheckpointForkBar key={`${mid}/${sid}`} mid={mid} sid={sid} />
         </Suspense>
       )}
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
