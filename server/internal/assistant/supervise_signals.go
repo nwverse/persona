@@ -1162,10 +1162,7 @@ func digestWaitWithUrgency(now, last time.Time, pending []superviseSignal, p sup
 		cooldown = last.Add(p.every)
 	}
 	for _, g := range pending {
-		atOnce := g.immediate()
-		if digestEnabled {
-			atOnce = g.digestAtOnce()
-		}
+		atOnce := g.immediate() || (digestEnabled && g.digestAtOnce())
 		due.Add(superviseGatherAt(g, p.gather), g.NotBefore, cooldown, g.batchUntil, atOnce)
 	}
 	return due.Wait(now)

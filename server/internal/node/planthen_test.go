@@ -126,11 +126,8 @@ func TestDispatchReadonlyStopsRepeatedRefusals(t *testing.T) {
 	n.state.put(independent, sessionState{Cwd: t.TempDir(), DispatchReadonly: true})
 	hook := func(session, agent, event, tool, use, input string) map[string]any {
 		t.Helper()
-		raw, err := json.Marshal(hookInput{HookEventName: event, SessionID: session, AgentID: agent,
+		raw := mustHistoryJSON(t, hookInput{HookEventName: event, SessionID: session, AgentID: agent,
 			ToolName: tool, ToolUseID: use, ToolInput: json.RawMessage(input)})
-		if err != nil {
-			t.Fatal(err)
-		}
 		result, err := n.handleHook(t.Context(), sockRequest{Input: raw})
 		if err != nil {
 			t.Fatal(err)
