@@ -159,17 +159,7 @@ func (p workspaceGovernancePort) Reorganize(ctx context.Context, req modapi.Work
 }
 
 func (p workspaceGovernancePort) Retitle(ctx context.Context, dryRun bool) (modapi.WorkspaceRetitleResult, error) {
-	res, err := p.s.retitleTodos(ctx, dryRun)
-	if err != nil {
-		return modapi.WorkspaceRetitleResult{}, err
-	}
-	out := modapi.WorkspaceRetitleResult{DryRun: res.DryRun, Todos: make([]assistantwire.WorkspaceRetitledTask, 0, len(res.Todos))}
-	for _, t := range res.Todos {
-		out.Todos = append(out.Todos, assistantwire.WorkspaceRetitledTask{
-			ID: assistantwire.TaskID(t.ID), OldTitle: assistantwire.TaskTitle(t.OldTitle), NewTitle: assistantwire.TaskTitle(t.NewTitle),
-		})
-	}
-	return out, nil
+	return p.s.retitleTodos(ctx, dryRun)
 }
 
 func (p workspaceGovernancePort) TaskTimeline(ctx context.Context, id modapi.WorkspaceTaskID) (modapi.WorkspaceTaskTimeline, bool, error) {

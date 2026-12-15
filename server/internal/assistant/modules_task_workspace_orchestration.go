@@ -116,32 +116,13 @@ func (p workspaceOrchestrationPort) SplitTask(ctx context.Context, task modapi.W
 			After: workspaceIDs[string](child.After), MoveBlockerIDs: workspaceIDs[string](child.MoveBlockerIDs), CopyRepoLinks: child.CopyRepoLinks,
 		}
 	}
-	out, err := p.s.splitTodoTopology(ctx, task.String(), todoSplitRequest{Children: children})
-	if err != nil {
-		return modapi.WorkspaceSplitResult{}, err
-	}
-	result := modapi.WorkspaceSplitResult{
-		SourceID: modapi.WorkspaceTaskID(out.SourceID), MovedBlockers: out.MovedBlockers,
-		Children: make([]assistantwire.WorkspaceSplitChildResult, len(out.Children)),
-	}
-	for i, child := range out.Children {
-		result.Children[i] = assistantwire.WorkspaceSplitChildResult{
-			ID: modapi.WorkspaceTaskID(child.ID), Title: assistantwire.TaskTitle(child.Title),
-			After: workspaceIDs[modapi.WorkspaceTaskID](child.After),
-		}
-	}
-	return result, nil
+	return p.s.splitTodo(ctx, task.String(), todoSplitRequest{Children: children})
 }
 
 func (p workspaceOrchestrationPort) MergeTasks(ctx context.Context, target modapi.WorkspaceTaskID, in modapi.WorkspaceMergeRequest) (modapi.WorkspaceMergeResult, error) {
-	out, err := p.s.mergeTodoTopology(ctx, target.String(), todoMergeRequest{
+	return p.s.mergeTodos(ctx, target.String(), todoMergeRequest{
 		SourceID: in.SourceID.String(), ForceWithActiveAgent: in.ForceWithActiveAgent,
 	})
-	return modapi.WorkspaceMergeResult{
-		TargetID: modapi.WorkspaceTaskID(out.TargetID), SourceID: modapi.WorkspaceTaskID(out.SourceID),
-		ReparentedChildren:  workspaceIDs[modapi.WorkspaceTaskID](out.ReparentedChildren),
-		TransferredBlockers: out.TransferredBlockers, TransferredLinks: out.TransferredLinks,
-	}, err
 }
 
 func (p workspaceOrchestrationPort) WriteConflicts(ctx context.Context, task modapi.WorkspaceTaskID) (modapi.WorkspaceWriteConflicts, error) {
