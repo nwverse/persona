@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -268,6 +269,11 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		// resumed. One outside Persona's panes (the desktop app, another terminal) uses its peer inbox, or a
 		// refusal saying why not; never a second claude on the same transcript (claudebg.go).
 		if _, driven := n.drivenClaudePane(id); !driven {
+			if opts.Steer {
+				if err := n.steerOutside(ctx, id); err != nil {
+					return err
+				}
+			}
 			if handled, err := n.sendOutside(ctx, id, text, images); handled {
 				return err
 			}
@@ -336,6 +342,11 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 				n.dropSwitchNow(id, err) // a draft or a dialog: nothing typed, and no switch left waiting for the user
 			}
 			return err
+		}
+		if opts.Steer {
+			if err := n.steerPane(ctx, id, pane, kind); err != nil {
+				return err
+			}
 		}
 		switched := false
 		if kind == "claude" && ps != nil && ps.Agent == "" { // one to the other engine waits, above
@@ -491,14 +502,12 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		n.lostFirst.clear(id) // the message the start could not deliver went in now, or another one
 		if kind == "claude" {
 			confirmed, err := n.afterPrompt(ctx, id, pane, text, typedAt, watch) // sendsafe_submit.go
-			if err == nil && confirmed && wasWorking && strings.TrimSpace(text) != "" && len(images) == 0 && host.ParsePane(pane).Kind != host.Botmux {
-				if sendErr := n.sendQueuedNowAt(ctx, id, text); sendErr != nil {
-					if maybeDelivered(sendErr) {
-						return uncertain(sendErr)
-					}
-					if rpcCode(sendErr) != "nothing_queued" {
-						markSendQueued(ctx)
-					}
+			if err == nil && confirmed && wasWorking {
+				// A queue receipt belongs to this follow-up. Only the explicit
+				// queue action may press the CLI's send-now keys.
+				path := n.transcriptPath(id)
+				if st, err := os.Stat(path); err == nil && slices.Contains(n.metaNow(path, st).queue, text) {
+					markSendQueued(ctx)
 				}
 			}
 			if owner := ownerDeliveryOf(ctx); owner != nil && host.ParsePane(pane).Kind == host.Tmux {

@@ -819,6 +819,11 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 				}
 				text = strings.TrimSpace(attachImages(text, paths))
 			}
+			if opts.Steer {
+				if err := n.steerPane(ctx, id, a.PaneID, a.Agent); err != nil {
+					return err
+				}
+			}
 			typedAt := time.Now()
 			var delivery *agySendWatch
 			beforeQueued := -1
