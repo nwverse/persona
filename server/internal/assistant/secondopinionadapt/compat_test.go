@@ -130,29 +130,35 @@ func testReviewProvider(test *testing.T, marketID string) {
 			test.Fatalf("tool list before the host was ready: listed=%t, waited=%t", listed, waited)
 		}
 		// The assistant's discovery lists again on each of the host's tool-change notices (mcpChanges); this does the same.
+		var discovery sync.WaitGroup
 		listedOnNotice = make(chan struct{})
-		go func(client *secondopinionadapt.Client, listed chan struct{}) {
+		discovery.Go(func() {
 			for {
 				select {
 				case <-run.Done():
 					return
 				case <-notice:
 					if tool, ok := client.AssistantTool(run); ok && tool.Name == secondopinionadapt.Alias {
-						close(listed)
+						close(listedOnNotice)
 						return
 					}
 				}
 			}
-		}(client, listedOnNotice)
+		})
 		// A supervised Agent may never list its tools again, so its list waits for the host and offers the review tool.
 		leaderListed = make(chan bool, 1)
-		go func(client *secondopinionadapt.Client, listed chan bool) {
+		discovery.Go(func() {
 			tool, ok := client.Tool(run)
-			listed <- ok && tool.Name == secondopinionadapt.Alias
-		}(client, leaderListed)
+			leaderListed <- ok && tool.Name == secondopinionadapt.Alias
+		})
 		done := make(chan error, 1)
 		go func() { done <- manager.Run(run) }()
-		stop = sync.OnceFunc(func() { cancel(); checkReview(test, <-done) })
+		stop = sync.OnceFunc(func() {
+			cancel()
+			// Both lookups can still read the official market until they return.
+			discovery.Wait()
+			checkReview(test, <-done)
+		})
 		test.Cleanup(stop)
 		select {
 		case <-manager.Started():
