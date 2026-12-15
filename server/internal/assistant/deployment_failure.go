@@ -14,14 +14,20 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
+// deploymentFailureFromMain is the relay source label for a whole-batch failure
+// addressed to the owner's main conversation. It is a fixed server-side identity,
+// never taken from the script payload.
+const deploymentFailureFromMain = "deployment_batch"
+
 // reportDeploymentFailure admits the fingerprint and wake in the existing durable relay in
-// one write. A script may name a task, never an arbitrary recipient or another machine.
+// one write. A script may name a task, or ask for the server-resolved main
+// conversation; it can never name an arbitrary recipient or another machine.
 func (s *Service) reportDeploymentFailure(ctx context.Context, machine string, f assistantwire.DeploymentFailure, now time.Time) (string, error) {
 	if f.Skip != nil {
 		return s.publishDeploymentSkip(ctx, f, now)
 	}
-	if f.TodoID == "" {
-		return "unowned", nil
+	if f.Target != "" && f.Target != assistantwire.DeploymentFailureTargetMain {
+		return "", errors.New("invalid deployment failure target")
 	}
 	if f.Batch == "" || f.Stage == "" || f.Log == "" || f.Fingerprint == "" || f.Summary == "" ||
 		len(f.Batch) > 200 || len(f.Stage) > 200 || len(f.Log) > 2000 || len(f.Fingerprint) > 256 || len(f.Summary) > 4000 || len(f.PRs) > 50 {
@@ -31,6 +37,14 @@ func (s *Service) reportDeploymentFailure(ctx context.Context, machine string, f
 		if len(pr) > 500 {
 			return "", errors.New("deployment PR reference is too long")
 		}
+	}
+
+	if f.Target == assistantwire.DeploymentFailureTargetMain {
+		return s.reportDeploymentFailureMain(ctx, machine, f, now)
+	}
+
+	if f.TodoID == "" {
+		return "unowned", nil
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
@@ -50,15 +64,47 @@ func (s *Service) reportDeploymentFailure(ctx context.Context, machine string, f
 	if to == "" {
 		return "unowned", nil
 	}
-	identity, _ := json.Marshal([]string{machine, task.ID, f.Fingerprint})
-	sum := sha256.Sum256(identity)
-	key := hex.EncodeToString(sum[:])
 	text := prompts.RenderDeploymentFailure(prompts.DeploymentFailure{
 		Language: answerLanguage(string(s.botLang(ctx))), TodoID: task.ID, Batch: f.Batch, Stage: f.Stage,
 		Log: f.Log, PRs: f.PRs, Summary: f.Summary,
 	})
-	msg := relayMsg{From: task.ID, FromTitle: task.Title, Tool: "deployment_failure", Text: text, At: now,
+	return s.admitDeploymentRelay(ctx,
+		[]string{machine, task.ID, f.Fingerprint}, to, task.ID, task.Title, text, now)
+}
+
+// reportDeploymentFailureMain wakes the owner's main conversation for a
+// whole-batch failure with no responsible task. The recipient is resolved
+// solely from server settings; the reporting node must be the machine that
+// routes that main conversation, so a script on another machine or a forged
+// target cannot inject a message into the main chat.
+func (s *Service) reportDeploymentFailureMain(ctx context.Context, machine string, f assistantwire.DeploymentFailure, now time.Time) (string, error) {
+	cfg := s.settings(ctx)
+	main := cfg.Main
+	if main == "" {
+		return "unowned", nil
+	}
+	routeMachine := cfg.mainRouteMachine()
+	if !s.sameMachine(machine, routeMachine) {
+		return "unowned", nil
+	}
+	text := prompts.RenderDeploymentFailureMain(prompts.DeploymentFailure{
+		Language: answerLanguage(string(s.botLang(ctx))), TodoID: main, Batch: f.Batch, Stage: f.Stage,
+		Log: f.Log, PRs: f.PRs, Summary: f.Summary,
+	})
+	return s.admitDeploymentRelay(ctx,
+		[]string{machine, assistantwire.DeploymentFailureTargetMain, f.Fingerprint},
+		main, deploymentFailureFromMain, "Deployment batch", text, now)
+}
+
+// admitDeploymentRelay atomically dedups the failure fingerprint and appends
+// the wake to the recipient's durable relay queue.
+func (s *Service) admitDeploymentRelay(ctx context.Context, identityParts []string, to, from, fromTitle, text string, now time.Time) (string, error) {
+	identity, _ := json.Marshal(identityParts)
+	sum := sha256.Sum256(identity)
+	key := hex.EncodeToString(sum[:])
+	msg := relayMsg{From: from, FromTitle: fromTitle, Tool: "deployment_failure", Text: text, At: now,
 		OnceID: "deployment-" + key}
+	cfg := s.settings(ctx)
 	b := &s.relays
 	b.mu.Lock()
 	if !s.relayLocked(ctx) {
