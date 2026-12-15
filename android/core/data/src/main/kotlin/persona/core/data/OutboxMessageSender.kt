@@ -118,8 +118,6 @@ class OutboxMessageSender(
     private val receiptState = MessageSendReceiptState(now)
     /** Process-local inline image payloads for outbox sends (e.g. compact-and-resend); never stored in SQLite. */
     private val inlineImages = java.util.concurrent.ConcurrentHashMap<String, List<ImagePayload>>()
-    /** Process-local explicit follow-up steer flags (`true` = steer, `false` = queue); cleared when settled/hidden. */
-    private val steerFlags = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     override val sendReceipts = receiptState.receipts
     private var watchingSend: suspend (SessionKey, suspend () -> MessageTransportResult) -> MessageTransportResult = { _, send -> send() }
     private var receiptsConnected = false
@@ -247,12 +245,10 @@ class OutboxMessageSender(
     ) {
         val normalizedImages = images.map { ImagePayload(mime = it.mime.ifBlank { "image/png" }, data = it.data) }
         if (normalizedImages.isNotEmpty()) inlineImages[clientMessageId] = normalizedImages
-        if (steer != null) steerFlags[clientMessageId] = steer
         try {
-            enqueue(OutboxEntry(clientMessageId, session, text, clearDraft, createdAt = now(), launcher = launcher, model = model, via = via))
+            enqueue(OutboxEntry(clientMessageId, session, text, clearDraft, createdAt = now(), launcher = launcher, model = model, via = via, steer = steer))
         } catch (error: Throwable) {
             inlineImages.remove(clientMessageId)
-            steerFlags.remove(clientMessageId)
             throw error
         }
     }
@@ -708,7 +704,6 @@ class OutboxMessageSender(
                     if (moved) {
                         settledIds += entry.clientMessageId
                         inlineImages.remove(entry.clientMessageId)
-                        steerFlags.remove(entry.clientMessageId)
                         unstall(entry.clientMessageId)
                         claimed += session to item.id
                         publishAuthoritative(entry)
@@ -734,7 +729,6 @@ class OutboxMessageSender(
                 // A restored Shown row is only display state; this newly observed transcript item is fresh evidence.
                 if (moved || entry.state == OutboxState.Shown) {
                     inlineImages.remove(entry.clientMessageId)
-                    steerFlags.remove(entry.clientMessageId)
                     unstall(entry.clientMessageId)
                     claimed += session to item.id
                     publishAuthoritative(entry)
@@ -746,7 +740,6 @@ class OutboxMessageSender(
 
     suspend fun close() = lifecycle.withLock {
         inlineImages.clear()
-        steerFlags.clear()
         job.cancelAndJoin()
     }
 
@@ -958,7 +951,6 @@ class OutboxMessageSender(
         }
         if (moved && (state in settled || state in hidden)) {
             inlineImages.remove(id)
-            steerFlags.remove(id)
         }
         if (moved && state == OutboxState.WaitingForNetwork) stall(id, error) else unstall(id)
         return Settlement(state, publish, moved)
@@ -1058,7 +1050,7 @@ class OutboxMessageSender(
         hubScope, entry.session, entry.text, entry.clientMessageId, entry.clearDraft,
         opId = entry.operationId, launcher = entry.launcher, model = entry.model, applySwitch = entry.applySwitch, via = entry.via,
         images = inlineImages[entry.clientMessageId].orEmpty(),
-        steer = steerFlags[entry.clientMessageId],
+        steer = entry.steer,
     )
 
     private sealed interface MainTarget {

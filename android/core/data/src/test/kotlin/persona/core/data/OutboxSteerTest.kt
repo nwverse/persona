@@ -43,4 +43,27 @@ class OutboxSteerTest {
         assertNull(transport.requests[2].steer)
         sender.close()
     }
+
+    @Test fun explicitQueueAndSteerSurviveAFreshSenderOverTheSameStore() = runTest {
+        val store = MemoryOutboxStore()
+        val offline = RecordingTransport().apply { readyToSend.value = false }
+        val first = OutboxMessageSender(scope, store, offline, backgroundScope)
+
+        first.send(session, "queue offline", "m-queue", null, null, null, null, emptyList(), steer = false)
+        first.send(session, "steer offline", "m-steer", null, null, null, null, emptyList(), steer = true)
+        first.send(session, "legacy offline", "m-null", null, null, null, null, emptyList(), steer = null)
+        runCurrent()
+        assertEquals(0, offline.requests.size)
+        first.close()
+
+        val online = RecordingTransport().apply { readyToSend.value = true }
+        val restarted = OutboxMessageSender(scope, store, online, backgroundScope)
+        runCurrent()
+
+        assertEquals(3, online.requests.size)
+        assertEquals(false, online.requests[0].steer)
+        assertEquals(true, online.requests[1].steer)
+        assertNull(online.requests[2].steer)
+        restarted.close()
+    }
 }
