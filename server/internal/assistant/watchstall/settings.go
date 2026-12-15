@@ -1,9 +1,7 @@
 // Package watchstall implements the watch stall guards: an independent maximum wait and an
 // unchanged-reading limit for a command watch or parked external wait, plus the supervisor-to-main
-// escalation window. It moved out of the assistant root package as one component (docs/server/
-// architecture.md "The assistant root package"): the root reaches it only through these exported
-// values and functions, and it reaches the rest only through its arguments. It holds no state and
-// performs no I/O; the Service owns settings persistence, the ledger and delivery.
+// escalation window. It is a zero-state library the root Service reaches through exported values
+// and functions; it performs no I/O and owns no persistence or delivery.
 //
 //persona:layer library
 package watchstall
@@ -12,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -31,32 +30,16 @@ const (
 	EscalateMaxMinutes   = 120
 )
 
-// Settings is the persisted watch-stall configuration. The assistant root Settings embeds it so
-// the four keys stay flat in the profile JSON while their declarations live in this component.
-// Nil pointers mean "unset"; the accessors apply the built-in defaults. A non-nil explicit zero is
-// a real value (zero disables a detector by default).
-// Settings is the persisted watch-stall configuration. The assistant root Settings embeds it so
-// the four keys stay flat in the profile JSON while their declarations and rules live here. The
-// field names keep the Watch prefix so promotion through the embedding leaves root references and
-// existing fixtures unchanged.
-type Settings struct {
-	WatchStallGuard           *bool `json:"watch_stall_guard,omitempty"`
-	WatchMaxWaitMinutes       *int  `json:"watch_max_wait_minutes,omitempty"`
-	WatchStallAfterMinutes    *int  `json:"watch_stall_after_minutes,omitempty"`
-	WatchStallEscalateMinutes *int  `json:"watch_stall_escalate_minutes,omitempty"`
-}
+// Settings is the persisted watch-stall configuration shape, owned by the contract package so the
+// root profile and this component share one counted record. The alias keeps call sites concise;
+// aliases add no domain record count.
+type Settings = assistantwire.WatchStallSettings
 
 // Config is the settings view the pure evaluation takes; it is the same persisted shape.
 type Config = Settings
 
 // View is the effective, non-pointer projection sent to clients that render the settings card.
-// The root assistantView embeds it so its JSON fields stay flat.
-type View struct {
-	WatchStallGuard          bool `json:"watch_stall_guard"`
-	WatchMaxWaitMinutes      int  `json:"watch_max_wait_minutes"`
-	WatchStallAfterMinutes   int  `json:"watch_stall_after_minutes"`
-	WatchStallEscalateMinute int  `json:"watch_stall_escalate_minutes"`
-}
+type View = assistantwire.WatchStallView
 
 // Projection resolves the persisted settings to effective values for the profile view.
 func Projection(s Settings) View {

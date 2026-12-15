@@ -65,10 +65,7 @@ func (s *Service) watchStallCaseFor(ctx context.Context, t Todo, now time.Time) 
 	if o == nil {
 		return stuckCase{}, false
 	}
-	d, ok := watchstall.Evaluate(watchstall.Input{
-		Config: cfg, ParkAt: p.At, Until: p.Until, Watch: *p.Evidence.Watch,
-		Observation: o, Now: now,
-	})
+	d, ok := watchstall.Evaluate(cfg, p.At, p.Until, *p.Evidence.Watch, o, now)
 	if !ok {
 		return stuckCase{}, false
 	}

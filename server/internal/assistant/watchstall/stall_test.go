@@ -1,4 +1,4 @@
-package routinecheck
+package watchstall
 
 import (
 	"testing"
@@ -24,17 +24,17 @@ func TestWatchStallMaxWait(t *testing.T) {
 	obs := stallObs("a", parkAt.Add(time.Hour), nil, false)
 	maxWait := 4 * time.Hour
 
-	if _, ok := WatchStall(parkAt, obs, maxWait, 0, parkAt.Add(3*time.Hour)); ok {
+	if _, ok := watchStall(parkAt, obs, maxWait, 0, parkAt.Add(3*time.Hour)); ok {
 		t.Fatal("max_wait fired before the bound")
 	}
-	d, ok := WatchStall(parkAt, obs, maxWait, 0, parkAt.Add(4*time.Hour))
-	if !ok || d.Kind != StallMaxWait {
+	d, ok := watchStall(parkAt, obs, maxWait, 0, parkAt.Add(4*time.Hour))
+	if !ok || d.Kind != stallMaxWait {
 		t.Fatalf("at the bound: %+v ok=%v", d, ok)
 	}
 	if d.Key != "watch_max_wait@2026-12-12T14:36:00Z" {
 		t.Fatalf("key = %q", d.Key)
 	}
-	if _, ok := WatchStall(parkAt, obs, 0, 0, parkAt.Add(10*time.Hour)); ok {
+	if _, ok := watchStall(parkAt, obs, 0, 0, parkAt.Add(10*time.Hour)); ok {
 		t.Fatal("zero maxWait must disable the rule")
 	}
 }
@@ -45,11 +45,11 @@ func TestWatchStallUnchangedReading(t *testing.T) {
 	obs := stallObs("abcdef0123456789", changeAt, nil, false)
 	stallAfter := 90 * time.Minute
 
-	if _, ok := WatchStall(parkAt, obs, 0, stallAfter, changeAt.Add(89*time.Minute)); ok {
+	if _, ok := watchStall(parkAt, obs, 0, stallAfter, changeAt.Add(89*time.Minute)); ok {
 		t.Fatal("unchanged fired before the limit")
 	}
-	d, ok := WatchStall(parkAt, obs, 0, stallAfter, changeAt.Add(91*time.Minute))
-	if !ok || d.Kind != StallUnchanged {
+	d, ok := watchStall(parkAt, obs, 0, stallAfter, changeAt.Add(91*time.Minute))
+	if !ok || d.Kind != stallUnchanged {
 		t.Fatalf("unchanged decision = %+v ok=%v", d, ok)
 	}
 	if want := "watch_stall@2026-12-12T14:36:00Z@abcdef012345"; d.Key != want {
@@ -57,7 +57,7 @@ func TestWatchStallUnchangedReading(t *testing.T) {
 	}
 	// A changed hash stamps a new LastChangeAt; the old stretch is over.
 	moved := stallObs("zzzzzzzzzzzzzzzz", time.Now(), nil, false)
-	if _, ok := WatchStall(parkAt, moved, 0, stallAfter, moved.LastChangeAt.Add(time.Minute)); ok {
+	if _, ok := watchStall(parkAt, moved, 0, stallAfter, moved.LastChangeAt.Add(time.Minute)); ok {
 		t.Fatal("a fresh reading must not be stalled immediately")
 	}
 }
@@ -66,8 +66,8 @@ func TestWatchStallUnchangedWinsOverMaxWait(t *testing.T) {
 	parkAt := time.Now().Add(-10 * time.Hour)
 	changeAt := time.Now().Add(-5 * time.Hour)
 	obs := stallObs("samehash1234567", changeAt, nil, false)
-	d, ok := WatchStall(parkAt, obs, time.Hour, 90*time.Minute, time.Now())
-	if !ok || d.Kind != StallUnchanged {
+	d, ok := watchStall(parkAt, obs, time.Hour, 90*time.Minute, time.Now())
+	if !ok || d.Kind != stallUnchanged {
 		t.Fatalf("want unchanged precedence, got %+v ok=%v", d, ok)
 	}
 }
@@ -76,15 +76,15 @@ func TestWatchStallSkipsFailuresHitsAndUnstamped(t *testing.T) {
 	parkAt := time.Now().Add(-10 * time.Hour)
 	now := time.Now()
 	fail := &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: "boom"}
-	if _, ok := WatchStall(parkAt, stallObs("h", now.Add(-9*time.Hour), fail, false), time.Minute, time.Minute, now); ok {
+	if _, ok := watchStall(parkAt, stallObs("h", now.Add(-9*time.Hour), fail, false), time.Minute, time.Minute, now); ok {
 		t.Fatal("a failed observation must not raise a stall")
 	}
-	if _, ok := WatchStall(parkAt, stallObs("h", now.Add(-9*time.Hour), nil, true), time.Minute, time.Minute, now); ok {
+	if _, ok := watchStall(parkAt, stallObs("h", now.Add(-9*time.Hour), nil, true), time.Minute, time.Minute, now); ok {
 		t.Fatal("a hit must not raise a stall")
 	}
 	unstamped := stallObs("h", now, nil, false)
 	unstamped.LastChangeAt = time.Time{}
-	if _, ok := WatchStall(parkAt, unstamped, 0, time.Minute, now.Add(9*time.Hour)); ok {
+	if _, ok := watchStall(parkAt, unstamped, 0, time.Minute, now.Add(9*time.Hour)); ok {
 		t.Fatal("an observation without LastChangeAt must not raise unchanged")
 	}
 }
