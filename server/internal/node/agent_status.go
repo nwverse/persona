@@ -277,12 +277,11 @@ func (n *Node) claudeStatusIn(id string, a host.Agent, now time.Time, pass *code
 		if t.pid > 0 && !processAlive(t.pid, t.start) {
 			n.hooks.forget(id) // a dead process' turn is over, and a reused pid is not it
 		} else {
-			verdict := judgeHookTurn(hookSignals{turn: t, spinner: spinner, waiting: claudeWaitingTitle(a.RawTitle), hasFile: hasFile,
-				fileMod: mod, turnOpen: m.claudeTurn, turnClosed: m.turnClosed, now: now})
-			switch {
-			case verdict.Working():
+			switch judgeHookTurn(hookSignals{turn: t, spinner: spinner, waiting: claudeWaitingTitle(a.RawTitle), hasFile: hasFile,
+				fileMod: mod, turnOpen: m.claudeTurn, turnClosed: m.turnClosed, now: now}) {
+			case hookWorking:
 				return proto.StatusWorking
-			case verdict.Resting():
+			case hookResting:
 				return a.AgentStatus
 			}
 		}

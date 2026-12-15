@@ -53,10 +53,11 @@ func (n *Node) acceptWorkerReport(ctx context.Context, session, pane, thread, op
 	return n.acceptBoundReport(ctx, nodeclient.BoundReport, session, pane, thread, op, args)
 }
 
-func (n *Node) reportReadonlyStop(ctx context.Context, session string) {
+func (n *Node) reportReadonlyStop(ctx context.Context, session, tool, reason string) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	res := n.acceptBoundReport(ctx, nodeclient.ReadonlyStopReport, session, "", "", "", json.RawMessage("{}"))
+	args, _ := json.Marshal(assistantwire.NewReadonlyStopDetails(tool, reason))
+	res := n.acceptBoundReport(ctx, nodeclient.ReadonlyStopReport, session, "", "", "", args)
 	if res.IsError {
 		n.logf("read-only stop: could not queue supervisor alert for %s", short(session))
 	}
@@ -154,6 +155,9 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 		method = assistantwire.NodeReadonlyStop
 	}
 	if err := n.peer.Call(callCtx, method, params, &result); err != nil {
+		if nodeclient.ReadonlyStopUnsupported(r.Kind, err) {
+			return json.Marshal(reportRefused())
+		}
 		return nil, err
 	}
 	n.toolViews.stripResult(session, r.Name, &result)

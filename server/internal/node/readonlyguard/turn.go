@@ -1,56 +1,57 @@
 package readonlyguard
 
-import "crypto/sha256"
+import (
+	"crypto/sha256"
+	"encoding/json"
 
-// Turn tracks read-only refusals for the parent and each native child. The
-// caller serializes updates and replaces the value on the next parent prompt.
-type Turn struct {
-	denials      map[string]denial
-	alerted      bool
-	children     map[[32]byte]string
-	stoppedChild [32]byte
+	"github.com/nwverse/persona/server/internal/readonlycmd"
+	"github.com/nwverse/persona/server/internal/shellread"
+)
+
+// DenialKey distinguishes commands locally. It never contains raw input.
+type DenialKey struct {
+	tool, reason string
+	command      [32]byte
 }
 
-type denial struct {
-	tool, reason, use string
-	stopped           bool
-}
-
-// ChildCopy prevents a repeat when the failed child can be attributed to a
-// single brief. Only hashes are retained, and distinct briefs remain eligible.
-func (t *Turn) ChildCopy(prompt, use string) bool {
-	if prompt == "" || use == "" {
-		return false
-	}
-	hash := sha256.Sum256([]byte(prompt))
-	if prior, ok := t.children[hash]; ok {
-		return t.stoppedChild == hash && prior != use
-	}
-	if t.children == nil {
-		t.children = make(map[[32]byte]string)
-	}
-	if len(t.children) < 2 {
-		t.children[hash] = use
-	}
-	return false
-}
-
-// Refuse returns whether this worker must stop and whether this is the first
-// alert in the parent turn.
-func (t *Turn) Refuse(agent, tool, reason, use string) (stop, alert bool) {
-	d := t.denials[agent]
-	if use != "" && d.use == use {
-		return d.stopped, false
-	}
-	stop = d.tool == tool && d.reason == reason
-	if t.denials == nil {
-		t.denials = make(map[string]denial)
-	}
-	t.denials[agent] = denial{tool: tool, reason: reason, use: use, stopped: stop}
-	if stop && agent != "" && len(t.children) == 1 {
-		for brief := range t.children {
-			t.stoppedChild = brief
+func RefusalKey(tool string, verdict readonlycmd.Verdict, input json.RawMessage) DenialKey {
+	key := DenialKey{tool: tool, reason: verdict.Code}
+	if tool == "Bash" {
+		name := verdict.Subject
+		if name == "Bash" {
+			var line string
+			if raw, ok := shellread.InputCommand(input, false); ok && json.Unmarshal(raw, &line) == nil {
+				name = shellread.SingleCommandName(line)
+			}
 		}
+		key.command = sha256.Sum256([]byte(name))
+	}
+	return key
+}
+
+// Turn tracks consecutive denials independently for the parent and each child.
+type Turn struct {
+	workers map[string]DenialKey
+	replays map[[2]string]bool
+	alerted bool
+}
+
+func (t *Turn) Refuse(agent, use string, key DenialKey) (stop, alert bool) {
+	event := [2]string{agent, use}
+	if stopped, seen := t.replays[event]; seen && use != "" {
+		return stopped, false
+	}
+	prior, seen := t.workers[agent]
+	stop = seen && prior == key
+	if t.workers == nil {
+		t.workers = make(map[string]DenialKey)
+	}
+	t.workers[agent] = key
+	if use != "" {
+		if t.replays == nil {
+			t.replays = make(map[[2]string]bool)
+		}
+		t.replays[event] = stop
 	}
 	alert = stop && !t.alerted
 	t.alerted = t.alerted || alert
@@ -58,5 +59,5 @@ func (t *Turn) Refuse(agent, tool, reason, use string) (stop, alert bool) {
 }
 
 func (t *Turn) Progress(agent string) {
-	delete(t.denials, agent)
+	delete(t.workers, agent)
 }

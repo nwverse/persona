@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	devicestate "github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -24,6 +25,9 @@ func (reportQuotaDevices) Canonical(id string) string  { return id }
 func (reportQuotaDevices) List() []devicestate.Summary { return nil }
 func (reportQuotaDevices) Summary(string) (devicestate.Summary, bool) {
 	return devicestate.Summary{}, false
+}
+func (reportQuotaDevices) Shown(string) (devicestate.Shown, bool) {
+	return devicestate.Shown{}, false
 }
 func (reportQuotaDevices) Notify(devicewire.NodeEvent) {}
 func (reportQuotaDevices) Session(machine, session string) (proto.Session, bool) {
@@ -88,6 +92,12 @@ func (s *reportQuotaStore) reportCount() int { s.mu.Lock(); defer s.mu.Unlock();
 
 func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResult) {
 	t.Helper()
+	st, _, report := reportClientFor(t, "mcp.call")
+	return st, report
+}
+
+func reportClientFor(t *testing.T, method string) (*reportQuotaStore, *backlogHub, func(string) proto.ToolResult) {
+	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
 	base := newBacklogStore(false)
@@ -119,6 +129,10 @@ func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResul
 	lead := proto.Session{SessionID: "main-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	worker := proto.Session{SessionID: "agy-worker-1", MachineID: "box", Cwd: "/code/app", Agent: "agy", Status: proto.StatusWorking}
 	hub := &backlogHub{sessions: []proto.Session{lead, worker}, transcript: map[string][]proto.Item{}}
+	if method == assistantwire.NodeReadonlyStop {
+		base.supervision[0].Supervisor = "dispatch-conv"
+		hub.sessions = append(hub.sessions, proto.Session{SessionID: "dispatch-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+	}
 	svc := assistant.New(assistant.Options{
 		Hub:     hub,
 		Devices: reportQuotaDevices{},
@@ -137,9 +151,9 @@ func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResul
 		if err != nil {
 			t.Fatal(err)
 		}
-		reply, handled, err := svc.NodeRequest(ctx, "box", "mcp.call", req)
+		reply, handled, err := svc.NodeRequest(ctx, "box", method, req)
 		if err != nil || !handled {
-			t.Fatalf("NodeRequest(mcp.call): handled=%v err=%v", handled, err)
+			t.Fatalf("NodeRequest(%s): handled=%v err=%v", method, handled, err)
 		}
 		res, ok := reply.(proto.ToolResult)
 		if !ok {
@@ -148,7 +162,38 @@ func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResul
 		return res
 	}
 
-	return st, report
+	return st, hub, report
+}
+
+func TestReadonlyStopAlertsAssignedSupervisorDuringWork(t *testing.T) {
+	st, hub, report := reportClientFor(t, assistantwire.NodeReadonlyStop)
+	raw, _ := json.Marshal(map[string]any{
+		"report_id": "10000000-0000-4000-8000-000000000004", "report_todo_id": "todo_agy_quota",
+		"reported_at": time.Now().UTC(), "readonly_tool": "Bash", "readonly_reason": "deny_shell_syntax",
+		"text": "private-input", "evidence": []string{"private-input"},
+	})
+	for range 2 {
+		if res := report(string(raw)); res.IsError {
+			t.Fatalf("stop report: %+v", res)
+		}
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if st.reportCount() == 1 && len(hub.snapshotSends()) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var notices []recordedSend
+	for _, send := range hub.snapshotSends() {
+		if strings.Contains(send.Text, "two consecutive refusals") {
+			notices = append(notices, send)
+		}
+	}
+	if len(notices) != 1 || notices[0].SessionID != "dispatch-conv" ||
+		!strings.Contains(notices[0].Text, "Bash") || !strings.Contains(notices[0].Text, "shell syntax") ||
+		strings.Contains(notices[0].Text, "private-input") || st.reportCount() != 1 {
+		t.Fatalf("expected one sanitized alert and one feed entry, got %+v and %d", notices, st.reportCount())
+	}
 }
 
 func TestWorkerReportReceiptRetryKeepsOneEntry(t *testing.T) {

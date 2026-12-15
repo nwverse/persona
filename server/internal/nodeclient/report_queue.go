@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
@@ -66,6 +67,17 @@ func BoundReportTag(r Request, machine, key string) ([]byte, error) {
 	mac.Write([]byte("persona-worker-report-v1\x00" + machine + "\x00"))
 	mac.Write(raw)
 	return mac.Sum(nil), nil
+}
+
+// ReadonlyStopUnsupported recognizes explicit replies from an older manager or hub.
+func ReadonlyStopUnsupported(kind string, err error) bool {
+	var reply *rpc.Error
+	if kind != ReadonlyStopReport || !errors.As(err, &reply) {
+		return false
+	}
+	return reply.Code == "method_not_found" ||
+		reply.Code == "" && (reply.Message == "unknown method agent.readonly_stop" ||
+			reply.Message == "no handler for agent.readonly_stop")
 }
 
 // DurableReportCall keeps a worker report until delivery is acknowledged or permanently refused.

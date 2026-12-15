@@ -1219,6 +1219,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		return "", err
 	}
 	var a struct {
+		assistantwire.ReadonlyStopDetails
 		ReportID   string                       `json:"report_id"`
 		ReportTask string                       `json:"report_todo_id"`
 		ReportedAt time.Time                    `json:"reported_at"`
@@ -1249,7 +1250,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		if a.ReportID == "" || a.ReportTask == "" {
 			return "", errNoSupervisor
 		}
-		a.Kind, a.Text = upReportBlocked, i18n.T(s.lang(ctx), "node-dispatch-readonly.supervisor_alert")
+		a.Kind, a.Text = upReportBlocked, supervisequeue.ReadonlyStopText(s.lang(ctx), a.ReadonlyStopDetails)
 	}
 	switch a.Kind {
 	case upReportProgress, upReportQuestion, upReportBlocked, upReportDone:

@@ -8,9 +8,22 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 const ReadonlyStopKey = "readonly-stop:"
+
+func ReadonlyStopText(lang i18n.Lang, input assistantwire.ReadonlyStopDetails) string {
+	details := assistantwire.NewReadonlyStopDetails(input.Tool, input.Reason)
+	tool := details.Tool
+	if tool == "" {
+		tool = i18n.T(lang, "node-dispatch-readonly.unknown_tool")
+	}
+	reason := i18n.T(lang, "node-dispatch-readonly.category_"+details.Reason)
+	return i18n.T(lang, "node-dispatch-readonly.supervisor_alert", i18n.Args{"tool": tool, "reason": reason})
+}
 
 // DigestDue selects the first deliverable signal from a batch.
 type DigestDue struct{ next time.Time }

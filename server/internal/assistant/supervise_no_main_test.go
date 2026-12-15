@@ -10,39 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestReadonlyStopAlertsAssignedSupervisorDuringWork(t *testing.T) {
-	s, f := newQuietServiceOn(t, newMemRepoStore())
-	ctx := t.Context()
-	f.known["side1"] = true
-	f.setSessions("server", proto.Session{SessionID: "side1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	f.setSessions("box", proto.Session{SessionID: "child", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking})
-	spaceSupervised(s, "fixture-space", "side1")
-	const todo = "todo_readonly_stop"
-	putTodo(s, Todo{ID: todo, Title: "Read-only test", Origin: "side1", Phase: assistantwire.TaskPhaseWorking,
-		Supervision: &Supervision{Supervisor: "side1", SupervisorSource: "plan", DoneWhen: []string{"inspect"}},
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: "parent"}, {MachineID: "box", SessionID: "child", Source: "spawned", Via: "box/parent"}}})
-	wire := json.RawMessage(`{"name":"report_to_supervisor","session_id":"child","args":{"report_id":"127cdb34-1f7a-4cdd-a127-df6f00a52a02","report_todo_id":"todo_readonly_stop","reported_at":"` +
-		time.Now().UTC().Format(time.RFC3339Nano) + `","text":"should never be forwarded"}}`)
-	for range 2 {
-		out, handled, err := s.nodeRequest(ctx, "box", assistantwire.NodeReadonlyStop, wire)
-		if !handled || err != nil || out.(proto.ToolResult).IsError {
-			t.Fatalf("stop report handled=%v, out=%+v, error=%v", handled, out, err)
-		}
-	}
-	waitFor(t, "readonly stop told to side supervisor", func() bool { return len(supervisionTo(f, "side1", sigReport)) == 1 })
-	s.sendDigest(ctx)
-	notices := supervisionTo(f, "side1", sigReport)
-	if len(notices) != 1 || strings.Contains(notices[0], "should never be forwarded") || len(supervisionTo(f, "conv1", sigReport)) != 0 {
-		t.Fatalf("alert routed incorrectly: %q", notices)
-	}
-	if current, _ := s.todoNow(todo); current.Phase != assistantwire.TaskPhaseWorking {
-		t.Fatalf("runtime stop changed task phase to %s", current.Phase)
-	}
-}
 
 // With no main conversation set, a task a side conversation dispatched with task_plan whose start fails (here at its
 // workspace) is told to that conversation within the normal digest delay, instead of waiting for a main conversation

@@ -55,7 +55,7 @@ func hookSettingsForOS(goos, bin, dir string, assistant bool) map[string]any {
 		permission["command"] = cmd + " " + nodeclient.ResultContextFlag
 	}
 	// Route every Bash call and mutating built-ins through PreToolUse for readonly pre-execution enforcement (Y1).
-	pre := []any{blocking("AskUserQuestion"), blocking("Bash"), blocking(readonlyguard.ToolMatcher), blocking("Agent|Task")}
+	pre := []any{blocking("AskUserQuestion"), blocking("Bash"), blocking(readonlyguard.ToolMatcher)}
 	if goos == "darwin" {
 		quick := func(matcher, command string) map[string]any {
 			h := hook(60)
