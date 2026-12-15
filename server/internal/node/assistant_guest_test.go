@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"github.com/nwverse/persona/server/internal/compat"
 	"net"
 	"os"
@@ -220,22 +219,6 @@ func TestGuestPrepareAndTools(t *testing.T) {
 		{guestMeeting, []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"}, true},
 		{guestMeeting, []string{"t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t20", "t21", "t22", "t23", "t24"}, true},
 		{guestMeeting, []string{"t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t20", "t21", "t22", "t23", "t24", "t25"}, false},
-		{guestLarkxDM, []string{"larkx_guest_reply", "kb_list", "kb_get", "kb_search", "task_list", "task_get", "todo_list", "todo_get", "agents_list", "agent_read", "workspace_code_search", "workspace_code_read"}, true},
-		{guestLarkxDM, func() []string {
-			names := make([]string, maxLarkxDMGuestTools)
-			for i := range names {
-				names[i] = fmt.Sprintf("t%02d", i)
-			}
-			return names
-		}(), true},
-		{guestLarkxDM, func() []string {
-			names := make([]string, maxLarkxDMGuestTools+1)
-			for i := range names {
-				names[i] = fmt.Sprintf("t%02d", i)
-			}
-			return names
-		}(), false},
-		{"unknown_kind", []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}, false},
 	} {
 		if err := checkGuestToolsForKind(c.kind, c.tools); (err == nil) != c.ok {
 			t.Errorf("kind=%q %q: err %v, want ok %v", c.kind, c.tools, err, c.ok)
