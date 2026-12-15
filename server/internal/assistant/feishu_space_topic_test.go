@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -194,6 +195,7 @@ func TestFeishuModelTopicStart(t *testing.T) {
 	needsLarkLayer(t)
 	e, _ := newSpaceThreadEnv(t, "research")
 	ctx, h := t.Context(), larkHost{s: e.s}
+	putLaunchers(t, e.s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}})
 	target := botTarget{Kind: targetPersona, Space: "research"}
 	rt, err := h.ResolveTarget(ctx, target)
 	if err != nil {
@@ -205,7 +207,7 @@ func TestFeishuModelTopicStart(t *testing.T) {
 	if err := start("bad", proto.ExecutionSpec{Runtime: "missing"}); err == nil {
 		t.Fatal("invalid start accepted")
 	}
-	if err := start("good", proto.ExecutionSpec{Runtime: "claude", Model: "sonnet", Effort: "high"}); err != nil {
+	if err := start("good", proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "m1", Effort: "high"}); err != nil {
 		t.Fatal(err)
 	}
 	var st struct {
@@ -218,7 +220,7 @@ func TestFeishuModelTopicStart(t *testing.T) {
 	if len(runs) != 1 {
 		t.Fatal(runs)
 	}
-	if p, ok := e.s.models().ModelPickOf(ctx, "server", runs[0].SessionID); !ok || p.Runtime != "claude" || p.Channel == "" || p.Model != "sonnet" || p.Effort != "high" {
+	if p, ok := e.s.models().ModelPickOf(ctx, "server", runs[0].SessionID); !ok || p.Runtime != "claude" || p.Channel != "gw" || p.Model != "m1" || p.Effort != "high" {
 		t.Fatalf("start pick %+v %v", p, ok)
 	}
 }

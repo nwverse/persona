@@ -40,7 +40,7 @@ func (s core) botModels(ctx context.Context, f FeishuFeatures, messageID, cmd, m
 	ctx = i18n.With(ctx, l)
 	cat, err := s.h.SessionModelCatalog(ctx, assistantwire.ChatModelQuery{Target: t, Lang: string(l), Candidate: model})
 	if err != nil {
-		note("model_error", i18n.Args{"error": err.Error()})
+		note("model_error", i18n.Args{"error": i18n.Localize(err, l)})
 		return
 	}
 	if cmd == "/modelchange" {
@@ -50,7 +50,7 @@ func (s core) botModels(ctx context.Context, f FeishuFeatures, messageID, cmd, m
 		}
 		result, err := s.h.SwitchSessionModel(ctx, assistantwire.ChatModelSwitchReq{Target: t, MessageID: messageID, ListedLauncher: cat.Launcher, Patch: assistantwire.ChatModelPatch{Model: model}})
 		if err != nil {
-			note("model_error", i18n.Args{"error": err.Error()})
+			note("model_error", i18n.Args{"error": i18n.Localize(err, l)})
 			return
 		}
 		switch result.Outcome {

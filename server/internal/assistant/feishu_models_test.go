@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ func TestFeishuModelCommands(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "main" })
 	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "gw"}, proto.Session{SessionID: "side", Assistant: true, Launcher: "gw"})
 	f.agentModels = map[string][]proto.AgentModel{"gw": {{ID: "m1"}, {ID: "m2"}}}
+	f.answerApp(AppFeishu, FeishuText, func(json.RawMessage) (any, error) { return struct{}{}, nil })
 	var note string
 	s.larkModule().SetTarget(botTarget{Kind: targetMain})
 	said := 0
@@ -46,8 +48,7 @@ func TestFeishuModelCommands(t *testing.T) {
 	if pick, ok := s.models().ModelPickOf(ctx, "server", "main"); !ok || pick.Launcher != "gw" || pick.Model != "m2" {
 		t.Fatalf("pick: %+v %v; note %q", pick, ok, note)
 	}
-	p, err := send(t, s, "main", map[string]any{})
-	if err != nil || p["model"] != "m2" {
+	if p, err := send(t, s, "main", map[string]any{}); err != nil || p["model"] != "m2" {
 		t.Fatalf("next message: %v %v", p, err)
 	}
 	for _, kind := range []string{targetAgent, targetPersona} {

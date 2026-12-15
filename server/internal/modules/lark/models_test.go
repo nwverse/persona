@@ -100,11 +100,11 @@ func TestBotModelsListsAndReplacesRemovedExternalModel(t *testing.T) {
 	mainErr = i18n.Err("external-adapter.credentials_missing")
 	beforePick := pickCalls
 	got = run("/modellist")
-	if !strings.Contains(got, mainErr.Error()) || pickCalls != beforePick {
+	if !strings.Contains(got, i18n.Localize(mainErr, s.chat().botLang(ctx))) || pickCalls != beforePick {
 		t.Fatalf("catalog error on /modellist: note=%q pickCalls=%d", got, pickCalls)
 	}
 	got = run("/modelchange vendor/model-two")
-	if !strings.Contains(got, mainErr.Error()) || pickCalls != beforePick {
+	if !strings.Contains(got, i18n.Localize(mainErr, s.chat().botLang(ctx))) || pickCalls != beforePick {
 		t.Fatalf("catalog error on /modelchange: note=%q pickCalls=%d", got, pickCalls)
 	}
 }
@@ -147,5 +147,32 @@ func TestModelChangeRememberedCustom(t *testing.T) {
 	run("/modelchange " + id)
 	if saved.Model != id || saved.Launcher != "claude" {
 		t.Fatalf("selection = %+v, note = %q", saved, note.Text)
+	}
+}
+
+func TestBotModelsReceiptsAndTarget(t *testing.T) {
+	f := newFakeHub()
+	s := newTestService(t, f)
+	s.ch().main = "main"
+	s.chat().setBotCurrent(botTarget{Kind: targetPersona, MachineID: "server", SessionID: "selected"})
+	f.answerApp(AppFeishu, FeishuText, func(json.RawMessage) (any, error) { return struct{}{}, nil })
+	s.ch().catalog = func(q assistantwire.ChatModelQuery) (assistantwire.ChatModelCatalog, error) {
+		if q.Target.SessionID != "selected" {
+			t.Fatal(q.Target)
+		}
+		return assistantwire.ChatModelCatalog{Launcher: "gw", CandidateListed: true}, nil
+	}
+	for outcome, key := range map[assistantwire.ChatSwitchOutcome]string{assistantwire.ChatQueued: "model_queued", assistantwire.ChatSwitching: "model_switching", assistantwire.ChatRefused: "model_refused"} {
+		s.ch().switchModel = func(q assistantwire.ChatModelSwitchReq) (assistantwire.ChatModelSwitchResult, error) {
+			if q.Target.SessionID != "selected" || q.MessageID != "om_change" {
+				t.Fatal(q)
+			}
+			return assistantwire.ChatModelSwitchResult{Outcome: outcome}, nil
+		}
+		s.chat().botModels(t.Context(), FeishuFeatures{Main: true}, "om_change", "/modelchange", "m1", "", "")
+		notes := f.appParams(AppFeishu, FeishuText)
+		if len(notes) == 0 || notes[len(notes)-1]["text"] != i18n.T(s.chat().botLang(t.Context()), "assistant-feishu_cards."+key) {
+			t.Fatalf("%s: %v", outcome, notes)
+		}
 	}
 }

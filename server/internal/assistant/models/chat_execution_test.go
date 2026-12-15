@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -60,6 +61,37 @@ func TestChatStartPartial(t *testing.T) {
 		p, err := c.ChatStart(t.Context(), "server", assistantwire.StartParams{}, patch, nil)
 		if err != nil || !p.RequireLauncher || p.Runtime != "claude" || p.Channel == "" || p.Model != "m1" || p.Effort != patch.Effort {
 			t.Fatalf("patch %+v -> %+v, %v", patch, p, err)
+		}
+	}
+}
+
+func TestChatPatchInheritanceAndCooldown(t *testing.T) {
+	ctx := t.Context()
+	c, f := pickFixtureM8(t)
+	f.agentModels = map[string][]proto.AgentModel{"gw": {{ID: "m1"}, {ID: "m2"}}}
+	q := assistantwire.ChatModelSwitchReq{Target: assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, MachineID: "server", SessionID: "main"}}
+	before := ConversationExecution{Machine: "server", Launcher: "gw", Model: "m1", Effort: "low"}
+	for _, tc := range []struct {
+		patch         assistantwire.ChatModelPatch
+		model, effort string
+	}{
+		{assistantwire.ChatModelPatch{Model: "m2"}, "m2", "low"},
+		{assistantwire.ChatModelPatch{Effort: "high"}, "m1", "high"},
+	} {
+		q.Patch = tc.patch
+		target, _, err := c.ChatTargetExecution(ctx, q, before)
+		if err != nil || target.Runtime != "claude" || target.Channel != "gw" || target.Model != tc.model || target.Effort != tc.effort {
+			t.Fatalf("%+v -> %+v, %v", tc.patch, target, err)
+		}
+	}
+	c.RecordModelCapacityCooldown(ctx, "server", "gw", "", "m2", "main", "capacity", time.Now())
+	q.Patch = assistantwire.ChatModelPatch{Model: "m2"}
+	if _, alts, err := c.ChatTargetExecution(ctx, q, before); err == nil || len(alts) > 3 {
+		t.Fatalf("cooldown alternatives %+v err=%v", alts, err)
+	}
+	for _, patch := range []proto.ExecutionSpec{{}, {Effort: "unknown"}, {Channel: "missing"}} {
+		if _, err := c.ChatStart(ctx, "server", assistantwire.StartParams{}, patch, nil); err == nil {
+			t.Fatalf("accepted %+v", patch)
 		}
 	}
 }

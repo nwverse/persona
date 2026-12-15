@@ -25,7 +25,9 @@ func (c *Component) chatDefault(ctx context.Context, d ExecDecl, machine string,
 	if l == "" && s.Runtime == "" && s.Channel == "" {
 		b, err := c.ResolveModel(ctx, "assistant")
 		if err == nil {
-			l, _ = strings.CutPrefix(b.Provider, "launcher.")
+			if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok {
+				l = name
+			}
 			s.Model, s.Effort = cmp.Or(s.Model, b.Model), cmp.Or(s.Effort, b.Effort)
 		}
 		if l == "" {
@@ -52,7 +54,7 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 	lang := i18n.Lang(q.Lang)
 	out := assistantwire.ChatModelCatalog{Efforts: PickEfforts(), Default: true}
 	unavailable := i18n.Err("assistant-feishu_cards.model_unavailable")
-	if machine == "" || t.Agent() {
+	if machine == "" || (t.Kind != assistantwire.ChatMain && t.Kind != assistantwire.ChatPersona) {
 		return out, unavailable
 	}
 	if sid != "" {
@@ -67,6 +69,17 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 			return out, err
 		}
 		out.Default = !fixed
+		if !fixed {
+			p = ModelPick{}
+		}
+		if _, index, err := c.host.LogicalIndex(); err == nil {
+			if logical := index[[2]string{machine, sid}]; logical != nil {
+				if logical.Deleted {
+					return out, unavailable
+				}
+				out.Switching = out.Switching || logical.Switch != nil
+			}
+		}
 		l, m, e, err := c.BotMainModel(ctx, machine, sid, lang, send)
 		if err != nil {
 			return out, err
@@ -75,12 +88,10 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 		out.Current = proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: cmp.Or(p.Model, m), Effort: cmp.Or(p.Effort, e)}
 		machine = c.host.LogicalExecutionMachine(ctx, machine, sid)
 	}
-	d := c.ExecDeclFor(ctx, "assistant")
+	var d ExecDecl
 	if sid == "" {
+		d = c.ExecDeclFor(ctx, "assistant")
 		out.Launcher, out.Current = c.chatDefault(ctx, d, machine, dp)
-	}
-	if a, ok := d.Alias(out.Launcher); ok {
-		out.Current = out.Current.Inherit(a.Spec)
 	}
 	if out.Launcher != "" {
 		listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -92,10 +103,24 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 		out.Listed = c.WithCustomModels(ctx, machine, out.Launcher, res)
 		out.CandidateListed = q.Candidate != "" && ListsModel(out.Listed, q.Candidate)
 	}
+	// Read declarations after the launcher list has populated machine-scoped aliases.
+	if sid != "" {
+		d = c.ExecDeclFor(ctx, "assistant")
+	}
+	if a, ok := d.Alias(out.Launcher); ok {
+		out.Current = out.Current.Inherit(a.Spec)
+	}
 	out.Choices = d.Verdicts(machine, lang)
+	checked := map[[2]string]bool{}
 	for i := range out.Choices {
 		v := &out.Choices[i]
-		if v.Level != proto.CombinationBlocked && !c.chatReady(ctx, machine, d.launcherFor(v.Spec.Runtime, v.Spec.Channel), v.Spec.Model) {
+		key := [2]string{d.launcherFor(v.Spec.Runtime, v.Spec.Channel), v.Spec.Model}
+		if _, done := checked[key]; !done && v.Level != proto.CombinationBlocked {
+			checked[key] = c.chatReady(ctx, machine, key[0], key[1])
+		}
+		if v.Level != proto.CombinationBlocked && !checked[key] {
+			v.Recommended = false
+			v.Reasons = append([]proto.CombinationReason{{Code: proto.ReasonChannelNotReady, Dimension: "channel", Text: i18n.T(lang, "assistant-feishu_cards.model_refused")}}, v.Reasons...)
 			v.Level = proto.CombinationBlocked
 			v.Alternatives = d.alternatives(v.Spec, machine)
 		}
@@ -187,29 +212,45 @@ func (d ExecDecl) chatAliases(machine string, choices []proto.CombinationVerdict
 	return out
 }
 
+// chatResolve keeps compatible dimensions. A model-only change may use another route
+// when the current one cannot offer its family. Explicit channels are never replaced.
 func (d ExecDecl) chatResolve(machine string, base, patch proto.ExecutionSpec) ExecVerdict {
 	s := patch.Inherit(base)
-	if patch.Runtime != "" && patch.Runtime != base.Runtime {
+	switch {
+	case patch.Runtime != "" && patch.Runtime != base.Runtime:
 		s.Channel, s.Model = patch.Channel, patch.Model
-	} else if patch.Channel != "" && patch.Channel != base.Channel && patch.Runtime == "" {
-		s.Runtime = d.Channels[patch.Channel].Runtime
-		if s.Runtime != base.Runtime {
-			s.Model = patch.Model
+	case patch.Channel != "" && patch.Channel != base.Channel && patch.Runtime == "":
+		if r := d.Channels[patch.Channel].Runtime; r != "" && r != base.Runtime {
+			s.Runtime, s.Model = r, patch.Model
 		}
 	}
 	if patch.Effort == "" && s.Runtime != base.Runtime {
 		s.Effort = SanitizeSwitchEffort(s.Runtime, s.Effort)
 	}
 	v := d.Resolve(s, machine)
-	if v.Blocked() && patch.Model != "" && patch.Channel == "" && patch.Runtime == "" {
-		// Only an incompatible model may change the inherited route. A busy or unhealthy route stays explicit.
-		for _, r := range v.Reasons {
-			if r.Code == proto.ReasonModelNotOffered {
-				return d.Resolve(patch, machine)
-			}
-		}
+	if patch.Model == "" || patch.Channel != "" || patch.Runtime != "" {
+		return v
 	}
-	return v
+	m, _, listed := FindModel(d.channelOn(base.Channel, machine), patch.Model)
+	family := proto.ModelFamily(m, patch.Model)
+	families := d.Runtimes[base.Runtime].Families
+	incompatible := !listed && family != "" && len(families) > 0 && !slices.Contains(families, family)
+	if !incompatible && !slices.ContainsFunc(v.Reasons, func(r ExecReason) bool {
+		return r.Code == proto.ReasonModelNotOffered || r.Code == proto.ReasonNoCommonProtocol
+	}) {
+		return v
+	}
+	next := d.Resolve(patch, machine)
+	if !next.Blocked() && patch.Effort == "" && base.Effort != "" {
+		patch.Runtime, patch.Channel = next.Spec.Runtime, next.Spec.Channel
+		patch.Effort = SanitizeSwitchEffort(patch.Runtime, base.Effort)
+		next = d.Resolve(patch, machine)
+	}
+	return next
+}
+
+func validChatPatch(s proto.ExecutionSpec) bool {
+	return !s.IsZero() && (s.Effort == "" || ValidPickEffort(s.Effort)) && CheckModelID(s.Model) == nil
 }
 
 // ChatStart fills the route before Start so even an effort-only choice becomes a durable start pick.
@@ -218,7 +259,7 @@ func (c *Component) ChatStart(ctx context.Context, machine string, p assistantwi
 	d := c.ExecDeclFor(ctx, "assistant")
 	l, base := c.chatDefault(ctx, d, machine, dp)
 	patch = patch.Trimmed()
-	if patch.IsZero() || machine == "" || (proto.IsExternalLauncher(l) || base.Runtime == "" || base.Channel == "") && patch.Model == "" && patch.Runtime == "" && patch.Channel == "" {
+	if !validChatPatch(patch) || machine == "" || (proto.IsExternalLauncher(l) || base.Runtime == "" || base.Channel == "") && patch.Model == "" && patch.Runtime == "" && patch.Channel == "" {
 		return p, i18n.Err("assistant-feishu_cards.model_refused")
 	}
 	v := d.chatResolve(machine, base, patch)
@@ -237,7 +278,7 @@ func (c *Component) ChatTargetExecution(ctx context.Context, q assistantwire.Cha
 	ctx = WithLauncherPurpose(ctx, "assistant")
 	d := c.ExecDeclFor(ctx, "assistant")
 	patch := proto.ExecutionSpec(q.Patch).Trimmed()
-	if patch.IsZero() {
+	if !validChatPatch(patch) {
 		return before, nil, i18n.Err("assistant-feishu_cards.model_refused")
 	}
 	p, ok, err := c.ReadModelPick(ctx, q.Target.MachineID, q.Target.SessionID)
@@ -261,7 +302,10 @@ func (c *Component) ChatTargetExecution(ctx context.Context, q assistantwire.Cha
 		}
 	}
 	v := d.chatResolve(before.Machine, base, patch)
-	if v.Blocked() || q.ListedLauncher != "" && v.Launcher != q.ListedLauncher || !c.chatReady(ctx, before.Machine, v.Launcher, v.Spec.Model) {
+	if v.Blocked() || q.ListedLauncher != "" && v.Launcher != q.ListedLauncher ||
+		!c.chatReady(ctx, before.Machine, v.Launcher, v.Spec.Model) ||
+		c.ModelPickRefusal(ctx, before.Machine, v.Launcher, c.host.Lang(ctx), false) != nil ||
+		c.PickedModelEffortRefusal(ctx, before.Machine, v.Launcher, v.Spec.Model, v.Spec.Effort) != nil {
 		return before, c.chatAlternatives(ctx, d, before.Machine, d.alternatives(v.Spec, before.Machine)), i18n.Err("assistant-feishu_cards.model_refused")
 	}
 	before.Launcher, before.Runtime, before.Channel, before.Model, before.Effort = v.Launcher, v.Spec.Runtime, v.Spec.Channel, v.Spec.Model, v.Spec.Effort
