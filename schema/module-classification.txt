@@ -335,6 +335,7 @@ go server/internal/assistant/nodeupdate core
 go server/internal/assistant/northstar core
 go server/internal/assistant/notifygate core
 go server/internal/assistant/notifylog core
+go server/internal/assistant/onboardpreset core
 go server/internal/assistant/outboundonce core
 go server/internal/assistant/outboundreceipt core
 go server/internal/assistant/overviewdigest core
@@ -591,6 +592,7 @@ go server/internal/extension/serve core
 go server/internal/extension/sourcevalidate core
 go server/internal/extension/uistream core
 go server/internal/extmgr core
+go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/mailhost core
 go server/internal/extmgr/storage core
 go server/internal/extwire core
@@ -614,6 +616,8 @@ go server/internal/hub/storeguard core
 go server/internal/hub/todocreate core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
+go server/internal/hub/updateprogram core
+go server/internal/hub/upgradetest core
 go server/internal/hubcli core
 go server/internal/hubclient core
 go server/internal/hubedge core
