@@ -35,11 +35,15 @@ func (s *Component) notifyTerminalCooldown(ctx context.Context, key terminalCool
 	n := assistantwire.Notification{
 		// The period's opened-at second makes the id unique across distinct outages while the Trip transition keeps
 		// it stable within one period, so outbox retries never create a second reminder.
-		ID:         fmt.Sprintf("terminal_cooldown:%s:%s:%d", key.Provider, key.Model, s.terminalCooldown.openedAtUnix(key)),
-		Kind:       assistantwire.NotifyPush,
-		Title:      i18n.T(lang, "assistant-models.terminal_cooldown_notify_title"),
-		Body:       i18n.T(lang, "assistant-models.terminal_cooldown_notify_body", args),
-		Level:      assistantwire.LevelP1,
+		ID:    fmt.Sprintf("terminal_cooldown:%s:%s:%d", key.Provider, key.Model, s.terminalCooldown.openedAtUnix(key)),
+		Kind:  assistantwire.NotifyPush,
+		Title: i18n.T(lang, "assistant-models.terminal_cooldown_notify_title"),
+		Body:  i18n.T(lang, "assistant-models.terminal_cooldown_notify_body", args),
+		// P0 + urgent gate: a model-wide pause changes what background work can run, and the owner must actually see
+		// it rather than have push grading hold a P1 into the briefing list (observed ln_p1_held on this hub). One
+		// alert per (provider, model) period keeps it non-spammy; the spending-cap owner alert uses the same pair.
+		Level:      assistantwire.LevelP0,
+		GateClass:  assistantwire.PushGateUrgent,
 		RelatedKey: "terminal_cooldown:" + key.Provider + ":" + key.Model,
 	}
 	s.host.Push(ctx, n)

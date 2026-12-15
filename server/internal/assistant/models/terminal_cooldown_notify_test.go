@@ -29,8 +29,11 @@ func TestTerminalCooldownNotifyOncePerPeriod(t *testing.T) {
 		t.Fatalf("pushes = %d, want exactly 1 for one cooldown period: %+v", len(pushes), pushes)
 	}
 	n := pushes[0]
-	if n.Kind != assistantwire.NotifyPush || n.Level != assistantwire.LevelP1 {
-		t.Fatalf("notification = kind %q level %q, want %q/%q", n.Kind, n.Level, assistantwire.NotifyPush, assistantwire.LevelP1)
+	if n.Kind != assistantwire.NotifyPush || n.Level != assistantwire.LevelP0 {
+		t.Fatalf("notification = kind %q level %q, want %q/%q", n.Kind, n.Level, assistantwire.NotifyPush, assistantwire.LevelP0)
+	}
+	if n.GateClass != assistantwire.PushGateUrgent {
+		t.Fatalf("gate class = %q, want %q (must not be held as a P1 under push grading)", n.GateClass, assistantwire.PushGateUrgent)
 	}
 	if n.Title == "" || n.Body == "" {
 		t.Fatal("notification must carry localized title and body")
