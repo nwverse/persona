@@ -1959,8 +1959,7 @@ nonisolated enum RowMemo {
     /// The memo key of item `id` in the chat of `scope` (`scope(_:)`; "" outside a chat: the id alone).
     static func key(_ scope: String, _ id: String) -> String { MemoScope.key(scope, id) }
 
-    /// A chat's scope: its machine and session.
-    static func scope(_ key: SessionKey) -> String { MemoScope.of(machine: key.machineID, session: key.sessionID) }
+    static func scope(_ key: SessionKey) -> String { key.path }
 
     /// Fills both memos off the main thread for messages just loaded (of the chat of `scope`), so a row scrolling
     /// into view only lays out.

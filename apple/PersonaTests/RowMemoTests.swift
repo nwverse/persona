@@ -53,6 +53,13 @@ struct RowMemoTests {
         #expect(ToolTextMemo.input(call, scope: RowMemo.scope(a)).contains("echo A"))
     }
 
+    @Test func identicalLocalIDsHaveIndependentHubScopes() {
+        let a = SessionKey(machineID: "m", sessionID: "s")
+        let b = SessionKey(group: "other", machineID: a.machineID, sessionID: a.sessionID)
+        #expect(RowMemo.scope(a) == "m/s")
+        #expect(RowMemo.key(RowMemo.scope(a), "1#0") != RowMemo.key(RowMemo.scope(b), "1#0"))
+    }
+
     @Test func keysOutsideAChatAreTheIDAsBefore() {
         #expect(MemoScope.key("", "384#0") == "384#0")
         #expect(MemoScope.key(MemoScope.of(machine: "m", session: "s1"), "384#0") != MemoScope.key(MemoScope.of(machine: "m", session: "s2"), "384#0"))

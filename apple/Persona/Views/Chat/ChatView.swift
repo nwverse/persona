@@ -195,7 +195,7 @@ struct ChatView: View {
     /// The line being landed on, measured while landing (only that one row watches its frame).
     @State private var landing: String?
 
-    private var readKey: String { "chat.read.\(shownKey.machineID)/\(shownKey.sessionID)" }
+    private var readKey: String { ChatReadingCheckpoint.storageKey(shownKey) }
     @State private var renaming: Session?
     @State private var closing: Session?
     @State private var deleting: Session?
@@ -1185,7 +1185,7 @@ struct ChatView: View {
         let askedModel = liveModelState ? ModelNames.effectiveRequestedModel(session: session) : nil
         let replyModelAgent = liveModelState ? session?.agent : nil
         let activeModelFallback = liveModelState ? session?.modelFallback : nil
-        let key = ChatScratch.LinesKey(store: "\(shownKey.machineID)/\(shownKey.sessionID)", version: frozen == nil ? store.version : cut,
+        let key = ChatScratch.LinesKey(store: shownKey, version: frozen == nil ? store.version : cut,
                                        first: items.first?.id, live: branchView?.viewingHistory == true ? nil : (frozen == nil ? liveTurnID : frozen?.live), open: openWork,
                                        runs: openRuns, frozen: branchView != nil ? nil : frozen, feed: ChatLines.feedKey(allFeed), feedEarliest: feedEarliest,
                                        holdUnanchoredFeed: feedWindow.holdUnanchored,
@@ -4992,7 +4992,7 @@ struct ChatView: View {
     #endif
 
     // Out of the modifier chain: inline, Swift 6.3 timed out type-checking the Release build.
-    private var prewarmSource: String { "\(shownKey.machineID)/\(shownKey.sessionID)|\(store.resets)" }
+    private var prewarmSource: String { "\(shownKey.path)|\(store.resets)" }
     private var prewarmKey: String { "\(prewarmSource)|\(store.version)" }
 
     private func prewarmRows() async {
@@ -10821,7 +10821,7 @@ final class ChatScratch {
     var revealingReply: (id: String, until: Date)?
     var liveReplyBefore: String?
     struct LinesKey: Equatable {
-        var store: String
+        var store: SessionKey
         var version: Int
         var first: String?
         var live: String?
