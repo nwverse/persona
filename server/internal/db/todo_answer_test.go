@@ -15,9 +15,9 @@ func TestCommitTodoAnswerRollsBackWholeSetAndRetriesIdempotently(t *testing.T) {
 	first := TodoDecisionRow{ID: "answer_first", TodoID: "todo_answer", Question: "First?", Choice: "Yes",
 		Source: DecisionManual, SourceMessage: "inline:first", CreatedAt: at.Add(time.Second)}
 	second := first
-	second.Question, second.SourceMessage = "Second?", "inline:second"
+	second.ID, second.Question = "answer_second", "Invalid\x00text"
 	settings := map[string]any{"assistant.test_answer": map[string]any{"answered": true}}
-	// The second row conflicts on its primary key, after the first insert has run.
+	// PostgreSQL rejects NUL in text after the first insert has run.
 	if _, _, err := d.CommitTodoAnswer(ctx, first.TodoID, []TodoDecisionRow{first, second}, settings, first.CreatedAt); err == nil {
 		t.Fatal("a failed second insert must roll back acceptance")
 	}
@@ -33,7 +33,7 @@ func TestCommitTodoAnswerRollsBackWholeSetAndRetriesIdempotently(t *testing.T) {
 	if err != nil || len(todos) != 1 || todos[0].DoneAt != nil {
 		t.Fatalf("the rejected answer must leave the to-do open: todos=%+v err=%v", todos, err)
 	}
-	second.ID = "answer_second"
+	second.Question = "Second?"
 	for attempt, wantInserted := range []int{2, 0} {
 		row, inserted, err := d.CommitTodoAnswer(ctx, first.TodoID, []TodoDecisionRow{first, second}, settings, first.CreatedAt)
 		if err != nil || row == nil || row.DoneAt == nil || len(inserted) != wantInserted {

@@ -15,7 +15,7 @@ func TestCommitTodoDecisionAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := decisionAskPrefix + at.Format(time.RFC3339Nano)
-	row := TodoDecisionRow{ID: "first", TodoID: id, AskID: key, Question: "Which?", Choice: "A", Source: DecisionCard, SourceMessage: key, CreatedAt: at}
+	row := TodoDecisionRow{ID: "first", TodoID: id, AskID: key, Question: longCardQuestion(), Choice: "A", Source: DecisionCard, SourceMessage: key, CreatedAt: at}
 	receipt := map[string]string{"choice": "A", "answer": "A", "relay_text": "Selected A", "delivery": "pending"}
 	answer := map[string]any{"asked_at": at, "accepted_at": at, "chosen": "A", "answer_receipt": receipt}
 	asks := map[string]any{id: map[string]any{"asked_at": at.Add(time.Second)}, "other": map[string]any{"chosen": "keep"}}
@@ -41,6 +41,9 @@ func TestCommitTodoDecisionAnswer(t *testing.T) {
 	receipt["answer"], receipt["relay_text"] = "A", "Selected A"
 	if _, ok, err := d.CommitTodoDecisionAnswer(ctx, row, answer); !ok || err != nil {
 		t.Fatalf("commit: %v, %v", ok, err)
+	}
+	if rows, err := d.ListTodoDecisions(ctx, id, true); err != nil || len(rows) != 1 || rows[0].Question != row.Question {
+		t.Fatalf("expected the complete card question, got %d rows, err=%v", len(rows), err)
 	}
 	row.ID = "retry"
 	if _, ok, err := d.CommitTodoDecisionAnswer(ctx, row, answer); ok || !errors.Is(err, ErrTodoStateConflict) {
@@ -199,5 +202,53 @@ func TestTodoDecisionsSince(t *testing.T) {
 	}
 	if rows, err := d.TodoDecisionsSince(ctx, base.Add(time.Hour)); err != nil || len(rows) != 0 {
 		t.Fatalf("after the last: %+v, %v", rows, err)
+	}
+}
+
+// Vary the CJK characters so compression cannot hide an oversized B-tree key.
+func longCardQuestion() string {
+	chars := make([]rune, 2048)
+	for i := range chars {
+		chars[i] = '\u4e00' + rune(i)
+	}
+	return "Which sample should we keep? " + string(chars)
+}
+
+func TestInsertTodoDecisionLongCardQuestions(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Now().UTC()
+	const id = "long_card"
+	if err := d.CreateTodo(ctx, TodoRow{ID: id, Title: "Choose", CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	first := TodoDecisionRow{ID: "first", TodoID: id, Question: longCardQuestion(), Choice: "A",
+		Source: DecisionCard, SourceMessage: "card:first", CreatedAt: at}
+	if ok, err := d.InsertTodoDecision(ctx, first); err != nil || !ok {
+		t.Fatalf("insert: %v, %v", ok, err)
+	}
+	retry := first
+	retry.ID = "retry"
+	if ok, err := d.InsertTodoDecision(ctx, retry); err != nil || ok {
+		t.Fatalf("duplicate: %v, %v", ok, err)
+	}
+	second := first
+	second.ID, second.Source, second.Question = "second", DecisionManual, first.Question+" Why?"
+	_, inserted, err := d.CommitTodoAnswer(ctx, id, []TodoDecisionRow{second}, nil, at)
+	if err != nil || len(inserted) != 1 {
+		t.Fatalf("second question: inserted %d, err=%v", len(inserted), err)
+	}
+	second.ID = "another_retry"
+	if _, inserted, err := d.CommitTodoAnswer(ctx, id, []TodoDecisionRow{second}, nil, at); err != nil || len(inserted) != 0 {
+		t.Fatalf("duplicate answer: inserted %d, err=%v", len(inserted), err)
+	}
+	rows, err := d.ListTodoDecisions(ctx, id, true)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("expected two questions, got %d, err=%v", len(rows), err)
+	}
+	want := map[string]string{first.ID: first.Question, second.ID: second.Question}
+	for _, row := range rows {
+		if row.SourceMessage != first.SourceMessage || row.Question != want[row.ID] {
+			t.Fatalf("unexpected card or question for %s", row.ID)
+		}
 	}
 }

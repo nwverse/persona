@@ -54,7 +54,7 @@ func (d *DB) CommitTodoAnswer(ctx context.Context, id string, decisions []TodoDe
 				tag, err := tx.Exec(ctx, `INSERT INTO todo_decisions
 						(id, todo_id, question, choice, reason, source, source_machine, source_session, source_message, created_at)
 					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-					ON CONFLICT (todo_id, source_message, question) WHERE source_message <> '' DO NOTHING`,
+					ON CONFLICT DO NOTHING`,
 					r.ID, r.TodoID, r.Question, r.Choice, r.Reason, r.Source, r.SourceMachine, r.SourceSession, r.SourceMessage, r.CreatedAt)
 				if err != nil {
 					return err
