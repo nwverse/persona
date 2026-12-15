@@ -18,11 +18,15 @@ function msg(key, substitutions) {
   }
 }
 
+let menuVersion = 0;
 async function registerContextMenu() {
-  const { contextMenusEnabled } = await readState();
+  const version = ++menuVersion;
+  const state = await readState().catch(() => null);
+  if (version !== menuVersion) return;
   // An update can leave menus registered by the previous version.
   chrome.contextMenus.removeAll(() => {
-    if (!contextMenusEnabled) return;
+    // A later switch change may already have removed these entries.
+    if (version !== menuVersion || !state?.contextMenusEnabled) return;
     chrome.contextMenus.create({
       id: CONTEXT_MENU_ID,
       title: msg("contextMenuSend"),

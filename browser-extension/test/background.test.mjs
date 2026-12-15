@@ -92,8 +92,23 @@ test("commands reserve no chords and ignore stale bindings until explicitly enab
 test("a failed settings read cannot turn on page tools", async (t) => {
   const w = await worker(t);
   w.storage.local.get = async () => { throw new Error("unavailable"); };
+  w.menus.set("persona-comment-selection", ["selection"]);
+  await w.runtime.onInstalled.fire();
+  assert.equal(w.menus.size, 0);
   const settings = await w.message("persona.getSettings");
   for (const key of ["showSelectionButton", "annotateEnabled", "inPageHotkeys", "contextMenusEnabled"]) {
     assert.ok(!settings?.[key]);
   }
+});
+
+test("turning menus off while removal is pending supersedes the earlier opt-in", async (t) => {
+  const data = { "persona.contextMenusEnabled": true };
+  const w = await worker(t, data);
+  const callbacks = [];
+  w.contextMenus.removeAll = callback => { w.menus.clear(); callbacks.push(callback); };
+  await w.runtime.onStartup.fire();
+  data["persona.contextMenusEnabled"] = false;
+  await w.storage.onChanged.fire({ "persona.contextMenusEnabled": { newValue: false } }, "local");
+  for (const callback of callbacks) callback();
+  assert.equal(w.menus.size, 0);
 });

@@ -9,7 +9,7 @@ const scripts = JSON.parse(read("manifest.json")).content_scripts[0].js;
 
 // Run the actual classic scripts in manifest order. Record page interactions
 // at the DOM boundary, without depending on the layout of either shadow tree.
-async function page(data = {}) {
+async function page(data = {}, getSettings = readState) {
   const handlers = new Map(), messages = [], requests = [];
   const listeners = {
     addEventListener(type, fn) {
@@ -51,7 +51,7 @@ async function page(data = {}) {
         onMessage: { addListener(fn) { messages.push(fn); } },
         sendMessage({ type }, callback) {
           requests.push(type);
-          if (type === "persona.getSettings") return readState(area).then(callback);
+          if (type === "persona.getSettings") return getSettings(area).then(callback);
           if (type === "persona.getCommandBindings") callback({ ok: true, commands: [] });
         },
       },
@@ -135,5 +135,16 @@ test("picker requires its own opt-in, stops on removal and obeys site rules", as
   assert.equal(p.key("e"), false);
   assert.equal(p.message("persona.startAnnotationFromPopup").reason, "url-blocked");
   assert.equal(p.message("persona.commentSelection").reason, "url-blocked");
+  assert.equal(p.hosts.size, 0);
+});
+
+test("a cached pre-update worker cannot present implicit defaults as saved choices", async () => {
+  const p = await page({}, async () => ({
+    showSelectionButton: true, annotateEnabled: true, inPageHotkeys: true,
+    urlRulesMode: "blacklist", urlRules: "", hubUrl: "",
+  }));
+  assert.equal(p.select(), false);
+  assert.equal(p.key("e"), false);
+  assert.equal(p.message("persona.startAnnotationFromPopup").ok, false);
   assert.equal(p.hosts.size, 0);
 });

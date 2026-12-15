@@ -854,6 +854,7 @@
   // closing and leaving the user with nothing (notably a stale content script
   // after the extension was reloaded, where sendMessage hits lastError).
   function startAnnotationFromPage() {
+    if (!settingsReady) return { ok: false, reason: "unavailable" };
     const gate = annotationGateState();
     if (!gate.allowed) return { ok: false, blocked: true, reason: gate.reason };
     if (!globalThis.__personaStartAnnotation?.()) return { ok: false, reason: "unavailable" };
@@ -909,7 +910,9 @@
     settingsReady = false;
     chrome.runtime.sendMessage({ type: "persona.getSettings" }, (res) => {
       if (version !== settingsVersion) return;
-      settingsReady = !chrome.runtime.lastError && Boolean(res);
+      // A cached worker from before the menu preference reports true even
+      // for unset options. Only trust a reply with the new preference.
+      settingsReady = !chrome.runtime.lastError && typeof res?.contextMenusEnabled === "boolean";
       showSelectionButton = settingsReady && res.showSelectionButton;
       annotateEnabled = settingsReady && res.annotateEnabled;
       contextMenusEnabled = settingsReady && res.contextMenusEnabled;
