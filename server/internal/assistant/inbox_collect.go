@@ -485,19 +485,16 @@ func (s *Service) setInboxRunFYI(ctx context.Context, id, note string) error {
 	return nil
 }
 
-// inboxRunSettings binds the registration and its audit ring into
-// persona_settings; writes require the phone confirmation card.
+// inboxRunSettings binds the registration and its audit ring into persona_settings.
 func (s *Service) inboxRunSettings() []ownSetting {
 	cfg := ownSetting{Setting: settings.ManagerEntry(inboxrun.ConfigKey, []string{"get", "set"}),
 		get: func(ctx context.Context) (string, error) {
-			raw, err := s.inboxRunRaw(ctx)
+			c, err := inboxrun.LoadConfig(ctx, s.store())
 			if err != nil {
 				return "", err
 			}
-			if len(raw) == 0 {
-				return "{}", nil
-			}
-			return string(raw), nil
+			b, _ := json.Marshal(c)
+			return string(b), nil
 		},
 		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 			c, err := inboxrun.DecodeConfig(raw)
@@ -507,40 +504,24 @@ func (s *Service) inboxRunSettings() []ownSetting {
 			if err := inboxrun.ValidateConfig(c); err != nil {
 				return nil, err
 			}
-			return &ownChange{decisionClass: proto.DecisionInPerson,
-				cardText: func(l i18n.Lang) string {
-					return i18n.T(l, "assistant-settings_tool.inbox_run_change", i18n.Args{
-						"sources": fmt.Sprint(len(c.Sources)), "scripts": fmt.Sprint(len(c.Scripts)), "rules": fmt.Sprint(len(c.Rules))})
-				},
-				apply: func(ctx context.Context) (string, error) {
-					if err := inboxrun.SaveConfig(ctx, s.store(), c); err != nil {
-						return "", err
-					}
-					s.settingsChanged(ctx)
-					return "Inbox command-source/run-script registration saved.", nil
-				}}, nil
+			return &ownChange{decisionClass: proto.DecisionInPerson, cardText: func(l i18n.Lang) string {
+				return i18n.T(l, "assistant-settings_tool.inbox_run_change", i18n.Args{"sources": fmt.Sprint(len(c.Sources)), "scripts": fmt.Sprint(len(c.Scripts)), "rules": fmt.Sprint(len(c.Rules))})
+			}, apply: func(ctx context.Context) (string, error) {
+				if err := inboxrun.SaveConfig(ctx, s.store(), c); err != nil {
+					return "", err
+				}
+				s.settingsChanged(ctx)
+				return "Inbox command-source/run-script registration saved.", nil
+			}}, nil
 		}}
 	audit := ownSetting{Setting: settings.ManagerEntry(inboxrun.AuditKey, []string{"get"}),
 		get: func(ctx context.Context) (string, error) {
-			entries, err := inboxrun.RecentAudit(ctx, s.store(), 50)
+			e, err := inboxrun.RecentAudit(ctx, s.store(), 50)
 			if err != nil {
 				return "", err
 			}
-			raw, _ := json.Marshal(entries)
-			return string(raw), nil
+			b, _ := json.Marshal(e)
+			return string(b), nil
 		}}
 	return []ownSetting{cfg, audit}
-}
-
-func (s *Service) inboxRunRaw(ctx context.Context) (json.RawMessage, error) {
-	st := s.store()
-	if st == nil {
-		return nil, nil
-	}
-	var raw json.RawMessage
-	ok, err := st.Setting(ctx, inboxrun.ConfigKey, &raw)
-	if err != nil || !ok {
-		return nil, err
-	}
-	return raw, nil
 }
