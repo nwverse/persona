@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -53,30 +53,16 @@ func (p workspaceGovernancePort) DecisionGroups(ctx context.Context) (modapi.Wor
 	}
 	repos := s.loadOpenTodoRepositories(ctx, ids)
 	tasks := pending[:0]
-	byID := make(map[string]assistantwire.WorkspacePendingDecision, len(pending))
+	asks := make(map[wireids.TodoID]assistantwire.TodoDecisionAsk, len(pending))
 	for _, entry := range pending {
 		id := entry.todo.ID
 		if !workspaceHasTaskWork(entry.todo, len(repos[id]) > 0) {
 			continue
 		}
 		tasks = append(tasks, entry)
-		byID[id] = assistantwire.WorkspacePendingDecision{
-			TaskID: assistantwire.TaskID(id), AskID: assistantwire.TodoAskID(projection.DecisionAskID(entry.ask.AskedAt)),
-			AskedAt: entry.ask.AskedAt, Ask: entry.ask.TodoDecisionAsk,
-		}
+		asks[wireids.TodoID(id)] = entry.ask.TodoDecisionAsk
 	}
-	grouped := s.groupPendingDecisions(ctx, tasks, titles, true)
-	out := modapi.WorkspaceDecisionGroups{Groups: make([]assistantwire.WorkspaceDecisionGroup, 0, len(grouped.Groups)), TotalPending: grouped.TotalPending}
-	for _, g := range grouped.Groups {
-		items := make([]assistantwire.WorkspacePendingDecision, 0, len(g.TodoIds))
-		for _, id := range g.TodoIds {
-			items = append(items, byID[id.String()])
-		}
-		out.Groups = append(out.Groups, assistantwire.WorkspaceDecisionGroup{
-			Key: g.Key, CauseKind: g.CauseKind, Label: g.Label, URL: g.URL, Items: items, Count: g.Count,
-		})
-	}
-	return out, nil
+	return workspace.DecisionGroups(s.groupPendingDecisions(ctx, tasks, titles, true), asks), nil
 }
 
 func (p workspaceGovernancePort) AnswerDecision(ctx context.Context, in modapi.WorkspaceDecisionAnswer) modapi.WorkspaceDecisionResult {
