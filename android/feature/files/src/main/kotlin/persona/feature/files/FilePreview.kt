@@ -19,6 +19,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
+import persona.core.moduleapi.SecondaryAction.FilePreviewShare
 import persona.core.moduleapi.SecondaryAction.FileReload
 import persona.core.moduleapi.SecondaryAction.FileViewMode
 import persona.core.moduleapi.SecondaryPlacementRegion
@@ -141,7 +142,7 @@ internal fun FilePreview(
                 enabled = !downloadBusy,
             ) { downloads.saveAs(downloadTarget) })
             if (file != null && FileShare.canShare(file)) {
-                add(null to JAction(
+                add(FilePreviewShare to JAction(
                     stringResource(R.string.files_share),
                     PersonaIcons.share,
                     enabled = !downloadBusy,

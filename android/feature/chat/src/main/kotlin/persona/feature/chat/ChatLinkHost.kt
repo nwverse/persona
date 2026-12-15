@@ -543,7 +543,7 @@ private fun ChatLinkCardHeader(
                         null to JAction(stringResource(R.string.chat_link_download), PersonaIcons.down) { download() }
                     },
                     larkLink?.takeIf { forwarded == null }?.let { link ->
-                        null to JAction(stringResource(R.string.chat_link_lark_app), PersonaIcons.byApp) {
+                        SecondaryAction.LinkOpenApp to JAction(stringResource(R.string.chat_link_lark_app), PersonaIcons.byApp) {
                             if (!launchLarkApp(context, link)) feedback?.notice(noApp)
                         }
                     },
@@ -553,7 +553,7 @@ private fun ChatLinkCardHeader(
                         }.isSuccess
                         if (!opened) feedback?.notice(noBrowser)
                     },
-                    (null to JAction(stringResource(R.string.chat_link_share), PhIcons.ShareNetwork) {
+                    (SecondaryAction.LinkShare to JAction(stringResource(R.string.chat_link_share), PhIcons.ShareNetwork) {
                         val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, page())
                         val _ = runCatching { context.startActivity(Intent.createChooser(send, null)) }
                     }).takeIf { forwarded == null },

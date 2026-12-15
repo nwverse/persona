@@ -1844,7 +1844,7 @@ internal fun AgentSessionMenuItems(
     val history = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentHistory)
     return placement.menu(buildList {
         onShare?.let {
-            add(null to JAction(
+            add(AgentShare to JAction(
                 stringResource(persona.feature.chat.R.string.chat_agent_share_title),
                 PersonaIcons.share,
                 enabled = !busy && shareOnline,
@@ -1865,7 +1865,7 @@ internal fun AgentSessionMenuItems(
         onAttach?.let { add(AgentAttach to JAction(stringResource(R.string.agents_action_attach), PhIcons.PlugsConnected, enabled = !busy, onClick = it)) }
         if (onFork != null) {
             val turnRunning = forkBlockedByTurn(session)
-            add(null to JAction(
+            add(AgentFork to JAction(
                 stringResource(persona.feature.chat.R.string.chat_menu_fork),
                 PersonaIcons.forkChat,
                 enabled = !busy && forkOnline && !turnRunning,
