@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -833,7 +834,7 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 				if a.AgentStatus == proto.StatusWorking || a.AgentStatus == proto.StatusBlocked || n.workSent.recent(a.PaneID, typedAt) {
 					if screen, err := n.readPane(ctx, a.PaneID, "visible", 80); err == nil {
 						beforeScreen = screen
-						beforeQueued = len(parseAgyQueuedLines(screen))
+						beforeQueued = len(nodekit.ParseAgyQueuedLines(screen))
 					}
 				}
 			}
