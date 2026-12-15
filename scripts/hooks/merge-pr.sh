@@ -13,6 +13,8 @@
 # or adds assistant root package files or Service fields without allowance rows (scripts/ci/merge_assistant_root.py).
 # A PR that changes a doc also gets the docs checks on its merge (scripts/ci/merge_docs_checks.py, #23256).
 # The Go files it changes must be gofmt-formatted (scripts/ci/merge_gofmt.py).
+# Before merging, it also creates a detached temporary worktree at the latest fetched base, merges the PR head into it,
+# and builds and tests what the PR touches (scripts/ci/merge_verify.py; emergency opt-out: PERSONA_MERGE_SKIP_VERIFY=1).
 set -euo pipefail
 # The Python it starts (the gate scripts, the heredocs below, a fake gh in tests) prints, reads and writes UTF-8, as on
 # macOS and Linux, not Windows' ANSI code page, so a refused title is not garbled (#32853). `python3 -I` ignores this:
@@ -185,6 +187,14 @@ python3 "$root/scripts/ci/merge_wire_types.py" --root "$root" --base "$base_sha"
 # allowance rows (scripts/ci/merge_assistant_root.py counts the merge with the base's copy of the ratchet). Needs Go.
 python3 "$root/scripts/ci/merge_assistant_root.py" --root "$root" --base "$base_sha" --head "$head" \
   || { echo "merge-pr: #$pr not merged: fix the assistant root package failures above in the PR first" >&2; exit 1; }
+# Build and test what the PR touches on a detached temporary worktree merged onto the latest fetched base
+# (scripts/ci/merge_verify.py). Enabled by default; set PERSONA_MERGE_SKIP_VERIFY=1 only for an emergency bypass.
+if [ "${PERSONA_MERGE_SKIP_VERIFY:-0}" = "1" ]; then
+  echo "merge-pr: WARNING: skipping pre-merge build/test verification for #$pr (PERSONA_MERGE_SKIP_VERIFY=1)" >&2
+else
+  python3 "$root/scripts/ci/merge_verify.py" --root "$root" --base "$base_sha" --head "$head" \
+    || { echo "merge-pr: #$pr not merged: pre-merge build/test verification failed on the latest $base (above). Fix in the PR first, or set PERSONA_MERGE_SKIP_VERIFY=1 for an emergency bypass." >&2; exit 1; }
+fi
 # From outside the repository, by name: gh then only merges on GitHub. (--delete-branch inside a worktree also checks
 # out the base branch locally and fails when another worktree holds it; and it fails when GitHub already deleted the
 # branch on merge.) The branch is deleted here instead, if it is still there.

@@ -59,6 +59,16 @@ The watcher reads the PR's actual comments, reviews and commits before deciding.
 
 The default is **review-only**: no configured repositories, and `"merge": false` for every added repository. Enabling merge is a separate local maintainer decision. `scripts/hooks/merge-pr.sh` and the generic `pr_watch_merge.py` hold the same shared-Git-directory lock, so manual and automated merges cannot race. The wrapper retains the machine-private scan of the exact changed range and squash message. Do not apply one checkout's private-word configuration to another repository.
 
+### Pre-merge build and test verification in `merge-pr.sh`
+
+While holding `persona-pr-merge.lock`, after its static scans pass and before calling `gh pr merge`, `scripts/hooks/merge-pr.sh` runs `scripts/ci/merge_verify.py` against the latest fetched base commit and the verified PR head. PRs that touch neither Go nor web files return immediately without creating a worktree. Otherwise it creates a detached temporary worktree at the latest fetched base, merges the PR head into it, and verifies only what the PR touches:
+
+- **Go modules (`go build ./...`)**: every Go module enclosing a changed Go or module file (detected by walking up to the nearest `go.mod`) runs `go build ./...`. When a locally replaced module such as `sdk/go` or `server/extensions/*` changes, `server` is added to the build set so cross-module interface breaks fail before merge.
+- **Go packages (`go test -count=1`)**: runs on every directly changed buildable package in each touched module, plus cheap direct reverse importers when the PR edits a non-`_test.go` `.go` file. Direct importers (`Imports`, `TestImports`, `XTestImports`) are computed with one `go list ./...` pass per touched module (including direct `server` importers of a changed `sdk/go` or `server/extensions/*` package). To stay within a 2–3 minute typical budget, reverse-importer test expansion is skipped for a changed package with more than `PERSONA_MERGE_VERIFY_MAX_IMPORTERS` direct importers (default `15`), total added reverse importers are capped at `PERSONA_MERGE_VERIFY_MAX_TOTAL_IMPORTERS` (default `25`), and the multi-minute partitioned packages listed in `scripts/test/go_partitions.py` are excluded unless directly changed by the PR; `go build ./...` still verifies compilation of every importer in the module. Test runs scrub live Persona and Postgres runtime variables so they never touch a hub profile or production database.
+- **Web (`npm run typecheck` and build)**: when non-Markdown files under `web/` change and `web/package.json` exists, the worktree installs locked dependencies (`npm ci --prefer-offline --no-audit --no-fund` when `web/package-lock.json` is present and `node_modules` is absent), runs `npm run typecheck`, and runs the web build (`npm run pake:build` plus the Vite production builds when `prebuild` invokes `check:privacy` so the full-repo privacy scan and typecheck are not repeated, or `npm run build` otherwise).
+- **Refusal, timeouts and emergency opt-out**: enabled by default. Any merge conflict, compile error, failing test, typecheck error, web build error, missing toolchain (`go`, `npm`, `node`) or timeout refuses the merge with a short actionable message naming the failing module, package, test or file. Per-step and total timeouts are bounded by `PERSONA_MERGE_VERIFY_BUILD_TIMEOUT` (`180` s), `PERSONA_MERGE_VERIFY_TEST_TIMEOUT` (`180` s), `PERSONA_MERGE_VERIFY_WEB_TIMEOUT` (`240` s) and `PERSONA_MERGE_VERIFY_TIMEOUT` (`420` s total). On timeout the child process group is terminated, cleanup runs, and the merge fails closed (exit non-zero without merging). Set `PERSONA_MERGE_SKIP_VERIFY=1` only for an emergency bypass; the refusal prints the variable name and bypassing logs a warning to stderr.
+- **Cleanup and private `GOCACHE`**: when `GOCACHE` is unset in the environment, a private `GOCACHE` (and `GOTMPDIR` when unset) is created under the temporary directory; an already configured `GOCACHE` is reused and preserved. The temporary detached worktree and every temporary directory or private cache created by the check are removed on exit, including after failures, conflicts and timeouts.
+
 ## Respect human reviews on the exact head (opt-in)
 
 A repository may set `"respect_human_reviews": true`; the default is `false`, so an existing deployment keeps running its own independent semantic review on every head unchanged. When enabled, before preparing a checkout or invoking the reviewer the watcher reads the PR's GitHub reviews for the current exact head and classifies only reviews from real user accounts (`user.type == "User"`):
@@ -145,6 +155,7 @@ Stop or restart only this unit when changing its implementation. Preserve its pr
 ```sh
 python3 -B -m unittest -v scripts.operations.test_pr_watch
 python3 -B -m unittest -v scripts.test.test_merge_pr_sh
+python3 -B -m unittest -v scripts.ci.test_merge_verify
 scripts/ci/scripts.sh
 python3 scripts/privacy_check.py
 ```
