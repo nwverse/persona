@@ -261,13 +261,9 @@ func TestAutoFreshCompactionFailedSessionsChanged(t *testing.T) {
 
 func TestConversationSwitchFreshSegmentRefusesPendingInteraction(t *testing.T) {
 	r := newConversationSwitchTestRig(t)
-	r.f.mu.Lock()
-	for i := range r.f.sessions["server"] {
-		if row := &r.f.sessions["server"][i]; row.SessionID == "busy-chat" {
-			row.PendingInteractions = 1
-		}
-	}
-	r.f.mu.Unlock()
+	row, _ := r.s.session(t.Context(), "server", "busy-chat")
+	row.PendingInteractions = 1
+	r.f.setSessions("server", row)
 	const target = `"conversation_ids":["busy-chat"],"launcher":"sub","model":"old-model","effort":"medium"`
 	report := freshSegmentSwitchToolCall(t, r.s, `{`+target+`,"fresh_segment":true}`)
 	item := report.Items[0]
