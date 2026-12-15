@@ -209,16 +209,12 @@ func (s *Service) readStuckLedger(ctx context.Context, read func(*stuckLedger)) 
 
 // stuckCase is what the watch found stuck about one to-do now.
 type stuckCase struct {
-	cause   string
-	since   time.Time
-	key     string
-	minutes int
-	// detail optionally overrides the generated cause detail (watch stalls carry bounds and reading).
-	detail string
+	cause, key, detail string
+	since              time.Time
+	minutes            int
 }
 
-// watchStallCase adapts the component's neutral park evaluation to the root ledger case. It is the only root-specific
-// extraction: the guard rules, bounds and prose live in watchstall.
+// watchStallCase adapts the component's neutral evaluation to the root ledger case; rules/prose live in watchstall.
 func (s *Service) watchStallCase(ctx context.Context, t Todo, now time.Time) (stuckCase, bool) {
 	if t.Supervision == nil || t.DoneAt != nil {
 		return stuckCase{}, false
@@ -227,8 +223,7 @@ func (s *Service) watchStallCase(ctx context.Context, t Todo, now time.Time) (st
 	if p == nil || p.Evidence == nil {
 		return stuckCase{}, false
 	}
-	c, ok := watchstall.EvaluateWatch(s.settings(ctx).Settings, p.WatchStopped, p.Evidence.Kind,
-		p.Evidence.Watch, p.WatchObservation, p.At, p.Until, now)
+	c, ok := watchstall.EvaluateWatch(s.settings(ctx).Settings, p.WatchStopped, p.Evidence.Kind, p.Evidence.Watch, p.WatchObservation, p.At, p.Until, now)
 	if !ok {
 		return stuckCase{}, false
 	}
