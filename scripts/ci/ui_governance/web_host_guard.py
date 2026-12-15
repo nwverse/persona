@@ -328,6 +328,8 @@ def snapshot(read, parse, touched=(), config=None, optional=False):
 JSX = re.compile(rb"<(?:[A-Z]|button\b|option\b|a\b|input\b)")
 SIGNAL = re.compile(rb"on(?:Click|Select|Press)|\b(?:click|role|action|run|command)\s*[:(]|"
                     rb"contextMenus|addEventListener|createElement|\.concat\(|\.visibility\s*[!=]=|"
+                    rb"\b(?:clients|hosts|surfaces|positions|formFactors|platforms)\s*:\s*\[|"
+                    rb"\.\.\.(?:ordered|sorted)|\.(?:push|unshift)\(|"
                     rb"(?i:actions?|tools?|buttons?|filters?|options?|tabs?|shortcuts?|menus?|commands?|categories|"
                     rb"badges?|features?|toolbar|overflow|items|out)\s*(?:[=:]\s*\[|\.(?:push|concat|unshift|filter))")
 
@@ -336,7 +338,7 @@ def signals(path, data):
     return data and (SIGNAL.search(data) or path.endswith((".jsx", ".tsx")) and JSX.search(data))
 
 
-def page_entries(files, parse, owners, catalog):
+def page_entries(files, parse, owners, catalog, read=None, previous=None):
     """Unregistered siblings still count when one slot in the file is registered."""
     summaries = {path: parse(path, text) for path, text in files.items()}
     entries, filters = [], Counter()
@@ -356,6 +358,11 @@ def page_entries(files, parse, owners, catalog):
     extracted = {child: refs[0] for child, refs in mounts.items()
                  if len(refs) == 1 and summaries[child]["entries"]}
     for path, module in summaries.items():
+        existing = Counter()
+        if previous and path in previous:
+            prior = parse(path, previous[path])
+            existing.update((item["local"], tuple(prior["imports"].get(item["local"], ())), item["condition"])
+                            for item in prior["entries"] if item["kind"] == "mount")
         filters.update((path, value) for value in module["filters"])
         for item in module["entries"]:
             kind, local, target = item["kind"], item["local"], item["target"]
@@ -371,12 +378,29 @@ def page_entries(files, parse, owners, catalog):
                         kind = "external " + local
                     elif any(p in catalog.roles for p in paths):
                         kind = "slot " + local
+                    elif read and paths:
+                        # Only follow newly mounted direct imports, never a project-wide graph.
+                        key = local, (specifier, symbol), item["condition"]
+                        if existing[key]:
+                            existing[key] -= 1
+                            continue
+                        child = next(iter(read(paths).items()), None)
+                        if not child:
+                            continue
+                        child_module = parse(*child)
+                        exported = child_module["exports"].get(symbol, (None, symbol))[1]
+                        if not any(e["owner"] == exported and e["kind"] != "mount" and
+                                   not discovery.atomic(e["target"] or e["kind"]) for e in child_module["entries"]):
+                            continue
+                        kind = "control " + local
                     else:
                         continue
                 if symbol == "default":
                     kind = specifier
             elif kind == "mount":
-                continue
+                if not any(e["owner"] == local and e["kind"] != "mount" for e in module["entries"]):
+                    continue
+                kind = "control " + local
             owner, mount = extracted.get(path, (path, {}))
             condition = " && ".join(filter(None, [mount.get("condition"), item["condition"]]))
             label = " ".join(filter(None, (kind, item["id"], target, item["position"])))
@@ -419,8 +443,10 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
             after = snapshot(lambda paths: read(paths, merged=True), parse, touched, config)
             failures.extend(violations(before, after))
         if discover:
-            old, filters = page_entries(read(discover), parse, owners, catalog)
-            new, kept = page_entries(read(discover, merged=True), parse, owners, catalog)
+            prior = read(discover)
+            old, filters = page_entries(prior, parse, owners, catalog)
+            new, kept = page_entries(read(discover, merged=True), parse, owners, catalog,
+                                     lambda paths: read(paths, merged=True), prior)
             failures.extend(violations(old, new))
             failures.extend(f"{path}: lost action visibility filter {value[:80]}" for path, value in filters - kept)
         return failures

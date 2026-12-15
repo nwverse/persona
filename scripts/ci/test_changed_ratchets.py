@@ -980,6 +980,16 @@ class CoreUIGovernanceTests(CommandCase):
             with self.subTest(path=path):
                 self.assertIn(path, error)
 
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_importing_an_existing_button_into_a_new_surface(self):
+        self.on_main(lambda: self.write(NEW_WEB, "export function Tools() { return <button onClick={launch} /> }"))
+        self.git("merge", "-q", "main")
+        self.write(WEB, 'import {Tools as Panel} from "./DemoPart"; export const Page = () => <Panel />')
+        self.commit("Mount an existing control under a local alias")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("Panel", error)
+
     def test_ownership_and_test_sources_are_not_blanket_core(self):
         modules = sorted(p.name for p in (ROOT / "web/src/modules").iterdir() if p.is_dir())
         self.assertGreaterEqual(len(modules), 11)

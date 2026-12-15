@@ -77,6 +77,8 @@ class WebHostTests(unittest.TestCase):
             ("const v = <Button slot='more' />", "const v = <Button slot='toolbar' />"),
             ("const v = <Menu items={actions.filter(visible)} />", "const v = <Menu items={actions} />"),
             ("return ordered", "return ordered.concat(extra)"),
+            ("return ordered", "return [...ordered, ...extra]"),
+            ("const actions = [{id: 'mode', visible: compact}]", "const actions = [{id: 'mode', visible: true}]"),
         ]:
             with self.subTest(after=after[:90]):
                 self.assertTrue(self.page_diff({path: before}, {path: after}))
@@ -96,6 +98,8 @@ class WebHostTests(unittest.TestCase):
                 self.assertFalse(self.page_diff({}, {path: f"const v = <button onClick={{{action}}} />"}))
         self.assertFalse(self.page_diff({}, {path: """const v = <><input value={name} onChange={edit} />
             <button onClick={() => navigator.clipboard.writeText(text)} /></>"""}))
+        self.assertFalse(self.page_diff({}, {path: 'const v = <button onClick={() => copyText("constant")} />'}))
+        self.assertTrue(self.page_diff({}, {path: 'const v = <button onClick={() => { launch(); clipboard.writeText(text) }} />'}))
         before = {path: 'const v = <IconButton icon="a" onClick={run} />'}
         after = {path: 'import {ExtraButton} from "./Extra"; const v = <ExtraButton />',
                  CHAT + "Extra.tsx": 'export const ExtraButton = () => <IconButton className="new" aria-label="Run" icon="b" onClick={run} />'}
@@ -161,6 +165,8 @@ class WebHostTests(unittest.TestCase):
         changed = changed.replace('</header>', '<EditDialog><button /></EditDialog><form><button /></form></header>')
         changed = changed.replace('<header ref={headerRef}', '<button /><header ref={headerRef}')
         self.check({HOST: source}, {HOST: changed})
+        # The header graph ignores page siblings. The second layer checks them.
+        self.assertTrue(self.page_diff({HOST: source}, {HOST: changed}))
         stable = '<Button id="fixed" testId="old" onClick={run}>Copy</Button>'
         self.check({HOST: header(stable)}, {HOST: header('<Button id="fixed" testId="new" onClick={save}>Save</Button>')}, "save")
 

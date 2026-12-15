@@ -160,6 +160,7 @@ function target(node) {
   if (ts.isCallExpression(node)) {
     const name = ref(node.expression);
     if (/^(console\.)?(log|debug|trace)$/.test(name)) return "";
+    if (/(?:^|\.)(?:copy|copyText|copyToClipboard|writeText)$/.test(name)) return name;
     const arg = unwrap(node.arguments[0]);
     return arg && ts.isStringLiteralLike(arg) ? name + "(" + arg.text + ")" : name;
   }
@@ -202,7 +203,8 @@ function discover(source, imports, line, offers) {
     const slot = ts.findAncestor(node, p => jsx(p) && /^(?:Menu|Toolbar|header|footer|nav)$/.test(ref(opening(p).tagName)));
     const position = key(fields, ["slot", "placement", "region", "position", "surface"]) ||
       (slot ? ref(opening(slot).tagName) : "");
-    const condition = [visibility(node), key(fields, ["visible", "hidden", "when", "show"])].filter(Boolean).join(" && ");
+    const guard = ["visible", "hidden", "when", "show"].find(name => fields[name]);
+    const condition = [visibility(node), guard && guard + "=" + compact(fields[guard])].filter(Boolean).join(" && ");
     entries.push({ kind, id: id || value, owner: ref(owner?.name), position, condition,
       target: operation(fields), local, line: line(node) });
   }
@@ -223,7 +225,7 @@ function discover(source, imports, line, offers) {
       const input = name === "input" && /^(checkbox|radio|button|submit)$/.test(ref(fields.type));
       const control = controls.has(name) || component.test(name) || input || name === "a" || name === "option" ||
         fields.onClick || fields.onPress || fields.onSelect || /^(button|switch|link|menuitem)$/.test(ref(fields.role));
-      if (control || imports[local] && /^[A-Z]/.test(local)) add(node, control ? name : "mount", fields, "", local);
+      if (control || /^[A-Z]/.test(local)) add(node, control ? name : "mount", fields, "", local);
       for (const prop of ["items", "actions", "more", "toolbar", "overflow"]) {
         const feed = fields[prop];
         if (feed && ref(feed)) add(node, "feed " + prop, {}, ref(feed));
@@ -231,8 +233,10 @@ function discover(source, imports, line, offers) {
     } else if (ts.isObjectLiteralExpression(node) && !offers.has(node)) {
       const fields = props(node), list = collection(node);
       if (fields.click || fields.onSelect || fields.onClick || fields.onPress ||
+          fields.role && /Menu|quit|close|reload|toggleDevTools/.test(ref(fields.role)) ||
           (fields.label || fields.title) && (fields.action || fields.run || fields.href || fields.role) ||
-          lists.test(list) && (fields.key || fields.id || fields.value || fields.action || fields.run)) {
+          lists.test(list) && (fields.key || fields.id || fields.value || fields.action || fields.run) ||
+          fields.id && (fields.clients || fields.hosts || fields.surfaces || fields.positions)) {
         add(node, "item " + list, fields);
         for (const prop of ["clients", "hosts", "surfaces", "positions", "platforms", "formFactors"]) {
           const values = fields[prop];
@@ -250,6 +254,11 @@ function discover(source, imports, line, offers) {
             add(item, "item " + list, {}, target(ts.isSpreadElement(item) ? item.expression : item));
         }
       }
+    }
+    if (ts.isSpreadElement(node) && ts.isArrayLiteralExpression(node.parent) &&
+        node.parent.elements.length > 1 && /ordered|sorted|\.sort\(/i.test(compact(node.expression))) {
+      for (const item of node.parent.elements)
+        if (item !== node) add(item, "after ordering", {}, target(ts.isSpreadElement(item) ? item.expression : item));
     }
     if (ts.isIfStatement(node) && /\.visibility\s*[!=]==?\s*["'](?:hidden|pinned|more)["']/.test(node.expression.getText()))
       filters.push(compact(node.expression));

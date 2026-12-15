@@ -384,7 +384,8 @@ def display_edges(source):
                         name = identity(w[first:end])
                     if name and not discovery.atomic(name):
                         yield owner, name
-        if word == 'if' and following == '(':
+        if word == 'if' and following == '(' and ('id' in w[i + 2:source.ends[i + 1]] or
+                                                  'identity' in w[i + 2:source.ends[i + 1]]):
             end = source.ends[i + 1]
             if w[end + 1:end + 3] == ['return', 'true'] or w[end + 1:end + 4] == ['{', 'return', 'true']:
                 for token in w[i + 2:end]:
@@ -446,9 +447,9 @@ def page_actions(source, covered):
         if w[i + 1] not in ('(', '{') or w[i - 1] in ('fun', 'func', 'class', 'struct'):
             continue
         if word in CONTROLS:
-            if i in covered or word == 'onClick' and w[i - 1] == '.':
+            if i in covered:
                 continue
-        elif word not in EXTRA_CONTROLS and not re.fullmatch(r'[A-Z]\w*(?:Button|Toggle|Shortcut|MenuItem|Badge|Widget|ControlWidget)', word):
+        elif word not in EXTRA_CONTROLS and not re.fullmatch(r'[A-Z]\w*(?:Button|Toggle|Shortcut|MenuItem|Badge|Widget|LiveActivity|Control)', word):
             continue
         _, name = control(source, i)
         if name is not None:
@@ -506,6 +507,8 @@ def compare(base, head, catalog=None, discover=None):
     if discover is None:
         discover = {p for p in base.keys() | head.keys() if slots.native_source(p)}
     if base == head:
+        # Validate the catalog anchors once even when the trees are identical.
+        snapshot(base, catalog, parse, discover)
         return []
     after_entries = snapshot(head, catalog, parse, discover)
     before_entries = snapshot(base, catalog, parse, discover)
