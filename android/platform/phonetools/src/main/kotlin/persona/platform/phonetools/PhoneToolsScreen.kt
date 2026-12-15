@@ -144,11 +144,11 @@ fun PhoneToolsScreen(runtime: PhoneToolsRuntime, navigator: Navigator) {
                             }
                         }
                     } else if (source == PhoneSource.Media) {
-                        // Notification access is a switch on Android's own page, never a prompt: Allow opens that page.
-                        JButton(stringResource(R.string.phonetools_allow_access), {
-                            try { MediaAccess.openSettings(context) }
-                            catch (_: Exception) { error = systemSettingsFailed }
-                        }, kind = JButtonKind.Secondary, size = JButtonSize.Small)
+                        // Notification access is a switch on Android's own page, never a prompt: Allow only opens that
+                        // page, a required path to system settings (docs/architecture/core-ui-governance.md).
+                        JButton(stringResource(R.string.phonetools_allow_access),
+                            onClick = { if (!MediaAccess.openSettings(context)) error = systemSettingsFailed },
+                            kind = JButtonKind.Secondary, size = JButtonSize.Small)
                     } else if (runtime.permissions.permissions(source).isNotEmpty() || source == PhoneSource.Notifications) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp.dense)) {
                             JButton(stringResource(if (status == PhoneAccess.Partial) R.string.phonetools_choose_again else R.string.phonetools_allow_access), {

@@ -343,12 +343,19 @@ internal object MediaAccess {
             Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
         }
 
-    /** Opens [settingsIntent], falling back to the whole list where a phone has no page for one listener. */
-    fun openSettings(context: Context) {
-        try {
-            context.startActivity(settingsIntent(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (_: ActivityNotFoundException) {
-            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    /**
+     * Opens [settingsIntent], falling back to the whole list where a phone has no page for one listener; false when
+     * neither opens.
+     */
+    fun openSettings(context: Context): Boolean {
+        for (intent in listOf(settingsIntent(context), Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))) {
+            try {
+                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return true
+            } catch (_: ActivityNotFoundException) {
+            } catch (_: SecurityException) {
+            }
         }
+        return false
     }
 }

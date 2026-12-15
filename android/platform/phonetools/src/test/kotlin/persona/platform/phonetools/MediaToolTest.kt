@@ -337,8 +337,22 @@ class MediaToolTest {
         val intent = MediaAccess.settingsIntent(context)
         assertEquals(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS, intent.action)
         assertEquals(listener.flattenToString(), intent.getStringExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME))
-        MediaAccess.openSettings(context)
+        assertTrue(MediaAccess.openSettings(context))
         assertEquals(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS, shadowOf(application).nextStartedActivity?.action)
+        // A phone without a page for one listener gets the whole list; with neither, Allow says it could not open it.
+        val detailMissing = object : ContextWrapper(context) {
+            val opened = mutableListOf<String?>()
+            override fun startActivity(intent: Intent) {
+                if (intent.action == Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS) throw ActivityNotFoundException()
+                opened += intent.action
+            }
+        }
+        assertTrue(MediaAccess.openSettings(detailMissing))
+        assertEquals(listOf(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS), detailMissing.opened)
+        val nothing = object : ContextWrapper(context) {
+            override fun startActivity(intent: Intent) { throw ActivityNotFoundException() }
+        }
+        assertFalse(MediaAccess.openSettings(nothing))
         // No runtime permission and no card: the switch, notification access and (for the links) the screen are the rules.
         assertTrue(PhonePermissions(context).permissions(PhoneSource.Media).isEmpty())
         assertTrue(listOf("phone_media_play", "phone_media_control", "phone_media_open").none { it in PhoneToolCatalog.confirmedWriteNames })
