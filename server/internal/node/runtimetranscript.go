@@ -6,6 +6,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -19,85 +21,9 @@ import (
 // transcript's own row (a Claude session not running in any pane: "Not running") is not listed beside it. A transcript this
 // node cannot find (a config directory it does not know) leaves the content to the runtime.
 
-// runtimeTranscripts reads the transcript of each session in a runtime.sessions push: the Claude session holding its
-// conversation, by id. Only ids Claude itself uses (validID).
-func runtimeTranscripts(params json.RawMessage) map[string]string {
-	var p struct {
-		Sessions []struct {
-			SessionID  string `json:"session_id"`
-			Transcript string `json:"transcript"`
-		} `json:"sessions"`
-	}
-	if json.Unmarshal(params, &p) != nil {
-		return nil
-	}
-	out := map[string]string{}
-	for _, s := range p.Sessions {
-		if namesTranscript(s.SessionID, s.Transcript) {
-			out[s.SessionID] = s.Transcript
-		}
-	}
-	return out
-}
-
 // namesTranscript: a row of session id names Claude session t as its transcript.
 func namesTranscript(id, t string) bool {
 	return t != "" && validID(t) && runtimeIDRe.MatchString(id)
-}
-
-// A row's conversation may have run in other Claude sessions before its transcript: a T3 Code thread whose provider
-// thread T3 Code replaced (its first message edited and sent again, its provider session started anew) goes on in a
-// new Claude session, and the earlier one's transcript stays on this machine (t3codebridge_transcripts.go). The row
-// names them (earlier_transcripts, newest first, beside its transcript), and the node names them on the row's aliases
-// (runtimealiases.go): it lists none of them beside it, and the manager shows no archive record under them. A row
-// that names no transcript names none.
-
-// earlierMost bounds the earlier sessions one row names: a thread's provider threads, far more than a thread is
-// replaced.
-const earlierMost = 32
-
-// earlierTranscripts reads the earlier_transcripts of each session in a runtime.sessions push that names a transcript,
-// by id (cleanEarlier); nil when none does.
-func earlierTranscripts(params json.RawMessage) map[string][]string {
-	var p struct {
-		Sessions []struct {
-			SessionID  string          `json:"session_id"`
-			Transcript string          `json:"transcript"`
-			Earlier    json.RawMessage `json:"earlier_transcripts"`
-		} `json:"sessions"`
-	}
-	if json.Unmarshal(params, &p) != nil {
-		return nil
-	}
-	var out map[string][]string
-	for _, s := range p.Sessions {
-		var ids []string
-		if !namesTranscript(s.SessionID, s.Transcript) || json.Unmarshal(s.Earlier, &ids) != nil {
-			continue
-		}
-		if e := cleanEarlier(s.Transcript, ids); e != nil {
-			if out == nil {
-				out = map[string][]string{}
-			}
-			out[s.SessionID] = e
-		}
-	}
-	return out
-}
-
-// cleanEarlier is the earlier sessions a row with transcript t names: ids Claude itself uses (validID), each once,
-// never t, in the order named, at most earlierMost; nil when none is left.
-func cleanEarlier(t string, ids []string) []string {
-	var out []string
-	for _, id := range ids {
-		if len(out) == earlierMost {
-			break
-		}
-		if id != t && validID(id) && !slices.Contains(out, id) {
-			out = append(out, id)
-		}
-	}
-	return out
 }
 
 // setEarlier replaces the earlier sessions this runtime's rows name.
@@ -105,6 +31,74 @@ func (h *runtimeConn) setEarlier(m map[string][]string) {
 	h.mu.Lock()
 	h.earlier = m
 	h.mu.Unlock()
+}
+
+// setBackgroundHeld replaces the background tasks this runtime still holds for its sessions with transcripts.
+func (h *runtimeConn) setBackgroundHeld(m map[string][]string) {
+	h.mu.Lock()
+	h.held = m
+	h.mu.Unlock()
+}
+
+// backgroundHeldOf is the background tasks the runtime answering for session id still holds for it, as its last list
+// said (background_held); ok is false when that row said nothing, and for a session no runtime answers for now.
+func (b *runtimeRegistry) backgroundHeldOf(id string) (held []string, ok bool) {
+	if b == nil || id == "" {
+		return nil, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.owner[id]
+	if h == nil {
+		return nil, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	held, ok = h.held[id]
+	return held, ok
+}
+
+// backgroundHeldMost is the most task ids one row's background_held keeps.
+const backgroundHeldMost = 64
+
+// cleanBackgroundHeld is ids without blanks, ids no background task has, repeats and those past backgroundHeldMost;
+// never nil, as a row that said [] holds none.
+func cleanBackgroundHeld(ids []string) []string {
+	out := make([]string, 0, min(len(ids), backgroundHeldMost))
+	for _, id := range ids {
+		if len(out) == backgroundHeldMost {
+			break
+		}
+		if id = strings.TrimSpace(id); id != "" && len(id) <= 128 && !strings.ContainsFunc(id, unicode.IsSpace) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// endUnheldBackground ends the background commands and Monitors of s, a runtime session whose turn is over, that the
+// runtime no longer holds (#31310): Stop in T3 Code ended them with the session that ran them, and the transcript,
+// which has no notification for them, still has them running. at is their last sign of life: the row's last update.
+func endUnheldBackground(s *proto.Session, held []string, at time.Time) {
+	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked || len(s.Background) == 0 {
+		return
+	}
+	gone := map[proto.BackgroundTaskID]time.Time{}
+	for _, t := range s.Background {
+		if t.ID == "" || t.Kind != proto.BackgroundTaskKindShell && t.Kind != proto.BackgroundTaskKindMonitor ||
+			slices.Contains(held, string(t.ID)) {
+			continue
+		}
+		end := at
+		if !t.StartedAt.IsZero() && end.Before(t.StartedAt) {
+			end = t.StartedAt
+		}
+		if out := lastOutput([]proto.BackgroundTask{t}); out.After(end) {
+			end = out
+		}
+		gone[t.ID] = end
+	}
+	endGone(s, gone)
 }
 
 // earlierOf is the Claude sessions the conversation of session id ran in before its transcript, newest first, as the
@@ -190,6 +184,36 @@ func (h *runtimeConn) runsTranscript(t string) (s proto.Session, ok bool) {
 		}
 	}
 	return s, ok
+}
+
+// t3codeThreadOf is the T3 Code thread live claude c runs (a thread on Claude): the T3 Code bridge's one row naming c's
+// Claude session as its transcript, when c is a child of the running T3 server. "" otherwise, two rows included: a
+// claude elsewhere that resumed the session (in a terminal, or under a thread's own claude) speaks for itself.
+func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) string {
+	if n.runtimes == nil || c.SessionID == "" {
+		return ""
+	}
+	var rows []string
+	n.runtimes.mu.Lock()
+	for id, h := range n.runtimes.owner {
+		if h == nil || h.superseded {
+			continue
+		}
+		h.mu.Lock()
+		if h.pid == 0 && h.daemon == "" && h.hello.Runtime == t3codeRuntimeID && h.transcripts[id] == c.SessionID {
+			rows = append(rows, id)
+		}
+		h.mu.Unlock()
+	}
+	n.runtimes.mu.Unlock()
+	if len(rows) != 1 {
+		return ""
+	}
+	st, ok := t3codeServerOf(t3codeHome())
+	if p, err := parent(c.pid); !ok || err != nil || p != st.PID {
+		return ""
+	}
+	return rows[0]
 }
 
 // runtimeTranscript is the transcript the node serves session id's content from: its runtime names one and this
@@ -346,7 +370,10 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 		s.Queued = m.queue
 	}
 	own := s.Background
-	n.setBackground(s, m) // as for a pane's session: its workflows, and the background tasks not shown as them
+	n.setBackground(s, m)                                         // as for a pane's session: its workflows, and the background tasks not shown as them
+	if held, ok := n.runtimes.backgroundHeldOf(s.SessionID); ok { // …less those the runtime ended (#31310)
+		endUnheldBackground(s, held, s.UpdatedAt)
+	}
 	// Paseo's native inventory can name the same Claude task as the transcript. Keep the transcript's richer
 	// details (including its local output file), and add only work it does not already describe.
 	seen := make(map[proto.BackgroundTaskID]bool, len(s.Background)+len(own))

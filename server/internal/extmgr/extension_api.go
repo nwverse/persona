@@ -90,12 +90,18 @@ func (h *Manager) features() []string {
 	if h.collabOnNow() {
 		out = append(out, messagingFeature) // the first-party collab source (collab_host.go)
 	}
+	if h.larkMeetingJoinOn() {
+		out = append(out, larkMeetingJoinFeature) // the meeting bot joins the meeting the owner picks (bots_meeting_join.go)
+	}
 	if h.extensions == nil {
 		return out
 	}
 	// Transport support is independent of installed pages or source activation.
 	// Client opt-in, native context and authorization remain separate gates.
 	out = append(out, extwire.FeatureUIStream)
+	if h.opts.WorkspaceTurns != nil {
+		out = append(out, extwire.FeatureUIConversation)
+	}
 	if h.subscriptionsShown() {
 		out = append(out, subscriptionsFeature)     // /api/v1/subscriptions, once they deliver (subscriptions.go)
 		out = append(out, subscriptionPushFeature)  // and a device's own push source (#3848)
@@ -120,6 +126,9 @@ func (h *Manager) features() []string {
 		}
 		for _, a := range p.Manifest.APIs() {
 			for _, f := range a.Features {
+				if f == extwire.FeatureUIConversation {
+					continue
+				}
 				if reservedModuleFeature(f) {
 					h.reservedFeatureDropped(p.Record.ID, f)
 					continue

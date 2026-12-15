@@ -57,13 +57,18 @@ func RelayInDoubt(err error) bool {
 	if errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
 		return false
 	}
-	return ReplyInDoubt(err) || errors.Is(err, rpc.ErrClosed)
+	var re *rpc.Error
+	return ReplyInDoubt(err) || errors.Is(err, rpc.ErrClosed) ||
+		errors.As(err, &re) && retryableStartup(re.Code) && callerror.Delivered(err) == "yes"
 }
 
 // ClassifyRelayFailure classifies a non-nil relay send error into one of the Failure* classes.
 func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, machineOfflineCode, nodeClosedCode string) int {
 	if RelayInDoubt(err) {
 		return FailureInDoubt
+	}
+	if retryableStartup(code) {
+		return FailureNotNow
 	}
 	if strings.Contains(err.Error(), "is gone") {
 		return FailureGone
@@ -89,7 +94,7 @@ func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, m
 		return FailureNotNow
 	case slices.Contains(RelayBusyCodes, code):
 		return FailureBusy
-	case slices.Contains(RelaySetupCodes, code):
+	case slices.Contains(RelaySetupCodes, code) || ToolSetupCode(code):
 		return FailureSetup
 	}
 	return FailureRefused
@@ -190,6 +195,13 @@ func DeliveryQueuedGap(elapsed, lookGap, maxWait time.Duration) time.Duration {
 		}
 	}
 	return gap
+}
+
+// HoldForSession keeps supervision out of a stalled context and avoids continuing
+// a request the runtime may still be holding. Recheck on the next session update.
+func HoldForSession(row *proto.Session, supervision, continuation bool) bool {
+	return supervision && row.TurnErrorCode == proto.TurnErrorContextStalled ||
+		continuation && row.Status == proto.StatusBlocked
 }
 
 // DecisionWaiting reports whether a queued relay waits on a decision.
@@ -621,4 +633,51 @@ func DeleteNested[V any](m map[string]map[string]V, outer, inner string) {
 			delete(m, outer)
 		}
 	}
+}
+
+// MissingSupervisors distinguishes an absent conversation from a failed inventory read.
+// A logical conversation may move between its home and its current execution node.
+func MissingSupervisors(ctx context.Context, primary string, machines, ids []string, sessions func(context.Context, string) ([]proto.Session, error), canonical func(string) string, resolve func(string) (string, string)) ([]proto.Session, map[string]bool) {
+	list, err := sessions(ctx, primary)
+	if err != nil {
+		return nil, nil
+	}
+	listed := map[string]bool{}
+	for _, row := range list {
+		listed[row.SessionID] = row.Status != proto.StatusOffline
+	}
+	homes := map[string][2]string{}
+	for _, id := range ids {
+		if _, ok := homes[id]; ok {
+			continue
+		}
+		home, execution := resolve(id)
+		homes[id] = [2]string{canonical(home), canonical(execution)}
+		machines = append(machines, home)
+		if home != execution {
+			machines = append(machines, execution)
+		}
+	}
+	seen := map[string]bool{canonical(primary): true}
+	unknown := map[string]bool{}
+	for _, mid := range machines {
+		key := canonical(mid)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		rows, err := sessions(ctx, mid)
+		if err != nil {
+			unknown[key] = !errors.Is(err, apierr.ErrOffline)
+			continue
+		}
+		for _, row := range rows {
+			listed[row.SessionID] = listed[row.SessionID] || row.Status != proto.StatusOffline
+		}
+	}
+	missing := map[string]bool{}
+	for id, pair := range homes {
+		missing[id] = !listed[id] && !unknown[pair[0]] && !unknown[pair[1]]
+	}
+	return list, missing
 }

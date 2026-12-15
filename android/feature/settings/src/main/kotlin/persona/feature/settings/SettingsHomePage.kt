@@ -67,6 +67,8 @@ internal fun SettingsHomePage(
         ),
     )
     val preferencesSearchRows = listOfNotNull(
+        if (services.hasInterfaceLayout()) pageEntry(SettingsPage.InterfaceLayout, R.string.settings_layout_title,
+            PersonaIcons.options, R.string.settings_layout_detail) else null,
         pageEntry(SettingsPage.Language, R.string.settings_language_title, PersonaIcons.servedPage),
         services.sidebarNavigation?.let {
             pageEntry(
@@ -160,6 +162,10 @@ internal fun SettingsHomePage(
             pageEntry(SettingsPage.HubUpdate, R.string.settings_row_hub_update, PersonaIcons.retry,
                 R.string.settings_row_hub_update_subtitle, value = HubUpdateText.summary(hubUpdateStatus))
         },
+        services.sharingSite?.takeUnless { services.demo }?.let {
+            pageEntry(SettingsPage.SharingLinks, R.string.settings_sharing_links_title, PersonaIcons.link,
+                R.string.settings_sharing_links_subtitle, R.string.settings_search_sharing_links_aliases)
+        },
         pageEntry(SettingsPage.Storage, R.string.settings_storage_title, PersonaIcons.archive),
         pageEntry(SettingsPage.Labs, R.string.settings_home_labs, PersonaIcons.ai, R.string.settings_home_labs_detail, R.string.settings_search_labs_aliases),
     )
@@ -216,6 +222,7 @@ internal fun SettingsHomePage(
                             trailing = problemSummary?.let { text -> { JStateLabel(text, Status.NeedsYou, problem = true) } },
                             chevron = true,
                             selected = settingsHomeEntrySelected(row.key, selected, searching),
+                            titleLines = 2,
                             onClick = { onOpen(SettingsPage.Integrations) },
                         )
                     }
@@ -226,6 +233,7 @@ internal fun SettingsHomePage(
                         subtitle = row.subtitleText ?: row.subtitle?.let { stringResource(it) },
                         value = row.value,
                         selected = settingsHomeEntrySelected(row.key, selected, searching),
+                        titleLines = 2,
                         onClick = {
                             when {
                                 row.onClick != null -> row.onClick.invoke()

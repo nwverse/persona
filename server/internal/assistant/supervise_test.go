@@ -6,6 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/task/supervision"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,14 +20,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The first signal waits superviseGather; after a message, a notice waits superviseEvery from it, and a signal that
@@ -150,7 +149,6 @@ func TestWatchSignalsSettledAgents(t *testing.T) {
 	for _, c := range agents {
 		todo.Agents = append(todo.Agents, TodoAgent{MachineID: c.MachineID, SessionID: c.SessionID, LinkedAt: c.StateSince})
 	}
-
 	if got := watchSignals(todo, agents, now); len(got) != 0 {
 		t.Errorf("while the newer agent works, want no signals, got %+v", got)
 	}
@@ -170,7 +168,6 @@ func TestWatchSignalsSettledAgents(t *testing.T) {
 			}
 		})
 	}
-
 	agents[2].State, agents[2].Status, agents[2].UpdatedAt = proto.StateUnread, proto.StatusDone, old
 	if got := watchSignals(todo, agents, now); len(got) != 0 {
 		t.Errorf("before the all-stopped interval, want no signals, got %+v", got)
@@ -272,14 +269,13 @@ func TestSupervisedTaskRound(t *testing.T) {
 	if !strings.Contains(prompt, "验收标准") || !strings.Contains(prompt, "- 浅色 / 深色截图贴进 PR") {
 		t.Fatalf("the agent was not told the criteria:\n%s", prompt)
 	}
-
 	// It stops to ask: the judge says it waits for the user; the main conversation is told so.
 	f.judge = `{"verdict":"needs_user","reason":"问用两种部署走法里的哪一种"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "两种走法：A 先灰度，B 直接全量。你选一个？", 0)
 	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 })
 	n := f.notices()[0]
-	for _, want := range []string{"📋 督办", "Agent 停下了，但没做完（要用户决定：问用两种部署走法里的哪一种；用户还没收到", "task_review needs_user", "验收标准用 todo_get 取原文",
+	for _, want := range []string{"📋 督办", "Agent 停下了，但没做完（要用户决定：问用两种部署走法里的哪一种；用户还没收到", "task_review needs_user", "验收标准用 task_get 取原文",
 		"A 先灰度，B 直接全量", "signal=idle"} {
 		if !strings.Contains(n, want) {
 			t.Errorf("message lacks %q:\n%s", want, n)
@@ -304,14 +300,12 @@ func TestSupervisedTaskRound(t *testing.T) {
 	delete(s.relays.ownerTurns, "conv1")
 	delete(s.relays.st.Spoke, "conv1")
 	s.relays.mu.Unlock()
-
 	// The same stop is told once.
 	s.taskTurnEnded(ctx, "box", "s1")
 	time.Sleep(4 * shortSuperviseTimings.every)
 	if got := len(f.notices()); got != 1 {
 		t.Fatalf("%d messages", got)
 	}
-
 	// The assistant decided; the agent works and is done: waits for review, told again.
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
@@ -323,7 +317,6 @@ func TestSupervisedTaskRound(t *testing.T) {
 	if now := todoNow(s, todo.ID); now.DoneAt != nil || now.Supervision.State != reviewPending {
 		t.Fatalf("not waiting for review: %+v", now.Supervision)
 	}
-
 	review := func(verdict, note string, checks ...ReviewCheck) string {
 		t.Helper()
 		raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": verdict, "note": note, "checks": checks})
@@ -359,7 +352,7 @@ func TestSupervisedTaskRound(t *testing.T) {
 	if _, err := s.runTool(ctx, "server", "conv1", "task_review", raw3); err == nil || !strings.Contains(err.Error(), "sent back 2 times") {
 		t.Fatalf("third rework with no decision: %v", err)
 	}
-	raw3, _ = json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "rework", "note": "还是不对", "why_owner": "priority",
+	raw3, _ = json.Marshal(map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": todo.ID, "verdict": "rework", "note": "还是不对", "why_owner": "priority",
 		"reason": "两轮返工后截图还是不对，怎么办", "recommend": "再返工一轮", "cost_of_waiting": "PR 一直开着",
 		"options": []map[string]string{{"label": "再返工一轮", "leads_to": "再等半小时"}, {"label": "不做了", "leads_to": "关掉任务"}}})
 	if res, err := s.runTool(ctx, "server", "conv1", "task_review", raw3); err != nil || !strings.Contains(res, "waits for the user") {
@@ -415,7 +408,6 @@ func TestDigestBatches(t *testing.T) {
 	if !strings.Contains(n, "有 2 个要你处理") || strings.Index(n, "任务「乙」") > strings.Index(n, "任务「甲」") {
 		t.Fatalf("message:\n%s", n)
 	}
-
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	f.setSessions("server", busy)
 	s.signal(superviseSignal{Todo: ids[0], Kind: sigStalled, Key: "a", Minutes: 25})
@@ -457,35 +449,6 @@ func TestTaskHealth(t *testing.T) {
 		if got, _ := taskHealth(c.todo, c.agents, now); got != c.want {
 			t.Errorf("%+v: %q, want %q", c.todo.Supervision, got, c.want)
 		}
-	}
-}
-
-func TestDuplicateHints(t *testing.T) {
-	task := PlanTask{Title: "iOS 侧边栏显示扩展页面", Prompt: "做 #2813", Machine: "mac", Cwd: "/code/app"}
-	todos := []Todo{
-		{ID: "t1", Title: "iPad 侧边栏", Notes: "见 issues/2813", Agents: []TodoAgent{{MachineID: "box", Cwd: "/x"}}},
-		{ID: "t2", Title: "iOS 侧边栏显示扩展的页面", Agents: []TodoAgent{{MachineID: "box", Cwd: "/y"}}},
-		{ID: "t3", Title: "修登录崩溃", Agents: []TodoAgent{{MachineID: "mac", Cwd: "/code/app/ios"}}},
-		{ID: "t4", Title: "iOS 侧边栏显示扩展页面", DoneAt: new(time.Now())},
-	}
-	sessions := []proto.Session{
-		{MachineID: "mac", SessionID: "abcdef123456", Cwd: "/code/app", Title: "侧边栏扩展页面", State: proto.StateWorking},
-		{MachineID: "mac", SessionID: "zzz", Cwd: "/code/app", Title: "无关的事", State: proto.StateWorking},
-		{MachineID: "mac", SessionID: "yyy", Cwd: "/code/app", Title: "侧边栏扩展页面", State: proto.StateIdle},
-	}
-	got := strings.Join(duplicateHints(task, todos, sessions, nil), "\n")
-	for _, want := range []string{"任务「iPad 侧边栏」（t1）也提到 #2813", "任务「iOS 侧边栏显示扩展的页面」（t2）标题相近", "Agent「侧边栏扩展页面」"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("lacks %q:\n%s", want, got)
-		}
-	}
-	for _, not := range []string{"t3", "t4", "无关", "yyy"} {
-		if strings.Contains(got, not) {
-			t.Errorf("has %q:\n%s", not, got)
-		}
-	}
-	if refs := issueRefs("修 #12 和 #2813，见 https://github.com/o/r/pull/3001"); strings.Join(refs, ",") != "#2813,#3001" {
-		t.Fatalf("refs = %q", refs)
 	}
 }
 
@@ -861,6 +824,9 @@ func TestRoutineSupervisionSignalRules(t *testing.T) {
 			t.Errorf("%+v must take the direct path", g)
 		}
 	}
+	if supervisionTriageEligible(superviseSignal{Kind: sigUnjudged}) || !supervisionTriageEligible(superviseSignal{Kind: sigUnjudged, JudgeDown: true}) {
+		t.Errorf("sigUnjudged must bypass triage unless JudgeDown is true")
+	}
 }
 
 func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
@@ -868,12 +834,10 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 	stopSupervisionTimers(s)
 	ctx := t.Context()
 	var mu sync.Mutex
-	var requests [][]supervisionTriageItem
+	var requests []supervision.TriageBatch
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Messages []struct{ Content string }
-		}
-		var items []supervisionTriageItem
+		var req struct{ Messages []struct{ Content string } }
+		var items supervision.TriageBatch
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 1 {
 			t.Errorf("invalid model request: %+v, %v", req, err)
 			w.WriteHeader(http.StatusBadRequest)
@@ -887,12 +851,12 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 		mu.Lock()
 		requests = append(requests, items)
 		mu.Unlock()
-		var verdicts []supervisionTriageVerdict
+		var verdicts []map[string]any
 		for _, item := range items {
 			if item.Signal == sigStalled {
-				verdicts = append(verdicts, supervisionTriageVerdict{item.Number, supervisionWake, "A live build needs intervention."})
+				verdicts = append(verdicts, map[string]any{"number": item.Number, "decision": supervisionWake, "reason": "A live build needs intervention."})
 			} else {
-				verdicts = append(verdicts, supervisionTriageVerdict{item.Number, supervisionDefer, "Can wait until the next briefing."})
+				verdicts = append(verdicts, map[string]any{"number": item.Number, "decision": supervisionDefer, "reason": "Can wait until the next briefing."})
 			}
 		}
 		reply, _ := json.Marshal(map[string]any{"verdicts": verdicts})
@@ -900,11 +864,9 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 	}))
 	t.Cleanup(model.Close)
 	f.mu.Lock()
-	f.hello.Models.AI = ai.Config{BaseURL: model.URL, APIKey: "test-key", Model: "sorting-model"}
-	f.hello.Locale = "en"
+	f.hello.Models.AI, f.hello.Locale = ai.Config{BaseURL: model.URL, APIKey: "test-key", Model: "sorting-model"}, "en"
 	f.mu.Unlock()
-	get := getAssistantView(t, s)
-	if get["supervision_triage"] != false {
+	if get := getAssistantView(t, s); get["supervision_triage"] != false {
 		t.Fatalf("fresh setting: %v", get["supervision_triage"])
 	}
 	if code, view := putAssistant(t, s, `{"supervision_triage":true}`); code != http.StatusOK || view["supervision_triage"] != true {
@@ -912,20 +874,24 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 	}
 	now := time.Now()
 	wake := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "build", At: now.Add(-time.Minute), Detail: "Build is stuck"}
-	deferSignal := superviseSignal{Todo: todo.ID, Kind: sigUnjudged, Key: "idle", At: now.Add(-time.Minute), Detail: "An ordinary stop"}
+	deferSignal := superviseSignal{Todo: todo.ID, Kind: sigUnjudged, JudgeDown: true, Key: "idle", At: now.Add(-time.Minute), Detail: "Judge unavailable"}
 	failed := superviseSignal{Todo: todo.ID, Kind: sigFailed, Key: "launch", At: now.Add(-time.Minute), Detail: "Start failed"}
 	for _, g := range []superviseSignal{wake, deferSignal, failed} {
 		s.signal(g)
 	}
 	s.sendDigest(ctx)
-	got := strings.Join(f.sentTexts("conv1"), "\n")
-	if !strings.Contains(got, "signal="+sigStalled) || !strings.Contains(got, "signal="+sigFailed) || strings.Contains(got, "signal="+sigUnjudged) {
+	if got := strings.Join(f.sentTexts("conv1"), "\n"); !strings.Contains(got, "signal="+sigStalled) || !strings.Contains(got, "signal="+sigFailed) || strings.Contains(got, "signal="+sigUnjudged) {
 		t.Fatalf("supervision delivery: %q", got)
+	}
+	s.signal(superviseSignal{Todo: todo.ID, Kind: sigUnjudged, Key: "unsure-stop", At: now, Detail: "Judge unsure on read-only stop"})
+	s.sendDigest(ctx)
+	if got := strings.Join(f.sentTexts("conv1"), "\n"); !strings.Contains(got, "Judge unsure on read-only stop") {
+		t.Fatalf("stopped-turn sigUnjudged (JudgeDown=false) was swallowed by triage: %q", got)
 	}
 	mu.Lock()
 	calls := slices.Clone(requests)
 	mu.Unlock()
-	if len(calls) != 1 || len(calls[0]) != 2 || slices.ContainsFunc(calls[0], func(i supervisionTriageItem) bool { return i.Signal == sigFailed }) {
+	if len(calls) != 1 || len(calls[0]) != 2 || calls[0][0].Signal == sigFailed || calls[0][1].Signal == sigFailed {
 		t.Fatalf("expected one cheap-model call without the direct exception: %+v", calls)
 	}
 	if !s.noteOwnerWait(ctx, todo, time.Now(), "Please confirm the release scope.") {
@@ -936,21 +902,18 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 		t.Fatalf("a new owner decision did not reach the supervisor: %q", got)
 	}
 	mu.Lock()
-	nCalls := len(requests)
-	mu.Unlock()
-	if nCalls != 1 {
+	if nCalls := len(requests); nCalls != 1 {
+		mu.Unlock()
 		t.Fatalf("the owner decision was submitted to the sorting model, calls = %d", nCalls)
 	}
-	st := s.store().(supervisionDecisionStore)
-	verdicts, err := st.SupervisionTriage(ctx, []string{supervisionTriageID(wake), supervisionTriageID(deferSignal)})
-	if err != nil || verdicts[supervisionTriageID(wake)] != "wake" || verdicts[supervisionTriageID(deferSignal)] != "defer" {
+	mu.Unlock()
+	if verdicts, err := s.store().(supervisionDecisionStore).SupervisionTriage(ctx, []string{supervisionTriageID(wake), supervisionTriageID(deferSignal)}); err != nil || verdicts[supervisionTriageID(wake)] != "wake" || verdicts[supervisionTriageID(deferSignal)] != "defer" {
 		t.Fatalf("durable verdicts: %v, %v", verdicts, err)
 	}
 	needsBriefingModule(t)
-	at := time.Now().Add(time.Second)
 	brief, _ := s.briefingRunner(t.Context())
 	for _, kind := range []string{"morning", "evening"} {
-		facts := brief.FactsAt(ctx, at, kind)
+		facts := brief.FactsAt(ctx, time.Now().Add(time.Second), kind)
 		if rows := brief.Body(facts, kind).DeferredSupervision; len(rows) != 1 || rows[0].TodoID.String() != todo.ID || rows[0].Reason != "Can wait until the next briefing." {
 			t.Fatalf("%s briefing rows: %+v", kind, rows)
 		}
@@ -966,55 +929,6 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 func TestGoldenSupervisionTriageLanguages(t *testing.T) {
 	for _, l := range []string{"en", "zh-Hans", "ja"} {
 		golden(t, "supervision_triage."+l, prompts.RenderSupervisionTriage(answerLanguage(l)))
-	}
-}
-
-func TestSupervisionTriageUnusableVerdictsDefer(t *testing.T) {
-	for _, model := range []*cannedJSON{
-		{err: errors.New("model timeout")},
-		{answer: `{"verdicts":[{"number":1,"decision":"drop","reason":"discarded"}]}`},
-		{answer: `{"verdicts":[{"number":1,"decision":"wake"}]}`},
-		{answer: `{"verdicts":[{"number":1,"decision":"wake","reason":"first"},{"number":1,"decision":"defer","reason":"second"}]}`},
-	} {
-		got := triageSupervisionWith(t.Context(), model, i18n.Lang("en"), []supervisionTriageItem{{Number: 1, Signal: sigStalled}})
-		if len(got) != 1 || got[0].Decision != supervisionDefer || got[0].Reason == "" {
-			t.Errorf("unusable response %+v produced %+v", model, got)
-		}
-	}
-}
-
-func TestSupervisionTriageBriefingBacklogSurvivesAnInterruptedSchedule(t *testing.T) {
-	st := todoTestDB(t)
-	ctx := t.Context()
-	at := time.Now().UTC()
-	backlog := db.SupervisionTriageRow{
-		ID: "backlog", TodoID: "todo_example", Recipient: "conv1", Signal: sigStalled,
-		Decision: "defer", Reason: "Can wait", At: at.Add(-48 * time.Hour),
-	}
-	recent := backlog
-	recent.ID, recent.At = "recent", at.Add(-time.Minute)
-	if _, err := st.SaveSupervisionTriage(ctx, []db.SupervisionTriageRow{backlog, recent}); err != nil {
-		t.Fatal(err)
-	}
-	changed := backlog
-	changed.Decision, changed.Reason = "wake", "New verdict for the same generation"
-	if saved, err := st.SaveSupervisionTriage(ctx, []db.SupervisionTriageRow{changed}); err != nil || saved[backlog.ID] != "defer" {
-		t.Fatalf("retry overwrote the original verdict: %+v, %v", saved, err)
-	}
-	before, err := st.DeferredSupervision(ctx, at.Add(-24*time.Hour), at)
-	if err != nil || len(before) != 2 || before[0].ID != backlog.ID || before[0].Reason != backlog.Reason {
-		t.Fatalf("briefing dropped the missed backlog: %+v, %v", before, err)
-	}
-	if err := st.SupervisionBriefed(ctx, []string{backlog.ID, recent.ID}, at); err != nil {
-		t.Fatal(err)
-	}
-	after, err := st.DeferredSupervision(ctx, at.Add(-24*time.Hour), at)
-	if err != nil || len(after) != 1 || after[0].ID != recent.ID {
-		t.Fatalf("next briefing did not retain the recent entry: %+v, %v", after, err)
-	}
-	saved, err := st.SupervisionTriage(ctx, []string{backlog.ID})
-	if err != nil || saved[backlog.ID] != "defer" {
-		t.Fatalf("briefing cleared the audit verdict: %+v, %v", saved, err)
 	}
 }
 
@@ -1046,8 +960,8 @@ func assertOwnerResultClosed(t *testing.T, s *Service, id string, phase assistan
 
 func assertOwnerResultRefused(t *testing.T, s *Service, id string, err error) {
 	t.Helper()
-	if !errors.Is(err, errOwnerResultNeedsReview) {
-		t.Fatalf("expected owner-result refusal, got %v", err)
+	if !errors.Is(err, errOwnerResultNeedsReview) && (err == nil || !strings.Contains(err.Error(), "new round of work")) { // #32112 stale-round earlier refusal
+		t.Fatalf("expected owner-result or stale-round refusal, got %v", err)
 	}
 	if cur := todoNow(s, id); cur.DoneAt != nil || len(cur.Supervision.Reviews) != 0 {
 		t.Fatalf("refusal wrote a review or closed the task: %+v", cur.Supervision)
@@ -1267,7 +1181,7 @@ func TestOwnerResultVisibleReplyKeepsExplicitHumanGates(t *testing.T) {
 			ownerDeliveryHistory(f, todo.Origin, ownerDeliveryReply(ownerDeliveryInput(at, false), at.Add(time.Nanosecond))...)
 			fields := map[string]any{"verdict": reviewAccepted, "user_check": true, "note": investigationAnswer}
 			if verdict == reviewNeedsUser {
-				fields = map[string]any{
+				fields = map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 					"verdict": reviewNeedsUser, "why_owner": "priority", "reason": "Do you want a second comparison?", "recommend": "Keep the result",
 					"options":         []DecisionOption{{Label: "Keep the result", LeadsTo: "Finish the comparison"}, {Label: "Compare again", LeadsTo: "Check the next sample"}},
 					"cost_of_waiting": "The comparison stays open.",

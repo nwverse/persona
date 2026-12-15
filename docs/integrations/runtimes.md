@@ -53,7 +53,7 @@ With the SDK (`integrations/runtime-sdk`, Node 22+, no dependencies) you only wr
 
 | Driver method | Returns |
 | --- | --- |
-| `listSessions()` | Session rows: `session_id`, `title`, `cwd`, `status` (`working` / `blocked` / `done` / `idle` / `offline`), `updated_at`, `rev` (changes whenever content changes; the App fetches new content based on it), `last_text`, `space_id` / `space_name` (sessions in the same space are grouped together in the App; a runtime without workspaces of its own gives the session's directory, and the node puts the session in that folder's space on the computer, the terminal workspace rooted there when there is one: `docs/protocol/agent-states.md` ("One folder, one space (#13533)")), `model`; optionally `permission_mode` / `effort` (the current mode), `transcript` (this session's chat is a local Claude transcript: the content belongs to node, see "Runtimes that run Claude Code" below) and beside it `earlier_transcripts` (the Claude sessions that chat ran in before, newest first, same section), `codex_thread` (this session's chat is a local Codex thread, see "Runtimes that run Codex" below), `is_subagent` / `parent_session_id` (another of the runtime's sessions started this one, see "Sub-Agents and background tasks" below), `started_at` (when the session began: a child's card counts its running time from it) and `started_by_persona` (the hub started this session through the runtime or had it take the session over: the manager finds a start whose answer it lost among these, so say it after a restart too; a daemon's is dropped, #8130). A session `start` answered before it really began (see below) is listed with `starting: true` until it has, and once it failed as `offline` with `start_error` (why) for a while, as the node lists its own starts (`docs/protocol/protocol.md` ("New session")) |
+| `listSessions()` | Session rows: `session_id`, `title`, `cwd`, `status` (`working` / `blocked` / `done` / `idle` / `offline`), `updated_at`, `rev` (changes whenever content changes; the App fetches new content based on it), `last_text`, `space_id` / `space_name` (sessions in the same space are grouped together in the App; a runtime without workspaces of its own gives the session's directory, and the node puts the session in that folder's space on the computer, the terminal workspace rooted there when there is one: `docs/protocol/agent-states.md` ("One folder, one space (#13533)")), `model`; optionally `permission_mode` / `effort` (the current mode), `transcript` (this session's chat is a local Claude transcript: the content belongs to node, see "Runtimes that run Claude Code" below) and beside it `earlier_transcripts` (the Claude sessions that chat ran in before, newest first, same section), `codex_thread` (this session's chat is a local Codex thread, see "Runtimes that run Codex" below), `agy_conversation` (this session's chat is a local Antigravity CLI conversation, see "Runtimes that run Antigravity" below), `is_subagent` / `parent_session_id` (another of the runtime's sessions started this one, see "Sub-Agents and background tasks" below), `started_at` (when the session began: a child's card counts its running time from it) and `started_by_persona` (the hub started this session through the runtime or had it take the session over: the manager finds a start whose answer it lost among these, so say it after a restart too; a daemon's is dropped, #8130). A session `start` answered before it really began (see below) is listed with `starting: true` until it has, and once it failed as `offline` with `start_error` (why) for a while, as the node lists its own starts (`docs/protocol/protocol.md` ("New session")) |
 | `items(params)` | One page of items (same params and result as `session.items`: from the end backwards by `turns` / `limit`, `before_seq` to page back, `after_seq` to catch up, `from_seq` + `through_seq` for a range), with `history` and `to_seq` |
 
 A row's `last_text` is the agent's reply preview. When botmux delivers a reply to its topic, the agent can finish with a line containing only `BOTMUX_NOTHING_TO_SEND`. The node removes standalone marker lines from reported previews. A marker-only update retains the previous words for that session or subagent when available. Runtime drivers that shorten previews should remove marker lines before joining lines or clipping text. The full message remains available in `session.items`.
@@ -82,6 +82,12 @@ Optional (for each one present, the SDK declares the capability in `runtime.hell
 | `renameWorkspace({workspace_id, title})` / `renameWorkspace({space_id, title})`, `archiveWorkspace({workspace_id})` | With `caps.workspaces`: a workspace's title (resolves to `{workspace}`, its row now) or a space's name (resolves to `{space_name}`, the name it shows now) / the workspace archived, a worktree it made removed from the disk (its branch kept). Without them those requests are `unsupported`; see "Workspaces" below |
 | `listHistory({since, until, cursor, limit})` | Sessions active in a time window, archived, finished and offline ones too (`caps.history`); returns `{rows, next_cursor, complete}`. See "History" below |
 | `watchChanged(id, watching, {transcript})` | The phone starts / stops watching a session (when a new node connects or the runtime stops, all stop): for runtimes that only follow a session while someone is watching (Paseo subscribes to the timeline per session). A watch is the one sign that someone has the chat open: every App watches a chat it opens, the manager watches only the turn of a message a channel delivered there, and background reads never watch. A runtime whose engine would start a stopped agent just to read it (Paseo loads an agent it let go, relaunching its provider, #8132) reads such a session only while it is watched, and answers other reads from what it already has or refuses them with `RpcError(…, 'not_loaded')` (`items`, `item`) |
+
+The SDK caches send results in memory. A driver that owns pending input can opt into
+`createQueueJournal` in `integrations/runtime-sdk/lib/queue-journal.js` (#17774). Restore before listing the queue,
+save changes before acknowledging them and mark dispatch immediately before the native write. The driver supplies
+private atomic storage, decides which settings can be reused and confirms delivery from native evidence.
+Antigravity uses this helper. Drivers that hand off to a native queue keep that queue as the sole owner.
 
 In `createRuntime`'s options, a runtime that runs several Agents can also pass `launchers: [{name, model, agent, models, auto_accept}]`: besides `launcher`, the new-session form then has these entries, one per provider,
 each with the Agent and models it starts; when they change later, call `rt.launchersChanged(list)`. `auto_accept: true` marks an entry whose Agents ask for approval
@@ -168,6 +174,16 @@ The remaining platform gaps are covered by the same #24036 follow-up:
 - The remaining external companions implement `listHistory` on the shared `rt.history` contract: `cursor-cli` (`integrations/cursor-cli/companion.mjs`, full transcript catalog), `opencode` (the SQLite-backed companion in `integrations/opencode/lib/companion.js` and the in-process plugin host in `lib/opencode.js`, v1/v2 schemas and archived roots), `grok` (`integrations/grok/lib/runtime.js`, full `~/.grok/sessions` catalog with the same ownership filters as the live scan and no 7-day cutoff), `managed-agents` (`integrations/managed-agents/lib/runtime.js`, paginated REST catalog across profiles), `paseo` (`integrations/paseo/lib/bridge.js`, live plus archived agent catalogs), and the main `dsh` plugin runtime (`integrations/dsh/lib/dsh.js`, the controller's full session catalog including archived ids; `dsh-files` is the disk companion).
 - Timestamp fidelity fixes for replay: `hermes` (`integrations/hermes/lib/items.js`) and `grok` (`integrations/grok/lib/map.js`) no longer stamp replayed items with the read moment; they use the event's persisted time and a stable session/file fallback. `cursor-cli` (`integrations/cursor-cli/store.mjs`) always emits a valid stable `ts` (record/envelope time, then the transcript file mtime) instead of omitting it for undated records.
 - The node's `sessions.list` no longer emits an empty `Agent` for warm Claude headless assistant processes (the agent assignment was gated on the Codex app-server context); history rows also fall back to their source/runtime name when an agent is missing. Pure terminal agents without a transcript reader (for example the Gemini CLI and Amp panes matched as `otherAgent`) still show the terminal-only notice; a stable disk reader for them is a separate follow-up, not part of this change.
+
+### Offline and retired runtimes
+
+A session id is opaque and is unique only within its machine and runtime. Persona stores and relays it as a string: it does not parse a namespace prefix, infer from the id whether the runtime is still installed, or rewrite the id when that runtime disconnects. A history or archive read therefore degrades by source, not by rejecting the ids it cannot resolve:
+
+- A connected node returns the rows and source states it can. A machine or runtime source that is offline, unsupported or failed is reported in `history.sources` and makes `history.complete` false; the request still returns the rows available from the other sources. One unavailable runtime must not discard another runtime's or machine's history.
+- History rows are read-only. Listing them does not add them to the live session list, change unread state, notify supervision, or call `send`, `start`, `watch` or `seen`. Opening a row may ask the node for its content; an offline runtime can refuse that read, and the App shows the unavailable or read-only state rather than creating a replacement session or turning the read into a write.
+- Archive metadata retained by the hub remains available through exact lookup and the archived-session info route while the node is away. An archive read owned by an unavailable manager is reported as explicit unavailability or as unsupported, and a merged read rejects partial success instead of presenting one manager's rows as the complete archive.
+
+This is a generic compatibility contract, not a special case for one product. When an interactive runtime is retired but its historical records remain useful, keep send and start disabled and expose only the records the caller may read. The records can continue through the existing history and archive contracts or through a separate read-only information integration: a connector, extension or info API authenticated with read-only credentials, offering only read operations and stable opaque source ids, and reporting availability or an empty result explicitly. That integration owns its source-specific mapping; Persona's core keeps the generic machine and session identity and learns neither the retired product's id format nor its storage layout.
 
 ## Content
 
@@ -303,6 +319,13 @@ as a session not running, also while the runtime is away, and the manager shows 
 (`docs/protocol/protocol.md`). At most 32 count, ids Claude itself uses only; a row without a `transcript` names none, and an older node
 ignores the field.
 
+A row with a `transcript` whose turn is over may also carry `background_held`: the ids of the background tasks the runtime still holds for
+that session (Claude's task ids; `[]` for none). The transcript has a background command or Monitor running until its
+`<task-notification>`, which never comes when the runtime ended the session that ran it (Stop in T3 Code, #31310); node ends the
+transcript's running background commands and Monitors not among these ids, as it ends gone ones in a terminal. A row without the
+field, and one listed `working` or `blocked`, leaves the transcript to say alone; at most 64 ids count, and an older node ignores the
+field.
+
 Three things stay the runtime's word on such a row. Its own `background` list is kept beside the background tasks the transcript shows (#4494): work the runtime started for the
 session outside Claude Code. If both sources name the same task ID, it counts once and the transcript keeps its richer local details
 (including its output file, #9320). Its `model` decides the context window when it names a 1M variant (`…[1m]`, #4496): Claude Code writes the id without the suffix into the
@@ -346,6 +369,14 @@ Codex home its rollout is. A daemon can't do this: its threads are on another co
 
 While the runtime's session is `offline`, another program may take the thread up (the Codex App runs it, a shared app-server has it loaded). That program's row is then listed
 as well, with the thread's sub-Agents under it, so a message from the phone goes where the thread is open. Once the runtime's session runs again, the chat is that session alone. When more than one Persona-side route reaches the session (for example, a runtime row naming `codex_thread` alongside a connected app-server instance, or two runtimes listing the same session), a node announcing `session_routes_v1` reports all candidate routes in `routes` on the session row and lists the session in `personad node doctor` (`server/internal/node/session_routes.go`, #12604). When both node and devices manager announce `session_route_leases_v1`, the manager chooses the holder route (preferring an available owner pin, then a live runtime, then live/loaded evidence, then last successful Persona write, then stable order) and passes `route: {kind, id}` (plus `route_epoch` when both sides announce `session_route_fencing_v1`) on session writes; the node checks `route_epoch` (refusing stale epochs before dispatch with `stale_route` and `delivered: "none"` so the manager re-routes at most once) and strips `route` and `route_epoch` before forwarding to an external runtime or routing directly to the leased app-server/terminal (`server/internal/node/route_dispatch.go`). On the manager side, `server/internal/devices/session_lanes.go` serializes message writes FIFO per session while letting control writes (`session.interrupt`, `codex.answer`, modes/rewind/keys/rename) bypass blocked messages and draining both before lifecycle writes.
+
+## Runtimes that run Antigravity (optional)
+
+When a local runtime runs the Antigravity CLI itself (e.g. Paseo's `antigravity` provider), each of its sessions also writes to the local Antigravity CLI store (`~/.gemini/antigravity-cli`), which the built-in Antigravity companion (`agy`) discovers on its own and would list a second time as `agy-<conversation>`. If the session row carries `agy_conversation: <conversation uuid>` (the local-only feature `agy_conversation`, #31599), node lists the chat once, as the runtime's session:
+
+- The local Antigravity companion's `agy-<conversation>` row is suppressed, and any Antigravity sub-Agents whose `parent_session_id`, `root_session_id` or `asking_parent_session_id` points to `agy-<conversation>` hang off the runtime's session and inherit its space. Content, title, workspace, and sending stay the runtime's.
+- While the runtime's session is `offline` (for example, Paseo closed an idle Agent with `a2a_wake_on_send` or retained an archived Persona-started Agent), a resting companion row stays suppressed so the conversation remains one wakeable row under the runtime's title and workspace. If the Antigravity companion itself is actively driving `agy-<conversation>` while the runtime's session is `offline`, both rows are listed and sub-Agents stay on the active companion row until the runtime runs again.
+- When two runtime sessions name one conversation, the one that is not `offline` wins, then the one updated last, then the lower session id. Assistant rows are never suppressed, and daemons cannot use `agy_conversation` (the feature is withheld and the field is stripped because a daemon's conversations live on another computer).
 
 ## Claiming a Codex app-server instance (optional)
 
@@ -576,6 +607,7 @@ A runtime that declares `caps.assistant` must:
 OpenCode's companion follows the same dedicated-worker boundary as agy: Assistant conversations use separate ACP process trees, ordinary Agents share a process, and only dedicated worker PIDs are reported. Idle retirement revokes the MCP URL and PID; resume uses `session/resume` and replays acknowledged options. Its plugin path cannot isolate a server process and rejects ambiguous same-directory tool ownership. Its separate instruction channel is advertised only after a pinned version and effective-config startup self-check; prefer advertised ACP systemPrompt append, otherwise use process-local instructions. The plugin always lacks that capability. See `docs/integrations/opencode.md`.
 
 6. **Optional supervision policy channel (`supervisionPolicy: true` → `caps.supervision_policy`)** (#11173): only declare this if the runtime can apply `supervision_instructions` on an authoritative channel separate from user message text, persisting across compaction and isolated per session (never rewriting shared `~/.persona/assistant/AGENTS.md` and never leaking policy into concurrent ordinary chats). The runtime must refuse a policy change while the session is busy with `code: "busy"`, clear its per-session policy when `supervision_instructions` is `""` or the session closes, and fail closed with `code: "assistant_supervision_runtime"` (never sending the prompt) if the policy cannot be applied. Runtimes that do not declare `caps.supervision_policy` never receive `supervision_instructions` and keep the existing refusal boundary for supervision deliveries (`docs/assistant/assistant.md` "Role-scoped supervision instructions (#8251)").
+   A runtime that can satisfy this only by moving the conversation to a new native session when its policy changes (OpenCode 2.x, whose sessions keep their creation-time instructions in the system prompt) also declares `supervisionPolicyRotates: true` → `caps.supervision_policy_rotates`. Its conversation keeps its Persona `session_id`; the new native session has none of the model-side context, so the node sends the input that changes the policy with the full `<persona-context>` and the compaction recovery, as after a compaction. The runtime rotates exactly when the `supervision_instructions` text it receives differs from the text the conversation runs on (policy and style card as the node joins them; `spec/fixtures/runtime-policy-rotation`), and answers that `session.send` with `context_reset: true`; a `context_reset` the node did not expect makes the next input carry the full context.
 7. **Optional remote assistant runtime (`remoteAgent: true` → `caps.remote_agent`, `nwverse/persona#13305`)**: runtimes that back the assistant remotely (cloud APIs or sandboxed extensions without local filesystem access to `memory_dir`) declare `caps.remote_agent: true` alongside `caps.assistant: true`. The node advertises two additional MCP tools (`memory_read` and `memory_write`, implemented in `server/internal/node/assistant_runtime_memory.go`) in `mcp.tools {assistant: true}`, executes them in `mcp.call` scoped to the assistant shared memory directory (`memory_read` returns empty content when the memory directory or note does not exist yet; `memory_write` is refused in `plan` mode; both are refused for guest or non-assistant sessions), instructs the model in `runtime_instructions.md` to read/write shared memory via those tools, and enforces confirm-writes posture on command gates (converting configured write allow rules to confirm, ignoring `larkAlways`, and omitting `AlwaysKeys` even under `bypassPermissions`).
 
 The assistant launcher's entry in `launchers` may also carry `assistant_for`: the name of an Agent launcher on the same computer that runs the same agent with the same
@@ -906,6 +938,33 @@ later titled, for example one the user went on with in agy's terminal UI, is lis
 records no mode (an agy from before the field) is listed as before. The summary is read once per conversation and again
 only after agy updates it (`integrations/antigravity/src/summary-db.ts`, `printMode`).
 
+#### Multiple Antigravity CLI accounts
+
+Under Settings → Model providers → Antigravity, add an isolated account on the computer that runs it. A profile
+with ID `work` appears as `agy@work`. Complete sign-in on that computer with `personad node agy-profile login work`
+or add `--no-browser` for a headless computer. The Hub shows sign-in and duplicate-binding status. OAuth credentials
+stay on the node.
+
+- **Explicit isolation** is the default. Select the account for each conversation. A per-model limit leaves the
+  account selection in place and offers a manual switch. An owner can also configure `assistant.limit_fallbacks`.
+- **Automatic fallback** allows an eligible Assistant conversation to continue on another account after a limit.
+- **Pooled scheduling** also distributes eligible fresh starts across accounts on the selected computer.
+
+Both cross-account modes require owner confirmation. Use them for legitimate paid subscriptions or enterprise seats.
+Cycling free or personal accounts to bypass an individual's quota may trigger the upstream service's terms-of-service
+and abuse controls. Each managed profile still uses its own credential file and conversation index.
+
+The scheduler ranks eligible accounts by headroom for the selected model family, then by fewest active sessions and
+configured priority. Duplicate bindings are excluded from the automatic candidate pool. Changing the account for
+an existing Assistant conversation creates a new segment with a summary handoff.
+
+Removal first disables the profile and tries to stop its active workers currently connected to the node.
+If the node cannot confirm they stopped, the profile stays disabled and keeps its local credential files so you can retry.
+Removing a profile in the Hub clears its local sign-in and private conversation index. On the node,
+`personad node agy-profile remove <id>` only unregisters the profile and leaves its files on disk.
+Use `personad node agy-profile remove <id> --purge` to delete the entire private profile directory.
+All three operations preserve shared MCP configuration, skills, rules, and `brain/` artifacts.
+
 #### agy in your own terminal
 
 A message from the phone reaches an agy you run yourself, in Warp, Terminal or any terminal no engine runs, when that agy
@@ -1130,7 +1189,7 @@ generic `Agent execution terminated due to error.`, the text is the native short
 as it is (a picture in the history it cannot decode, an invalid argument): a Continue sends it again, so it is published
 as `turn_error_kind: "user"` (#11742). The one exception is the service's bare generic 400 with nothing naming a cause (no
 reason, no field violation, the generic provider message): it is `turn_error_kind: "transient"` with `turn_error_code:
-"upstream_invalid_argument"`, which no tier continues by itself (`docs/assistant/agent-work.md`, "Upstream invalid
+"upstream_invalid_argument"`, which the default tier never continues by itself and only the autonomous tier recovers within a bounded 1+1 budget (`docs/assistant/agent-work.md`, "Upstream invalid
 argument"). New input clears the session's `turn_error` while the error stays in the
 history; a rewind drops recovered errors past its cut. Rejected ACP prompts also publish their failure through the session's error state.
 agy can also stream a failed model request as the turn's only message text, `⚠ FAILED_PRECONDITION (code 400): …`, end
@@ -1143,10 +1202,18 @@ The history token includes the error format so connected clients refresh items c
 **Gemini API key provider** (#13762). agy can run on a Gemini API key (`"modelProvider": "gemini"` in agy's `settings.json`, with
 `GEMINI_API_KEY` and, for a self-hosted gateway, `GOOGLE_GEMINI_BASE_URL`) instead of a Google sign-in. The companion is in this mode when
 `PERSONA_AGY_MODEL_PROVIDER=gemini` is in its environment, or, when that is unset, when `<agy config>/settings.json` says `modelProvider: gemini`
-(`PERSONA_AGY_MODEL_PROVIDER=oauth` forces the sign-in). The key and address come from the companion's environment, which
-the node fills from a Persona-managed Antigravity launcher that carries a key (`docs/integrations/launchers.md`; the first such launcher by name
-when there are several, because one companion serves every agy session on the computer): the node starts the companion with that launcher's
-`GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY` plus `PERSONA_AGY_MODEL_PROVIDER=gemini` and restarts it when the launcher's provider changes.
+(`PERSONA_AGY_MODEL_PROVIDER=oauth` forces the sign-in).
+
+For a Persona-managed Antigravity launcher, set the key and gateway address on that launcher and select it for both
+model discovery and sessions. The node sends its settings to the local companion for each request. Each channel has
+its own model catalog and ACP pool (see `server/internal/node/agybridge.go` and `docs/integrations/launchers.md`).
+
+If a session starts but listing models reports `GEMINI_API_KEY is not set`, check where the key is set (#30782).
+An `--agy-bin` wrapper can export the key for the CLI it starts. The companion itself calls the gateway, so it cannot
+see exports made in that child process. When starting the companion yourself, put `GEMINI_API_KEY` and any
+`GOOGLE_GEMINI_BASE_URL` in its environment and point `--agy-bin` at the CLI. Both processes then inherit the same
+configuration. Keep secrets out of command arguments and logs.
+
 In this mode:
 
 - Every `agy acp` process is authenticated with the ACP method `gemini-api-key` right after `initialize` (when agy offers it), which reads the key from
@@ -1158,7 +1225,7 @@ In this mode:
   reached or has none of agy's ids is an error in the model list, never the built-in catalog.
 - There are no account quota windows: the native quota read is skipped, and one line (`agy usage windows: not available with a Gemini API key provider`)
   is logged.
-- The key is passed in the environment of the agy child only; log lines (the companion's own and agy's stderr) have it replaced by `***`, and
+- The companion passes the key to agy through its environment. Log lines (the companion's own and agy's stderr) have it replaced by `***`, and
   provider errors carry neither the key nor the address. It is in no item, in no `runtime.hello` and in no file the companion writes.
 
 The CLI companion runs the **Antigravity CLI (`agy`)**. When `personad node`
@@ -1193,7 +1260,7 @@ When run from that store without `--no-update`, the companion reports `persona-a
 installs the version `personad` carries as the new `current` ("Auto-update (optional)" above), waits for active ACP turns,
 availability probes, rewinds, phone permission cards and finite background work to finish, then stops `agy acp` and exits so
 its supervisor restarts it on the new code; direct launches outside the store leave self-update off. Finite background work
-is what the node's drain counts above, found in every session an `agy acp` process has loaded (`acpFiniteBackground`): a
+is what the node's drain counts above, found in every session an `agy acp` process has loaded; the companion's own check for this wait is `acpProtected(acp, true)` in `integrations/antigravity/lib/runtime.js` (the node-side `agyFiniteBackground` in `server/internal/node/agybridge.go` only reads the session rows the companion reports): a
 command matched to its call, a workflow, a subagent, never a `schedule`, and only tasks started after that process did
 (#17138), since stopping the process stops them all; an unreadable summary database counts as work, as in the
 stalled-prompt recovery. `updateDrainMaxMs` (10 minutes by default) still bounds that wait. The same work keeps the
@@ -1259,6 +1326,9 @@ a stable path. This keeps the process workspace entry in Antigravity's prompt st
 session still receives its own workspace directory, and a fresh `persona-agy-*/native.log` stays discoverable by the
 node's usage probe. The launch path is released with the worker. Session creation, shared Agent workers, Inbox and
 Guest workers, and launches that cannot safely reserve the stable path use a fresh temporary launch directory.
+If that temporary directory is deleted or replaced while its `agy` keeps running, the worker is stale: the runtime
+replaces it as soon as no turn or background work runs on it, and until then the client recreates the directory (only as a
+new directory of its own) so Persona MCP receipts still work; the native log does not come back (#32251).
 
 Before any cold ACP start, or native CLI model discovery, the companion waits for other recently started active turns
 and native RUNNING conversations in its data directory to settle (idle pending permission prompts never block cold
@@ -1339,6 +1409,10 @@ with their description and arguments (#10756). Local verified setup uses the pro
 generation so both ends use the same receipt format. Other setups resolve `<store>/current/antigravity/mcp-proxy.mjs`
 when available. The proxy is self-contained across package pruning. It retains enum constraints that are nonempty
 arrays of nonempty strings for Gemini, and clips large tool results at UTF-16 character boundaries.
+Results past 9600 bytes (`PERSONA_MCP_RESULT_MAX_BYTES`) keep their head and tail around a marker. Before that guard can
+cut a read a second time, the proxy lowers a larger `max_bytes` on `conversation_read`, `agent_read`, `a2a_read`,
+`agents_list` and `kb_get` to 600 bytes under the cap, so the tool's own notice (what was left out, the offset to read
+on) describes what the caller sees, and puts `[max_bytes N lowered to M: …]` first in the result (#31561).
 For assistant sessions, when the upstream catalog marks core tools with `_meta["anthropic/alwaysLoad"] === true`,
 the proxy declares only those always-load tools (larger than `persona_call`) and keeps deferred tools reachable through
 `persona_call`; when all tools carry `alwaysLoad` (e.g. `assistant.load_all_tools = true`) or none do (older servers),
@@ -1351,16 +1425,24 @@ while oversized folded cores (such as the leader core exceeding Agy's declaratio
 weighted budget with both meta-tools kept strictly smaller than every other declared tool (#10756); withheld core tools
 are merged into `persona_tools_search` (and `work_tools_search` / empty-name `persona_call`) responses and rewritten
 from `persona_tool_call` / `persona_call` into direct upstream `tools/call` requests so server-side per-name rules and
-gates keep working without deadlocking (#25770).
+gates keep working without deadlocking (#25770). agy 1.5.26 and later load an ACP server's tools lazily through
+`call_mcp_tool` and refuse a name missing from its `tools/list` ("tool X is not enabled for server persona_<hex>"), so
+for them the proxy passes a folded list through whole, with schema cleaning only and no eager-load hint. The companion
+hands the proxy the version agy reports in its ACP `initialize` reply (`agentInfo.version`) as `PERSONA_AGY_VERSION` on
+the `persona` server's `mcpServers` entry; an older, unknown or unreported version keeps the trim (#31520).
 
 Ordinary local sessions get an ACP identity before their first Persona MCP discovery. A managed prompt requires
 the current ACP worker and a nonempty tool list from its Persona proxy. A preload timeout or failed discovery
 triggers up to two resumes on the same worker within a 15-second recovery budget, then a retryable setup error.
-The next independent turn after compaction checks a fresh list. Guest and Inbox workers complete attestation
+agy starts no MCP server while it cannot fetch its account settings from Google, so when the failed preload's native
+log shows `failed to get load code assist response`, the reason is `google_unreachable`: each retry first waits for
+agy's next successful settings fetch (`loadCodeAssist Trace`) or an even share of the remaining budget, and the final
+error says Antigravity can't reach Google (data `reason: "google_unreachable"`, worded by the hub in every language,
+#31745). The next independent turn after compaction checks a fresh list. Guest and Inbox workers complete attestation
 before MCP attachment. A completed model turn can also resume native OAuth recovery from its outage pause
 (#21466). If interactive authentication times out, the companion replaces that worker.
 
-With `assistant.sota_tool_surface` enabled, the compact main-conversation catalog uses the budget declared to Persona
+With `assistant.sota_tool_surface` enabled, compact catalogs in the main conversation and direction chats use the budget declared to Persona
 and the proxy forwards every selected tool with Antigravity's eager-load hint. Antigravity refreshes its list after
 `notifications/tools/list_changed`. A turn that has already sent its model declarations can still call a newly opened
 tool through `persona_tool_call`; subsequent turns can use the tool's original schema directly.
@@ -1407,10 +1489,36 @@ Antigravity Agent and Assistant sessions publish waiting messages in `Session.qu
 photo-only message. Send Now cancels only the active prompt and starts the next queued message when it settles.
 Interrupt cancels the active prompt and clears the queue.
 
-A `/compact` turn settles its compaction (`session.compaction.settled`) as soon as the export shows the `CHECKPOINT`
-agy wrote after the turn's base, not only when agy answers the prompt (#28400). agy can keep working in that prompt
-after the checkpoint, for example when a restart notice wakes the model and it leaves a background command running,
-and then not answer for a long time. Once exported work follows the checkpoint, the queued messages are steered into
+Once Antigravity returns `queued: true`, the companion owns the input (#17774). It flushes a private queue file
+in the conversation's brain directory and replaces it atomically before acknowledging an enqueue or an edit.
+The file is scoped to the runtime, launcher and session prefix. It holds the ordered text, pictures and client IDs.
+It excludes environment variables, context, policies and credentials. A write failure leaves the old queue intact.
+
+After a restart the queue is visible again. Send Now can resume plain inputs in order when their execution
+settings still match. For requests that need fresh context or authorization, including the main Assistant's write
+policy, use Edit to return each input to the composer and resend it with the current settings from the node.
+For several such inputs, take them back and resend them in order, then use Send Now once all are refreshed.
+
+Before writing a queued prompt to ACP, including a steer into a running turn, the companion saves a dispatch
+marker. If delivery is uncertain, the input stays visible for review. Its zero-based index in `Session.queued`
+appears in `queued_unconfirmed`. Send Now and automatic handoff skip these inputs. Check the conversation before
+using Edit to recover one or Delete to withdraw it. A review edit can include `expected_queue` and
+`expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
+
+An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
+completed input must match the expected ordinal, follow the saved step and have a timestamp at or after dispatch.
+The normalized text and ordered attachments must match, including an empty caption for photos alone. Each photo
+requires the same media type and exact bytes from the native export or a readable local file.
+The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
+
+An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new `CHECKPOINT` (#28400).
+For automatic compaction the node sends `silent_compaction: true`. The companion reports `session.compaction.checkpoint`
+to let waiting input reach the queue, then settles when the prompt finishes or a new message is successfully steered
+into it (#31119). This keeps the previous reply and timestamp in the session list while agy runs tools or acknowledges
+the checkpoint. A runtime without checkpoint notifications releases waiting input on settlement.
+
+The prompt can stay open after the checkpoint, for example when a restart notice wakes the model and it leaves a
+background command running. Once exported work follows the checkpoint, the queued messages are steered into
 that prompt in order, under the same conditions as Send Now, and later messages are steered instead of queued. A
 `/compact` that answers at its checkpoint leaves its queue to run as turns of their own, and other turns keep the
 queue as described above.
@@ -1511,6 +1619,21 @@ The script runs signed out, sends no prompt and spends no tokens. It checks:
 
 It prints one `PASS` / `FAIL` / `TIMEOUT` line (exit 0 / 1 / 2) and removes its copies. Raise `VERIFIED_AGY` in
 the same PR as a passing run on a new agy version.
+
+To see what agy actually sends, run `scripts/test/agy-sandbox/run.sh --mode all` on a Linux machine (#31540). It is a
+troubleshooting tool for a new agy version or an odd behaviour, not part of CI or any merge check. It runs agy
+unmodified (the official release, sha512 checked against its manifest and cached per version, or `--agy-bin`) in
+bwrap, where only `/usr`, a synthetic `/etc` and the run directory are visible, or, where bwrap cannot run (a
+container that refuses mounts), in unshare namespaces, where the host's files stay visible. The network namespace has
+only `lo`. A fake egress answers DNS with 127.0.0.1, terminates TLS with a throwaway CA (agy trusts `SSL_CERT_FILE` and
+`AGY_CA_CERT`) and plays a scripted Gemini model at `GOOGLE_GEMINI_BASE_URL` with a fake API key, so no account is
+used. A fake MCP server offers 10 probe tools; the script calls one of them and ends the turn. Every request is
+recorded with secrets redacted. The verdict says, per probe tool, whether the first model request that declares tools
+declares it with its schema, lists it in the system prompt's `<mcp_servers>` block (eager or lazy) or leaves it out,
+and lists the hosts agy contacted and what the sandbox could see and write. The modes differ in how the tools are
+attached (agy's default, `alwaysLoad`, the `_meta.antigravity` placements) plus `update`, which runs `agy update`
+against the fake release server. What it found for agy 1.5.30 is in `docs/lessons/agents.md` ("What a real agy
+sends, seen without an account or a network").
 
 ### Runtime token usage
 

@@ -423,7 +423,7 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/inbox": "manager", "GET /api/v1/inbox/done": "manager", "GET /api/v1/inbox/done/days": "manager", "GET /api/v1/inbox/{id}": "manager", "GET /api/v1/inbox/mutes": "manager",
 		"GET /api/v1/inbox/policies": "manager", "POST /api/v1/inbox/done": "manager", "POST /api/v1/inbox/bulk": "manager",
 		"POST /api/v1/inbox/merge": "manager", "POST /api/v1/inbox/merge/undo": "manager", "POST /api/v1/inbox/todo": "manager", "POST /api/v1/inbox/todo/undo": "manager",
-		"POST /api/v1/inbox/{id}/done": "manager", "POST /api/v1/inbox/{id}/draft": "manager", "POST /api/v1/inbox/{id}/reply": "manager",
+		"POST /api/v1/inbox/{id}/done": "manager", "POST /api/v1/inbox/{id}/draft": "manager", "POST /api/v1/inbox/{id}/draft-agent": "manager", "POST /api/v1/inbox/{id}/reply": "manager",
 		"POST /api/v1/inbox/{id}/suggestion": "manager", "POST /api/v1/inbox/{id}/handoff": "manager", "POST /api/v1/inbox/{id}/doc/status": "manager",
 		"POST /api/v1/inbox/{id}/task-link/recheck": "manager", "POST /api/v1/inbox/{id}/retry": "manager", // relayed like done (inboxRoutesRelayed)
 		"PUT /api/v1/inbox/{id}/parent": "manager", "GET /api/v1/inbox/tree/{kind}/{id...}": "manager",
@@ -497,6 +497,7 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/assistant/conversations/{id}/quiet-messages": "path",
 		// The token manager owns the Spaces routes; category routes additionally follow the conversation in their path.
 		"GET /api/v1/assistant/tracks": "manager", "POST /api/v1/assistant/tracks": "manager",
+		"DELETE /api/v1/assistant/spaces/{slug}/supervisor": "manager", "PUT /api/v1/assistant/spaces/{slug}/supervisor": "manager",
 		"PUT /api/v1/assistant/tracks/{slug}": "manager", "GET /api/v1/assistant/track-kinds": "manager",
 		"GET /api/v1/assistant/tracks/{slug}/space-md": "manager", "PUT /api/v1/assistant/tracks/{slug}/space-md": "manager",
 		"GET /api/v1/assistant/tracks/{slug}/conversations":                "manager",
@@ -529,13 +530,13 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/assistant/start-defaults":                             "manager",
 		"PUT /api/v1/assistant/start-defaults":                             "manager",
 		"POST /api/v1/assistant/start-defaults/preview":                    "manager",
-		"GET /api/v1/assistant/machine-resources":                          "manager",
-		"GET /api/v1/assistant/placement/pending":                          "manager",
-		"PUT /api/v1/assistant/placement/machine-verdicts":                 "manager",
-		"GET /api/v1/assistant/placement/audit":                            "manager",
-		"POST /api/v1/assistant/placement/{todo_id}/assign":                "manager",
-		"POST /api/v1/assistant/placement/{todo_id}/defer":                 "manager",
-		"GET /api/v1/todos":                                                "manager", "GET /api/v1/todos/{id}/decisions": "manager",
+		"GET /api/v1/assistant/machine-resources":                          "manager", "POST /api/v1/assistant/placement/recommend": "manager",
+		"GET /api/v1/assistant/placement/pending":           "manager",
+		"PUT /api/v1/assistant/placement/machine-verdicts":  "manager",
+		"GET /api/v1/assistant/placement/audit":             "manager",
+		"POST /api/v1/assistant/placement/{todo_id}/assign": "manager",
+		"POST /api/v1/assistant/placement/{todo_id}/defer":  "manager",
+		"GET /api/v1/todos":                                 "manager", "GET /api/v1/todos/{id}/decisions": "manager",
 		"GET /api/v1/todos/{id}": "manager", "GET /api/v1/todos/places": "manager", // TestTodoViewRoutesStayOnTheirManager
 		"GET /api/v1/todos/{id}/timeline":                     "manager", // TestTodoViewRoutesStayOnTheirManager
 		assistantwire.RouteTaskList:                           "manager", // TestCoreTaskReadsRouteAndMergeByManager
@@ -560,7 +561,7 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/todos/{id}/workspace-naming/plans":               "manager",
 		"GET /api/v1/todos/{id}/workspace-naming/plans/{operation_id}": "manager",
 		"POST /api/v1/assistant/workspace-naming/preview":              "manager",
-		"POST /api/v1/todos":                                           "manager", "PATCH /api/v1/todos/{id}": "manager",
+		"POST /api/v1/todos":                                           "manager", "PATCH /api/v1/todos/{id}": "manager", "POST /api/v1/todos/{id}/plans": "manager", "GET /api/v1/todos/{id}/plans/{plan_id}": "manager",
 		// The paired bot is the owner's; the manager reads its public identity and bounds every handoff (bots_handoff.go).
 		"GET /api/v1/bots/feishu/identity":                  "manager",
 		"POST /api/v1/bots/feishu/handoffs":                 "manager",

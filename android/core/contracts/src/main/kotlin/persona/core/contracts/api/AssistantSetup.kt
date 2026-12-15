@@ -49,6 +49,14 @@ data class AssistantConfig(
     val main: String? = null,
     /** Leader (direction) conversation ids; empty when none or omitted by an older hub. */
     val leaders: List<String> = emptyList(),
+    /** Whether the connected hub and selected manager support ordinary conversation pins (#31269). */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("conversation_pins_supported") val conversationPinsSupported: Boolean? = null,
+    /** Whether conversation pins and directions are orthogonal (`P ∩ {M, B} = ∅`, #32533). */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("conversation_pins_orthogonal") val conversationPinsOrthogonal: Boolean? = null,
+    /** Ordered pinned conversations (newest first, read-only projection, #31269, #32533). */
+    @SerialName("pinned_conversations") val conversationPins: List<ConversationPin> = emptyList(),
     /**
      * "Notify only in the main chat": tasks the main conversation sends out stay out of pushes and the badge (the main conversation
      * tells you instead); null from a hub without the setting.
@@ -63,6 +71,11 @@ data class AssistantConfig(
     @SerialName("recent_task_chats") val recentTaskChats: Boolean? = null,
     /** Exact ordered tag filters. [ConversationTagFilters.Unsupported] means the field was absent. */
     @SerialName("conversation_tag_filters") val conversationTagFilters: ConversationTagFilters = ConversationTagFilters.Unsupported,
+    /** Ordered sidebar conversation groups (#25940). [ConversationGroupsSetting.Unsupported] means the field was absent. */
+    @SerialName("conversation_groups") val conversationGroups: ConversationGroupsSetting = ConversationGroupsSetting.Unsupported,
+    /** Whether the selected manager supports atomic conditional conversation group writes (#29422, #30681). */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("conversation_groups_conditional") val conversationGroupsConditional: Boolean? = null,
     /** Suggest the next message after a reply; null from a hub without the setting, never a local opt-in. */
     @SerialName("next_suggestions") val nextSuggestions: Boolean? = null,
     /**
@@ -136,6 +149,16 @@ data class AssistantConfig(
     @SerialName("prompt_runtime_slim") val promptRuntimeSlim: Boolean? = null,
     @SerialName("prompt_context_dedup") val promptContextDedup: Boolean? = null,
     @SerialName("prompt_worker_slim") val promptWorkerSlim: Boolean? = null,
+    /**
+     * A switch of the same form (#30415): each scheduled run's conclusion goes into the main conversation as a quiet
+     * message. Under `autonomous` the hub reports it on whatever is stored; null from an older hub.
+     */
+    @SerialName("schedule_conclusion_relay") val scheduleConclusionRelay: Boolean? = null,
+    /**
+     * A switch of the same form (#30414): a scheduled run that hit its usage limit or failed to start runs once more on
+     * the next launcher of its role. Under `autonomous` the hub reports it on whatever is stored; null from an older hub.
+     */
+    @SerialName("schedule_launcher_fallback") val scheduleLauncherFallback: Boolean? = null,
     /** Supervisor scope for ordinary Agents' cards (`agent_card_supervision` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
     /** Automatic learning of task lessons from accepted tasks (`task_lessons` on `GET` / `PUT /api/v1/assistant`). */
@@ -144,12 +167,6 @@ data class AssistantConfig(
     @SerialName("autopull_idle_directions") val autopullIdleDirections: Boolean? = null,
     /** Routine supervision batching interval in minutes (`supervision_batch_minutes` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("supervision_batch_minutes") val supervisionBatchMinutes: Int? = null,
-    /**
-     * Unified To-dos & Tasks workflow (`todos_v2` on `GET` / `PUT /api/v1/assistant`, #14538):
-     * modern hubs report `true` by default (or `false` when opted out); null from an older hub that omits it.
-     */
-    @Serializable(with = StrictOptionalBooleanSerializer::class)
-    @SerialName("todos_v2") val todosV2: Boolean? = null,
     /** Effective Task Kernel preference. Supporting assistants report the default as true. */
     @Serializable(with = StrictOptionalBooleanSerializer::class)
     @SerialName("tasks_kernel") val tasksKernel: Boolean? = null,
@@ -221,7 +238,34 @@ data class AssistantConfig(
     @SerialName("claude_interactive") val claudeInteractive: Boolean? = null,
     /** Opt-in Agent-owned durable waits (`wait_until`); null on an older hub that omits it. */
     @SerialName("wait_until") val waitUntil: Boolean? = null,
+    /** Opt-in deterministic accept-landing guards (#30002, #30007): all off by default; null on an older hub that omits them. */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("accept_goal_landing_check") val acceptGoalLandingCheck: Boolean? = null,
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("accept_unlanded_followup_required") val acceptUnlandedFollowupRequired: Boolean? = null,
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("handoff_requires_structure") val handoffRequiresStructure: Boolean? = null,
+    // Auto-compaction and idle release settings (all nullable: omitted by older hubs; main_compact_window is omitted until set).
+    @SerialName("main_compact_window") val mainCompactWindow: Int? = null,
+    @SerialName("idle_auto_compact") val idleAutoCompact: Boolean? = null,
+    @SerialName("idle_auto_compact_minutes") val idleAutoCompactMinutes: Int? = null,
+    @SerialName("idle_auto_compact_tokens") val idleAutoCompactTokens: Int? = null,
+    @SerialName("agy_idle_auto_compact") val agyIdleAutoCompact: Boolean? = null,
+    @SerialName("agy_idle_auto_compact_minutes") val agyIdleAutoCompactMinutes: Int? = null,
+    @SerialName("agy_idle_auto_compact_tokens") val agyIdleAutoCompactTokens: Int? = null,
+    @SerialName("idle_release_minutes") val idleReleaseMinutes: Int? = null,
 ) {
+    /** True when the hub reports any auto-compaction or idle-release setting (all 8 are absent on older hubs). */
+    val hasAutoCompactSettings: Boolean
+        get() = mainCompactWindow != null ||
+            idleAutoCompact != null ||
+            idleAutoCompactMinutes != null ||
+            idleAutoCompactTokens != null ||
+            agyIdleAutoCompact != null ||
+            agyIdleAutoCompactMinutes != null ||
+            agyIdleAutoCompactTokens != null ||
+            idleReleaseMinutes != null
+
     /** Whether the main conversation folds its background rounds: on unless turned off, also on a hub that omits it. */
     val backgroundFolded: Boolean get() = mainBackgroundFolded ?: true
 
@@ -248,9 +292,6 @@ data class AssistantConfig(
     val effectiveOrchestrationPolicy: OrchestrationPolicy?
         get() = orchestrationPolicy?.takeUnless { it.wire.isBlank() }
 
-    /** Whether unified To-dos & Tasks is active; safely degrades to false when omitted by an older hub. */
-    val todosV2Enabled: Boolean get() = todosV2 == true
-
     /** An assistant that omits the setting still uses the legacy To-dos routes. */
     val tasksKernelEnabled: Boolean get() = tasksKernel == true
 
@@ -263,10 +304,59 @@ data class AssistantConfig(
     /** Whether Phase 1 borderless intelligent UI container is active; safely degrades to false when omitted. */
     val intelligentUiV1Enabled: Boolean get() = intelligentUiV1 == true
 
+    /** Whether the connected hub and selected manager advertise ordinary conversation pins (#31269). */
+    val supportsConversationPins: Boolean get() = conversationPinsSupported == true
+
+    /** Whether the connected hub and selected manager advertise orthogonal conversation pins and directions (#32533). */
+    val supportsOrthogonalConversationPins: Boolean get() = conversationPinsOrthogonal == true
+
+    /** Whether the connected hub and selected manager support atomic conversation group editing (#25940, #30681). */
+    val supportsConversationGroupEdits: Boolean get() = conversationGroupsConditional == true
+
     /** Effective visual answers density (`auto`, `compact`, `text_only`). */
     val effectiveVisualAnswersDensity: VisualAnswersDensity
         get() = VisualAnswersDensity.fromWire(visualAnswersDensity)
+
+    /** Whether goal-vs-delivery landing check is active; defaults to false when omitted by an older hub. */
+    val acceptGoalLandingCheckEnabled: Boolean get() = acceptGoalLandingCheck == true
+
+    /** Whether local-only deliveries require a linked follow-up to-do; defaults to false when omitted by an older hub. */
+    val acceptUnlandedFollowupRequiredEnabled: Boolean get() = acceptUnlandedFollowupRequired == true
+
+    /** Whether cross-conversation handoffs must be structured; defaults to false when omitted by an older hub. */
+    val handoffRequiresStructureEnabled: Boolean get() = handoffRequiresStructure == true
 }
+
+/** One ordinary pinned conversation reference from `GET /api/v1/assistant` (`pinned_conversations`, #31269). */
+@Serializable
+data class ConversationPin(
+    @SerialName("conversation_id") val conversationId: String = "",
+    @SerialName("machine_id") val machineId: String = "",
+) {
+    /** Trims identifiers and drops blank conversation ids; machine id is a routing hint and may be empty. */
+    fun normalized(): ConversationPin? {
+        val cid = conversationId.trim()
+        if (cid.isEmpty()) return null
+        return ConversationPin(conversationId = cid, machineId = machineId.trim())
+    }
+}
+
+/** Typed receipt returned by `POST` and `DELETE /api/v1/assistant/conversations/{id}/pin` (#31269). */
+@Serializable
+data class ConversationPinReceipt(
+    @SerialName("conversation_id") val conversationId: String = "",
+    val pinned: Boolean = false,
+    val changed: Boolean = false,
+)
+
+/** Typed receipt returned by `POST /api/v1/assistant/directions/{id}/end-and-pin` (#31269). */
+@Serializable
+data class EndAndPinReceipt(
+    @SerialName("conversation_id") val conversationId: String = "",
+    val pinned: Boolean = false,
+    val changed: Boolean = false,
+    val ended: Boolean = false,
+)
 
 /** Visual card presentation density in assistant replies (`visual_answers_density`). */
 enum class VisualAnswersDensity(val wire: String) {
@@ -314,6 +404,8 @@ data class AssistantConfigUpdate(
     @SerialName("recent_task_chats") val recentTaskChats: Boolean? = null,
     /** Null on this update object omits the field; a nonnull wrapper with null entries writes JSON null. */
     @SerialName("conversation_tag_filters") val conversationTagFilters: ConversationTagFilters? = null,
+    /** Null omits the field; a nonnull wrapper writes JSON null or an array (including `[]`). */
+    @SerialName("conversation_groups") val conversationGroups: ConversationGroupsSetting? = null,
     @SerialName("next_suggestions") val nextSuggestions: Boolean? = null,
     @SerialName("main_supervises_own_tasks") val mainSupervisesOwnTasks: Boolean? = null,
     @SerialName("close_ended_terminals") val closeEndedTerminals: Boolean? = null,
@@ -344,12 +436,10 @@ data class AssistantConfigUpdate(
     @SerialName("prompt_runtime_slim") val promptRuntimeSlim: Boolean? = null,
     @SerialName("prompt_context_dedup") val promptContextDedup: Boolean? = null,
     @SerialName("prompt_worker_slim") val promptWorkerSlim: Boolean? = null,
+    @SerialName("schedule_conclusion_relay") val scheduleConclusionRelay: Boolean? = null,
+    @SerialName("schedule_launcher_fallback") val scheduleLauncherFallback: Boolean? = null,
     /** Explicit owner confirmation flag required by the hub when escalating `orchestration_policy` to `autonomous`. */
     @SerialName("confirm_autonomous") val confirmAutonomous: Boolean? = null,
-    /** Unified To-dos & Tasks toggle (`todos_v2`, #14538); null leaves the setting unchanged. */
-    @SerialName("todos_v2") val todosV2: Boolean? = null,
-    /** Optimistic-lock expected current value for `todos_v2`; serialized only when non-null. */
-    @SerialName("expected_todos_v2") val expectedTodosV2: Boolean? = null,
     /** Clear restores the server default. Omit the field to leave the preference unchanged. */
     @SerialName("tasks_kernel") val tasksKernel: FieldUpdate<Boolean>? = null,
     /** Expected effective value for assistants that enforce the Tasks Kernel precondition. */
@@ -410,6 +500,19 @@ data class AssistantConfigUpdate(
     @SerialName("claude_interactive") val claudeInteractive: Boolean? = null,
     /** Opt-in Agent-owned durable waits (`wait_until` on `GET` / `PUT /api/v1/assistant`); null on an older hub. */
     @SerialName("wait_until") val waitUntil: Boolean? = null,
+    /** Opt-in deterministic accept-landing guards (#30002, #30007); null leaves each field unchanged. */
+    @SerialName("accept_goal_landing_check") val acceptGoalLandingCheck: Boolean? = null,
+    @SerialName("accept_unlanded_followup_required") val acceptUnlandedFollowupRequired: Boolean? = null,
+    @SerialName("handoff_requires_structure") val handoffRequiresStructure: Boolean? = null,
+    /** Auto-compaction and idle release sparse updates; null leaves each field unchanged, `main_compact_window = 0` follows the launcher. */
+    @SerialName("main_compact_window") val mainCompactWindow: Int? = null,
+    @SerialName("idle_auto_compact") val idleAutoCompact: Boolean? = null,
+    @SerialName("idle_auto_compact_minutes") val idleAutoCompactMinutes: Int? = null,
+    @SerialName("idle_auto_compact_tokens") val idleAutoCompactTokens: Int? = null,
+    @SerialName("agy_idle_auto_compact") val agyIdleAutoCompact: Boolean? = null,
+    @SerialName("agy_idle_auto_compact_minutes") val agyIdleAutoCompactMinutes: Int? = null,
+    @SerialName("agy_idle_auto_compact_tokens") val agyIdleAutoCompactTokens: Int? = null,
+    @SerialName("idle_release_minutes") val idleReleaseMinutes: Int? = null,
 ) {
     companion object {
         const val CLEAR_MAIN = "-"

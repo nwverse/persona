@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
+	"github.com/nwverse/persona/server/internal/assistant/todopush"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -110,6 +111,9 @@ type Todo struct {
 	// Supervision: the task's ledger when the main conversation handed it out and follows it up (#3124,
 	// supervise.go); nil for any other todo. Clients that do not know it show the todo as ever.
 	Supervision *Supervision `json:"supervision,omitempty"`
+	// RolePipeline is the compact stage state while the collaboration_roles Labs switch is on; nil while it is off,
+	// for a to-do with no pipeline, and on hubs before it.
+	RolePipeline *assistantwire.RolePipelineSummary `json:"role_pipeline,omitempty"`
 	// Phase and WaitState come from the task stage ledger. They are present in
 	// either to-do mode once the task uses structured runtime reports.
 	Phase               assistantwire.TaskPhase      `json:"phase,omitempty"`
@@ -164,6 +168,9 @@ type Todo struct {
 	WaitingOn   string `json:"waiting_on,omitempty"`
 	SplitFrom   string `json:"split_from,omitempty"`
 	MergedInto  string `json:"merged_into,omitempty"`
+	// CoveredBy names the open task already carrying this task's remaining work (#31238); set through
+	// task_review when the covered_by_task setting is on. It does not close or merge this task.
+	CoveredBy string `json:"covered_by,omitempty"`
 	// ItemType: stored explicit 2-type classification ("personal" or "task"), or "" when unset (#15758).
 	// The list projection emits the classification on listedTodo.
 	ItemType string `json:"-"`
@@ -338,6 +345,11 @@ type todoBook struct {
 	parentCloseoutMu          sync.Mutex
 	parentCloseoutWakes       map[string]parentCloseoutWakeMarker
 	parentCloseoutWakesLoaded bool
+
+	// coveredByWakes persists idempotent covered_by_done look-back markers keyed by the full episode key (#31238).
+	coveredByMu          sync.Mutex
+	coveredByWakes       map[string]coveredByWakeMarker
+	coveredByWakesLoaded bool
 }
 
 // ensureTodosLoaded reads the todos from the store the first time; an error says why they can't be read.
@@ -373,6 +385,7 @@ func (s *Service) loadTodoInventory(ctx context.Context) (bool, error) {
 	ok := b.loaded
 	b.mu.Unlock()
 	if ok {
+		s.reconcileDeploymentPolicy(ctx)
 		s.armRecoveredTodoChanged()
 	}
 	return ok, err
@@ -592,51 +605,31 @@ func (s *Service) todosChanged(ctx context.Context) {
 	s.directionTreeSoon() // its direction's tasks and counts (direction_tree.go)
 }
 
+// todosChangedImmediate is todosChanged for a created/deleted to-do: its frame skips the settle and precedes plan/feed.
+func (s *Service) todosChangedImmediate(ctx context.Context) {
+	s.todosChanged(ctx)
+	s.todosPushNow()
+}
+
 // todosSettle is how long a {"type":"todos"} waits for the rest of its write. One step of a task writes its to-do from
 // several places a few milliseconds apart (the to-do, its report, its check, its supervision, its leader), and every
 // event makes every app read the whole list again (#5995): they go out as one.
 const todosSettle = 100 * time.Millisecond
 
-// todosPush is the {"type":"todos"} waiting for todosSettle.
-type todosPush struct {
-	mu      sync.Mutex
-	armed   bool
-	sending int                             // armed or going out: tests wait for none before they count events
-	after   func(d time.Duration, f func()) // tests replace the timer
-}
+// todosPush is the {"type":"todos"} scheduler; its timing and generation live in todopush.
+type todosPush = todopush.Scheduler
 
-// todosPushSoon sends the apps {"type":"todos"} todosSettle from now, unless one is waiting already. It stops waiting
-// before it is sent: a change made from then on, even while it goes out, sends another, so the last read of every
-// change starts after it.
-func (s *Service) todosPushSoon() {
-	p := &s.tpush
-	p.mu.Lock()
-	if p.armed {
-		p.mu.Unlock()
-		return
-	}
-	p.armed = true
-	p.sending++
-	after := p.after
-	p.mu.Unlock()
-	send := func() {
-		p.mu.Lock()
-		p.armed = false
-		p.mu.Unlock()
-		s.todoViewPushed() // every app reads the list again from here (todo_view_push.go)
-		s.todosCountSoon() // and the counts view's to-dos follow, read by the manager if no app does (counts_view.go)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		s.broadcastEvent(ctx, assistantwire.ChangedEvent{Type: assistantwire.TodosChanged})
-		p.mu.Lock()
-		p.sending--
-		p.mu.Unlock()
-	}
-	if after != nil {
-		after(todosSettle, send)
-		return
-	}
-	time.AfterFunc(todosSettle, send)
+func (s *Service) todosPushSoon() { s.tpush.Schedule(todosSettle, false, s.sendTodos) }
+
+// todosPushNow sends without the settle delay, taking over a delayed notification already armed.
+func (s *Service) todosPushNow() { s.tpush.Schedule(0, true, s.sendTodos) }
+
+func (s *Service) sendTodos() {
+	s.todoViewPushed() // every app reads the list again from here (todo_view_push.go)
+	s.todosCountSoon() // and the counts view's to-dos follow, read by the manager if no app does (counts_view.go)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s.broadcastEvent(ctx, assistantwire.ChangedEvent{Type: assistantwire.TodosChanged})
 }
 
 // linksChanged: which todo an agent works for changed (or a todo's title, or whether it is done): the hub is told
@@ -709,6 +702,8 @@ func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check fu
 			return err
 		}
 	}
+	// The pipeline goes with its to-do; best effort, so a missing pipeline row never blocks the deletion.
+	s.deleteRolePipeline(ctx, id)
 
 	var goneSnap *Todo
 	s.todos.mu.Lock()
@@ -743,9 +738,10 @@ func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check fu
 			s.recordAutopullReplenishTodoDeleted(ctx, *goneSnap, s.autopullNow())
 		}
 	}
+	s.autonomyEngine().RetireTodo(s.store(), id)
 	s.dismissAgentSendReplyWaitsForTodo("", id, time.Now())
 	s.linksChanged(ctx)
-	s.todosChanged(ctx)
+	s.todosChangedImmediate(ctx)
 	return nil
 }
 
@@ -811,7 +807,7 @@ func (s *Service) insertTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 		return Todo{}, err
 	}
 	s.categoryAfterTodoWrite(ctx, out.ID)
-	s.todosChanged(ctx)
+	s.todosChangedImmediate(ctx)
 	return out, nil
 }
 
@@ -962,6 +958,15 @@ func copyTodoLocked(t *Todo) Todo {
 	}
 	out.criterionObservations = slices.Clone(t.criterionObservations)
 	out.Supervision = t.Supervision.clone()
+	if t.RolePipeline != nil {
+		summary := *t.RolePipeline
+		summary.Stages = slices.Clone(t.RolePipeline.Stages)
+		if t.RolePipeline.LastSwap != nil {
+			swap := *t.RolePipeline.LastSwap
+			summary.LastSwap = &swap
+		}
+		out.RolePipeline = &summary
+	}
 	if t.Thread != nil {
 		th := *t.Thread
 		out.Thread = &th
@@ -1340,6 +1345,7 @@ func (s *Service) todoRoutes() {
 		}
 		s.serveCachedTodoList(w, r, key, func(w http.ResponseWriter, ctx context.Context) {
 			revision := s.trevision.listRevision()
+			w.Header().Set(assistantwire.TodoWriteSeqHeader, strconv.FormatUint(revision.rows, 10))
 			isExtension := r.Header.Get(RoleHeader) == roleExtension
 			snapshot, err := s.readTodoList(ctx, true)
 			if err != nil {
@@ -1440,6 +1446,7 @@ func (s *Service) todoRoutes() {
 				TodoClosedWindow: assistantwire.TodoClosedWindow{ClosedNextCursor: closedNext, ClosedHasMore: closedHasMore},
 				Todos:            list,
 				Counts:           counts,
+				TodoWriteSeq:     revision.rows,
 				Partial:          partial,
 			}
 			switch fields {
@@ -1488,8 +1495,8 @@ func (s *Service) todoRoutes() {
 			Responsible           json.RawMessage         `json:"responsible"`
 			todoPlanIn
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
+		if err := decodeLargeBody(w, r, &in, proto.MessageBodyLimit); err != nil {
+			writeBodyErr(w, err, err)
 			return
 		}
 		images, imageStatus, err := parseTodoImages(in.Images)
@@ -2207,6 +2214,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	t.Title = row.Title
 	t.Notes = row.Notes
 	becameDone := t.DoneAt == nil && row.DoneAt != nil
+	cancelled := row.DoneBy == db.DoneByCancelled && t.DoneBy != db.DoneByCancelled
 	becameTerminal := becameDone || (t.DoneAt != nil && t.StartError != "" && !t.Cancelled() && row.DoneAt != nil && (row.StartError == "" || row.DoneBy == db.DoneByCancelled))
 	if becameDone {
 		// A stopped Agent can keep the same binding when its task is closed and later reopened.
@@ -2250,12 +2258,15 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	}
 	out := formatOwnedTodo(copyTodoLocked(t))
 	closing := larkhost.ThreadClosing(becameDone, t.StartError, t.DoneReason)
-	if !reopened && !becameDone && !becameTerminal && closing == nil {
+	if !reopened && !cancelled && !becameTerminal && closing == nil {
 		return out, doneKeys, nil, true
 	}
 	return out, doneKeys, func() {
 		if becameDone {
 			s.markAgentSendReplyTodoDone(id, time.Now())
+		}
+		if becameDone || cancelled {
+			s.autonomyEngine().RetireTodo(s.store(), id)
 		}
 		if becameTerminal {
 			s.notifyInboxTaskTerminal(todoTerminalEvent(out))
@@ -2514,6 +2525,10 @@ func (s *Service) linkTodoAgentMembership(ctx context.Context, todoID, mid, sid,
 	}
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
+	// A plan-created pipeline waits for its Agent: this is where its current stage's prompt goes out.
+	if startError == "" {
+		s.dispatchRolePipelineForTodo(ctx, todoID)
+	}
 	s.noteTodoCustody(ctx, todoID, mid, sid, source)
 	if !mode.allowDone && startError == "" {
 		if todo, ok := s.todoNow(todoID); ok {

@@ -89,7 +89,7 @@ func wireCompactAndSendRecorder(f *fakeHub, onCompact func() error) (events func
 }
 
 type compactHookHub struct {
-	*fakeHub
+	Hub           Hub
 	mu            sync.Mutex
 	beforeCompact func()
 }
@@ -100,7 +100,7 @@ func (h *compactHookHub) setBeforeCompact(fn func()) {
 	h.mu.Unlock()
 }
 
-func (h *compactHookHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *compactHookHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method == DeviceAssistantCompact {
 		h.mu.Lock()
 		fn := h.beforeCompact
@@ -109,7 +109,7 @@ func (h *compactHookHub) DeviceCall(ctx context.Context, p DeviceCall) (json.Raw
 			fn()
 		}
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 func TestMainAutoCompactTriggersOnIdleTurnEndForAgyAndHonorsSettings(t *testing.T) {
@@ -841,9 +841,9 @@ func TestMainAutoCompactTurnEndFailOpenAndFastCompletionRace(t *testing.T) {
 	t.Run("synchronous compaction completion delivers queued supervision without waiting relayWait", func(t *testing.T) {
 		mainID := "agy-turnend-fastsync-6666"
 		f := newFakeHub().withMachine()
-		hub := &compactHookHub{fakeHub: f}
+		hub := &compactHookHub{Hub: f}
 		st := &memStore{}
-		s := withSettings(t, f, New(Options{Hub: hub, Store: func() Store { return st }, Logf: testLogf(t)}))
+		s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: hub.deviceCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
 		now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 		s.mainAutoCompact.SetNow(func() time.Time { return now })
 		s.mainAutoCompact.SetRelayWait(10 * time.Second)
@@ -876,9 +876,9 @@ func TestMainAutoCompactTurnEndFailOpenAndFastCompletionRace(t *testing.T) {
 	t.Run("concurrent pre-relay checks start only one compaction", func(t *testing.T) {
 		mainID := "agy-turnend-race-7777"
 		f := newFakeHub().withMachine()
-		hub := &compactHookHub{fakeHub: f}
+		hub := &compactHookHub{Hub: f}
 		st := &memStore{}
-		s := withSettings(t, f, New(Options{Hub: hub, Store: func() Store { return st }, Logf: testLogf(t)}))
+		s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: hub.deviceCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
 		now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 		s.mainAutoCompact.SetNow(func() time.Time { return now })
 		setSettings(t, s, func(v *Settings) {

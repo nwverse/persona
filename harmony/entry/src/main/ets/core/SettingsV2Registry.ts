@@ -96,11 +96,9 @@ export interface SettingsV2SearchResults {
 }
 
 export interface SettingsV2AssistantSnapshot {
-  todos_v2?: boolean;
   memory_dreaming?: boolean;
   agents_highlights?: boolean;
   timeline_highlights?: boolean;
-  tasks_kernel?: boolean;
   intelligent_ui_v1?: boolean;
   owner_words_triage_enabled?: boolean;
   owner_reply_approval?: boolean;
@@ -352,6 +350,8 @@ const ENTRIES: SettingsV2EntryMeta[] = [
   // System > Hub
   { id: 'phone_hubs', category: 'hub', titleKey: 'phone_hubs', assistantScoped: false, requiresPairedHub: true,
     searchTerms: ['hub connection', 'saved hubs', 'hub', '连接', '接続'] },
+  { id: 'sharing_links', category: 'hub', titleKey: 'sharing_links', assistantScoped: false, requiresPairedHub: true,
+    searchTerms: ['share', 'sharing address', 'share links', '分享链接', '分享地址', '共有リンク', '共有アドレス'] },
   { id: 'hub_update', category: 'hub', titleKey: 'admin_hub_update', assistantScoped: false, requiresPairedHub: true,
     searchTerms: ['hub update', 'update hub', 'hub 更新', 'アップデート'] },
   { id: 'ssh', category: 'hub', titleKey: 'ssh_settings', assistantScoped: false, requiresPairedHub: true,
@@ -380,11 +380,9 @@ function readRecordString(raw: Record<string, Object>, key: string): string | un
 export function assistantSnapshotFromRecord(raw?: Record<string, Object> | null): SettingsV2AssistantSnapshot {
   if (!raw) return {};
   return {
-    todos_v2: readRecordBool(raw, 'todos_v2'),
     memory_dreaming: readRecordBool(raw, 'memory_dreaming'),
     agents_highlights: readRecordBool(raw, 'agents_highlights'),
     timeline_highlights: readRecordBool(raw, 'timeline_highlights'),
-    tasks_kernel: readRecordBool(raw, 'tasks_kernel'),
     intelligent_ui_v1: readRecordBool(raw, 'intelligent_ui_v1'),
     owner_words_triage_enabled: readRecordBool(raw, 'owner_words_triage_enabled'),
     owner_reply_approval: readRecordBool(raw, 'owner_reply_approval'),
@@ -681,12 +679,10 @@ export function modifiedSettingsV2Categories(
   if (ast.visual_answers_density && ast.visual_answers_density !== 'auto') {
     result.add('appearance');
   }
-  if (ast.tasks_kernel === false ||
-      ast.agents_highlights === true ||
+  if (ast.agents_highlights === true ||
       ast.timeline_highlights === true ||
       ast.intelligent_ui_v1 === true ||
-      ast.owner_words_triage_enabled === true ||
-      ast.todos_v2 === false) {
+      ast.owner_words_triage_enabled === true) {
     result.add('labs');
   }
 

@@ -53,7 +53,7 @@ var componentHooks = []struct {
 	{"internal/assistant/sessionreview/hooks.go", 16}, // the root's session review tests: the book's key and stored form, a review's id prefix, the send answer, the delivery mark, two answered states, a lost write's error, a restart's forgetting, the runs a turn end holds, a review written, failed, finished or answered, and two lookups (#7891)
 	{"internal/assistant/healthtell/hooks.go", 6},     // the root's Tell Health tests: a round and a delivery on their own store, the store's interface, the training chat's setting and pointer, and the retry interval (#7891)
 	{"internal/assistant/task/recovery/hooks.go", 1},  // the root's restart recovery test: the delivery's session check (#7891)
-	{"internal/assistant/notifygate/hooks.go", 1},     // the root's live-round test: the owner-subscribed task the gate finds for a conversation (#7891)
+	{"internal/assistant/notifygate/hooks.go", 2},     // the root's live-round test: the owner-subscribed task the gate finds for a conversation; the root's quiet tests: the low-distraction switch's override (#7891)
 	{"internal/assistant/infotag/hooks.go", 2},        // the root's tagging tests: the turn's budget, and a conversation tagged by the model, an agent or the user (#7891)
 	{"internal/assistant/suggestnext/hooks.go", 2},    // the root's suggestion tests: the call-end knob and the reported step (#7891)
 	// the root's category tests: the model's pick they fake, the idle queue they wait for and a model call of their
@@ -72,6 +72,48 @@ var componentHooks = []struct {
 	{"internal/assistant/savedplaces/hooks.go", 2},
 	// the root's busy Lark /agent conversation test: the one switch it queues (#7891)
 	{"internal/assistant/larkagentmodel/hooks.go", 1},
+	// the root's scheduled work queue test: the settings of the shared resources' definitions and of a resource's
+	// mirror it seeds (#7891)
+	{"internal/assistant/sharedresources/hooks.go", 2},
+	// the root's BotMux owner suggestions test: the suggestion it decodes and the fan-out's bound (#7891)
+	{"internal/assistant/botmuxowner/hooks.go", 2},
+	// the root's question read marks test: the bounds of one POST it goes one past (#7891)
+	{"internal/assistant/questionreads/hooks.go", 2},
+	// the root's missing reply test after a restart: the recheck of one conversation, run at once (#7891)
+	{"internal/assistant/missingreply/hooks.go", 1},
+	// the root's dictation stop test: the stop's wait it shortens (#7891)
+	{"internal/assistant/dictationsocket/hooks.go", 1},
+	// the root's MCP wait tests: a push on a call's reporter, whether a context has one and whether a call is still
+	// live (#7891)
+	{"internal/assistant/mcpwaitreport/hooks.go", 3},
+	// the root's side chat tests: the question and the answer, the opening, a refusal's status and code, and the
+	// nodes' announcement (#7891)
+	{"internal/assistant/aside/hooks.go", 5},
+	// the root's member hub computer test: the kind it gives that computer (#7891)
+	{"internal/assistant/authrelay/hooks.go", 1},
+	// the root's attachment copy test: the most one attachment may weigh, which it goes one past (#7891)
+	{"internal/assistant/attachments/hooks.go", 1},
+	// the root's adapter inventory test: an inventory's expiry, so the next listing asks the computer again (#7891)
+	{"internal/assistant/nodeadapters/hooks.go", 1},
+	// the root's skill import tool tests: the tool's arguments they send and its answer they read (#7891)
+	{"internal/assistant/skillimport/hooks.go", 2},
+	// the root's quick capture tests: a sorting round on a store, a round's batch and the tries a capture gets; the
+	// root's storage checks test: the kinds and statuses a capture may have (#7891)
+	{"internal/assistant/captures/hooks.go", 5},
+	// the root's attention mode tests: the mode's clock, a stored write, the stored mode and one turn of the loop
+	// (#7891)
+	{"internal/assistant/attentionmode/hooks.go", 4},
+	// the root's machine handoff tests: a request queued, a pass of the loop and a step saved (#7891)
+	{"internal/assistant/machinehandoff/hooks.go", 3},
+	// the root's agents switch tests: a queued switch and its generation, the queue's setting key and a switch's key,
+	// the queue's state read, seeded, put and changed, its load and save, a switch queued, a pass of the queue and an
+	// agent's plan (#7891)
+	{"internal/assistant/agentswitch/hooks.go", 13},
+	// the root's native archive tests: the records' setting key, the records' read after a restart, a book read with
+	// one pending archive, and one call of the worker (#7891)
+	{"internal/assistant/nativearchive/hooks.go", 4},
+	// the root's reversible settings test: which cards an extension's token is not shown (#7891)
+	{"internal/assistant/feed/hooks.go", 1},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +
@@ -96,21 +138,98 @@ func TestComponentTestHooksOnlyShrink(t *testing.T) {
 
 // TestComponentTestHooksAreNotCalledInProduction fails when a non-test file outside the component's own package
 // names one of its test hooks: a hook production code calls can never be deleted.
+//
+// Every production file is parsed once for all the rows (productionHookSelectors), not once per row: a walk per row
+// parsed the tree 37 times, about two minutes (#30098). The reports, their number and their order are the ones a walk
+// per row gave: row by row, then file by file in walk order, then selector by selector, and the test still stops at
+// the first row whose hooks.go cannot be read and at the first file a row would read that does not parse.
 func TestComponentTestHooksAreNotCalledInProduction(t *testing.T) {
+	// The hook names of the rows up to the first whose hooks.go cannot be read; componentHookNames stops the test there
+	// below, after the rows before it have reported, as a walk per row did.
+	var hooks []string
+	for _, c := range componentHooks {
+		names, ok := readableHookNames(c.file)
+		if !ok {
+			break
+		}
+		hooks = append(hooks, names...)
+	}
+	files := productionHookSelectors(hooks)
 	for _, c := range componentHooks {
 		names := componentHookNames(t, c.file)
-		productionFilesOutside(t, filepath.Dir(c.file), func(rel string, f *ast.File) {
-			ast.Inspect(f, func(n ast.Node) bool {
-				sel, ok := n.(*ast.SelectorExpr)
-				if !ok || !slices.Contains(names, sel.Sel.Name) {
-					return true
+		pkgDir := filepath.Join(serverDir, filepath.Dir(c.file))
+		for _, f := range files {
+			if !f.walkErr && f.dir == pkgDir {
+				continue
+			}
+			if f.err != nil {
+				t.Fatal(f.err)
+			}
+			for _, name := range f.names {
+				if slices.Contains(names, name) {
+					t.Errorf("RULE component-test-hooks %s names %s, a test hook of %s WHY production code that calls a "+
+						"hook keeps it alive forever FIX %s", f.rel, name, c.file, componentHooksHint)
 				}
-				t.Errorf("RULE component-test-hooks %s names %s, a test hook of %s WHY production code that calls a "+
-					"hook keeps it alive forever FIX %s", rel, sel.Sel.Name, c.file, componentHooksHint)
-				return true
-			})
-		})
+			}
+		}
 	}
+}
+
+// hookSelectors is what productionHookSelectors keeps of one production file: its path relative to the server
+// module, its directory, and the names of its selectors that name a hook, in the order ast.Inspect meets them; or the
+// error that reading it gave. A walk error (walkErr) stops every row, a parse error every row but the file's own.
+type hookSelectors struct {
+	rel, dir string
+	names    []string
+	err      error
+	walkErr  bool
+}
+
+// productionHookSelectors walks the non-test Go files under internal/ once, testdata skipped, as
+// productionFilesOutside does, and keeps of each the selectors that name one of hooks. A file that names none is
+// dropped, so only one file's syntax tree is held at a time. The walk stops at its first walk error, which every row
+// would meet; it goes on past a file that does not parse, which the rows of that file's own package skip.
+func productionHookSelectors(hooks []string) []hookSelectors {
+	want := map[string]bool{}
+	for _, h := range hooks {
+		want[h] = true
+	}
+	var out []hookSelectors
+	err := filepath.WalkDir(filepath.Join(serverDir, "internal"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			out = append(out, hookSelectors{dir: filepath.Dir(path), err: err})
+			return nil
+		}
+		var names []string
+		ast.Inspect(f, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok && want[sel.Sel.Name] {
+				names = append(names, sel.Sel.Name)
+			}
+			return true
+		})
+		if len(names) > 0 {
+			rel, _ := filepath.Rel(serverDir, path)
+			out = append(out, hookSelectors{rel: rel, dir: filepath.Dir(path), names: names})
+		}
+		return nil
+	})
+	if err != nil {
+		out = append(out, hookSelectors{err: err, walkErr: true})
+	}
+	return out
 }
 
 // productionFilesOutside hands fn each non-test Go file under internal/ outside pkg (relative to the server module),
@@ -156,6 +275,26 @@ func componentHookNames(t *testing.T, file string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return hookFileNames(f)
+}
+
+// readableHookNames is componentHookNames without a test: ok is false where componentHookNames would stop the test.
+func readableHookNames(file string) (names []string, ok bool) {
+	path := filepath.Join(serverDir, file)
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, false
+	}
+	return hookFileNames(f), true
+}
+
+// hookFileNames are the names f declares at top level (functions and methods but init, types, variables and
+// constants), sorted, each once.
+func hookFileNames(f *ast.File) []string {
 	var out []string
 	for _, d := range f.Decls {
 		switch d := d.(type) {

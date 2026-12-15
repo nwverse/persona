@@ -189,8 +189,15 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 	if err := c.validateTaskExecutionModel(ctx, p, b, known); err != nil {
 		return ex, err
 	}
-	if err := c.checkTaskModelCapabilities(ctx, machine, b); err != nil {
+	match, err := c.host.Models().ResolvePickedModelEffort(ctx, machine, ex.Launcher, b.Model, b.Effort)
+	if err != nil {
 		return ex, err
+	}
+	// Both starts and resumes consume this snapshot. Leave the saved task or tier logical.
+	if match.Folded {
+		ex.Model, ex.Effort = match.ConcreteModel, ""
+		b.Model, b.Effort = ex.Model, ex.Effort
+		ex.BindingFingerprint, ex.Fingerprint = c.taskExecutionFingerprints(ctx, machine, b)
 	}
 	ex.Agent = c.host.Models().LauncherAgent(models.WithUnhidden(ctx, ex.Launcher), machine, ex.Launcher)
 	if ex.Cwd != "" {
@@ -348,8 +355,11 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 	if err := c.validateTaskExecutionModel(ctx, p, effective, known); err != nil {
 		return nil, err
 	}
-	if err := c.checkTaskModelCapabilities(ctx, p.MachineID, effective); err != nil {
-		return nil, err
+	// ResolveTaskTier already checked the selected candidate on this machine.
+	if t.Tier == "" || effective.Model == "" {
+		if err := c.checkTaskModelCapabilities(ctx, p.MachineID, effective); err != nil {
+			return nil, err
+		}
 	}
 	if t.Cwd != "" {
 		var result struct {
@@ -446,6 +456,7 @@ var errTaskEditGone = i18n.Err("assistant-schedule.gone")
 func taskEditConfig(t Task) Task {
 	t.RunMachineID, t.RunSessionID, t.RunLauncher, t.RunExecution = "", "", "", nil
 	t.LastRun, t.StatusRun = time.Time{}, time.Time{}
+	t.LastPhase, t.LastPhaseAt = "", time.Time{}
 	t.LastSessionID, t.LastStatus, t.LastError = "", "", ""
 	t.TodoProgress, t.StateNote = nil, nil
 	// A run recorded while the edit is validated may extend the empty-answer streak; MergeTaskEditRuntime keeps it.
@@ -492,6 +503,7 @@ func MergeTaskEditRuntime(task *Task, before, current Task) error {
 	task.RunMachineID, task.RunSessionID = current.RunMachineID, current.RunSessionID
 	task.RunLauncher, task.RunExecution = current.RunLauncher, current.RunExecution
 	task.LastRun, task.StatusRun = current.LastRun, current.StatusRun
+	task.LastPhase, task.LastPhaseAt = current.LastPhase, time.Time{}
 	task.LastSessionID, task.LastStatus, task.LastError = current.LastSessionID, current.LastStatus, current.LastError
 	task.TodoProgress = current.TodoProgress
 	if task.EmptyAnswerFails == before.EmptyAnswerFails && task.EmptyAnswerUntil.Equal(before.EmptyAnswerUntil) {
@@ -578,8 +590,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 			}
 			if saved {
 				sc.tasksRev = revs[TasksKey]
-				sc.Tasks = curTasks
-				sc.persistedTasks = cloneTasks(curTasks)
+				sc.acceptTasks(curTasks)
 				return nil
 			}
 			var freshTasks []Task
@@ -602,8 +613,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 		c.host.ObserveStoreWriteErr(err)
 		return err
 	}
-	sc.Tasks = tasks
-	sc.persistedTasks = cloneTasks(tasks)
+	sc.acceptTasks(tasks)
 	return nil
 }
 
@@ -635,9 +645,14 @@ type taskRunModel struct {
 
 // taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order. A task
 // on a tier resolves it after the locks are released: a tier with several candidates asks the computer which one can
-// start (tier_pick.go), and the tier's pick stands as the run's own choice.
-func (c *Component) taskRunSnapshot(ctx context.Context, t Task) (Task, taskRunModel, error) {
+// start (tier_pick.go), and the tier's pick stands as the run's own choice. A launcher fallback rerun passes the
+// launcher it starts on instead.
+func (c *Component) taskRunSnapshot(ctx context.Context, t Task, fallback *assistantwire.ModelBinding) (Task, taskRunModel, error) {
 	t, model, err := c.taskRecordSnapshot(ctx, t)
+	if fallback != nil {
+		// A launcher fallback rerun starts on the launcher it was given (schedule_launcher_fallback.go).
+		return t, taskRunModel{effective: *fallback, override: *fallback}, err
+	}
 	if err != nil || t.Tier == "" {
 		return t, model, err
 	}
@@ -688,29 +703,5 @@ func taskConversationUnavailable(err error, id string) bool {
 
 // Use the launcher's own capability metadata when it advertises model-specific thinking levels.
 func (c *Component) checkTaskModelCapabilities(ctx context.Context, machine string, b assistantwire.ModelBinding) error {
-	// Scheduled conversations run on the Assistant backend, independently of the Agent engine.
-	// Its same-named provider can have a different model catalog and thinking vocabulary.
-	ctx = models.WithLauncherPurpose(ctx, "assistant")
-	launcher := strings.TrimPrefix(b.Provider, "launcher.")
-	if b.Model != "" {
-		if err := c.host.Models().PickedModelRefusal(ctx, machine, launcher, b.Model); err != nil {
-			return err
-		}
-	}
-	if b.Effort == "" {
-		return nil
-	}
-	list, err := c.host.Models().AskLauncherModels(ctx, machine, launcher, false)
-	if err != nil {
-		return nil
-	} // older catalogs do not advertise these levels; the node still validates its input
-	for _, m := range list.Models {
-		if b.Model == m.ID || b.Model != "" && (b.Model == m.Resolved || slices.Contains(m.Aliases, b.Model)) || b.Model == "" && m.Default {
-			if len(m.Efforts) > 0 && !slices.Contains(m.Efforts, b.Effort) {
-				return i18n.Err("assistant-models.err_effort_unsupported")
-			}
-			break
-		}
-	}
-	return nil
+	return c.host.Models().PickedModelEffortRefusal(ctx, machine, strings.TrimPrefix(b.Provider, "launcher."), b.Model, b.Effort)
 }

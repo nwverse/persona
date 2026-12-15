@@ -1,5 +1,7 @@
 import type { DirectionHome, DirectionNode } from '../core/Directions';
 import { directionAttentionCount } from '../core/Directions';
+import { effectiveConversationPins, isDirectionLeader } from '../core/ConversationPins';
+import type { ConversationPin } from '../core/ConversationPins';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { Colors } from '../design/Colors';
@@ -23,9 +25,16 @@ export struct SidebarConversationLabel {
       .filter((value: string) => value.length > 0).join(' · ');
   }
 
+  @Computed get isDirection(): boolean {
+    return isDirectionLeader(Wire.parse(this.model.sidebarConfig), this.row.session || this.row.id);
+  }
+
   build() {
     Row({ space: Tokens.inset }) {
-      SymbolGlyph(Symbols.spaces).fontSize(Tokens.symbolFont).fontColor([Colors.secondary]).width(Tokens.symbol)
+      SymbolGlyph(this.isDirection ? $r('sys.symbol.compass') : Symbols.spaces)
+        .fontSize(Tokens.symbolFont)
+        .fontColor([this.isDirection ? Colors.link : Colors.secondary])
+        .width(Tokens.symbol)
       Column({ space: Tokens.fine }) {
         Text(this.row.title || this.row.id)
           .fontSize(Tokens.typeSize('bodyUi', this.compact))
@@ -70,6 +79,9 @@ export struct SidebarDirectionEntry {
     const direct = this.chat && this.home !== 'pinned' ? Wire.number(this.chat.data(), 'pending_interactions', 0) : 0;
     return Math.max(this.node ? directionAttentionCount(this.node) : 0, direct);
   }
+  @Computed get sidebarPinnedEntries(): ConversationPin[] {
+    return effectiveConversationPins(Wire.parse(this.model.sidebarConfig));
+  }
 
   private openAgent(machineId: string, sessionId: string, title: string, assistant: boolean): void {
     if (!sessionId) return;
@@ -111,6 +123,7 @@ export struct SidebarDirectionEntry {
           DirectionBranchControl({
             node: this.node,
             expanded: this.tree.isExpanded(this.home, this.homeId),
+            excludePinned: this.sidebarPinnedEntries,
             onToggle: () => this.tree.toggle(this.home, this.homeId)
           })
         }
@@ -123,6 +136,7 @@ export struct SidebarDirectionEntry {
         DirectionBranchContents({
           node: this.node,
           singleAgentShortcut: this.home === 'conversation',
+          excludePinned: this.sidebarPinnedEntries,
           onOpenSession: (machine: string, session: string, title: string, assistant: boolean) =>
             this.openAgent(machine, session, title, assistant),
           onOpenTask: (id: string, title: string) => this.openTask(id, title)

@@ -16,17 +16,17 @@ import (
 )
 
 type knowledgeFolderTestHub struct {
-	*fakeHub
+	Hub         Hub
 	remoteCalls int
 	offline     bool
 }
 
-func (h *knowledgeFolderTestHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+func (h *knowledgeFolderTestHub) deviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 	switch call.Method {
 	case devicewire.KnowledgeSearch, devicewire.KnowledgeRead:
 		h.remoteCalls++
 	default:
-		return h.fakeHub.DeviceCall(ctx, call)
+		return h.Hub.DeviceCall(ctx, call)
 	}
 	if call.Device != "notes-node" {
 		panic("knowledge call reached the wrong machine")
@@ -59,9 +59,9 @@ func TestRemoteKnowledgeTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.hello = cfg.Over(f.hello)
-	h := &knowledgeFolderTestHub{fakeHub: f}
+	h := &knowledgeFolderTestHub{Hub: f}
 	st := &memStore{}
-	s := withSettings(t, f, New(Options{Hub: h, Devices: newFleetDevs(), Store: func() Store { return st }, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
+	s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: h.deviceCall}, Devices: newFleetDevs(), Store: func() Store { return st }, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
 	t.Cleanup(s.knowledge.End)
 	for _, assistant := range []bool{true, false} {
 		tools := s.mcpTools(ctx, assistant)

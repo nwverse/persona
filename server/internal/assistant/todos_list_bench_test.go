@@ -44,7 +44,7 @@ func todosListBodyAs(tb testing.TB, s *Service, role string) []byte {
 func benchTodosManager(b testing.TB, n int, o Options, listed bool) *Service {
 	f := newFakeHub().withMachine()
 	if h, ok := o.Hub.(*todoFlushHub); ok {
-		h.fakeHub = f
+		h.Hub = f
 	} else {
 		o.Hub = f
 	}
@@ -138,7 +138,7 @@ func BenchmarkTodosList(b *testing.B) {
 }
 
 // todoFlushHub is a hub that takes the to-do events and drops them: a hub with no extension installed.
-type todoFlushHub struct{ *fakeHub }
+type todoFlushHub struct{ Hub }
 
 func (todoFlushHub) TodoEvent(string, any) error { return nil }
 
@@ -549,8 +549,12 @@ func TestTodosEventsOnePerTaskStep(t *testing.T) {
 		endFleetQueue(t, s)
 		for i, n := range events {
 			t.Logf("  %-48s %d", steps[i], n)
-			if n != 1 {
-				t.Errorf("%s: %d todos events, want 1", steps[i], n)
+			want := 1
+			if i == 0 {
+				want = 2 // creation is immediate; the agent-link writes still settle into one trailing read.
+			}
+			if n != want {
+				t.Errorf("%s: %d todos events, want %d", steps[i], n, want)
 			}
 		}
 	})
@@ -562,7 +566,7 @@ func TestTodosEventWaitsForTheRestOfTheWrite(t *testing.T) {
 	f := newFakeHub()
 	s := New(Options{Hub: f, Logf: testLogf(t)})
 	clock := newFakeClock()
-	s.tpush.after = clock.After
+	s.tpush.SetAfter(clock.After)
 	sent := func() int { return todosSent(&todoEnv{f: f}) }
 	ctx := context.Background()
 	for range 5 {

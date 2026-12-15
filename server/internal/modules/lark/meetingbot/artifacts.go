@@ -40,13 +40,61 @@ func (sess *session) seedArtifactsLocked(arts []recordingwire.Artifact) {
 	for _, a := range arts {
 		if a.Content != "" || a.HasImage {
 			sess.markArtifactFetchedLocked(string(a.ID), string(a.ShareID), a.URL, true)
-			continue
-		}
-		if a.UnreadableReason != "" {
+		} else if a.UnreadableReason != "" {
 			ownerAttempted := a.Source == recordingwire.ArtifactSourceMagicShare || a.OwnerShared
 			sess.markArtifactFetchedLocked(string(a.ID), string(a.ShareID), a.URL, ownerAttempted)
 		}
+		snippet := strings.TrimSpace(a.Content)
+		if snippet == "" {
+			snippet = strings.TrimSpace(a.Caption)
+		}
+		sess.recordVoiceArtifactLocked(a.ID, voiceMeetingArtifact{
+			N:       a.N,
+			Kind:    string(a.Kind),
+			Source:  string(a.Source),
+			Title:   strings.TrimSpace(a.Title),
+			Sharer:  strings.TrimSpace(a.Sharer),
+			Active:  a.Source == recordingwire.ArtifactSourceMagicShare && a.EndedAt.IsZero(),
+			Snippet: clipArtifactSnippet(snippet, 240),
+		})
 	}
+}
+
+func clipArtifactSnippet(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	if s == "" || maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+func (sess *session) recordVoiceArtifactLocked(id recordingwire.ArtifactID, item voiceMeetingArtifact) {
+	if item.Title == "" {
+		return
+	}
+	if sess.voiceArtifactIdx == nil {
+		sess.voiceArtifactIdx = map[recordingwire.ArtifactID]int{}
+	}
+	if idx, ok := sess.voiceArtifactIdx[id]; ok && idx >= 0 && idx < len(sess.voiceArtifacts) {
+		prev := sess.voiceArtifacts[idx]
+		if item.N == 0 {
+			item.N = prev.N
+		}
+		if item.Sharer == "" {
+			item.Sharer = prev.Sharer
+		}
+		if item.Snippet == "" {
+			item.Snippet = prev.Snippet
+		}
+		sess.voiceArtifacts[idx] = item
+		return
+	}
+	sess.voiceArtifactIdx[id] = len(sess.voiceArtifacts)
+	sess.voiceArtifacts = append(sess.voiceArtifacts, item)
 }
 
 func (sess *session) markArtifactFetchedLocked(id, shareID, rawURL string, ownerScope bool) {
@@ -330,9 +378,37 @@ func (sess *session) upsertArtifactBestEffort(ctx context.Context, recID string,
 	}
 	persistCtx, cancel := context.WithTimeout(persistBase, materialPersistTimeout)
 	defer cancel()
-	if _, _, err := sess.capture.UpsertArtifact(persistCtx, recID, upsert); err != nil {
+	saved, _, err := sess.capture.UpsertArtifact(persistCtx, recID, upsert)
+	if err != nil {
 		sess.svc.logf("meetingbot: persist artifact recording=%s kind=%s failed: %v", recID, upsert.Kind, err)
 	}
+	var snippet string
+	if err == nil {
+		snippet = strings.TrimSpace(saved.Content)
+		if snippet == "" {
+			snippet = strings.TrimSpace(saved.Caption)
+		}
+	} else {
+		if !upsert.UsedOwnerToken {
+			snippet = strings.TrimSpace(upsert.Content)
+		}
+		if snippet == "" {
+			snippet = strings.TrimSpace(upsert.Caption)
+		}
+	}
+	art := voiceMeetingArtifact{
+		N:       saved.N,
+		Kind:    string(upsert.Kind),
+		Source:  string(upsert.Source),
+		Title:   strings.TrimSpace(upsert.Title),
+		Sharer:  strings.TrimSpace(upsert.Sharer),
+		Active:  upsert.Source == recordingwire.ArtifactSourceMagicShare && upsert.EndedAt.IsZero(),
+		Snippet: clipArtifactSnippet(snippet, 240),
+	}
+	sess.mu.Lock()
+	sess.recordVoiceArtifactLocked(upsert.ID, art)
+	sess.pushVoiceContextLocked()
+	sess.mu.Unlock()
 }
 
 func eventTimestamp(raw int64, seenAt time.Time, clock *captionClock, startedAt time.Time) (float64, time.Time) {

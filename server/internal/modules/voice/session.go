@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -148,6 +149,8 @@ type conversation struct {
 	queue            []*sentWords          // what waits for the insertion gate
 	userAt           time.Time             // the user's open caption last grew
 	connectedAt      time.Time             // the upstream session came up
+	// tagCuts cut the expression tag the model's lines open with from their words, by the words' source (avatarTagged).
+	tagCuts map[string]*avatarTagCut
 	// kept is everything said in the call for its archive (archive.go, #13249), only with archive_machine set;
 	// keptDropped counts the lines past archiveLinesMost.
 	kept                   []keptLine
@@ -466,7 +469,7 @@ func (c *conversation) negotiate(s *startFrame) error {
 	c.version = 2
 	if !meeting && s.Avatar.takes() && c.pl.cfg.HasAvatar() {
 		// The avatar stage (avatar_stage.go): from here on every binary frame to the app is typed.
-		c.av = newAvatarStage()
+		c.av = newAvatarStage(c.pl.cfg.Avatar().size)
 		c.typed.Store(true)
 		c.pl.avatarCalls.Store(c.av.token, c)
 		c.pl.posters.refresh() // the avatar's poster as the service has it now, in the background (avatar_poster.go)
@@ -477,7 +480,11 @@ func (c *conversation) negotiate(s *startFrame) error {
 	if meeting {
 		// The snapshot is the room's own turns, read from it: the app's recent may hold lines the room must not know
 		// (the meeting page shows Just me beside the room).
-		c.meeting, recording, recent = &meetingCall{recording: s.RecordingID, continuous: s.Continuous}, s.RecordingID, nil
+		c.meeting, recording, recent = &meetingCall{
+			recording:  s.RecordingID,
+			continuous: s.Continuous,
+			wakeNames:  cleanWakeNames(s.WakeNames),
+		}, s.RecordingID, nil
 	}
 	c.prep = make(chan prepared, 1)
 	go func() { c.prep <- c.prepare(c.ctx, machine, session, recent, recording) }()
@@ -525,6 +532,9 @@ func (c *conversation) bind(ctx context.Context) func() (online bool, err error)
 			}
 			c.mu.Lock()
 			c.target, c.snap = p.target, p.snap
+			if c.meeting != nil && len(p.artifacts) > 0 && len(c.meeting.artifacts) == 0 {
+				c.meeting.artifacts = p.artifacts
+			}
 			c.mu.Unlock()
 			online := "online"
 			if !p.online {
@@ -621,6 +631,7 @@ func (c *conversation) shutdown() {
 		c.cancelTTSLocked(false)
 	}
 	c.avatarShutdown()
+	c.cancelMeetingHoldingLocked()
 	c.finishReplyAudio(true)
 	up, w := c.up, c.w
 	lines := callLines{user: c.userSeq, model: c.asstSeq, pauses: c.sus.pauses, holds: c.sus.holds, meeting: c.meeting.meetingLog()}
@@ -667,4 +678,22 @@ func nilIfEmpty(s string) any {
 		return nil
 	}
 	return s
+}
+
+// originDevice returns the paired user device ID to attribute a live user-spoken delegation to,
+// or "" when the call must not be attributed to an attended user device (another extension's call,
+// dictation, master-token call without a device, pairing code, or a continuous meeting call that
+// hears non-owner participants).
+func (c *conversation) originDevice() string {
+	if c == nil || c.role == roleExtension || c.dictation {
+		return ""
+	}
+	if c.meeting != nil && c.meeting.continuous {
+		return ""
+	}
+	dev := strings.TrimSpace(c.device)
+	if dev == "" || strings.HasPrefix(dev, "pair_") || strings.HasPrefix(dev, "extension:") {
+		return ""
+	}
+	return dev
 }

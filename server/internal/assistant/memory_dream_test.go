@@ -44,7 +44,7 @@ func TestMemoryDreamUsesOnlyNewUserText(t *testing.T) {
 }
 
 type dreamTestHub struct {
-	*fakeHub
+	Hub        Hub
 	reads      int
 	writeReply func(op, id string) (json.RawMessage, error)
 	writes     []struct {
@@ -53,9 +53,9 @@ type dreamTestHub struct {
 	}
 }
 
-func (h *dreamTestHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *dreamTestHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method != DeviceAssistantMemory {
-		return h.fakeHub.DeviceCall(ctx, p)
+		return h.Hub.DeviceCall(ctx, p)
 	}
 	var op struct {
 		Op      string
@@ -87,9 +87,9 @@ func TestMemoryDreamProcessesIdleMainOnce(t *testing.T) {
 	f.sessions["server"] = []proto.Session{{SessionID: "main", Assistant: true, Status: proto.StatusDone}}
 	f.items = []proto.Item{{Seq: 6, Role: "user", Kind: proto.KindText, Text: "Automated reminder", Injected: &proto.Injected{Kind: proto.InjectedFollowup, State: "wake"}}}
 	f.judge = `{"body":"Prefers tea."}`
-	h := &dreamTestHub{fakeHub: f}
+	h := &dreamTestHub{Hub: f}
 	st := &memStore{}
-	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
+	s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: h.deviceCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"
 	})
@@ -121,11 +121,11 @@ func TestMemoryDreamSettingsPrecedenceAndMidFlightAbort(t *testing.T) {
 		f.devices = []Device{{ID: "server", Online: true, Home: "/home/example"}}
 		f.sessions["server"] = []proto.Session{{SessionID: "main", Assistant: true, Status: proto.StatusDone}}
 		f.items = []proto.Item{{Seq: 7, Role: "user", Kind: proto.KindText, Text: "I always prefer tea."}}
-		h, st := &dreamTestHub{fakeHub: f}, &memStore{}
+		h, st := &dreamTestHub{Hub: f}, &memStore{}
 		if init != nil {
 			init(f, st)
 		}
-		s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
+		s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: h.deviceCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
 		setSettings(t, s, func(v *Settings) {
 			v.Main, v.MainMachineID, v.MachineID, v.MemoryDreaming = "main", "server", "server", &on
 		})
@@ -372,8 +372,8 @@ func TestMemoryDreamReviewRouteRecoversLostApplyAndUndoReplies(t *testing.T) {
 	f.items = []proto.Item{{ID: "owner-message", Seq: 7, Role: "user", Kind: proto.KindText, Text: "I always prefer tea."}}
 	f.judge = `{"body":"Prefers tea."}`
 	st := &memStore{}
-	h := &dreamTestHub{fakeHub: f}
-	s := newServiceOnOpts(t, f, st, Options{Hub: h})
+	h := &dreamTestHub{Hub: f}
+	s := newServiceOnOpts(t, f, st, Options{Hub: &hubOver{Hub: f, deviceCall: h.deviceCall}})
 	setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID, v.MachineID = "main", "server", "server" })
 	read := func() map[string]any {
 		t.Helper()

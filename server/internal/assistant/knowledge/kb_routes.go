@@ -43,6 +43,7 @@ func (s *Component) routes() {
 	}
 	s.host.RecordingRoutes(engine)
 	s.kbSelectionRoutes()
+	s.kbOrganizingRoutes()
 	s.host.TaskLessonRoutes(engine)
 	s.kbRecordingRoutes(engine)
 	s.kbRecordingMediaRoutes(engine)
@@ -79,6 +80,13 @@ func (s *Component) routes() {
 		}
 		if kind == kb.KindProject { // each with the parent it shows under and its milestones (#12927)
 			apierr.WriteJSON(w, map[string]any{"items": projectItems(e, list), "tags": kb.KindTags(all, 30)})
+			return
+		}
+		if kind == kb.KindTopic { // each with the topic it sits under (the topic tree, Labs)
+			if r.URL.Query().Get("groups") == "1" { // a client drawing the tree: the groups above the listed topics too
+				list = append(slices.Clone(list), e.TopicGroups(list)...)
+			}
+			apierr.WriteJSON(w, map[string]any{"items": topicItems(e, list), "tags": kb.KindTags(all, 30)})
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"items": list, "tags": kb.KindTags(all, 30)})
@@ -285,6 +293,65 @@ func (s *Component) routes() {
 		}
 		apierr.WriteJSON(w, out)
 	})
+	// A topic's organizing batch: the user's yes, no or undo. Not an extension's (kb_rpc.go); kb.update without an
+	// extension takes the same answers.
+	s.route("PUT /api/v1/kb/topics/{id}/organizing", func(w http.ResponseWriter, r *http.Request) {
+		e := engine(w, r)
+		if e == nil {
+			return
+		}
+		var u struct {
+			Action string `json:"action"` // confirm | reject | undo
+			Batch  string `json:"batch"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&u); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		var res kb.TopicOrganizeResult
+		var err error
+		now := time.Now().UTC()
+		switch {
+		case u.Action == kb.TopicBatchConfirm:
+			res, err = e.ConfirmTopicBatch(r.PathValue("id"), kb.TopicBatchID(u.Batch), now)
+		case u.Action == kb.TopicBatchReject:
+			res, err = e.RejectTopicBatch(r.PathValue("id"), kb.TopicBatchID(u.Batch), now)
+		case u.Action == kb.TopicBatchUndo:
+			res, err = e.UndoTopicBatch(r.PathValue("id"), kb.TopicBatchID(u.Batch), kb.UserWriter, now)
+		default:
+			apierr.Write(w, http.StatusBadRequest, errors.New("action is confirm, reject or undo"))
+			return
+		}
+		if errors.Is(err, kb.ErrNotFound) {
+			apierr.Write(w, http.StatusNotFound, err)
+			return
+		} else if errors.Is(err, kb.ErrInvalidOrganize) {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		} else if errors.Is(err, kb.ErrConflict) { // a topic of the batch waits for a stopped write to be settled
+			apierr.Write(w, http.StatusConflict, err)
+			return
+		} else if err != nil {
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		apierr.WriteJSON(w, res)
+	})
+	// Every organizing batch kept, newest first: the user's list, those no topic names any more included.
+	s.route("GET /api/v1/kb-organizing", func(w http.ResponseWriter, r *http.Request) {
+		e := engine(w, r)
+		if e == nil {
+			return
+		}
+		batches, err := e.AllTopicBatches()
+		if err != nil {
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		apierr.WriteJSON(w, map[string]any{"batches": batches})
+	})
 	// Controlled, idempotent periodic summary document write (kb.put_doc HTTP entry).
 	s.route("PUT /api/v1/kb/docs/{id}/content", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
@@ -442,6 +509,22 @@ type kbProjectItem struct {
 	kb.Entry
 	Parent     string         `json:"parent,omitempty"`
 	Milestones []kb.Milestone `json:"milestones,omitempty"`
+}
+
+// kbTopicItem is a topic row of GET /api/v1/kb/topics: the entry and the slug of the topic it sits under (none at
+// the top level). Always a string: older iOS and Android clients decode the row's `parent` as one.
+type kbTopicItem struct {
+	kb.Entry
+	Parent string `json:"parent,omitempty"`
+}
+
+func topicItems(e *kb.Engine, list []kb.Entry) []kbTopicItem {
+	parents := e.TopicParentIndex()
+	out := make([]kbTopicItem, 0, len(list))
+	for _, x := range list {
+		out = append(out, kbTopicItem{Entry: x, Parent: parents[x.ID]})
+	}
+	return out
 }
 
 func projectItems(e *kb.Engine, list []kb.Entry) []kbProjectItem {

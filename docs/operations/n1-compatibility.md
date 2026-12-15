@@ -15,7 +15,7 @@ a migration is gap-checked when the base ref does not have it, whatever its vers
 | `add_check_constraint` | a new `CHECK`, as `ADD CONSTRAINT`, or inline in `ADD COLUMN`, on such a table |
 | `create_unique_index` | `CREATE UNIQUE INDEX` on such a table |
 | `create_trigger` | `CREATE TRIGGER` on such a table |
-| `replace_function`, `drop_function_or_trigger` | `CREATE OR REPLACE FUNCTION/PROCEDURE`, `DROP FUNCTION/TRIGGER` |
+| `replace_function`, `drop_function_or_trigger` | `CREATE OR REPLACE FUNCTION/PROCEDURE`, `DROP FUNCTION/TRIGGER` of one an earlier migration created |
 | `data_delete` | `DELETE FROM` such a table |
 | `data_update` | `UPDATE` of a column the same migration did not add |
 
@@ -40,9 +40,15 @@ The base-dependent checks need a base. The script fails without one (`CI_BASE_SH
 Without a base, the Python checker falls back to the Go list.
 
 Freshness is per file: a table created in one migration is exempt only in that migration (checked in both Python and Go).
+Functions and triggers work the same way. One that no earlier migration created is new to N-1, so `CREATE OR REPLACE` or
+`DROP ... IF EXISTS` of it is not a finding, even when the drop comes before its `CREATE` in the same file. Once a
+migration has created it, a later migration that replaces or drops it is checked. A trigger is identified by its name and
+table. A `DROP` this checker cannot read counts as a drop of an existing object. `create_trigger` does not change: a
+trigger on a table N-1 already has is a finding whether or not the trigger is new.
 
 Not covered: an `INSERT ... ON CONFLICT DO UPDATE` (it is an insert to the rules), a `DO` block the parser cannot
-read (its DDL is checked as far as it can be split), and whether a new constraint's data actually conflicts.
+read (its DDL is checked as far as it can be split), whether a new constraint's data actually conflicts, and a function
+or trigger created outside the migrations (no server code creates one today).
 
 ## 2. The N-1 job
 
@@ -50,14 +56,17 @@ read (its DDL is checked as far as it can be split), and whether a new constrain
 
 1. Picks the previous stable release (`N1_PREVIOUS_TAG`, else the newest `vX.Y.Z` tag not at HEAD). Tags must be fetched.
 2. Starts a disposable Postgres (or uses `PERSONA_N1_DATABASE_URL`).
-3. This checkout migrates a fresh database (`TestN1CompatMigrate`).
-4. The previous release's tree, in a temporary worktree, gets `server/internal/db/n1_compat_test.go` and runs
+3. Replays the frozen wire corpora on this checkout. For `v0.16.0`, it also records the typed messages and node
+   handshake in the tag's worktree and compares them with the frozen entries. Live app captures are separate:
+   the type recorder cannot reproduce a Web client or a running Hub.
+4. This checkout migrates a fresh database (`TestN1CompatMigrate`).
+5. The previous release's tree, in a temporary worktree, gets `server/internal/db/n1_compat_test.go` and runs
    `TestN1CompatProbe`: `db.Open` on the migrated database must succeed (the older build keeps running on newer
    migrations) and `SettingsPrefix` must read.
 
 Not covered: the previous release's full `server/internal/db` test suite against this schema (its test runner creates its own
-database), the manager start smoke test, the hub, and any write path beyond reading settings. Those need a runner that can
-target an existing database and are the next step.
+database), the running Hub and Managers, or business writes. Use the opt-in `client-compat` scenario in
+`docs/operations/testing.md`, "Controlled upgrade cutover drill", for the live upgrade and rollback checks.
 
 ## 3. Settings shapes
 

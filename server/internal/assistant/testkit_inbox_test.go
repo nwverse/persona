@@ -657,7 +657,7 @@ type inboxMemStore struct {
 	done map[string]*time.Time
 	ids  map[string]int
 	fail error // InboxItems fails
-	down error // PutInboxItem fails (writeFails)
+	down error // PutInboxItem fails (inboxWriteFails)
 	feed []db.FeedRow
 }
 
@@ -841,8 +841,8 @@ func (s *inboxMemStore) DoneInboxDays(_ context.Context, zone string, connectors
 	return b.doneDays(loc, connectors), nil
 }
 
-// writeFails makes every row write fail (on) or succeed again.
-func (s *inboxMemStore) writeFails(on bool) {
+// inboxWriteFails makes every row write fail (on) or succeed again.
+func inboxWriteFails(s *inboxMemStore, on bool) {
 	s.imu.Lock()
 	defer s.imu.Unlock()
 	s.down = nil
@@ -855,6 +855,41 @@ func (s *inboxMemStore) saved(id string) bool {
 	s.imu.Lock()
 	defer s.imu.Unlock()
 	return s.ids[id] > 0
+}
+
+// inboxOver is inboxMemStore with some methods replaced, as fleetOver is fleetMem: a func field set runs instead of
+// the method of its name, a nil one runs inboxMemStore's own.
+type inboxOver struct {
+	*inboxMemStore
+	putInboxItem      func(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error
+	inboxItems        func(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error
+	deleteInboxSource func(ctx context.Context, source string, ids []string) ([]string, error)
+	putSetting        func(ctx context.Context, key string, v any) error
+}
+
+func (o *inboxOver) PutInboxItem(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error {
+	if o.putInboxItem != nil {
+		return o.putInboxItem(ctx, id, data, updatedAt, doneAt)
+	}
+	return o.inboxMemStore.PutInboxItem(ctx, id, data, updatedAt, doneAt)
+}
+func (o *inboxOver) InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error {
+	if o.inboxItems != nil {
+		return o.inboxItems(ctx, doneSince, each)
+	}
+	return o.inboxMemStore.InboxItems(ctx, doneSince, each)
+}
+func (o *inboxOver) DeleteInboxSource(ctx context.Context, source string, ids []string) ([]string, error) {
+	if o.deleteInboxSource != nil {
+		return o.deleteInboxSource(ctx, source, ids)
+	}
+	return o.inboxMemStore.DeleteInboxSource(ctx, source, ids)
+}
+func (o *inboxOver) PutSetting(ctx context.Context, key string, v any) error {
+	if o.putSetting != nil {
+		return o.putSetting(ctx, key, v)
+	}
+	return o.inboxMemStore.PutSetting(ctx, key, v)
 }
 
 // inboxHub is an assistant whose inbox runs on a fakeInbox, under the names the hub's inbox tests used: h.inbox is
@@ -2321,11 +2356,7 @@ func runToolOn(s *Service, machine, self, name string, args any) (string, error)
 }
 
 // setQuietForTest makes quietModeOn answer on without the store; nil goes back to reading it.
-func (s *Service) setQuietForTest(on *bool) {
-	s.pushQuiet.mu.Lock()
-	s.pushQuiet.force = on
-	s.pushQuiet.mu.Unlock()
-}
+func (s *Service) setQuietForTest(on *bool) { s.pushQuiet.ForceForTest(on) }
 
 func pushQuietFor(t *testing.T, s *Service, on bool) {
 	t.Helper()
@@ -2643,12 +2674,23 @@ func (m *callStore) only(t *testing.T) db.UrgentCall {
 	return db.UrgentCall{}
 }
 
-// ringHub is the fake hub with call.ring: phones is how many take each ring.
+// ringHub is the fake hub with call.ring (phones take each ring) that keeps the live_calls messages it is handed.
 type ringHub struct {
-	*fakeHub
+	Hub
 	rmu    sync.Mutex
 	phones int
 	rings  []assistantwire.CallRing
+	live   []assistantwire.LiveCallsChanged
+}
+
+func (h *ringHub) Broadcast(ctx context.Context, b Broadcast) {
+	var m assistantwire.LiveCallsChanged
+	if json.Unmarshal(b.Message, &m) == nil && m.Type == assistantwire.LiveCallsMessageTypeLiveCalls {
+		h.rmu.Lock()
+		h.live = append(h.live, m)
+		h.rmu.Unlock()
+	}
+	h.Hub.Broadcast(ctx, b)
 }
 
 func (h *ringHub) CallRing(_ context.Context, c assistantwire.CallRing) (assistantwire.CallRingResult, error) {
@@ -2679,7 +2721,7 @@ func newCallTest(t *testing.T, on bool, edit func(*urgentcall.CallSettings)) *ca
 	ft := newFleetTest(t)
 	st := &callStore{fleetMem: ft.st, calls: map[string]db.UrgentCall{}}
 	ft.s.setStore(func() Store { return st })
-	h := &ringHub{fakeHub: ft.f, phones: 1}
+	h := &ringHub{Hub: ft.f, phones: 1}
 	setHub(ft.s, h)
 	set := urgentcall.DefaultCallSettings()
 	set.Enabled = on

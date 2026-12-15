@@ -9,6 +9,30 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+// ModelSwitchModelID is an ID.
+type ModelSwitchModelID string
+
+// String returns the ID as it is on the wire.
+func (v ModelSwitchModelID) String() string { return string(v) }
+
+// ModelSwitchTargetID is an ID.
+type ModelSwitchTargetID string
+
+// String returns the ID as it is on the wire.
+func (v ModelSwitchTargetID) String() string { return string(v) }
+
+// ModelRoutineID is an ID.
+type ModelRoutineID string
+
+// String returns the ID as it is on the wire.
+func (v ModelRoutineID) String() string { return string(v) }
+
+// ModelSwitchProfileID is an ID.
+type ModelSwitchProfileID string
+
+// String returns the ID as it is on the wire.
+func (v ModelSwitchProfileID) String() string { return string(v) }
+
 // ModelSwitchSourceGroup: where a source runs: a launcher on one of your computers, a managed channel, or a direct
 // API or extension connection.
 // A value this side does not know keeps its raw string and is not Valid.
@@ -56,8 +80,8 @@ func (v ModelSwitchSourceHealth) Valid() bool {
 }
 
 type ModelSwitchSourceModel struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	ID   ModelSwitchModelID `json:"id"`
+	Name string             `json:"name,omitempty"`
 	// The thinking levels the model takes, weakest first. Empty when the model takes none or they are not known.
 	Efforts       []string `json:"efforts,omitempty"`
 	DefaultEffort string   `json:"default_effort,omitempty"`
@@ -85,6 +109,19 @@ type ModelSwitchSource struct {
 type ModelSwitchSources struct {
 	// Every source the switch can name, grouped and in display order.
 	Sources []ModelSwitchSource `json:"sources"`
+	// True when POST /api/v1/model-config/switch-all accepts 2–3 sources to form a cross-family, remaining-quota-paced
+	// balanced pool.
+	Balanced bool `json:"balanced,omitempty"`
+}
+
+// ModelSwitchSourceTarget: one source chosen for a balanced Switch all models request.
+type ModelSwitchSourceTarget struct {
+	Provider string `json:"provider"`
+	// Empty keeps the provider's own default model.
+	Model string `json:"model,omitempty"`
+	// Empty keeps each target's own thinking level where the new model takes it, else gives it its rung of the level
+	// ladder.
+	Effort string `json:"effort,omitempty"`
 }
 
 // ModelSwitchTiersMode: what the switch does to Agent presets with several paced candidates. keep_balanced, the
@@ -116,11 +153,18 @@ type ModelSwitchAllRequest struct {
 	// Empty keeps each target's own thinking level where the new model takes it, else gives it its rung of the level
 	// ladder.
 	Effort string `json:"effort,omitempty"`
+	// 2–3 distinct sources (at least two launcher or managed sources) to form a cross-family, remaining-quota-paced
+	// balanced pool on Agent presets. Omit for a single-source switch; when set, provider names the first source.
+	Sources []ModelSwitchSourceTarget `json:"sources,omitempty"`
 	// Also switch the explicit per-use overrides under the three defaults. Uses that inherit follow without a write.
 	IncludeOverrides bool `json:"include_overrides,omitempty"`
 	// Also switch the active model profile's Agent presets.
-	IncludeTiers bool                 `json:"include_tiers,omitempty"`
-	TiersMode    ModelSwitchTiersMode `json:"tiers_mode,omitempty"`
+	IncludeTiers bool `json:"include_tiers,omitempty"`
+	// Switch only Agent presets. Leave defaults, overrides and conversation picks unchanged.
+	TiersOnly bool `json:"tiers_only,omitempty"`
+	// Limit balanced pools to these preset names. An empty list selects all presets.
+	BalancedTiers []string             `json:"balanced_tiers,omitempty"`
+	TiersMode     ModelSwitchTiersMode `json:"tiers_mode,omitempty"`
 	// Make every current conversation with a model of its own follow the defaults from its next turn. Off by default;
 	// the undo receipt does not give them their old model back.
 	FollowDefaults bool `json:"follow_defaults,omitempty"`
@@ -168,10 +212,14 @@ func (v ModelSwitchTargetKind) Valid() bool {
 type ModelSwitchChange struct {
 	Kind ModelSwitchTargetKind `json:"kind"`
 	// The purpose id, or the preset's name.
-	ID     string             `json:"id"`
-	Name   string             `json:"name"`
-	Before ModelSwitchBinding `json:"before"`
-	After  ModelSwitchBinding `json:"after"`
+	ID     ModelSwitchTargetID `json:"id"`
+	Name   string              `json:"name"`
+	Before ModelSwitchBinding  `json:"before"`
+	After  ModelSwitchBinding  `json:"after"`
+	// The candidates of a balanced preset pool, in order, when this change writes one.
+	AfterCandidates []ModelSwitchBinding `json:"after_candidates,omitempty"`
+	// True when this change writes a cross-family, remaining-quota-paced balanced pool.
+	Balanced bool `json:"balanced,omitempty"`
 }
 
 // ModelSwitchSkipCode is a closed set of values.
@@ -179,25 +227,26 @@ type ModelSwitchChange struct {
 type ModelSwitchSkipCode string
 
 const (
-	ModelSwitchSkipCodeAlreadyMatches   ModelSwitchSkipCode = "already_matches"
-	ModelSwitchSkipCodeIncompatible     ModelSwitchSkipCode = "incompatible"
-	ModelSwitchSkipCodeReadOnly         ModelSwitchSkipCode = "read_only"
-	ModelSwitchSkipCodeTriageInUse      ModelSwitchSkipCode = "triage_in_use"
-	ModelSwitchSkipCodeLauncherRequired ModelSwitchSkipCode = "launcher_required"
-	ModelSwitchSkipCodeInvalidModel     ModelSwitchSkipCode = "invalid_model"
-	ModelSwitchSkipCodeNoActiveProfile  ModelSwitchSkipCode = "no_active_profile"
-	ModelSwitchSkipCodeBalancedKept     ModelSwitchSkipCode = "balanced_kept"
-	ModelSwitchSkipCodeKeepsItsAgent    ModelSwitchSkipCode = "keeps_its_agent"
-	ModelSwitchSkipCodePinnedDirection  ModelSwitchSkipCode = "pinned_direction"
+	ModelSwitchSkipCodeAlreadyMatches     ModelSwitchSkipCode = "already_matches"
+	ModelSwitchSkipCodeIncompatible       ModelSwitchSkipCode = "incompatible"
+	ModelSwitchSkipCodeReadOnly           ModelSwitchSkipCode = "read_only"
+	ModelSwitchSkipCodeTriageInUse        ModelSwitchSkipCode = "triage_in_use"
+	ModelSwitchSkipCodeLauncherRequired   ModelSwitchSkipCode = "launcher_required"
+	ModelSwitchSkipCodeInvalidModel       ModelSwitchSkipCode = "invalid_model"
+	ModelSwitchSkipCodeNoActiveProfile    ModelSwitchSkipCode = "no_active_profile"
+	ModelSwitchSkipCodeBalancedKept       ModelSwitchSkipCode = "balanced_kept"
+	ModelSwitchSkipCodeKeepsItsAgent      ModelSwitchSkipCode = "keeps_its_agent"
+	ModelSwitchSkipCodePinnedDirection    ModelSwitchSkipCode = "pinned_direction"
+	ModelSwitchSkipCodePinnedConversation ModelSwitchSkipCode = "pinned_conversation"
 )
 
 // ModelSwitchSkipCodes are the values of ModelSwitchSkipCode, in order.
-var ModelSwitchSkipCodes = []ModelSwitchSkipCode{ModelSwitchSkipCodeAlreadyMatches, ModelSwitchSkipCodeIncompatible, ModelSwitchSkipCodeReadOnly, ModelSwitchSkipCodeTriageInUse, ModelSwitchSkipCodeLauncherRequired, ModelSwitchSkipCodeInvalidModel, ModelSwitchSkipCodeNoActiveProfile, ModelSwitchSkipCodeBalancedKept, ModelSwitchSkipCodeKeepsItsAgent, ModelSwitchSkipCodePinnedDirection}
+var ModelSwitchSkipCodes = []ModelSwitchSkipCode{ModelSwitchSkipCodeAlreadyMatches, ModelSwitchSkipCodeIncompatible, ModelSwitchSkipCodeReadOnly, ModelSwitchSkipCodeTriageInUse, ModelSwitchSkipCodeLauncherRequired, ModelSwitchSkipCodeInvalidModel, ModelSwitchSkipCodeNoActiveProfile, ModelSwitchSkipCodeBalancedKept, ModelSwitchSkipCodeKeepsItsAgent, ModelSwitchSkipCodePinnedDirection, ModelSwitchSkipCodePinnedConversation}
 
 // Valid reports whether v is one of ModelSwitchSkipCodes.
 func (v ModelSwitchSkipCode) Valid() bool {
 	switch v {
-	case ModelSwitchSkipCodeAlreadyMatches, ModelSwitchSkipCodeIncompatible, ModelSwitchSkipCodeReadOnly, ModelSwitchSkipCodeTriageInUse, ModelSwitchSkipCodeLauncherRequired, ModelSwitchSkipCodeInvalidModel, ModelSwitchSkipCodeNoActiveProfile, ModelSwitchSkipCodeBalancedKept, ModelSwitchSkipCodeKeepsItsAgent, ModelSwitchSkipCodePinnedDirection:
+	case ModelSwitchSkipCodeAlreadyMatches, ModelSwitchSkipCodeIncompatible, ModelSwitchSkipCodeReadOnly, ModelSwitchSkipCodeTriageInUse, ModelSwitchSkipCodeLauncherRequired, ModelSwitchSkipCodeInvalidModel, ModelSwitchSkipCodeNoActiveProfile, ModelSwitchSkipCodeBalancedKept, ModelSwitchSkipCodeKeepsItsAgent, ModelSwitchSkipCodePinnedDirection, ModelSwitchSkipCodePinnedConversation:
 		return true
 	}
 	return false
@@ -205,7 +254,7 @@ func (v ModelSwitchSkipCode) Valid() bool {
 
 type ModelSwitchSkipped struct {
 	Kind ModelSwitchTargetKind `json:"kind"`
-	ID   string                `json:"id"`
+	ID   ModelSwitchTargetID   `json:"id"`
 	Name string                `json:"name"`
 	Code ModelSwitchSkipCode   `json:"code"`
 	// Localized in the request language.
@@ -235,12 +284,39 @@ func (v ModelConversationRole) Valid() bool {
 	return false
 }
 
+// ModelPickSource: how a conversation came to run on a model of its own instead of the defaults.
+// A value this side does not know keeps its raw string and is not Valid.
+type ModelPickSource string
+
+const (
+	ModelPickSourceApp      ModelPickSource = "app"
+	ModelPickSourceStart    ModelPickSource = "start"
+	ModelPickSourceTier     ModelPickSource = "tier"
+	ModelPickSourceSwitch   ModelPickSource = "switch"
+	ModelPickSourceChat     ModelPickSource = "chat"
+	ModelPickSourceLastGood ModelPickSource = "last_good"
+)
+
+// ModelPickSources are the values of ModelPickSource, in order.
+var ModelPickSources = []ModelPickSource{ModelPickSourceApp, ModelPickSourceStart, ModelPickSourceTier, ModelPickSourceSwitch, ModelPickSourceChat, ModelPickSourceLastGood}
+
+// Valid reports whether v is one of ModelPickSources.
+func (v ModelPickSource) Valid() bool {
+	switch v {
+	case ModelPickSourceApp, ModelPickSourceStart, ModelPickSourceTier, ModelPickSourceSwitch, ModelPickSourceChat, ModelPickSourceLastGood:
+		return true
+	}
+	return false
+}
+
 type ModelConversationPick struct {
 	SessionID wireids.SessionID     `json:"session_id"`
 	MachineID wireids.MachineID     `json:"machine_id"`
 	Title     string                `json:"title"`
 	Current   ModelSwitchBinding    `json:"current"`
 	Role      ModelConversationRole `json:"role"`
+	// How the conversation's own model was set. Omitted for picks saved before sources were recorded.
+	Source ModelPickSource `json:"source,omitempty"`
 	// When the conversation's own model was set, when it is known.
 	PickedAt time.Time `json:"picked_at,omitzero"`
 	// Following the defaults runs its next turn on another launcher of the same kind of agent.
@@ -248,10 +324,13 @@ type ModelConversationPick struct {
 	// The defaults run another kind of agent. Such a conversation keeps its own agent unless a cross-engine handoff is
 	// turned on.
 	OtherEngine bool `json:"other_engine,omitempty"`
+	// Its own model is pinned: following the defaults skips it (pinned_conversation, or pinned_direction for a direction
+	// lead).
+	Pinned bool `json:"pinned,omitempty"`
 }
 
 type ModelRoutinePick struct {
-	TaskID  string             `json:"task_id"`
+	TaskID  ModelRoutineID     `json:"task_id"`
 	Title   string             `json:"title"`
 	Current ModelSwitchBinding `json:"current"`
 }
@@ -266,12 +345,18 @@ type ModelSwitchAllResult struct {
 	// True when this call wrote something.
 	Applied bool `json:"applied"`
 	// The overrides_revision after the switch (projected in a dry run).
-	Revision          string               `json:"revision"`
-	Target            ModelSwitchBinding   `json:"target"`
-	ActiveProfileID   string               `json:"active_profile_id,omitempty"`
+	Revision string             `json:"revision"`
+	Target   ModelSwitchBinding `json:"target"`
+	// The resolved sources of a balanced switch, in order. Absent for a single-source switch.
+	Sources           []ModelSwitchBinding `json:"sources,omitempty"`
+	ActiveProfileID   ModelSwitchProfileID `json:"active_profile_id,omitempty"`
 	ActiveProfileName string               `json:"active_profile_name,omitempty"`
-	Changes           []ModelSwitchChange  `json:"changes"`
-	Skipped           []ModelSwitchSkipped `json:"skipped"`
+	// True when no model profile is active and a balanced switch creates and activates one.
+	WillCreateProfile bool `json:"will_create_profile,omitempty"`
+	// True when applying a balanced switch created and activated the profile named by active_profile_id.
+	CreatedProfile bool                 `json:"created_profile,omitempty"`
+	Changes        []ModelSwitchChange  `json:"changes"`
+	Skipped        []ModelSwitchSkipped `json:"skipped"`
 	// With follow_defaults: the conversations that follow (will follow, in a dry run) the defaults. Conversations that
 	// keep their agent are listed in skipped.
 	Conversations []ModelConversationPick  `json:"conversations"`
@@ -292,6 +377,18 @@ type ModelDirectionPin struct {
 
 type ModelDirectionPins struct {
 	Pins []ModelDirectionPin `json:"pins"`
+	// Every direction lead, pinned or not, so a client can offer to pin one. Absent from an older server.
+	Leads []ModelDirectionLead `json:"leads,omitempty"`
+}
+
+// ModelDirectionLead: A direction lead the pins can name.
+type ModelDirectionLead struct {
+	// The direction lead's conversation.
+	DirectionID wireids.SessionID `json:"direction_id"`
+	// The conversation's title, else its short id.
+	Title string `json:"title"`
+	// It has a pin (listed in pins).
+	Pinned bool `json:"pinned,omitempty"`
 }
 
 // ModelDirectionPinRequest: the body of PUT /api/v1/model-config/direction-pins/{direction}.
@@ -306,6 +403,7 @@ var modelSwitchAllDefs = map[string]func() any{
 	"ModelSwitchSourceModel":   func() any { return new(ModelSwitchSourceModel) },
 	"ModelSwitchSource":        func() any { return new(ModelSwitchSource) },
 	"ModelSwitchSources":       func() any { return new(ModelSwitchSources) },
+	"ModelSwitchSourceTarget":  func() any { return new(ModelSwitchSourceTarget) },
 	"ModelSwitchAllRequest":    func() any { return new(ModelSwitchAllRequest) },
 	"ModelSwitchBinding":       func() any { return new(ModelSwitchBinding) },
 	"ModelSwitchChange":        func() any { return new(ModelSwitchChange) },
@@ -316,5 +414,6 @@ var modelSwitchAllDefs = map[string]func() any{
 	"ModelSwitchAllResult":     func() any { return new(ModelSwitchAllResult) },
 	"ModelDirectionPin":        func() any { return new(ModelDirectionPin) },
 	"ModelDirectionPins":       func() any { return new(ModelDirectionPins) },
+	"ModelDirectionLead":       func() any { return new(ModelDirectionLead) },
 	"ModelDirectionPinRequest": func() any { return new(ModelDirectionPinRequest) },
 }

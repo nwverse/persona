@@ -1,5 +1,20 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Supervisor privacy must cover every projection of the same work (#31969). Redacting only
+  `space_supervisors` leaves private tasks, sessions or nested Agents visible through legacy direction,
+  conversation and secretary groups. Filter those groups before deriving the legacy response and recompute
+  counts and running state. Supervisor membership comes from `assistant_supervisors`; kind-level
+  `supervision: none` controls background patrols and must not become an appointment gate.
+
+- Check both `hooks/list` views before moving a Codex hook (#31306). On 0.177.4 and 0.178.0-alpha.5 a thread-only
+  declaration also reports `sessionFlags` **after** start, but the directory lookup before start cannot see it to
+  attest its hash. Keep the declaration at startup and add `hooks.state` to the thread config without replacing it.
+  For the frozen field check, use `codex features list` too: 0.177.4's `app-server` alone accepts unknown overrides.
+
+- Keep pending worker reports across reconnects without changing the worker’s permissions (#30130). A missing reply
+  can follow a successful write. Reuse the same report identity for the entry and the retry, and describe a queued
+  report as pending until it has confirmation.
+
 - Owner presence is a recovery trigger for a missing card. Check both the task's decision ledger and the fleet's
   pending deliveries. A worker's wait or completion judgment must recheck the decision under the ledger write lock.
   Recheck queued stuck reminders against current owner verification before letting them wake a supervisor.
@@ -251,6 +266,16 @@
   When task-review changes combine, regenerate assistant and restricted leader goldens in all three languages
   on the combined tree, retaining both schemas and shared follow-up templates; passing either PR alone does not
   establish their combined fixed-prefix or outbound budget (#22595).
+
+- When adding a second compact Assistant scene (#30172), forward the MCP peer's scene capability through the node and
+  preserve Main as the fallback for older replies. Use the same selector for discovery, usage and inspection. The
+  direction-wide usage projection uses reference limits because several direction chats can negotiate different budgets.
+
+- Text outside a `{{if .Sota}}…{{else}}…{{end}}` split lands on the compact surface too (#31524). #30368 rewrote
+  `agents_list`'s `state` description as one shared string: Main's compact startup grew 215 B, past
+  `toolfold.MainSOTABudget`, and `list_followups` dropped off it. The hub goldens, `mcp_legacy.json` and the size ratchet
+  hold only the full render, so they cannot see this. When changing a core tool's schema text, keep a short compact branch
+  and run `foldadapt` `TestSOTASurfaceBudgetAndSchemas` and `mcpserver` `TestSOTAThroughAntigravityProxy` too.
 
 - Include the node build in the assistant prepare cache (#24286). An independent node upgrade can change embedded
   skills while the hub's rendered instructions stay byte-for-byte the same. Reuse the refresh sweep's inventory
@@ -782,8 +807,10 @@ would otherwise refresh the list at a time nobody can predict. `inbox_suggest`, 
 conversations must call every round, is deferred too (it had few calls on the measured install), so each such
 conversation spends one ToolSearch call before its first suggestion. It cannot stay up front for those conversations only: a process lists its
 tools when it starts (a spare before it has a conversation), before the manager notes where the conversation came from
-(`originSet`, which `assistant/start.go` calls once the node has answered). Add it to `coreTools` if the AI twin's
-conversations show failed or extra calls.
+(`originSet`, which `assistant/start.go` calls once the node has answered). If the AI twin's conversations show
+failed or extra calls, add it to their scene's core (`sceneCores` in `server/internal/toolfold/core.go`, held to
+the pinned scene byte budgets in `toolfold/scene.go`); `toolfold.LegacyCoreTools` only decides with
+`assistant.tool_folding` off.
 
 Tool watches wake on changes to the effective discovery preferences (#24881). At the MCP boundary, sort each
 advertised catalog by name before sending it and keep active sessions quiet when only descriptions change in the
@@ -828,6 +855,13 @@ and the stuck rule must not count a piece that never started, or every planned p
 For `agent_read` and `conversation_read` (#24564), a host can cut tool text at about 10 KB. Set the byte budget on
 the complete rendered result, including the header and omission notice, and keep the newest text. Clipping each
 reply from the front can discard its final conclusion or PR link before the result budget is applied.
+
+Two budgets in a row cut the middle out of a read (#31561). An Antigravity session asked `conversation_read` for
+35,000 bytes of a long chat; the hub returned the newest 35,000 bytes behind its notice, then the Antigravity MCP
+proxy cut that to its 9,600-byte result cap, keeping head and tail around a marker in the middle. The caller saw
+the notice, the start and the end, and took it for the whole. A layer that caps results lowers the budget it
+forwards instead of cutting again, and a cut read says on its first line what it left out and the `offset` that
+reads it.
 
 Claude Code refuses an MCP tool's output past 25,000 tokens (`MAX_MCP_OUTPUT_TOKENS`, which Persona does not set) and
 saves it to a file instead, so a result over it costs the call and the reads that recover it: on one install, 54 `kb_get`
@@ -957,6 +991,26 @@ tied a transcript line to its id, so the owner sent it again; a send in doubt no
 after it (`inDoubt` in `web/src/lib/outbox.ts`; `isEcho` in `web/src/lib/echo.ts` allows 5 s for the clocks, not
 `CLOCK_SLACK_MS`); one whose copy arrived before the answer did was already settled while it went (`flight.echoed()`
 in ChatView). A refusal never settles by words.
+
+## A refusal that says "not delivered" must not leave the message queued (#32474)
+
+An Antigravity conversation whose request stays open for background work refused a message that could not join it
+with `delivered: "none"`, yet kept it at the head of its own queue. The hub kept the same message, and only because
+it sent it again at once (the row no longer said working) did the runtime's same-`client_msg_id` answer `queued` stop
+a second copy. Once the refusal named background tasks, the hub waited for them to end, the runtime sent its copy
+first, and the hub's resend went in again. A refused Persona message now leaves the runtime's queue: the hub is its
+only owner, as for Claude. The node words the refusal with the row's background tasks
+(`runtimeBackgroundRefusal`, `subagentlife.Blocking`), and Stop background tasks and send ends the held request
+through `session.queue.send_now` with `stop_background` (agy stops its background commands with it); the runtime's
+queue stays. A message already answered `queued` stays queued, and Send now asks before stopping anything.
+
+## A failed input can leave an idle recipient waiting (#30212)
+
+A prepared segment needs the public conversation's role and launch settings before its first input.
+Compare the effective launch environment when deciding whether to reuse it. A writer refusal can
+end delivery before a turn starts, so no turn-end event will wake queued relays. Release only the
+matching unstarted owner turn and recheck the normal delivery gates. The retained failure belongs
+to the owner's recovery history. Only waiting logical inputs count as current work.
 
 ## A node's error keeps only its words past the bus, and a call can fail after the node did it (2026-11-19, #10465)
 
@@ -1820,3 +1874,23 @@ quiet). Second, the merge script's `--head HEAD` form can report a false pass in
 inside a throwaway worktree where the short name resolves to the base; pass the full head SHA
 (`git rev-parse HEAD`), or run `CI_BASE_SHA=origin/main go test -run TestAssistantRootOnlyShrinks ./internal/archguard`
 in the working tree for the same merge-base verdict.
+
+## Browser sign-in: refs last one call, and an Agent's secrets do not reach ego's scripts (2026-12-12, #30246, #30247, #30256)
+
+A real sign-in attempt through ego lite ran into four walls in a row:
+
+- **Snapshot refs do not carry across `browser_run` calls.** ego-browser answers `Stale ref` for a ref taken in an earlier
+  call, even when the page has not changed. Take `page.snapshot()` in the same call that uses its refs, or target by CSS
+  or text (#30247).
+- **A secret fill is same-origin, not same-site.** A field in a frame of another origin was refused, even on the same site.
+  Apple's web sign-in serves its form from its own sign-in host inside an iframe on every Apple site, so it could not be
+  filled with `page.fill({secret})`. Since #30246 such a field is filled when the frame's own origin is on every item's
+  websites and the frame is in the page's renderer (the same site); a frame of another site is still refused, and the
+  fill resets the page's snapshot refs (`docs/extensions/secret-providers.md`, "Filling a page in the browser").
+- **`only an <input> field takes a secret` can mean focus went elsewhere.** The fill marks the element that has focus
+  after focusing the target. If focus lands on a label, a button or a shadow host, that element is refused. Target the
+  `<input>` itself (#30247).
+- **`secret_env` does not reach `ego-browser nodejs`.** ego runs the script in a Node.js runtime it manages, which does not
+  inherit the caller's environment. The value has to go in on the script's stdin (`docs/extensions/secret-providers.md`,
+  "The hand-off to one Agent run"). `secret_env` also refuses values under 16 bytes, so an account name goes in the prompt
+  (#30248, #30256).

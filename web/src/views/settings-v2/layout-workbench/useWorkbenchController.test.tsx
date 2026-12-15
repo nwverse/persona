@@ -76,15 +76,61 @@ afterEach(() => {
 });
 
 describe("layout workbench controller", () => {
+  it("clears only the legacy masks of saved public edits, including a Studio limit change", async () => {
+    const state = snapshot();
+    const conversations = "core/navigation.sidebar-conversations";
+    const machine = "core/navigation.conversation-row-machine";
+    const usage = "core/navigation.sidebar-usage";
+    const topics = "core/conversation.topics-bar";
+    const entries = [[conversations, machine], ["core/navigation.sidebar-footer", usage], ["core/conversation.chrome", topics]];
+    for (const [area, id] of entries) {
+      const bucket: UIPlacementBucket = {
+        region_id: uIPlacementRegionID(area), scope: regular,
+        entries: [{ id: uIPlacementID(id), binding: { hosts: ["web"] }, visibility: "hidden" }],
+      };
+      state.layout.baseline.push(bucket);
+      state.recommendation.baseline.push(bucket);
+    }
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(state);
+    const patch = vi.spyOn(client, "patchPublicUIPlacements").mockResolvedValue({ status: "saved", revision: uIPlacementRevision("next") });
+    localStorage.setItem("persona.sidebar-row-display", '{"machineBadge":false,"timestamp":false}');
+    localStorage.setItem("persona.sidebar-usage", "0");
+    localStorage.setItem("persona.conversation-topics-bar", "0");
+    localStorage.setItem("persona.sidebar-recent", "15");
+    act(() => root.render(<Harness />));
+    const show = (area: string, id: string) => {
+      const resolved = controller.layout.regionsById.get(area)!;
+      controller.edits.handleVisibilityChange(resolved.region, resolved.items.find((entry) => entry.item.id === id)!, "pinned");
+    };
+    patch.mockResolvedValueOnce({ status: "conflict", reason: "revision_conflict" });
+    await act(async () => show(conversations, machine));
+    expect(localStorage.getItem("persona.sidebar-row-display")).toContain("machineBadge");
+    for (const [area, id] of entries) await act(async () => show(area, id));
+    expect(localStorage.getItem("persona.sidebar-row-display")).toBe('{"timestamp":false}');
+    expect(localStorage.getItem("persona.sidebar-usage")).toBeNull();
+    expect(localStorage.getItem("persona.conversation-topics-bar")).toBeNull();
+    expect(localStorage.getItem("persona.sidebar-recent")).toBe("15");
+    await act(async () => controller.edits.handleLimitChange(controller.layout.regionsById.get(conversations)!.region, 8));
+    expect(localStorage.getItem("persona.sidebar-recent")).toBeNull();
+    localStorage.clear();
+  });
+
   it("shares selection across the canvas and inspector and dismisses the topmost control first", () => {
     const anchor = document.createElement("button");
+    // Focusing a phone-only region switches previewViewport to compact WITHOUT silently mutating editingScope (#28869 Phase 12-4).
     act(() => controller.navigation.focusRegion("core/navigation.mobile-tab-bar"));
-    expect(controller.navigation.effectiveScope).toBe("web:compact");
+    expect(controller.navigation.previewViewport).toBe("compact");
+    expect(controller.navigation.effectiveScope).toBe("web:regular");
+    expect(controller.navigation.scopeMismatch).toEqual({ reason: "region", suggestedScope: "web:compact" });
     expect(controller.layout.activeRegion.id).toBe("core/navigation.mobile-tab-bar");
+    act(() => controller.navigation.switchEditingToScope(uIPlacementScope("web:compact")));
+    expect(controller.navigation.effectiveScope).toBe("web:compact");
+    expect(controller.navigation.scopeMismatch).toBeNull();
     act(() => controller.navigation.selectScope("global"));
     act(() => controller.navigation.focusRegion("core/navigation.sidebar-pages"));
     expect(controller.navigation.formFactor).toBe("regular");
     expect(controller.navigation.effectiveScope).toBe("global");
+    expect(controller.navigation.scopeMismatch).toBeNull();
     act(() => controller.navigation.handleSelectItem(region, tasks, anchor));
     expect(controller.navigation.floatBar?.itemId).toBe(tasks);
     act(() => controller.navigation.handleSelectZone(region, anchor));
@@ -113,7 +159,7 @@ describe("layout workbench controller", () => {
     expect(controller.status.canWritePlacements).toBe(false);
     expect(patch).toHaveBeenCalledTimes(1);
     expect(patch.mock.calls[0][0]).toMatchObject({
-      formFactor: "regular", scope: undefined,
+      formFactor: "regular", scope: "web:regular",
       operations: [
         { op: "adopt_recommendation", revision: "first", recommendation_digest: "catalog" },
         { op: "set_visibility", target: { region_id: region, id: share }, visibility: "hidden" },

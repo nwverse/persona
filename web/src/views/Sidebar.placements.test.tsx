@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PublicPlacements } from "../lib/ui-placements-client";
 import {
+  uIPlacementEntryVariantID,
   uIPlacementID,
   uIPlacementManagerID,
   uIPlacementRegionID,
@@ -15,6 +16,8 @@ import {
 
 const placementsState = vi.hoisted(() => ({
   value: undefined as PublicPlacements | undefined,
+  patch: vi.fn(),
+  readOnly: false,
   narrow: false,
   assistant: undefined as Record<string, unknown> | undefined,
   features: [] as string[],
@@ -38,6 +41,9 @@ vi.hoisted(() => {
 vi.mock("../lib/ui-placements-client", async (original) => ({
   ...(await original<typeof import("../lib/ui-placements-client")>()),
   usePublicUIPlacements: () => placementsState.value,
+  usePublicUIPlacementsReadOnly: () => placementsState.value && !placementsState.readOnly ? undefined : "not_ready",
+  publicPlacementsReadOnly: () => placementsState.value && !placementsState.readOnly ? undefined : "not_ready",
+  patchPublicUIPlacements: placementsState.patch,
   publicPlacementsSnapshot: () => placementsState.value,
 }));
 
@@ -71,18 +77,26 @@ vi.mock("../lib/store", async (original) => {
 });
 
 import { initI18n, t } from "../i18n";
+import { AGENT_ARCHIVES_FEATURE } from "../lib/agent-archives";
+import { clearGroupPreview, groupPreview, previewGroupWrite } from "../lib/conversation-groups";
 import { applyLeadersEvent, resetDirectionNames } from "../lib/direction-names";
+import type { AssistantInfo } from "../lib/types";
 import { resetDirectionTree } from "../lib/direction-tree";
 import { DEFAULT_ROW_DISPLAY, resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display";
 import { setRecentCount } from "../lib/sidebar-recent";
 import { HOME_FEATURE, setShellEntry } from "../lib/shell-entry";
+import * as store from "../lib/store";
 import { AssistantSwitcherMenu } from "./AssistantSwitcherMenu";
 import { Sidebar, SidebarRail } from "./Sidebar";
+import { SidebarRowDisplayMenu } from "./SidebarDisplayMenus";
 import { SidebarDirectionsSection } from "./SidebarDirections";
 import { SidebarRowHoverHost } from "./SidebarRowHover";
 import { SessionRow, SidebarConversationsPlacementContext } from "./SidebarRows";
-import { personaChatOrder, personaTargetGroups } from "./sidebar-persona-order";
+import { personaChatOrder } from "./sidebar-persona-order";
+import { sidebarOrderNow } from "./chat/ForwardDialog";
 import { UsageBars } from "./UsageBars";
+import { ConversationTopicsBarRow, RecentChatsRow, SidebarUsageRow } from "./settings/LookSettings";
+import { CONVERSATION_CHROME_REGION, CONVERSATION_TOPICS_BAR } from "./chat/conversation-chrome-placements";
 import {
   NAV_CONVERSATION_CREATE,
   NAV_CONVERSATION_DIRECTION_DETAILS,
@@ -104,6 +118,8 @@ import {
   NAV_OPEN_SPLIT,
   NAV_SEARCH_CHATS,
   NAV_SIDEBAR_AGENTS_ADD,
+  NAV_SIDEBAR_AGENTS_ARCHIVES,
+  NAV_SIDEBAR_AGENTS_MARK_ALL_SEEN,
   NAV_SIDEBAR_AGENTS_COUNTS,
   NAV_SIDEBAR_AGENTS_DISPLAY,
   NAV_SIDEBAR_AGENTS_PINNED_CHIP,
@@ -117,7 +133,6 @@ import {
   SIDEBAR_CONVERSATIONS_REGION,
   SIDEBAR_FOOTER_REGION,
   SIDEBAR_HEADER_REGION,
-  effectiveSidebarRowDisplay,
   projectSidebarAgents,
   projectSidebarConversations,
   projectSidebarFooter,
@@ -280,10 +295,10 @@ describe("sidebar placement pure projections", () => {
     expect(cmp.showFullscreenInBar).toBe(false);
   });
 
-  it("enforces Limit 5 default, explicit limit overrides, unlimited 0, and legacy local count preservation", () => {
+  it("uses the Hub default, explicit overrides and unlimited 0 before legacy local counts", () => {
     expect(projectSidebarConversations(makeSnapshot(), "regular", 5).recentLimit).toBe(5);
-    // Existing user who had localStorage set to 10 keeps it until an explicit placement override is written.
-    expect(projectSidebarConversations(makeSnapshot(), "regular", 10).recentLimit).toBe(10);
+    expect(projectSidebarConversations(makeSnapshot(), "regular", 10).recentLimit).toBe(5);
+    expect(projectSidebarConversations(undefined, "regular", 10).recentLimit).toBe(10);
 
     const limit3 = makeSnapshot([
       {
@@ -293,6 +308,10 @@ describe("sidebar placement pure projections", () => {
       },
     ]);
     expect(projectSidebarConversations(limit3, "regular", 10).recentLimit).toBe(3);
+    expect(projectSidebarConversations(limit3, "regular", 10, true).recentLimit).toBe(10);
+    const noLimit = makeSnapshot();
+    noLimit.layout.baseline = [];
+    expect(projectSidebarConversations(noLimit, "regular", 25).recentLimit).toBe(5);
     expect(projectSidebarConversations(limit3, "compact", 5).recentLimit).toBe(5);
 
     const unlimited = makeSnapshot([
@@ -303,6 +322,24 @@ describe("sidebar placement pure projections", () => {
       },
     ]);
     expect(projectSidebarConversations(unlimited, "regular", 5).recentLimit).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it("keeps shipped Agents actions until adopted, with isolated choices at each width", () => {
+    const legacy = makeSnapshot([], { includePhase7: true });
+    const choices = {
+      ...legacy,
+      effective: [{
+        scope: uIPlacementScope("web:compact"),
+        region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+        entries: [webEntry(NAV_SIDEBAR_AGENTS_ARCHIVES, "hidden"), webEntry(NAV_SIDEBAR_AGENTS_MARK_ALL_SEEN, "hidden")],
+      }],
+    };
+    for (const snapshot of [undefined, legacy, choices]) {
+      expect(projectSidebarAgents(snapshot, "regular")).toMatchObject({ showArchives: true, showMarkAllSeen: true });
+      expect(projectSidebarAgents(snapshot, "compact")).toMatchObject({
+        showArchives: snapshot !== choices, showMarkAllSeen: snapshot !== choices, showDisplay: true,
+      });
+    }
   });
 
   it("falls back to pinned for unadopted Phase 7-0 entries and honors per-scope hidden overrides across all 12 controls", () => {
@@ -318,12 +355,16 @@ describe("sidebar placement pure projections", () => {
       showPinnedChip: true,
       showDisplay: true,
       showAdd: true,
+      showArchives: true,
+      showMarkAllSeen: true,
       showHistory: true,
       showTerminal: true,
     });
     expect(projectSidebarFooter(prePhase7, "regular")).toEqual({
       showSpaces: true,
       showUsage: true,
+      spacesVariant: "icon-label",
+      usageVariant: "summary",
     });
 
     // Adopted snapshot with web:regular overrides hiding all 12 Phase 7-0 controls while web:compact stays pinned.
@@ -373,12 +414,16 @@ describe("sidebar placement pure projections", () => {
       showPinnedChip: false,
       showDisplay: false,
       showAdd: false,
+      showArchives: true,
+      showMarkAllSeen: true,
       showHistory: false,
       showTerminal: false,
     });
     expect(projectSidebarFooter(hiddenRegular, "regular")).toEqual({
       showSpaces: false,
       showUsage: false,
+      spacesVariant: "icon-label",
+      usageVariant: "summary",
     });
 
     // Compact scope remains unaffected (pinned).
@@ -387,7 +432,79 @@ describe("sidebar placement pure projections", () => {
     expect(convCompact.showHoverCard).toBe(true);
     expect(convCompact.showViewAll).toBe(true);
     expect(projectSidebarAgents(hiddenRegular, "compact").showSection).toBe(true);
-    expect(projectSidebarFooter(hiddenRegular, "compact")).toEqual({ showSpaces: true, showUsage: true });
+    expect(projectSidebarFooter(hiddenRegular, "compact")).toEqual({
+      showSpaces: true,
+      showUsage: true,
+      spacesVariant: "icon-label",
+      usageVariant: "summary",
+    });
+  });
+
+  it("projects sidebar-header and sidebar-footer entry variants and safely falls back on unknown variants", () => {
+    const bundledHeader = projectSidebarHeader(undefined, "regular");
+    expect(bundledHeader.variants).toEqual({
+      [NAV_SEARCH_CHATS]: "icon",
+      [NAV_OPEN_SPLIT]: "icon",
+      [NAV_THEME]: "icon",
+      [NAV_FULLSCREEN]: "icon",
+    });
+
+    const styled = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_HEADER_REGION),
+          entries: [
+            { id: uIPlacementID(NAV_SEARCH_CHATS), variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_OPEN_SPLIT), variant: uIPlacementEntryVariantID("bogus") },
+            { id: uIPlacementID(NAV_THEME), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_FULLSCREEN), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_FOOTER_REGION),
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_SPACES), variant: uIPlacementEntryVariantID("icon-badge") },
+            { id: uIPlacementID(NAV_SIDEBAR_USAGE), variant: uIPlacementEntryVariantID("compact") },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:compact"),
+          region_id: uIPlacementRegionID(SIDEBAR_FOOTER_REGION),
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_SPACES), variant: uIPlacementEntryVariantID("unknown") },
+            { id: uIPlacementID(NAV_SIDEBAR_USAGE), variant: uIPlacementEntryVariantID("icon") },
+          ],
+        },
+      ],
+      { includePhase7: true },
+    );
+
+    const regHeader = projectSidebarHeader(styled, "regular");
+    expect(regHeader.variants).toEqual({
+      [NAV_SEARCH_CHATS]: "icon-label",
+      [NAV_OPEN_SPLIT]: "icon",
+      [NAV_THEME]: "icon-label",
+      [NAV_FULLSCREEN]: "icon-label",
+    });
+    expect(regHeader.barOrder).toEqual([NAV_SEARCH_CHATS, NAV_OPEN_SPLIT, NAV_THEME, NAV_FULLSCREEN]);
+
+    const regFooter = projectSidebarFooter(styled, "regular");
+    expect(regFooter).toEqual({
+      showSpaces: true,
+      showUsage: true,
+      spacesVariant: "icon-badge",
+      usageVariant: "compact",
+    });
+
+    const cmpFooter = projectSidebarFooter(styled, "compact");
+    expect(cmpFooter).toEqual({
+      showSpaces: true,
+      showUsage: true,
+      spacesVariant: "icon-label",
+      usageVariant: "icon",
+    });
   });
 
   it("projects all 11 Phase 8-1 sidebar-conversations entries, preserves unadopted pinned fallback, reorders sections, and reconciles legacy sidebar-display opt-outs", () => {
@@ -405,21 +522,7 @@ describe("sidebar placement pure projections", () => {
     expect(unadopted.showRecentSection).toBe(true);
     expect(unadopted.showDirectionTodos).toBe(true);
     expect(unadopted.showDirectionDetails).toBe(true);
-    expect(unadopted.showRowTodoTag).toBe(true);
-    expect(unadopted.showRowMachine).toBe(true);
-    expect(unadopted.showRowOrigin).toBe(true);
-    expect(unadopted.showRowTimestamp).toBe(true);
-    expect(unadopted.showRowSecondaryHints).toBe(true);
-
-    // Legacy local opt-out stays honored when unadopted/pinned.
-    expect(
-      effectiveSidebarRowDisplay({ ...DEFAULT_ROW_DISPLAY, machineBadge: false, timestamp: false }, unadopted),
-    ).toEqual({
-      machineBadge: false,
-      originMark: true,
-      timestamp: false,
-      secondaryHints: true,
-    });
+    expect(unadopted.rowDisplay).toEqual(DEFAULT_ROW_DISPLAY);
 
     // Adopted snapshot reordering Recent before Pinned and hiding waiting + direction details + origin/secondary hints.
     const customized = makeSnapshot(
@@ -453,8 +556,8 @@ describe("sidebar placement pure projections", () => {
     expect(reg.showWaitingSection).toBe(false);
     expect(reg.showDirectionTodos).toBe(true);
     expect(reg.showDirectionDetails).toBe(false);
-    expect(reg.showRowTodoTag).toBe(false);
-    expect(effectiveSidebarRowDisplay(DEFAULT_ROW_DISPLAY, reg)).toEqual({
+    expect(reg.rowDisplay).toEqual({
+      todoTag: false,
       machineBadge: true,
       originMark: false,
       timestamp: true,
@@ -465,7 +568,7 @@ describe("sidebar placement pure projections", () => {
     const cmp = projectSidebarConversations(customized, "compact", 5);
     expect(cmp.showWaitingSection).toBe(true);
     expect(cmp.showDirectionDetails).toBe(true);
-    expect(cmp.showRowOrigin).toBe(true);
+    expect(cmp.rowDisplay.originMark).toBe(true);
   });
 });
 
@@ -510,8 +613,11 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     placementsState.value = undefined;
     placementsState.narrow = false;
     placementsState.features = [];
+    placementsState.readOnly = false;
+    placementsState.patch.mockReset();
     placementsState.pins = undefined;
     placementsState.sessions = undefined;
+    clearGroupPreview();
     resetDirectionNames();
     resetDirectionTree();
     resetSidebarRowDisplay();
@@ -523,6 +629,83 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     await initI18n("zh-Hans");
+  });
+
+  it("adopts a newly offered row tag with its first edit, without clearing local preferences on conflict", async () => {
+    placementsState.value = makeSnapshot();
+    placementsState.narrow = true;
+    placementsState.patch.mockResolvedValueOnce({ status: "conflict", reason: "revision_conflict" })
+      .mockResolvedValueOnce({ status: "saved", revision: "rev-2" });
+    localStorage.setItem("persona.sidebar-row-display", '{"todoTag":false}');
+    await act(async () => root.render(<SidebarRowDisplayMenu anchor={host} onClose={() => {}} />));
+    const tag = document.body.querySelector<HTMLButtonElement>('[role="menuitemcheckbox"]')!;
+    expect(tag.getAttribute("aria-checked")).toBe("true");
+    await act(async () => tag.click());
+    const target = { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_TODO_TAG };
+    expect(placementsState.patch).toHaveBeenCalledWith({
+      base: placementsState.value, formFactor: "compact", operations: [
+        { op: "adopt_recommendation", revision: "rev-1", recommendation_digest: "digest-1", confirmed: [{ target, leaf: "binding" }] },
+        { op: "set_visibility", target, visibility: "hidden" },
+      ],
+    });
+    expect(localStorage.getItem("persona.sidebar-row-display")).toBe('{"todoTag":false}');
+    await act(async () => tag.click());
+    expect(localStorage.getItem("persona.sidebar-row-display")).toBeNull();
+  });
+
+  it("reads compact Studio settings, saves only their leaves, and falls back to local values on a read-only connection", async () => {
+    const scope = uIPlacementScope("web:compact");
+    const snapshot = makeSnapshot([
+      { scope, region_id: defaultConvBucket.region_id, limit: 0 },
+      { scope, region_id: defaultFooterBucket.region_id, entries: [{ id: uIPlacementID(NAV_SIDEBAR_USAGE), visibility: "hidden" }] },
+    ], { includePhase8: true });
+    const chrome = { scope, region_id: uIPlacementRegionID(CONVERSATION_CHROME_REGION), entries: [webEntry(CONVERSATION_TOPICS_BAR, "pinned")] };
+    snapshot.layout.baseline.push(chrome);
+    snapshot.recommendation.baseline.push(chrome);
+    placementsState.value = snapshot;
+    placementsState.narrow = true;
+    placementsState.patch.mockResolvedValue({ status: "saved", revision: "rev-2" });
+    setRecentCount(15);
+    localStorage.setItem("persona.sidebar-usage", "0");
+    localStorage.setItem("persona.sidebar-usage-alert", "55");
+    localStorage.setItem("persona.conversation-topics-bar", "false");
+    const render = () => act(() => root.render(<><RecentChatsRow /><ConversationTopicsBarRow /><SidebarUsageRow /></>));
+    const option = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((button) => button.textContent === label)!;
+    const topics = () => host.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    render();
+    expect(option(t("sidebar-display.unlimited")).getAttribute("aria-checked")).toBe("true");
+    expect(topics().getAttribute("aria-checked")).toBe("true");
+    expect(option(t("ui-look.sidebar_usage_off")).getAttribute("aria-checked")).toBe("true");
+    await act(async () => option("10").click());
+    await act(async () => topics().click());
+    await act(async () => option(t("ui-look.sidebar_usage_always")).click());
+    expect(placementsState.patch.mock.calls.map(([request]) => [request.formFactor, request.operations])).toEqual([
+      ["compact", [{ op: "set_limit", target: { region_id: SIDEBAR_CONVERSATIONS_REGION }, limit: 10 }]],
+      ["compact", [{ op: "set_visibility", target: { region_id: CONVERSATION_CHROME_REGION, id: CONVERSATION_TOPICS_BAR }, visibility: "hidden" }]],
+      ["compact", [{ op: "set_visibility", target: { region_id: SIDEBAR_FOOTER_REGION, id: NAV_SIDEBAR_USAGE }, visibility: "pinned" }]],
+    ]);
+    expect(localStorage.getItem("persona.sidebar-recent")).toBeNull();
+    expect(localStorage.getItem("persona.conversation-topics-bar")).toBeNull();
+    expect(localStorage.getItem("persona.sidebar-usage")).toBe("always");
+    expect(localStorage.getItem("persona.sidebar-usage-alert")).toBe("55");
+    placementsState.narrow = false;
+    render();
+    expect(option(t("ui-look.sidebar_usage_always")).getAttribute("aria-checked")).toBe("true");
+    await act(async () => option(t("ui-look.sidebar_usage_off")).click());
+    expect(placementsState.patch.mock.lastCall![0]).toMatchObject({ formFactor: "regular", operations: [{ visibility: "hidden" }] });
+    expect(localStorage.getItem("persona.sidebar-usage")).toBe("always");
+    placementsState.readOnly = true;
+    placementsState.narrow = true;
+    render();
+    expect(topics().getAttribute("aria-checked")).toBe("false");
+    await act(async () => option("25").click());
+    await act(async () => topics().click());
+    await act(async () => option(t("ui-look.sidebar_usage_off")).click());
+    expect(placementsState.patch).toHaveBeenCalledTimes(4);
+    expect(localStorage.getItem("persona.sidebar-recent")).toBe("25");
+    expect(localStorage.getItem("persona.conversation-topics-bar")).toBe("true");
+    expect(localStorage.getItem("persona.sidebar-usage")).toBe("0");
+    localStorage.clear();
   });
 
   it("reorders, hides, and pins header controls while keeping AssistantSwitcher host-protected", () => {
@@ -662,6 +845,39 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(host.querySelector(`a[aria-label="${t("sidebar.new_chat")}"]`)).toBeNull();
     // Main chat stays host-protected.
     expect(host.querySelector(`a[aria-label="${t("sidebar.main_chat")}"]`)).not.toBeNull();
+  });
+
+  it("updates the archive menu and mark-all-seen row without hiding the Agents menu", async () => {
+    placementsState.features = [AGENT_ARCHIVES_FEATURE];
+    placementsState.sessions = {
+      m1: [{ machine_id: "m1", session_id: "agent-1", kind: "agent", title: "Worker", cwd: "/work", state: "unread", status: "idle" }],
+    };
+    const render = async () => {
+      await act(async () => root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />));
+      await act(async () => { await vi.dynamicImportSettled(); });
+    };
+    localStorage.setItem("persona.agentFilter", "unread");
+    try {
+      await render();
+    } finally {
+      localStorage.removeItem("persona.agentFilter");
+    }
+    const markSeen = () => host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_MARK_ALL_SEEN}"]`);
+    expect(markSeen()).not.toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="agents-list-menu"]')!.click());
+    const menu = () => document.querySelector('[role="menu"]')?.textContent;
+    expect(menu()).toContain(t("agentmenus.archived_agents"));
+
+    placementsState.value = makeSnapshot();
+    placementsState.value.effective = [{
+      scope: uIPlacementScope("web:regular"),
+      region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+      entries: [webEntry(NAV_SIDEBAR_AGENTS_ARCHIVES, "hidden"), webEntry(NAV_SIDEBAR_AGENTS_MARK_ALL_SEEN, "hidden")],
+    }];
+    await render();
+    expect(markSeen()).toBeNull();
+    expect(menu()).toContain(t("sidebar.sort_title"));
+    expect(menu()).not.toContain(t("agentmenus.archived_agents"));
   });
 
   it("wires Phase 7-0 conversation-status-counts, conversation-view-all, conversation-hover-card, sidebar-agents, history, terminal, spaces, and usage runtime controls", async () => {
@@ -901,8 +1117,11 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_MACHINE}"]`)).toBeNull();
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_ORIGIN}"]`)).toBeNull();
 
-    // SidebarRowDisplayMenu reflects synced hidden state cleanly (checked=false, disabled) without conflicting writes.
-    setSidebarRowDisplayOption("timestamp", false);
+    placementsState.patch.mockReset().mockResolvedValue({ status: "saved", revision: "rev-2" });
+    act(() => {
+      setSidebarRowDisplayOption("machineBadge", false);
+      setSidebarRowDisplayOption("timestamp", false);
+    });
     const displayBtn = host.querySelector<HTMLButtonElement>("[data-sidebar-row-display-btn]")!;
     act(() => displayBtn.click());
     await act(async () => {
@@ -913,10 +1132,23 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     const machineCheck = checks.find((c) => c.textContent?.includes(t("sidebar-display.machine_badge")))!;
     const timestampCheck = checks.find((c) => c.textContent?.includes(t("sidebar-display.timestamp")))!;
     expect(machineCheck.getAttribute("aria-checked")).toBe("false");
-    expect(machineCheck.disabled).toBe(true);
-    // Browser-local timestamp opt-out remains toggleable while placement keeps it pinned.
-    expect(timestampCheck.getAttribute("aria-checked")).toBe("false");
-    expect(timestampCheck.disabled).toBe(false);
+    expect(checks).toHaveLength(5);
+    expect(machineCheck.disabled).toBe(false);
+    expect(timestampCheck.getAttribute("aria-checked")).toBe("true");
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_TIMESTAMP}"]`)).not.toBeNull();
+    await act(async () => machineCheck.click());
+    expect(placementsState.patch).toHaveBeenCalledWith({
+      base: placementsState.value, formFactor: "regular",
+      operations: [{ op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_MACHINE }, visibility: "pinned" }],
+    });
+    expect(localStorage.getItem("persona.sidebar-row-display")).toBe('{"timestamp":false}');
+    const reset = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent?.includes(t("sidebar-display.reset")))!;
+    await act(async () => reset.click());
+    expect(placementsState.patch.mock.lastCall![0].operations).toEqual([
+      NAV_CONVERSATION_ROW_TODO_TAG, NAV_CONVERSATION_ROW_MACHINE, NAV_CONVERSATION_ROW_ORIGIN,
+      NAV_CONVERSATION_ROW_TIMESTAMP, NAV_CONVERSATION_ROW_SECONDARY_HINTS,
+    ].map((id) => ({ op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id }, visibility: "pinned" })));
+    expect(localStorage.getItem("persona.sidebar-row-display")).toBeNull();
 
     // Hiding Recent section still keeps View all chats visible.
     placementsState.value = makeSnapshot(
@@ -978,7 +1210,10 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
         );
       });
 
-    placementsState.value = makeSnapshot([], { includePhase8: true });
+    placementsState.value = makeSnapshot([{
+      scope: uIPlacementScope("web:regular"), region_id: defaultConvBucket.region_id,
+      entries: [{ id: uIPlacementID(NAV_CONVERSATION_ROW_SECONDARY_HINTS), visibility: "hidden" }],
+    }], { includePhase8: true });
     renderDirections();
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_TODO_TAG}"]`)).not.toBeNull();
     const disclosureBtn = host.querySelector<HTMLButtonElement>(`button[data-ui-placement="${NAV_CONVERSATION_DIRECTION_TODOS}"]`)!;
@@ -1027,14 +1262,14 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_TODOS}"]`)).toBeNull();
   });
 
-  it("folds waiting and tagged chats into Recent when those sections are hidden and mirrors section order in personaTargetGroups", async () => {
+  it("folds hidden Waiting and Tag Groups into Recent and keeps Forward in the sidebar's current profile and order", async () => {
     const waitingChat = {
       machine_id: "m1",
       session_id: "waiting-needs-you",
       title: "Waiting Approval Chat",
       cwd: "/work",
       status: "needs_you",
-      state: "needs_you",
+      state: "needs_you" as const,
       assistant: true,
       unread: true,
     };
@@ -1044,7 +1279,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       title: "Tagged Launch Chat",
       cwd: "/work",
       status: "idle",
-      state: "idle",
+      state: "idle" as const,
       assistant: true,
       tags: ["Launch"],
     };
@@ -1054,14 +1289,14 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       title: "Project Alpha",
       cwd: "/work",
       status: "idle",
-      state: "idle",
+      state: "idle" as const,
       assistant: true,
     };
     const assistant = {
       machine_id: "m1",
       main: "main-chat",
       leaders: ["leader-1"],
-      conversation_groups: [{ tag: "Launch", pinned: true }],
+      conversation_groups: [{ tag: "Launch", color: "blue" }],
       conversations: [
         { machine_id: "m1", session_id: "main-chat", title: "Persona", cwd: "/work", status: "idle", state: "idle", assistant: true },
         leaderChat,
@@ -1069,8 +1304,9 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
         taggedChat,
         ...chats.slice(0, 2),
       ],
-    };
+    } satisfies AssistantInfo;
     placementsState.assistant = assistant;
+    previewGroupWrite(assistant, [{ tag: "Release", color: "green" }], [{ id: taggedChat.session_id, tags: ["Release"] }]);
 
     // Hide Waiting and Tag Groups and reorder Recent before Pinned.
     placementsState.value = makeSnapshot(
@@ -1096,27 +1332,34 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
 
     // Pure order + Forward target groups mirror section visibility/order and preserve waiting & tagged chats in Recent.
     const order = personaChatOrder({
-      assistant: assistant as never,
-      conversations: assistant.conversations as never,
-      pendingTags: new Map(),
+      assistant,
+      conversations: assistant.conversations,
+      preview: groupPreview(assistant),
       recentCount: projected.recentLimit,
       mutes: { spaces: [], sessions: [] },
       sections: projected,
     });
     expect(order.plan.waiting).toEqual([]);
     expect(order.tagGroups).toEqual([]);
+    expect(order.groupList).toEqual([{ tag: "Release", color: "green" }]);
     expect(order.plan.recent.map((c) => c.session_id)).toContain("waiting-needs-you");
-    expect(order.plan.recent.map((c) => c.session_id)).toContain("tagged-chat");
+    expect(order.plan.recent.find((c) => c.session_id === "tagged-chat")?.tags).toEqual(["Release"]);
+    expect(assistant.conversation_groups).toEqual([{ tag: "Launch", color: "blue" }]);
+    expect(taggedChat.tags).toEqual(["Launch"]);
 
-    const targets = personaTargetGroups(order, projected);
+    // Forward reads a store snapshot on open, not the component hook used by Sidebar.
+    const state = store.getState();
+    const snapshot = vi.spyOn(store, "getState").mockReturnValue({ ...state, assistant });
+    const targets = sidebarOrderNow().persona;
     expect(targets.groups.map((g) => g.id)).toEqual(["recent", "directions"]);
     expect(targets.groups[0]?.sessions.map((c) => c.session_id)).toContain("waiting-needs-you");
-    expect(targets.groups[0]?.sessions.map((c) => c.session_id)).toContain("tagged-chat");
+    expect(targets.groups[0]?.sessions.find((c) => c.session_id === "tagged-chat")?.tags).toEqual(["Release"]);
 
-    // Live Sidebar renders no separate Waiting or Tag Groups wrapper, yet keeps Waiting Approval Chat visible inside Recent.
-    await act(async () => {
+    // Live Sidebar renders the same Recent, then uses only the current profile's preview when Tag Groups is shown again.
+    const renderSidebar = () => act(async () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
     });
+    await renderSidebar();
     await act(async () => {
       await vi.dynamicImportSettled();
       await Promise.resolve();
@@ -1127,5 +1370,125 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(recentSection).not.toBeNull();
     expect(recentSection?.textContent).toContain("Waiting Approval Chat");
     expect(recentSection?.textContent).toContain("Tagged Launch Chat");
+
+    placementsState.value = makeSnapshot([], { includePhase8: true });
+    await renderSidebar();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const tagOfRow = () => host.querySelector('a[href="/persona/tagged-chat"]')?.closest("[data-tag-group]")?.getAttribute("data-tag-group");
+    expect(tagOfRow()).toBe("Release");
+    const targetGroup = () => sidebarOrderNow().persona.groups.find((g) => g.sessions.some((c) => c.session_id === "tagged-chat"))?.id;
+    expect(targetGroup()).toBe("tag:Release");
+    const replacement = { ...assistant };
+    placementsState.assistant = replacement;
+    snapshot.mockReturnValue({ ...state, assistant: replacement });
+    await renderSidebar();
+    expect(tagOfRow()).toBe("Launch");
+    expect(targetGroup()).toBe("tag:Launch");
+  });
+
+  it("renders sidebar-header icon-label actions in Sidebar while keeping SidebarRail compact icons, and renders UsageBars compact/icon variants", async () => {
+    Object.defineProperty(document, "fullscreenEnabled", { configurable: true, value: true });
+    Object.defineProperty(document, "exitFullscreen", { configurable: true, value: vi.fn().mockResolvedValue(undefined) });
+    Object.defineProperty(document.documentElement, "requestFullscreen", { configurable: true, value: vi.fn().mockResolvedValue(undefined) });
+
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_HEADER_REGION),
+          entries: [
+            { id: uIPlacementID(NAV_SEARCH_CHATS), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_OPEN_SPLIT), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_THEME), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_FULLSCREEN), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+          ],
+        },
+      ],
+      { includePhase7: true },
+    );
+
+    await act(async () => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await Promise.resolve();
+    });
+
+    for (const id of [NAV_SEARCH_CHATS, NAV_OPEN_SPLIT, NAV_THEME, NAV_FULLSCREEN]) {
+      const btn = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${id}"]`);
+      expect(btn).not.toBeNull();
+      expect(btn?.dataset.uiVariant).toBe("icon-label");
+      expect(btn?.querySelector("[data-sidebar-header-label]")?.textContent?.trim()).toBeTruthy();
+    }
+
+    // Rail stays compact icon-only even when header entries carry icon-label.
+    act(() => {
+      root.render(<SidebarRail route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    const railSearch = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${NAV_SEARCH_CHATS}"]`);
+    expect(railSearch).not.toBeNull();
+    expect(railSearch?.querySelector("[data-sidebar-header-label]")).toBeNull();
+
+    // UsageBars compact and icon variants preserve non-color alerts, accessible labels, and popover trigger.
+    const now = Date.now();
+    const accounts = [
+      {
+        id: "acct-tight",
+        provider: "codex",
+        name: "Codex Pro",
+        sampled_at: new Date(now - 5_000).toISOString(),
+        windows: [{ label: "5h", window_minutes: 300, used_percent: 98, resets_at: new Date(now + 3600_000).toISOString() }],
+      },
+      {
+        id: "acct-ok",
+        provider: "claude",
+        name: "Claude Max",
+        sampled_at: new Date(now - 5_000).toISOString(),
+        windows: [{ label: "7d", window_minutes: 10080, used_percent: 20, resets_at: new Date(now + 86400_000).toISOString() }],
+      },
+    ];
+
+    act(() => {
+      root.render(<UsageBars accounts={accounts} now={now} variant="compact" />);
+    });
+    const compactWrap = host.querySelector<HTMLElement>('[data-usage-bars][data-usage-variant="compact"]')!;
+    expect(compactWrap).not.toBeNull();
+    expect(compactWrap.textContent).toContain("5h");
+    expect(compactWrap.textContent).toContain("2%");
+    expect(compactWrap.textContent).toContain("+1");
+    expect(compactWrap.querySelector('[data-usage-alert="red"]')).not.toBeNull();
+    const compactBtn = compactWrap.querySelector<HTMLButtonElement>("button")!;
+    expect(compactBtn.getAttribute("aria-label")).toContain("Codex Pro");
+    expect(compactBtn.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => {
+      compactBtn.click();
+      await vi.dynamicImportSettled();
+    });
+    expect(compactBtn.getAttribute("aria-expanded")).toBe("true");
+    act(() => compactBtn.click());
+    expect(compactBtn.getAttribute("aria-expanded")).toBe("false");
+
+    await act(async () => {
+      root.render(<UsageBars accounts={accounts} now={now} variant="icon" />);
+    });
+    const iconWrap = host.querySelector<HTMLElement>('[data-usage-bars][data-usage-variant="icon"]')!;
+    expect(iconWrap).not.toBeNull();
+    expect(iconWrap.querySelector('[data-usage-alert="red"]')).not.toBeNull();
+    const iconBtn = iconWrap.querySelector<HTMLButtonElement>("button")!;
+    expect(iconBtn.getAttribute("aria-label")).toContain("Codex Pro");
+    expect(iconBtn.getAttribute("aria-haspopup")).toBe("dialog");
+    await act(async () => {
+      iconBtn.click();
+      await vi.dynamicImportSettled();
+    });
+    expect(iconBtn.getAttribute("aria-expanded")).toBe("true");
+    act(() => iconBtn.click());
+
+    // Empty data renders no placeholder in compact/icon variants.
+    act(() => {
+      root.render(<UsageBars accounts={[]} now={now} variant="icon" />);
+    });
+    expect(host.querySelector("[data-usage-bars]")).toBeNull();
   });
 });

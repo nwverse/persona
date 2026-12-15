@@ -249,7 +249,7 @@ func TestFeishuStopHoldsProgressLockDuringInterrupt(t *testing.T) {
 // stopWatcherHub gates only the first device list after this test's message send returned. Other device lists before
 // that send belong to routing, not the run watcher.
 type stopWatcherHub struct {
-	*fakeHub
+	Hub      Hub
 	sent     atomic.Bool
 	watching chan struct{}
 	release  chan struct{}
@@ -257,7 +257,7 @@ type stopWatcherHub struct {
 	hold     bool
 }
 
-func (h *stopWatcherHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *stopWatcherHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Device == DeviceAll && p.Method == DeviceDevicesList && h.sent.Load() {
 		h.once.Do(func() { close(h.watching) })
 		if h.hold {
@@ -269,7 +269,7 @@ func (h *stopWatcherHub) DeviceCall(ctx context.Context, p DeviceCall) (json.Raw
 			return nil, ctx.Err()
 		}
 	}
-	raw, err := h.fakeHub.DeviceCall(ctx, p)
+	raw, err := h.Hub.DeviceCall(ctx, p)
 	if p.Method == DeviceSessionSendOnce && err == nil {
 		h.sent.Store(true)
 	}
@@ -290,8 +290,8 @@ func TestFeishuStopBeforeTheRunWatcher(t *testing.T) {
 // before calling the real e.deliver, so only cleanup can release it.
 func testFeishuStopBeforeTheRunWatcher(t *testing.T, delivered chan struct{}, holdDelivery chan struct{}) {
 	f := newFakeHub().withMachine()
-	h := &stopWatcherHub{fakeHub: f, watching: make(chan struct{}), release: make(chan struct{}), hold: holdDelivery != nil}
-	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
+	h := &stopWatcherHub{Hub: f, watching: make(chan struct{}), release: make(chan struct{}), hold: holdDelivery != nil}
+	s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: h.deviceCall}, Logf: testLogf(t)}))
 	e := withFeishuThread(&todoEnv{t: t, s: s, f: f})
 	e.topicTodo("发版")
 	go func() {

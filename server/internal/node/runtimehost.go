@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -992,6 +993,8 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		// handover: a send refused with the handover code goes to the runtime that takes the session over (handOver).
 		// transcript: a session listed with a Claude transcript has its content read from it here (runtimetranscript.go).
 		// codex_thread: a session listed with the Codex thread it is has that thread listed once (runtimecodex.go).
+		// agy_conversation: a session listed with the local Antigravity conversation it is has that conversation listed
+		// once instead of beside the Antigravity companion's agy-<conversation> row (runtimeagy.go), a local socket's only.
 		// unlisted_transcripts: the transcripts a list names as the runtime's own sessions it no longer lists stay among
 		// the sessions not running (runtimeunlisted.go).
 		// launchers: hello's launchers and runtime.launchers are offered; start_params: session.start carries the
@@ -1005,7 +1008,7 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		// to the runtime (codex_instance_claims.go), a runtime on the socket's only.
 		features := []string{"prefer_running", "resume_argv", "handover", "transcript", "launchers", "start_params", "modes", "resume", "codex_thread", "unlisted_transcripts", "workspaces", "usage", "session_live"}
 		if !h.isDaemon() {
-			features = append(features, "usage_windows", "leader_tools", "supervision_policy", "a2a_mcp", "remote_agent", "memory_tools", "codex_claims", "input", "runtime_pools", "keep_sessions")
+			features = append(features, "usage_windows", "leader_tools", "supervision_policy", "a2a_mcp", "remote_agent", "memory_tools", "codex_claims", "input", "runtime_pools", "keep_sessions", "agy_conversation")
 			if hello.Caps.Assistant {
 				features = append(features, "assistant_pids")
 				if hello.Caps.AssistantEnvironment && !hello.Caps.RemoteAgent {
@@ -1197,7 +1200,7 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		}
 		// As the assistant only for one of the assistant's conversations that this runtime runs.
 		owned := rh.reg.owns(h, p.SessionID)
-		if p.Name == assistantwire.ExpandEventTool && (!owned || p.SessionID == "") {
+		if (p.Name == assistantwire.ExpandEventTool || assistantwire.IsResourceLaneTool(p.Name)) && (!owned || p.SessionID == "") {
 			return proto.TextResult(verifiedSessionRequiredMsg(p.Name), true), nil
 		}
 		var isGuest bool
@@ -1255,6 +1258,9 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		}
 		params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest,
 			"op_id": p.OpID}
+		if assistantwire.IsResourceLaneTool(p.Name) {
+			params["verified_lane_caller"] = true
+		}
 		if p.Name == assistantwire.ExpandEventTool {
 			params["verified_event_caller"] = true
 		}
@@ -1336,13 +1342,17 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		}
 		return
 	}
-	if event == "session.compaction.settled" {
+	if event == "session.compaction.settled" || event == "session.compaction.checkpoint" {
 		var p struct {
 			SessionID string `json:"session_id"`
 			Error     string `json:"error"`
 		}
 		if json.Unmarshal(params, &p) == nil && p.SessionID != "" {
-			rh.reg.settleCompaction(h, p.SessionID, p.Error)
+			if event == "session.compaction.checkpoint" {
+				rh.reg.compactionCheckpoint(h, p.SessionID)
+			} else {
+				rh.reg.settleCompaction(h, p.SessionID, p.Error)
+			}
 		}
 		return
 	}
@@ -1393,7 +1403,9 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			}
 			moved = h.setTranscripts(ts)
 			h.setEarlier(x.earlier)
-			h.setCodexThreads(x.threads) // …nor are its Codex threads this machine's (runtimecodex.go)
+			h.setBackgroundHeld(x.held)
+			h.setCodexThreads(x.threads)              // …nor are its Codex threads this machine's (runtimecodex.go)
+			h.setAgyConversations(x.agyConversations) // …nor are its Antigravity conversations this machine's (runtimeagy.go)
 			if x.unlistedSaid && rh.reg.setUnlisted(h, x.unlisted) {
 				forgetOfflineScan() // …nor its past sessions' transcripts (runtimeunlisted.go): the next list reads them again
 			}
@@ -1402,7 +1414,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		if bytes.Contains(params, []byte(`"fork"`)) {
 			forkDenied = runtimeForkDenied(params)
 		}
-		list := normalizeRuntimeSessionsWithForkDenied(h, p.Sessions, forkDenied)
+		list := n.normalizeRuntimeSessionsWithForkDenied(h, p.Sessions, forkDenied)
 		if cap(list) > 2*len(list)+8 { // the list shrank: keep no array of the old size
 			list = append(make([]proto.Session, 0, len(list)), list...)
 		}
@@ -1415,6 +1427,26 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		if n == nil {
 			_ = rh.reg.reconcileLive()
 			return
+		}
+		if n.peer != nil {
+			observedModes := runtimeextras.ObservedModes(params)
+			for _, s := range list {
+				id, to := s.SessionID, observedModes[s.SessionID]
+				requested := n.assistantModeOf(id)
+				if !slices.Contains(permissionModes, to) || !slices.Contains(permissionModes, requested) || !n.runtimes.owns(h, id) {
+					continue
+				}
+				from, report := h.observedModes.Observe(id, requested, to,
+					requested == "auto" && to == proto.ModeBypass && n.autoDegradedOf(id))
+				if !report {
+					continue
+				}
+				if !slices.Contains(permissionModes, from) {
+					from = requested
+				}
+				_ = n.peer.Notify(proto.EventModeObserved, proto.ModeObservedEvent{SessionID: wireids.SessionID(id),
+					From: from, To: to, Requested: requested, Reason: proto.ModeObservedReasonDrift})
+			}
 		}
 		for _, id := range rh.reg.reconcileLive() {
 			n.pushLive(id, nil)
@@ -1448,27 +1480,34 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 
 // rowExtras is what a runtime.sessions push says beyond the rows the apps see.
 type rowExtras struct {
-	resume      map[string][]string // session → resume_argv (resumeArgvs)
-	transcripts map[string]string   // session → the Claude transcript its conversation is (runtimeTranscripts)
-	earlier     map[string][]string // session → the Claude sessions that conversation ran in before it (earlierTranscripts)
-	threads     map[string]string   // session → the Codex thread its conversation is (runtimeCodexThreads)
+	resume           map[string][]string // session → resume_argv (resumeArgvs)
+	transcripts      map[string]string   // session → the Claude transcript its conversation is (runtimeTranscripts)
+	earlier          map[string][]string // session → the Claude sessions that conversation ran in before it (earlierTranscripts)
+	threads          map[string]string   // session → the Codex thread its conversation is (runtimeCodexThreads)
+	agyConversations map[string]string   // session → the Antigravity conversation it runs (runtimeAgyConversations)
 	// Claude transcripts of sessions of its own it does not list (unlistedTranscripts), when the push says: one
 	// without the field leaves what the runtime named before.
 	unlisted     map[string]bool
 	unlistedSaid bool
+	// held: session with a transcript → the background tasks the runtime still holds for it once its turn is over
+	// (background_held, runtimetranscript.go); a row without the field is not in it.
+	held map[string][]string
 }
 
-// runtimeRowExtras is resumeArgvs, runtimeTranscripts, earlierTranscripts, runtimeCodexThreads and unlistedTranscripts
-// of a runtime.sessions push, read in one pass rather than one each, its rows into a slice of rows rows (the size the
-// push's sessions were decoded into, so it is not grown row by row). A push one of them cannot read (a field of the
-// wrong type) has each read on its own, as before: the others may still read.
+// runtimeRowExtras is resumeArgvs, runtimeTranscripts, earlierTranscripts, runtimeCodexThreads, runtimeAgyConversations
+// and unlistedTranscripts of a runtime.sessions push, read in one pass rather than one each, its rows into a slice of
+// rows rows (the size the push's sessions were decoded into, so it is not grown row by row). A push one of them cannot
+// read (a field of the wrong type) has each read on its own, as before: the others may still read (background_held then
+// reads as said by no row: the transcripts say alone, as before).
 func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
 	type extras struct {
-		SessionID   string   `json:"session_id"`
-		ResumeArgv  []string `json:"resume_argv"`
-		Transcript  string   `json:"transcript"`
-		Earlier     []string `json:"earlier_transcripts"`
-		CodexThread string   `json:"codex_thread"`
+		SessionID       string   `json:"session_id"`
+		ResumeArgv      []string `json:"resume_argv"`
+		Transcript      string   `json:"transcript"`
+		Earlier         []string `json:"earlier_transcripts"`
+		CodexThread     string   `json:"codex_thread"`
+		AgyConversation string   `json:"agy_conversation"`
+		Held            []string `json:"background_held"`
 	}
 	var p struct {
 		Sessions []extras `json:"sessions"`
@@ -1477,20 +1516,28 @@ func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
 	p.Sessions = make([]extras, 0, rows)
 	if json.Unmarshal(params, &p) != nil {
 		unlisted, said := unlistedTranscripts(params)
-		return rowExtras{resumeArgvs(params), runtimeTranscripts(params), earlierTranscripts(params), runtimeCodexThreads(params), unlisted, said}
+		return rowExtras{resume: resumeArgvs(params), transcripts: runtimeextras.Transcripts(params, namesTranscript),
+			earlier: runtimeextras.EarlierTranscripts(params, namesTranscript, validID), threads: runtimeCodexThreads(params),
+			agyConversations: runtimeAgyConversations(params), unlisted: unlisted, unlistedSaid: said}
 	}
 	x := rowExtras{resume: map[string][]string{}, transcripts: map[string]string{}, unlisted: unlistedSet(p.Unlisted), unlistedSaid: p.Unlisted != nil}
 	for _, s := range p.Sessions {
-		if resumable(s.SessionID, s.ResumeArgv) {
+		if runtimeextras.Resumable(s.SessionID, s.ResumeArgv, runtimeIDRe.MatchString) {
 			x.resume[s.SessionID] = s.ResumeArgv
 		}
 		if namesTranscript(s.SessionID, s.Transcript) {
 			x.transcripts[s.SessionID] = s.Transcript
-			if e := cleanEarlier(s.Transcript, s.Earlier); e != nil {
+			if e := runtimeextras.CleanEarlier(s.Transcript, s.Earlier, validID); e != nil {
 				if x.earlier == nil { // few rows name one: no map until a row does
 					x.earlier = map[string][]string{}
 				}
 				x.earlier[s.SessionID] = e
+			}
+			if s.Held != nil {
+				if x.held == nil { // few rows name one: no map until a row does
+					x.held = map[string][]string{}
+				}
+				x.held[s.SessionID] = cleanBackgroundHeld(s.Held)
 			}
 		}
 		if namesCodexThread(s.SessionID, s.CodexThread) {
@@ -1499,45 +1546,18 @@ func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
 			}
 			x.threads[s.SessionID] = s.CodexThread
 		}
+		if conv, ok := parseAgyConversation(s.SessionID, s.AgyConversation); ok {
+			if x.agyConversations == nil { // few runtimes name one: no map until a row does
+				x.agyConversations = map[string]string{}
+			}
+			x.agyConversations[s.SessionID] = conv
+		}
 	}
 	return x
 }
 
-// resumeArgvs reads the resume_argv of a runtime.sessions push: how the terminal engine resumes a session the runtime
-// lists offline (a pi that ran in herdr, pi.go).
 func resumeArgvs(params json.RawMessage) map[string][]string {
-	var p struct {
-		Sessions []struct {
-			SessionID  string   `json:"session_id"`
-			ResumeArgv []string `json:"resume_argv"`
-		} `json:"sessions"`
-	}
-	if json.Unmarshal(params, &p) != nil {
-		return nil
-	}
-	out := map[string][]string{}
-	for _, s := range p.Sessions {
-		if resumable(s.SessionID, s.ResumeArgv) {
-			out[s.SessionID] = s.ResumeArgv
-		}
-	}
-	return out
-}
-
-// resumable: argv is a resume_argv the node takes for session id. A command, then its arguments; bounded, no empty
-// words.
-func resumable(id string, argv []string) bool {
-	if len(argv) == 0 || len(argv) > 16 || !runtimeIDRe.MatchString(id) {
-		return false
-	}
-	size := 0
-	for _, w := range argv {
-		size += len(w)
-		if w == "" || strings.ContainsAny(w, "\x00\n\r") {
-			return false
-		}
-	}
-	return size <= 4096
+	return runtimeextras.ResumeArgvs(params, runtimeIDRe.MatchString)
 }
 
 // packageOffer is the update a runtime gets in its hello reply (docs/integrations/runtimes.md "Auto-update"): this node's package of

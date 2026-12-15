@@ -46,6 +46,8 @@ const (
 
 // ConversationSwitchItem is one conversation's switch in a batch: its before-image, its target and how it went.
 type ConversationSwitchItem struct {
+	ListedPick     bool                         `json:"listed_pick,omitempty"`
+	ResetPick      bool                         `json:"reset_pick,omitempty"`
 	Machine        string                       `json:"machine"`
 	ConversationID string                       `json:"conversation_id"`
 	ExpectedEpoch  int64                        `json:"expected_epoch"`
@@ -197,10 +199,36 @@ type LogicalSwitchRequest struct {
 	PermissionMode     string `json:"permission_mode,omitempty"`
 	ConfigDir          string `json:"config_dir,omitempty"`
 	AllowOfflineSource bool   `json:"allow_offline_source,omitempty"`
+	FreshSegment       bool   `json:"fresh_segment,omitempty"`
 	AutoFreshSegment   bool   `json:"auto_fresh_segment,omitempty"` // manager-owned receipt metadata
 	// FollowsDefault: a handoff of a conversation that follows the defaults onto their other kind of agent
 	// (follow_handoff.go). Manager-owned: the target segment then gets no model of its own.
 	FollowsDefault bool `json:"follows_default,omitempty"`
+}
+
+// NeedsFreshSegmentExecution reports whether a fresh_segment request relies on server-first resolution
+// of the conversation's current execution (omitting machine_id or launcher/runtime/channel).
+func (r LogicalSwitchRequest) NeedsFreshSegmentExecution() bool {
+	return r.FreshSegment && (r.MachineID == "" || (r.Launcher == "" && r.Runtime == "" && r.Channel == ""))
+}
+
+// ApplyFreshSegmentExecution fills omitted target execution fields from the conversation's current execution.
+func (r *LogicalSwitchRequest) ApplyFreshSegmentExecution(cur models.ConversationExecution) {
+	if r.MachineID == "" {
+		r.MachineID = cur.Machine
+	}
+	if r.Launcher == "" && r.Runtime == "" && r.Channel == "" {
+		r.Runtime, r.Channel, r.Launcher = cur.Runtime, cur.Channel, cur.Launcher
+	}
+	if r.Model == "" {
+		r.Model = cur.Model
+	}
+	if r.Effort == "" {
+		r.Effort = cur.Effort
+	}
+	if r.PermissionMode == "" {
+		r.PermissionMode = cur.PermissionMode
+	}
 }
 
 func (a *ConversationsSwitchArgs) validate(status bool) error {
@@ -316,7 +344,7 @@ func (s *Component) PlanItem(ctx context.Context, state ConversationSwitchState,
 	if Pending(state, machine, id) {
 		return refuse("another batch switch is already queued or running")
 	}
-	if !row.Assistant || row.PaneID != "" || row.IsDeleted() {
+	if !row.Assistant || row.PaneID != "" || row.IsDeleted() || (item.FreshSegment && row.Archived) {
 		return refuse("not an available Assistant conversation")
 	}
 	c, err := st.LogicalConversation(ctx, machine, id)
@@ -343,17 +371,32 @@ func (s *Component) PlanItem(ctx context.Context, state ConversationSwitchState,
 	if require != nil && !s.host.Models().SameExecutionNow(ctx, item.Before, *require) {
 		return refuse("the conversation changed independently; its newer settings were left untouched")
 	}
-	if s.host.ConversationSwitchBusy(machine, id, row) {
-		if freshSegment {
-			item.Outcome, item.Code = Refused, assistantwire.CodeConversationBusy
-			item.Reason = s.host.Refusal(ctx, "busy").Error()
-		} else {
-			item.Outcome = Queued
-		}
-	} else {
-		item.Outcome = Ready
+	item.Outcome = s.readiness(&item, row)
+	if item.Outcome == Refused {
+		item.Code, item.Reason = assistantwire.CodeConversationBusy, s.host.Refusal(ctx, "busy").Error()
 	}
 	return item
+}
+
+// An explicit fresh segment can wait for the current turn, but cannot outlive
+// a pending decision. Recheck the same constraints when the queue wakes.
+func (s *Component) readiness(item *ConversationSwitchItem, row proto.Session) string {
+	blocked := s.host.ConversationSwitchBlocked(item.Machine, item.ConversationID, row, item.FreshSegment)
+	if item.FreshSegment {
+		if blocked || row.State == proto.StateNeedsYou || row.PendingSwitch != nil || row.State == proto.StateOffline || row.State == proto.StateUnknown {
+			return Refused
+		}
+		if row.Status == proto.StatusWorking || row.State == proto.StateWorking {
+			return Queued
+		}
+		if row.Status != proto.StatusIdle && row.Status != proto.StatusDone {
+			return Refused
+		}
+	}
+	if blocked || row.Status == proto.StatusWorking {
+		return Queued
+	}
+	return Ready
 }
 
 func checkConversationSwitchUnique(items []ConversationSwitchItem) error {
@@ -645,6 +688,16 @@ func conversationSwitchBusyError(err error) bool {
 	return errors.As(err, &re) && re.Code == assistantwire.CodeConversationBusy
 }
 
+func (s *Component) agyFallbackStillAllowed(ctx context.Context, machine string, target models.ConversationExecution, row proto.Session) (allowed, known bool) {
+	if !proto.IsAgyAccountLauncher(target.Launcher) {
+		return s.host.Models().LimitFallbackStillAllowed(ctx, target.Launcher), true
+	}
+	if target.Machine != "" && target.Machine != machine {
+		return false, true
+	}
+	return s.host.Models().AgyFallbackStillAllowed(ctx, machine, target.Launcher, row)
+}
+
 func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.LogicalSwitchStore, state *ConversationSwitchState, batch *ConversationSwitchBatch, item *ConversationSwitchItem) bool {
 	if item.Cancel {
 		return s.runConversationSwitchCancel(ctx, st, batch.ID, item)
@@ -731,14 +784,60 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 		item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the conversation changed independently; its newer settings were left untouched"
 		return true
 	}
+	if row.Archived && strings.HasPrefix(item.OperationID, "fb_sw_") {
+		item.Outcome, item.Phase = Refused, "rejected"
+		return true
+	}
+	if item.ResetPick {
+		if err := s.host.Models().ResetConversationPick(ctx, item.ConversationID); err != nil {
+			if conversationSwitchBusyError(err) {
+				return false
+			}
+			item.Outcome, item.Phase, item.Reason = Refused, "rejected", err.Error()
+		} else {
+			item.Outcome, item.Phase = Switched, "accepted"
+		}
+		return true
+	}
+	if item.FreshSegment && batch.AutoFresh == nil {
+		if row.Archived || c != nil && (c.Deleted || c.Switch != nil) {
+			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the conversation is no longer available for a fresh segment"
+			return true
+		}
+		switch s.readiness(item, row) {
+		case Queued:
+			return false
+		case Refused:
+			item.Outcome, item.Phase, item.Code, item.Reason = Refused, "rejected", assistantwire.CodeConversationBusy, s.host.Refusal(ctx, "busy").Error()
+			return true
+		}
+	}
 	permission := item.Target.PermissionMode
 	if batch.RestoreOf != "" && permission == "" {
 		permission = "default"
 	}
 	target := item.Target
 	target.PermissionMode = permission
-	if level := s.host.Models().ExecDecl(ctx).ClassifySwitch(current, target); !item.FreshSegment && level != models.SwitchHandoff {
-		return s.runConversationSwitchInPlace(ctx, item, level)
+	if batch.Fallback != nil && proto.IsAgyAccountLauncher(current.Launcher) {
+		allowed, known := s.agyFallbackStillAllowed(ctx, current.Machine, target, row)
+		if !known {
+			return false
+		}
+		if !allowed {
+			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the Antigravity account fallback is no longer enabled"
+			return true
+		}
+	}
+	level := s.host.Models().ExecDecl(ctx).ClassifySwitch(current, target)
+	// An external adapter or remembered custom ID can lack a declared execution edge.
+	// An explicitly listed replacement on that same launcher still uses its validated pick.
+	if item.ListedPick && level == models.SwitchHandoff && target.Launcher == current.Launcher && target.Machine == current.Machine {
+		level = models.SwitchLive
+	}
+	if !item.FreshSegment && level != models.SwitchHandoff {
+		if done, handoff := s.runConversationSwitchInPlace(ctx, item, level, row.Agent); !handoff {
+			return done
+		}
 	}
 	item.Level = models.SwitchHandoff
 	opReply, err := s.host.BeginLogicalSwitch(ctx, item.Machine, item.ConversationID, LogicalSwitchRequest{
@@ -779,23 +878,28 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 // runConversationSwitchInPlace switches item without a new segment (classifySwitch: live or resume): its target goes
 // on the conversation as its pick does, so the next turn runs on it in the same session and epoch, and the computer
 // switches the running process or restarts it on the same session. No summary is made, so it is switched at once.
-func (c *Component) runConversationSwitchInPlace(ctx context.Context, item *ConversationSwitchItem, level proto.SwitchLevel) bool {
-	_, err := c.host.Models().PickModel(ctx, item.ConversationID, item.Machine, proto.ModelPick{
-		Runtime: item.Target.Runtime, Channel: item.Target.Channel, Launcher: item.Target.Launcher,
-		Model: item.Target.Model, Effort: item.Target.Effort,
-	}, c.host.Lang(ctx))
+func (c *Component) runConversationSwitchInPlace(ctx context.Context, item *ConversationSwitchItem, level proto.SwitchLevel, agent string) (done, handoff bool) {
+	pick := proto.ModelPick{Runtime: item.Target.Runtime, Channel: item.Target.Channel, Launcher: item.Target.Launcher, Model: item.Target.Model, Effort: item.Target.Effort}
+	if item.ListedPick {
+		pick.Runtime, pick.Channel = "", ""
+	}
+	_, err := c.host.Models().PickModelWithSource(ctx, item.ConversationID, item.Machine, pick, c.host.Lang(ctx), assistantwire.ModelPickSourceSwitch)
 	if conversationSwitchBusyError(err) {
 		item.Outcome, item.Phase = Queued, ""
-		return false
+		return false, false
+	}
+	var refusal interface{ RefusalCode() string }
+	if agent == "agy" && level == models.SwitchResume && errors.As(err, &refusal) && refusal.RefusalCode() == "explicit_switch_required" {
+		return false, true
 	}
 	if err != nil {
 		item.Outcome, item.Phase, item.Reason = Refused, "rejected", err.Error()
-		return true
+		return true, false
 	}
 	item.Outcome, item.Phase, item.Reason, item.Level = Switched, "accepted", "", level
 	c.host.LogicalChanged()
 	c.host.HistoryWake()
-	return true
+	return true, false
 }
 
 // EpochAfter is the conversation's epoch once item switched: a handoff begins a new segment, a live switch or a
@@ -838,7 +942,7 @@ func conversationSwitchReportNote(batchID string, preview, settled bool, items [
 	}
 	if !settled {
 		if batchID != "" {
-			return fmt.Sprintf("Switch is still in progress (settled: false). Poll conversations_switch with batch_id %q until settled is true before confirming completion.", batchID)
+			return fmt.Sprintf("Switch is still in progress (settled: false). If this conversation is queued, finish this turn. Check batch_id %q for settled: true before confirming completion.", batchID)
 		}
 		return "Switch is still in progress (settled: false). Switching or queued items are not complete yet."
 	}

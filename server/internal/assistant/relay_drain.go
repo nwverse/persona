@@ -266,7 +266,7 @@ func (b *relayBook) frontLocked(to string, i int) {
 // owner-turn gate (#6394): from now until the round is seen over, nothing of the queue goes into that conversation.
 // A gate already armed keeps its working mark, since the owner may have spoken into a round already running (the
 // interject case), and the new message refreshes the safety limits.
-func (b *relayBook) ownerSpokeLocked(id string, now time.Time) {
+func (b *relayBook) ownerSpokeLocked(id string, now time.Time, clientMsgID ...string) {
 	if b.st.Spoke == nil {
 		b.st.Spoke = map[string]time.Time{}
 	}
@@ -276,6 +276,7 @@ func (b *relayBook) ownerSpokeLocked(id string, now time.Time) {
 	}
 	turn := b.ownerTurns[id]
 	turn.at = now.UTC()
+	turn.clientMsgID = cmp.Or(clientMsgID...)
 	turn.workingSinceInput = false
 	turn.agyStatusUnknown = false
 	b.ownerTurns[id] = turn
@@ -624,8 +625,8 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			held[id] = wait
 			continue
 		}
-		if c.Status == proto.StatusBlocked && b.st.Queue[id][i].Continuation {
-			continue // The runtime may still be holding the original request.
+		if msg := b.st.Queue[id][i]; supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) {
+			continue
 		}
 		last, stuck := b.stuck[id]
 		if waiting || (stuck && b.st.Queue[id][i] == last) {
@@ -1049,8 +1050,8 @@ func (s *Service) drainIfIdle(ctx context.Context, machine, id string) {
 func (s *Service) recordSetupFailureLocked(machine, id string, err error, now time.Time) (time.Duration, func(context.Context)) {
 	code, _ := relayErrCode(err)
 	b := &s.relays
-	wait := b.setup.Record(id, machine, code, relayRetryGap, relaySetupBackoffMax, now)
-	if !s.relayLocked(context.Background()) {
+	wait := b.setup.Record(id, machine, code, relayRetryGap, supervisequeue.SetupBackoffMaxFor(code, relaySetupBackoffMax), now)
+	if !supervisequeue.SetupNoticeDue(code, b.setup.Fails(id)) || !s.relayLocked(context.Background()) {
 		return wait, nil
 	}
 	next, newly := supervisequeue.MarkSetupNotice(b.st.SetupNotified, id, code)

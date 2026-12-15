@@ -580,15 +580,15 @@ func TestDeliverViewActionTerminalFailuresAndGiveUp(t *testing.T) {
 }
 
 type viewSendHub struct {
-	*fakeHub
+	Hub       Hub
 	lock      sync.Mutex
 	sendError error
 	sent      []map[string]any
 }
 
-func (h *viewSendHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *viewSendHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method != DeviceSessionSendOnce {
-		return h.fakeHub.DeviceCall(ctx, p)
+		return h.Hub.DeviceCall(ctx, p)
 	}
 	h.lock.Lock()
 	defer h.lock.Unlock()
@@ -626,8 +626,8 @@ func TestViewOutboxDeliveryAndSafeRetry(t *testing.T) {
 			at := time.Now().UTC()
 			f := newFakeHub().withMachine()
 			f.setSessions("server", proto.Session{SessionID: conversation, Assistant: true})
-			hub := &viewSendHub{fakeHub: f, sendError: tc.firstError}
-			s := withSettings(t, f, New(Options{Hub: hub, Store: func() Store { return database }, Logf: testLogf(t)}))
+			hub := &viewSendHub{Hub: f, sendError: tc.firstError}
+			s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: hub.deviceCall}, Store: func() Store { return database }, Logf: testLogf(t)}))
 			v := db.AssistantViewRow{ID: id, Conversation: conversation, MachineID: "server", Version: 1, View: json.RawMessage(`{"fallback":"Example","sections":[]}`), CreatedAt: at, UpdatedAt: at}
 			feed := db.FeedRow{ID: "feed_" + id, Conversation: conversation, Kind: "view", Ref: id, At: at}
 			if err := database.CreateAssistantView(ctx, v, feed); err != nil {

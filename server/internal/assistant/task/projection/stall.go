@@ -3,6 +3,7 @@ package projection
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,7 +38,7 @@ func LastSessionProgress(c proto.Session) time.Time {
 		}
 		advance(a.UpdatedAt)
 	}
-	for _, b := range c.Background {
+	for b := range c.BlockingBackground() {
 		advance(b.StartedAt)
 	}
 	return at
@@ -49,6 +50,13 @@ func WorkflowRunning(w proto.Workflow) bool {
 		return false
 	}
 	return w.Running || w.Status == proto.WorkflowRunning
+}
+
+// DefersStuckWatch leaves a passive shell wait alone until a parked task is overdue.
+// The ordinary stall and timeout clocks still distinguish a waiting shell from active work.
+func DefersStuckWatch(c proto.Session, now time.Time, parkOverdue bool) bool {
+	return c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || AliveBackgroundWork(c, now) ||
+		!parkOverdue && dispatchguard.WaitingOnShell(c)
 }
 
 // AliveBackgroundWork reports whether c has live background work (running workflows, running subagents,
@@ -64,7 +72,7 @@ func AliveBackgroundWork(c proto.Session, now time.Time) bool {
 			return true
 		}
 	}
-	for _, t := range c.Background {
+	for t := range c.BlockingBackground() {
 		switch t.Kind {
 		case "workflow", "agent":
 			return true
@@ -90,7 +98,7 @@ func ForegroundStallSince(s *proto.Session, now time.Time) time.Time {
 	since := s.ForegroundStalledSince.Time()
 	if since.IsZero() || since.After(now) || s.Status != proto.StatusWorking || s.State != proto.StateWorking ||
 		s.PaneID == "" || s.Starting || s.Assistant || s.IsSubagent || s.PendingInteractions != 0 ||
-		s.BackgroundWorking || len(s.Background) > 0 || AliveBackgroundWork(*s, now) {
+		s.BackgroundWorking || s.BlockingBackgroundCount() > 0 || AliveBackgroundWork(*s, now) {
 		return time.Time{}
 	}
 	children := s.Children()

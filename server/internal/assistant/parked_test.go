@@ -62,7 +62,7 @@ func TestParkedIsRefusedWithoutEachRequiredField(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": "cancelled", "until": "3d"}); err == nil || !strings.Contains(err.Error(), "parked only") {
 		t.Fatalf("until on another verdict: %v", err)
 	}
-	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": "needs_user", "note": "waits for the experiment's scope"}); err == nil {
+	if _, err := reviewErr(s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "note": "waits for the experiment's scope"}); err == nil {
 		t.Fatal("a needs_user that is no decision was not refused")
 	}
 	args := waitingPark()
@@ -73,6 +73,29 @@ func TestParkedIsRefusedWithoutEachRequiredField(t *testing.T) {
 	}
 	if v := todoNow(s, todo.ID).Supervision; v.State != "" || len(v.Reviews) != 0 {
 		t.Fatalf("another conversation's park changed the ledger: %+v", v)
+	}
+}
+
+func TestTaskReviewParkRequiresExternalObjectAndIdleAgent(t *testing.T) {
+	s, f, todo := newSupervisedService(t)
+	agentTurn(s, f, proto.StatusWorking, "", 0)
+	_, err := reviewErr(s, todo.ID, waitingPark())
+	if err == nil || !strings.Contains(err.Error(), "still executing") || todoNow(s, todo.ID).Supervision.parking() != nil {
+		t.Fatalf("working Agent was parked: %v", err)
+	}
+	agentTurn(s, f, proto.StatusIdle, "", 0)
+	if _, err := reviewErr(s, todo.ID, waitingPark()); err != nil {
+		t.Fatalf("idle Agent with external evidence: %v", err)
+	}
+
+	s2, _, todo2 := newSupervisedService(t)
+	missing := waitingPark()
+	missing["waiting_on"] = parkDate
+	missing["until"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	missing["evidence"] = map[string]any{"kind": "date", "next_actor": "external", "target": "a clock", "wake": "time passes"}
+	_, err = reviewErr(s2, todo2.ID, missing)
+	if err == nil || !strings.Contains(err.Error(), "observable external object") {
+		t.Fatalf("target-only date err = %v", err)
 	}
 }
 
@@ -352,6 +375,7 @@ func TestUnansweredParkedDueIsResentAndCapped(t *testing.T) {
 func TestExternalReplyReparksOnlyRemind(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	for n := 1; n <= 6; n++ {
+		agentTurn(s, f, proto.StatusIdle, "", 0)
 		if _, err := reviewErr(s, todo.ID, waitingPark()); err != nil {
 			t.Fatalf("park %d: %v", n, err)
 		}
@@ -360,6 +384,10 @@ func TestExternalReplyReparksOnlyRemind(t *testing.T) {
 		}
 	}
 	agentTurn(s, f, proto.StatusWorking, "", 0)
+	if _, err := reviewErr(s, todo.ID, waitingPark()); err == nil || !strings.Contains(err.Error(), "still executing") {
+		t.Fatalf("working Agent park err = %v", err)
+	}
+	agentTurn(s, f, proto.StatusIdle, "", 0)
 	if _, err := reviewErr(s, todo.ID, waitingPark()); err != nil {
 		t.Fatal(err)
 	}

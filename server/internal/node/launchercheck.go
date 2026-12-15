@@ -18,10 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -64,7 +64,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	if model != "" && !proto.ValidModelID(model) {
 		return proto.LauncherCheck{Error: "invalid model"}
 	}
-	if name != "claude" && !shellcmd.NameRe.MatchString(name) {
+	if name != "claude" && !validNodeLauncherName(name) {
 		return proto.LauncherCheck{Error: fmt.Sprintf("invalid launcher %q", name)}
 	}
 	if isDesktopLauncher(name) { // nothing of its own to run: the app's session runs on the app's settings
@@ -74,6 +74,15 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		return proto.LauncherCheck{Agent: "codex", Error: codexAppCheckMsg}
 	}
 	agent := n.launcherAgent(ctx, name)
+	id, profile := strings.CutPrefix(name, agyProfilePrefix)
+	if profile {
+		if _, err := n.agyChannelFor(ctx, name); err != nil {
+			return proto.LauncherCheck{Agent: agyAgent, Error: err.Error()}
+		}
+		if _, signedIn, err := readAgyProfileSignIn(n.home, id); err != nil || !signedIn {
+			return proto.LauncherCheck{Agent: agyAgent, NotLoggedIn: true, Error: "not logged in"}
+		}
+	}
 	if modelRunLauncherPurpose(ctx) && agent == agyAgent {
 		return n.agyModelRunCheck(ctx, name, model, prompts.RenderLauncherCheck())
 	}
@@ -108,19 +117,26 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	// A runtime's launcher, as a start in ctx's host runs it: where that host's engine runs only its own launchers, its
 	// provider of the name, whatever launcher of the shell's or of Persona's has it too (#8140).
 	h := n.runtimeOfIn(ctx, name)
-	if h == nil && !n.usesAgyPane(ctx, name, "") {
+	if h == nil && !profile && !n.usesAgyPane(ctx, name, "") {
 		if m, ok := n.managedLauncher(name); ok && m.AgentType() == agyAgent {
 			h = n.runtimes.launcherRuntime(agyAgent)
 		}
 	}
 	if h != nil {
 		if result, handled := n.runtimeLauncherCheck(ctx, h, name, dir, prompt, model, o.refreshQuota); handled {
+			if profile {
+				result.QuotaScope = agyProfileScope(id)
+				return result
+			}
 			h.mu.Lock()
 			runtime := h.hello.Runtime
 			h.mu.Unlock()
 			result.QuotaScope = runtimeQuotaScope(runtime, name)
 			return result
 		}
+	}
+	if profile {
+		return n.agyModelRunCheck(ctx, name, model, prompt)
 	}
 	if agent == cursorAgent && n.cursorACPEnabled() {
 		// Default Cursor health check: run `cursor-agent acp` initialize handshake and close immediately,
@@ -144,6 +160,10 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	}
 	if model != "" {
 		after += " --model " + localShellQuote(model)
+	}
+	// A shell alias can override --model. Only the model reported by the CLI can settle its quota.
+	if agent == agyAgent && model != "" {
+		after += " --output-format stream-json"
 	}
 	turn := assistantCheck{}
 	if o.assistantTurn && agent == "claude" {
@@ -182,7 +202,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	run := func(flag string) (string, error) {
 		line := script(name, dir, before+flag+after)
 		if agent == "codex" && os.Getenv(modelhttp.SourceHostsEnv) != "" {
-			line = codexShellWith(line, "")
+			line = nodekit.CodexShell(line, "")
 		}
 		cmd := loginShell(ctx, line)
 		cmd.Env = turn.env
@@ -247,6 +267,16 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 				res.Millis = r.millis
 			}
 			return res
+		}
+	} else if agent == agyAgent && model != "" {
+		out := parseAgyStreamOutput(text)
+		res.Model = out.model
+		if err == nil && out.hasResult && out.status == "SUCCESS" && strings.TrimSpace(out.response) != "" {
+			res.OK, res.Answer = true, clipText(textfmt.StripTerminalEscapes(out.response), 200)
+			return res
+		}
+		if out.errMsg != "" {
+			text = out.errMsg
 		}
 	} else if err == nil && text != "" {
 		lines := strings.Split(textfmt.StripTerminalEscapes(text), "\n")
@@ -430,7 +460,7 @@ func (n *Node) agyNativeNotLoggedIn() bool {
 		}
 		agyDir = filepath.Join(n.home, ".gemini", "antigravity-cli")
 	}
-	info, err := os.Stat(filepath.Join(agyDir, "antigravity-oauth-token"))
+	info, err := os.Stat(agyActiveTokenPath(agyDir))
 	if err == nil && info.Size() > 0 {
 		return false
 	}
@@ -451,7 +481,9 @@ func (n *Node) agyModelRunCheck(ctx context.Context, name, model, prompt string)
 	rt := n.runtimeOf(name)
 	builtinAgyBacked := false
 	quotaScope := ""
-	if rt != nil && !managed {
+	if id, profile := strings.CutPrefix(name, agyProfilePrefix); profile {
+		quotaScope = agyProfileScope(id)
+	} else if rt != nil && !managed {
 		if !n.isBuiltinAgyRuntime(rt) {
 			return proto.LauncherCheck{
 				Agent: agyAgent,
@@ -552,6 +584,9 @@ func (n *Node) agyRemoteWrapperCheck(ctx context.Context, name string) proto.Lau
 }
 
 func (n *Node) launcherAgent(ctx context.Context, name string) string {
+	if strings.HasPrefix(name, agyProfilePrefix) {
+		return agyAgent
+	}
 	if m, managed := n.managedLauncher(name); managed {
 		return m.AgentType()
 	}

@@ -57,6 +57,14 @@ func TestForegroundStallRequiresCurrentForegroundEvidence(t *testing.T) {
 	}
 }
 
+func TestDaemonDoesNotDeferStuckWatch(t *testing.T) {
+	now := time.Now()
+	s := proto.Session{UpdatedAt: now.Add(-time.Hour), Background: []proto.BackgroundTask{{Kind: "monitor", Daemon: true, StartedAt: now}}}
+	if DefersStuckWatch(s, now, false) || !LastSessionProgress(s).Equal(s.UpdatedAt) {
+		t.Fatal("a standing schedule counted as progress")
+	}
+}
+
 func TestAliveBackgroundShellRequiresProgress(t *testing.T) {
 	now := time.Date(2026, 12, 5, 13, 14, 15, 0, time.UTC)
 	for _, tc := range []struct {
@@ -78,5 +86,24 @@ func TestAliveBackgroundShellRequiresProgress(t *testing.T) {
 				t.Fatalf("alive = %t, want %t", got, tc.alive)
 			}
 		})
+	}
+}
+
+func TestBackgroundShellWaitDefersStuckWatch(t *testing.T) {
+	now := time.Now()
+	c := proto.Session{
+		Status: proto.StatusIdle, State: proto.StateWorking, BackgroundWorking: true, BackgroundWaiting: true,
+		Background: []proto.BackgroundTask{{Kind: proto.BackgroundTaskKindShell, StartedAt: now.Add(-2 * time.Hour)}},
+	}
+	if !DefersStuckWatch(c, now, false) {
+		t.Fatal("passive wait raised an ordinary stuck signal")
+	}
+	if DefersStuckWatch(c, now, true) {
+		t.Fatal("shell wait hid an overdue park")
+	}
+	c.BackgroundWaiting = false
+	c.BackgroundStalledSince = proto.UnixTime32Of(now.Add(-time.Hour))
+	if DefersStuckWatch(c, now, false) {
+		t.Fatal("stalled shell suppressed the stuck signal")
 	}
 }

@@ -3,6 +3,7 @@ package persona.spacepro.ui
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -51,7 +52,9 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,7 +77,6 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.platform.ViewPoint
 import kotlinx.coroutines.delay
 import persona.core.contracts.Machine
-import persona.core.contracts.api.ConnectionState
 import persona.spacepro.R
 import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.pairing.QrPairingScanActivity
@@ -150,6 +152,15 @@ private fun CockpitContent(
         state.settingsOpen ||
         state.activeWebDestination != null
 
+    // Keep the cockpit mounted, but exclude every spatial root until the switcher finishes fading out.
+    val switcher = remember { MutableTransitionState(false) }
+    switcher.targetState = state.quickSwitcherAvailable && state.quickSwitcherOpen
+    val cockpitSemantics = if (switcher.currentState || !switcher.isIdle) {
+        Modifier.clearAndSetSemantics { hideFromAccessibility() }
+    } else {
+        Modifier
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -205,7 +216,7 @@ private fun CockpitContent(
                 true
             },
     ) {
-        Row(modifier = Modifier.fillMaxSize()) {
+        Row(modifier = cockpitSemantics.fillMaxSize()) {
             AnimatedVisibility(
                 visible = state.workspaceMode != WorkspaceMode.Unpaired && !state.sidebarCollapsed,
                 enter = fadeIn(tween(180)) + expandHorizontally(tween(220)),
@@ -248,6 +259,20 @@ private fun CockpitContent(
                     notice?.let {
                         NoticeStrip(notice = it, onDismiss = controller::dismissBannerNotice)
                     }
+                }
+
+                val liveCompat = (state.workspaceMode as? WorkspaceMode.Live)
+                    ?.connectionState
+                    ?.spatialPresentation()
+                    ?.takeIf { it.isCompatibilityBlocked }
+                if (liveCompat != null &&
+                    activeSlot != MainContentSlot.Settings &&
+                    activeSlot != MainContentSlot.Agents
+                ) {
+                    SpatialConnectionWarningBanner(
+                        presentation = liveCompat,
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp),
+                    )
                 }
 
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -312,6 +337,7 @@ private fun CockpitContent(
                                 onOpenVoiceOrb = { PicoOsHooks.openVoiceOrbWindow(context) },
                                 sshTunnel = sshTunnel,
                                 sshActions = sshActions,
+                                prepareWebViewSession = controller::prepareWebViewSession,
                             )
                             }
 
@@ -353,6 +379,7 @@ private fun CockpitContent(
                                             controller.openHubWebDestination(null)
                                             controller.openSettings(SettingsSection.Connection)
                                         },
+                                        prepareWebViewSession = controller::prepareWebViewSession,
                                     )
                                 }
                             }
@@ -403,7 +430,7 @@ private fun CockpitContent(
                 onClick = {
                     controller.selectPrimaryDestination(PrimaryDestination.Assistant)
                 },
-                modifier = Modifier.semantics(mergeDescendants = true) {
+                modifier = cockpitSemantics.semantics(mergeDescendants = true) {
                     contentDescription = assistantTabLabel
                     role = Role.Tab
                 },
@@ -415,7 +442,7 @@ private fun CockpitContent(
                     )
                 },
                 badge = if (state.assistantNeedsYouCount > 0) {
-                    { NumberBadge(number = state.assistantNeedsYouCount) }
+                    { NumberBadge(number = state.assistantNeedsYouCount, modifier = cockpitSemantics) }
                 } else null,
                 supportContent = { Text(text = assistantTabLabel, style = spatialMetaStyle()) },
             )
@@ -424,7 +451,7 @@ private fun CockpitContent(
                 onClick = {
                     controller.selectPrimaryDestination(PrimaryDestination.Agents)
                 },
-                modifier = Modifier.semantics(mergeDescendants = true) {
+                modifier = cockpitSemantics.semantics(mergeDescendants = true) {
                     contentDescription = agentsTabLabel
                     role = Role.Tab
                 },
@@ -436,7 +463,7 @@ private fun CockpitContent(
                     )
                 },
                 badge = if (state.agentNeedsYouCount > 0) {
-                    { NumberBadge(number = state.agentNeedsYouCount) }
+                    { NumberBadge(number = state.agentNeedsYouCount, modifier = cockpitSemantics) }
                 } else null,
                 supportContent = { Text(text = agentsTabLabel, style = spatialMetaStyle()) },
             )
@@ -447,19 +474,22 @@ private fun CockpitContent(
                 followViewpoints = setOf(ViewPoint.Front, ViewPoint.Right),
                 placement = SubwindowPlacement.Right,
             ) {
-                CockpitDetail(state, controller, state.subwindowMode, photoActions, onClose = controller::closeSubwindow)
+                Box(modifier = cockpitSemantics) {
+                    CockpitDetail(state, controller, state.subwindowMode, photoActions, onClose = controller::closeSubwindow)
+                }
             }
         }
 
         // Canonical Persona visionOS / PICO OS 6 bottom "Needs You" ornament (hidden when count == 0).
         VisionNeedsYouOrnament(
+            modifier = cockpitSemantics,
             waitingCount = state.needsYouCount,
             followPoints = followPoints,
             onGo = controller::reviewNextNeedsYou,
         )
 
         AnimatedVisibility(
-            visible = state.quickSwitcherOpen,
+            visibleState = switcher,
             enter = fadeIn(tween(150)),
             exit = fadeOut(tween(120)),
         ) {
@@ -542,17 +572,6 @@ private fun CockpitContextPane(
 ) {
     val palette = LocalSpatialPalette.current
     var workspaceExpanded by rememberSaveable { mutableStateOf(false) }
-    val workspaceItems = remember {
-        listOf(
-            HubWebDestination.Inbox,
-            HubWebDestination.Todos,
-            HubWebDestination.Knowledge,
-            HubWebDestination.TokenUsage,
-            HubWebDestination.Machines,
-            HubWebDestination.Extensions,
-        )
-    }
-
     Column(
         modifier = Modifier
             .fillMaxHeight()
@@ -667,7 +686,7 @@ private fun CockpitContextPane(
                     )
                 }
 
-                if (workspaceExpanded) items(workspaceItems, key = { "ws-${it.name}" }) { dest ->
+                if (workspaceExpanded) items(SpatialEntries.workbenches, key = { "ws-${it.name}" }) { dest ->
                     val badgeMeta = workspaceBadgeMeta(state, dest)
                     val isSelected = !state.settingsOpen && state.activeWebDestination == dest
                     ContextPaneRow(
@@ -781,21 +800,23 @@ private fun BrandStatusHeader(
     onCollapseSidebar: () -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
-    val (statusRes, dotColor) = when (val mode = state.workspaceMode) {
+    val (statusRes, dotColor, labelColor) = when (val mode = state.workspaceMode) {
         WorkspaceMode.Unpaired -> when {
-            state.autoPairingInProgress -> Pair(R.string.spacepro_connecting_badge, palette.accent)
-            state.localHubProbe.detected -> Pair(R.string.spacepro_local_hub_detected_title, palette.unreadDot)
-            state.localHubProbe.probing -> Pair(R.string.spacepro_connecting_badge, palette.accent)
-            else -> Pair(R.string.spacepro_offline_badge, PicoTheme.colorScheme.labelTertiary)
+            state.autoPairingInProgress -> Triple(R.string.spacepro_connecting_badge, palette.accent, PicoTheme.colorScheme.labelSecondary)
+            state.localHubProbe.detected -> Triple(R.string.spacepro_local_hub_detected_title, palette.unreadDot, palette.positiveText)
+            state.localHubProbe.probing -> Triple(R.string.spacepro_connecting_badge, palette.accent, PicoTheme.colorScheme.labelSecondary)
+            else -> Triple(R.string.spacepro_offline_badge, PicoTheme.colorScheme.labelTertiary, PicoTheme.colorScheme.labelSecondary)
         }
-        WorkspaceMode.Demo -> Pair(R.string.spacepro_demo_badge, palette.accent)
-        is WorkspaceMode.Live -> when (mode.connectionState) {
-            ConnectionState.Online -> Pair(R.string.spacepro_hub_live_connected, palette.unreadDot)
-            ConnectionState.Connecting -> Pair(R.string.spacepro_connecting_badge, palette.accent)
-            else -> Pair(R.string.spacepro_offline_badge, PicoTheme.colorScheme.labelTertiary)
+        WorkspaceMode.Demo -> Triple(R.string.spacepro_demo_badge, palette.accent, PicoTheme.colorScheme.labelSecondary)
+        is WorkspaceMode.Live -> {
+            val presentation = mode.connectionState.spatialPresentation()
+            Triple(
+                presentation.badgeRes,
+                presentation.tone.dotColor(palette, PicoTheme.colorScheme),
+                presentation.tone.labelColor(palette, PicoTheme.colorScheme),
+            )
         }
     }
-    val labelColor = if (dotColor == palette.unreadDot) palette.positiveText else PicoTheme.colorScheme.labelSecondary
 
     Row(
         modifier = Modifier.fillMaxWidth().padding(start = 8.dp, top = 2.dp, bottom = 2.dp),
@@ -821,6 +842,7 @@ private fun BrandStatusHeader(
                     style = spatialMetaStyle(),
                     color = labelColor,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -1088,6 +1110,7 @@ internal fun NoticeStrip(notice: String, onDismiss: () -> Unit) {
  */
 @Composable
 private fun VisionNeedsYouOrnament(
+    modifier: Modifier,
     waitingCount: Int,
     followPoints: Set<ViewPoint>,
     onGo: () -> Unit,
@@ -1113,6 +1136,7 @@ private fun VisionNeedsYouOrnament(
 
     Toolbar(followViewpoints = followPoints) {
         AnimatedVisibility(
+            modifier = modifier,
             visible = visible,
             enter = SpatialMotion.OrnamentEnter,
             exit = SpatialMotion.OrnamentExit,

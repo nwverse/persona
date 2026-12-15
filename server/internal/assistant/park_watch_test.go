@@ -18,6 +18,43 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
+	for _, tool := range []string{"task_review", "report_to_supervisor", "wait_until"} {
+		for trigger, pattern := range map[string]any{"match_any": []string{"success", "failed"}, "match_regex": "success|failed"} {
+			t.Run(tool+"/"+trigger, func(t *testing.T) {
+				s, _, task := newSupervisedService(t)
+				holdDigest(s)
+				st := &parkWatchTestStore{memStore: &memStore{}}
+				s.setStore(func() Store { return st })
+				enableWaitUntilForTest(t, s)
+				setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "box" })
+				condition := map[string]any{"machine": "box", "command": "gh run list", "trigger": trigger, trigger: pattern}
+				if tool == "task_review" {
+					a := parkEvidenceArgs("watch")
+					a["waiting_on"] = parkExternalEvent
+					a["evidence"].(map[string]any)["watch"] = condition
+					if _, err := reviewErr(s, task.ID, a); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					args := map[string]any{"reason": "Build status", "watch": condition}
+					if tool == "report_to_supervisor" {
+						args = map[string]any{"kind": "blocked", "text": "Waiting for build", "watch": map[string]any{"condition": condition, "until": "1h", "target": "Build", "wake": "Terminal status"}}
+					}
+					raw, _ := json.Marshal(args)
+					if res := s.agentTool(t.Context(), "box", "s1", tool, raw); res.IsError {
+						t.Fatal(resultText(res))
+					}
+				}
+				p := todoNow(s, task.ID).Supervision.parking()
+				if p == nil || p.Evidence == nil || p.Evidence.Watch == nil || p.Evidence.Watch.Trigger != trigger {
+					t.Fatalf("watch %s not persisted", trigger)
+				}
+			})
+		}
+	}
+}
+
 func TestParkWatchWakeIsRoundScopedAndDoesNotComplete(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)
@@ -62,6 +99,7 @@ type parkWatchTestStore struct {
 	row        db.ParkWatchRow
 	writes     int
 	controlErr error
+	granted    map[string]bool // computer + "\n" + command → approved; only a set map keeps ApproveParkWatch's grants
 }
 
 func (st *parkWatchTestStore) PutParkWatch(_ context.Context, r db.ParkWatchRow) error {
@@ -76,10 +114,13 @@ func (st *parkWatchTestStore) FinishParkWatch(_ context.Context, r db.ParkWatchR
 	st.writes++
 	return true, nil
 }
-func (st *parkWatchTestStore) ParkWatchApproved(context.Context, string, string) (bool, error) {
-	return false, nil
+func (st *parkWatchTestStore) ParkWatchApproved(_ context.Context, machine, command string) (bool, error) {
+	return st.granted[machine+"\n"+command], nil
 }
-func (st *parkWatchTestStore) ApproveParkWatch(context.Context, string, string, string, time.Time) error {
+func (st *parkWatchTestStore) ApproveParkWatch(_ context.Context, machine, command, _ string, _ time.Time) error {
+	if st.granted != nil {
+		st.granted[machine+"\n"+command] = true
+	}
 	return nil
 }
 func (st *parkWatchTestStore) ControlParkWatch(context.Context, string, time.Time, bool, time.Time) (bool, error) {
@@ -144,7 +185,8 @@ func TestParkWatchControlsRejectStaleRound(t *testing.T) {
 }
 
 func TestParkWatchUnsupportedNodeFailsThreeTimesWithoutExecution(t *testing.T) {
-	s, _, task := newSupervisedService(t)
+	s, f, task := newSupervisedService(t)
+	f.answerNode(proto.MethodWatchCheck, func(string, json.RawMessage) (any, error) { return nil, errWatchUnavailable })
 	holdDigest(s)
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s.setStore(func() Store { return st })
@@ -173,13 +215,14 @@ func TestParkWatchUnsupportedNodeFailsThreeTimesWithoutExecution(t *testing.T) {
 		t.Fatal("third failure did not request review")
 	}
 	o := got.Supervision.Reviews[len(got.Supervision.Reviews)-1].WatchObservation
-	if o == nil || o.Failures != 3 || !o.FailureTold || o.Hit {
+	if o == nil || o.Failures != 3 || !o.FailureTold || o.Hit || !strings.Contains(o.FailureMessage(), errWatchUnavailable.Error()) {
 		t.Fatal("failure misreported as a hit")
 	}
 }
 
 func TestAgentWaitWatchFailureEndsAndWakesOriginalWorker(t *testing.T) {
 	s, f, task := newSupervisedService(t)
+	f.answerNode(proto.MethodWatchCheck, func(string, json.RawMessage) (any, error) { return nil, errWatchUnavailable })
 	holdDigest(s)
 	enableWaitUntilForTest(t, s)
 	f.setSessions("box", reviewWorker(proto.StatusIdle))
@@ -440,7 +483,7 @@ func TestParkWatchOwnerOnlyCommandIsEscalatedByTheReviewer(t *testing.T) {
 	if st.grants() != 0 {
 		t.Fatal("refused allow granted the command")
 	}
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"interaction_id": ix.ID, "why_owner": "priority",
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "interaction_id": ix.ID, "why_owner": "priority",
 		"reason": "The watch pipes its output and only the owner allows that", "recommend": "Allow"}); err != nil {
 		t.Fatal(err)
 	}

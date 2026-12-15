@@ -7,10 +7,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -35,7 +36,7 @@ type logicalDeviceState struct {
 	sweepAfter [2]string
 	watches    map[[2]string]json.RawMessage
 	// handoffs holds back, for a while, a handoff for the defaults that failed (follow_handoff.go).
-	handoffs followHandoffs
+	handoffs convswitch.FollowHandoffs
 }
 
 // logicalIndex is for display projections. Callers that act on the index or make a
@@ -552,7 +553,7 @@ func isMissingTranscriptErr(err error) bool {
 
 // Empty runtime generations are not model turns. Recovery needs explicit
 // first-message/preparation evidence, zero durable coverage and no dispatch.
-func (s *Service) isZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+func (s *Service) isZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
 	if c == nil || seg.Ordinal <= 1 || seg.State != "active" || seg.FrozenEnd != nil {
 		return false
 	}
@@ -602,7 +603,7 @@ func (s *Service) isZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalCo
 // first turn (Claude Code writes its transcript a few seconds after the input arrives). Until then the segment holds
 // nothing readable, and the earlier segments are intact. Only while its physical session is listed live: a dispatched
 // segment whose session is gone (or not known to be there) lost real history and stays refused.
-func (s *Service) isFirstTranscriptPendingSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+func (s *Service) isFirstTranscriptPendingSegment(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
 	if c == nil || seg.Ordinal <= 1 || seg.State != "active" || seg.FrozenEnd != nil || seg.SourceHistory != "" || seg.SourceRevision != 0 {
 		return false
 	}
@@ -642,7 +643,7 @@ func (s *Service) isFirstTranscriptPendingSegment(ctx context.Context, c *db.Log
 // answered with no transcript or no generation: true reads it as an empty span instead of refusing the whole
 // conversation with missing_generation / not_found, which clients show as a failed sync while its first message is
 // being delivered. Switch and recovery decisions keep isZeroTurnPreparedSegment's stricter proof.
-func (s *Service) isUnwrittenSegmentReadable(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+func (s *Service) isUnwrittenSegmentReadable(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
 	return s.isZeroTurnPreparedSegment(ctx, c, seg) || s.isFirstTranscriptPendingSegment(ctx, c, seg)
 }
 
@@ -681,11 +682,11 @@ func (s *Service) physicalSessionMissing(ctx context.Context, machine, session s
 	return s.probeUnlistedSession(ctx, machine, session, false) == sessionPresenceMissing
 }
 
-func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlog.Segment) bool {
+func (s *Service) physicalSegmentMissing(ctx context.Context, seg logwire.Segment) bool {
 	return s.physicalSessionMissing(ctx, seg.MachineID, seg.SessionID)
 }
 
-func (s *Service) isVanishedZeroTurnSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+func (s *Service) isVanishedZeroTurnSegment(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
 	return s.isZeroTurnPreparedSegment(ctx, c, seg) && s.physicalSegmentMissing(ctx, seg)
 }
 

@@ -288,6 +288,43 @@ func (b *ttsBridge) Cancel() {
 	signalChan(b.wake)
 }
 
+// CancelTurn aborts a single queued or active turn by generation without disturbing other turns.
+// Never blocks.
+func (b *ttsBridge) CancelTurn(gen uint64) bool {
+	if gen == 0 {
+		return false
+	}
+	b.mu.Lock()
+	if b.closed || gen <= b.cancelBefore.Load() {
+		b.mu.Unlock()
+		return false
+	}
+	if b.running != nil && b.running.gen == gen {
+		cancel := b.running.cancel
+		b.mu.Unlock()
+		cancel()
+		b.mu.Lock()
+		b.updateActiveLocked()
+		b.mu.Unlock()
+		signalChan(b.wake)
+		return true
+	}
+	for i, p := range b.pending {
+		if p.gen == gen {
+			b.pending = append(b.pending[:i], b.pending[i+1:]...)
+			b.cancelled = append(b.cancelled, p.gen)
+			cancel := p.cancel
+			b.updateActiveLocked()
+			b.mu.Unlock()
+			cancel()
+			signalChan(b.wake)
+			return true
+		}
+	}
+	b.mu.Unlock()
+	return false
+}
+
 // Active reports whether any uncancelled turn is currently running or queued. Never blocks.
 func (b *ttsBridge) Active() bool {
 	return b.active.Load()
@@ -331,7 +368,7 @@ func (b *ttsBridge) cancelAllLocked() context.CancelFunc {
 }
 
 func (b *ttsBridge) updateActiveLocked() {
-	hasRunning := b.running != nil && b.running.gen > b.cancelBefore.Load()
+	hasRunning := b.running != nil && b.running.gen > b.cancelBefore.Load() && b.running.ctx.Err() == nil
 	b.active.Store(!b.closed && (hasRunning || len(b.pending) > 0))
 }
 
@@ -354,7 +391,7 @@ func (b *ttsBridge) turnForGenLocked(gen uint64) *ttsTurn {
 	if b.closed || gen == 0 || gen <= b.cancelBefore.Load() {
 		return nil
 	}
-	if b.running != nil && b.running.gen == gen {
+	if b.running != nil && b.running.gen == gen && b.running.ctx.Err() == nil {
 		return b.running
 	}
 	for _, p := range b.pending {

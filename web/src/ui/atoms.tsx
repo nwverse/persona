@@ -117,7 +117,7 @@ export function StatePill({ state, awaiting = false, waiting = false, dot = true
   const reply = awaiting && state === "idle";
   const bg = waiting && state === "working";
   return (
-    <span className={`inline-flex h-5 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 text-[11px] font-medium ${reply ? "bg-field text-green" : bg ? "bg-field text-ink-2" : tone[state]}`} data-bg-waiting={bg || undefined} data-state-pill="">
+    <span className={`inline-flex min-h-5 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] leading-tight font-medium ${reply ? "bg-field text-green" : bg ? "bg-field text-ink-2" : tone[state]}`} data-bg-waiting={bg || undefined} data-state-pill="">
       {dot && (state === "working" || state === "needs_you") && <StatusMark state={state} size="sm" label={false} waiting={bg} />}
       {reply ? stateName("awaits_reply") : bg ? stateName("bg_waiting") : STATE_LABEL[state]}
     </span>
@@ -227,7 +227,7 @@ export function Button({
   /** The button, for a page that hands the focus back to it (not the link's: `href` draws an <a>). */
   ref?: React.Ref<HTMLButtonElement>;
 }) {
-  const base = cx("button-press inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-control px-3 text-[12.5px] font-medium", size === "sm" ? "h-7" : "h-8");
+  const base = cx("button-press inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-control px-3 py-1 text-[12.5px] font-medium", size === "sm" ? "min-h-7" : "min-h-8");
   if (href && !disabled && !busy) {
     // an <a> is never :enabled, so the link has its own hover / press
     const links: Record<BtnTone, string> = {
@@ -300,7 +300,7 @@ export function pillClass({ tone, size, wrap }: { tone?: PillTone; size?: "sm"; 
   return cx(
     "items-center rounded-full text-[11px] font-medium",
     size === "sm" ? "px-1" : "px-1.5",
-    wrap ? "min-h-5 max-w-full whitespace-normal break-words py-0.5" : "h-5 shrink-0 whitespace-nowrap",
+    wrap ? "min-h-5 max-w-full whitespace-normal break-words py-0.5 leading-tight" : "min-h-5 shrink-0 whitespace-nowrap py-0.5 leading-tight",
     tone === "accent" ? "bg-accent-tint text-accent-ink" : tone === "green" ? "bg-green-tint text-green" : tone === "red" ? "bg-red-tint text-red" : tone === "orange" ? "bg-orange-tint text-orange" : tone === "outline" ? "border border-line" : "bg-inset text-ink-2 shadow-hairline",
   );
 }
@@ -520,6 +520,22 @@ export function Menu({
   }
   // the key handler is registered once and reads this: what the menu is now
   const actives = levels.map((level, depth) => level.findIndex((item) => item.key === activeKeys[depth]));
+  // A field that keeps the typing (a combobox or a text box) owns the focus and names the highlighted row on itself, as
+  // its role allows; the menu panel that supports aria-activedescendant is not focused there. Read the row id after every
+  // commit so a newly opened submenu is covered, and restore the field's own value when it clears or closes.
+  const keepsTyping = keepsTypingFocus(opener ?? anchor);
+  useLayoutEffect(() => {
+    const owner = opener ?? anchor;
+    if (!owner || !keepsTypingFocus(owner)) return;
+    const active = rows.current[openPath.length]?.[actives[openPath.length] ?? -1]?.id;
+    if (!active) return;
+    const previous = owner.getAttribute("aria-activedescendant");
+    owner.setAttribute("aria-activedescendant", active);
+    return () => {
+      if (previous === null) owner.removeAttribute("aria-activedescendant");
+      else owner.setAttribute("aria-activedescendant", previous);
+    };
+  });
   const live = useRef({ levels, actives, subs, confirming, renaming, busy });
   live.current = { levels, actives, subs, confirming, renaming, busy };
 
@@ -729,9 +745,9 @@ export function Menu({
 
   return createPortal(
     <>
-      <MenuPanel {...panelProps(0)} place={{ anchor, point, align, side, width }} header={header} headerAsWritten={headerAsWritten} />
+      <MenuPanel {...panelProps(0)} takeFocus={!keepsTyping && subs.length === 0} place={{ anchor, point, align, side, width }} header={header} headerAsWritten={headerAsWritten} />
       {subs.map((s, i) => (
-        <MenuPanel key={`${s.from}-${i}`} {...panelProps(i + 1)} place={{ rect: s.rect, width }} loading={s.loading} loadError={s.error} />
+        <MenuPanel key={`${s.from}-${i}`} {...panelProps(i + 1)} takeFocus={!keepsTyping && i === subs.length - 1} place={{ rect: s.rect, width }} loading={s.loading} loadError={s.error} />
       ))}
     </>,
     container ?? document.body,
@@ -763,10 +779,20 @@ type Place =
   | { anchor: HTMLElement | null; point?: { x: number; y: number }; align: "left" | "right"; side: "top" | "bottom"; width: number; rect?: undefined }
   | { rect: { left: number; right: number; top: number; bottom: number }; width: number };
 
+/** The trigger keeps the DOM focus only when it takes the typing: an input, a textarea, an editable, or a field that says
+ *  it is a combobox, a textbox or a searchbox. All of those carry an implicit or explicit role (textbox, searchbox,
+ *  combobox) that honors aria-activedescendant. Any other trigger (a plain button, a row's ⋯) hands the focus to the menu. */
+function keepsTypingFocus(el: HTMLElement | null): boolean {
+  if (!el || typeof el.getAttribute !== "function") return false;
+  if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable) return true;
+  const role = el.getAttribute("role");
+  return role === "combobox" || role === "textbox" || role === "searchbox";
+}
+
 /** One level of a menu: the rows, the highlight gliding under them, a rename input or a failure where they call for it. */
 function MenuPanel({
   id, depth, inSidePanel, items, active, confirming, renaming, busy, failure, rows: report, keyed, place, header, headerAsWritten, loading, loadError,
-  onHover, onEnter, onLeave, onChoose, onRename, onCancelRename,
+  onHover, onEnter, onLeave, onChoose, onRename, onCancelRename, takeFocus,
 }: {
   id: string;
   depth: number;
@@ -791,6 +817,8 @@ function MenuPanel({
   onChoose: (i: number) => void;
   onRename: (it: MenuItem, name: string) => void;
   onCancelRename: () => void;
+  /** A plain trigger cannot carry aria-activedescendant: the deepest open panel takes the focus and names its row. */
+  takeFocus?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const els = useRef<(HTMLElement | null)[]>([]);
@@ -801,6 +829,12 @@ function MenuPanel({
   const [more, setMore] = useState({ up: false, down: false });
   const narrow = useMedia(NARROW_QUERY);
   report(els.current);
+  // The focus enters only once placement has made the panel visible: Chromium ignores focus on visibility:hidden.
+  // It moves to a submenu as that opens and back to its parent as that closes; a re-render keeps the focus where a
+  // pointer or a key put it. No delayed focus can land after the menu has closed.
+  useLayoutEffect(() => {
+    if (takeFocus && pos.visibility !== "hidden") ref.current?.focus({ preventScroll: true });
+  }, [takeFocus, pos.visibility]);
   // only lines to read (#4054): a popover that explains something, not a menu to choose from
   const reading = items.length > 0 && items.every((it) => it.note);
   const root = place.rect === undefined;
@@ -870,12 +904,17 @@ function MenuPanel({
 
   useLayoutEffect(() => {
     const el = els.current[active];
+    const panel = ref.current;
+    if (panel) {
+      if (el?.id) panel.setAttribute("aria-activedescendant", el.id);
+      else panel.removeAttribute("aria-activedescendant");
+    }
     setBox(el ? { top: el.offsetTop, height: el.offsetHeight } : null);
     // the keys moved the highlight to a row the cut hides (or the fade covers): the menu scrolls it into view. Not
     // for the pointer, whose row is in view already, so the menu never scrolls under it
     if (el && ref.current && keyed.current) reveal(ref.current, el);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `keyed` is a ref
-  }, [active]);
+  }, [active, renaming]);
 
   const measureMore = () => {
     const el = ref.current;
@@ -891,10 +930,11 @@ function MenuPanel({
     <div
       ref={ref}
       role={reading ? "dialog" : "menu"}
+      tabIndex={-1}
       aria-label={reading ? (header ?? items[0].label) : undefined}
       data-menu={id}
       data-side-panel={inSidePanel ? "" : undefined}
-      className="fixed z-50 max-h-[calc(100dvh-(--spacing(4)))] overflow-y-auto rounded-card bg-surface p-1 shadow-overlay"
+      className="fixed z-50 max-h-[calc(100dvh-(--spacing(4)))] overflow-y-auto rounded-card bg-surface p-1 shadow-overlay outline-none"
       style={{ ...pos, animation: "pop-in 180ms var(--ease-spring) both", transformOrigin: from.origin, ["--pop-dy" as string]: from.dy }}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
@@ -976,8 +1016,9 @@ function MenuPanel({
 }
 
 function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item: MenuItem; asking: boolean; working: boolean; refCb: (el: HTMLElement | null) => void; onHover: () => void; onChoose: () => void }) {
+  const rowId = useId();
   const accel = accelLabel(it);
-  const detailId = `${useId()}-detail`;
+  const detailId = `${rowId}-detail`;
   const label = rowLabel(it, asking ? it.key : null);
   const detail = asking && it.confirmDetail ? it.confirmDetail : it.detail;
   // A confirm-gated row is red only once it is actually asking; `danger` stays red at rest (#27077).
@@ -986,6 +1027,7 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
   const tag = it.tag && <span className="ml-1.5 inline-block rounded-[5px] bg-ai-tint px-1.5 align-[1px] text-[10.5px] leading-[1.5] font-medium whitespace-nowrap text-ai">{it.tag}</span>;
   return (
     <button
+      id={rowId}
       ref={refCb}
       role={it.radio ? "menuitemradio" : it.checkbox ? "menuitemcheckbox" : "menuitem"}
       type="button"
@@ -1002,10 +1044,9 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
       className={cx(
         "relative z-10 flex w-full items-center gap-2 rounded-[10px] px-2 pointer-coarse:min-h-11 text-left text-[12.5px] disabled:opacity-40",
         it.wrap || detail ? "min-h-8 py-1.5" : "h-8",
-        dangerNow ? "text-red" : accentNow ? "text-mode-acts" : "text-ink",
+        dangerNow ? "text-red" : accentNow ? "text-mode-acts" : it.dim ? "text-ink-2" : "text-ink",
         asking && "bg-red-tint font-medium",
         it.current && !asking && "bg-hover-2 font-medium",
-        it.dim && "opacity-55",
       )}
     >
       {it.state && <StatusMark state={it.state} />}
@@ -1336,7 +1377,8 @@ export function Dialog({
             <IconButton icon="x" label={t("ui-atoms.close")} onClick={onClose} size={26} iconSize={14} />
           </div>
         )}
-        <div ref={body} data-dialog-body className={cx("min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-2 pb-4 [overflow-anchor:none]", !shown.footer && "max-sm:pb-[calc(16px+env(safe-area-inset-bottom))]")}>{shown.children}</div>
+        {/* text-meta: what the body does not size itself reads a step under the 14 px title, not at the page's 16 px */}
+        <div ref={body} data-dialog-body className={cx("min-h-0 flex-1 overflow-y-auto overscroll-contain text-meta [overflow-anchor:none] pt-2 pb-4 px-4", !shown.footer && "max-sm:pb-[calc(16px+env(safe-area-inset-bottom))]")}>{shown.children}</div>
         {/* data-dialog-footer: what a toast on a phone keeps clear of (Toasts) */}
         {shown.footer && <div data-dialog-footer className="flex shrink-0 items-center justify-end gap-2 border-t border-line bg-inset px-4 py-2.5 max-sm:pb-[calc(10px+env(safe-area-inset-bottom))]">{shown.footer}</div>}
       </div>

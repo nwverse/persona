@@ -71,7 +71,7 @@ export function ConnectionPillView({ conn, link, open, onToggle, details, contai
   return (
     <div ref={containerRef} className="pointer-events-auto relative flex flex-col items-center">
       {allowDetails ? (
-        /* ui-placement-ok: projected connection-details disclosure trigger */
+        /* projected connection-details disclosure trigger */
         <button
           type="button"
           onClick={onToggle}
@@ -119,6 +119,8 @@ export function ConnectionPill({ deps }: { deps?: ConnectionPillDeps } = {}) {
 function DefaultStoreConnectionPill({ deps }: { deps?: ConnectionPillDeps }) {
   const conn = useStore((s) => s.conn);
   const link = useStore((s) => s.link);
+  const compatIssue = useStore((s) => s.compatIssue);
+  if (compatIssue) return null;
   return <ConnectionPillBody conn={conn} link={link} deps={deps} />;
 }
 
@@ -223,7 +225,7 @@ export function ConnectionDetailsView({ conn, link, now, trying, onRetry }: Conn
           </ul>
         )}
         {phase !== "online" && (
-          /* ui-placement-ok: host-protected reconnect control inside connection details */
+          /* host-protected reconnect control inside connection details */
           <Button tone="primary" icon="retry" busy={trying} onClick={onRetry} className="w-full">
             {t("lib-connection.retry_now")}
           </Button>

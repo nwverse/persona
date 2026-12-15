@@ -184,7 +184,8 @@ type SettingsView struct {
 	// defaultPermissionMode is new conversations' permission mode ("": the built-in default).
 	defaultPermissionMode string
 	// limitFallbacks are the launchers a usage limit falls back to, as saved (CleanLimitFallbacks cleans them).
-	limitFallbacks []string
+	limitFallbacks          []string
+	automaticLimitFallbacks bool
 
 	collaborationRoles bool
 }
@@ -194,6 +195,11 @@ type SettingsView struct {
 func NewSettingsView(machineID, main, mainRouteMachine, launcher, defaultPermissionMode string, limitFallbacks []string, collaborationRoles bool) SettingsView {
 	return SettingsView{machineID: machineID, main: main, mainRouteMachine: mainRouteMachine, launcher: launcher,
 		defaultPermissionMode: defaultPermissionMode, limitFallbacks: limitFallbacks, collaborationRoles: collaborationRoles}
+}
+
+func (view SettingsView) WithAutomaticLimitFallbacks(enabled bool) SettingsView {
+	view.automaticLimitFallbacks = enabled
+	return view
 }
 
 // The purposes the rest of the assistant runs its models under, declared with the list that names them.
@@ -252,8 +258,8 @@ var ModelPurposes = []ModelPurpose{
 	// Tagging what a conversation says with information categories (info_tag.go, #13246): short calls with no tools,
 	// always on Sorting's model.
 	sharedModelPurpose(ModelPurpose{ID: PurposeInfoTag, Group: "group_triage", Kind: "api"}, "inbox.triage"),
-	// Sorting a quick capture into a track and tagging it, in one call (capture_sort.go, #13502): Sorting's model
-	// until it is given its own.
+	// Sorting a quick capture into a track and tagging it, in one call (assistant/captures/capture_sort.go, #13502):
+	// Sorting's model until it is given its own.
 	sharedModelPurpose(ModelPurpose{ID: PurposeCaptureSort, Group: "group_triage", Kind: "api"}, "inbox.triage"),
 	// Judging which conversation turns set direction or reach a conclusion for timeline highlights
 	// (assistant/views/timeline_importance.go, #18813): short calls with no tools, always on Sorting's model.
@@ -424,11 +430,14 @@ type modelsState struct {
 	ZshrcMu           sync.Mutex                           `json:"-"`
 	zshrcWrite        sync.Mutex                           // serialize source-scoped snapshot persistence without holding the reader lock
 	ExternalRefresh   map[string]*externalDirectoryRefresh `json:"-"`
-	Zshrc             map[string][]proto.Launcher          `json:"-"` // machine → its rc-file launchers (nil: not asked since the start)
+	Zshrc             map[string][]proto.Launcher          `json:"-"` // machine → its last-seen launchers (nil: no snapshot)
 	ZshrcRefreshing   bool                                 `json:"-"` // one background refresh fills the last-seen snapshot at a time
-	ZshrcRefreshAgain bool                                 `json:"-"` // a node changed its directory during that refresh
+	ZshrcRefreshAgain bool                                 `json:"-"` // a directory change or reconnect came during the refresh
 	// ZshrcSync: how each machine's list came in the last time they were asked (设置 › 模型供应商's 各台电脑).
 	ZshrcSync map[string]LauncherSync `json:"-"`
+
+	launcherRecoveryAt  map[[2]string]time.Time // machine and launcher, guarded by ZshrcMu
+	launcherRecoveryNow func() time.Time
 
 	OwnMu sync.Mutex         `json:"-"`
 	Own   map[string]OwnSeen `json:"-"` // machine + "/" + agent → its own service as the node said (models_launchers_scope.go)

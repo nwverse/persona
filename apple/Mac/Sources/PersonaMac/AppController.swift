@@ -28,7 +28,11 @@ final class AppController {
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private(set) var counts = CountsBook()
     private(set) var link: HubLink = .signedOut
+    private(set) var incompatibility: HubIncompatibility?
+    private(set) var isCheckingCompatibility = false
     private(set) var sessions: [Value] = []
+    private var lastIslandModel: IslandModel = .empty
+    private var lastLiveSessions: [Value] = []
     private var sidebarTrees: [Bool: Value] = [:]
     private var sidebarTreeRead: Task<Void, Never>?
     private var sidebarTreeRefreshPending = false
@@ -85,15 +89,32 @@ final class AppController {
         windowShell = window
         LoomHostProfile.current = profile.hostProfile
         account = store.load()
-        if let account { client = HubClient(account: account) }
+        if let account {
+            let client = HubClient(account: account)
+            self.client = client
+            configureClient(client)
+        }
     }
 
     var strings: [String: String] { profile.strings(for: Locale.preferredLanguages) }
 
     func l10n(_ key: String, _ args: String...) -> String {
+        l10n(key, args: args)
+    }
+
+    func l10n(_ key: String, args: [String]) -> String {
         var text = strings[key] ?? key
         for (i, arg) in args.enumerated() { text = text.replacingOccurrences(of: "{\(i)}", with: arg) }
         return text
+    }
+
+    private func configureClient(_ client: HubClient) {
+        client.onIncompatibility = { [weak self, weak client] issue in
+            Task { @MainActor in
+                guard let self, self.client === client else { return }
+                self.handleIncompatibility(issue)
+            }
+        }
     }
 
     func start() {
@@ -102,7 +123,7 @@ final class AppController {
             if setting == MacSettings.conversationTreeSetting {
                 self.updateConversationSidebar()
                 self.refreshSidebarTree(replaceInFlight: true)
-                self.refreshSidebarAssistant()
+                if self.sidebarAssistant == nil { self.refreshSidebarAssistant() }
             } else {
                 self.applySettings()
             }
@@ -141,7 +162,6 @@ final class AppController {
         self.socket = socket
         if let watched { socket.watch(machineID: watched.machineID, sessionID: watched.sessionID) }
         socket.start()
-        refreshSessions()
     }
 
     /// The open screen's session, whose live items the socket subscribes to (`hub.watch`); one at a time.
@@ -152,19 +172,89 @@ final class AppController {
     /// A screen is going away: stop watching its session.
     func unwatchSession() { socket?.unwatch() }
 
+    func compatibilityGuide(for issue: HubIncompatibility) -> HubCompatibilityGuide {
+        HubCompatibilityGuide(incompatibility: issue, identity: client?.identity ?? .current)
+    }
+
+    func handleIncompatibility(_ issue: HubIncompatibility) {
+        let merged = incompatibility?.merged(with: issue) ?? issue
+        incompatibility = merged
+        isCheckingCompatibility = false
+        socket?.markIncompatible(merged)
+        window.linkChanged(merged.reason.rawValue)
+        window.showCompatibilityGuide(compatibilityGuide(for: merged), checking: false)
+        refreshStatusMenu()
+    }
+
+    func retryConnection() {
+        guard account != nil, client != nil else { return }
+        if let incompatibility {
+            isCheckingCompatibility = true
+            window.showCompatibilityGuide(compatibilityGuide(for: incompatibility), checking: true, force: true)
+            refreshStatusMenu()
+        }
+        connect()
+    }
+
+    func openCompatibilityPrimaryAction() {
+        guard let incompatibility else { return }
+        openWeb(path: compatibilityGuide(for: incompatibility).primaryWebPath)
+    }
+
+    func openCompatibilityGuide() {
+        window.show()
+        if let incompatibility {
+            window.showCompatibilityGuide(compatibilityGuide(for: incompatibility), checking: isCheckingCompatibility, force: true)
+        }
+    }
+
     private func linkChanged(_ state: HubLink) {
         link = state
-        window.linkChanged(state.name)
+        switch state {
+        case .live:
+            isCheckingCompatibility = false
+            let wasIncompatible = incompatibility != nil
+            incompatibility = nil
+            window.linkChanged(state.name)
+            if wasIncompatible {
+                window.hideCompatibilityGuide()
+            }
+            refreshStatusMenu()
+        case let .incompatible(issue):
+            handleIncompatibility(issue)
+        case .connecting:
+            window.linkChanged(incompatibility?.reason.rawValue ?? state.name)
+            if let incompatibility {
+                window.showCompatibilityGuide(compatibilityGuide(for: incompatibility), checking: isCheckingCompatibility)
+            }
+            refreshStatusMenu()
+        case .retrying:
+            isCheckingCompatibility = false
+            window.linkChanged(incompatibility?.reason.rawValue ?? state.name)
+            if let incompatibility {
+                window.showCompatibilityGuide(compatibilityGuide(for: incompatibility), checking: false)
+            }
+            refreshStatusMenu()
+        case .signedOut:
+            isCheckingCompatibility = false
+            incompatibility = nil
+            window.linkChanged(state.name)
+            window.hideCompatibilityGuide()
+            refreshStatusMenu()
+        }
     }
 
     private func received(_ event: HubEvent) {
         switch event.type {
         case "hello":
+            refreshSessions()
             refreshSidebarPages()
             refreshSidebarTree()
             refreshSidebarAssistant()
             if let client, let hello = try? JSON.decoder.decode(UIPlacementHello.self, from: event.json) {
-                uiPlacements.hello(hello, write: { try await client.placements($0) }) { try await client.placements() }
+                uiPlacements.hello(hello, write: { try await client.placements($0, hello: hello) }) {
+                    try await client.placements(hello: hello)
+                }
                 if let previous = placementHello, previous.owner?.hubScope != hello.owner?.hubScope {
                     resetSavedPrompts()
                 }
@@ -303,7 +393,7 @@ final class AppController {
 
     private func refreshSidebarAssistant() {
         sidebarAssistantRead?.cancel()
-        guard let client, settings.conversationTree else { return }
+        guard let client else { return }
         sidebarAssistantRead = Task { [weak self] in
             guard let data = try? await client.get("/api/v1/assistant"),
                   let metadata = try? await ConversationSidebar.decode(data), case .record = metadata,
@@ -314,7 +404,7 @@ final class AppController {
     }
 
     func sidebarConversation(_ id: String) -> Value? {
-        settings.conversationTree ? sidebarAssistant?.conversation(id) : nil
+        sidebarAssistant?.conversation(id)
     }
 
     func updateConversationSidebar() {
@@ -351,17 +441,33 @@ final class AppController {
         let model = IslandModel.make(needsYou: needsYou,
                                      working: live.filter { state(of: $0) == "working" }.count,
                                      unread: live.filter { state(of: $0) == "unread" }.count)
-        NSApp.dockTile.badgeLabel = model.badge > 0 ? "\(model.badge)" : nil
-        statusMenu.update(model: model, sessions: live)
-        island.update(model: model, sessions: live.filter { state(of: $0) == "needs_you" || state(of: $0) == "working" })
+        lastIslandModel = model
+        lastLiveSessions = live
+        NSApp.dockTile.badgeLabel = incompatibility == nil && model.badge > 0 ? "\(model.badge)" : nil
+        refreshStatusMenu()
+        island.update(model: incompatibility == nil ? model : .empty,
+                      sessions: incompatibility == nil ? live.filter { state(of: $0) == "needs_you" || state(of: $0) == "working" } : [])
         window.needsYouChanged(needsYou)
+    }
+
+    private func refreshStatusMenu() {
+        let guide = incompatibility.map(compatibilityGuide(for:))
+        if guide != nil {
+            NSApp.dockTile.badgeLabel = nil
+            island.update(model: .empty, sessions: [])
+        }
+        statusMenu.update(model: lastIslandModel, sessions: lastLiveSessions, guide: guide, checking: isCheckingCompatibility)
     }
 
     func hubSaidUnauthorized() {
         socket?.stop()
+        incompatibility = nil
+        isCheckingCompatibility = false
+        window.hideCompatibilityGuide()
         uiPlacements.reset()
         resetSavedPrompts()
         resetConversationSidebar()
+        refreshStatusMenu()
         window.showSetup()
     }
 
@@ -380,7 +486,12 @@ final class AppController {
             sessions = []
             resetConversationSidebar()
             self.account = account
-            client = HubClient(account: account)
+            incompatibility = nil
+            isCheckingCompatibility = false
+            window.hideCompatibilityGuide()
+            let newClient = HubClient(account: account)
+            client = newClient
+            configureClient(newClient)
             connect()
             window.show(route: .persona)
             return .success(account.url.host ?? account.url.absoluteString)
@@ -394,6 +505,9 @@ final class AppController {
     func signOut() async {
         socket?.stop()
         socket = nil
+        incompatibility = nil
+        isCheckingCompatibility = false
+        window.hideCompatibilityGuide()
         uiPlacements.reset()
         resetSavedPrompts()
         await Pairing(store: store).signOut()

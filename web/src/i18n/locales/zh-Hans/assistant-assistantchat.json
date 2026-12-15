@@ -29,6 +29,7 @@
   "direction_clear_pending": "请先回答待处理的问题或权限请求，再清理上下文。",
   "direction_clear_check": "暂时无法确认清理结果。请再次选择「清理上下文」查看进度。",
   "direction_show_earlier": "查看更早的历史",
+  "direction_handoff_ellipsis": "新建方向对话…",
   "close": "关闭",
   "new_main_done_carried": "已新建主对话，并附带旧对话摘要",
   "new_main_done": "已新建主对话",
@@ -38,5 +39,7 @@
   "new_main": "新建主对话",
   "new_main_body": "当前主对话将归档为「{title}」（见「已归档」），下一条消息开启新主对话。",
   "carry_summary": "附带旧对话摘要",
-  "carry_summary_hint": "未压缩时仅附带近期消息；需完整摘要请先压缩上下文。"
+  "carry_summary_hint": "未压缩时仅附带近期消息；需完整摘要请先压缩上下文。",
+  "context_menu": "上下文",
+  "previous_main_chats": "此前的主对话"
 }

@@ -151,7 +151,9 @@ type inboxSecretEntry struct {
 // agySecretNames are the credential/configuration files inside an Antigravity CLI data directory that must never be
 // read or modified by an Inbox conversation.
 var agySecretNames = []string{
-	"antigravity-oauth-token",
+	agyLegacyTokenFile,
+	agyUnifiedTokenFile,
+	agyUnifiedSessionFile,
 	"settings.json",
 	"mcp_config.json",
 	"hooks.json",
@@ -200,6 +202,10 @@ func (n *Node) inboxSecretDenyEntries(includeAgy bool) []inboxSecretEntry {
 		for _, name := range secretFiles {
 			add(filepath.Join(n.home, name), false)
 		}
+		// Managed Antigravity profiles keep their OAuth token files in private HOMEs under ~/.persona/agy-profiles,
+		// including profiles disabled or deregistered without a purge: close the whole folder regardless of registry
+		// state, so both the Claude Read denies and the companion deny_read_paths carry the same fixed rule.
+		add(filepath.Join(n.home, identity.AgyManagedProfileDir), true)
 	}
 	claude, codex := n.knownAgentDirs()
 	for _, dir := range claude {

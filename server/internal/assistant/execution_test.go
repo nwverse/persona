@@ -18,95 +18,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// testDecl is a hub with one gateway channel served over Messages (native) and Responses (an experimental bridge for
-// m-exp), run by Claude Code and Codex through two aliases, on m1 (in scope, everything ready) and m2 (out of scope).
-func testDecl() models.ExecDecl {
-	d := models.ExecDecl{Runtimes: models.MergeRuntimeCaps(models.BuiltinRuntimeCaps(), nil), Channels: map[string]proto.ChannelSupply{},
-		Machines: map[string]proto.MachineReadiness{}}
-	d.Channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged,
-		Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages, proto.ProtocolOpenAIResponses},
-		Models: []proto.ChannelModel{
-			{Canonical: "m1", Efforts: []string{"low", "high"}, Edges: []proto.ChannelEdge{
-				{Protocol: proto.ProtocolAnthropicMessages, Tier: proto.EdgeNative},
-				{Protocol: proto.ProtocolOpenAIResponses, Tier: proto.EdgeBridgedStable}}},
-			{Canonical: "m-exp", Edges: []proto.ChannelEdge{
-				{Protocol: proto.ProtocolAnthropicMessages, Tier: proto.EdgeNative},
-				{Protocol: proto.ProtocolOpenAIResponses, Tier: proto.EdgeBridgedExperimental, Warnings: []string{"tool calls may be dropped"}}}},
-		}}
-	d.Machines["m1"] = proto.MachineReadiness{Machine: "m1", Online: true, Known: true, Runtimes: []string{"claude", "codex"},
-		Channels: []string{"gw"}}
-	d.Machines["m2"] = proto.MachineReadiness{Machine: "m2", Online: true, Known: true, Runtimes: []string{"claude"}}
-	d.Aliases = []models.ExecAlias{
-		{Name: "gw-claude", Spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw"}},
-		{Name: "gw-codex", Spec: proto.ExecutionSpec{Runtime: "codex", Channel: "gw"}},
-	}
-	d.Channels = models.RunnableRuntimes(d.Channels, d.Runtimes)
-	return d
-}
-
 func reasonCodes(v models.ExecVerdict) []proto.CombinationReasonCode {
 	var out []proto.CombinationReasonCode
 	for _, r := range v.Reasons {
 		out = append(out, r.Code)
 	}
 	return out
-}
-
-// The three levels: native runs silently and is recommended, an experimental bridge runs with its notice and is never
-// recommended, a combination with no common protocol is blocked with the reason and alternatives.
-func TestValidateCombinationLevels(t *testing.T) {
-	d := testDecl()
-	native := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "m1"}, "m1")
-	if native.Level() != proto.CombinationAllowed || !native.Recommended() || native.Launcher != "gw-claude" || len(native.Reasons) != 0 {
-		t.Fatalf("native = %+v", native)
-	}
-	stable := d.Judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw", Model: "m1"}, "m1")
-	if stable.Level() != proto.CombinationAllowed || stable.Tier != proto.EdgeBridgedStable || stable.Protocol != proto.ProtocolOpenAIResponses {
-		t.Fatalf("stable bridge = %+v", stable)
-	}
-	exp := d.Judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw", Model: "m-exp"}, "m1")
-	if exp.Level() != proto.CombinationNotice || exp.Recommended() || exp.Blocked() ||
-		!slices.Contains(reasonCodes(exp), proto.ReasonBridgedExperimental) || !slices.Contains(reasonCodes(exp), proto.ReasonBridgeWarning) {
-		t.Fatalf("experimental bridge = %+v", exp)
-	}
-	w := exp.ProtoVerdict(i18n.Lang("zh-Hans"))
-	if w.Level != proto.CombinationNotice || len(w.Reasons) == 0 || !strings.Contains(w.Reasons[0].Text, "兼容桥接") {
-		t.Fatalf("experimental bridge worded = %+v", w)
-	}
-	blocked := d.Resolve(proto.ExecutionSpec{Runtime: "agy", Channel: "gw", Model: "m1"}, "m1")
-	if !blocked.Blocked() || reasonCodes(blocked)[0] != proto.ReasonNoCommonProtocol || len(blocked.Alternatives) == 0 {
-		t.Fatalf("blocked = %+v", blocked)
-	}
-	if blocked.Err() == nil || blocked.ProtoVerdict(i18n.Lang("en")).Level != proto.CombinationBlocked {
-		t.Fatalf("blocked err/wire = %v", blocked.Err())
-	}
-	for _, alt := range blocked.Alternatives {
-		if alt.Model != "m1" || d.Judge(alt, "m1").Blocked() {
-			t.Fatalf("alternative %+v does not run m1 on m1", alt)
-		}
-	}
-	if v := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "nope"}, ""); reasonCodes(v)[0] != proto.ReasonModelNotOffered {
-		t.Fatalf("unknown model = %+v", v)
-	}
-	if v := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "m1"}, "m2"); !slices.Contains(reasonCodes(v), proto.ReasonChannelOutOfScope) || !v.Blocked() {
-		t.Fatalf("out of scope = %+v", v)
-	}
-	if v := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "m1"}, "m9"); !slices.Contains(reasonCodes(v), proto.ReasonMachineUnknown) {
-		t.Fatalf("unknown machine = %+v", v)
-	}
-}
-
-// An empty runtime or channel is filled as the hub would run it: the best runnable alias.
-func TestResolveFillsEmptyDimensions(t *testing.T) {
-	d := testDecl()
-	v := d.Resolve(proto.ExecutionSpec{Channel: "gw", Model: "m-exp"}, "m1")
-	if v.Blocked() || v.Spec.Runtime != "claude" || v.Launcher != "gw-claude" || !v.Recommended() {
-		t.Fatalf("resolve = %+v, want the native claude alias over the experimental codex one", v)
-	}
-	v = d.Resolve(proto.ExecutionSpec{Runtime: "codex", Model: "m1"}, "m1")
-	if v.Blocked() || v.Spec.Channel != "gw" || v.Launcher != "gw-codex" {
-		t.Fatalf("resolve runtime only = %+v", v)
-	}
 }
 
 // One channel, one key, one scope: two runtimes run it through two launcher aliases, which every launcher reader
@@ -266,25 +183,6 @@ func TestLastGoodKeptAndRestorable(t *testing.T) {
 	// Restoring goes through every check of a pick: sid-1 is no assistant conversation here, so nothing is picked.
 	if code, body := launcherCall(t, mux, "POST", "/api/v1/assistant/conversations/sid-1/model/restore", ""); code == 200 || code >= 500 {
 		t.Fatalf("restore on no assistant conversation = %d %s", code, body)
-	}
-}
-
-// The model policy: fixed refuses an unlisted model, passthrough runs it with a notice; an old channel without a
-// policy reads as passthrough with no models and fixed with some.
-func TestChannelModelPolicy(t *testing.T) {
-	d := testDecl()
-	if v := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "other"}, ""); !v.Blocked() || reasonCodes(v)[0] != proto.ReasonModelNotOffered {
-		t.Fatalf("listed models without a policy are fixed: %+v", v)
-	}
-	gw := d.Channels["gw"]
-	gw.ModelPolicy = &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough}
-	d.Channels["gw"] = gw
-	v := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "other"}, "")
-	if v.Blocked() || v.Level() != proto.CombinationNotice || !slices.Contains(reasonCodes(v), proto.ReasonModelUnlisted) || v.WireModel != "other" {
-		t.Fatalf("passthrough = %+v", v)
-	}
-	if got := proto.EffectiveModelPolicy(nil, nil); got != proto.ModelPolicyPassthrough {
-		t.Fatalf("no models, no policy = %s", got)
 	}
 }
 

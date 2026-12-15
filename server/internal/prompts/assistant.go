@@ -76,6 +76,9 @@ type AssistantClaudeMD struct {
 
 	// WriteBoundary adds the delegation rule for a protected main conversation.
 	WriteBoundary bool
+	// AutoMemoryOff: manager.json's assistant.auto_memory is false. The memory line tells the assistant not to write
+	// memory and to propose the user's own collaboration rules for lasting preferences instead.
+	AutoMemoryOff bool
 
 	// LarkCLI: hub.json configures lark-cli (docs/plans/plan-lark-cli.md), on the assistant's PATH.
 	LarkCLI bool
@@ -168,18 +171,6 @@ func RenderAssistantHealthClaudeMD(d AssistantHealthClaudeMD) string {
 	return render("assistant/health_claude_md", d)
 }
 
-// Render is RenderAssistantHealthClaudeMD(d): the full form, as nodes without the persona-views skill use it.
-func (d AssistantHealthClaudeMD) Render() string { return RenderAssistantHealthClaudeMD(d) }
-
-// RenderAssistantHealthClaudeMDVariants renders the Health space's full CLAUDE.md and its views-guide variant, which
-// the node uses in place of the full one only once the persona-views skill is ready in the Health directory.
-func RenderAssistantHealthClaudeMDVariants(d AssistantHealthClaudeMD) (full, views string) {
-	d.ViewsSkill = false
-	full = RenderAssistantHealthClaudeMD(d)
-	d.ViewsSkill = true
-	return full, RenderAssistantHealthClaudeMD(d)
-}
-
 // AssistantGuestClaudeMD is a guest conversation's CLAUDE.md (docs/assistant/assistant.md ("Guest conversations")).
 type AssistantGuestClaudeMD struct {
 	Owner     string // An empty name uses the generic user label.
@@ -214,6 +205,7 @@ type SnapshotApp struct {
 }
 
 type SnapshotAgent struct {
+	Space                   string             `json:"-"` // Used only for disclosure checks after a cached read.
 	Label, Machine, Session string             // Session: the short id
 	Line                    string             // what it waits for, or what it concluded ("" when not known)
 	Link                    string             // its page in the hub's web app ("" when the hub has no public_url)
@@ -280,10 +272,11 @@ type SnapshotFollowing struct {
 // SnapshotPlan is a plan card in the main conversation still waiting for the user's "Start" (#4453): nothing of it has
 // started, and it shows nowhere else.
 type SnapshotPlan struct {
-	ID     string    // the plan's id, for task_plan_withdraw (#6739)
-	At     time.Time // when it was put up, in the user's zone
-	Titles []string  // its tasks' titles (at most three)
-	Tasks  int       // how many tasks it has
+	Supervisors []string  `json:"-"` // Used only for disclosure checks after a cached read.
+	ID          string    // the plan's id, for task_plan_withdraw (#6739)
+	At          time.Time // when it was put up, in the user's zone
+	Titles      []string  // its tasks' titles (at most three)
+	Tasks       int       // how many tasks it has
 }
 
 // SnapshotAsked is an ask_user question that became a to-do (#1617): what was asked, the to-do, when it was asked (in the
@@ -292,6 +285,12 @@ type SnapshotAsked struct {
 	TodoID   string
 	Question string
 	At       time.Time
+	// AskerMachine/Asker are the asking conversation (not shown); Mine: the snapshot is that conversation's, the one that
+	// judges whether the question was answered or overtaken (#18759). UserSince: the owner wrote in the asking
+	// conversation after it was asked; Irreversible: asked as a decision that cannot be undone, so closing it takes the
+	// owner's confirmation.
+	AskerMachine, Asker           string
+	Mine, UserSince, Irreversible bool
 }
 
 // SnapshotRoutine is a daily scheduled task (morning brief, evening brief…): its rule, and how its last run went (LastAt zero: it never
@@ -353,12 +352,6 @@ type SnapshotTask struct {
 	OriginID, OriginTitle, OriginLink string
 	// SupervisedElsewhere marks a task supervised by another conversation, shown read-only in the main overview.
 	SupervisedElsewhere bool
-}
-
-// SnapshotAfter describes a to-do's prerequisite wait when no Agent is attached.
-type SnapshotAfter struct {
-	Ready                  bool
-	Cancelled, StartFailed int
 }
 
 // SnapshotOwner is whose a task in the snapshot is, never rendered: the conversation that handed it out (its todo's
@@ -576,8 +569,9 @@ type AssistantContext struct {
 	Snapshot          string
 	// Directions: for the main conversation, the current leaders used as direction labels;
 	// LeaderName: for a leader, its direction's name.
-	Directions []ContextDirection
-	LeaderName string
+	Directions       []ContextDirection
+	SpaceSupervisors []BriefLeader
+	LeaderName       string
 	// LeaderStatus: for a leader whose direction has notes, the one-line status of the knowledge-base project it is
 	// filed under (#10086). Here rather than in its system prompt: a summary rewrite changes it, and a changed system
 	// prompt would restart the leader.
@@ -651,7 +645,7 @@ type TaskRun struct {
 func RenderTaskRun(t TaskRun) string { return render("assistant/task_run", t) }
 
 // BriefFacts and the briefing prompt types are defined in the pure contract package internal/modapi and aliased here
-// so both prompts and internal/modules/briefing share them without importing each other.
+// so both prompts and the briefing adapter share them without importing each other.
 type (
 	BriefFacts           = modapi.BriefFacts
 	BriefDay             = modapi.BriefDay
@@ -996,12 +990,16 @@ type SuperviseEntry struct {
 	ExternalInfo *NeedsUserExternalInfo
 	// ParentCloseout: localized closeout guidance when all part_of children of an open parent to-do are done (#13100).
 	ParentCloseout string
+	// CoveredByDone: look-back guidance when the task covering this one reached a terminal state (#31238).
+	CoveredByDone string
 	// OutageRecovery: localized coalesced recovery summary after a provider-wide outage held interrupted/unjudged signals (#13158).
 	OutageRecovery string
 	// AgentSendIncomplete marks a reply batch with targets that settled without a reply.
 	AgentSendIncomplete bool
 	// DriftCheck carries a read-only [Drift Check] advisory block attached in model_led supervision.
 	DriftCheck string
+	// DeliveryEvidence carries the automatic PR/gate/commit verification summary for review and done-report signals.
+	DeliveryEvidence string
 }
 
 // SuperviseTodoReady describes an open, unstarted to-do whose prerequisites are settled.
@@ -1022,11 +1020,6 @@ type SupervisePrerequisite struct {
 	Title     string
 	Reason    string // "done", "pr_merged", "user_check", "cancelled", "start_failed", or empty while unresolved
 	MergedPRs []string
-}
-
-// NeedsAttention reports a terminal outcome that leaves the dependency blocked.
-func (p SupervisePrerequisite) NeedsAttention() bool {
-	return p.Reason == ParentCloseoutOutcomeCancelled || p.Reason == ParentCloseoutOutcomeStartFailed
 }
 
 // SuperviseLastReview is a task's last task_review as a Fresh supervision message repeats it: the verdict, when (local
@@ -1459,6 +1452,7 @@ func RenderTodoDirection(d DirectionNotes) string {
 
 // SegmentHandoff continues the same logical conversation on a new engine.
 type SegmentHandoff struct {
+	Previous          EngineHandoffTranscript
 	Language          string
 	FromLauncher      string
 	FromModel         string

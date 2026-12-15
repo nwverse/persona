@@ -284,8 +284,8 @@ func review10BlockingKBStartLegacy(t *testing.T, mutate func(*inboxHub, *InboxIt
 	it.ReplyCategory, it.ReplyMode = "ordinary_coordination", ReplyRouteOwnerDraft
 	it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
 	h.Service.inbox.items[it.ID] = it
-	blocking := &inboxGroupStateWakeBlockingHelloHub{fakeHub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
-	h.Service.hub = blocking
+	blocking := &inboxGroupStateWakeBlockingHelloHub{Hub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
+	h.Service.hub = &hubOver{Hub: h.f, hello: blocking.hello}
 	var configReads atomic.Int32
 	h.in.configHook = func() {
 		if configReads.Add(1) == 2 {
@@ -354,9 +354,9 @@ func TestInboxReplyPolicyDeliverNotesRechecksPolicyAfterHelloLegacySchema(t *tes
 	it.Agent.Wake = true
 	oldTurn := it.Agent.ProcessingTurn
 	h.Service.inbox.mu.Unlock()
-	blocking := &inboxGroupStateWakeBlockingHelloHub{fakeHub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
+	blocking := &inboxGroupStateWakeBlockingHelloHub{Hub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
 	blocking.armed.Store(true)
-	h.Service.hub = blocking
+	h.Service.hub = &hubOver{Hub: h.f, hello: blocking.hello}
 	before := len(h.f.sentToAgents())
 	done := make(chan struct{})
 	go func() {
@@ -677,8 +677,8 @@ func review10BlockingKBStart(t *testing.T, mutate func(*inboxHub, *InboxItem)) {
 		replyPolicyTestSetPolicyRevision(it, "test-v1")
 	}
 	h.Service.inbox.items[it.ID] = it
-	blocking := &inboxGroupStateWakeBlockingHelloHub{fakeHub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
-	h.Service.hub = blocking
+	blocking := &inboxGroupStateWakeBlockingHelloHub{Hub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
+	h.Service.hub = &hubOver{Hub: h.f, hello: blocking.hello}
 	var configReads atomic.Int32
 	h.in.configHook = func() {
 		if configReads.Add(1) == 2 {
@@ -744,9 +744,9 @@ func TestInboxReplyPolicyDeliverNotesRechecksPolicyAfterHello(t *testing.T) {
 	it.Agent.Wake = true
 	oldTurn := it.Agent.ProcessingTurn
 	h.Service.inbox.mu.Unlock()
-	blocking := &inboxGroupStateWakeBlockingHelloHub{fakeHub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
+	blocking := &inboxGroupStateWakeBlockingHelloHub{Hub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
 	blocking.armed.Store(true)
-	h.Service.hub = blocking
+	h.Service.hub = &hubOver{Hub: h.f, hello: blocking.hello}
 	before := len(h.f.sentToAgents())
 	done := make(chan struct{})
 	go func() {

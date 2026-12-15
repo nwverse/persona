@@ -298,6 +298,9 @@ To get a silence on purpose, the owner's notes told the model to say nothing and
 
 ## Recommended constants (`docs/assistant/voice.md` 4.5 / 4.9)
 
+**Suggested constants** in the voice design and `gate.go` refer to the Recommendation column. The Design column
+records the original values.
+
 | Constant | Design | Recommendation | Basis |
 | --- | --- | --- | --- |
 | Silence after the user's sentence before sending content that may speak | 1.2 s | **Keep 1.2 s**. Use PCM energy from the App, not user captions. | The model responds 0.9–1.0 s after the user finishes. By 1.2 s it is either already responding (wait for it to finish), or will not respond. Captions arrive as whole sentences 1.2–1.4 s after speech ends, with no increments (those require a negotiated extension), so waiting for them is too late. `say` sent during user speech is swallowed; this gate prevents lost content. |
@@ -794,6 +797,20 @@ box and building the stage taught:
 - **The call screen can be seen before the call's voice exists.** The avatar's visibility went to `call.voice?.avatar`
   on change only; the page became visible before the voice (and its avatar) was made, nothing changed after, and the
   video never came. `CallAvatarSeen` watches the avatar's identity with the visibility.
+- **The call screen's visibility is a callback, `false` until the page appeared (#30338).** `VoiceAvatar.seen` is what
+  `CallAvatarSeen` last reported, and `VisibleWork` reports `false` before `onAppear` marks it mounted. Sending the
+  first `avatar_view` at `ready` from that value can say `off` and then `on` on a call that is shown. An `off` that only
+  `seen` explains waits `VoiceAvatar.screenWait` for the screen; the switch and the avatar's state are known at `ready`.
+  The web page's stage is the same: it reports from an effect once it is drawn, after `ready`, and an `off` sent before
+  it made the hub end the call's first avatar session and dial a second on every shown call. `VoiceAvatarController`
+  waits `AVATAR_VIEW_WAIT_MS` the same way.
+- **A hidden avatar is `starting` to the apps, never `off` (#30322).** Both apps ask for the video, and send
+  `avatar_view{on:true}`, only while the avatar's state is not `off` (`VoiceAvatar.wanted`, the web's
+  `VoiceAvatarController.wanted`): a hub that told an app `off` for a session it ended because nobody watched would never
+  hear `on` again. And nothing at `start` says whether a call will be shown: the apps send their first `avatar_view`
+  after `ready` (an iPhone app from before #30338 only once it shows the video). Waiting for it before dialing would
+  cost a call shown from the start its first reply on the avatar (the session and its data channel warm-up, #29750,
+  need the time beside the upstream's connect), so a call with no `avatar_view` yet is taken as shown.
 - **Building for `generic/platform=iOS Simulator` links x86_64 too**, and the Rust core's simulator slice
   (`build-apple.sh --simulator`) is arm64 only: the app compiles, then fails to link with "Undefined symbols for
   architecture x86_64". Build for a simulator's id (`-destination id=<udid>`), as `scripts/app/sim.sh` does.

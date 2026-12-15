@@ -30,7 +30,8 @@ import persona.core.navigation.ExtensionUiRoute
  */
 fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, services: SettingsServices,
     askPersona: ((Navigator, String) -> Unit)? = null,
-    composePersona: ((Navigator, String, String?) -> Unit)? = null) {
+    composePersona: ((Navigator, String, String?) -> Unit)? = null,
+    conversationPage: (@androidx.compose.runtime.Composable (Navigator, ExtensionUiRoute) -> ExtensionConversationPage?)? = null) {
     val demo = services.demo
     entry<EngineRoute> { route ->
         EngineSelectionScreen(route.machineId, services.sessions, services.machines.takeUnless { demo }, pairing = false,
@@ -66,6 +67,9 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             onSubscriptions = { navigator.navigate(subscriptionsRoute(subscriptionsTitle, extension = route.extensionId)) },
             trust = services.extensionTrust.takeUnless { demo },
             models = services.models.takeUnless { demo },
+            launcherModels = services.agentCreation.takeUnless { demo }?.let { creation ->
+                { machineId, launcher -> creation.launcherModels(machineId, launcher) }
+            },
             onModel = { purposeId, owner -> navigator.navigate(ModelPurposeRoute(purposeId, owner)) })
     }
     entry<ConnectorRoute> { route ->
@@ -98,10 +102,12 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
         val groups by (services.hubs?.groups ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
         val groupKey = if (groups.isNotEmpty()) groups.firstOrNull { it.selected }?.namespace else persona.core.designsystem.LocalManagerGroup.current
         ExtensionUiPage(services.extensions.takeUnless { demo }, route.extensionId, route.uiId, route.title, onBack = navigator::back,
+            slots = services.extensionSlots,
             initialState = route.state, depth = route.depth,
             shown = LocalExtensionPageVisible.current && (persona.core.navigation.LocalDetailKey.current == null || persona.core.navigation.LocalDetailKey.current == route),
             onPush = { navigator.navigate(it.copy(manager = it.manager ?: route.manager)) }, manager = route.manager,
             notificationActionToken = route.notificationActionToken,
+            conversations = conversationPage?.invoke(navigator, route),
             onSettings = { id, owner -> navigator.navigate(ExtensionRoute(id, manager = owner)) },
             onPhoneSettings = { navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.PhoneData)) },
             onAsk = if (route.extensionId == persona.core.contracts.api.SUBSCRIPTIONS_UI) askPersona?.let { ask -> { text -> ask(navigator, text) } } else null,

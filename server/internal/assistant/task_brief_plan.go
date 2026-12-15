@@ -171,10 +171,23 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 		if t.ReadonlyOwnerApproved {
 			t.ReadonlyScopeChange = false
 		} else if !planning {
-			return i18n.Err("assistant-tasks.readonly_scope_owner", i18n.Args{"todo": id})
+			t.ReadonlyOwnerApproved = s.freshReadonlyContinuation(ctx, taskapp.AuditedStartMachine(ctx), conversation, todo, t)
+			if !t.ReadonlyOwnerApproved {
+				return i18n.Err("assistant-tasks.readonly_scope_owner", i18n.Args{"todo": id})
+			}
 		}
 	}
 	return err
+}
+
+func (s *Service) freshReadonlyContinuation(ctx context.Context, machine, conversation string, todo Todo, t *PlanTask) bool {
+	pred, ok := s.todoPredecessor(ctx, todo)
+	if !ok || machine == "" || t.Continues != todo.ID || t.Reroute != nil || t.Readonly {
+		return false
+	}
+	_, stopped, listed, err := s.todoAgentStopPresenceRow(ctx, pred.agent)
+	return taskapp.ReadonlyContinuationMode(listed && stopped && err == nil && !todoHasActiveAgent(todo),
+		pred.agent.MachineID == t.Machine, s.planSupervisorOrchestrates(ctx, machine, conversation, []PlanTask{*t}), s.trustedInternalCaller(ctx, machine, conversation))
 }
 
 // planBriefs gives each task of a plan from conversation (on machine) its brief as it will be kept, for the card to
@@ -232,13 +245,16 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 			origin = &o
 		}
 		rec := *origin
-		if current, ok := s.briefOfTodo(t.ReuseTodo); ok {
+		if current, ok := s.committedBriefOfTodo(t.ReuseTodo); ok {
 			if contract.changesFrom(current) != (taskContract{}) {
 				return fmt.Errorf("task %d: this to-do already has a task contract. Use task_scope to change work_mode or completion_mode", i+1)
 			}
 			rec.taskContract = taskContract{WorkMode: current.WorkModeNow, CompletionMode: current.CompletionModeNow,
 				WorkModeDeclared: current.workModeDeclared()}
 		} else {
+			if err := taskapp.ValidateDeliveryMode(s.deliveryGate(ctx), "", contract.CompletionMode); err != nil {
+				return fmt.Errorf("task %d: %w", i+1, err)
+			}
 			rec.taskContract = contract.withDefaultWorkMode(t.Readonly)
 		}
 		if t.EstimateCalibration {
@@ -267,7 +283,8 @@ func (s *Service) checkContinuationScope(t *PlanTask) error {
 		return nil
 	}
 	current, ok := s.briefOfTodo(t.Continues)
-	if t.freshRerun && !ok && t.Brief == nil {
+	if !ok && t.Brief == nil {
+		// A legacy direct caller with neither a saved brief nor one in the task has no scope revision to compare.
 		return nil
 	}
 	if !ok || t.Brief == nil || current.ID != t.Brief.ID || !current.scopeRevision().Equal(t.Brief.scopeRevision()) {

@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 )
 
 func TestClaudePowerShellPreferencesPreserveUserPolicy(t *testing.T) {
@@ -50,10 +52,7 @@ func TestClaudePowerShellGeneratedHooksPreserveLegacyBash(t *testing.T) {
 		s := hookSettingsForOS("windows", "personad.exe", dir, assistant)
 		hooks := s["hooks"].(map[string]any)
 		pre := hooks["PreToolUse"].([]any)
-		want := []string{"AskUserQuestion"}
-		if assistant {
-			want = append(want, "Bash")
-		}
+		want := []string{"AskUserQuestion", "Bash", readonlyguard.ToolMatcher}
 		if len(pre) != len(want) {
 			t.Fatalf("assistant=%v: wrong PreToolUse lifecycle: %v", assistant, pre)
 		}
@@ -69,7 +68,7 @@ func TestClaudePowerShellGeneratedHooksPreserveLegacyBash(t *testing.T) {
 			}
 		}
 		post := hooks["PostToolUse"].([]any)
-		if len(post) != 1 || post[0].(map[string]any)["matcher"] != "AskUserQuestion" {
+		if len(post) != 1 || post[0].(map[string]any)["matcher"] != nil || hooks["PostToolUseFailure"] == nil {
 			t.Fatal("question lifecycle removed")
 		}
 		if p, ok := s["permissions"].(map[string]any); ok && slices.Contains(p["deny"].([]any), any("Bash")) {

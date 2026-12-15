@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -166,10 +167,11 @@ func (t *turnTracker) settle(key string, gen int, sess proto.Session, seen, mute
 		return finishStale, 0
 	}
 	took := tr.endedAt.Sub(tr.start)
-	if completionChild(sess) || sess.Status != proto.StatusDone || seen || muted || assistantPushed {
+	if completionChild(sess) || sess.Status != proto.StatusDone || sess.Archived || muted || assistantPushed {
 		delete(t.turns, key)
 		return finishDrop, took
 	}
+	// Reading an interim reply says nothing about whether the user sees the final result.
 	if backgroundRunning(sess) {
 		if now.Sub(tr.start) > hold {
 			delete(t.turns, key)
@@ -180,7 +182,7 @@ func (t *turnTracker) settle(key string, gen int, sess proto.Session, seen, mute
 	}
 	// A turn started by a background task's report: on its own the user did not ask for anything; as the end of
 	// held work it is exactly the "all done" they want.
-	if sess.WokeByTask && !tr.background {
+	if seen || (sess.WokeByTask && !tr.background) {
 		delete(t.turns, key)
 		return finishDrop, took
 	}
@@ -261,7 +263,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 		sess.Background = append([]proto.BackgroundTask{{ID: "completion-children", Kind: proto.BackgroundTaskKindAgent}}, sess.Background...)
 	}
 	if ok && limitTakenUp(sess, time.Now()) {
-		// A usage limit stopped it until the reset, and its CLI or the manager goes on with it then (usage_limit.go): the
+		// A usage limit stopped it until the reset, and its CLI or the manager goes on with it then (limitwait): the
 		// work did not finish, and nothing is the user's to do. The turn stays followed, so the end after the reset is
 		// the one pushed, timed from this start. One nothing takes up is pushed below, as a usage limit (doneAlert).
 		return
@@ -283,7 +285,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// An inbox agent's result is the draft in the inbox; a turn asked for through the bot is answered there; a quiet
 	// task's is told in the main conversation (taskTurnEnded, #1731).
 	// The turn is over all the same: its start and its report mark are not the next turn's (#4133).
-	// A side chat's answer is read in the panel it was asked in, beside its conversation: never pushed (aside.go).
+	// A side chat's answer is read in the panel it was asked in, beside its conversation: never pushed (assistant/aside).
 	if !ok || s.isInboxAgent(id) || s.channelAnsweredPush(id) || s.quietSession(machine, id) || s.isAside(context.Background(), id) {
 		// Background work still running: the turn its reports start is this one's end (as settle holds it).
 		if !ok || sess.Status != proto.StatusWorking && !backgroundRunning(sess) {
@@ -401,10 +403,17 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if report && strings.HasPrefix(head, "⚠️") && s.briefOf(id) != nil {
 		return // the scheduled-run watcher sends the one fixed-facts fallback, not this model error
 	}
+	briefing := s.retainedBriefingRunner()
+	var receipt string
 	// A routine with facts says the counts it worked out (briefing.go) when it ended normally and asks nothing: a question
 	// is what the owner acts on, and a conversation of a space that redacts says only that there is news.
 	if !strings.HasPrefix(head, "⚠️") && !strings.HasPrefix(head, "⏳") && !sess.AwaitsReply && !redact {
-		if counts := s.briefPush(id, s.lang(context.Background()), report); counts != "" {
+		counts, key, suppress := briefing.ClaimPush(id, string(l), report)
+		if suppress {
+			return
+		}
+		receipt = key
+		if counts != "" {
 			text = counts
 		}
 	}
@@ -442,7 +451,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 			entry.runID = run.ID
 			entry.taskID = run.RefID
 			entry.taskTitle = run.Title
-			if st := assistantwire.NotificationRunStatus(run.Status); st.Valid() {
+			if st := assistantwire.NotificationRunStatus(run.Status); st.Valid() && !run.Phase.Unresolved() {
 				entry.runStatus = st
 			}
 		}
@@ -457,7 +466,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 		}
 	}
 	s.deliverCardThen("", Notification{ID: notifID, Kind: assistantwire.NotifyDone, DeviceID: machine, Subtitle: place, SessionID: id, Title: head,
-		Body: text, TookMS: took.Milliseconds(), LongMS: long.Milliseconds()}, recorded)
+		Body: text, TookMS: took.Milliseconds(), LongMS: long.Milliseconds()}, briefing.ObservePush(receipt, recorded))
 	// The same finished turn's one Feishu card (#4674); the sender re-checks the pushes switch and the conversations
 	// with their own Feishu path (main, scheduled task, health).
 	go s.feishuAgentDone(machine, sess, head, text, place, redact)
@@ -560,12 +569,12 @@ func doneAlert(l i18n.Lang, sess proto.Session) (head, text string) {
 
 // doneAlertState classifies a finished turn as failed or blocked in lockstep with doneAlertIn.
 func doneAlertState(sess proto.Session) (failed, blocked bool) {
-	return donealert.State(sess, replyAsk(sess), isCleanWorkerProcessExit(sess))
+	return donealert.State(sess, replyAsk(sess), turnrecovery.CleanWorkerProcessExit(sess))
 }
 
 // doneAlertIn is doneAlert with whether sess's space redacts (redact) decided by the caller.
 func doneAlertIn(l i18n.Lang, sess proto.Session, redact bool) (head, text string) {
-	return donealert.In(l, sess, redact, replyAsk(sess), interruptedSummary, isCleanWorkerProcessExit(sess))
+	return donealert.In(l, sess, redact, replyAsk(sess), interruptedSummary, turnrecovery.CleanWorkerProcessExit(sess))
 }
 
 // kbAgentDone tells the knowledge base an agent finished a turn (its projects' timelines get what it came to).

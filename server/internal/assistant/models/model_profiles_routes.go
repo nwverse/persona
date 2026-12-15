@@ -428,6 +428,12 @@ func mergeTierInput(was, in map[string]ModelTier, fieldsSent map[string]map[stri
 			if _, sent := fieldsSent[name]["candidate_policy"]; !sent {
 				t.CandidatePolicy = old.CandidatePolicy
 			}
+			if _, sent := fieldsSent[name]["delegation_mode"]; !sent {
+				t.DelegationMode = old.DelegationMode
+			}
+			if _, sent := fieldsSent[name]["readonly"]; !sent {
+				t.Readonly = old.Readonly
+			}
 			if _, sent := fieldsSent[name]["balanced"]; !sent {
 				t.Balanced = keepBalanced(t, old) // a client that does not know balanced pools keeps a pool that still works
 			}
@@ -530,7 +536,7 @@ func (c *Component) ModelProfileRoutes() {
 	}
 	c.host.Handle("GET /api/v1/model-profiles", view)
 	c.host.Handle("GET /api/v1/model-profiles/{id}/candidates", func(w http.ResponseWriter, r *http.Request) {
-		v, err := c.ModelProfileCandidates(r.Context(), r.PathValue("id"))
+		v, err := c.ModelProfileCandidates(r.Context(), r.PathValue("id"), r.URL.Query().Get("machine"))
 		if err != nil {
 			apierr.Write(w, modelProfileStatus(err), err)
 			return

@@ -5,12 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
-	"slices"
-	"strings"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -24,6 +18,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
 )
 
 // Closing a finished task (docs/assistant/todos.md "Automatic completion", #1092). When a task's agents have all stopped and its receipt
@@ -65,9 +64,10 @@ var (
 
 type taskDoneReply struct {
 	prompts.TaskDoneReply
-	pr         string
-	otherPR    bool
-	structured bool
+	pr                         string
+	otherPR                    bool
+	structured                 bool
+	claimCurrent, claimEarlier string // unclipped current and earlier-turn claim text
 }
 
 func doneSignals(replies []taskDoneReply) taskDoneSignals {
@@ -88,17 +88,18 @@ func doneSignals(replies []taskDoneReply) taskDoneSignals {
 
 // taskDoneCheck is one judgment, as POST /api/v1/todos/{id}/done-check answers it.
 type taskDoneCheck struct {
-	run        *db.TodoRun     // the execution observed before judging
-	Verdict    string          `json:"verdict"`
-	Reason     string          `json:"reason"`
-	WouldClose bool            `json:"would_close"`
-	Skip       string          `json:"skip"` // why the automatic pass would not judge it now; "" when it would
-	Replies    int             `json:"replies"`
-	Signals    taskDoneSignals `json:"signals"`
+	run                        *db.TodoRun     // the execution observed before judging
+	claimCurrent, claimEarlier []string        // before display clipping; current closeouts win over earlier ones
+	Verdict                    string          `json:"verdict"`
+	Reason                     string          `json:"reason"`
+	WouldClose                 bool            `json:"would_close"`
+	Skip                       string          `json:"skip"` // why the automatic pass would not judge it now; "" when it would
+	Replies                    int             `json:"replies"`
+	Signals                    taskDoneSignals `json:"signals"`
 	// Delivery: how far the work went out, when the delivery is judged (done_needs_delivery).
-	Delivery *TodoDelivery `json:"delivery,omitempty"`
-	// AutoCheck: the judge's own check of a supervised task's done_when, when asked (taskDoneInput.Checks,
-	// supervise_sample.go).
+	Delivery             *TodoDelivery                       `json:"delivery,omitempty"`
+	DeliveryVerification *assistantwire.DeliveryVerification `json:"delivery_verification,omitempty"`
+	// AutoCheck: the judge's own criterion check when asked (taskDoneInput.Checks, supervise_sample.go).
 	AutoCheck *taskAutoCheck `json:"auto_check,omitempty"`
 	// reasonKey: the i18n key of the hub's own reason, when it decided without the model (the todo's check says it in
 	// the user's language, task_check.go); "" for the judge's.
@@ -161,6 +162,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 				text = strings.Join(append([]string{text, report}, evidence...), "\n")
 			} else {
 				sideTurnBlocked = true
+				s.logf("task %s: last turn of %s/%s is a %s turn (from %q) without a done report for this task", t.ID, m.ID, a.SessionID, source, from)
 			}
 		}
 		if text == "" && listed {
@@ -174,7 +176,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 		}
 		r := taskDoneReply{
 			TaskDoneReply: prompts.TaskDoneReply{Machine: m.Name, From: from, Source: source, Ask: clipMiddle(ask, 500), Text: clipMiddle(text, 1500)},
-			structured:    t.hasTaskRuntime(),
+			structured:    t.hasTaskRuntime(), claimCurrent: clipMiddle(text, 20000),
 		}
 		if !r.structured {
 			r.pr = t.PRURL
@@ -188,6 +190,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 			// all done"; the report of the work is in the turn before, which the judge reads with it (#3111).
 			if _, before := turnread.Exchange(earlier); before != "" && before != text {
 				r.Earlier = clipMiddle(before, 1500)
+				r.claimEarlier = clipMiddle(before, 20000)
 				r.otherPR = r.otherPR || !r.structured && replyNamesOtherPR(before, r.pr)
 			}
 		}
@@ -259,7 +262,9 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 	if current, ok := s.todoNow(t.ID); ok {
 		t = current
 	}
-	if t.Phase == assistantwire.TaskPhaseWaiting {
+	brief, hasBrief := s.committedBriefOfTodo(t.ID)
+	requiresDeployment := s.deliveryGateForMode(ctx, brief.CompletionModeNow) == deliveryGateLive
+	if t.Phase == assistantwire.TaskPhaseWaiting && (requiresDeployment || !t.observedDeploymentWait()) {
 		c := taskDoneCheck{Verdict: verdictWaiting}
 		if wait := t.WaitState; wait != nil {
 			c.Reason = clip(oneLine(wait.Reason), 40)
@@ -281,13 +286,13 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 			c.unlinked = unlinked
 		}
 		if sideTurnBlocked {
-			s.logf("task %s: side-conversation reply without current task completion evidence: left open", t.ID)
+			c.Reason = i18n.T(s.lang(ctx), c.reasonKey) // why, not the verdict's own name ("not done: not done")
+			s.logf("task %s: side-turn reply without current task completion evidence: left open", t.ID)
 		}
 		return c, nil
 	}
-	brief, hasBrief := s.briefOfTodo(t.ID)
 	in := taskDoneInput{Owner: s.owner(ctx), Language: answerLanguage(s.hello(ctx).Locale),
-		Delivery: s.deliveryGateForMode(ctx, brief.CompletionModeNow) == deliveryGateLive, Title: t.Title, Notes: t.Notes, Replies: replies}
+		Delivery: requiresDeployment, Title: t.Title, Notes: t.Notes, Replies: replies}
 	if t.hasStructuredDelivery(brief) {
 		d := t.Delivery
 		if d == nil {
@@ -337,7 +342,9 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 		// Spot-checking on: the judge records each criterion as delivery evidence; it never accepts or closes the task.
 		in.Checks = len(in.Criteria) > 0 && s.reviewSamplePercent(ctx) < 100
 	}
-	return judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), in)
+	c, err := judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), in)
+	c.claimCurrent, c.claimEarlier = collectReplyClaims(replies)
+	return c, err
 }
 
 // jsonModel is the one call each single-call judge makes (done, delegation, triage): a system and a user text in, a
@@ -691,11 +698,15 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 			t = current
 		}
 	}
+	if err == nil && c.Verdict == verdictDone {
+		c.DeliveryVerification = verifyTaskDoneDelivery(ctx, s, t, c, since)
+	}
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	if !s.taskWorkCurrent(t.ID, work) {
 		return
 	}
+	checkWork := work
 	if !worked {
 		work = t.CreatedAt
 	}
@@ -719,6 +730,9 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 		// Do not mark the turn judged before its owner wait exists: recovery must apply this same work again after
 		// the supervision store returns. A successful write makes the second note below idempotent, push included.
 		return
+	}
+	if c.DeliveryVerification != nil {
+		keepTaskCheckLocked(ctx, s, t, checkWork, c)
 	}
 	s.turnJudged(ctx, t.ID, c, err, "")     // on the turn's ledger before its signal: judged once, told once (task_turns.go)
 	s.superviseJudged(ctx, t, work, c, err) // never closed here: its supervisor reviews it (supervise.go)

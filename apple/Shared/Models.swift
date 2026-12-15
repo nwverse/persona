@@ -821,6 +821,13 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
     /// has an Allow Everything (`StartModes.listed`). Nil for Claude Code's launchers, which take its five, for the
     /// others, which take none, and from an older computer.
     var permissionModes: [String]? = nil
+    /// Agy launchers the node tracks by profile: which Antigravity account/profile this launcher runs under, if any.
+    /// Older nodes and non-Agy launchers leave this out; a bare "agy" launcher also has no profile id.
+    var profileID: String? = nil
+    /// Where this Agy launcher keeps its OAuth credentials ("file" or "keychain"); nil from older nodes.
+    var isolationMode: String? = nil
+    /// Running Agy sessions this launcher has (quota consumption, health records, cross-account gating); nil from older nodes.
+    var activeSessions: Int? = nil
     var id: String { name }
     /// What the pickers show: its display name, the built-in CLI's name on older hubs, or its startup name.
     var title: String {
@@ -892,6 +899,9 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
         case promptOptional = "prompt_optional"
         case runHere = "run_here"
         case permissionModes = "permission_modes"
+        case profileID = "profile_id"
+        case isolationMode = "isolation_mode"
+        case activeSessions = "active_sessions"
     }
 }
 
@@ -913,6 +923,9 @@ nonisolated extension Launcher {
         source = try c.decodeIfPresent(String.self, forKey: .source)
         runHere = try c.decodeIfPresent(Bool.self, forKey: .runHere)
         permissionModes = (try? c.decodeIfPresent([String].self, forKey: .permissionModes)) ?? nil
+        profileID = try c.decodeIfPresent(String.self, forKey: .profileID)
+        isolationMode = try c.decodeIfPresent(String.self, forKey: .isolationMode)
+        activeSessions = try c.decodeIfPresent(Int.self, forKey: .activeSessions)
     }
 }
 
@@ -964,13 +977,15 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
         let effort: String?
         let runtime: String?
         let channel: String?
+        let pinned: Bool?
 
-        init(launcher: String, model: String?, effort: String?, runtime: String?, channel: String?) {
+        init(launcher: String, model: String?, effort: String?, runtime: String?, channel: String?, pinned: Bool?) {
             self.launcher = launcher
             self.model = model
             self.effort = effort
             self.runtime = runtime
             self.channel = channel
+            self.pinned = pinned
         }
 
         static func == (lhs: Storage, rhs: Storage) -> Bool {
@@ -979,7 +994,8 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
                 lhs.model == rhs.model &&
                 lhs.effort == rhs.effort &&
                 lhs.runtime == rhs.runtime &&
-                lhs.channel == rhs.channel
+                lhs.channel == rhs.channel &&
+                lhs.pinned == rhs.pinned
             )
         }
 
@@ -989,6 +1005,7 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
             hasher.combine(effort)
             hasher.combine(runtime)
             hasher.combine(channel)
+            hasher.combine(pinned)
         }
     }
 
@@ -996,31 +1013,38 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
 
     var launcher: String {
         get { storage.launcher }
-        set { storage = Storage(launcher: newValue, model: model, effort: effort, runtime: runtime, channel: channel) }
+        set { storage = Storage(launcher: newValue, model: model, effort: effort, runtime: runtime, channel: channel, pinned: pinned) }
     }
     var model: String? {
         get { storage.model }
-        set { storage = Storage(launcher: launcher, model: newValue, effort: effort, runtime: runtime, channel: channel) }
+        set { storage = Storage(launcher: launcher, model: newValue, effort: effort, runtime: runtime, channel: channel, pinned: pinned) }
     }
     var effort: String? {
         get { storage.effort }
-        set { storage = Storage(launcher: launcher, model: model, effort: newValue, runtime: runtime, channel: channel) }
+        set { storage = Storage(launcher: launcher, model: model, effort: newValue, runtime: runtime, channel: channel, pinned: pinned) }
     }
     var runtime: String? {
         get { storage.runtime }
-        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: newValue, channel: channel) }
+        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: newValue, channel: channel, pinned: pinned) }
     }
     var channel: String? {
         get { storage.channel }
-        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: newValue) }
+        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: newValue, pinned: pinned) }
     }
+    /// True when the conversation's own pick is pinned so Switch all models leaves it alone (#31884).
+    var pinned: Bool? {
+        get { storage.pinned }
+        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel, pinned: newValue) }
+    }
+
+    var isPinned: Bool { pinned == true }
 
     init(launcher: String, model: String? = nil, effort: String? = nil,
-         runtime: String? = nil, channel: String? = nil) {
-        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel)
+         runtime: String? = nil, channel: String? = nil, pinned: Bool? = nil) {
+        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel, pinned: pinned)
     }
 
-    enum CodingKeys: String, CodingKey { case launcher, model, effort, runtime, channel }
+    enum CodingKeys: String, CodingKey { case launcher, model, effort, runtime, channel, pinned }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1029,7 +1053,8 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
         let effort = try c.decodeIfPresent(String.self, forKey: .effort)
         let runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
         let channel = try c.decodeIfPresent(String.self, forKey: .channel)
-        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel)
+        let pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned)
+        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel, pinned: pinned)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1039,6 +1064,7 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
         try c.encodeIfPresent(effort, forKey: .effort)
         try c.encodeIfPresent(runtime, forKey: .runtime)
         try c.encodeIfPresent(channel, forKey: .channel)
+        try c.encodeIfPresent(pinned, forKey: .pinned)
     }
 
     /// True when the pick names either a concrete launcher or an explicit execution route dimension.
@@ -1305,16 +1331,20 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
     var effortModels: [String: String]? = nil
     /// Default planner/executor role models reported for Antigravity Orchestrator catalog entries.
     var orchestrator: OrchestratorSpec? = nil
+    /// The model's native context window in tokens, as the upstream catalog row says it. 0 or nil: unknown
+    /// (older runtimes and some gateways leave this out; Claude Code defaults to 200K when unknown).
+    var contextWindow: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, name, description, resolved, efforts, custom, aliases, orchestrator
         case isDefault = "default", defaultEffort = "default_effort", effortOptions = "effort_options", effortModels = "effort_models"
+        case contextWindow = "context_window"
     }
 
     init(id: String, name: String, description: String? = nil, resolved: String? = nil, isDefault: Bool = false,
          efforts: [String]? = nil, defaultEffort: String? = nil, custom: Bool = false, aliases: [String]? = nil,
          effortModels: [String: String]? = nil, orchestrator: OrchestratorSpec? = nil,
-         effortOptions: [ModelEffortOption]? = nil) {
+         effortOptions: [ModelEffortOption]? = nil, contextWindow: Int? = nil) {
         self.id = id
         self.name = name
         self.description = description
@@ -1327,6 +1357,7 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
         self.aliases = aliases
         self.effortModels = effortModels
         self.orchestrator = orchestrator
+        self.contextWindow = contextWindow
     }
 
     init(from decoder: Decoder) throws {
@@ -1343,6 +1374,7 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
         aliases = try c.decodeIfPresent([String].self, forKey: .aliases)
         effortModels = try c.decodeIfPresent([String: String].self, forKey: .effortModels)
         orchestrator = try c.decodeIfPresent(OrchestratorSpec.self, forKey: .orchestrator)
+        contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
     }
 
     /// Selectable effort IDs: server-supplied `effortOptions` verbatim when present, else `efforts`.
@@ -3930,6 +3962,9 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var planSnapshot: PlanSnapshot? = nil
     /// kind == .notice: an upstream refusal, drawn as a line of its own after the exchange (#4489, `RefusalNotice`).
     var modelRefusal: ModelRefusal? = nil
+    /// kind == .notice: a model switch recorded in the transcript (#26534), drawn as "Switched to …" on the next reply
+    /// instead of a user `/model` message bubble. Older hubs omit this field.
+    var modelSwitch: String? = nil
     /// Text belonging to the work summary, including when the node sends it unfolded.
     var narration: Bool? = nil
     /// A generated heartbeat acknowledgement from a DONT_NOTIFY envelope.
@@ -3960,7 +3995,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
         case withdrawn
-        case modelRefusal = "model_refusal", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
+        case modelRefusal = "model_refusal", modelSwitch = "model_switch", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
         case sourceFingerprint = "source_fingerprint", textLang = "text_lang"
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
              clientMsgID = "client_msg_id", supervisionUser = "supervision_user"
@@ -3971,6 +4006,9 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
 
     /// Claude Code took the message back unanswered (`withdrawn`); absent reads as false.
     var isWithdrawn: Bool { withdrawn == true }
+
+    /// A non-message `model_switch` transcript notice (#26534): rendered on the next reply instead of as a message.
+    var isModelSwitch: Bool { role == "system" && kind == .notice && modelSwitch != nil }
 
     /// The text without the line the hub adds where it cut it (the app offers the whole text itself).
     var cutText: String {

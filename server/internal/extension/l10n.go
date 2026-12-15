@@ -49,11 +49,11 @@ type Translation struct {
 	// (notification_categories.<id>, #13402).
 	NotificationCategories map[string]string `json:"notification_categories,omitempty"`
 	// Shortcuts: the titles and descriptions of its shortcuts contributions, by shortcut id.
-	Shortcuts map[string]*ShortcutText `json:"shortcuts,omitempty"`
+	Shortcuts map[string]*shortcutText `json:"shortcuts,omitempty"`
 }
 
-// ShortcutText is a shortcut contribution's title and description in one language (Translation.Shortcuts).
-type ShortcutText struct {
+// shortcutText is a shortcut contribution's title and description in one language (Translation.Shortcuts).
+type shortcutText struct {
 	Title       string `json:"title,omitempty"`
 	Description string `json:"description,omitempty"`
 }
@@ -390,7 +390,7 @@ func (ts Translations) Secret(l i18n.Lang, s SecretSpec) SecretSpec {
 func (ts Translations) Schema(l i18n.Lang, s *Schema) *Schema {
 	chain := ts.chain(l)
 	if s == nil || len(chain) == 0 {
-		return s
+		return s.meetingForm(l)
 	}
 	levels := make([]map[string]*FieldText, 0, len(chain))
 	for _, t := range chain {
@@ -404,7 +404,7 @@ func (ts Translations) Schema(l i18n.Lang, s *Schema) *Schema {
 			out.Fields[i].Secret = &shown
 		}
 	}
-	return &out
+	return out.meetingForm(l)
 }
 
 func localizeFields(fields []Field, levels []map[string]*FieldText) []Field {

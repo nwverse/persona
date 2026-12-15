@@ -1,5 +1,19 @@
 # Lessons: web UI and interactions
 
+## Test local module loading separately from Electron request filtering (#31301)
+
+Electron 45.3.2 executed the opaque guest's `blob:null` imports without an `onBeforeRequest` event. A working
+page alone therefore cannot prove that the session policy accepts those scripts. After building Desktop and Web,
+run `node web/e2e/extension-web-bundle.mjs <loopback Web origin> <screenshot directory> electron` against the Web
+preview. It checks execution and replays the actual import map URLs and frame through the policy. The page's CSP
+stops fetch before Electron sees it, so a separate sandboxed frame without CSP verifies cancellation by the session.
+
+## WebSocket admission precedes the first message (#30851)
+
+The browser cannot set the app's HTTP headers on a WebSocket. Put the Web platform and both protocols on the
+upgrade URL; `client_hello` is too late. A rejection also starts with `hello`, but carries only the version, build
+and protocol contract. Do not announce a live connection or start reads while waiting for its error or close.
+
 ## A link box belongs in a link bar (#29513)
 
 `.share-link-box` (ui/share-tokens.css) sizes itself as a flex item of a row (`flex: 1 1 16rem`). Put straight into a
@@ -31,6 +45,16 @@ decoding, and carry the line separately through the file panel and its nested Ma
 a filename is not a source suffix. Keep `file:` acceptance scoped to a known machine or file viewer, and reject
 remote URI authorities; a file on a remote node must never launch an editor on the browser's computer.
 
+For POSIX file links (#30460), check both the rendered destination and the click. A styled label can survive
+after the Markdown URL filter drops its target. Convert local file URIs only for links in machine-backed views.
+Keep the path encoded until path resolution and leave automatic image loading and shared content unchanged.
+
+For linked video (#30495), the click can precede both the preview and its signed URL. Keep playback intent
+outside the remembered panel. Consume it once when the matching video mounts, and discard it on navigation.
+An autoplay attribute would also apply to restored panels and to sources refreshed after the user paused.
+Match the click against the requested path (#30510). The node can expand a home directory shortcut in the
+returned path, which is the right path to stream but may differ from the selection.
+
 ## Prove a command read-only on the server, not with a page tokenizer (#27351)
 
 The approval card's read-only title and one-click Allow came from a regular-expression tokenizer in
@@ -61,6 +85,17 @@ the calendar's `scrollTop = …` (open at the moment or the first to-do) silentl
 day opened at 0:00, and its head and All day row scrolled away with the page. A view that scrolls inside itself (an
 axis, a board) needs `min-h-0` on every flex ancestor and no scrolling ancestor; check it in a browser by comparing the
 inner box's `scrollHeight` with its `clientHeight` after the page loads.
+
+## A child that reaches out of a scrolling box needs that much padding in it (#31584)
+
+The box over the chat's composer scrolls (`overflow-y: auto`) and pads 4 px for its children's shadows, taking the
+padding back with a negative margin. The tray entries' row in it scrolls sideways, so it clips too, and #24591 made it
+pad 6 px for the capsules' touch area, also taken back with negative margins. Its border box then reached 6 px past
+its row, 2 px past the outer box's padding. That is scrollable overflow, so whenever the row was the box's last child
+the box scrolled by 2 px and drew a scrollbar beside it (always shown with classic scrollbars). Nothing in jsdom sees
+it. When a child pads and pulls back inside a box that scrolls, the box needs at least that much padding on that
+edge. Write the pairing next to both numbers and check in a browser that the box's `scrollHeight` equals its
+`clientHeight` (`web/e2e/ui/dock-scroll-box.spec.ts`).
 
 ## Apply Markdown rendering limits to blocks (#26219)
 
@@ -98,7 +133,7 @@ promote dequeued entries to `handoff` bubbles with `Processing` feedback until `
 `Delete`, `Pull back`, and `Interrupt` separate (`removing`) so cancelled entries never resurrect on queue clear, only
 mark `removing` once an authoritative queue edit actually starts (never blocking deferred in-flight POST deletion), keep
 `flight.accepted()` so late HTTP failures after `Session.queued` admission never invent failed bubbles, and check
-`backgroundEndedRef` before putting background-round sends into silent queue mode.
+`backgroundEnded` before putting background-round sends into silent queue mode.
 
 ## A terminal already opened owns its connection state (#19589)
 
@@ -192,6 +227,23 @@ case folding in `lib/file-find.ts` added about 250 B to the palette's chunk when
 the file list's loader) goes in a module it imports on first use (`views/palette/FilesSection.tsx` imports
 `lib/file-find.ts` with `import()`), with only what it draws kept static (`lib/file-hits.ts`).
 
+A re-export does not keep a module off the first screen (#31625). `src/chunk-groups.ts` puts every module in App's static
+import closure into `app-first`, so a first-screen file that imports one helper from a module puts everything of that
+module any page uses on every first screen, also when the module only re-exports the helper from a smaller file (#16955
+relied on Rollup leaving such a module out; the Vite 8 chunk groups do not). Move the helper to its own file and have the
+first-screen importers name that file; the old module re-exports it for its lazy callers and tests. `lib/model-change.ts`
+reading `isOrchestratorModelId` through `lib/orchestrator-models.ts`'s re-export instead of from
+`lib/orchestrator-model-id.ts` measured 632 B more (ja). Before such a split, check what the rest of the module takes
+with it: `lib/extension-ui.ts`, on the first screen only for `KNOWN_ITEMS`, would move `lib/extension-ui-v6.ts` into the
+idle tier through the idle chart and view pages, over `IDLE_TIER_BUDGET`.
+
+Such a split also moves the idle line when no idle code changes (#31983). The idle pages import first-screen code by
+its minified export names, and the build counts their gzip without fixing names, so a change in what `app-first` exports
+renames those imports and the locals that follow them. Six splits that left every idle chunk's modules as they were
+moved the idle count by −12 to +34 B a step and +49 B in all; in the +34 B step no idle chunk's raw size changed by
+more than 3 B. Before chasing such a change, check that the idle chunks hold the same modules (source maps) and compare
+their raw sizes.
+
 ## Split a click-only overlay without moving its owner state
 
 A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
@@ -214,6 +266,22 @@ they name. Startup entries are prefixes, so `sidepanel.back` also keeps `backgro
 `agents_progress` and `agent_failed`. Pin the exact eager set in a test, then let the production build prove no cold
 chunk needs a deferred key.
 
+## Compact path data can read as an IP address to the privacy scan (#31830)
+
+Writing SVG path numbers as short as they go drops the separator before a number that starts with its decimal point, so
+10.2, .7 and .4 come out run together, which `scripts/privacy_check.py` reads as a private IPv4 address and refuses at
+commit. The icon library's path writer (`web/src/ui/icon-library/path-data.mjs`) puts a space before every third number
+of such a run. A generator that compacts numbers needs the same guard, or the commit hook stops it on the first icon
+that happens to spell an address.
+
+## The first screen's icon list comes from what it draws, not from what its code names (#31830)
+
+A static scan of the first screen's modules finds about twice the icon names the first screen draws: extension
+vocabularies and route names spell icon names too. Measured by tracing the icons drawn on the mock hub's first screens,
+58 of 200 icons are enough (an icon only a lazily loaded page draws loads beside that page); `web/src/ui/icon-library/
+first-screen-icons.json` lists them, and its test keeps the other names the code writes in a "later" list that only
+shrinks. An icon not on the list is an empty frame until `nodes-rest.ts` loads, right after the first screen.
+
 ## Idle app ownership still needs takeover confirmation (#17419)
 
 A Codex takeover plan's `running` and `app_owned` flags describe different things. An idle app-owned session still
@@ -234,6 +302,15 @@ board has hub-wide totals. Read the selected assistant's board when the browser 
 The canonical board keeps delivered work in Needs you until it is seen (#20161). Use the projected row reason for
 the cue and spoken status. A missing view can use the board's generic owner cue, while a known `finished_unseen`
 view gives the row a quiet completion cue.
+
+## A bounded to-do list's silence is not a deletion (#32769)
+
+The Web's list keeps every open to-do but only the first 20 closed ones by `created_at`. A task made weeks ago and
+closed a minute ago is not in it. A hand-off card took a caught-up list without its row for proof of deletion and said
+"This task no longer exists" for a closed task. Ask the row itself (`GET /api/v1/todos/{id}`, `lookUpTodo` in
+`lib/todo-lookup.ts`): a closed row joins the older closed rows, and only a 404 makes it gone. A failed read decides nothing.
+Keep the card's `ensureTodo` trigger off anything that flips with a list read in flight: when its gone state came and went
+with `todoRefreshing`, each read re-armed the next one and the page read the full list dozens of times a second.
 
 ## Keep to-do projections from one list response (#18344)
 
@@ -288,6 +365,19 @@ Test the rendered anchor and its click behavior at both the root and a nested ba
 The browser's repeat read and the computer's forced discovery are separate. Use the opening read for fast results
 and send `refresh=1` for an explicit refresh or Retry. Keep the previous list visible while the request runs, and
 verify that a changed catalog replaces its rows in the same opening.
+
+## A state set by a ref callback re-renders right after mount: keep a fade through it (#31932)
+
+The graph canvas measures its box through a callback ref that sets state, so every mount renders twice. The node fade
+was computed against the last committed signatures, so the second render saw nothing new and dropped the `fade-in`
+style a few milliseconds after the first commit put it there: the very first open never faded. Keep the set of fading
+nodes in a `useMemo` keyed on the signatures, so a render that changes nothing they read keeps the same set.
+
+## A label box sized from an estimate has no room for a border (#31932)
+
+`graph-route.ts` sizes an edge label from per-character widths, exact for CJK. A 1 px border on the pill (with
+`box-sizing: border-box`) took 2 px from the text, and every Chinese label ended in an ellipsis. Draw the pill's edge
+with a box shadow (`shadow-hairline`) and give the estimate a few pixels of slack for glyph rounding.
 
 ## A text shimmer needs an opaque source color (#15367)
 
@@ -374,6 +464,9 @@ saw it: the palette, the extension chart and Files find on the first screen (en 
 startup-preload reported as unlisted first-screen keys. Listing those namespaces (#25235) hid the symptom. A plan root
 the graph does not hold now stops the build. When a Windows-only build reports first-screen keys that macOS and Linux
 builds do not, compare the module ids before adding keys: simulate by making `src()` return backslashes.
+The same bug, under Vite 7's `manualChunks`, was behind the two "Windows gzip drift" raises of `IDLE_TIER_BUDGET`
+(#24868, #25001): with it fixed, Windows and Linux builds of one commit send the same idle tier (#25313). Before raising
+a byte budget for one platform, build that platform and Linux at the same commit with the same Node and compare.
 
 ## Translate the full item, not the page's preview (#8650)
 
@@ -1762,7 +1855,7 @@ than importing the action builder back into the opener; this also keeps default 
 
 ## Preserve workspace controls when adopting shared fold motion
 
-A workspace row has separate disclosure, selection and action controls. When merging shared sidebar fold timing, keep that structure and apply `sidebarFoldMotion` to its disclosure chevron and `sidebarFold` to the matching `Collapse`. Choosing either side wholesale drops either workspace controls or the shared timing; child-workspace folds need the same motion contract.
+A workspace row has separate disclosure, selection and action controls. When merging shared sidebar fold timing, keep that structure and apply `foldMotion` to its disclosure chevron and `sidebarFold` to the matching `Collapse`. Choosing either side wholesale drops either workspace controls or the shared timing; child-workspace folds need the same motion contract.
 
 The first screen also counts startup translations. Keep generic request-owner and uncertain-creation errors in the existing worktree catalog; load the advanced composer catalog with the composer. A pair of eager error labels should not make every advanced-field description part of the first screen.
 
@@ -1879,7 +1972,9 @@ nothing new say so. The node tells held from merely unconfirmed by the session's
 
 ### Flat work traces keep expansion separate from execution (#10247)
 
-Changing a live action group's header must not change its identity: search and jump-to-step open those keys, and folded history may replace the first visible item. Close a superseded run inside an already inspected trace, preserve explicit reopen/jump choices, and keep the outer summary's live override separate so completion still collapses it. Count action kinds from the complete group, not the progressive rendering budget; otherwise headers change as idle batches mount. Preview edits only in the current run, while every edit row still opens the complete changes view.
+Changing a live action group's header must not change its identity: search and jump-to-step open those keys, and folded history may replace the first visible item. Close a superseded run inside an already inspected trace, preserve explicit reopen/jump choices, and keep the outer summary's live override separate so completion still collapses it. Count action kinds from the complete group, not the progressive rendering budget; otherwise headers change as idle batches mount. Edits no longer preview in the current run (#32362): every edit row starts folded, opens in place, and has its own button for the complete changes view.
+
+A second button on a row that is itself a button (an edit row's Open in side panel, #32362) goes in the same grid cell as the row, over an empty slot the row keeps for it, not inside it (no button in a button) and not in a wrapper around the row. Give the second button a span of its own as the grid item: as a direct child it also matched `[data-action-row] > button`, which `querySelector` hides (it takes the first) but a strict Playwright locator refuses. The chevron column stays where every other row has it.
 
 ## Filter history after folding, and reconcile search snapshots (#10240)
 
@@ -2150,6 +2245,16 @@ and the face fell back to the dumpling until the page reloaded. A hook that hand
 it has shown, and a component that falls back on a load error signs the file again (`signURL(url, { fresh: true })`)
 and tries once more first. The mock signs like the hub with `MOCK_URL_SIGN=1` (and `MOCK_URL_SIGN_TTL=<seconds>` for
 short lives in a shot run); without it, the web takes the blob path and never meets this.
+
+## Scan what the card shows, not the addresses the app made (#31897)
+
+The share studio clones the staged card and its redaction removes any attribute whose text matches a detector. The
+face's `src` always matched: a signed server URL carries its own `sig`, and the in-memory `blob:` URL that replaced it
+(#31681) holds the page's own origin, an IP when the page was opened by one. Chromium draws a cloned `<img>` whose `src`
+was removed as a broken image (an `<img alt="">` that never had one draws nothing), and the PNG copies the preview. A
+scan that guards shared text leaves out the parts of an attribute the app produced itself (`scannedText` in
+`lib/share-redact.ts`). Reproduce such a case against the mock at `127.0.0.1` and at `localhost`, because a `blob:` URL's
+text depends on the origin.
 
 ## A verdict on the session row reaches only the latest turn (#27007)
 

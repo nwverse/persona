@@ -60,12 +60,21 @@ export function tableRows(item: UIItem): string[][] {
 // ── charts ──────────────────────────────────────────────
 
 /** Each label's stacked bounds of an area chart (each series on the ones before it); not stacked, from zero. */
-export function areaBands(series: readonly ChartSeries[], stacked: boolean): { from: number; to: number }[][] {
+export interface AreaBand {
+  from: number;
+  to: number;
+  /** UI v17: no reading here; neither the band nor its value contributes to a stack or a path. */
+  missing?: boolean;
+}
+
+export function areaBands(series: readonly ChartSeries[], stacked: boolean): AreaBand[][] {
   const n = series[0]?.points.length ?? 0;
   const acc = new Array<number>(n).fill(0);
   return series.map((s) =>
     Array.from({ length: n }, (_, i) => {
-      const v = s.points[i]?.value ?? 0;
+      const p = s.points[i];
+      if (!p || p.missing || !Number.isFinite(p.value)) return { from: stacked ? acc[i] : 0, to: stacked ? acc[i] : 0, missing: true };
+      const v = p.value;
       if (!stacked) return { from: 0, to: v };
       const from = acc[i];
       acc[i] += v;
@@ -90,11 +99,14 @@ export function compactNumber(v: number): string {
   return sign + short(a);
 }
 
-/** A point's value as the chart writes it: the extension's display, else a short number with the unit. */
-export const pointText = (p: ChartPoint, unit?: string) => p.display || `${compactNumber(p.value)}${unit ? ` ${unit}` : ""}`;
+/** A point's value as the chart writes it: a gap is a dash, else the extension's display or a short number with the unit. */
+export const pointText = (p: ChartPoint, unit?: string) => p.missing ? "—" : p.display || `${compactNumber(p.value)}${unit ? ` ${unit}` : ""}`;
 
-/** A linear scale from a domain to a range. */
-export const linear = (d0: number, d1: number, r0: number, r1: number) => (v: number) => (d1 === d0 ? (r0 + r1) / 2 : r0 + ((v - d0) / (d1 - d0)) * (r1 - r0));
+/** A linear scale from a domain to a range, clamped to the range so extreme fallback values stay finite in SVG. */
+export const linear = (d0: number, d1: number, r0: number, r1: number) => (v: number) => {
+  const t = d1 === d0 ? 0.5 : (v - d0) / (d1 - d0);
+  return Number.isFinite(t) ? r0 + Math.min(1, Math.max(0, t)) * (r1 - r0) : (r0 + r1) / 2;
+};
 
 /**
  * Round ticks around the values, zero always in (bars grow from it): the axis's bottom, top and its ticks. `zero`
@@ -110,6 +122,8 @@ export function niceTicks(min: number, max: number, count = 4, zero = true): { l
   const step = ([1, 2, 2.5, 5, 10].find((m) => m * mag >= raw - 1e-12) ?? 10) * mag;
   lo = Math.floor(lo / step + 1e-9) * step;
   hi = Math.ceil(hi / step - 1e-9) * step;
+  // fall back when the step overflows/underflows, rounding overflows, or step falls below the ulp at lo/hi
+  if (!(step > 0 && Number.isFinite(lo) && Number.isFinite(hi + step / 2) && lo + step > lo && hi + step > hi)) return { lo: 0, hi: 1, ticks: [0, 1] };
   const ticks: number[] = [];
   for (let v = lo; v <= hi + step / 2; v += step) ticks.push(Number(v.toPrecision(12)));
   return { lo, hi, ticks };
@@ -131,6 +145,7 @@ export function valueAxis(min: number, max: number, kind: string, count = 4): { 
   const pad = span > 0 ? span * 0.15 : Math.abs(max) * 0.05;
   const lo = min > 0 ? Math.max(0, min - pad) : min - pad;
   const hi = max < 0 ? Math.min(0, max + pad) : max + pad;
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { lo: 0, hi: 1, ticks: [0, 1] };
   // Rounding the ends out to a coarse step can carry them back to zero (1.1–2.1 in steps of 1 is 0–3): take finer
   // steps until the axis stays on the values' side of zero.
   const away = (a: { lo: number; hi: number }) => (min > 0 ? a.lo > 0 : a.hi < 0);
@@ -159,7 +174,9 @@ export function barSpans(series: ChartSeries[], stacked: boolean): BarSpan[][] {
     let up = 0;
     let down = 0;
     series.forEach((s, k) => {
-      const v = s.points[i]?.value ?? 0;
+      const p = s.points[i];
+      if (!p || p.missing || !Number.isFinite(p.value)) return;
+      const v = p.value;
       if (!stacked) col.push({ series: k, from: 0, to: v, end: true });
       else if (v >= 0) col.push({ series: k, from: up, to: (up += v), end: false });
       else col.push({ series: k, from: down, to: (down += v), end: false });
@@ -182,9 +199,10 @@ export function chartExtent(series: ChartSeries[], kind: string, stacked: boolea
     kind === "bar" && stacked
       ? barSpans(series, true).flatMap((c) => c.map((b) => b.to))
       : kind === "area" && stacked
-        ? areaBands(series, true).flatMap((s) => s.map((b) => b.to))
-        : series.flatMap((s) => s.points.map((p) => p.value));
-  return vals.length ? [Math.min(...vals), Math.max(...vals)] : [0, 1];
+        ? areaBands(series, true).flatMap((s) => s.filter((b) => !b.missing).map((b) => b.to))
+        : series.flatMap((s) => s.points.filter((p) => !p.missing).map((p) => p.value));
+  const finite = vals.filter(Number.isFinite);
+  return finite.length ? [Math.min(...finite), Math.max(...finite)] : [0, 1];
 }
 
 /** About how wide a label is drawn, in px: CJK one em, the rest about 0.6 em. */
@@ -231,6 +249,9 @@ export function edgeLabels(labels: string[], width: number, px = 10.5, gap = 8):
 }
 
 const TONE_COLOR: Record<UITone, string> = { neutral: "var(--ink-3)", positive: "var(--green)", caution: "var(--orange)", danger: "var(--red)" };
+
+/** A chart annotation or series tone drawn with the same existing role colors. */
+export const chartToneColor = (tone?: string): string => TONE_COLOR[toneOf(tone)];
 
 /**
  * The colors of a chart's series: a tone is its role color (an unknown one neutral); the rest take the web's series

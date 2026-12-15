@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds (immediate one-task dispatches only) observes inline ≤50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply.",
+  "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends, cancels. task_review supervision applies. Older nodes time out (no wrong reply).",
   "input_schema": {
     "type": "object",
     "required": [
@@ -15,6 +15,10 @@
       "supervisor": {
         "type": "string",
         "description": "leader id; omit: planner"
+      },
+      "preview_parents": {
+        "type": "boolean",
+        "description": "Parent candidates + evidence"
       },
       "tasks": {
         "type": "array",
@@ -36,8 +40,7 @@
               "description": "Chinese card title, \u003c20 chars."
             },
             "context": {
-              "type": "string",
-              "description": "extra facts"
+              "type": "string"
             },
             "prompt": {
               "type": "string",
@@ -52,7 +55,7 @@
             },
             "skip_project_memory": {
               "type": "boolean",
-              "description": "default false; true: no project/direction memory in prompt"
+              "description": "default false; no project/direction memory in prompt"
             },
             "pool": {
               "type": "string",
@@ -60,7 +63,7 @@
             },
             "machine": {
               "type": "string",
-              "description": "id"
+              "description": "omit for auto placement"
             },
             "machine_policy": {
               "type": "string",
@@ -68,12 +71,12 @@
                 "fixed",
                 "flexible"
               ],
-              "description": "default fixed"
+              "description": "fixed (default) or flexible (overflow)"
             },
             "placement_constraints": {
               "type": "object",
               "additionalProperties": false,
-              "description": "when machine omitted",
+              "description": "if no machine",
               "properties": {
                 "os": {
                   "type": "string",
@@ -112,7 +115,7 @@
             },
             "cwd": {
               "type": "string",
-              "description": "abs or ~/ dir"
+              "description": "绝对路径或 ~/；空间可省略"
             },
             "workspace": {
               "type": [
@@ -265,8 +268,7 @@
               "description": "legacy alias"
             },
             "host": {
-              "type": "string",
-              "description": "agy or engine"
+              "type": "string"
             },
             "model": {
               "type": "string",
@@ -335,11 +337,11 @@
                 "landed",
                 "verified"
               ],
-              "description": "inherit: settings"
+              "description": "Omit by default"
             },
             "user_requested": {
               "type": "boolean",
-              "description": "only if user's last message asked"
+              "description": "if user's last message asked"
             },
             "owner_step": {
               "type": "string",
@@ -351,7 +353,7 @@
             },
             "why": {
               "type": "string",
-              "description": "Chinese reason: machine, dir, model."
+              "description": "Chinese reason: dir/model."
             },
             "done_when": {
               "type": "array",
@@ -363,7 +365,7 @@
             },
             "goal": {
               "type": "string",
-              "description": "Chinese outcome; read-only tasks."
+              "description": "Chinese outcome; readonly."
             },
             "out_of_bounds": {
               "type": "array",
@@ -371,7 +373,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Forbidden actions/areas (Chinese)."
+              "description": "Forbidden bounds (Chinese)."
             },
             "due": {
               "type": "string",
@@ -379,11 +381,11 @@
             },
             "continues": {
               "type": "string",
-              "description": "original todo id; needs continues_why"
+              "description": "original todo id + continues_why"
             },
             "scope_revision": {
               "type": "string",
-              "description": "exact task_scope revision"
+              "description": "task_scope revision"
             },
             "continues_why": {
               "type": "string",
@@ -433,7 +435,7 @@
             },
             "audience": {
               "type": "string",
-              "description": "autonomous: caller; human: owner review",
+              "description": "autonomous: caller; human: owner",
               "enum": [
                 "human",
                 "autonomous"
@@ -444,18 +446,18 @@
             },
             "part_of": {
               "type": "string",
-              "description": "parent request todo"
+              "description": "matter root; separate acceptance"
             },
             "after": {
               "type": "array",
               "items": {
                 "type": "string"
               },
-              "description": "prerequisite pieces"
+              "description": "start prerequisites only"
             },
             "todo_id": {
               "type": "string",
-              "description": "own todo without live Agent"
+              "description": "own todo, no live Agent"
             },
             "inbox_item": {
               "type": "string",
@@ -475,8 +477,7 @@
               "description": "speed: standard/fast/ultrafast"
             },
             "effort": {
-              "type": "string",
-              "description": "omit: default"
+              "type": "string"
             }
           }
         }

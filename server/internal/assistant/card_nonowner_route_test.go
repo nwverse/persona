@@ -729,12 +729,12 @@ func TestScheduleFailedGoesToSupervisorOrMainAndBriefFallbackStillPushes(t *test
 	// Six-class briefing fallback (owner-subscribed briefing failed to start) still pushes.
 	briefTask := schedule.Task{ID: "brief_1", Title: "Morning briefing", Repeat: schedule.RepeatDaily, Facts: true}
 	now := time.Now()
-	s.briefReportStart(ctx, briefTask, now)
+	s.runFacts(ctx, briefTask, now)
 	s.briefNotStarted(ctx, briefTask,
 		schedule.ScheduleRun{ID: "run_3", RefID: briefTask.ID, Due: now, Error: "machine offline"},
 		false,
 	)
-	if !s.moduleRuntime.Current().Kernel().Loaded("briefing") {
+	if !s.briefingOn() {
 		if c := cardsToday(t, s)[cardBriefFallback]; c.N != 0 || len(f.pushed()) != 0 || s.briefTaskRunCount() != 0 {
 			t.Fatalf("briefing hooks without their module produced a fallback: ledger=%+v pushes=%d runs=%d", c, len(f.pushed()), s.briefTaskRunCount())
 		}
@@ -992,7 +992,7 @@ func TestHandNonOwnerCardEscalationPromotesHoldAndBlocksSilentFinish(t *testing.
 		t.Fatal("handNonOwnerCard did not install supervisionHold")
 	}
 
-	if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{
+	if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"interaction_id": ix.ID,
 		"reason":         "Need owner confirmation before proceeding",
 		"recommend":      "Deny unless intended",
@@ -1922,17 +1922,16 @@ func TestSupervisionHoldDeferNeverResurrectsClearedLeaseAndPreservesLiveState(t 
 func TestSpaceChainTaskAskEscalateStaysInternalAndFoldable(t *testing.T) {
 	t.Run("internal_space_chain_climb_stays_silent", func(t *testing.T) {
 		s := custodyWorld(t)
-		ctx := context.Background()
 		ix := chainPermission("ix_space_climb", "by-writing")
 		p := pendingCard(s, ix)
 		if !s.routeAsk(ix) {
 			t.Fatal("task card was not routed to space supervisor")
 		}
-		if _, err := s.holdPushesForLease(ctx, "writing", supervisionHold{Machine: "server", RelayID: "relay-space-climb"}); err != nil {
+		if _, err := s.holdPushesForLease(t.Context(), "writing", supervisionHold{Machine: "server", RelayID: "relay-space-climb"}); err != nil {
 			t.Fatalf("install supervision hold: %v", err)
 		}
 
-		escOut, err := runJSON(t, s, "writing", "ask_escalate", map[string]any{
+		escOut, err := runJSON(t, s, "writing", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed",
 			"todo_id": "todo_w",
 			"reason":  "Needs space lead input before allowing.",
 		})
@@ -1989,7 +1988,7 @@ func TestSpaceChainTaskAskEscalateStaysInternalAndFoldable(t *testing.T) {
 			t.Fatalf("install supervision hold: %v", err)
 		}
 
-		escOut, err := runJSON(t, s, "writing", "ask_escalate", map[string]any{
+		escOut, err := runJSON(t, s, "writing", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"todo_id":   "todo_w",
 			"why_owner": "only_owner_knows",
 			"reason":    "Requires owner choice.",

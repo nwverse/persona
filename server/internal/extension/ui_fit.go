@@ -38,8 +38,8 @@ func fit(v *View, slot UISlot, uiVersion int, unsupported []string, native bool,
 	if v == nil {
 		return nil, errors.New("no view")
 	}
-	if FullPage(slot.Name) {
-		// A full page may navigate to an existing Persona session or to-do; its open is kept only for those targets.
+	if StackPage(slot.Name) {
+		// A full page (or a side panel) may navigate to an existing Persona session or to-do; its open is kept only for those targets.
 		dropped = wire.StripAssistantFieldsForPage(v)
 	} else {
 		dropped = wire.StripAssistantFields(v)
@@ -78,11 +78,22 @@ func fit(v *View, slot UISlot, uiVersion int, unsupported []string, native bool,
 			return dropped, err
 		}
 	}
-	if native || uiVersion < 15 {
+	if uiVersion < 18 {
+		downgrade18(v)
+	} else if !v.NoCache && hasSensitiveCopy(v) {
+		v.NoCache = true
+	}
+	if native || uiVersion < 17 {
+		downgrade17(v, l)
+	}
+	legacyStream := native && uiVersion < 18
+	if legacyStream || uiVersion < 15 {
 		downgrade15(v)
 	}
-	if native || uiVersion < 14 {
+	if legacyStream || uiVersion < 14 {
 		downgrade14(v, native)
+	} else if native {
+		downgrade14Bindings(v, true)
 	}
 	if native || uiVersion < 13 {
 		downgrade13(v)
@@ -180,6 +191,9 @@ func FitResult(res *ActionResult, slot UISlot, uiVersion int, languages ...i18n.
 
 // FitResultFor is FitResult honoring client-declared unsupported component types.
 func FitResultFor(res *ActionResult, slot UISlot, uiVersion int, unsupported []string, languages ...i18n.Lang) error {
+	if err := fitResultPush(res, uiVersion); err != nil {
+		return err
+	}
 	l := i18n.Default
 	if len(languages) > 0 {
 		l = languages[0].Or(i18n.Default)
@@ -200,10 +214,12 @@ func FitResultFor(res *ActionResult, slot UISlot, uiVersion int, unsupported []s
 			return errors.New("items: each has the key of the one it stands for")
 		}
 	}
-	// a graph below 10, a scene below 11, a map below 12, or an unsupported component becomes other items, more or fewer:
-	// the app draws the whole page again
+	// a graph below 10, a scene below 11, a map below 12, a chart split into several below 17, or an unsupported
+	// component becomes other items, more or fewer: the app draws the whole page again
 	redraw := slices.ContainsFunc(res.Items, func(e UIElem) bool {
-		return uiVersion < 10 && e.Type == wire.ComponentGraph ||
+		return uiVersion < 18 && copyOnlyComponent(&e) ||
+			uiVersion < 17 && chartSplitsV17(&e) ||
+			uiVersion < 10 && e.Type == wire.ComponentGraph ||
 			uiVersion < 11 && e.Type == wire.ComponentScene ||
 			uiVersion < 12 && e.Type == wire.ComponentMap ||
 			uiVersion < 14 && wire.ComponentSince[e.Type] >= 14 ||
@@ -221,7 +237,7 @@ func FitResultFor(res *ActionResult, slot UISlot, uiVersion int, unsupported []s
 	if len(v.Sections) == 0 || len(v.Sections[0].Items) != len(res.Items) {
 		return errors.New("items: of types this app draws")
 	}
-	if redraw {
+	if redraw || v.NoCache {
 		res.Items = nil
 		return nil
 	}

@@ -44,17 +44,22 @@ import persona.core.contracts.api.DeliveryState
 import persona.core.contracts.generated.UIPlacementBinding
 import persona.core.contracts.generated.UIPlacementBucket
 import persona.core.contracts.generated.UIPlacementEntry
+import persona.core.contracts.generated.UIPlacementEntryVariantID
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementLayout
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
+import persona.core.contracts.generated.UIPlacementSlotID
 import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.designsystem.AppStyle
+import persona.core.designsystem.JModelPill
 import persona.core.designsystem.LocalWindowLayout
+import persona.core.designsystem.ModelPillContent
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.WindowLayout
 import persona.core.moduleapi.LocalUIPlacementState
+import persona.core.moduleapi.SecondaryAction
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], qualifiers = "en-w400dp-h980dp-xhdpi")
@@ -81,6 +86,7 @@ class ChatPlacementUiTest {
     private var sent = 0
     private var dictated = 0
     private var forwarded: MessageTarget? = null
+    private var selected: MessageTarget? = null
 
     @Test fun defaultAndUnavailableLayoutsKeepTheSameNativeControls() {
         show()
@@ -124,6 +130,34 @@ class ChatPlacementUiTest {
         rule.onNodeWithText("Forward").assertDoesNotExist()
         rule.onNodeWithText("Request details").performClick()
         rule.onNodeWithText("1,200 tokens").assertExists()
+    }
+
+    @Test fun selectMessagesFollowsMenuOrderAndCanBePinnedInOneWindow() {
+        val select = SecondaryAction.SelectMessages
+        val state = selectionLayout(select)
+        val snapshot = requireNotNull(state.snapshot)
+        val menuOrder = snapshot.layout.overrides.single().copy(order = listOf(select.id, MessageFooterAction.Copy.id))
+        fun apply(bucket: UIPlacementBucket) {
+            source.value = state.copy(snapshot = snapshot.copy(layout = snapshot.layout.copy(overrides = listOf(bucket))))
+        }
+        apply(menuOrder)
+        show()
+        rule.runOnIdle { menu.open(reply) }
+        val row = rule.onNodeWithText(words(R.string.chat_export_select_messages))
+        assertTrue(row.fetchSemanticsNode().boundsInRoot.top <
+            rule.onNodeWithText(words(R.string.chat_menu_copy)).fetchSemanticsNode().boundsInRoot.top)
+        row.performClick()
+        rule.runOnIdle {
+            assertEquals(reply, selected)
+            selected = null
+            apply(menuOrder.copy(entries = listOf(UIPlacementEntry(select.id, visibility = UIPlacementVisibility.Pinned))))
+        }
+        fun leftOf(action: String) = replyAction(action).fetchSemanticsNode().boundsInRoot.left
+        assertTrue(leftOf("selectmessages") < leftOf("copy"))
+        assertTrue(leftOf("copy") < leftOf("more"))
+        replyAction("selectmessages").performClick()
+        rule.runOnIdle { assertEquals(reply, selected); regular.value = true }
+        replyAction("selectmessages").assertDoesNotExist()
     }
 
     @Test fun reorderedUsageKeepsTheNativeAmountAndOpensItsDetails() {
@@ -181,6 +215,51 @@ class ChatPlacementUiTest {
             regular.value = true
         }
         assertDefault()
+    }
+
+    @Test fun modelVariantsKeepTheNativeActionAndFallback() = modelVariants("standard")
+
+    @Config(fontScale = 2f)
+    @Test fun modelVariantsAtLargeText() = modelVariants("large")
+
+    private fun modelVariants(size: String) {
+        val base = snapshot()
+        fun display(variant: String?, negotiated: Boolean = true, slot: String = "in-composer") {
+            val entry = UIPlacementEntry(ComposerTool.Model.id, slot = UIPlacementSlotID(slot), variant = variant?.let(::UIPlacementEntryVariantID))
+            val bucket = UIPlacementBucket(UIPlacementScope("android:compact"), ComposerTool.region.id, listOf(entry))
+            val preview = base.copy(layout = base.layout.copy(overrides = listOf(bucket)), entryPresentation = negotiated)
+            rule.runOnIdle { source.value = UIPlacementEditorState(preview, UIPlacementAccess.Ready) }
+        }
+        var opens = 0
+        val spoken = "Select model. Current: Sonnet 4.5"
+        show {
+            ChatComposer(session, draft, working = false, sending = false, canClear = false, service = composer,
+                onSend = {}, onCommand = {}, onNotice = {}, keepToolbar = true, useShellSurface = true, modelPill = { width ->
+                    JModelPill(ModelPillContent("Claude", "Sonnet 4.5"), spoken, { opens++ }, width = width)
+                })
+        }
+        val native = capture()
+        display(null)
+        assertTrue(native.sameAs(capture()))
+        display("compact", negotiated = false)
+        assertTrue(native.sameAs(capture()))
+        display("future", slot = "future-dock")
+        assertTrue(native.sameAs(capture()))
+        val folder = File(System.getenv("PERSONA_PLACEMENT_SHOTS") ?: "build/reports/tests/chat-placement-shots").apply { mkdirs() }
+        val output = Files.createTempDirectory(folder.toPath(), "model-$size-").toFile()
+        val pill = rule.onNodeWithContentDescription(spoken)
+        for (appStyle in AppStyle.entries) for (theme in listOf(false, true)) {
+            rule.runOnIdle { style.value = appStyle; dark.value = theme }
+            val suffix = "${appStyle.name.lowercase()}-${if (theme) "dark" else "light"}"
+            display("full")
+            val full = pill.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.width
+            saveImage(output, "full-$suffix", capture())
+            display("compact")
+            assertTrue("Compact should use less space in $suffix", pill.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.width < full)
+            saveImage(output, "compact-$suffix", capture())
+        }
+        pill.performClick()
+        rule.runOnIdle { assertEquals(1, opens) }
     }
 
     @Test fun customizedLayoutsInAllStyles() = screenshots("standard")
@@ -251,7 +330,7 @@ class ChatPlacementUiTest {
             reply, streaming = false, usage = usage)
         UserBubbleActionBar(message, menu)
         MessageMenuSheet(menu, writes = true, onQuote = {}, onEdit = {}, onContext = {}, onNotice = {},
-            onForward = { forwarded = it }, onFork = {})
+            onForward = { forwarded = it }, onFork = {}, onSelectMessages = { selected = it })
         ChatComposer(session, draft, working = working.value, sending = false, canClear = false, service = composer,
             onSend = { sent++; draft.value = androidx.compose.ui.text.input.TextFieldValue() }, onCommand = {}, onNotice = {},
             mentions = ComposerMentions(files = listOf("/notes.txt"), cwd = "/", sessions = emptyList(), except = session),

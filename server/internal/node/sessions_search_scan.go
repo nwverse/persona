@@ -11,8 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/chatsearch"
+	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/sessionsearch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -210,7 +211,7 @@ func searchCandidateMatchesFilters(c searchCandidate, project, harness string, s
 
 // sessionsSearchScan is sessions.search's only backend today ("scan", docs/plans/plan-session-search.md section
 // 2): ctx carries the request's budget and this node's single-flight cancellation (sessions_search.go); words are
-// the already-folded query (chatsearch.Words). It returns at most limit sessions with hits, newest hit first,
+// the already-folded query (searchtext.Words). It returns at most limit sessions with hits, newest hit first,
 // each capped to searchMaxHitsPerSession hits and the whole answer to searchResultCap bytes of snippet text.
 func (n *Node) sessionsSearchScan(ctx context.Context, words []string, p devicewire.SessionsSearchParams, limit int) devicewire.SessionsSearchReply {
 	reply := devicewire.SessionsSearchReply{Backend: "scan"}
@@ -319,7 +320,7 @@ func (n *Node) searchCandidateHits(ctx context.Context, c searchCandidate, words
 	return sess, hitBytes, partial, true
 }
 
-// searchFileMayMatch is the prefilter pass over a whole file (sessions_search_prefilter.go's prefilterLineHolds,
+// searchFileMayMatch is the prefilter pass over a whole file (sessions_search_prefilter.go's sessionsearch.PrefilterLineHolds,
 // one raw line at a time): false only when no line in the file could possibly hold every word, which spares a
 // file transcript.File would never find a hit in from ever being parsed into items at all. A file it cannot read
 // is handed to the real read instead of being ruled out here, so a read error is reported once, not silently
@@ -333,7 +334,7 @@ func searchFileMayMatch(path string, words []string) bool {
 		if len(line) == 0 {
 			continue
 		}
-		if prefilterLineHolds(string(line), words) {
+		if sessionsearch.PrefilterLineHolds(string(line), words) {
 			return true
 		}
 	}
@@ -361,18 +362,18 @@ func (n *Node) searchTranscript(id, path string) (*transcript.File, []proto.Item
 }
 
 // searchItemsForHits matches words against items, the visible items read from f (newest first), through
-// searchItemText and searchHitFor (sessions_search_snippet.go): a candidate item whose text was cut
+// sessionsearch.ItemText and sessionsearch.HitFor (sessions_search_snippet.go): a candidate item whose text was cut
 // (proto.Item.FullSize) is read whole with f.Full before it is matched, redacted or clipped, and dropped with no hit
 // at all if that fails (the line changed since the page was read). It returns at most max hits, how many further
 // matching items it found beyond that, and the total byte length of the snippets returned.
 func searchItemsForHits(f *transcript.File, items []proto.Item, words []string, includeTools bool, max int) (hits []devicewire.SearchHit, more, totalBytes int) {
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
-		text, role, ok := searchItemText(it, includeTools)
+		text, role, ok := sessionsearch.ItemText(it, includeTools)
 		if !ok {
 			continue
 		}
-		if !chatsearch.Holds(chatsearch.Fold(text), words) {
+		if !searchtext.Matches(text, words) {
 			continue
 		}
 		if it.FullSize > 0 {
@@ -380,8 +381,8 @@ func searchItemsForHits(f *transcript.File, items []proto.Item, words []string, 
 			if err != nil {
 				continue // the line changed since the page copy was read: no hit, never a stale one
 			}
-			text, role, ok = searchItemText(full, includeTools)
-			if !ok || !chatsearch.Holds(chatsearch.Fold(text), words) {
+			text, role, ok = sessionsearch.ItemText(full, includeTools)
+			if !ok || !searchtext.Matches(text, words) {
 				continue
 			}
 		}
@@ -389,7 +390,7 @@ func searchItemsForHits(f *transcript.File, items []proto.Item, words []string, 
 			more++
 			continue
 		}
-		snippet, ranges, ok := searchHitFor(text, words)
+		snippet, ranges, ok := sessionsearch.HitFor(text, words)
 		if !ok {
 			continue
 		}

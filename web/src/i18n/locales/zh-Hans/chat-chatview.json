@@ -1,4 +1,7 @@
 {
+  "agy_quota_reached": "{launcher} 已达到该模型的用量上限。",
+  "agy_switch_account": "切换其他账号继续",
+  "agy_handoff_pending": "正在准备摘要，并将此对话交接给备选启动器。",
   "skills_route": "所选技能属于当前助手，请先取消任务转发再发送。",
   "share": "分享…",
   "forked": "已分支至新对话",
@@ -53,6 +56,7 @@
   "link_todo": "关联到待办…",
   "attach": "实时接入",
   "files": "文件",
+  "workspace": "工作台",
   "review_changes": "评审改动",
   "interrupt": "中断",
   "session_overview": "会话概览",

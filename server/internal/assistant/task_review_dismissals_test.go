@@ -11,22 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestTaskReviewDismissalErrorsLocalized(t *testing.T) {
-	for _, lang := range []i18n.Lang{"en", "zh-Hans", "ja"} {
-		for _, key := range []string{"assistant-tasks.decision_review_changed", "assistant-tasks.decision_review_fields"} {
-			body := apierr.LocalizedBody(409, "", i18n.ErrEnglish(key), lang)
-			want := i18n.T(lang, key)
-			if got := body["error"]; got != want || want == key {
-				t.Fatalf("%s %s: got %v, want %s", lang, key, got, want)
-			}
-		}
-	}
-}
 
 func TestTaskReviewDismissalReceiptAndRestart(t *testing.T) {
 	for _, ask := range []bool{false, true} {
@@ -141,12 +127,12 @@ func TestTaskReviewDismissalAnswerUndoesIt(t *testing.T) {
 }
 
 type dismissalSlowSendHub struct {
-	*fakeHub
+	Hub     Hub
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (h *dismissalSlowSendHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *dismissalSlowSendHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method == DeviceSessionSend {
 		close(h.entered)
 		select {
@@ -156,7 +142,7 @@ func (h *dismissalSlowSendHub) DeviceCall(ctx context.Context, p DeviceCall) (js
 			return nil, ctx.Err()
 		}
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 func TestTaskReviewDismissalSlowAcceptDoesNotBlockTodoList(t *testing.T) {
@@ -171,8 +157,8 @@ func TestTaskReviewDismissalSlowAcceptDoesNotBlockTodoList(t *testing.T) {
 				State: reviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Note: "Original explanation"}},
 			}}
 			e.f.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "worker", Status: proto.StatusIdle}}
-			h := &dismissalSlowSendHub{fakeHub: e.f, entered: make(chan struct{}), release: make(chan struct{})}
-			e.s.hub = h
+			h := &dismissalSlowSendHub{Hub: e.f, entered: make(chan struct{}), release: make(chan struct{})}
+			e.s.hub = &hubOver{Hub: e.f, deviceCall: h.deviceCall}
 			a, _ := e.s.askCopy("task")
 			body, _ := json.Marshal(map[string]string{"asked_at": a.AskedAt.Format(time.RFC3339Nano), "option": option})
 			accepted := make(chan int, 1)

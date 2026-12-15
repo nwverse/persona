@@ -17,26 +17,32 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/hub/upgradetest"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
+func preflightBlocked(checks []proto.HubUpgradeCheck) bool {
+	return installupgrade.DecideHubUpgrade(checks, nil) != ""
+}
+
 func TestUndeclaredCandidatePreflightDoesNoWork(t *testing.T) {
 	// A bare updater has no network, configuration, client inventory, executable or database.
 	u := new(updater)
 	r := &update.Published{Manifest: &update.Manifest{Protocol: 99}}
 	ctx := t.Context()
-	if findings, reason := u.candidatePreflight(ctx, r, ""); len(findings) != 0 || reason != "" {
-		t.Fatalf("ordinary update: %v %q", findings, reason)
+	if result := u.candidatePreflight(ctx, r, ""); len(result.checks) != 0 || result.problem != "" {
+		t.Fatalf("ordinary update: %+v", result)
 	}
-	if n := testing.AllocsPerRun(100, func() { _, _ = u.candidatePreflight(ctx, r, "") }); n != 0 {
+	if n := testing.AllocsPerRun(100, func() { _ = u.candidatePreflight(ctx, r, "") }); n != 0 {
 		t.Fatalf("ordinary update allocated %g times", n)
 	}
 }
 
-func TestExplicitClientFloorBlocksInitiatingDeviceAndLeavesControlsReachable(t *testing.T) {
+func TestExplicitClientFloorRequiresConfirmationAndLeavesControlsReachable(t *testing.T) {
 	t.Parallel()
 	commit := strings.Repeat("a", 40)
 	p := newPublisherWith(t, "v2.0.0", 202611021700, func(m *update.Manifest) {
@@ -46,8 +52,8 @@ func TestExplicitClientFloorBlocksInitiatingDeviceAndLeavesControlsReachable(t *
 	h.build.Commit = commit
 	u := h.upd
 	h.apps.byCred = map[string]assistantwire.ClientApp{
-		"from-request": {Platform: "ios", Version: "1.2", Build: "12"},
-		"offline":      {Platform: "android", Version: "1.1", Build: "5"},
+		"from-request": {Platform: "ios", Version: "1.2", Build: "12", SeenAt: time.Now()},
+		"offline":      {Platform: "android", Version: "1.1", Build: "5", SeenAt: time.Now()},
 	}
 	var downloads atomic.Int64
 	p.asked = func(path string) {
@@ -63,12 +69,13 @@ func TestExplicitClientFloorBlocksInitiatingDeviceAndLeavesControlsReachable(t *
 	w := httptest.NewRecorder()
 	api.ServeHTTP(w, check)
 	var v updateView
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &v) != nil || v.Upgrade == nil || v.CanUpdate || u.wantsAuto() {
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &v) != nil || v.Upgrade == nil || !v.CanUpdate ||
+		v.Upgrade.Risk != proto.HubUpgradeRiskClientCompatWarning || u.wantsAuto() {
 		t.Fatalf("active floor was not enforced: %d %s", w.Code, w.Body)
 	}
 	findings := v.Upgrade.Checks
 	if len(findings) != 2 || findings[0].Affected[0] != proto.HubUpgradeAffectedInitiatingClient ||
-		findings[0].Severity != proto.HubUpgradeSeverityBlocking || findings[1].Severity != proto.HubUpgradeSeverityWarning ||
+		findings[0].Severity != proto.HubUpgradeSeverityWarning || findings[1].Severity != proto.HubUpgradeSeverityWarning ||
 		findings[1].Affected[0] != proto.HubUpgradeAffectedOfflineClients {
 		t.Fatalf("client findings: %+v", findings)
 	}
@@ -93,6 +100,31 @@ func TestExplicitClientFloorBlocksInitiatingDeviceAndLeavesControlsReachable(t *
 	}
 }
 
+func TestUpgradeRequestBeforeHello(t *testing.T) {
+	u := newTestHub(t).upd
+	ctx := context.WithValue(t.Context(), principalKey{}, principal{ID: "phone"})
+	for _, test := range []struct {
+		request                  requestClient
+		wantProtocol, wantMinHub int
+	}{
+		{requestClient{Version: "1", Build: 8, ClientProtocol: 2, MinHubProtocol: 1}, 2, 1},
+		{requestClient{Version: "1", Build: 7, ClientProtocol: 2}, 2, 0},
+		{requestClient{Version: "1", Build: 7, MinHubProtocol: 1}, 0, 1},
+		{requestClient{Version: "1", Build: 8}, 0, 0},
+		{requestClient{Version: "2", Build: 7}, 0, 0},
+		{requestClient{Version: "1", Build: 7}, 1, 1},
+	} {
+		c := test.request
+		c.Platform = "android"
+		apps := map[string]assistantwire.ClientApp{"phone": {Platform: "android", Version: "1", Build: "7", ClientProtocol: 1, MinHubProtocol: 1}}
+		var got assistantwire.ClientApp
+		u.visitUpgradeClients(context.WithValue(ctx, requestClientKey{}, c), apps, func(_ string, a assistantwire.ClientApp, _, _ bool) { got = a })
+		if got.Version != c.Version || got.Build != fmt.Sprint(c.Build) || got.ClientProtocol != test.wantProtocol || got.MinHubProtocol != test.wantMinHub {
+			t.Fatalf("request %+v became %+v", c, got)
+		}
+	}
+}
+
 func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
 	t.Parallel()
 	p := newPublisherWith(t, "v2.0.0", 202611021700, func(m *update.Manifest) {
@@ -101,7 +133,7 @@ func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
 	h, _, _, _ := updatingHub(t, p, update.Release)
 	token := "jd_" + randomHex(24)
 	store := newMeshStore()
-	if err := store.CreateDeviceToken(t.Context(), db.DeviceToken{ID: "dev_update", Role: roleFull, Kind: "phone"}, hashToken(token)); err != nil {
+	if err := store.CreateDeviceToken(t.Context(), db.DeviceToken{ID: "dev_update", Name: "Test phone", Role: roleFull, Kind: "phone"}, hashToken(token)); err != nil {
 		t.Fatal(err)
 	}
 	h.store = store
@@ -122,23 +154,12 @@ func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
 	}()
 	waitFrame := func(want string) {
 		t.Helper()
-		for {
-			_, data, err := conn.Read(ctx)
-			if err != nil {
-				t.Fatalf("waiting for %s: %v", want, err)
-			}
-			var frame struct{ Type string }
-			if err := json.Unmarshal(data, &frame); err != nil {
-				t.Fatal(err)
-			}
-			if frame.Type == want {
-				return
-			}
+		for frameType(readFrame(t, ctx, conn)) != want {
 		}
 	}
 	hello := func(protocol int) {
 		t.Helper()
-		frame := fmt.Sprintf(`{"type":"client_hello","platform":"ios-app","version":"1.2+12","client_protocol":%d}`, protocol)
+		frame := fmt.Sprintf(`{"type":"client_hello","platform":"ios-app","version":"1.2+12","client_protocol":%d,"min_hub_protocol":1}`, protocol)
 		if err := conn.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
 			t.Fatal(err)
 		}
@@ -168,21 +189,36 @@ func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
 	hello(1)
 	const updatePath = "/api/v1/hub/update"
 	check := request(http.MethodPost, updatePath+"/check", `{"preview":true}`, http.StatusOK)
-	if check.CanUpdate || check.Upgrade == nil || len(check.Upgrade.Checks) != 1 {
+	if !check.CanUpdate || check.Upgrade == nil || check.Upgrade.Risk != proto.HubUpgradeRiskClientCompatWarning || len(check.Upgrade.Checks) != 1 {
 		t.Fatalf("older client preflight: %+v", check)
 	}
 	finding := check.Upgrade.Checks[0]
-	if finding.Code != proto.HubUpgradeCodeClientIncompatible || finding.Severity != proto.HubUpgradeSeverityBlocking ||
+	if finding.Code != proto.HubUpgradeCodeClientIncompatible || finding.Severity != proto.HubUpgradeSeverityWarning ||
 		len(finding.Affected) != 1 || finding.Affected[0] != proto.HubUpgradeAffectedInitiatingClient {
 		t.Fatalf("older client finding: %+v", finding)
 	}
-	request(http.MethodPost, updatePath, `{"now":true}`, http.StatusConflict)
-	request(http.MethodGet, updatePath, "", http.StatusOK)
+	conflict := request(http.MethodPost, updatePath, `{"now":true}`, http.StatusConflict)
+	details := request(http.MethodGet, updatePath, "", http.StatusOK)
+	for _, view := range []updateView{check, conflict, details} {
+		status := view.Upgrade
+		if view.ConfirmClientCompat == "" || view.ConfirmClientCompat != conflict.ConfirmClientCompat || status == nil || status.NewlyIncompatibleCount != 1 || len(status.AffectedClients) != 1 ||
+			status.AffectedClients[0].Name != "Test phone" || !status.AffectedClients[0].Online || status.AffectedClients[0].Build != "12" {
+			t.Fatalf("missing authorized device details: %+v", status)
+		}
+	}
+	watch := "jd_" + randomHex(24)
+	if err := store.CreateDeviceToken(t.Context(), db.DeviceToken{ID: "dev_watch", Role: roleAnswer, Kind: "watch"}, hashToken(watch)); err != nil {
+		t.Fatal(err)
+	}
+	auth = "Bearer " + watch
+	request(http.MethodGet, updatePath, "", http.StatusForbidden)
+	request(http.MethodPost, updatePath+"/check", `{}`, http.StatusForbidden)
+	auth = "Bearer " + token
 
 	// The same authenticated connection can still negotiate, and its new report changes the next preflight.
 	hello(2)
 	check = request(http.MethodPost, updatePath+"/check", `{"preview":true}`, http.StatusOK)
-	if !check.CanUpdate || check.Upgrade != nil && len(check.Upgrade.Checks) != 0 {
+	if !check.CanUpdate || check.Upgrade != nil && (len(check.Upgrade.Checks) != 0 || len(check.Upgrade.AffectedClients) != 0 || check.Upgrade.Risk != "") {
 		t.Fatalf("compatible client preflight: %+v", check)
 	}
 }
@@ -200,9 +236,9 @@ func TestBlockingCandidateAtFinalSwitchCannotBeBypassedByNow(t *testing.T) {
 	if err := u.begin(ctx, true); err != nil {
 		t.Fatal(err)
 	}
-	waitForUpdate(t, u, "preflight refusal", func() bool { return u.view().State == "failed" })
+	waitForUpdate(t, u, "compatibility confirmation", func() bool { return u.view().State == "available" })
 	v := u.view()
-	if v.Upgrade == nil || !preflightBlocked(v.Upgrade.Checks) || len(execs()) != 0 {
+	if v.Upgrade == nil || !preflightBlocked(v.Upgrade.Checks) || len(execs()) != 0 || len(u.settings.History) != 0 || v.Error != "" {
 		t.Fatalf("switch ignored a blocking finding: %+v", v)
 	}
 	if data, err := os.ReadFile(target); err != nil || !strings.Contains(string(data), "echo old") {
@@ -264,7 +300,7 @@ func releaseAdmissionDatabases(t *testing.T, h *Hub, advanced db.MigrationTrack)
 	if base == "" {
 		t.Skip(dbtest.Env + " is required to verify live generation admission")
 	}
-	hubURL, _ := drillDatabase(t, base, db.HubSet)
+	hubURL, _ := upgradetest.Database(t, base, db.HubSet)
 	h.cfg.DatabaseURL = hubURL
 	hub, err := db.Attach(t.Context(), hubURL, db.HubSet)
 	if err != nil {
@@ -277,7 +313,7 @@ func releaseAdmissionDatabases(t *testing.T, h *Hub, advanced db.MigrationTrack)
 	}
 	active := hub
 	if advanced == db.ManagerMigrationTrack() {
-		managerURL, _ := drillDatabase(t, base, db.ManagerSet)
+		managerURL, _ := upgradetest.Database(t, base, db.ManagerSet)
 		own := managerconf.OwnDatabase{URL: managerURL, Container: "fixture", Moved: time.Now()}
 		if err := managerconf.WriteOwnDatabase(h.cfg.dir, own); err != nil {
 			t.Fatal(err)
@@ -317,14 +353,68 @@ func TestOptInReleaseRejectsInvalidCandidateProcessOutput(t *testing.T) {
 		m.HubPreflight = json.RawMessage(`{"format":1,"client":{"min_app_build":1}}`)
 	})
 	h, _, _, execs := updatingHub(t, p, update.Release)
+	checkStarted := time.Now()
+	publisherTransport := p.srv.Client().Transport
+	h.upd.client.Transport = updateCheckTransport(func(r *http.Request) (*http.Response, error) {
+		budget := updateRequestLimit
+		if strings.HasSuffix(r.URL.Path, ".gz") {
+			budget = updateDownloadLimit
+		}
+		deadline, ok := r.Context().Deadline()
+		if !ok || deadline.Before(checkStarted.Add(budget)) || deadline.After(time.Now().Add(budget)) {
+			t.Errorf("request for %s has deadline %v, want %v from request start", r.URL.Path, deadline, budget)
+		}
+		return publisherTransport.RoundTrip(r)
+	})
 	if _, err := h.upd.check(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	found := h.upd.view().Upgrade
+	view := h.upd.viewIn(i18n.En)
+	found := view.Upgrade
 	// This verified fixture answers version -v, but has no candidate preflight command.
-	if found == nil || len(found.Checks) != 1 || found.Checks[0].Code != proto.HubUpgradeCodeCheckRequired ||
+	if found == nil || found.Risk != proto.HubUpgradeRiskHardBlock || len(found.Checks) != 1 || found.Checks[0].Code != proto.HubUpgradeCodeCheckRequired ||
 		found.Checks[0].Severity != proto.HubUpgradeSeverityBlocking || h.upd.wantsAuto() || len(execs()) != 0 {
 		t.Fatalf("invalid protocol reply allowed switching: %+v", found)
+	}
+	if view.CanUpdate || view.Latest == nil || !view.Latest.Newer || view.UpdateURL == "" ||
+		view.Why != su(i18n.En, "upgrade_check_unavailable") || view.Error != view.Why {
+		t.Fatalf("preflight failure lost its candidate or reason: %+v", view)
+	}
+	public := publicUpdateView(view, i18n.En)
+	if public.CanUpdate || public.Why != su(i18n.En, "upgrade_checks_blocked") || public.Error != public.Why {
+		t.Fatalf("redacted status lost the candidate block: %+v", public)
+	}
+}
+
+func TestCandidateBlockIsDistinctFromMissingUpdateSource(t *testing.T) {
+	p := newPublisher(t, "v2.0.0", 202611021700)
+	h, _, _, _ := updatingHub(t, p, update.Release)
+	h.cfg.Update.URL = p.srv.URL + "/dl"
+	u := h.upd
+	r, err := u.check(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := u.viewIn(i18n.En); !v.CanUpdate || v.Why != "" {
+		t.Fatalf("normal candidate cannot be installed: %+v", v)
+	}
+	u.setPreflightLocked(r, preflightResult{checks: []proto.HubUpgradeCheck{{
+		Category: proto.HubUpgradeCategoryDb, Severity: proto.HubUpgradeSeverityBlocking,
+		Code: proto.HubUpgradeCodeDatabaseIncompatible, NextStep: proto.HubUpgradeNextStepReviewUpdate,
+	}}})
+	for _, lang := range []i18n.Lang{i18n.En, "zh-Hans", "ja"} {
+		v := u.viewIn(lang)
+		if v.CanUpdate || v.Latest == nil || !v.Latest.Newer || v.Why != su(lang, "upgrade_checks_blocked") || v.Error != v.Why {
+			t.Fatalf("%s: missing candidate block reason: %+v", lang, v)
+		}
+	}
+	u.setPreflightLocked(nil, preflightResult{})
+	u.release = nil
+	h.cfg.Update.URL = ""
+	h.build = update.Make(h.version, update.Release, "202611021500", "")
+	h.cfg.Security.PrivateNetworkOnly = true
+	if v := u.viewIn(i18n.En); v.CanUpdate || v.Latest != nil || !strings.Contains(v.Why, "update.url") || v.Error != "" {
+		t.Fatalf("missing update source lost its configuration guidance: %+v", v)
 	}
 }
 

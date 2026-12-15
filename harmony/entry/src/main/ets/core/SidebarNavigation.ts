@@ -150,6 +150,29 @@ export function readSidebarOmitted(raw: Object | undefined): string[] {
   return cleanKeyList(raw).filter((key: string) => key !== 'settings');
 }
 
+export interface SidebarLayoutRows {
+  pages: string[];
+  omitted: string[];
+}
+
+export function sidebarLayoutRows(config: SidebarPagesConfig, mask: string[]): SidebarLayoutRows {
+  const omitted = readSidebarOmitted(mask);
+  const excluded = new Set(normalizeNavigationOrderList([...omitted, ...config.hidden]));
+  const pages = orderNavigationKeys(DEFAULT_HARMONY_SIDEBAR_KEYS, normalizeNavigationOrderList(config.order))
+    .filter((key: string) => key === 'settings' || !excluded.has(key));
+  return { pages, omitted };
+}
+
+export function moveSidebarPage(config: SidebarPagesConfig, rows: SidebarLayoutRows, key: string,
+  delta: -1 | 1): SidebarPagesConfig | undefined {
+  const index = rows.pages.indexOf(key);
+  const neighbor = rows.pages[index + delta];
+  if (index < 0 || !neighbor) return undefined;
+  const existing = normalizeNavigationOrderList(config.order);
+  const order = preserveReorderedNavigationKeys(existing, orderNavigationKeys(DEFAULT_HARMONY_SIDEBAR_KEYS, existing));
+  return { ...config, order: order.map((page: string) => page === key ? neighbor : page === neighbor ? key : page) };
+}
+
 function cleanPageAssignments(raw: Object | undefined): Record<string, string> | undefined {
   const assign = asObj(raw);
   if (!assign) return undefined;
@@ -303,6 +326,7 @@ export interface NavigationPatchOptions {
 function navigationPassthrough(record: Record<string, Object>): Record<string, Object> {
   const fields: Record<string, Object> = copyOtherFields(record, [
     'type', 'manager', 'machine_id', 'main', 'main_machine_id', 'leaders', 'conversations', 'background_supervisor', 'recent_task_chats',
+    'pinned_conversations', 'conversation_pins_supported', 'conversation_pins_orthogonal',
     'start', 'pages', 'overview', 'tabs', 'hidden', 'hidden_pages', 'sidebar_omitted'
   ]) || {};
   if (Array.isArray(record['sidebar_omitted'])) fields['sidebar_omitted'] = readSidebarOmitted(record['sidebar_omitted']);
@@ -311,7 +335,8 @@ function navigationPassthrough(record: Record<string, Object>): Record<string, O
 
 export function buildNavigationPutPayload(
   options: NavigationPatchOptions,
-  current: Record<string, Object> = {}
+  current: Record<string, Object> = {},
+  separateVisibility: boolean = false
 ): Record<string, Object> {
   const payload: Record<string, Object> = {};
   if (options.start !== undefined) {
@@ -328,7 +353,9 @@ export function buildNavigationPutPayload(
   if (Object.keys(payload).length === 0) {
     throw new Error('navigation_empty_patch');
   }
-  return { ...navigationPassthrough(current), ...payload };
+  const fields = navigationPassthrough(current);
+  if (separateVisibility) delete fields['sidebar_omitted'];
+  return { ...fields, ...payload };
 }
 
 /**
@@ -412,36 +439,20 @@ export function preserveReorderedNavigationKeys(
   existingOrder: readonly string[],
   reorderedSubset: readonly string[]
 ): string[] {
-  const subsetSet = new Set<string>(reorderedSubset);
-  const out: string[] = [];
-  const emitted = new Set<string>();
-  let nextSub = 0;
-
-  for (const existingKey of existingOrder) {
-    if (!subsetSet.has(existingKey)) {
-      if (!emitted.has(existingKey)) {
-        out.push(existingKey);
-        emitted.add(existingKey);
-      }
-      continue;
-    }
-    while (nextSub < reorderedSubset.length && emitted.has(reorderedSubset[nextSub])) {
-      nextSub++;
-    }
-    if (nextSub < reorderedSubset.length) {
-      const candidate = reorderedSubset[nextSub++];
-      out.push(candidate);
-      emitted.add(candidate);
+  const available = Array.from(new Set(reorderedSubset)).slice(0, SIDEBAR_PAGES_MAX);
+  const subset = new Set(available);
+  const order: string[] = [];
+  let next = 0;
+  // Reserve room for all available pages when a full saved list also contains disabled pages.
+  let unavailableSlots = SIDEBAR_PAGES_MAX - available.length;
+  for (const key of new Set(existingOrder)) {
+    if (subset.has(key)) order.push(available[next++]);
+    else if (unavailableSlots > 0) {
+      order.push(key);
+      unavailableSlots--;
     }
   }
-  while (nextSub < reorderedSubset.length) {
-    const remaining = reorderedSubset[nextSub++];
-    if (!emitted.has(remaining)) {
-      out.push(remaining);
-      emitted.add(remaining);
-    }
-  }
-  return out;
+  return order.concat(available.slice(next));
 }
 
 export interface ArrangedHarmonyPages {

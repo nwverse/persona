@@ -13,8 +13,9 @@ registerHooks({
   }
 });
 
-const { nativeActionOrder, projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
-const { conversationActionLayout, conversationHeaderLayout, conversationHeaderPatch, conversationHeaderRows,
+const { nativeActionOrder, placementMovePatch, projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
+const { composerModelEditor, deviceChatToolRows, composerModelVariant, composerModelVariantPatch,
+  conversationActionLayout, conversationHeaderLayout, conversationHeaderPatch, conversationHeaderRows,
   conversationPlacementPatch, conversationPlacementReset, conversationPlacementRows } =
   await import('../entry/src/main/ets/core/ConversationPlacements.ts');
 const { cases } = JSON.parse(readFileSync(new URL('../../spec/fixtures/ui-placements/upgrades.json', import.meta.url), 'utf8'));
@@ -236,6 +237,151 @@ const nativeRead = (baseline = nativeRecommendation.baseline, overrides = []) =>
   ({ layout: { ...headerRead().layout, baseline, overrides }, recommendation: nativeRecommendation });
 const placement = (scope, region_id, entries, order) => ({ scope, region_id, entries, order });
 
+test('entry presentation inherits by leaf without treating unknown values as a region variant', () => {
+  const read = nativeRead(undefined, [
+    placement('global', composerID, [{ id: model, slot: 'future-slot', variant: 'compact' }]),
+    placement('compact', composerID, [{ id: model, visibility: 'more' }]),
+    placement('harmony:compact', composerID, [{ id: model, variant: 'future-style' }]),
+  ]);
+  const choice = { scope: 'harmony:compact', region_id: composerID, id: model,
+    slots: ['future-slot'], variants: ['compact', 'future-style'] };
+  read.recommendation = { ...nativeRecommendation, entry_choices: [choice, { ...choice, scope: 'web:compact' },
+    { ...choice, scope: 'harmony:regular' }, { ...choice, region_id: footerID }, { ...choice, id: 'unregistered' }] };
+  const region = { id: composerID, entries: [model], variants: [] };
+  const projected = projectUIPlacements(read.layout, read.recommendation, region, 'compact');
+  assert.deepEqual(projected.entry_choices, [choice]);
+  assert.equal(projected.variant, undefined);
+  assert.deepEqual(projected.entries[0], { id: model, visibility: 'more', binding: { group: undefined, hosts: ['harmony'] },
+    slot: 'future-slot', variant: 'future-style' });
+  assert.equal(projectUIPlacements(read.layout, read.recommendation, region, 'regular').entries[0].variant, 'compact');
+});
+
+const modelTarget = { scope: 'harmony:compact', region_id: composerID, id: model };
+const modelChoices = { ...modelTarget, variants: ['full', 'future', 'compact'] };
+function modelRead(leaf = {}, choices = [modelChoices]) {
+  const read = nativeRead(undefined, [placement(modelTarget.scope, composerID, [{ id: model, ...leaf }])]);
+  return { ...read, entryPresentation: true, recommendation: { ...nativeRecommendation, entry_choices: choices } };
+}
+
+test('both negotiated Harmony windows preview, switch and restore the model without editing slots or other scopes', () => {
+  const choices = ['harmony:compact', 'harmony:regular'].map(scope => ({ ...modelTarget, scope,
+    variants: ['full', 'compact'], visibilities: ['pinned', 'more', 'hidden'] }));
+  for (const form of ['compact', 'regular']) {
+    const scope = 'harmony:' + form, target = { ...modelTarget, scope };
+    const read = modelRead({}, choices);
+    read.layout.overrides = [placement(scope, composerID, [{ id: model, visibility: 'more', variant: 'compact' }]),
+      placement('web:regular', composerID, [{ id: model, variant: 'full', slot: 'bottom-bar' }])];
+    const editor = composerModelEditor(read, form);
+    assert.deepEqual(editor.choices, ['full', 'compact', 'restore']);
+    assert.equal(editor.variant, composerModelVariant(conversationActionLayout(read, form, 'composer')));
+    assert.equal(editor.variant, 'compact');
+    assert.deepEqual(composerModelVariantPatch(read, form, 'full').operations, [{ op: 'set_entry_variant', target, variant: 'full' }]);
+    const clear = { op: 'clear_override', target, leaf: 'entry_variant' };
+    assert.deepEqual(composerModelVariantPatch(read, form, 'restore').operations, [clear]);
+    assert.deepEqual(conversationPlacementReset(read, form, 'composer').operations, [
+      { op: 'clear_override', target, leaf: 'visibility' }, clear,
+    ]);
+    read.layout.overrides.shift();
+    assert.deepEqual(composerModelEditor(read, form), { variant: 'full', choices: ['full', 'compact'] });
+    assert.equal(conversationPlacementReset(read, form, 'composer'), undefined);
+  }
+  const narrowed = modelRead({ variant: 'compact' }, [{ ...modelTarget, variants: ['full'] }]);
+  assert.equal(composerModelVariantPatch(narrowed, 'compact', 'restore'), undefined);
+});
+
+test('entry choices inherit per leaf in scope order, independent of recommendation order', () => {
+  const region = { id: composerID, entries: [model, attach], variants: [] };
+  const global = { ...modelTarget, scope: 'global', slots: ['inline'], variants: ['full'], visibilities: ['pinned'] };
+  const compact = { ...modelTarget, scope: 'compact', variants: ['compact'], visibilities: ['more'] };
+  const attachment = { ...modelTarget, scope: 'global', id: attach, slots: ['more'] };
+  for (const leaf of ['slots', 'variants', 'visibilities']) {
+    const read = modelRead({}, [{ ...modelTarget, [leaf]: [] }, compact, global, attachment]);
+    const projected = projectUIPlacements(read.layout, read.recommendation, region, 'compact');
+    assert.deepEqual(projected.entry_choices, [
+      { ...global, ...compact, scope: modelTarget.scope, [leaf]: [] },
+      { ...attachment, scope: modelTarget.scope },
+    ]);
+  }
+});
+
+test('the model editor uses inherited variants but writes only to the current Harmony scope', () => {
+  const client = { ...modelTarget, slots: [], variants: undefined };
+  const read = modelRead({}, [
+    { ...modelChoices, scope: 'global' },
+    { ...modelTarget, scope: 'compact', variants: ['compact'] },
+    client,
+  ]);
+  assert.deepEqual(composerModelEditor(read, 'regular'), { variant: 'full', choices: ['full', 'compact'] });
+  assert.deepEqual(composerModelEditor(read, 'compact'), { variant: 'full', choices: ['compact'] });
+  assert.equal(composerModelVariantPatch(read, 'compact', 'full'), undefined);
+  assert.deepEqual(composerModelVariantPatch(read, 'compact', 'compact').operations,
+    [{ op: 'set_entry_variant', target: modelTarget, variant: 'compact' }]);
+  client.variants = [];
+  assert.equal(composerModelEditor(read, 'compact'), undefined);
+  assert.equal(composerModelVariantPatch(read, 'compact', 'compact'), undefined);
+});
+
+test('the native picker defaults to full and only a negotiated accepted compact leaf shortens it', () => {
+  const style = read => composerModelVariant(conversationActionLayout(read, 'compact', 'composer'));
+  for (const read of [undefined, nativeRead(), modelRead(), modelRead({ variant: 'full' }),
+    { ...modelRead({ variant: 'compact' }), entryPresentation: false }, modelRead({ variant: 'future' })]) {
+    assert.equal(style(read), 'full');
+  }
+  const read = modelRead({ variant: 'compact', slot: 'future-slot' }, []);
+  assert.equal(style(read), 'compact', 'slot fallback keeps the native position independently of the variant');
+  const actions = conversationActionLayout(read, 'compact', 'composer');
+  assert.equal(actions.visibility.get(model), 'pinned');
+  assert.deepEqual(actions.orders, []);
+  assert.equal(composerModelVariant(conversationActionLayout(read, 'regular', 'composer')), 'full');
+  read.layout.baseline = [];
+  assert.equal(style(read), 'full', 'an unaccepted binding cannot change the native picker');
+});
+
+test('the model style control and PATCH require negotiated choices for this window, region, entry and host', () => {
+  for (const read of [nativeRead(), { ...nativeRead(), entryPresentation: true },
+    { ...modelRead(), entryPresentation: false }, modelRead({}, []), modelRead({}, [modelTarget]),
+    ...[{ scope: 'web:compact' }, { scope: 'regular' }, { scope: 'harmony:regular' }, { region_id: footerID },
+      { id: local }, { variants: ['future'] }].map(fields => modelRead({}, [{ ...modelChoices, ...fields }]))]) {
+    assert.equal(composerModelEditor(read, 'compact'), undefined);
+    assert.equal(composerModelVariantPatch(read, 'compact', 'compact'), undefined);
+    assert.equal(composerModelVariantPatch(read, 'compact', 'restore'), undefined);
+  }
+  const read = modelRead({}, [{ ...modelTarget, variants: ['compact'] }]);
+  assert.deepEqual(composerModelEditor(read, 'compact'), { variant: 'full', choices: ['compact'] });
+  assert.equal(composerModelVariantPatch(read, 'compact', 'full'), undefined);
+  assert.equal(composerModelVariantPatch(read, 'compact', 'future'), undefined);
+  read.recommendation.baseline = [];
+  assert.equal(composerModelEditor(read, 'compact'), undefined);
+});
+
+test('setting and restoring the model variant touch only the local entry leaf, including first binding adoption', () => {
+  const read = modelRead({ visibility: 'more', slot: 'future-slot', variant: 'compact' });
+  const target = modelTarget;
+  const set = { op: 'set_entry_variant', target, variant: 'full' };
+  const clear = { op: 'clear_override', target, leaf: 'entry_variant' };
+  assert.deepEqual(composerModelEditor(read, 'compact'), { variant: 'compact', choices: ['full', 'compact', 'restore'] });
+  assert.deepEqual(composerModelVariantPatch(read, 'compact', 'full'), {
+    owner: read.layout.owner, revision: read.layout.revision, operations: [set],
+  });
+  assert.deepEqual(composerModelVariantPatch(read, 'compact', 'restore').operations, [clear]);
+  assert.deepEqual(conversationPlacementReset(read, 'compact', 'composer').operations,
+    [{ op: 'clear_override', target, leaf: 'visibility' }, clear]);
+  assert.deepEqual(conversationPlacementPatch(read, 'compact', 'composer', model, 'hidden').operations,
+    [{ op: 'set_visibility', target, visibility: 'hidden' }]);
+  assert.equal(composerModelVariantPatch(read, 'regular', 'restore'), undefined);
+  read.layout.overrides[0].scope = 'global';
+  assert.deepEqual(composerModelEditor(read, 'compact'), { variant: 'compact', choices: ['full', 'compact'] });
+  assert.equal(composerModelVariantPatch(read, 'compact', 'restore'), undefined);
+  read.layout.baseline = [];
+  assert.deepEqual(composerModelVariantPatch(read, 'compact', 'full').operations, [
+    { op: 'adopt_recommendation', revision: read.layout.revision, recommendation_digest: read.recommendation.digest,
+      confirmed: [{ target, leaf: 'binding' }] }, set,
+  ]);
+  const future = modelRead({ slot: 'future-slot', variant: 'future' });
+  assert.equal(conversationPlacementReset(future, 'compact', 'composer'), undefined);
+  assert.deepEqual(future.layout.overrides[0].entries[0], { id: model, slot: 'future-slot', variant: 'future' });
+});
+
 test('fresh, upgraded and old Hubs retain native menu positions and existing tools', () => {
   for (const factor of ['compact', 'regular']) {
     for (const read of [undefined, nativeRead([]), nativeRead()]) {
@@ -280,6 +426,70 @@ test('the native order applies scoped order leaves without moving host-owned slo
   assert.equal(conversationActionLayout(read, 'regular', 'composer').visibility.get(attach), 'hidden');
 });
 
+test('arrows swap neighbors in one visible destination and follow the acknowledged native order', () => {
+  for (const form of ['compact', 'regular']) {
+    const scope = 'harmony:' + form;
+    const read = nativeRead();
+    const composer = () => conversationPlacementRows(read, form, 'ready', 'composer');
+    const move = (id, delta) => placementMovePatch(read, form, composer().find(row => row.id === id), delta);
+    const target = { scope, region_id: composerID, id: model };
+    const expected = { owner: read.layout.owner, revision: read.layout.revision,
+      operations: [{ op: 'move_before', target, before_id: attach }] };
+    assert.deepEqual(move(attach, 1), expected);
+    assert.deepEqual(move(model, -1), expected);
+    assert.equal(move(attach, -1), undefined);
+    assert.equal(move(model, 1), undefined);
+    assert.equal(move(local, -1), undefined);
+    read.layout.overrides = [placement(scope, composerID, [], [model, attach])];
+    assert.deepEqual(composer().slice(0, 2).map(row => row.id), [model, attach]);
+    assert.deepEqual(move(attach, -1).operations, [{ op: 'move_before', target: { ...target, id: attach }, before_id: model }]);
+    assert.deepEqual(conversationPlacementReset(read, form, 'composer').operations.map(op => op.leaf), ['order', 'order']);
+    read.layout.overrides[0].entries = [{ id: model, visibility: 'hidden' }];
+    assert.equal(move(attach, -1), undefined);
+    assert.equal(move(model, 1), undefined);
+    const messages = conversationPlacementRows(read, form, 'ready', 'messages');
+    assert.equal(messages.find(row => row.id === copy).moveDown, useContext);
+    assert.equal(messages.find(row => row.id === translate).moveDown, usage);
+    for (const status of ['legacy', 'saving', 'offline']) {
+      const locked = conversationPlacementRows(read, form, status, 'messages').find(row => row.id === usage);
+      assert.equal(placementMovePatch(read, form, locked, -1), undefined);
+    }
+  }
+});
+
+test('first move adopts only the two required bindings, and fixed title actions have no arrows', () => {
+  const read = nativeRead([]);
+  const rows = conversationPlacementRows(read, 'regular', 'ready', 'composer');
+  const operations = placementMovePatch(read, 'regular', rows[0], 1).operations;
+  assert.deepEqual(operations.flatMap(op => op.confirmed ?? []).map(item => [item.target.id, item.leaf]),
+    [[model, 'binding'], [attach, 'binding']]);
+  assert.equal(operations.at(-1).op, 'move_before');
+  const title = headerRead(undefined, [{ scope: 'harmony:regular', region_id: header.id, entries: [
+    { id: conversation + 'topics', visibility: 'pinned' }, { id: conversation + 'share', visibility: 'pinned' }
+  ] }]);
+  const actions = conversationHeaderRows(title, 'regular', 'ready');
+  assert.equal(actions[0].moveDown, undefined);
+  assert.equal(actions.find(row => row.id === conversation + 'export').moveDown, undefined);
+  assert.equal(actions.find(row => row.id === conversation + 'share').moveDown, conversation + 'topics');
+});
+
+test('saved shortcut moves stay with the current assistant and only reorder pinned prompts', async () => {
+  const { savedPromptPlacementRows, savedPromptPlacementID } = await import('../entry/src/main/ets/core/SavedPromptPlacements.ts');
+  const prompts = ['first', 'second', 'third'].map(id => ({ id, name: id }));
+  const [first, second, third] = prompts.map(prompt => savedPromptPlacementID(prompt.id));
+  const region_id = 'core/composer.saved-prompts', scope = 'harmony:regular';
+  const baseline = [placement('global', region_id, [bound(first, 'pinned'), bound(second, 'more'), bound(third, 'pinned')])];
+  const owner = { kind: 'assistant_private', manager_id: 'assistant', hub_scope: 'example' };
+  const read = { layout: { owner, revision: 'saved', baseline, overrides: [placement(scope, region_id, [], [third, first])] },
+    recommendation: { digest: 'prompt-list', baseline } };
+  const rows = savedPromptPlacementRows(read, 'regular', 'ready', prompts);
+  assert.deepEqual(rows.map(row => row.id), [third, second, first]);
+  assert.deepEqual(placementMovePatch(read, 'regular', rows[2], -1), { owner, revision: 'saved', operations: [
+    { op: 'move_before', target: { scope, region_id, id: first }, before_id: third }
+  ] });
+  assert.equal(rows[1].moveUp, undefined);
+});
+
 test('the first edit and section reset use only the registered region and current window scope', () => {
   for (const [form, section, region, id, position] of [
     ['compact', 'messages', footerID, copy, 'hidden'],
@@ -305,4 +515,53 @@ test('the first edit and section reset use only the registered region and curren
     }
   }
   assert.equal(conversationPlacementPatch(nativeRead(), 'compact', 'composer', 'core/composer.send', 'hidden'), undefined);
+});
+
+test('only shipped menus fall back to More before adoption, accepted defaults and scoped choices win', () => {
+  const messages = ['core/message.ask-on-side', 'core/message.send-to-main'];
+  const composer = ['core/composer.reference-knowledge', 'core/composer.reference-todo',
+    'core/composer.reference-inbox', 'core/composer.ask-on-side', 'core/composer.mention'];
+  for (const [section, region, ids] of [['messages', footerID, messages], ['composer', composerID, composer]]) {
+    const unknown = 'core/future.action';
+    const recommendation = placement('global', region, [...ids.map(id => bound(id, 'hidden')), bound(unknown, 'more')]);
+    const read = nativeRead([]);
+    read.recommendation = { ...nativeRecommendation, baseline: [recommendation] };
+    const accepted = { ...read, layout: { ...read.layout, baseline: [recommendation],
+      overrides: [placement('harmony:regular', region, ids.map(id => ({ id, visibility: 'more' })))] } };
+    for (const form of ['compact', 'regular']) {
+      const legacy = conversationActionLayout(undefined, form, section);
+      const upgraded = conversationActionLayout(read, form, section);
+      const current = conversationActionLayout(accepted, form, section);
+      const rows = conversationPlacementRows(read, form, 'ready', section);
+      for (const id of ids) {
+        assert.equal(legacy.visibility.get(id), 'more');
+        assert.equal(upgraded.visibility.get(id), 'more');
+        assert.equal(current.visibility.get(id), form === 'compact' ? 'hidden' : 'more');
+        const row = rows.find(candidate => candidate.id === id);
+        assert.ok(row.canEdit);
+        assert.equal(row.visibility, 'more');
+        assert.equal(!!row.menuOnly, section === 'composer');
+        assert.deepEqual(conversationPlacementPatch(read, form, section, id, 'hidden').operations.map(op => op.op),
+          ['adopt_recommendation', 'set_visibility']);
+      }
+      assert.equal(current.visibility.has(unknown), false);
+      assert.equal(conversationPlacementPatch(read, form, section, unknown, 'more'), undefined);
+      for (const id of section === 'messages' ? ['read-aloud'] : ['ocr', 'doc_scan']) {
+        assert.equal(legacy.visibility.get(id), 'more');
+        assert.equal(conversationActionLayout(read, form, section, [id]).visibility.get(id), 'hidden');
+        assert.equal(conversationPlacementPatch(read, form, section, id, 'more'), undefined);
+      }
+    }
+  }
+});
+
+test('device rows offer only existing local choices and never create public placement edits', () => {
+  const rows = deviceChatToolRows('compact', ['ocr'], true);
+  assert.deepEqual(rows.map(row => [row.id, row.visibility]),
+    [['read-aloud', 'more'], ['ocr', 'hidden'], ['doc_scan', 'more']]);
+  for (const row of rows) {
+    assert.ok(row.menuOnly && row.canEdit && !row.canRestore);
+    assert.ok(!row.region.entries.includes(row.id));
+  }
+  assert.ok(deviceChatToolRows('regular', [], false).every(row => !row.canEdit));
 });

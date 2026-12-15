@@ -10,11 +10,14 @@
 // Single source of truth for visibility across the desktop sidebar, collapsed rail, phone drawer, and Settings ›
 // General › Sidebar pages: everyday built-in pages (`TOP_PAGES`) stay in the list by default; extension pages whose
 // manifest names an active group stay in that group while fewer than EXTENSION_CAP extension pages are in the list;
-// every other page (other built-in pages, Settings, feature-module pages, and ungrouped extension pages) waits under
+// every other eligible page (Settings, feature-module pages, and ungrouped extension pages) waits under
 // More until switched on or moved into a group. Settings remains reachable from More, the assistant menu, ⌘K, and the
 // mobile tab bar. More appears only while it holds pages.
 import { useSyncExternalStore } from "react";
-import { feedCacheScope } from "./feed-cache";
+import { feedCacheScope, scopedKey } from "./feed-cache";
+import { isExtensionPage, sidebarPageEnabled } from "./sidebar-eligibility";
+export { sidebarPageEnabled } from "./sidebar-eligibility";
+import { isProtectedNavPage } from "./sidebar-display";
 
 const KEY = "sidebar.pages";
 
@@ -36,14 +39,13 @@ export type SidebarPrefs = { order: string[]; shown: string[]; hidden: string[];
 
 const NONE: SidebarPrefs = { order: [], shown: [], hidden: [] };
 
-const isExtensionPage = (k: string) => k.startsWith("p:");
-
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x !== "") : []);
 
 /** Older Harmony clients saved their native space keys in the shared arrangement. */
-function pageKey(key: string): string {
+export function pageKey(key: string): string {
   if (key === "knowledge") return "kb";
   if (key === "schedules") return "routines";
+  if (key === "token_usage") return "machines";
   return key;
 }
 
@@ -101,13 +103,17 @@ export function ordered(keys: readonly string[], order: readonly string[]): stri
 }
 
 /** A page entry (or bare key) accepted by `inList`. */
-export type SidebarPageLike = string | { k: string; group?: { id: string; title: string }; top?: boolean };
+export type SidebarPageLike = string | { k: string; modulePage?: boolean; group?: { id: string; title: string }; top?: boolean };
 
 /** Whether each page is in the sidebar list rather than waiting under More: explicit hidden/shown choices win, then a
  *  page assigned to a valid group stays in the list, then `TOP_PAGES`, then extension pages whose manifest names an
  *  active group while fewer than `EXTENSION_CAP` extension pages are in the list (counted in the order shown). */
 export function inList(pages: readonly SidebarPageLike[], prefs: SidebarPrefs): Set<string> {
-  const items: { k: string; group?: { id: string; title: string }; top?: boolean }[] = pages.map((p) => (typeof p === "string" ? { k: p } : p));
+  const items = pages.map((p) => (typeof p === "string" ? { k: p } : p)).filter((p) => sidebarPageEnabled(p, prefs));
+  return listedPages(items, prefs);
+}
+
+function listedPages(items: readonly Exclude<SidebarPageLike, string>[], prefs: SidebarPrefs): Set<string> {
   const ids = new Set(pageGroups(items, prefs).map((g) => g.id));
   const shown = new Set(prefs.shown);
   const hidden = new Set(prefs.hidden);
@@ -133,10 +139,11 @@ export function inList(pages: readonly SidebarPageLike[], prefs: SidebarPrefs): 
 /** The pages split as the sidebar draws them: the list, then what waits under More, both in the user's order; `keys`:
  *  every page's key in that order (what a move hands to `placePage`). */
 export function arrangePages<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], prefs: SidebarPrefs): { shown: T[]; more: T[]; keys: string[] } {
-  const byKey = new Map(pages.map((p) => [p.k, p]));
-  const keys = ordered(pages.map((p) => p.k), prefs.order);
+  const eligible = pages.filter((p) => sidebarPageEnabled(p, prefs));
+  const byKey = new Map(eligible.map((p) => [p.k, p]));
+  const keys = ordered(eligible.map((p) => p.k), prefs.order);
   const all = keys.map((k) => byKey.get(k)!);
-  const listed = inList(all, prefs);
+  const listed = listedPages(all, prefs);
   return { shown: all.filter((p) => listed.has(p.k)), more: all.filter((p) => !listed.has(p.k)), keys };
 }
 
@@ -157,7 +164,7 @@ export function pageGroups(pages: readonly { group?: { id: string; title: string
 }
 
 /** The pages split into their groups, in order, and what waits under More (drawn at the end of Pages). */
-export function arrangeSections<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], prefs: SidebarPrefs): { sections: PageSection<T>[]; more: T[]; keys: string[] } {
+export function arrangeSections<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], prefs: SidebarPrefs, omitted?: ReadonlySet<string>): { sections: PageSection<T>[]; more: T[]; keys: string[] } {
   const { shown, more, keys } = arrangePages(pages, prefs);
   const groups = pageGroups(pages, prefs);
   const ids = new Set(groups.map((g) => g.id));
@@ -165,12 +172,52 @@ export function arrangeSections<T extends { k: string; group?: { id: string; tit
     const moved = prefs.assign?.[p.k];
     return moved !== undefined && ids.has(moved) ? moved : p.group && ids.has(p.group.id) ? p.group.id : "";
   };
-  return { sections: groups.map((g) => ({ ...g, pages: shown.filter((p) => groupOf(p) === g.id) })), more, keys };
+  const visible = (key: string) => !omitted?.has(key) || isProtectedNavPage(key);
+  const listed = omitted?.size ? shown.filter((page) => visible(page.k)) : shown;
+  return {
+    sections: groups.map((group) => ({ ...group, pages: listed.filter((page) => groupOf(page) === group.id) })),
+    more: omitted?.size ? more.filter((page) => visible(page.k)) : more,
+    keys: omitted?.size ? keys.filter(visible) : keys,
+  };
 }
 
 // ── the stored choices ───────────────────────────────────
 
 const listeners = new Set<() => void>();
+let omittedScope: string | null | undefined;
+let omitted: ReadonlySet<string> = new Set();
+
+export function readSidebarOmitted(value: unknown): ReadonlySet<string> {
+  return new Set(strings(value).map(pageKey).filter((key) => !isProtectedNavPage(key)));
+}
+
+export function getSidebarOmitted(): ReadonlySet<string> {
+  const owner = feedCacheScope();
+  if (owner !== omittedScope) {
+    omittedScope = owner;
+    const key = scopedKey(owner, "sidebar-omitted");
+    try {
+      omitted = readSidebarOmitted(key && JSON.parse(localStorage.getItem(key) ?? "null"));
+    } catch {
+      omitted = new Set();
+    }
+  }
+  return omitted;
+}
+
+export function adoptSidebarOmitted(value: unknown) {
+  omittedScope = feedCacheScope();
+  omitted = readSidebarOmitted(value);
+  const key = scopedKey(omittedScope, "sidebar-omitted");
+  if (key) {
+    try {
+      if (omitted.size) localStorage.setItem(key, JSON.stringify([...omitted]));
+      else localStorage.removeItem(key);
+    } catch {}
+  }
+  listeners.forEach((listener) => listener());
+}
+
 let cached: { raw: string | null; prefs: SidebarPrefs } = { raw: null, prefs: NONE };
 let volatile: { raw: string | null; prefs: SidebarPrefs } | null = null;
 
@@ -416,3 +463,5 @@ const subscribe = (l: () => void) => {
 export function useSidebarPrefs(): SidebarPrefs {
   return useSyncExternalStore(subscribe, getSidebarPrefs, () => cached.prefs);
 }
+
+export const useSidebarOmitted = () => useSyncExternalStore(subscribe, getSidebarOmitted, getSidebarOmitted);

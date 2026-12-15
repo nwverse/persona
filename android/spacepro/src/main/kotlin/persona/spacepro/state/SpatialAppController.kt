@@ -113,6 +113,8 @@ import persona.core.hub.HubPairingClient
 import persona.core.hub.PairedHub
 import persona.core.hub.endpointKey
 import persona.core.hub.HubTerminalTransport
+import persona.core.hub.HubUrlSigner
+import persona.core.hub.HubWebViewAuth
 import persona.core.hub.OkHttpHubConnection
 import persona.core.terminal.ScrollbackGrid
 import persona.core.terminal.TerminalText
@@ -171,6 +173,8 @@ class SpatialAppController(
 
     private var activeDemoHub: DemoHub? = null
     @Volatile private var activeLiveConnection: OkHttpHubConnection? = null
+    @Volatile private var activeWebViewAuth: HubWebViewAuth? = null
+    @Volatile private var activeUrlSigner: HubUrlSigner? = null
     private var activeChatTransport: ChatTransport? = null
     private var activeMessageTransport: MessageTransport? = null
     /** Uploads headset photos to the session's computer; live hubs only (Demo has no upload path). */
@@ -415,8 +419,7 @@ class SpatialAppController(
     }
 
     fun openQuickSwitcher() {
-        if (_state.value.workspaceMode == WorkspaceMode.Unpaired) return
-        _state.update { it.copy(quickSwitcherOpen = true) }
+        _state.update { if (it.quickSwitcherAvailable) it.copy(quickSwitcherOpen = true) else it }
     }
 
     fun closeQuickSwitcher() {
@@ -424,8 +427,7 @@ class SpatialAppController(
     }
 
     fun toggleQuickSwitcher() {
-        if (_state.value.workspaceMode == WorkspaceMode.Unpaired) return
-        _state.update { it.copy(quickSwitcherOpen = !it.quickSwitcherOpen) }
+        _state.update { if (it.quickSwitcherAvailable) it.copy(quickSwitcherOpen = !it.quickSwitcherOpen) else it }
     }
 
     /** Switches the main cockpit to Agents filtered for [machineId] (e.g., from a Remote Screen window). */
@@ -2472,6 +2474,29 @@ class SpatialAppController(
      * loopback HTTP endpoint (`http://127.0.0.1:18660`) is present, prefers loopback HTTP for WebView so
      * embedded web UI WebSockets (`ws://127.0.0.1:18660/api/v1/ws`) work without self-signed WSS failures.
      */
+    /**
+     * Mints or reuses a dedicated, revocable WebView session via `POST /api/v1/auth/pair-codes` +
+     * `POST /api/v1/auth/tokens` (`kind: "web"`) so embedded WebViews never receive the long-lived
+     * device token in any URL. Falls back to same-origin in-memory bootstrap on older hubs.
+     */
+    suspend fun prepareWebViewSession(
+        hubUrl: String,
+        fallbackToken: String,
+        forceRefresh: Boolean = false,
+    ): HubWebViewAuth.WebViewAuthSession? {
+        val trimmedToken = fallbackToken.trim().takeIf(String::isNotEmpty) ?: return null
+        val webAuth = synchronized(hubStorageLock) { activeWebViewAuth }
+        return if (webAuth != null) {
+            webAuth.prepareSession(hubUrl, trimmedToken, forceRefresh = forceRefresh)
+        } else {
+            HubWebViewAuth.WebViewAuthSession(token = trimmedToken, tokenId = null, isDedicatedWebToken = false)
+        }
+    }
+
+    /** Mints a short-lived single-resource signed URL via `POST /api/v1/auth/url-sign` when advertised by the hub. */
+    suspend fun signHubResourceUrl(target: String, fresh: Boolean = false): String? =
+        synchronized(hubStorageLock) { activeUrlSigner }?.signOrNull(target, fresh = fresh)
+
     private fun resolveHubWebAccessLocked(): HubWebAccess? {
         val token = activeToken?.takeIf(String::isNotBlank) ?: return null
         val liveUrl = activeLiveConnection?.route?.value?.endpoint?.url ?: activeHubUrl ?: return null
@@ -2563,6 +2588,8 @@ class SpatialAppController(
         )
 
         activeLiveConnection = connection
+        activeWebViewAuth = HubWebViewAuth(connection)
+        activeUrlSigner = HubUrlSigner(connection)
         activeChatTransport = chatTransport
         activeMessageTransport = messageTransport
         activeComposerService = composerService
@@ -2936,6 +2963,8 @@ class SpatialAppController(
             .forEach(photoCoordinator::deleteLocalPhoto)
         val previousLive = activeLiveConnection
         activeLiveConnection = null
+        activeWebViewAuth = null
+        activeUrlSigner = null
         activeChatTransport = null
         activeMessageTransport = null
         activeComposerService = null

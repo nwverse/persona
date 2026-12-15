@@ -190,6 +190,7 @@ function entryIcon(id: string): Resource {
     case 'push_intercepts': return Symbols.muted;
     case 'urgent_calls': return $r('sys.symbol.waveform_circle');
     case 'integrations': return Symbols.apps;
+    case 'sharing_links':
     case 'phone_hubs':
     case 'ssh':
       return $r('sys.symbol.link');
@@ -380,10 +381,6 @@ function entrySubtitle(
       : model.ssh.phase === 'connected'
         ? 'phone_hub_connected_ssh'
         : 'phone_hub_connected');
-  }
-  if (id === 'labs') {
-    const unseenTodos = model.labsSeen !== null && !model.labsSeen.includes('todos_v2');
-    return unseenTodos ? tr('labs_new_badge') : '';
   }
   if (id === 'hub_update') {
     const message = phoneHubUpdateMessage(

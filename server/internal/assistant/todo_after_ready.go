@@ -64,15 +64,8 @@ func normalizePRKey(u string) string {
 }
 
 func nonDeliveryPRKeys(rows []repository.TaskRepository) map[string]bool {
-	keys := map[string]bool{}
-	for _, row := range rows {
-		for _, link := range row.Links {
-			if role, _ := repository.NormalizeLinkRole(link.Role); link.Kind == "pull_request" && role != repository.LinkRoleDelivery {
-				keys[normalizePRKey(link.CanonicalURL)] = true
-			}
-		}
-	}
-	return keys
+	_, _, excluded := repository.LinkedDeliveryRefs(rows, normalizePRKey)
+	return excluded
 }
 
 // prExclusions combines explicit non-delivery roles with removal receipts. Receipts and saved URLs use the same
@@ -135,31 +128,14 @@ func (s *Service) todoDeliveryPRs(ctx context.Context, t Todo) ([]string, error)
 }
 
 func deliveryPRURLsExcept(t Todo, bound []repository.TaskRepository, excluded map[string]bool) []string {
-	seen := map[string]bool{}
-	var out []string
-	add := func(u string) {
-		u = strings.TrimSpace(u)
-		key := normalizePRKey(u)
-		if key == "" || excluded[key] || seen[key] {
-			return
-		}
-		seen[key] = true
-		out = append(out, u)
-	}
-	for _, row := range bound {
-		for _, link := range row.Links {
-			if link.Kind == "pull_request" {
-				add(link.CanonicalURL)
-			}
-		}
-	}
-	for _, u := range append([]string{t.PRURL}, t.PRs...) {
-		u = strings.TrimSpace(u)
-		if ciPRURL.MatchString(u) || otherReviewLink(u) {
-			add(u)
-		}
-	}
-	return out
+	links, _, _ := repository.LinkedDeliveryRefs(bound, normalizePRKey)
+	return deliveryPRURLs(t, links, excluded)
+}
+
+func deliveryPRURLs(t Todo, links []repository.TaskLink, excluded map[string]bool) []string {
+	return taskapp.DeliveryPRs(links, append([]string{t.PRURL}, t.PRs...), excluded, normalizePRKey, func(url string) bool {
+		return ciPRURL.MatchString(url) || otherReviewLink(url)
+	})
 }
 
 // todoPrerequisiteMergedPRs uses the same repository membership and PR observations as repo_gate.
@@ -273,7 +249,8 @@ func (s *Service) prerequisiteSatisfied(ctx context.Context, dep Todo, requireAc
 }
 
 func todoPrerequisiteAccepted(t Todo) bool {
-	return t.DoneAt != nil && t.DoneBy == db.DoneByReview && t.Supervision != nil && t.Supervision.state(t) == reviewAccepted
+	review := triageLatestReview(t.Supervision)
+	return t.DoneAt != nil && t.DoneBy == db.DoneByReview && t.Supervision != nil && t.Supervision.state(t) == reviewAccepted && (review == nil || !review.Cannot)
 }
 
 func (s *Service) todoAfterOutcomes(result todoReadiness) []prompts.SupervisePrerequisite {
@@ -395,16 +372,12 @@ func (s *Service) checkTodoDeliveredRound(ctx context.Context, candidate Todo) (
 		if _, strictOK, err := s.prerequisiteSatisfied(ctx, dep, false, true); err != nil {
 			return nil, "", err
 		} else if strictOK {
-			edges = append(edges, delivered.Edge{ID: dep.ID, Title: dep.Title, Facts: delivered.Facts{Done: true}})
+			edges = append(edges, delivered.NewEdge(dep.ID, dep.Title, delivered.NewFacts(true, false, "", false), time.Time{}))
 			continue
 		}
 		userCheck := dep.Supervision != nil && dep.Supervision.state(dep) == reviewUserCheck
-		edges = append(edges, delivered.Edge{
-			ID:      dep.ID,
-			Title:   dep.Title,
-			Facts:   delivered.Facts{Done: dep.DoneAt != nil, Cancelled: dep.Cancelled(), StartError: dep.StartError, UserCheck: userCheck},
-			CheckAt: todoUserCheckRoundAt(dep),
-		})
+		edges = append(edges, delivered.NewEdge(dep.ID, dep.Title,
+			delivered.NewFacts(dep.DoneAt != nil, dep.Cancelled(), dep.StartError, userCheck), todoUserCheckRoundAt(dep)))
 	}
 	prereqs, key, ok := delivered.Advisory(edges, timeOrZero(candidate.ReopenedAt))
 	if !ok {
@@ -412,7 +385,7 @@ func (s *Service) checkTodoDeliveredRound(ctx context.Context, candidate Todo) (
 	}
 	out := make([]prompts.SupervisePrerequisite, 0, len(prereqs))
 	for _, p := range prereqs {
-		out = append(out, prompts.SupervisePrerequisite{ID: p.ID, Title: p.Title, Reason: delivered.ReasonUserCheck})
+		out = append(out, prompts.SupervisePrerequisite{ID: p.ID(), Title: p.Title(), Reason: delivered.ReasonUserCheck})
 	}
 	return out, key, nil
 }
@@ -526,7 +499,7 @@ func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candida
 		if id == "" || id == cfg.Main || id == cfg.BackgroundSupervisor || s.isLeaderRef(id) {
 			return false
 		}
-		if s.isLeader(ctx, id) {
+		if s.supervisionRoleOf(ctx, id).IsLeader() {
 			return true
 		}
 		if m := s.directionMachine(ctx, cfg, id); m != "" {
@@ -561,10 +534,10 @@ func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candida
 	}
 	if candidate.PartOf != "" {
 		if root, ok := s.todoNow(candidate.PartOf); ok {
-			if sup := supervisorOf(root); s.isLeader(ctx, sup) {
+			if sup := supervisorOf(root); s.supervisionRoleOf(ctx, sup).IsLeader() {
 				return sup
 			}
-			if s.isLeader(ctx, root.Origin) {
+			if s.supervisionRoleOf(ctx, root.Origin).IsLeader() {
 				return root.Origin
 			}
 		}
@@ -578,9 +551,9 @@ func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candida
 			continue
 		}
 		lead := ""
-		if sup := supervisorOf(dep); s.isLeader(ctx, sup) {
+		if sup := supervisorOf(dep); s.supervisionRoleOf(ctx, sup).IsLeader() {
 			lead = sup
-		} else if s.isLeader(ctx, dep.Origin) {
+		} else if s.supervisionRoleOf(ctx, dep.Origin).IsLeader() {
 			lead = dep.Origin
 		}
 		if lead == "" {

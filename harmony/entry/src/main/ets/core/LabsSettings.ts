@@ -1,10 +1,10 @@
 /**
- * Assistant-scoped `todos_v2` Labs setting, SLA attention preferences,
+ * Assistant-scoped Labs settings, task attention preferences,
  * optimistic-lock conflict detection, explicit `X-Persona-Manager` headers,
  * and `labs_seen` state helpers aligned with:
  * - `server/internal/assistant/profile.go`
  * - `server/internal/assistant/profile_write.go`
- * - `web/src/lib/labs-todos-v2.ts`
+ * - `web/src/lib/settings/task-attention.ts`
  * - `web/src/lib/labs-seen.ts`
  *
  * Pure TypeScript with zero ArkUI imports so host tests can import directly.
@@ -13,9 +13,7 @@
 export type TodosV2AutoSeen = 'off' | 'subtasks' | 'all_autonomous';
 export type VisualAnswersDensity = 'auto' | 'compact' | 'text_only';
 
-export const LAB_ID_TODOS_V2: string = 'todos_v2';
 export const LAB_ID_TIMELINE_HIGHLIGHTS: string = 'timeline_highlights';
-export const LAB_ID_TASKS_KERNEL: string = 'tasks_kernel';
 export const LAB_ID_INTELLIGENT_UI_V1: string = 'intelligent_ui_v1';
 export const LAB_ID_OWNER_WORDS_TRIAGE: string = 'owner_words_triage_enabled';
 export const LAB_ID_VERIFY_DRAWER: string = 'verify_drawer';
@@ -82,22 +80,6 @@ export function parseTodosV2QuietHours(raw: string): TodosV2QuietHoursRange | nu
   return { start: `${match[1]}:${match[2]}`, end: `${match[3]}:${match[4]}` };
 }
 
-export function isTodosV2Supported(raw: Record<string, Object> | undefined): boolean {
-  if (!raw) return false;
-  return typeof raw['todos_v2'] === 'boolean';
-}
-
-/**
- * When the hub omits `todos_v2` (older hub or unset preference), Persona defaults
- * to the unified hub/todos_v2 workflow (`true`). An explicit `false` opts out.
- */
-export function resolveTodosV2Enabled(raw: Record<string, Object> | undefined, fallback: boolean = true): boolean {
-  if (!raw) return fallback;
-  const flag = raw['todos_v2'];
-  if (typeof flag === 'boolean') return flag;
-  return fallback;
-}
-
 export function resolveTodosV2AttentionPrefs(
   raw: Record<string, Object> | undefined,
   previous?: ResolvedTodosV2AttentionPrefs
@@ -147,13 +129,6 @@ export function resolveTodosV2AttentionPrefs(
   };
 }
 
-export function buildTodosV2TogglePayload(value: boolean, expected: boolean): Record<string, Object> {
-  const payload: Record<string, Object> = {};
-  payload['todos_v2'] = value;
-  payload['expected_todos_v2'] = expected;
-  return payload;
-}
-
 export function isTimelineHighlightsSupported(raw: Record<string, Object> | undefined): boolean {
   if (!raw) return false;
   return typeof raw['timeline_highlights'] === 'boolean';
@@ -190,40 +165,6 @@ export function buildCollaborationRolesTogglePayload(value: boolean, expected: b
   payload['collaboration_roles'] = value;
   payload['expected_collaboration_roles'] = expected;
   return payload;
-}
-
-export const TASKS_KERNEL_DEFAULT: boolean = true;
-
-export function isTasksKernelSupported(raw: Record<string, Object> | undefined): boolean {
-  if (!raw) return false;
-  return typeof raw['tasks_kernel'] === 'boolean';
-}
-
-/**
- * Core Tasks Kernel (`tasks_kernel`, #19908, graduated default-on in #25362).
- * Modern supporting Hubs return `tasks_kernel: true` by default unless explicitly opted out (`false`);
- * older hubs omitting `tasks_kernel` remain on the standard workflow (`false`).
- */
-export function resolveTasksKernelEnabled(raw: Record<string, Object> | undefined, fallback: boolean = false): boolean {
-  if (!raw) return fallback;
-  const flag = raw['tasks_kernel'];
-  if (typeof flag === 'boolean') return flag;
-  return fallback;
-}
-
-export function isTasksKernelOptedOut(raw: Record<string, Object> | undefined): boolean {
-  return !!raw && raw['tasks_kernel'] === false;
-}
-
-export function buildTasksKernelTogglePayload(value: boolean, expected: boolean): Record<string, Object> {
-  const payload: Record<string, Object> = {};
-  payload['tasks_kernel'] = value;
-  payload['expected_tasks_kernel'] = expected;
-  return payload;
-}
-
-export function buildTasksKernelResetPayload(expected: boolean): Record<string, Object> {
-  return buildTasksKernelTogglePayload(TASKS_KERNEL_DEFAULT, expected);
 }
 
 export function isIntelligentUIV1Supported(raw: Record<string, Object> | undefined): boolean {

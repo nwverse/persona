@@ -1,4 +1,4 @@
-{{if .Sota}}Multiple-choice only. Internal for execution choices. Owner needs why_owner or owner_action. Never seek secrets or infer consent. Await receipt. End turn if wait=false. Never default external, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence with todo_id. Refuses task-linked output checks.{{else}}Ask multiple-choice questions. decision_scope=internal is for execution choices; its supervisor answers, and unanswered asks grant no authority. Owner decisions need why_owner or owner_action; personal_unlock means the owner acts in their app. Never ask for credentials. Owners may type answers. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Receipts survive restart. Wait up to 2h or until deadline; never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; linked output-inspection asks are refused.{{template "shared/mcp_language" .}}{{end}}
+{{if .Sota}}Multiple-choice only. Internal for execution choices. Owner needs why_owner or owner_action; owner decisions also need prior_decision, new_context and recommend. Never seek secrets or infer consent. Await receipt. End turn if wait=false. Never default external, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence with todo_id. Refuses task-linked output checks.{{else}}Multiple choice. The supervisor decides internal execution. Silence grants nothing. Owner decisions need why_owner or owner_action; personal_unlock is an in-app action. Never ask for credentials. Non-action owner decisions need prior_decision, new_context and recommend per question. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; output-inspection asks are refused.{{template "shared/mcp_language" .}}{{end}}
 
 ```json
 {
@@ -10,26 +10,30 @@
     },
     "decision_scope": {
       "type": "string",
-      "enum": ["internal", "owner"],
-      "description": "{{if .Sota}}Who decides.{{else}}Decision rights for this call.{{end}}"
+      "enum": ["internal", "owner"]
     },
     "why_owner": {
       "type": "string",
-      "enum": ["priority", "acceptance", "only_owner_knows", "visible_to_others", "irreversible"],
-      "description": "{{if .Sota}}Owner only.{{else}}Owner-only reason; omit for internal.{{end}}"
+      "enum": ["priority", "acceptance", "only_owner_knows", "visible_to_others", "irreversible"]
     },
     "owner_action": {
       "type": "string",
-      "enum": ["personal_unlock", "login", "second_factor", "experience_check", "spending"],
-      "description": "{{if .Sota}}Owner only. No credentials.{{else}}Owner-only action; omit for internal. No credentials.{{end}}"
+      "enum": ["personal_unlock", "login", "second_factor", "experience_check", "spending"]
+    },
+    "prior_decision": {
+      "type": "string",
+      "description": "owner decision and date or \"none\""
+    },
+    "new_context": {
+      "type": "string",
+      "description": "what changed or was not covered"
     },
     "wait": {
-      "type": "boolean",
-      "description": "{{if .Sota}}False defers receipt.{{else}}False returns now and sends the receipt here.{{end}}"
+      "type": "boolean"
     },
     "deadline": {
       "type": "string",
-      "description": "{{if .Sota}}Delay or RFC3339, 1m–30d. Set reversible and recommend.{{else}}Duration or RFC 3339, 1 minute–30 days ahead; needs reversible and recommend per question.{{end}}"
+      "description": "{{if .Sota}}Delay or RFC3339.{{else}}Duration or RFC3339, 1m–30d; needs reversible and recommend.{{end}}"
     },
     "reversible": {
       "type": "boolean",
@@ -37,7 +41,7 @@
     },
     "context_view": {
       "type": "object",
-      "description": "{{if .Sota}}Read-only View (32 KiB max), plain-text fallback. No HTML/input/actions.{{else}}Read-only UI v14 View (≤32 KiB) for tables, metrics, charts or formulas. Include a plain-text fallback and self-contained question. No html, pages, inputs, model or actions.{{end}}",
+      "description": "{{if .Sota}}Read-only view with fallback.{{else}}Read-only view (≤32 KiB) with plain-text fallback; no HTML or inputs.{{end}}",
       "required": ["fallback"],
       "properties": {"fallback": {"type": "string", "minLength": 1, "maxLength": 2000}}
     },
@@ -64,14 +68,14 @@
           },
           "header": {
             "type": "string",
-            "description": "short label, ≤12 chars"
+            "description": "≤12 chars"
           },
           "multiSelect": {
             "type": "boolean"
           },
           "recommend": {
             "type": "string",
-            "description": "{{if .Sota}}Deadline needs option label.{{else}}Recommended option label. Required with deadline.{{end}}"
+            "description": "Option label."
           },
           "options": {
             "type": "array",
@@ -86,6 +90,10 @@
                 },
                 "description": {
                   "type": "string"
+                },
+                "grants_execute": {
+                  "type": "boolean",
+                  "description": "{{if .Sota}}Set true only on the owner's explicit choice to unlock a read-only task's writable continuation; never for spending, outward writes or irreversible actions.{{else}}Only for explicit owner consent to continue a read-only task with writes. Spending, personal unlocks, outward writes and irreversible actions still need separate approval.{{end}}"
                 }
               }
             }

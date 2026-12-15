@@ -22,24 +22,27 @@
         "type": "string",
         "description": "key from list"
       },
+      "grant_scope": {
+        "type": "boolean",
+        "description": "Guided staged plans only. On the first extension toggle, request up to 8 more switches of this key in this chat within 24h. Omit later."
+      },
       "scope": {
         "type": "string",
         "enum": [
           "device"
         ],
-        "description": "浏览器或桌面应用的本地设置。"
+        "description": "Browser or desktop app"
       },
       "target": {
-        "type": "string",
-        "description": "从设备设置列表中选定的目标 ID。"
+        "type": "string"
       },
       "category": {
         "type": "string",
-        "description": "仅用于 list：使用列表中显示的分类名。省略时搜索所有分类。"
+        "description": "list only. Default all."
       },
       "query": {
         "type": "string",
-        "description": "仅用于 list：按设置的键、名称或说明搜索。结果过多时可增加关键词。"
+        "description": "list only. Narrow by key, name or description."
       },
       "value": {
         "type": [

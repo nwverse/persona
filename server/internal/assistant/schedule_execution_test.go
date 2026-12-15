@@ -138,31 +138,12 @@ func TestTaskExecutionUnavailableDoesNotSend(t *testing.T) {
 }
 
 type taskDirectoryWaitHub struct {
-	*fakeHub
+	Hub     Hub
 	entered chan struct{}
 	release chan struct{}
 }
 
 type taskEditReadKey struct{}
-
-type taskEditReadStore struct {
-	*memStore
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
-}
-
-func (st *taskEditReadStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if ctx.Value(taskEditReadKey{}) == true && key == models.ModelRecordKey("task.job") {
-		st.once.Do(func() { close(st.entered) })
-		select {
-		case <-st.release:
-		case <-ctx.Done():
-			return false, ctx.Err()
-		}
-	}
-	return st.memStore.Setting(ctx, key, out)
-}
 
 func TestTaskExecutionLegacyEditMergesConcurrentRun(t *testing.T) {
 	for _, tc := range []struct {
@@ -175,8 +156,21 @@ func TestTaskExecutionLegacyEditMergesConcurrentRun(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := readyHub()
-			st := &taskEditReadStore{memStore: &memStore{}, entered: make(chan struct{}), release: make(chan struct{})}
-			release := sync.OnceFunc(func() { close(st.release) })
+			entered, released := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			st := &memOver{memStore: &memStore{}}
+			st.setting = func(ctx context.Context, key string, out any) (bool, error) {
+				if ctx.Value(taskEditReadKey{}) == true && key == models.ModelRecordKey("task.job") {
+					once.Do(func() { close(entered) })
+					select {
+					case <-released:
+					case <-ctx.Done():
+						return false, ctx.Err()
+					}
+				}
+				return st.memStore.Setting(ctx, key, out)
+			}
+			release := sync.OnceFunc(func() { close(released) })
 			defer release()
 			s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
 			now := time.Now().UTC()
@@ -188,7 +182,7 @@ func TestTaskExecutionLegacyEditMergesConcurrentRun(t *testing.T) {
 			done := make(chan struct{})
 			go func() { s.ServeHTTP(response, r); close(done) }()
 			select {
-			case <-st.entered:
+			case <-entered:
 			case <-done:
 				t.Fatalf("edit returned before its snapshot was held: %d %s", response.Code, response.Body)
 			case <-time.After(3 * time.Second):
@@ -237,7 +231,7 @@ func TestTaskExecutionLegacyEditMergesConcurrentRun(t *testing.T) {
 	}
 }
 
-func (h taskDirectoryWaitHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+func (h taskDirectoryWaitHub) deviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 	// Only the slow save's check of its own directory waits: a run of a task in the default directory resolves that
 	// directory too (resolvedTaskCwd, #15004), and goes through.
 	var p struct {
@@ -251,7 +245,7 @@ func (h taskDirectoryWaitHub) DeviceCall(ctx context.Context, call DeviceCall) (
 			return nil, ctx.Err()
 		}
 	}
-	return h.fakeHub.DeviceCall(ctx, call)
+	return h.Hub.DeviceCall(ctx, call)
 }
 
 func TestTaskExecutionSaveAllowsConcurrentScheduleActivity(t *testing.T) {
@@ -268,7 +262,7 @@ func TestTaskExecutionSaveAllowsConcurrentScheduleActivity(t *testing.T) {
 			f := newFakeHub().withMachine()
 			h := taskDirectoryWaitHub{f, make(chan struct{}), make(chan struct{})}
 			st := &memStore{}
-			s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
+			s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: h.deviceCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
 			now := time.Now()
 			jobRuns := tc.name == "same task runs"
 			setTasks(s,
@@ -560,28 +554,29 @@ func TestTaskRunResolvesItsDefaultDirectory(t *testing.T) {
 	}
 }
 
-type olderTaskNodeHub struct{ *fakeHub }
-
-func (h olderTaskNodeHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
-	if call.Method == DeviceAssistantSend || call.Method == assistantwire.DeviceAssistantDirectory {
-		var params map[string]json.RawMessage
-		if err := json.Unmarshal(call.Params, &params); err != nil {
-			return nil, err
+// olderTaskNodeHub is f on a node older than scheduled task execution.
+func olderTaskNodeHub(f Hub) *hubOver {
+	return &hubOver{Hub: f, deviceCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+		if call.Method == DeviceAssistantSend || call.Method == assistantwire.DeviceAssistantDirectory {
+			var params map[string]json.RawMessage
+			if err := json.Unmarshal(call.Params, &params); err != nil {
+				return nil, err
+			}
+			if call.Method == assistantwire.DeviceAssistantDirectory || string(params["task_execution"]) == "true" && string(params[devicewire.LegacyTaskExecution]) != "true" {
+				return nil, &rpc.Error{Code: proto.CodeNodeOutdated, Message: "node lacks scheduled task execution"}
+			}
+			if string(params["task_execution"]) == "true" && string(params[devicewire.LegacyTaskExecution]) == "true" {
+				devicewire.MarkLegacyTaskExecution(ctx)
+			}
+			delete(params, "task_execution")
+			delete(params, devicewire.LegacyTaskExecution)
+			if len(params["session_id"]) != 0 {
+				delete(params, "cwd")
+			}
+			call.Params, _ = json.Marshal(params)
 		}
-		if call.Method == assistantwire.DeviceAssistantDirectory || string(params["task_execution"]) == "true" && string(params[devicewire.LegacyTaskExecution]) != "true" {
-			return nil, &rpc.Error{Code: proto.CodeNodeOutdated, Message: "node lacks scheduled task execution"}
-		}
-		if string(params["task_execution"]) == "true" && string(params[devicewire.LegacyTaskExecution]) == "true" {
-			devicewire.MarkLegacyTaskExecution(ctx)
-		}
-		delete(params, "task_execution")
-		delete(params, devicewire.LegacyTaskExecution)
-		if len(params["session_id"]) != 0 {
-			delete(params, "cwd")
-		}
-		call.Params, _ = json.Marshal(params)
-	}
-	return h.fakeHub.DeviceCall(ctx, call)
+		return f.DeviceCall(ctx, call)
+	}}
 }
 
 func TestTaskExecutionStrictContextsRefuseAnOlderNode(t *testing.T) {
@@ -590,7 +585,7 @@ func TestTaskExecutionStrictContextsRefuseAnOlderNode(t *testing.T) {
 			f := readyHub()
 			f.hello.Assistant.TaskExecutionWaitSeconds = ptr(1)
 			st := &memStore{}
-			s := withSettings(t, f, New(Options{Hub: olderTaskNodeHub{f}, Store: func() Store { return st }, Logf: testLogf(t)}))
+			s := withSettings(t, f, New(Options{Hub: olderTaskNodeHub(f), Store: func() Store { return st }, Logf: testLogf(t)}))
 			task := schedule.Task{ID: "job", Title: "Check", Prompt: "Check files", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true}
 			switch name {
 			case "directory":
@@ -647,7 +642,7 @@ func TestTaskExecutionDefaultRunsOnAnOlderNode(t *testing.T) {
 			f := readyHub()
 			var h Hub = f
 			if oldNode {
-				h = olderTaskNodeHub{f}
+				h = olderTaskNodeHub(f)
 			}
 			s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return nil }, Logf: testLogf(t)}))
 			setTasks(s, schedule.Task{ID: "job", Title: "Default task", Prompt: "Check files", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, At: time.Now()})

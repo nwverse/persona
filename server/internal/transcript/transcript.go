@@ -21,7 +21,7 @@ import (
 
 // Limits keep huge tool outputs and images from flooding the phone. Parsing keeps up to maxTextLen of any text, what
 // "View full text" shows; pages and pushes carry a light copy (light): a tool's output cut to pageOutputLen,
-// assistant replies to pageReplyLen (staying within conversationlog.MaxItemBytes when marshaled), other text to
+// assistant replies to pageReplyLen (staying within logwire.MaxItemBytes when marshaled), other text to
 // pageTextLen, images without their data.
 const (
 	maxTextLen    = 1 << 20
@@ -308,6 +308,9 @@ type Meta struct {
 	// codexTurnModel: the model the turn under way runs on (its turn_context), which the turn's agent items carry.
 	// task_started clears it, as a window starting there has none.
 	codexTurnModel string
+	// CodexModelSwitchAt dates a native settings change to the current model. The
+	// initial choice and a turn reporting a different model are not switches.
+	CodexModelSwitchAt time.Time
 	// LastTurnWake: the latest turn was started by a background task reporting back, not by a message (no
 	// "finished" push for it).
 	LastTurnWake bool
@@ -355,6 +358,9 @@ type Meta struct {
 
 func (m *Meta) observeCodexSettings(s CodexThreadSettings, at time.Time) {
 	if s.Model != "" && !at.Before(m.ModelAt) {
+		if m.Model != s.Model {
+			m.CodexModelSwitchAt = time.Time{}
+		}
 		m.Model, m.ModelAt = s.Model, at
 	}
 	if s.ReasoningEffort != nil && *s.ReasoningEffort != "" && !at.Before(m.EffortAt) {
@@ -369,6 +375,17 @@ func (m *Meta) observeCodexSettings(s CodexThreadSettings, at time.Time) {
 			m.ServiceTier, m.ServiceTierAt = tier, at
 		}
 	}
+}
+
+// applyCodexSettings returns the previous model only for a confirmed switch.
+func (m *Meta) applyCodexSettings(s CodexThreadSettings, at time.Time) string {
+	previous := m.Model
+	m.observeCodexSettings(s, at)
+	if previous == "" || previous == m.Model {
+		return ""
+	}
+	m.CodexModelSwitchAt = at
+	return previous
 }
 
 // ObserveNamingMetadata reads title provenance, usage and Codex turn settings during an existing incremental scan.
@@ -441,7 +458,7 @@ func (m *Meta) ObserveNamingMetadata(line []byte) {
 		case "thread_settings_applied":
 			// A /model typed between turns is a small line too: a long tool result after it can push it out of the tail.
 			if e.Payload.ThreadSettings != nil {
-				m.observeCodexSettings(*e.Payload.ThreadSettings, e.Timestamp)
+				m.applyCodexSettings(*e.Payload.ThreadSettings, e.Timestamp)
 			}
 		case "token_count":
 			if info := e.Payload.Info; info != nil {
@@ -529,7 +546,7 @@ var tagRe = lazyre.New(`(?s)<(command-name|command-message|command-args|local-co
 const APIRetrying = "（正在重试）"
 
 // OmpStoppedNotice is what a stopped omp session (listed from omp's own session files, node/ompdisk.go) shows in
-// place of its conversation. The hub puts it into the reader's language (hub/transcript_text.go noticeText).
+// place of its conversation. The hub puts it into the reader's language (hub/transcripttext/text.go noticeText).
 const OmpStoppedNotice = "这个 omp 会话已停止。发一条消息会在电脑上新开一个终端标签页，用 omp --resume 接着它。"
 
 // InterruptedNotice is the notice a turn stopped by the user becomes (Claude Code and Codex); APIErrorPrefix starts
@@ -553,7 +570,7 @@ const CompactNotice = "压缩上下文"
 // (RuntimeErrorLead, then the cause; RuntimeError alone when nothing was said of it); after a failed command's output,
 // its exit code (RuntimeExitHead, the code, RuntimeExitTail); a tool call cancelled before it gave anything back
 // (RuntimeCanceled); and agy's refused Auto mode falling back to Persona-side automatic approval. The hub rewrites them
-// in the reader's language (hub/transcript_text.go, assistant/fleet_text.go).
+// in the reader's language (hub/transcripttext/text.go, assistant/fleet_text.go).
 // The bridges write them word for word: change both sides together.
 const (
 	RuntimeError                = "出错了"

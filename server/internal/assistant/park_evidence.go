@@ -76,6 +76,7 @@ func (e *ParkEvidence) clone() *ParkEvidence {
 	out := *e
 	if e.Watch != nil {
 		w := *e.Watch
+		w.MatchAny = slices.Clone(w.MatchAny)
 		out.Watch = &w
 	}
 	out.WakeOn = e.WakeOn.Clone()
@@ -274,7 +275,7 @@ func (s *Service) resolveParkTarget(ctx context.Context, t Todo, e *ParkEvidence
 		// Browsers treat literal backslashes in HTTP paths as separators and keep escaped ones in their segment.
 		path = strings.ReplaceAll(u.RawPath, `\`, "/")
 	}
-	target := parkTarget{segments: parkPathSegments(path), queryID: u.Query().Get("id")}
+	target := parkTarget{segments: schedule.ParkPathSegments(path), queryID: u.Query().Get("id")}
 	refs := parkSessionRefs(t)
 	for i, segment := range target.segments {
 		if segment != "t" || i+3 >= len(target.segments) {
@@ -294,8 +295,6 @@ func (s *Service) resolveParkTarget(ctx context.Context, t Todo, e *ParkEvidence
 	}
 	return target, nil
 }
-
-func parkPathSegments(path string) []string { return schedule.ParkPathSegments(path) }
 
 func parkSessionRefs(t Todo) []SessionRef {
 	refs := make([]SessionRef, 0, len(t.Agents))

@@ -6,6 +6,7 @@
 import { act, useSyncExternalStore } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ChatHeaderContribution } from "./ChatHeaderActions";
 import { openAgentMore } from "../../test/agent-menu";
 import { AGENT_ARCHIVES_FEATURE } from "../../lib/agent-archives";
 import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../../lib/compaction";
@@ -29,6 +30,7 @@ import {
   CONVERSATION_COMPACT,
   CONVERSATION_COPY_SESSION_ID,
   CONVERSATION_DELETE,
+  CONVERSATION_DIRECTION_HANDOFF,
   CONVERSATION_EXPORT,
   CONVERSATION_FILES,
   CONVERSATION_FIND,
@@ -97,7 +99,7 @@ vi.mock("../../lib/ui-placements-client", async (original) => ({
 const { ChatView, Header } = await import("./ChatView");
 const { chooseManager } = await import("../../lib/manager-choice");
 const { applyCompleteSessions, reset, upsertSession } = await import("../../lib/store");
-const { closePanel, getPanel } = await import("../../lib/panel");
+const { closePanel, getPanel, openPanel } = await import("../../lib/panel");
 const { clearSidebarLocate, getPendingSidebarLocate } = await import("../../lib/sidebar-api");
 const { initI18n, t } = await import("../../i18n");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -132,6 +134,7 @@ const SERVER_GLOBAL_ENTRIES: readonly [PlacementID, UIPlacementVisibility][] = [
   [CONVERSATION_REVIEW_CHANGES, "more"],
   [CONVERSATION_COPY_SESSION_ID, "more"],
   [CONVERSATION_DELETE, "more"],
+  [CONVERSATION_DIRECTION_HANDOFF, "hidden"],
 ];
 
 function makeServerRecommendationBaseline(): UIPlacementBucket[] {
@@ -267,6 +270,89 @@ afterEach(() => {
 });
 
 describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)", () => {
+  it("keeps shipped Assistant places on old and frozen hubs, then applies the fixed slot projection", async () => {
+    applyCompleteSessions([assistantSession], []);
+    const project = t("assistant-conversation-project.menu");
+    const team = t("chat-chatview.team");
+    const render = (actions: React.ComponentProps<typeof Header>["actions"]) => act(() => root.render(
+      <Header session={assistantSession} machineName="Computer" assistant title="Planning" siblings={[]} onInterrupt={() => {}}
+        team={{ open: false, needs: false, onToggle: vi.fn() }} actions={actions} />,
+    ));
+    const supplied = <ChatHeaderContribution source="space-actions"><button>History</button></ChatHeaderContribution>;
+    render(supplied);
+    await flush();
+    expect(toolbarButtonByLabel(team)).toBeTruthy();
+    expect(headerEl().textContent).toContain("History");
+    await openMoreMenu();
+    expect(allMenuLabels().filter((label) => label === project)).toHaveLength(1);
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+
+    const snapshot = makeSnapshot();
+    const fixed = (region: string, ...ids: string[]): UIPlacementBucket => ({
+      scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID("core/conversation." + region),
+      entries: ids.map((id) => ({ id: uIPlacementID("core/conversation." + id), visibility: "hidden", binding: { hosts: ["web"] } })),
+    });
+    const additions = [fixed("header-actions", "team", "space-actions"), fixed("header-overflow", "project", "assistant-profile")];
+    snapshot.recommendation.baseline.push(...additions);
+    act(() => { managed.value = snapshot; });
+    await openMoreMenu();
+    expect(allMenuLabels()).toContain(project);
+    expect(toolbarButtonByLabel(team)).toBeTruthy();
+
+    act(() => { managed.value = { ...snapshot, effective: additions }; });
+    expect(allMenuLabels()).not.toContain(project);
+    expect(allMenuLabels()).not.toContain(t("assistant-assistantchat.details"));
+    expect(allMenuLabels()).toContain(t("chat-chatview.share"));
+    expect(toolbarButtonByLabel(team)).toBeUndefined();
+    expect(headerEl().textContent).not.toContain("History");
+    render(<button>Unregistered</button>);
+    expect(headerEl().textContent).not.toContain("Unregistered");
+  });
+
+  it("rejects unknown panel commands and preserves the callbacks of projected commands", async () => {
+    const select = vi.fn();
+    const items = ["open-window", "unregistered"].map((key) => ({ key, label: key, onSelect: select }));
+    act(() => root.render(<Header session={agentSession} machineName="Computer" title="Task" siblings={[]} onInterrupt={() => {}}
+      panel={{ kind: "task", items, onClose: vi.fn() }} />));
+    await flush();
+    await openMoreMenu();
+    expect(allMenuLabels()).not.toContain("unregistered");
+    const open = menuRows().find((row) => row.textContent === "open-window");
+    expect(open).toBeTruthy();
+    act(() => open!.click());
+    expect(select).toHaveBeenCalledTimes(1);
+  });
+
+  it("copies the bound AGY conversation from the header menu", async () => {
+    const uuid = "aaaaaaaa-0000-4000-8000-000000000001";
+    const writeText = vi.fn();
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const session = { ...agentSession, agent: "agy", session_id: "agy-w6g-p6", pane_id: "w6g:p6", aliases: [`agy-${uuid}`] };
+    applyCompleteSessions([session], [], { features: [AGENT_ARCHIVES_FEATURE] });
+    act(() => root.render(<ChatView mid="mac" sid={session.session_id} inPage />));
+    await flush();
+    await openMoreMenu();
+    allMenuLabels(true);
+    const copy = menuRows().find((row) => row.textContent?.includes(t("chat-chatview.copy_session_id")));
+    await act(async () => copy!.click());
+    expect(writeText).toHaveBeenCalledWith(uuid);
+  });
+
+  it("uses the existing overview button to return from a subagent opened from a card", async () => {
+    applyCompleteSessions([agentSession], []);
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await flush();
+    act(() => openPanel({ kind: "subagent", mid: "mac", sid: "s1@child", from: "card" }));
+    const buttons = host.querySelectorAll<HTMLButtonElement>("[data-session-overview-trigger]");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].classList.contains("bg-hover")).toBe(true);
+    expect(buttons[0].getAttribute("aria-pressed")).toBe("false");
+    act(() => buttons[0].click());
+    await flush();
+    expect(getPanel()).toBeNull();
+    expect(buttons[0].getAttribute("aria-pressed")).toBe("true");
+  });
+
   it("preserves exact online defaults on old Hub (no placements) and pre-Phase-3 frozen baseline", async () => {
     applyCompleteSessions([agentSession], [], { features: [AGENT_ARCHIVES_FEATURE, ASSISTANT_ASIDE_FEATURE] });
 
@@ -279,7 +365,8 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(toolbarButtonByLabel(t("chat-chatview.session_overview"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("chat-chatview.files"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("sidepanel.conversation_tasks"))).toBeTruthy();
-    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeTruthy();
+    // Share defaults to More even without Hub placements — never a standalone top-bar button (#30772).
+    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeUndefined();
 
     await openMoreMenu();
     const oldHubLabels = allMenuLabels(true);
@@ -288,6 +375,22 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(oldHubLabels).toContain(t("chat-chatview.rename"));
     expect(oldHubLabels).toContain(t("chat-chatview.export"));
     expect(oldHubLabels).toContain(t("agentmenus.archive"));
+
+    // Clicking Share… inside ⋯ opens SharingDialog for the Agent session.
+    const fetched: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof globalThis.fetch>(async (url) => {
+        fetched.push(String(url));
+        return new Response(JSON.stringify({ shares: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    const shareRow = menuRows().find((r) => r.textContent?.includes(t("chat-chatview.share")));
+    expect(shareRow).toBeTruthy();
+    act(() => shareRow!.click());
+    await vi.waitFor(() => {
+      expect(fetched.some((u) => u.includes("/api/v1/agent-shares?machine=mac&session_id=s1"))).toBe(true);
+    });
 
     // Close menu and remount with frozen pre-Phase-3 baseline (only tasks in layout.baseline).
     act(() => root.unmount());
@@ -311,12 +414,14 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await flush();
 
-    // Adopted tasks honors its override (hidden), while the 11 unadopted entries keep exact online defaults.
+    // Adopted tasks honors its override (hidden), while the 11 unadopted entries keep defaults (Share in More).
     expect(toolbarButtonByLabel(t("sidepanel.conversation_tasks"))).toBeUndefined();
     expect(toolbarButtonByLabel(t("chat-chatview.locate_in_sidebar"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("chat-chatview.session_overview"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("chat-chatview.files"))).toBeTruthy();
-    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeTruthy();
+    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeUndefined();
+    await openMoreMenu();
+    expect(allMenuLabels(true)).toContain(t("chat-chatview.share"));
   });
 
   it("projects all 12 entries on desktop with limit enforcement, custom order, pin, overflow, and hide", async () => {
@@ -813,5 +918,87 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(resolved.toolbar.map((a) => a.key)).toEqual(["core/conversation.move-direction"]);
     expect(resolved.overflow).toHaveLength(0);
     expect(resolved.hiddenIds.has("core/conversation.background-activity")).toBe(true);
+  });
+
+  it("keeps direction-handoff hidden by default and opens DirectionHandoffDialog when enabled on an active direction (#32597)", async () => {
+    const offered = [{ id: CONVERSATION_DIRECTION_HANDOFF, onSelect: () => {} } as const];
+    const unadoptedRegular = resolveConversationHeaderPlacements(900, offered);
+    expect(unadoptedRegular.toolbar).toHaveLength(0);
+    expect(unadoptedRegular.overflow).toHaveLength(0);
+    expect(unadoptedRegular.hiddenIds.has(CONVERSATION_DIRECTION_HANDOFF)).toBe(true);
+
+    const unadoptedCompact = resolveConversationHeaderPlacements(500, offered);
+    expect(unadoptedCompact.toolbar).toHaveLength(0);
+    expect(unadoptedCompact.overflow).toHaveLength(0);
+    expect(unadoptedCompact.hiddenIds.has(CONVERSATION_DIRECTION_HANDOFF)).toBe(true);
+
+    const directionSession: Session = {
+      ...assistantSession,
+      session_id: "dir-leader-1",
+      title: "Release Rollout",
+    };
+    applyCompleteSessions([directionSession], [], {
+      assistant: { machine_id: "hub", main: "main-1", leaders: ["dir-leader-1"], conversations: [directionSession] },
+    });
+
+    // Default hidden: not shown on toolbar even for an active direction.
+    act(() => {
+      managed.value = makeSnapshot();
+      root.render(
+        <Header
+          session={directionSession}
+          title="Release Rollout"
+          machineName="Hub"
+          siblings={[]}
+          assistant
+          direction
+          onInterrupt={() => {}}
+        />,
+      );
+    });
+    await flush();
+    expect(toolbarButtonByLabel(t("assistant-assistantchat.direction_handoff_ellipsis"))).toBeUndefined();
+
+    // Promoted to pinned via Interface Layout (ahead of the 4-item toolbar limit): appears on active direction toolbar and opens DirectionHandoffDialog.
+    act(() => {
+      managed.value = makeSnapshot([
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: REGION,
+          order: [
+            uIPlacementID(CONVERSATION_DIRECTION_HANDOFF),
+            uIPlacementID(CONVERSATION_LOCATE_IN_SIDEBAR),
+            uIPlacementID(CONVERSATION_NEW_CHAT),
+          ],
+          entries: [{ id: uIPlacementID(CONVERSATION_DIRECTION_HANDOFF), visibility: "pinned" }],
+        },
+      ]);
+    });
+    await flush();
+
+    const btn = toolbarButtonByLabel(t("assistant-assistantchat.direction_handoff_ellipsis"));
+    expect(btn).toBeDefined();
+    act(() => btn!.click());
+    await flush();
+    // Wait for lazy DirectionHandoffDialog chunk.
+    for (let i = 0; i < 6; i++) await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    expect(document.querySelector("[data-direction-handoff-dialog]")).not.toBeNull();
+
+    // Non-direction ordinary assistant chat never offers direction-handoff even when pinned.
+    act(() => {
+      root.render(
+        <Header
+          session={{ ...assistantSession, session_id: "ordinary-1" }}
+          title="Ordinary Chat"
+          machineName="Hub"
+          siblings={[]}
+          assistant
+          direction={false}
+          onInterrupt={() => {}}
+        />,
+      );
+    });
+    await flush();
+    expect(toolbarButtonByLabel(t("assistant-assistantchat.direction_handoff_ellipsis"))).toBeUndefined();
   });
 });

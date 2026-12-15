@@ -1,8 +1,9 @@
-import { harmonyPlacementRows, nativePlacementActions, placementResetPatch, placementVisibilityPatch, projectUIPlacements } from './UIPlacementProjection';
+import { entryIn, harmonyPlacementRows, harmonyPlacementScope, nativePlacementActions, placementBindingOperations,
+  placementResetPatch, placementVisibilityPatch, projectUIPlacements, scopedOverride } from './UIPlacementProjection';
 import type { NativePlacementActions, UIPlacementChoice, UIPlacementFormFactor, UIPlacementOption, UIPlacementRegion, UIPlacementRow } from './UIPlacementProjection';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
-import type { UIPlacementPatch, UIPlacementVisibility } from '../models/UIPlacementsWire';
+import type { UIPlacementEntryChoices, UIPlacementOp, UIPlacementPatch, UIPlacementTarget, UIPlacementVisibility } from '../models/UIPlacementsWire';
 
 export type ConversationHeaderAction = 'core/conversation.new-chat' | 'core/conversation.share' |
   'core/conversation.ask-on-side' | 'core/conversation.export' | 'core/conversation.topics' |
@@ -49,7 +50,8 @@ export interface ConversationHeaderLayout {
   limit: number;
 }
 
-export function conversationHeaderLayout(read: UIPlacementRead | undefined, formFactor: UIPlacementFormFactor): ConversationHeaderLayout {
+export function conversationHeaderLayout(read: UIPlacementRead | undefined,
+  formFactor: UIPlacementFormFactor): ConversationHeaderLayout {
   const actions = headerActions(formFactor);
   const projection = read ? projectUIPlacements(read.layout, read.recommendation, headerRegion(actions), formFactor) : undefined;
   const visibility = new Map<ConversationHeaderAction, UIPlacementVisibility>();
@@ -75,7 +77,7 @@ export function conversationHeaderRows(read: UIPlacementRead | undefined, formFa
   const actions = headerActions(formFactor);
   return harmonyPlacementRows(read, headerRegion(actions), formFactor, status,
     actions.map((entry: ConversationHeaderBinding) => ({
-      id: entry.id, label: entry.label, defaultVisibility: entry.defaultVisibility,
+      id: entry.id, label: entry.label, defaultVisibility: entry.defaultVisibility, fixedOrder: entry.id === NEW_CHAT_PLACEMENT,
     })));
 }
 
@@ -99,16 +101,24 @@ const messageActions: readonly UIPlacementOption[] = [
   { id: 'core/message.quote', label: 'chat_lift_quote', defaultVisibility: 'more' },
   { id: 'core/message.forward', label: 'chat_forward_action', defaultVisibility: 'more' },
   { id: 'core/message.select-text', label: 'chat_lift_select', defaultVisibility: 'more' },
+  { id: 'core/message.ask-on-side', label: 'side_question_action', defaultVisibility: 'hidden', unboundVisibility: 'more', fixedOrder: true },
+  { id: 'core/message.send-to-main', label: 'side_send_to_main', defaultVisibility: 'hidden', unboundVisibility: 'more', fixedOrder: true },
 ];
 
+export const modelID = 'core/composer.model';
 const composerActions: readonly UIPlacementOption[] = [
   { id: 'core/composer.open-attachments', label: 'attach', defaultVisibility: 'pinned' },
-  { id: 'core/composer.model', label: 'model', defaultVisibility: 'pinned' },
+  { id: modelID, label: 'model', defaultVisibility: 'pinned' },
   { id: 'module/voice/dictation', label: 'phone_chat_dictation', defaultVisibility: 'pinned' },
   { id: 'core/composer.expand', label: 'phone_chat_expand_editor', defaultVisibility: 'pinned' },
   { id: 'core/composer.attach-local', label: 'conversation_layout_attach_local', defaultVisibility: 'more' },
   { id: 'core/composer.reference-file', label: 'conversation_layout_reference_file', defaultVisibility: 'more' },
   { id: 'core/composer.reference-session', label: 'conversation_layout_reference_session', defaultVisibility: 'more' },
+  { id: 'core/composer.reference-knowledge', label: 'knowledge', defaultVisibility: 'hidden', unboundVisibility: 'more', fixedOrder: true, menuOnly: true },
+  { id: 'core/composer.reference-todo', label: 'todos', defaultVisibility: 'hidden', unboundVisibility: 'more', fixedOrder: true, menuOnly: true },
+  { id: 'core/composer.reference-inbox', label: 'inbox', defaultVisibility: 'hidden', unboundVisibility: 'more', fixedOrder: true, menuOnly: true },
+  { id: 'core/composer.ask-on-side', label: 'ask_on_side', defaultVisibility: 'hidden', unboundVisibility: 'more', fixedOrder: true, menuOnly: true },
+  { id: 'core/composer.mention', label: 'mention_menu_action', defaultVisibility: 'hidden', unboundVisibility: 'more', fixedOrder: true, menuOnly: true },
 ];
 
 function actionOptions(section: 'messages' | 'composer'): readonly UIPlacementOption[] {
@@ -124,9 +134,74 @@ function placementRegion(section: ConversationPlacementSection, formFactor: UIPl
   };
 }
 
+// These shipped actions run on this device and have no public Hub binding.
+interface DeviceChatTool {
+  id: string;
+  label: string;
+  section: 'messages' | 'composer';
+}
+
+const deviceChatTools: readonly DeviceChatTool[] = [
+  { id: 'read-aloud', label: 'read_aloud', section: 'messages' },
+  { id: 'ocr', label: 'vision_ocr_extract', section: 'composer' },
+  { id: 'doc_scan', label: 'vision_scan_document', section: 'composer' },
+];
+
+export function deviceChatToolRows(formFactor: UIPlacementFormFactor, hidden: readonly string[], ready: boolean): UIPlacementRow[] {
+  return deviceChatTools.map((tool: DeviceChatTool): UIPlacementRow => ({
+    region: placementRegion(tool.section, formFactor), id: tool.id, label: tool.label, menuOnly: true,
+    visibility: hidden.includes(tool.id) ? 'hidden' : 'more', canEdit: ready, canRestore: false,
+  }));
+}
+
 export function conversationActionLayout(read: UIPlacementRead | undefined, formFactor: UIPlacementFormFactor,
-  section: 'messages' | 'composer'): NativePlacementActions {
-  return nativePlacementActions(read, placementRegion(section, formFactor), formFactor, actionOptions(section), section === 'messages');
+  section: 'messages' | 'composer', hiddenDeviceTools: readonly string[] = []): NativePlacementActions {
+  const layout = nativePlacementActions(read, placementRegion(section, formFactor), formFactor, actionOptions(section), section === 'messages');
+  for (const tool of deviceChatTools) {
+    if (tool.section === section) layout.visibility.set(tool.id, hiddenDeviceTools.includes(tool.id) ? 'hidden' : 'more');
+  }
+  return layout;
+}
+
+export type ComposerModelVariant = 'full' | 'compact';
+export type ComposerModelChoice = ComposerModelVariant | 'restore';
+export interface ComposerModelEditor {
+  variant: ComposerModelVariant;
+  choices: ComposerModelChoice[];
+}
+
+export function composerModelVariant(layout: NativePlacementActions): ComposerModelVariant {
+  return entryIn(layout.presentation, modelID)?.variant === 'compact' ? 'compact' : 'full';
+}
+
+export function composerModelEditor(read: UIPlacementRead | undefined, formFactor: UIPlacementFormFactor): ComposerModelEditor | undefined {
+  if (!read?.entryPresentation || !read.recommendation.digest) return undefined;
+  const layout = conversationActionLayout(read, formFactor, 'composer');
+  const offered = layout.presentation?.entry_choices?.find((entry: UIPlacementEntryChoices) => entry.id === modelID)?.variants;
+  if (!Array.isArray(offered)) return undefined;
+  const choices: ComposerModelChoice[] = [];
+  if (offered.includes('full')) choices.push('full');
+  if (offered.includes('compact')) choices.push('compact');
+  if (!choices.length) return undefined;
+  const local = scopedOverride(read, placementRegion('composer', formFactor), formFactor);
+  const variant = entryIn(local, modelID)?.variant;
+  if ((variant === 'full' || variant === 'compact') && choices.includes(variant)) choices.push('restore');
+  return { variant: composerModelVariant(layout), choices };
+}
+
+export function composerModelVariantPatch(read: UIPlacementRead, formFactor: UIPlacementFormFactor,
+  choice: ComposerModelChoice): UIPlacementPatch | undefined {
+  if (!composerModelEditor(read, formFactor)?.choices.includes(choice)) return undefined;
+  const region = placementRegion('composer', formFactor);
+  const target: UIPlacementTarget = { scope: harmonyPlacementScope(formFactor), region_id: region.id, id: modelID };
+  const operations: UIPlacementOp[] = [];
+  if (choice === 'restore') {
+    operations.push({ op: 'clear_override', target, leaf: 'entry_variant' });
+  } else {
+    operations.push(...placementBindingOperations(read, region, formFactor, target));
+    operations.push({ op: 'set_entry_variant', target, variant: choice });
+  }
+  return { owner: read.layout.owner, revision: read.layout.revision, operations };
 }
 
 export function conversationPlacementRows(read: UIPlacementRead | undefined, formFactor: UIPlacementFormFactor,
@@ -143,5 +218,10 @@ export function conversationPlacementPatch(read: UIPlacementRead, formFactor: UI
 
 export function conversationPlacementReset(read: UIPlacementRead, formFactor: UIPlacementFormFactor,
   section: ConversationPlacementSection): UIPlacementPatch | undefined {
-  return placementResetPatch(read, placementRegion(section, formFactor), formFactor);
+  const reset = placementResetPatch(read, placementRegion(section, formFactor), formFactor);
+  if (section !== 'composer') return reset;
+  const style = composerModelVariantPatch(read, formFactor, 'restore');
+  if (!reset) return style;
+  if (style) reset.operations.push(...style.operations);
+  return reset;
 }

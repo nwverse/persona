@@ -4,18 +4,18 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"maps"
-	"slices"
-	"strings"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/delivered"
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"maps"
+	"slices"
+	"strings"
+	"time"
 )
 
 // ---- the supervision message ----
@@ -144,7 +144,6 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		return
 	}
 	b.mu.Unlock()
-
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	here := s.settings(ctx)
@@ -262,7 +261,6 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	if gating || len(held) > 0 {
 		defer s.schedulePendingSupervision() // an early return must not strand another batch or held outage signal
 	}
-
 	list = s.screenMechanicalSignals(ctx, list, now, prev)
 	if len(list) == 0 {
 		return
@@ -728,7 +726,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 				key, _ := digestFingerprint(e, all[i])
 				ackKeys[[2]string{g.id(), g.Key}] = key
 				allEntries = append(allEntries, e)
-			} else if g.Kind == sigPRMerged || g.Kind == sigParentCloseout {
+			} else if g.Kind == sigPRMerged || g.Kind == sigParentCloseout || g.Kind == sigCoveredByDone {
 				// A closeout receipt must match an entry rendered into the replacement text.
 				replace = false
 				break
@@ -839,8 +837,8 @@ func digestRelayMsg(kept []superviseSignal, now time.Time) relayMsg {
 // directRelayBlocked reports whether msg can't go into conversation to directly now and has to queue instead: c is
 // the node's session for to (listed: it has one).
 func (s *Service) directRelayBlocked(ctx context.Context, machine string, c proto.Session, listed bool, to string, msg relayMsg) bool {
-	return !listed || c.Starting || s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) ||
-		s.directionClearInProgress(ctx, machine, to) ||
+	return !listed || c.Starting || supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) ||
+		s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) || s.directionClearInProgress(ctx, machine, to) ||
 		!msg.Interject && (c.Status == proto.StatusWorking || s.relayWaits(to, msg))
 }
 
@@ -1057,6 +1055,8 @@ func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSi
 		return s.prMergedDigestEntry(ctx, g, web)
 	case sigParentCloseout:
 		return s.parentCloseoutDigestEntry(ctx, g, web)
+	case sigCoveredByDone:
+		return s.coveredByDoneDigestEntry(ctx, g, web)
 	case sigTopicFollowup:
 		return s.topicFollowupDigestEntry(ctx, g, web)
 	case sigCardlessWait:
@@ -1100,7 +1100,11 @@ func (s *Service) admissionWaitDigestEntry(ctx context.Context, g superviseSigna
 	if !ok || t.Supervision == nil || t.DoneAt != nil || t.Cancelled() {
 		return prompts.SuperviseEntry{}, false, false
 	}
-	if holds, err := s.admissionWaitSignalHolds(ctx, t, g); err != nil || !holds {
+	holds, err := s.admissionWaitSignalHolds(ctx, t, g)
+	if strings.HasPrefix(g.Key, "prerequisite-wait:") {
+		holds, err = s.prerequisiteQueueSignalHolds(ctx, t, g), nil
+	}
+	if err != nil || !holds {
 		return prompts.SuperviseEntry{}, false, err != nil
 	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, DoneWhen: t.Supervision.DoneWhen,
@@ -1200,6 +1204,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return e, ok
 	case sigParentCloseout:
 		e, ok, _ := s.parentCloseoutDigestEntry(ctx, g, web)
+		return e, ok
+	case sigCoveredByDone:
+		e, ok, _ := s.coveredByDoneDigestEntry(ctx, g, web)
 		return e, ok
 	case sigOwnerWords: // without a task: a standing instruction for the leader's own direction (#29466)
 		if g.Todo == "" {
@@ -1581,6 +1588,12 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	if driftCheck != "" && !triedQueued && !s.driftCheckStillValid(ctx, "", t, prompts.SuperviseEntry{}, g) {
 		driftCheck = ""
 	}
+	if g.Kind == sigEscalated || g.Kind == sigLeaderStuck || g.Unreachable || g.Kind == sigStuckEscalated {
+		seat, _ := s.activeSupervisor(ctx, v.Supervisor)
+		if s.privateSupervisor(ctx, cmp.Or(g.SpaceSlug, seat.Space)) {
+			return prompts.SuperviseEntry{ID: t.ID, Kind: g.Kind, Title: s.privateSpaceName(ctx), Detail: g.Kind, SupervisorGone: g.Unreachable}, true
+		}
+	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen,
 		Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet, DriftCheck: driftCheck}
 	if g.Kind == sigOutageRecovery {
@@ -1631,7 +1644,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	if g.Kind == sigEscalated {
 		e.Recommend = g.Ask // the leader's recommendation (escalate)
 		e.Asks = g.Cards
-		e.Background = !s.isLeader(ctx, v.Supervisor) && !s.sideSupervisor(ctx, s.settings(ctx), v.Supervisor) // only the background supervisor escalates a task neither a leader nor a side conversation supervises
+		e.Background = !s.supervisionRoleOf(ctx, v.Supervisor).IsLeader() && !s.sideSupervisor(ctx, v.Supervisor) // only the background supervisor escalates a task neither a leader nor a side conversation supervises
 	}
 	if g.Kind == sigDecide {
 		e.Recommend = g.Ask // the task leader's recommendation
@@ -1643,6 +1656,18 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	}
 	if g.Kind == sigReport { // what it said is the report itself, not a reason in brackets
 		e.Detail, e.Report, e.Said, e.Evidence, e.Step, e.Steps = "", g.Report, g.Detail, g.Evidence, g.Step, g.Steps
+	}
+	if g.Kind == sigReview || g.Kind == sigReport && g.Report == upReportDone {
+		binding, extra, primary := deliveryverify.ReportBinding(g.At, g.Key), "", g.DeliveryAssociationPR
+		if g.Kind == sigReview {
+			binding = deliveryverify.ReviewBinding(reviewKey(v))
+		} else {
+			extra = strings.Join(append([]string{g.Detail}, g.Evidence...), "\n")
+		}
+		dctx, cancel := context.WithTimeout(ctx, deliveryverify.DigestBudget())
+		report := ensureDeliveryEvidence(dctx, s, t, binding, extra, primary)
+		cancel()
+		e.DeliveryEvidence = deliveryverify.RenderSummary(report, string(s.botLang(ctx)))
 	}
 	if g.Kind == sigUnjudged || g.Kind == sigOutageRecovery {
 		work, err := time.Parse(time.RFC3339Nano, g.Key)
@@ -1857,8 +1882,7 @@ func (s *Service) shouldHoldSupervisionPushes(ctx context.Context, to string, ms
 	if msg.Tool != superviseTool {
 		return false
 	}
-	cfg := s.settings(ctx)
-	if !s.sideSupervisor(ctx, cfg, to) {
+	if !s.sideSupervisor(ctx, to) {
 		return true
 	}
 	signals, ok := decodeDigestSignals(msg.Signals)

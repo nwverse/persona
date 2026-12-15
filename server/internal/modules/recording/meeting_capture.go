@@ -45,7 +45,7 @@ func (s *Recordings) putKBRecording(e *kb.Engine, id string, u recordingwire.Rec
 		s.kbWake()
 	}
 	if put.Status == recordingwire.RecordingStored && put.Transcription == recordingwire.TranscriptionHub {
-		s.hubUploaded(e, rid, put.Segments, u.Complete) // the timeline, the recorder's text (as stored), the fallback
+		s.hubUploaded(transcriptionOf(e), rid, put.Segments, u.Complete) // the timeline, the recorder's text (as stored), the fallback
 	}
 	return put, nil
 }
@@ -74,7 +74,7 @@ func (c capturePort) OpenFeed(ctx context.Context, id string, cb recordingwire.C
 		return nil, err
 	}
 	aw, err := writersOf(e).AudioOpen(id)
-	if code := c.s.audioRefusal(ctx, e, err); code != "" {
+	if code := c.s.audioRefusal(c.s.meetingWritable(ctx, e), err); code != "" {
 		if aw != nil {
 			_ = aw.Close()
 		}
@@ -85,7 +85,7 @@ func (c capturePort) OpenFeed(ctx context.Context, id string, cb recordingwire.C
 		_ = aw.Close()
 		return nil, &recordingwire.CaptureFeedError{Code: codeRecordingStopped, Err: recordingwire.ErrRecordingStopped}
 	}
-	run := c.s.hubRunFor(e, rid)
+	run := c.s.hubRunFor(transcriptionOf(e), rid)
 	if run == nil {
 		_ = aw.Close()
 		return nil, &recordingwire.CaptureFeedError{Code: codeTranscriptionFinal, Err: recordingwire.ErrTranscriptionFinal}
@@ -114,7 +114,7 @@ func (c capturePort) Stop(ctx context.Context, id string) (recordingwire.Capture
 	if err != nil {
 		return "", err
 	}
-	return c.s.stopMeeting(ctx, e, id)
+	return c.s.stopMeeting(ctx, transcriptionOf(e), id)
 }
 
 func (c capturePort) SetAttendance(ctx context.Context, id, attendance string) error {
@@ -197,7 +197,8 @@ func (c capturePort) AskFromCaptions(ctx context.Context, id, askID string, at f
 	if err != nil {
 		return recordingwire.LiveAsk{}, err
 	}
-	a, done, err := c.s.askStart(ctx, e, id, askRequest{ID: askID, At: &at, Captions: true}, string(c.s.lang(ctx)))
+	w := writersOf(e)
+	a, done, err := c.s.askStart(ctx, w, id, askRequest{ID: askID, At: &at, Captions: true}, string(c.s.lang(ctx)))
 	if err != nil {
 		return a, err
 	}
@@ -207,7 +208,7 @@ func (c capturePort) AskFromCaptions(ctx context.Context, id, askID string, at f
 		case <-ctx.Done():
 		}
 	}
-	if now, ok := c.s.askNow(e, id, a.ID); ok {
+	if now, ok := c.s.askNow(w, id, a.ID); ok {
 		a = now
 	}
 	return a, nil
@@ -309,6 +310,41 @@ func (c capturePort) RegisterDocReader(kind recordingwire.CaptureKind, fn record
 	c.s.docReadersMu.Unlock()
 }
 
+func (c capturePort) RegisterWaitStopper(kind recordingwire.CaptureKind, fn recordingwire.CaptureWaitStopper) {
+	if c.s == nil || kind == "" {
+		return
+	}
+	c.s.waitStoppersMu.Lock()
+	if c.s.waitStoppers == nil {
+		c.s.waitStoppers = map[recordingwire.CaptureKind]recordingwire.CaptureWaitStopper{}
+	}
+	if fn == nil {
+		delete(c.s.waitStoppers, kind)
+	} else {
+		c.s.waitStoppers[kind] = fn
+	}
+	c.s.waitStoppersMu.Unlock()
+}
+
+// stopWaiting asks the registered capture kinds to end recording id, one they hold before it is written: whether one
+// did.
+func (s *Recordings) stopWaiting(ctx context.Context, id string) bool {
+	s.waitStoppersMu.RLock()
+	stoppers := make([]recordingwire.CaptureWaitStopper, 0, len(s.waitStoppers))
+	for _, fn := range s.waitStoppers {
+		if fn != nil {
+			stoppers = append(stoppers, fn)
+		}
+	}
+	s.waitStoppersMu.RUnlock()
+	for _, fn := range stoppers {
+		if fn(ctx, id) {
+			return true
+		}
+	}
+	return false
+}
+
 // readCaptureDoc invokes registered read-only document readers (preferring rec's capture kind first) to read rawURL.
 func (s *Recordings) readCaptureDoc(ctx context.Context, rec recordingwire.Recording, rawURL string, allowOwnerFallback bool) (recordingwire.CaptureDoc, bool, error) {
 	preferred := captureKindForRecording(rec)
@@ -367,11 +403,12 @@ func (c capturePort) UpsertArtifact(ctx context.Context, id string, in recording
 		return recordingwire.Artifact{}, false, kbwire.ErrReadOnly
 	}
 	if in.UsedOwnerToken {
-		if docSensitiveInKB(e, in.URL) {
+		docs := meetingDocsOf(e)
+		if docs.sensitive(in.URL) {
 			in.Content = ""
 			in.UnreadableReason = sensitiveMeetingDocReason
 		} else if in.Content != "" {
-			in.Content = kb.WithoutPrivateProfile(in.Content)
+			in.Content = docs.withoutPrivateProfile(in.Content)
 		}
 	}
 	art, material, err := writersOf(e).ArtifactUpsert(id, in)
@@ -950,7 +987,7 @@ func (f *captureFeed) End(at float64) error {
 	if ackDone != nil {
 		<-ackDone
 	}
-	f.s.audioEnd(f.e, f.run, f.peer, f.aw, f.rid, at)
+	f.s.audioEnd(writersOf(f.e), f.run, f.peer, f.aw, f.rid, at)
 	f.detach(true)
 	<-f.peer.done
 	if code := f.peer.errorCode(); code != "" {

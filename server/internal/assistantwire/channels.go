@@ -220,6 +220,17 @@ type ChannelReceive struct {
 	Action string `json:"action,omitempty"`
 }
 
+type ChannelChatID string
+
+// ChannelAnchor identifies a delivered plugin-channel request in a conversation.
+type ChannelAnchor struct {
+	Contribution string         `json:"contribution"`
+	ReplyTo      string         `json:"reply_to"`
+	ChatID       ChannelChatID  `json:"chat_id,omitempty"`
+	TopicID      ChannelTopicID `json:"topic_id,omitempty"`
+	Sequence     int64          `json:"sequence"`
+}
+
 type ChannelStartID string
 
 type ChannelStartRequest struct {
@@ -253,6 +264,7 @@ type ChannelStartPayload struct {
 	Origin                  string                   `json:"origin,omitempty"`
 	OriginKnown             bool                     `json:"origin_known,omitempty"`
 	IsMain                  bool                     `json:"is_main,omitempty"`
+	IsLeader                bool                     `json:"is_leader,omitempty"`
 	MainCompactWindow       int                      `json:"main_compact_window,omitempty"`
 	FollowsSetting          bool                     `json:"follows_setting,omitempty"`
 	Public                  bool                     `json:"public,omitempty"`

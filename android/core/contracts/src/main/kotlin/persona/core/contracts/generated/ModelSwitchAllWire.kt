@@ -13,6 +13,42 @@ import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 
 /**
+ * ModelSwitchModelID: an ID. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ModelSwitchModelID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * ModelSwitchTargetID: an ID. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ModelSwitchTargetID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * ModelRoutineID: an ID. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ModelRoutineID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * ModelSwitchProfileID: an ID. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ModelSwitchProfileID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
  * Where a source runs: a launcher on one of your computers, a managed channel, or a direct API or extension
  * connection. A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
  */
@@ -98,7 +134,7 @@ object ModelSwitchSourceHealthSerializer : KSerializer<ModelSwitchSourceHealth> 
 
 @Serializable
 data class ModelSwitchSourceModel(
-    val id: String,
+    val id: ModelSwitchModelID,
     val name: String? = null,
     /**
      * The thinking levels the model takes, weakest first. Empty when the model takes none or they are not known.
@@ -145,6 +181,28 @@ data class ModelSwitchSources(
      * Every source the switch can name, grouped and in display order.
      */
     val sources: List<ModelSwitchSource>,
+    /**
+     * True when POST /api/v1/model-config/switch-all accepts 2–3 sources to form a cross-family,
+     * remaining-quota-paced balanced pool.
+     */
+    val balanced: Boolean? = null,
+)
+
+/**
+ * One source chosen for a balanced Switch all models request.
+ */
+@Serializable
+data class ModelSwitchSourceTarget(
+    val provider: String,
+    /**
+     * Empty keeps the provider's own default model.
+     */
+    val model: String? = null,
+    /**
+     * Empty keeps each target's own thinking level where the new model takes it, else gives it its rung of the level
+     * ladder.
+     */
+    val effort: String? = null,
 )
 
 /**
@@ -200,6 +258,11 @@ data class ModelSwitchAllRequest(
      */
     val effort: String? = null,
     /**
+     * 2–3 distinct sources (at least two launcher or managed sources) to form a cross-family, remaining-quota-paced
+     * balanced pool on Agent presets. Omit for a single-source switch; when set, provider names the first source.
+     */
+    val sources: List<ModelSwitchSourceTarget>? = null,
+    /**
      * Also switch the explicit per-use overrides under the three defaults. Uses that inherit follow without a write.
      */
     @SerialName("include_overrides") val includeOverrides: Boolean? = null,
@@ -207,6 +270,14 @@ data class ModelSwitchAllRequest(
      * Also switch the active model profile's Agent presets.
      */
     @SerialName("include_tiers") val includeTiers: Boolean? = null,
+    /**
+     * Switch only Agent presets. Leave defaults, overrides and conversation picks unchanged.
+     */
+    @SerialName("tiers_only") val tiersOnly: Boolean? = null,
+    /**
+     * Limit balanced pools to these preset names. An empty list selects all presets.
+     */
+    @SerialName("balanced_tiers") val balancedTiers: List<String>? = null,
     @SerialName("tiers_mode") val tiersMode: ModelSwitchTiersMode? = null,
     /**
      * Make every current conversation with a model of its own follow the defaults from its next turn. Off by default;
@@ -287,10 +358,18 @@ data class ModelSwitchChange(
     /**
      * The purpose id, or the preset's name.
      */
-    val id: String,
+    val id: ModelSwitchTargetID,
     val name: String,
     val before: ModelSwitchBinding,
     val after: ModelSwitchBinding,
+    /**
+     * The candidates of a balanced preset pool, in order, when this change writes one.
+     */
+    @SerialName("after_candidates") val afterCandidates: List<ModelSwitchBinding>? = null,
+    /**
+     * True when this change writes a cross-family, remaining-quota-paced balanced pool.
+     */
+    val balanced: Boolean? = null,
 )
 
 /**
@@ -311,12 +390,13 @@ sealed interface ModelSwitchSkipCode {
     data object BalancedKept : ModelSwitchSkipCode { override val raw: String = "balanced_kept" }
     data object KeepsItsAgent : ModelSwitchSkipCode { override val raw: String = "keeps_its_agent" }
     data object PinnedDirection : ModelSwitchSkipCode { override val raw: String = "pinned_direction" }
+    data object PinnedConversation : ModelSwitchSkipCode { override val raw: String = "pinned_conversation" }
 
     /** A value this app does not know, kept as it came. */
     data class Unknown(override val raw: String) : ModelSwitchSkipCode
 
     companion object {
-        val ALL: List<ModelSwitchSkipCode> = listOf(ModelSwitchSkipCode.AlreadyMatches, ModelSwitchSkipCode.Incompatible, ModelSwitchSkipCode.ReadOnly, ModelSwitchSkipCode.TriageInUse, ModelSwitchSkipCode.LauncherRequired, ModelSwitchSkipCode.InvalidModel, ModelSwitchSkipCode.NoActiveProfile, ModelSwitchSkipCode.BalancedKept, ModelSwitchSkipCode.KeepsItsAgent, ModelSwitchSkipCode.PinnedDirection)
+        val ALL: List<ModelSwitchSkipCode> = listOf(ModelSwitchSkipCode.AlreadyMatches, ModelSwitchSkipCode.Incompatible, ModelSwitchSkipCode.ReadOnly, ModelSwitchSkipCode.TriageInUse, ModelSwitchSkipCode.LauncherRequired, ModelSwitchSkipCode.InvalidModel, ModelSwitchSkipCode.NoActiveProfile, ModelSwitchSkipCode.BalancedKept, ModelSwitchSkipCode.KeepsItsAgent, ModelSwitchSkipCode.PinnedDirection, ModelSwitchSkipCode.PinnedConversation)
 
         fun of(raw: String): ModelSwitchSkipCode = when (raw) {
             "already_matches" -> ModelSwitchSkipCode.AlreadyMatches
@@ -329,6 +409,7 @@ sealed interface ModelSwitchSkipCode {
             "balanced_kept" -> ModelSwitchSkipCode.BalancedKept
             "keeps_its_agent" -> ModelSwitchSkipCode.KeepsItsAgent
             "pinned_direction" -> ModelSwitchSkipCode.PinnedDirection
+            "pinned_conversation" -> ModelSwitchSkipCode.PinnedConversation
             else -> ModelSwitchSkipCode.Unknown(raw)
         }
     }
@@ -351,7 +432,7 @@ object ModelSwitchSkipCodeSerializer : KSerializer<ModelSwitchSkipCode> {
 @Serializable
 data class ModelSwitchSkipped(
     val kind: ModelSwitchTargetKind,
-    val id: String,
+    val id: ModelSwitchTargetID,
     val name: String,
     val code: ModelSwitchSkipCode,
     /**
@@ -401,6 +482,53 @@ object ModelConversationRoleSerializer : KSerializer<ModelConversationRole> {
     }
 }
 
+/**
+ * How a conversation came to run on a model of its own instead of the defaults. A value this app does not know
+ * decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ModelPickSourceSerializer::class)
+sealed interface ModelPickSource {
+    val raw: String
+
+    data object App : ModelPickSource { override val raw: String = "app" }
+    data object Start : ModelPickSource { override val raw: String = "start" }
+    data object Tier : ModelPickSource { override val raw: String = "tier" }
+    data object Switch : ModelPickSource { override val raw: String = "switch" }
+    data object Chat : ModelPickSource { override val raw: String = "chat" }
+    data object LastGood : ModelPickSource { override val raw: String = "last_good" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ModelPickSource
+
+    companion object {
+        val ALL: List<ModelPickSource> = listOf(ModelPickSource.App, ModelPickSource.Start, ModelPickSource.Tier, ModelPickSource.Switch, ModelPickSource.Chat, ModelPickSource.LastGood)
+
+        fun of(raw: String): ModelPickSource = when (raw) {
+            "app" -> ModelPickSource.App
+            "start" -> ModelPickSource.Start
+            "tier" -> ModelPickSource.Tier
+            "switch" -> ModelPickSource.Switch
+            "chat" -> ModelPickSource.Chat
+            "last_good" -> ModelPickSource.LastGood
+            else -> ModelPickSource.Unknown(raw)
+        }
+    }
+}
+
+object ModelPickSourceSerializer : KSerializer<ModelPickSource> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ModelPickSource", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ModelPickSource {
+        val raw = decoder.decodeString()
+        val value = ModelPickSource.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ModelPickSource) {
+        encoder.encodeString(value.raw)
+    }
+}
+
 @Serializable
 data class ModelConversationPick(
     @SerialName("session_id") val sessionId: SessionID,
@@ -408,6 +536,10 @@ data class ModelConversationPick(
     val title: String,
     val current: ModelSwitchBinding,
     val role: ModelConversationRole,
+    /**
+     * How the conversation's own model was set. Omitted for picks saved before sources were recorded.
+     */
+    val source: ModelPickSource? = null,
     /**
      * When the conversation's own model was set, when it is known.
      */
@@ -421,11 +553,16 @@ data class ModelConversationPick(
      * is turned on.
      */
     @SerialName("other_engine") val otherEngine: Boolean? = null,
+    /**
+     * Its own model is pinned: following the defaults skips it (pinned_conversation, or pinned_direction for a
+     * direction lead).
+     */
+    val pinned: Boolean? = null,
 )
 
 @Serializable
 data class ModelRoutinePick(
-    @SerialName("task_id") val taskId: String,
+    @SerialName("task_id") val taskId: ModelRoutineID,
     val title: String,
     val current: ModelSwitchBinding,
 )
@@ -448,8 +585,20 @@ data class ModelSwitchAllResult(
      */
     val revision: String,
     val target: ModelSwitchBinding,
-    @SerialName("active_profile_id") val activeProfileId: String? = null,
+    /**
+     * The resolved sources of a balanced switch, in order. Absent for a single-source switch.
+     */
+    val sources: List<ModelSwitchBinding>? = null,
+    @SerialName("active_profile_id") val activeProfileId: ModelSwitchProfileID? = null,
     @SerialName("active_profile_name") val activeProfileName: String? = null,
+    /**
+     * True when no model profile is active and a balanced switch creates and activates one.
+     */
+    @SerialName("will_create_profile") val willCreateProfile: Boolean? = null,
+    /**
+     * True when applying a balanced switch created and activated the profile named by active_profile_id.
+     */
+    @SerialName("created_profile") val createdProfile: Boolean? = null,
     val changes: List<ModelSwitchChange>,
     val skipped: List<ModelSwitchSkipped>,
     /**
@@ -481,6 +630,29 @@ data class ModelDirectionPin(
 @Serializable
 data class ModelDirectionPins(
     val pins: List<ModelDirectionPin>,
+    /**
+     * Every direction lead, pinned or not, so a client can offer to pin one. Absent from an older server.
+     */
+    val leads: List<ModelDirectionLead>? = null,
+)
+
+/**
+ * A direction lead the pins can name.
+ */
+@Serializable
+data class ModelDirectionLead(
+    /**
+     * The direction lead's conversation.
+     */
+    @SerialName("direction_id") val directionId: SessionID,
+    /**
+     * The conversation's title, else its short id.
+     */
+    val title: String,
+    /**
+     * It has a pin (listed in pins).
+     */
+    val pinned: Boolean? = null,
 )
 
 /**

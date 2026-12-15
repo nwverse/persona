@@ -412,8 +412,20 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	f.response = nil // older server rejects the queue method
 	f.reject = "turn/steer"
 	f.mu.Unlock()
-	err := n.send(context.Background(), id, "合成插话", nil, sendOpts{})
-	if err == nil || f.count("thread/queue/add") != 3 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
+	if err := n.send(t.Context(), id, "blocked", nil, sendOpts{Steer: true}); err == nil || f.count("turn/steer") != 0 {
+		t.Fatalf("rejected queue crossed a blocked card: %v", err)
+	}
+	c.mu.Lock()
+	thread := c.threads[remoteRaw]
+	thread.status = proto.StatusWorking
+	c.threads[remoteRaw] = thread
+	c.mu.Unlock()
+	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "wait", "steer": false})
+	if err == nil || f.count("thread/queue/add") != 4 || f.count("turn/steer") != 0 {
+		t.Fatalf("explicit Queue fell through to steer: %v", err)
+	}
+	err = n.send(context.Background(), id, "合成插话", nil, sendOpts{})
+	if err == nil || f.count("thread/queue/add") != 5 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
 		t.Fatalf("steer fallback: %v", err)
 	}
 	if err := n.interruptCodex(context.Background(), id); err != nil {
@@ -645,13 +657,14 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 			marked: true, wantParent: true, decision: "decline"},
 		{name: "rollout-parent", method: command, parent: "parent-managed", answeredBy: proto.AnsweredByAssistant,
 			rollout: true, marked: true, allow: true, wantParent: true, decision: "accept"},
-		{name: "unmarked", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant,
-			allow: true, wantParent: true},
+		{name: "unmarked", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant, allow: true, wantParent: true},
 		{name: "standalone", method: command, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true},
+		{name: "standalone-deny", method: edit, answeredBy: proto.AnsweredByAssistant, marked: true},
+		{name: "owner-file-allow", method: edit, allow: true, decision: "accept"},
+		{name: "owner-file-deny", method: edit, decision: "decline"},
 		{name: "parent-unknown", method: command, parent: "parent-managed", answeredBy: proto.AnsweredByAssistant,
 			marked: true, allow: true},
-		{name: "self-parent", method: command, parent: remoteRaw, answeredBy: proto.AnsweredByAssistant,
-			marked: true, allow: true},
+		{name: "self-parent", method: command, parent: remoteRaw, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true},
 		{name: "terminal-actor", method: command, parent: remoteOther, answeredBy: proto.AnsweredByTerminal,
 			marked: true, allow: true, wantParent: true},
 		{name: "no-standing-grant", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant,
@@ -706,9 +719,8 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 				}{proto.Resolution{Allow: &tc.allow, AnsweredBy: tc.answeredBy, Always: tc.always}, tc.marked}
 			}
 			hub.mu.Unlock()
-			f.push(map[string]any{"id": 71, "method": tc.method, "params": map[string]any{
-				"threadId": remoteRaw, "itemId": "change-1", "command": "printf synthetic",
-			}})
+			params := map[string]any{"threadId": remoteRaw, "itemId": "change-1", "command": "printf synthetic"}
+			f.push(map[string]any{"id": 71, "method": tc.method, "params": params})
 			wantParent := ""
 			if tc.wantParent {
 				wantParent = parentID
@@ -731,11 +743,11 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 			})
 			if tc.decision == "" {
 				if finished || f.replyCount() != 0 {
-					t.Fatal("observer answered without a live supervisor decision for a verified child")
+					t.Fatal("observer answered without a valid owner or supervisor decision")
 				}
 				return
 			}
-			waitFor(t, "app-server receives the supervisor's decision", func() bool { return f.replyCount() == 1 })
+			waitFor(t, "app-server receives the decision", func() bool { return f.replyCount() == 1 })
 			f.mu.Lock()
 			result := f.replies[0]
 			f.mu.Unlock()

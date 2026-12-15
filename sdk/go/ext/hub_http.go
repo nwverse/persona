@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -144,6 +145,17 @@ func escapePathID(kind, id string) (string, error) {
 	return url.PathEscape(id), nil
 }
 
+// HubHeaders declares this SDK's HTTP and WebSocket protocol. A local extension
+// may receive an ordinary Hub credential instead of a scoped extension token.
+func HubHeaders(token string) http.Header {
+	return http.Header{
+		"Authorization":              {"Bearer " + token},
+		"X-Persona-Client":           {"go-sdk/1"},
+		"X-Persona-Client-Protocol":  {"2"},
+		"X-Persona-Min-Hub-Protocol": {"1"},
+	}
+}
+
 func (c *HubHTTPClient) doJSON(ctx context.Context, method, path string, query url.Values, reqBody, out any) error {
 	if c == nil {
 		return errors.New("ext: nil hub HTTP client")
@@ -170,7 +182,7 @@ func (c *HubHTTPClient) doJSON(ctx context.Context, method, path string, query u
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header = HubHeaders(c.token)
 	req.Header.Set("Accept", "application/json")
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -405,14 +417,16 @@ const (
 
 // NotifyRequest is the body of POST /api/v1/notify (scope: notify).
 type NotifyRequest struct {
-	Title     string `json:"title,omitempty"`
-	Body      string `json:"body,omitempty"`
-	MachineID string `json:"machine_id,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
-	Level     string `json:"level,omitempty"`
-	ID        string `json:"id,omitempty"`
-	Silent    bool   `json:"silent,omitempty"`
-	PushLevel string `json:"push_level,omitempty"`
+	OccurrenceKey wire.NotifyOccurrenceKey `json:"occurrence_key,omitempty"`
+	Destination   *wire.NotifyDestination  `json:"destination,omitempty"`
+	Title         string                   `json:"title,omitempty"`
+	Body          string                   `json:"body,omitempty"`
+	MachineID     string                   `json:"machine_id,omitempty"`
+	SessionID     string                   `json:"session_id,omitempty"`
+	Level         string                   `json:"level,omitempty"`
+	ID            string                   `json:"id,omitempty"`
+	Silent        bool                     `json:"silent,omitempty"`
+	PushLevel     string                   `json:"push_level,omitempty"`
 	// Category is one of the manifest's notification_categories ids for this alert (#13402). Check
 	// Init.On("notification_categories", category) first and skip a category the owner switched off; a hub without
 	// the extension_notify_categories feature ignores the field and delivers the alert uncategorized.
@@ -423,11 +437,7 @@ type NotifyRequest struct {
 }
 
 // NotifyResult is the response of POST /api/v1/notify.
-type NotifyResult struct {
-	Sent   bool   `json:"sent"`
-	Held   bool   `json:"held,omitempty"`
-	Reason string `json:"reason,omitempty"`
-}
+type NotifyResult = wire.NotifyResult
 
 // SendNotify sends an alert notification to the owner's devices via POST /api/v1/notify (scope: notify).
 func (c *HubHTTPClient) SendNotify(ctx context.Context, req NotifyRequest) (NotifyResult, error) {
@@ -436,6 +446,26 @@ func (c *HubHTTPClient) SendNotify(ctx context.Context, req NotifyRequest) (Noti
 		return NotifyResult{}, err
 	}
 	return res, nil
+}
+
+func (h *Hub) RuntimeInfo(ctx context.Context) (wire.HubInfo, error) {
+	return callHub[wire.HubInfo](ctx, h, "hub.context", struct{}{})
+}
+
+func (c *HubHTTPClient) SendOccurrence(ctx context.Context, hub *Hub, req NotifyRequest) error {
+	info, err := hub.RuntimeInfo(ctx)
+	if err != nil {
+		return err
+	}
+	switch {
+	case slices.Contains(info.Capabilities, "notify_occurrences"):
+		_, err := c.SendNotify(ctx, req)
+		return err
+	case slices.Contains(info.Capabilities, "notify_compat"):
+		return hub.Call(ctx, "notify.compat", req, nil)
+	default:
+		return errors.New("notification occurrences unavailable")
+	}
 }
 
 // --- To-dos (scopes: todos.read, todos.write) ---

@@ -18,6 +18,10 @@ import (
 // Validate checks everything a manifest can be checked for on its own (docs/plans/plan-extensions.md "Key decisions"). What depends on
 // the hub (the platform's command, engines, ids other plugins use) is the registry's.
 func (m *Manifest) Validate() error {
+	return m.validate(admitPackage)
+}
+
+func (m *Manifest) validate(installed bool) error {
 	var errs []error
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 	if m.ManifestVersion != ManifestVersion {
@@ -47,6 +51,14 @@ func (m *Manifest) Validate() error {
 	}
 	if err := m.Clients.check(wire.Platforms); err != nil {
 		bad("clients: %v", err)
+	}
+	for index, declaration := range m.ConversationScopes {
+		if _, err := m.conversationScope(declaration); err != nil {
+			bad("conversation_scopes[%d]: %v", index, err)
+		}
+		if slices.ContainsFunc(m.ConversationScopes[:index], func(earlier wire.ConversationScope) bool { return earlier.ID == declaration.ID }) {
+			bad("conversation_scopes: %q twice", declaration.ID)
+		}
 	}
 	if m.Engines.Persona != "" {
 		if _, err := ParseRange(m.Engines.Persona); err != nil {
@@ -235,6 +247,9 @@ func (m *Manifest) Validate() error {
 				bad("contributes.ui: %v", err)
 			}
 			for i, u := range uis {
+				if !installed && !u.WebBundle.withinBudget() {
+					errs = append(errs, webPackageError("page_limit", u.WebBundleDir()))
+				}
 				if u.Placement == "launcher_section" && !m.Permissions.LauncherKeys {
 					bad("contributes.ui: %s sits on launchers' pages and reaches their gateways: permissions.launcher_keys", u.ID)
 				}
@@ -295,6 +310,9 @@ func (m *Manifest) Validate() error {
 	var entryLists []Field
 	if schema, err := ParseSchema(m.Configuration); err == nil {
 		entryLists = schema.EntryListFields()
+		if err := m.checkSpeechProvider(schema); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if len(m.Secrets)+len(entryLists) > SecretsMost {
 		bad("secrets: more than %d fixed and entry-list declarations", SecretsMost)
@@ -483,6 +501,11 @@ func checkCommandPath(p string) error {
 // the old way, configuration properties that look like secrets.
 func (m *Manifest) Lint() []string {
 	var out []string
+	for _, item := range m.WebBundleItems() {
+		if !item.WebBundle.withinBudget() {
+			out = append(out, webPackageError("page_limit", item.WebBundleDir()).Error())
+		}
+	}
 	for _, name := range sortedKeys(m.Contributes) {
 		if _, ok := ItemOf(name); !ok {
 			out = append(out, i18n.T(i18n.En, "extension-status.unknown_point", i18n.Args{"name": name}))

@@ -8,11 +8,30 @@ import {
   harmonySpaceForPageKey,
   isCanonicalPageHidden,
   mergeNavigationRecord,
+  moveSidebarPage,
+  sidebarLayoutRows,
   readSidebarPages
 } from '../entry/src/main/ets/core/SidebarNavigation.ts';
 
 const fixture = JSON.parse(readFileSync(new URL('../../spec/fixtures/navigation/sidebar-page-aliases.json', import.meta.url), 'utf8'));
 const spaces = ['overview', 'knowledge', 'schedules', 'settings'];
+
+test('the sidebar editor recovers only omitted entries and moves around hidden and foreign slots', () => {
+  const pages = { order: ['home', 'p:notes/list', 'agents', 'projects'], shown: ['agents'], hidden: ['health'] };
+  const rows = sidebarLayoutRows(pages, ['agents', 'settings', 'knowledge', 'p:notes/edit', 'future-page']);
+  assert.deepEqual(rows.omitted, ['agents', 'kb', 'p:notes/edit', 'future-page']);
+  assert.deepEqual(rows.pages.slice(0, 2), ['home', 'projects']);
+  assert.ok(rows.pages.includes('settings'));
+  assert.ok(!rows.pages.includes('kb'));
+  assert.ok(!rows.pages.includes('health'));
+  assert.equal(moveSidebarPage(pages, rows, 'home', -1), undefined);
+  assert.equal(moveSidebarPage(pages, rows, 'agents', 1), undefined);
+  const moved = moveSidebarPage(pages, rows, 'home', 1);
+  assert.deepEqual(moved.order.slice(0, 4), ['projects', 'p:notes/list', 'agents', 'home']);
+  assert.deepEqual(moved.hidden, ['health']);
+  assert.deepEqual(moved.shown, ['agents']);
+  assert.deepEqual(moveSidebarPage(moved, sidebarLayoutRows(moved, rows.omitted), 'home', -1).order.slice(0, 4), pages.order);
+});
 
 test('Web hides Knowledge and Schedules in the Harmony drawer using shared page IDs', () => {
   const pages = { order: [], shown: [], hidden: ['kb', 'routines'] };
@@ -90,4 +109,36 @@ test('Sidebar omission never enters legacy access checks, including startup and 
     assert.equal(isCanonicalPageHidden(key, readSidebarPages(record.pages), hidden), false);
   }
   assert.equal(isHubPageHidden('health', config), true);
+});
+
+test('Navigation writes exclude pinned_conversations and conversation_pins_supported, and /navigation merges never clear pins', () => {
+  const pins = [{ conversation_id: 'chat-pin', machine_id: 'studio' }];
+  const existing = {
+    main: 'chat-main',
+    leaders: ['dir-1'],
+    pinned_conversations: pins,
+    conversation_pins_supported: true,
+    conversation_pins_orthogonal: true,
+    start: 'home',
+    pages: fixture.web
+  };
+  const putPayload = buildNavigationPutPayload({ start: 'inbox', pages: readSidebarPages(fixture.web) }, existing);
+  assert.equal(Object.hasOwn(putPayload, 'pinned_conversations'), false);
+  assert.equal(Object.hasOwn(putPayload, 'conversation_pins_supported'), false);
+  assert.equal(Object.hasOwn(putPayload, 'conversation_pins_orthogonal'), false);
+  assert.equal(Object.hasOwn(putPayload, 'leaders'), false);
+
+  const merged = mergeNavigationRecord(existing, {
+    type: 'navigation',
+    start: 'todos',
+    pages: fixture.web,
+    pinned_conversations: [],
+    conversation_pins_supported: false,
+    conversation_pins_orthogonal: false
+  });
+  assert.deepEqual(merged.pinned_conversations, pins);
+  assert.equal(merged.conversation_pins_supported, true);
+  assert.equal(merged.conversation_pins_orthogonal, true);
+  assert.deepEqual(merged.leaders, ['dir-1']);
+  assert.equal(merged.start, 'todos');
 });

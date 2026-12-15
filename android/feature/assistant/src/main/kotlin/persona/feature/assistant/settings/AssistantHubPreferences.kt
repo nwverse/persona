@@ -94,8 +94,8 @@ internal fun followUpBehaviorLabel(immediate: Boolean): String = stringResource(
 )
 
 /**
- * Follow-up message behavior picker (#3278, #23266): Queue (default, false) or Send immediately (true),
- * shown only when the hub reports `interject_background`.
+ * Unified follow-up message behavior picker (#3278, #23266, #32511) for both Assistant and Agents:
+ * Queue (default, false) or Steer (true), shown only when the hub reports `interject_background`.
  */
 @Composable
 internal fun AssistantFollowUpBehaviorRow(
@@ -111,6 +111,7 @@ internal fun AssistantFollowUpBehaviorRow(
         leadingIcon = PersonaIcons.message,
         value = followUpBehaviorLabel(immediate),
         enabled = enabled,
+        titleLines = 3,
         onClick = { choosing = true },
     )
     if (choosing && enabled) {
@@ -246,17 +247,33 @@ internal fun AssistantOrchestrationPolicyCard(
     }
 }
 
-/** The three prompt slimming switches under the orchestration card, each a separate hub setting. */
+/**
+ * The three prompt slimming switches under the orchestration card, and the switches of the same form beside them
+ * (scheduled conclusions in the main conversation, #30415; a launcher fallback for scheduled runs, #30414), each a
+ * separate hub setting.
+ */
 internal enum class PromptSlimSwitch(val tag: String, val title: Int, val hint: Int) {
     RuntimeSlim("assistant-prompt-runtime-slim", R.string.assistant_settings_prompt_runtime_slim, R.string.assistant_settings_prompt_runtime_slim_hint),
     ContextDedup("assistant-prompt-context-dedup", R.string.assistant_settings_prompt_context_dedup, R.string.assistant_settings_prompt_context_dedup_hint),
-    WorkerSlim("assistant-prompt-worker-slim", R.string.assistant_settings_prompt_worker_slim, R.string.assistant_settings_prompt_worker_slim_hint);
+    WorkerSlim("assistant-prompt-worker-slim", R.string.assistant_settings_prompt_worker_slim, R.string.assistant_settings_prompt_worker_slim_hint),
+    ConclusionRelay(
+        "assistant-schedule-conclusion-relay",
+        R.string.assistant_settings_schedule_conclusion_relay,
+        R.string.assistant_settings_schedule_conclusion_relay_hint,
+    ),
+    LauncherFallback(
+        "assistant-schedule-launcher-fallback",
+        R.string.assistant_settings_schedule_launcher_fallback,
+        R.string.assistant_settings_schedule_launcher_fallback_hint,
+    );
 
     /** The value the hub reported, or null on an older hub (the row is hidden). */
     fun value(config: AssistantConfig): Boolean? = when (this) {
         RuntimeSlim -> config.promptRuntimeSlim
         ContextDedup -> config.promptContextDedup
         WorkerSlim -> config.promptWorkerSlim
+        ConclusionRelay -> config.scheduleConclusionRelay
+        LauncherFallback -> config.scheduleLauncherFallback
     }
 
     /** A sparse update that writes only this switch. */
@@ -264,12 +281,16 @@ internal enum class PromptSlimSwitch(val tag: String, val title: Int, val hint: 
         RuntimeSlim -> AssistantConfigUpdate(promptRuntimeSlim = on)
         ContextDedup -> AssistantConfigUpdate(promptContextDedup = on)
         WorkerSlim -> AssistantConfigUpdate(promptWorkerSlim = on)
+        ConclusionRelay -> AssistantConfigUpdate(scheduleConclusionRelay = on)
+        LauncherFallback -> AssistantConfigUpdate(scheduleLauncherFallback = on)
     }
 
     fun with(config: AssistantConfig, on: Boolean?): AssistantConfig = when (this) {
         RuntimeSlim -> config.copy(promptRuntimeSlim = on)
         ContextDedup -> config.copy(promptContextDedup = on)
         WorkerSlim -> config.copy(promptWorkerSlim = on)
+        ConclusionRelay -> config.copy(scheduleConclusionRelay = on)
+        LauncherFallback -> config.copy(scheduleLauncherFallback = on)
     }
 }
 
@@ -351,6 +372,7 @@ internal fun AssistantSupervisionModeRow(
         leadingIcon = PersonaIcons.notifications,
         value = autoSupervisionModeLabel(mode),
         enabled = enabled,
+        titleLines = 3,
         onClick = { choosing = true },
     )
     if (choosing && enabled) {
@@ -396,6 +418,7 @@ internal fun AssistantDigestMinutesRow(
         modifier = Modifier.testTag("assistant-digest-${field.name.lowercase()}"),
         value = stringResource(R.string.assistant_settings_supervision_digest_value, value),
         enabled = enabled,
+        titleLines = 2,
         onClick = { editing = true },
     )
     if (editing && enabled) {
@@ -444,6 +467,7 @@ internal fun AssistantStandingMemorySection(
                 leadingIcon = PersonaIcons.memory,
                 value = standingMemoryLabel(current),
                 enabled = enabled,
+                titleLines = 2,
                 onClick = { choosing = true },
             )
         }

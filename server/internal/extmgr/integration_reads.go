@@ -17,10 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
-	"github.com/nwverse/persona/server/internal/extmgr/mailport"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/subscriptions"
 )
@@ -32,7 +30,7 @@ func (h *Manager) IntegrationExtensions(ctx context.Context) ([]assistantwire.In
 	snapshots := h.extensions.reg.Snapshots()
 	var out []assistantwire.IntegrationExtensionRead
 	for _, p := range snapshots {
-		out = append(out, h.integrationExtension(ctx, p))
+		out = append(out, integrationExtension(p, h.extensions.summaryView(ctx, p)))
 	}
 	return out, nil
 }
@@ -43,12 +41,24 @@ func (h *Manager) CapabilityExtensions(ctx context.Context) ([]assistantwire.Int
 	if !h.ready(ctx) || h.extensions == nil || h.extensions.loadFailed.Load() {
 		return nil, errAssistantOffline
 	}
-	snapshots, dormant := h.extensions.reg.CatalogSnapshots()
+	snapshots, dormant, epochs := h.extensions.reg.CatalogSnapshots()
 	out := make([]assistantwire.IntegrationExtensionRead, 0, len(snapshots)+len(dormant))
 	for _, p := range snapshots {
-		item := h.integrationExtension(ctx, p)
+		// The module's connector already represents its standard built-in in the catalog.
+		id := p.Record.ID
+		if builtinModuleConnector(id) && p.Record.Source == extension.SourceBuiltin && p.Record.UsesPublicRuntime() {
+			if owner := h.extensions.ownerOf(h.connectors.Get(id)); owner != nil && owner.id == id {
+				continue
+			}
+		}
+		view := h.extensions.summaryView(ctx, p)
+		item := integrationExtension(p, view)
+		item.Blocker = h.extensions.capabilityBlocker(p, view.NodeStatus)
 		item.Categories = p.Full.CatalogCategories()
-		item.Provider = h.integrationModuleProvider(ctx, p)
+		item.Provider = h.integrationModuleProvider(ctx, p, epochs[id])
+		if item.Provider.HotAlias && p.Record.Enabled && !item.Provider.Loaded && item.Availability.State == assistantwire.IntegrationStateAvailable {
+			item.Availability = integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
+		}
 		out = append(out, item)
 	}
 	for _, row := range dormant {
@@ -56,7 +66,7 @@ func (h *Manager) CapabilityExtensions(ctx context.Context) ([]assistantwire.Int
 			ID: assistantwire.IntegrationResourceID(row.ID), Origin: assistantwire.IntegrationOriginInstalledExtension,
 			Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateModuleOff},
 			Dormant:      true, ReadOnly: true,
-			Provider: h.integrationModuleProvider(ctx, &extension.Extension{Record: row}),
+			Provider: h.installedModuleProvider(ctx, &extension.Extension{Record: row}),
 		}
 		if manifest, err := extension.Parse(row.Manifest); err == nil {
 			item.Name, item.Description = manifest.Name, manifest.Description
@@ -67,8 +77,20 @@ func (h *Manager) CapabilityExtensions(ctx context.Context) ([]assistantwire.Int
 	return out, nil
 }
 
-func (h *Manager) integrationExtension(ctx context.Context, p *extension.Extension) assistantwire.IntegrationExtensionRead {
-	v := h.extensions.summaryView(ctx, p)
+func (ps *extensions) capabilityBlocker(p *extension.Extension, nodes *ExtensionNodeStatusView) assistantwire.CapabilityReasonCode {
+	if p.Record.Source == extension.SourceInstalled && !p.Record.Granted.Covers(p.Full.Permissions) {
+		return assistantwire.CapabilityReasonCodeNoPermission
+	}
+	if auth, known := ps.cachedAuthView(p); known && (auth.State == authSignedOut || auth.State == authExpired) {
+		return assistantwire.CapabilityReasonCodeSignedOut
+	}
+	if nodes != nil && nodes.Offline == nodes.Total {
+		return assistantwire.CapabilityReasonCodeDeviceOffline
+	}
+	return ""
+}
+
+func integrationExtension(p *extension.Extension, v ExtensionView) assistantwire.IntegrationExtensionRead {
 	origin := assistantwire.IntegrationOriginInstalledExtension
 	switch p.Record.Source {
 	case extension.SourceBuiltin:
@@ -87,8 +109,67 @@ func (h *Manager) integrationExtension(ctx context.Context, p *extension.Extensi
 	return item
 }
 
-func (h *Manager) integrationModuleProvider(ctx context.Context, p *extension.Extension) assistantwire.IntegrationModuleProvider {
+func (h *Manager) ProjectModuleAliases(ctx context.Context, view *assistantwire.ModuleSwitchView) error {
+	return h.SnapshotModuleAliases(ctx, view, nil)
+}
+
+// SnapshotModuleAliases captures exactly the installations used for the approval card.
+func (h *Manager) SnapshotModuleAliases(ctx context.Context, view *assistantwire.ModuleSwitchView, approved *extension.BuiltinSwitches) error {
+	if h == nil || len(h.opts.BuiltinModuleAliases) == 0 {
+		return nil
+	}
+	if !h.Available() || h.extensions == nil || h.extensions.loadFailed.Load() {
+		return errAssistantOffline
+	}
+	for _, id := range h.opts.BuiltinModuleAliases {
+		provider, epoch := h.extensions.reg.SnapshotExactWithSettingsEpoch(id)
+		if _, compiled := builtinext.LookupProgram(id); !compiled && provider == nil {
+			continue
+		}
+		set := func(values []string, present bool) []string {
+			values = slices.DeleteFunc(slices.Clone(values), func(value string) bool { return value == id })
+			if present {
+				values = append(values, id)
+				slices.Sort(values)
+			}
+			return values
+		}
+		slot, reason := h.verifiedInstallation(ctx, provider, epoch)
+		if reason != "" {
+			if approved != nil {
+				return extension.ErrIdentity
+			}
+			if view.Unavailable == nil {
+				view.Unavailable = make(map[assistantwire.CapabilityModuleID]assistantwire.CapabilityReasonCode)
+			}
+			view.Unavailable[assistantwire.CapabilityModuleID(id)] = reason
+			// A legacy disabled entry may only fence a retired producer.
+			// Older clients also build switches from the opt-in list.
+			view.Disabled = set(view.Disabled, false)
+			view.Enabled = set(view.Enabled, false)
+			view.OptIn = set(view.OptIn, false)
+			view.Loaded = set(view.Loaded, false)
+			view.HotReload = set(view.HotReload, false)
+			continue
+		}
+		if approved != nil {
+			approved.Capture(slot.provider.Record, slot.epoch)
+		}
+		view.Disabled = set(view.Disabled, !slot.Enabled())
+		view.Enabled = set(view.Enabled, slot.Enabled() && slices.Contains(view.OptIn, id))
+		view.Loaded = set(view.Loaded, slot.activeRuntime() != nil)
+		view.HotReload = set(view.HotReload, true)
+	}
+	return nil
+}
+
+func (h *Manager) integrationModuleProvider(ctx context.Context, p *extension.Extension, epoch uint64) assistantwire.IntegrationModuleProvider {
 	row := p.Record
+	if h.isModuleAlias(row.ID) {
+		if slot, reason := h.verifiedInstallation(ctx, p, epoch); reason == "" {
+			return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(row.ID), Official: true, Loaded: slot.activeRuntime() != nil, HotAlias: true}
+		}
+	}
 	switch row.Source {
 	case extension.SourceBuiltin:
 		switch {
@@ -98,23 +179,30 @@ func (h *Manager) integrationModuleProvider(ctx context.Context, p *extension.Ex
 			return assistantwire.IntegrationModuleProvider{Module: "imessage"}
 		case row.ID == iphoneExtensionID:
 			return assistantwire.IntegrationModuleProvider{Module: "phone-extra"}
-		case isVolc(h.modules(), p):
-			return assistantwire.IntegrationModuleProvider{Module: "volc"}
-		case row.ID == builtinext.CacheMonitorID:
-			return assistantwire.IntegrationModuleProvider{Module: "cache-monitor"}
+		case row.UsesPublicRuntime():
+			for _, module := range modapi.ExtensionModules() {
+				if string(module.ID) == row.ID {
+					return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(module.ID)}
+				}
+			}
 		}
 	case extension.SourceHubJSON:
 		if row.ID == h.extensions.voiceConfigID {
 			return assistantwire.IntegrationModuleProvider{Module: "voice"}
 		}
 	case extension.SourceInstalled:
-		spec := func(id string) (string, bool) { return h.marketSpecFor(ctx, id) }
-		for _, module := range modapi.ExtensionModules() {
-			if approvedModuleProvider(module, row, spec) {
-				// A held record has no loaded manifest and cannot serve yet.
-				loaded := p.Full != nil && p.Problem == "" && h.moduleProviderOn(module, row)
-				return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(module.ID), Official: true, Loaded: loaded}
-			}
+		return h.installedModuleProvider(ctx, p)
+	}
+	return assistantwire.IntegrationModuleProvider{}
+}
+
+func (h *Manager) installedModuleProvider(ctx context.Context, p *extension.Extension) assistantwire.IntegrationModuleProvider {
+	spec := func(id string) (string, bool) { return h.marketSpecFor(ctx, id) }
+	for _, module := range modapi.ExtensionModules() {
+		if approvedModuleProvider(module, p.Record, spec) {
+			// A held record has no loaded manifest and cannot serve yet.
+			loaded := p.Full != nil && p.Problem == "" && h.moduleProviderOn(module, p)
+			return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(module.ID), Official: true, Loaded: loaded}
 		}
 	}
 	return assistantwire.IntegrationModuleProvider{}
@@ -183,32 +271,51 @@ func (h *Manager) integrationConnectors(ctx context.Context, catalog bool) ([]as
 	var out []assistantwire.IntegrationConnectorRead
 	for _, c := range h.connectors.All() {
 		manifest := c.Manifest()
+		status := connector.StatusOf(ctx, c)
 		v := assistantwire.IntegrationConnectorRead{ID: assistantwire.IntegrationResourceID(c.ID()), Name: connector.DisplayName(ctx, c),
-			Availability: connectorIntegrationState(connector.StatusOf(ctx, c)), Builtin: !manifest.Proxy,
+			Availability: connectorIntegrationState(status), Builtin: !manifest.Proxy,
 			StoresData: len(connector.Capabilities(c)) == 0 ||
 				manifest.Has(connector.CapArchive) || manifest.Has(connector.CapInbox) || manifest.InboxSwitch}
 		if owner := h.extensions.ownerOf(c); owner != nil {
 			v.OwnerExtension, v.Builtin = assistantwire.IntegrationResourceID(owner.id), false
-		} else if c.ID() == imessagewire.ID && h.extensions != nil {
-			// applyIMessage registers the host adapter for the built-in settings extension; the approved official
-			// package's connector is the same id and its row owns the integration too (its proc.Conn normally reaches
-			// the owner branch above).
-			if _, ok := c.(imessagewire.Remote); ok {
-				if p := h.extensions.reg.Snapshot(imessageExtensionID); p != nil &&
-					(p.Record.Source == extension.SourceBuiltin || approvedIMessageProvider(p.Record, h.marketSpec)) {
-					v.OwnerExtension = assistantwire.IntegrationResourceID(p.Record.ID)
-				}
-			}
 		}
 		if catalog {
 			identifyIntegrationConnector(c, &v)
+			switch {
+			case status.State == connector.StateNoPermission:
+				v.Blocker = assistantwire.CapabilityReasonCodeNoPermission
+			case status.Reason == connector.ReasonOffline:
+				v.Blocker = assistantwire.CapabilityReasonCodeDeviceOffline
+			case status.Reason == connector.ReasonSignedOut:
+				v.Blocker = assistantwire.CapabilityReasonCodeSignedOut
+			case status.Reason == connector.ReasonMissingDependency:
+				v.Blocker = assistantwire.CapabilityReasonCodeMissingDependency
+			case status.Reason == connector.ReasonMissingMachine || status.Reason == connector.ReasonBadConfiguration:
+				v.Blocker = assistantwire.CapabilityReasonCodeNotConfigured
+			}
 		}
 		out = append(out, v)
 	}
 	return out, nil
 }
 
+// These modules keep their historical settings address when their own program holds the connector slot.
+func builtinModuleConnector(id string) bool {
+	switch id {
+	case mailID:
+		return true
+	case githubwire.ID:
+		_, compiled := builtinext.LookupProgram(id)
+		return compiled
+	}
+	return false
+}
+
 func identifyIntegrationConnector(c connector.Connector, row *assistantwire.IntegrationConnectorRead) {
+	if id := c.ID(); row.OwnerExtension.String() == id && builtinModuleConnector(id) {
+		row.Module, row.OwnerExtension, row.Builtin = assistantwire.CapabilityModuleID(id), "", true
+		return
+	}
 	if row.OwnerExtension == "" {
 		if registered, ok := c.(connector.IdentifiedConnector); ok {
 			if owner, found := registered.ExtensionIdentity(); found && owner.Extension != "" {
@@ -219,12 +326,7 @@ func identifyIntegrationConnector(c connector.Connector, row *assistantwire.Inte
 	if !row.Builtin || row.OwnerExtension != "" {
 		return
 	}
-	switch c.(type) {
-	case githubwire.Connector:
-		row.Module = "github"
-	case mailConnector:
-		row.Module = "mail"
-	case cliport.Connector:
+	if _, ok := c.(cliport.Connector); ok {
 		row.Module = "lark"
 	}
 }
@@ -285,7 +387,7 @@ func (h *Manager) IntegrationServiceRegistrations(ctx context.Context) []assista
 			return h.integrationMailAvailability(ctx), false
 		},
 	}
-	if mailport.Factory(h.modules()) == nil {
+	if !h.modules().On(mailID) || h.connectors == nil || h.connectors.Get(mailID) == nil {
 		mail.Availability.State, mail.Probe = assistantwire.IntegrationStateModuleOff, nil
 	}
 	services := []assistantwire.IntegrationServiceRegistration{bot, mail}

@@ -346,7 +346,7 @@ func (s *Service) dropQueuedNeeds(todoID string) bool {
 func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefRecord, distinct []TaskDistinctFrom, binding taskCardBody) (Todo, string, bool) {
 	supervisor := s.settings(ctx).Main
 	source := ""
-	if s.isLeader(ctx, conversation) || s.liveSideSupervisor(ctx, conversation) {
+	if s.supervisionRoleOf(ctx, conversation).IsLeader() || s.liveSideSupervisor(ctx, conversation) {
 		supervisor, source = conversation, "plan"
 	}
 	tabName, _ := tab.(string)
@@ -391,6 +391,18 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 		todo = current
 	}
 	return todo, told, true
+}
+
+// prepareAgentTaskForStart reuses an explicitly associated to-do without replacing its ledger, supervisor or cards.
+func (s *Service) prepareAgentTaskForStart(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefRecord,
+	distinct []TaskDistinctFrom, binding taskCardBody, existing Todo) (Todo, string, bool) {
+	if existing.ID == "" {
+		return s.prepareAgentTask(ctx, conversation, m, cwd, prompt, tab, origin, distinct, binding)
+	}
+	if current, ok := s.todoNow(existing.ID); ok {
+		existing = current
+	}
+	return existing, "it is linked to the existing task " + existing.ID, true
 }
 
 // linkPreparedAgentTask attaches the node's answered session and its actual agent kind to the task made before its start.

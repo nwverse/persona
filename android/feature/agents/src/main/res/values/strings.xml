@@ -134,6 +134,8 @@
     <string name="agents_connection_local_network">Local network access needed</string>
     <string name="agents_connection_certificate">The hub\'s certificate changed</string>
     <string name="agents_connection_revoked">Pairing no longer valid</string>
+    <string name="agents_connection_app_too_old">App update required</string>
+    <string name="agents_connection_hub_too_old">Hub update required</string>
     <string name="agents_row_view_only">View only</string>
     <string name="agents_row_todo">To-do · %1$s</string>
     <plurals name="agents_row_requests">
@@ -266,11 +268,14 @@
     <string name="agents_hub_notice_turn_off">Turn off</string>
     <string name="agents_hub_notice_got_it">Got it</string>
     <string name="agents_hub_notice_update">Update</string>
+    <string name="agents_hub_notice_update_app">Update app</string>
+    <string name="agents_hub_notice_review">Review</string>
     <string name="agents_hub_notice_dismiss">Don\'t show again</string>
-    <string name="agents_hub_notice_app_too_old">This app is too old for this hub. Update it from TestFlight.</string>
+    <string name="agents_hub_notice_app_too_old">This app is too old for this hub. Update the Android app.</string>
     <string name="agents_hub_notice_hub_too_old">The hub is out of date; some features won\'t work</string>
     <string name="agents_hub_notice_updating">Hub updating: %1$s</string>
     <string name="agents_hub_notice_auto_on">The hub updates itself when idle</string>
+    <string name="agents_hub_notice_auto_paused">Auto-update paused for hub %1$s: some apps need an update</string>
     <string name="agents_hub_notice_available">Hub %1$s is available</string>
     <string name="agents_hub_notice_new_image">New hub image %1$s</string>
     <string name="agents_dialog_delete">Delete</string>
@@ -373,6 +378,8 @@
     <string name="agents_model">Model</string>
     <string name="agents_model_locked">Can\'t choose</string>
     <string name="agents_model_default">Default</string>
+    <string name="agents_model_follow_launcher">Default model</string>
+    <string name="agents_model_follow_agents">Follow Agents setting</string>
     <string name="agents_model_loading">Loading models…</string>
     <string name="agents_model_loading_detail">Models of “%1$s”</string>
     <string name="agents_model_failed">Couldn\'t read the model list</string>
@@ -631,7 +638,11 @@
     <string name="agents_todos_sort_by">Sort by</string>
     <string name="agents_todos_group_by">Group by</string>
     <string name="agents_todos_group_status">Status</string>
+    <string name="agents_todos_group_due">Due date</string>
     <string name="agents_todos_group_direction">Pinned</string>
+    <string name="agents_todos_due_overdue">Overdue</string>
+    <string name="agents_todos_due_today">Today</string>
+    <string name="agents_todos_due_later">Later</string>
     <string name="agents_todos_filter_all">All</string>
     <string name="agents_todos_filter_no_due">No due date</string>
     <string name="agents_todos_filter_today">Today</string>

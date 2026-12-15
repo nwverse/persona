@@ -28,6 +28,10 @@ type captionEntry struct {
 
 // session owns one active Feishu meeting's lifecycle, event polling, caption uploads, and wrap-up.
 type session struct {
+	// keepRecordingID: the recording id was given before the join (a join the owner picked that waited for its
+	// meeting), so binding the live meeting id does not derive it from the meeting id.
+	keepRecordingID bool
+
 	svc     *Service
 	client  meetingClient
 	capture recordingwire.Capture
@@ -78,6 +82,8 @@ type session struct {
 	shares           []larkmeetingwire.ShareItem
 	seenShares       map[string]struct{}
 	fetchedArtifacts map[string]struct{}
+	voiceArtifacts   []voiceMeetingArtifact
+	voiceArtifactIdx map[recordingwire.ArtifactID]int
 
 	clock *captionClock
 	feed  recordingwire.CaptureFeed
@@ -87,6 +93,7 @@ type session struct {
 	audioHasPos      bool
 	audioUplink      *audioUplink
 	audioDownlinkTap func(pcm []byte)
+	voiceContextSink func(raw []byte)
 	onUplinkChange   func(canSpeak bool)
 	// speakWhy is why the bot cannot speak in the meeting, while it says (#28501): Feishu refused its live audio.
 	speakWhy recordingwire.SpeakUnavailable

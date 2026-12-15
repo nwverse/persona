@@ -34,6 +34,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -44,7 +46,6 @@ import (
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/subscriptions"
 	"github.com/nwverse/persona/server/internal/update"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Host is the bus connection to the hub (the manager's).
@@ -61,6 +62,9 @@ type Devices interface {
 
 // Options are how the manager reaches what it needs.
 type Options struct {
+	BuiltinBootstraps    map[string]extension.BuiltinBootstrap
+	BuiltinModuleAliases []string
+	ModuleAliasesChanged func()
 	// Modules seeds this manager's effective module choices before the first live update. The zero value has every
 	// module on.
 	Modules moduleswitch.Set
@@ -96,9 +100,8 @@ type Options struct {
 	Assistant func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
-	// The owner's isolated reviewers and one-shot selection on this manager.
-	WebBundleReviewOptions func(context.Context) []extwire.WebBundleReviewOption
-	WebBundleReviewer      func(context.Context, *extwire.WebBundleReviewerSelection) (wireids.MachineID, func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult, error)
+	WorkspaceTurns func() WorkspaceTurns
+	ScopedReview   scopedReviewer
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
 	// which the hub relays here over a relay stream like the extensions' routes; nil: they are 404 (tests).
 	AssistantSocket http.HandlerFunc
@@ -149,6 +152,7 @@ type Options struct {
 
 // Manager is the extensions, connectors and bots as the manager runs them.
 type Manager struct {
+	localUsage machineUsageCache
 	// handoffRulesMu: one change of the hand-off rules at a time (secret_handoff_rules.go).
 	handoffRulesMu sync.Mutex
 	// ownerUITokens are the one-use owner tokens ui.action hands extensions granted assistant.entries.write
@@ -212,23 +216,20 @@ type Manager struct {
 	//	providerReader.mu, kbPostsMu).
 	//
 	// addExtensionConnector and removeExtensionConnector hold connectorChange(imessage).mu and deliberately do not
-	// take imessageSettingsMu; removeExtensionConnector re-runs applyIMessage only after releasing that lock. The
+	// take imessageSettingsMu. The runtime reconciler publishes the reader after the old process stops. The
 	// preference reconciler (retryConnectorPreferences, listedConnectors) runs under ch.mu and never takes
 	// imessageSettingsMu, the runtime lock or ch.restart. AI paths never restart the extension, so they never take
 	// the runtime lock. Lock-free readers (the nodes.call content gate, imessageHeld, the connectors presentation,
 	// extension contributions) take no lock beyond connectorOnForProgram's registering.
 	imessageSettingsMu imessageContextLock
 	imessageArchive    imessageArchiveFence
+	imessageReads      sync.RWMutex // joins node calls before the next reader starts
+	imessageEpoch      atomic.Uint64
 	imessageAIPending  atomic.Bool
-	// imessageProvider is the host-side reader bridge for the approved official imessage package row (#16271,
-	// T16271-6): it asks the picked Mac directly with the scoped list/chats/older reads and serves the same
-	// /api/v1/imessage routes as the module Remote. The pointer is published through atomic.Pointer so the
-	// lock-free decision reads (imessageHeld, the nodes.call gate, the route surface) each load one snapshot even
-	// while applyIMessage replaces or stops the bridge under imessageSettingsMu; the providerReader's own status
-	// fields have their mutex.
+	// Owner routes and sharing gates observe the same selected Mac and revision.
 	imessageProvider atomic.Pointer[providerReader]
 	// imessageSwitch is the single derived switch record for id imessage (#16271, T16271-7): the connector
-	// regime (none/builtin/package/other/outgoing), the owner's stored generic choice G and whether it is known,
+	// regime (none/package/other/outgoing), the owner's stored generic choice G and whether it is known,
 	// the preferences-unread flag, bridge readiness, the effective registry switch E, hostOff (the last registry
 	// write was the package derivation and may differ from G), the published Inbox-visibility capability bit and
 	// the sampled V. It is written only under connectorChange(imessage).mu by imessageSwitchLocked; lock-free
@@ -261,6 +262,7 @@ type Manager struct {
 	legacyCalls      legacyCalls
 	lastLeaseRenewAt atomic.Int64 // unix nanos of last extensionLeaseLoop round (#18578)
 	uiPages          pageSessions
+	uploads          uploads // files on their way to an extension's page (extension_uploads.go)
 	uiDelivery       pageDelivery
 	agents           *agents.Service
 	// orcaBots are the Orca bots found on the computers (orcabots.go, #16891), each an Agents → Bots source.
@@ -281,10 +283,11 @@ type Manager struct {
 		extensions extensionGate
 		now        func() time.Time // the admin UI's clock (tests move it)
 	}
-	// leaseGrants: until when each machine's programs' last lease on known readiness runs; extensionLeaseNow is
-	// the lease round's clock (nil: time.Now; tests move it). extension_nodes.go.
-	leaseGrants       leaseGrants
+	// The lease round's clock (nil: time.Now; tests move it).
 	extensionLeaseNow func() time.Time
+
+	// memorySourcesChangedCb notifies downstream memory caches of live memory.changed events (memory_sources.go).
+	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
 
 	// kbPostsMu drains admitted connector posts before disabling ingestion and deleting saved content.
 	kbPostsMu sync.RWMutex
@@ -303,9 +306,14 @@ type Manager struct {
 	cuaSessions cuaSessionBook
 
 	started chan struct{} // closed once Run started everything
+	stopped chan struct{}
 
 	// schedules is the extension job arm/pause loop (#13402, schedules.go); created in New and started from Run.
 	schedules *scheduler
+	// jobRunner dispatches due pending storage queue jobs for queues that
+	// explicitly opt in with dispatch: true (extension_jobrunner.go). It stays
+	// disabled by default until explicitly enabled.
+	jobRunner *jobrunner.Runner
 
 	reportMu            sync.Mutex
 	reportSent          []byte
@@ -356,12 +364,17 @@ func New(opts Options) *Manager {
 	opts.Modules = moduleswitch.Set{}
 	h := &Manager{opts: opts, cfg: cfg, version: opts.Build.Version, build: opts.Build, store: opts.Store,
 		logger: log.New(logWriter(opts.Logf), "", 0)}
+	if prepare := usageProvider.Load(); prepare != nil {
+		h.localUsage.prepare = *prepare
+	}
 	h.moduleSwitch.Store(&modules)
 	h.secret = secretkey.NewWithFallback(h.secretKeyPath()) // and the old keys while a rotation keeps them
 	h.ruleStore = &settingRuleStore{h: h}
 	h.byID = map[string]*Machine{}
 	h.started = make(chan struct{})
+	h.stopped = make(chan struct{})
 	h.schedules = newScheduler(h)
+	h.jobRunner = h.newJobRunner()
 	h.extTokens.dropped = h.tellHubDropped
 	h.droppedWait = time.Second
 	h.avatars = newAvatars(cfg.dir, h.avatarDoH, opts.Logf)
@@ -647,12 +660,13 @@ var assistantEvents = map[string]func(*Manager, json.RawMessage){}
 func onAssistantEvent(event string, f func(*Manager, json.RawMessage)) { assistantEvents[event] = f }
 
 // AssistantSaid takes one of the assistant's events that is this code's (handled false: the hub's).
-func (h *Manager) AssistantSaid(event string, params json.RawMessage) bool {
-	f, ok := assistantEvents[event]
-	if ok {
+func (h *Manager) AssistantSaid(event string, params json.RawMessage) (handled bool) {
+	f, handled := assistantEvents[event]
+	if handled && h.startedNow() {
+		defer h.containPanic()
 		f(h, params)
 	}
-	return ok
+	return handled
 }
 
 // errAssistantOffline is the hub's "the assistant can't be reached right now".
@@ -694,12 +708,10 @@ func (h *Manager) SyncModules(modules moduleswitch.Set) {
 	h.moduleUpdates.Lock()
 	defer h.moduleUpdates.Unlock()
 	h.moduleSwitch.Store(&modules)
-	select {
-	case <-h.started:
-		h.syncCacheMonitor()
-		if h.syncGitHubConnector() && h.opts.MCPToolsChanged != nil {
+	if h.startedNow() {
+		mailChanged := h.syncMailConnector()
+		if (h.syncGitHubConnector() || mailChanged) && h.opts.MCPToolsChanged != nil {
 			h.opts.MCPToolsChanged()
 		}
-	default:
 	}
 }

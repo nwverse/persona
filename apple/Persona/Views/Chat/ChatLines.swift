@@ -775,10 +775,19 @@ struct ChatLines {
             let plan = ChatPlan.card(in: items)
             let items = items.filter { !$0.isPlanResult }
             guard !items.isEmpty else { return }
+            let stepsAt = out.count
             out += Self.gridAgents(chipRuns ? runLines(group: id, items: items, plan: plan)
                 : items.enumerated().map { index, item in
                     .workStep(group: id, item: item, first: index == 0, plan: plan?.callID == item.id ? plan : nil)
                 })
+            if collaborationRoles {
+                // A dispatch attempt stays with the execution trace, as a quiet role row the Web draws inside the fold.
+                for index in stepsAt..<out.count {
+                    guard case .workStep(_, .step(.call(let call)), _) = out[index].content,
+                          let handle = CollaborationCall.handle(call) else { continue }
+                    out[index].collaborationTrace = CollaborationCall(call, handle: handle)
+                }
+            }
             out.append(.workEnd(group: id, count: items.reduce(0) { n, item in
                 if case .step(.folded(let f)) = item { n + (f.fold.map { $0.tools + $0.thoughts } ?? 1) } else { n + 1 }
             }, files: chipRuns ? Self.changedFiles(items) : [])) // the BeautifulUI style shows them
@@ -891,7 +900,9 @@ struct ChatLines {
             if !inStretch { stretch = c.id }
             inStretch = true
             // A subagent's card is a line of its own (or in a grid), a plan's line has its bar under it.
-            if foldsIntoRun(c), !SubagentCard.isAgent(c), c.id != planCallID, ToolPresentation.baseName(c.name) != "TodoWrite" {
+            if foldsIntoRun(c), !SubagentCard.isAgent(c), c.id != planCallID,
+               !(collaborationRoles && CollaborationCall.handle(c) != nil),
+               ToolPresentation.baseName(c.name) != "TodoWrite" {
                 if run.isEmpty { runStart = n }
                 run.append(c)
                 continue
@@ -957,7 +968,10 @@ struct ChatLines {
         var collaboration: [ChatLine] = []
         var workOffset: Int?
         for item in items {
-            if case .step(.call(let call)) = item, let handle = CollaborationCall.handle(call) {
+            // Only a successful spawn stands for its launched child. Plans, Agent starts and failed spawns stay in the
+            // work summary, where the expanded trace draws them as quiet role rows (the Web's `isStandaloneCollaboration`).
+            if case .step(.call(let call)) = item, CollaborationCall.isStandalone(call),
+               let handle = CollaborationCall.handle(call) {
                 collaboration.append(.collaboration(call, handle: handle))
             } else {
                 if workOffset == nil { workOffset = collaboration.count }
@@ -1386,7 +1400,7 @@ extension ChatLines {
         let previous = rows[newestIndex - 1]
         switch previous {
         case .pending, .undelivered: return previous.id
-        case .live, .sendFeedback, .startingTurn, .line: return nil
+        case .live, .retry, .sendFeedback, .startingTurn, .line: return nil
         }
     }
 
@@ -1520,15 +1534,25 @@ extension ChatLines {
 /// identity mismatches under `.scrollTargetLayout()`.
 enum ChatStackRow: Identifiable {
     case live
+    case retry(String)
     case sendFeedback(ChatSendFeedback.Phase)
     case startingTurn
     case pending(PendingMessage)
     case undelivered(UndeliveredMessage)
     case line(ChatLine)
 
+    /// A hidden or not-yet-loaded work row cannot carry the live retry.
+    static func standaloneRetry(_ label: String, lines: [ChatLine]) -> Self? {
+        for line in lines.reversed() {
+            if case .work(_, _, true, _, _) = line.content { return nil }
+        }
+        return .retry(label)
+    }
+
     var id: String {
         switch self {
         case .live: "live"
+        case .retry: "live-retry"
         case .sendFeedback: "send-feedback"
         case .startingTurn: "starting-turn"
         case .pending(let msg): msg.id.uuidString
@@ -1542,7 +1566,7 @@ enum ChatStackRow: Identifiable {
     /// false-positives.
     func expectsVisibleBox(assistantStyle: Bool) -> Bool {
         switch self {
-        case .live, .sendFeedback, .startingTurn:
+        case .live, .retry, .sendFeedback, .startingTurn:
             return false
         case .pending, .undelivered:
             return true

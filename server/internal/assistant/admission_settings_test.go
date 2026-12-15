@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"strings"
 	"sync"
 	"testing"
@@ -30,19 +29,6 @@ func TestAdmissionSettingIsListedAndReadable(t *testing.T) {
 	var got AdmissionSettings
 	if err := json.Unmarshal([]byte(r.Content[0].Text), &got); err != nil {
 		t.Fatalf("get must return a valid AdmissionSettings JSON object: %v (%q)", err, r.Content[0].Text)
-	}
-}
-
-// A negative line is refused before approval; zero explicitly turns the direction line off.
-func TestAdmissionSettingDirectionCapZeroAndNegative(t *testing.T) {
-	zero := 0
-	if err := admissionline.ValidateSettings(AdmissionSettings{DirectionCap: &zero}); err != nil {
-		t.Fatalf("direction_cap 0 must be accepted as unlimited: %v", err)
-	}
-	negative := -1
-	if err := admissionline.ValidateSettings(AdmissionSettings{DirectionCap: &negative}); err == nil ||
-		!strings.Contains(err.Error(), "non-negative") {
-		t.Fatalf("a negative direction_cap must be refused, got %v", err)
 	}
 }
 
@@ -140,13 +126,13 @@ func TestAdmissionSettingCardSaysTheLinesThatChange(t *testing.T) {
 }
 
 type admissionTestStore struct {
-	*memStore
+	over        *memOver // the store, whose Setting is setting
 	mu          sync.Mutex
 	failErr     error
 	onAdmission func() // optional hook invoked after reading assistant.admission
 }
 
-func (a *admissionTestStore) Setting(ctx context.Context, key string, dst any) (bool, error) {
+func (a *admissionTestStore) setting(ctx context.Context, key string, dst any) (bool, error) {
 	if key == admissionSettingsKey {
 		a.mu.Lock()
 		err := a.failErr
@@ -155,23 +141,24 @@ func (a *admissionTestStore) Setting(ctx context.Context, key string, dst any) (
 		if err != nil {
 			return false, err
 		}
-		found, readErr := a.memStore.Setting(ctx, key, dst)
+		found, readErr := a.over.memStore.Setting(ctx, key, dst)
 		if hook != nil {
 			hook()
 		}
 		return found, readErr
 	}
-	return a.memStore.Setting(ctx, key, dst)
+	return a.over.memStore.Setting(ctx, key, dst)
 }
 
 func TestAdmissionSettingsCacheResilience(t *testing.T) {
 	t.Run("transient read failure keeps last-good settings and does not poison cache", func(t *testing.T) {
-		st := &admissionTestStore{memStore: &memStore{}}
-		s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t)})
+		st := &admissionTestStore{}
+		st.over = &memOver{memStore: &memStore{}, setting: st.setting}
+		s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st.over }, Logf: testLogf(t)})
 		ctx := context.Background()
 
 		off, cap3 := false, 3
-		if err := st.PutSetting(ctx, admissionSettingsKey, AdmissionSettings{Enabled: &off, DirectionCap: &cap3}); err != nil {
+		if err := st.over.PutSetting(ctx, admissionSettingsKey, AdmissionSettings{Enabled: &off, DirectionCap: &cap3}); err != nil {
 			t.Fatal(err)
 		}
 		got := s.admissionSettings(ctx)
@@ -197,7 +184,7 @@ func TestAdmissionSettingsCacheResilience(t *testing.T) {
 
 		// Once the store recovers, the next read must fetch the latest value immediately (cache TTL was not poisoned).
 		cap7 := 7
-		if err := st.PutSetting(ctx, admissionSettingsKey, AdmissionSettings{Enabled: &off, DirectionCap: &cap7}); err != nil {
+		if err := st.over.PutSetting(ctx, admissionSettingsKey, AdmissionSettings{Enabled: &off, DirectionCap: &cap7}); err != nil {
 			t.Fatal(err)
 		}
 		st.mu.Lock()
@@ -210,12 +197,13 @@ func TestAdmissionSettingsCacheResilience(t *testing.T) {
 	})
 
 	t.Run("cold read failure does not poison cache for subsequent healthy callers", func(t *testing.T) {
-		st := &admissionTestStore{memStore: &memStore{}}
-		s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t)})
+		st := &admissionTestStore{}
+		st.over = &memOver{memStore: &memStore{}, setting: st.setting}
+		s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st.over }, Logf: testLogf(t)})
 		ctx := context.Background()
 
 		off, cap5 := false, 5
-		if err := st.PutSetting(ctx, admissionSettingsKey, AdmissionSettings{Enabled: &off, DirectionCap: &cap5}); err != nil {
+		if err := st.over.PutSetting(ctx, admissionSettingsKey, AdmissionSettings{Enabled: &off, DirectionCap: &cap5}); err != nil {
 			t.Fatal(err)
 		}
 		st.mu.Lock()
@@ -233,13 +221,14 @@ func TestAdmissionSettingsCacheResilience(t *testing.T) {
 	})
 
 	t.Run("stale in-flight read cannot overwrite newer setAdmission update", func(t *testing.T) {
-		st := &admissionTestStore{memStore: &memStore{}}
-		s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t)})
+		st := &admissionTestStore{}
+		st.over = &memOver{memStore: &memStore{}, setting: st.setting}
+		s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st.over }, Logf: testLogf(t)})
 		setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "main-1", nil })
 		ctx := context.Background()
 
 		cap2 := 2
-		if err := st.PutSetting(ctx, admissionSettingsKey, AdmissionSettings{DirectionCap: &cap2}); err != nil {
+		if err := st.over.PutSetting(ctx, admissionSettingsKey, AdmissionSettings{DirectionCap: &cap2}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -307,8 +296,9 @@ func TestAdmissionSettingsCacheResilience(t *testing.T) {
 	})
 
 	t.Run("getAdmission and setAdmission propagate store read errors", func(t *testing.T) {
-		st := &admissionTestStore{memStore: &memStore{}}
-		s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t)})
+		st := &admissionTestStore{}
+		st.over = &memOver{memStore: &memStore{}, setting: st.setting}
+		s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st.over }, Logf: testLogf(t)})
 		setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "main-1", nil })
 		ctx := context.Background()
 

@@ -370,13 +370,15 @@ func (n *Node) agentProcessIn(id string, pass *codexListPass) (pid int, start st
 	if r, ok := n.sessionRun(id); ok && r.PID > 0 && processAlive(r.PID, r.Start) {
 		return r.PID, r.Start
 	}
-	if a, ok := n.agent(id); ok && a.PaneID != "" {
-		n.mu.Lock()
-		cached := n.panePIDs[a.PaneID].pid
-		n.mu.Unlock()
-		if cached > 0 && n.claudePIDMatchesSession(cached, id) {
-			return cached, procStartMark(cached)
-		}
+	n.mu.Lock()
+	a, ok := n.agents[id]
+	var cached int
+	if ok && a.PaneID != "" {
+		cached = n.panePIDs[a.PaneID].pid
+	}
+	n.mu.Unlock()
+	if cached > 0 && n.claudePIDMatchesSession(cached, id) {
+		return cached, procStartMark(cached)
 	}
 	return 0, ""
 }
@@ -456,7 +458,7 @@ func rawHerdrProcessIsClaude(p herdr.Process) bool {
 			return true
 		}
 	}
-	if claudeVersionName(p.Name) {
+	if host.ClaudeVersionName(p.Name) {
 		return true
 	}
 	started := p.Argv0
@@ -464,19 +466,6 @@ func rawHerdrProcessIsClaude(p herdr.Process) bool {
 		started = p.Argv[0]
 	}
 	return strings.Contains(strings.ToLower(p.Name), "claude") || strings.Contains(strings.ToLower(filepath.Base(started)), "claude")
-}
-
-func claudeVersionName(name string) bool {
-	parts := strings.Split(name, ".")
-	if len(parts) < 3 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" || strings.Trim(part, "0123456789") != "" {
-			return false
-		}
-	}
-	return true
 }
 
 func (n *Node) paneForegroundProcesses(ctx context.Context, pane string) ([]herdr.Process, pidNSState, string, error) {

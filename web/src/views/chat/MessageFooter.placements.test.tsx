@@ -13,6 +13,7 @@ import { connect, reset as resetStore } from "../../lib/store";
 import { usageKey } from "../../lib/turn-usage";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import {
+  uIPlacementEntryVariantID,
   uIPlacementID,
   uIPlacementManagerID,
   uIPlacementRegionID,
@@ -256,13 +257,35 @@ describe("resolveMessageFooterPlacements (pure projection)", () => {
     expect(compact.visibility["core/message.copy"]).toBe("more");
     expect(compact.visibility["core/message.star"]).toBe("more");
   });
+
+  it("projects core/message.turn-usage summary/compact variants and falls back on unknown variants", () => {
+    expect(resolveMessageFooterPlacements(undefined, "regular").turnUsageVariant).toBe("summary");
+    expect(resolveMessageFooterPlacements(makePublicSnapshot(), "regular").turnUsageVariant).toBe("summary");
+
+    const variantSnap = makePublicSnapshot({
+      overrides: [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: MESSAGE_FOOTER_REGION,
+          entries: [{ id: uIPlacementID("core/message.turn-usage"), variant: uIPlacementEntryVariantID("compact") }],
+        },
+        {
+          scope: uIPlacementScope("web:compact"),
+          region_id: MESSAGE_FOOTER_REGION,
+          entries: [{ id: uIPlacementID("core/message.turn-usage"), variant: uIPlacementEntryVariantID("unknown-style") }],
+        },
+      ],
+    });
+    expect(resolveMessageFooterPlacements(variantSnap, "regular").turnUsageVariant).toBe("compact");
+    expect(resolveMessageFooterPlacements(variantSnap, "compact").turnUsageVariant).toBe("summary");
+  });
 });
 
 describe("MessageActions + ReplyBar live `core/message.footer` integration", () => {
-  const renderReply = async () => {
+  const renderReply = async (actions = chat) => {
     await act(async () => {
       root.render(
-        <ChatActionsContext.Provider value={chat}>
+        <ChatActionsContext.Provider value={actions}>
           <LatestReplyId.Provider value="a1#0">
             <MessageActions
               text="Architecture summary ready."
@@ -281,6 +304,100 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
     });
     await flush();
   };
+
+  const sideChat: ChatActions = {
+    ...chat, parent: { draftKey: "parent", main: true, title: "Parent" },
+    promoteSideQuestion: vi.fn(), publishReview: vi.fn(),
+  };
+  const overflowLabels = () => [
+    t("chat-messagepins.open_side_panel"), t("side-question.insert"), t("side-question.promote"),
+    t("review-sharing.action"), t("chat-messageactions.pick"),
+  ];
+  const menuLabels = () => [...document.querySelectorAll('[role="menuitem"]')].map(el => el.textContent?.trim());
+
+  it("keeps released inline and context shortcuts on a legacy hub", async () => {
+    installPlacementsFetch(() => makePublicSnapshot());
+    await connectHub(false);
+    await renderReply(sideChat);
+    const [read, parent, promote, review, pick] = overflowLabels();
+    const inline = [...host.querySelectorAll("[data-reply-bar] button")].map(el => el.getAttribute("aria-label"));
+    expect(inline).toEqual(expect.arrayContaining([parent, promote]));
+    act(() => { host.querySelector("p")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+    await flush(2);
+    expect(menuLabels().filter(label => overflowLabels().includes(label!))).toEqual([read, parent, review, pick]);
+  });
+
+  it.each(["desktop", "context", "touch", "long press"])("uses the same five choices for %s even before footer adoption", async surface => {
+    const touch = surface === "touch" || surface === "long press";
+    setViewport({ phone: touch, touch });
+    const snapshot = (hidden: boolean) => {
+      const result = makePublicSnapshot({ revision: hidden ? "hide" : "show", adopted: false });
+      const bucket: UIPlacementBucket = {
+        scope: uIPlacementScope(touch ? "web:compact" : "web:regular"),
+        region_id: uIPlacementRegionID("core/message.more"),
+        entries: ["read-side-threads", "send-to-parent", "promote-side-question", "publish-review", "pick-for-forward"]
+          .map(key => ({ id: uIPlacementID("core/message." + key), binding: { hosts: ["web"] }, visibility: hidden ? "hidden" : "more" })),
+      };
+      result.layout.baseline.push(bucket);
+      result.recommendation.baseline.push(bucket);
+      return result;
+    };
+    let current = snapshot(false);
+    installPlacementsFetch(() => current);
+    await connectHub(true);
+    await renderReply(sideChat);
+    const text = host.querySelector("p")!;
+    if (surface === "long press") {
+      vi.useFakeTimers();
+      try {
+        act(() => {
+          text.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+          vi.advanceTimersByTime(451);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    } else if (surface === "context") {
+      act(() => { text.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+    } else {
+      const label = t(touch ? "chat-messageactions.more" : "chat-replybar.more_actions");
+      const bar = touch ? "[data-reply-touch-bar]" : "[data-reply-bar]";
+      act(() => host.querySelector<HTMLButtonElement>(`${bar} button[aria-label="${label}"]`)!.click());
+    }
+    await flush(3);
+    expect(menuLabels().filter(label => overflowLabels().includes(label!))).toEqual(overflowLabels());
+    current = snapshot(true);
+    FakeSocket.last.push({ type: "ui_placements_changed", owner: PUBLIC_OWNER });
+    await flush();
+    expect(menuLabels().length).toBeGreaterThan(0);
+    expect(menuLabels().filter(label => overflowLabels().includes(label!))).toEqual([]);
+    expect([...host.querySelectorAll("[data-reply-bar] button")].map(el => el.getAttribute("aria-label")))
+      .not.toContain(t("side-question.insert"));
+  });
+
+  it("shows More when selection is the only adopted action available on a user bubble", async () => {
+    const snapshot = makePublicSnapshot({ overrides: [{
+      scope: uIPlacementScope("web:regular"), region_id: MESSAGE_FOOTER_REGION,
+      entries: MESSAGE_FOOTER_ENTRY_IDS.map(id => ({ id: uIPlacementID(id), visibility: "hidden" })),
+    }] });
+    const menu: UIPlacementBucket = {
+      scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID("core/message.more"),
+      entries: [{ id: uIPlacementID("core/message.pick-for-forward"), binding: { hosts: ["web"] }, visibility: "more" }],
+    };
+    snapshot.layout.baseline.push(menu);
+    snapshot.recommendation.baseline.push(menu);
+    installPlacementsFetch(() => snapshot);
+    await connectHub(true);
+    await act(async () => root.render(
+      <ChatActionsContext.Provider value={chat}>
+        <MessageActions text="Ready" isUser side messageId="u1#0"><p>Ready</p></MessageActions>
+      </ChatActionsContext.Provider>,
+    ));
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-side-bar] button[aria-haspopup="menu"]')!.click());
+    await flush(3);
+    expect(menuLabels()).toEqual([t("chat-messageactions.pick")]);
+  });
 
   it("preserves legacy ReplyBar layout identically on older Hubs without ui_placements_v1", async () => {
     installPlacementsFetch(() => makePublicSnapshot());
@@ -550,5 +667,79 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
     expect(host.querySelector('[data-ui-placement="core/message.scroll-to-top"]')).toBeNull();
     expect(host.querySelector('[data-ui-placement="core/message.select-text"]')).not.toBeNull();
     expect(host.querySelector('[data-ui-placement="core/message.use-as-context"]')).not.toBeNull();
+  });
+
+  it("renders core/message.turn-usage compact variant with full a11y tooltip/details and suppresses empty placeholders", async () => {
+    let current = makePublicSnapshot({
+      revision: "rev-compact-1",
+      overrides: [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: MESSAGE_FOOTER_REGION,
+          entries: [{ id: uIPlacementID("core/message.turn-usage"), variant: uIPlacementEntryVariantID("compact") }],
+        },
+      ],
+    });
+    installPlacementsFetch(() => current);
+    await connectHub(true);
+    await renderReply();
+
+    const usageBtn = host.querySelector<HTMLButtonElement>("[data-reply-bar] [data-turn-usage]")!;
+    expect(usageBtn).not.toBeNull();
+    expect(usageBtn.dataset.turnUsageVariant).toBe("compact");
+    // Compact omits the trailing "tokens" word while retaining full aria-label and title.
+    expect(usageBtn.textContent).toBe("1.3K");
+    expect(usageBtn.getAttribute("aria-label")).toBe("1.3K tokens");
+    expect(usageBtn.getAttribute("title")).toBe("1.3K tokens");
+
+    // Keyboard focus still opens the details tooltip with token breakdown.
+    act(() => usageBtn.focus());
+    await flush(2);
+    expect(document.querySelector('[role="tooltip"]')).not.toBeNull();
+    act(() => usageBtn.blur());
+
+    // Unknown variant falls back cleanly to summary readout without compact marker.
+    current = makePublicSnapshot({
+      revision: "rev-compact-2",
+      overrides: [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: MESSAGE_FOOTER_REGION,
+          entries: [{ id: uIPlacementID("core/message.turn-usage"), variant: uIPlacementEntryVariantID("unknown") }],
+        },
+      ],
+    });
+    FakeSocket.last.push({ type: "ui_placements_changed", owner: PUBLIC_OWNER });
+    await flush();
+    const summaryBtn = host.querySelector<HTMLButtonElement>("[data-reply-bar] [data-turn-usage]")!;
+    expect(summaryBtn.dataset.turnUsageVariant).toBeUndefined();
+    expect(summaryBtn.textContent).toBe("1.3K tokens");
+    expect(summaryBtn.getAttribute("aria-label")).toBeNull();
+
+    // Compact with no usage data renders no empty placeholder.
+    current = makePublicSnapshot({
+      revision: "rev-compact-3",
+      overrides: [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: MESSAGE_FOOTER_REGION,
+          entries: [{ id: uIPlacementID("core/message.turn-usage"), variant: uIPlacementEntryVariantID("compact") }],
+        },
+      ],
+    });
+    FakeSocket.last.push({ type: "ui_placements_changed", owner: PUBLIC_OWNER });
+    await act(async () => {
+      root.render(
+        <ChatActionsContext.Provider value={chat}>
+          <LatestReplyId.Provider value="a1#0">
+            <MessageActions text="No usage reply." ts="2026-11-12T09:59:00Z" itemId="a1#0" bar>
+              <p>No usage reply.</p>
+            </MessageActions>
+          </LatestReplyId.Provider>
+        </ChatActionsContext.Provider>,
+      );
+    });
+    await flush();
+    expect(host.querySelector("[data-reply-bar] [data-turn-usage]")).toBeNull();
   });
 });

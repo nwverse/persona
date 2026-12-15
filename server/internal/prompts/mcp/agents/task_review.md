@@ -1,4 +1,4 @@
-Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/timer. See persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review criteria/findings/scope; evidence.wake_on for replies. Park external waits with evidence.watch. Avoid Monitor/sleep polling. Rules: persona-work references/task-review.md. needs_user also needs prior_decision (or none) and new_context.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -67,8 +67,8 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
         "type": "object",
         "required": ["met"],
         "properties": {
-          "criterion": {"type": "string", "description": "Exact text or unique prefix + …/..."},
-          "index": {"type": "integer", "minimum": 1, "description": "1-based done_when index"},
+          "criterion": {"type": "string", "description": "exact text or unique prefix…"},
+          "index": {"type": "integer", "minimum": 1, "description": "done_when, 1-based"},
           "met": {"type": "boolean"},
           "evidence": {"type": "string"},
           "artifacts": {"type":"array","maxItems":8,"items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["pr","file","image","url","deploy"]},"url":{"type":"string"},"machine_id":{"type":"string"},"path":{"type":"string"},"label":{"type":"string"},"head_oid":{"type":"string"},"build":{"type":"string"}}}}
@@ -81,8 +81,7 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
     },
     "outcome": {
       "type": "string",
-      "enum": ["done", "cannot"],
-      "description": "default done"
+      "enum": ["done", "cannot"]
     },
     "headline": {
       "type": "string",
@@ -115,13 +114,21 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
     },
     "recheck_url_if_approval_required": {
       "type": "string",
-      "description": "Job URL for timed recheck if watch needs approval. Give until."
+      "description": "job URL; set until"
     },
     "link": {
       "type": "string"
     },
     "recommend": {
       "type": "string"
+    },
+    "prior_decision": {
+      "type": "string",
+      "description": "prior owner decision/date or none"
+    },
+    "new_context": {
+      "type": "string",
+      "description": "what changed since prior decision"
     },
     "why_owner": {
       "type": "string",
@@ -137,7 +144,7 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
         "properties": {
           "label": {"type": "string"},
           "leads_to": {"type": "string", "maxLength": 80},
-          "grants_execute": {"type": "boolean", "description": "Owner card choice allows default writes."},
+          "grants_execute": {"type": "boolean", "description": "choice allows default writes."},
           "follow_up_message": {
             "type": "object",
             "required": ["channel", "identity", "target", "text"],
@@ -176,7 +183,7 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
       "type": "boolean",
       "description": "close silently"
     },
-    "delivery_review_key": { "type":"string", "description":"Latest changed-delivery key; keeps owner Pass" },
+    "delivery_review_key": { "type":"string", "description":"changed-delivery key" },
     "user_check": {
       "type": "boolean",
       "description": "owner Pass"
@@ -184,9 +191,17 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
     "deferred_scope": {
       "type": "string",
       "maxLength": 600,
-      "description": "Accepted only. No follow-up: leave needs_user unless user_check. Guided rejects; model-led advises."
+      "description": "accepted only"
     },
     "follow_up_todo_id": { "type": "string" },
+    "follow_up_mode": {
+      "type": "string",
+      "enum": ["done", "fix_now", "decide", "scheduled", "dropped"]
+    },
+    {{if .CoveredByTask}}"covered_by_todo_id": {
+      "type": "string",
+      "description": "Optional: the id of another open task that is already actively carrying the remaining work. Use with accepted (name the target in note) or parked. The source is recorded as covered by that task, no postponement card is sent, and you are woken for a look-back when the covering task closes or is cancelled. The target must exist, be open and differ from this task."
+    },{{end}}
     "reversible": {
       "type": "boolean"
     },
@@ -200,7 +215,7 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
         },
         "target": {"type": "string", "maxLength": 200},
         "wake": {"type": "string", "maxLength": 600},
-        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "owner: link card by ID or use needs_user"},
+        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "owner: card ID or needs_user"},
         "url": {"type": "string", "maxLength": 2000},
         "interaction_id": {"type": "string", "maxLength": 200},
         "pr_event": {
@@ -215,9 +230,11 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
             "command": {"type": "string", "maxLength": 4096},
             "interval_s": {"type": "integer", "minimum": 60, "default": 300},
             "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
-            "trigger": {"type": "string", "enum": ["exit_code", "changed", "match"]},
+            "trigger": {"type": "string", "enum": ["exit_code", "changed", "match", "match_any", "match_regex"]},
             "exit_code": {"type": "integer", "enum": [0, 1]},
-            "match": {"type": "string", "maxLength": 2048}
+            "match": {"type": "string", "maxLength": 2048, "description": "{{template "shared/watch_match" .}}"},
+            "match_any": {"type":"array","items":{"type":"string"}},
+            "match_regex": {"type":"string","description":"Go RE2"}
           },
           "description": "read-only check"
         },
@@ -252,7 +269,7 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
             "thread": {"type": "string"},
             "from": {"type": "array", "items": {"type": "string"}}
           },
-          "description": "someone_else: wake on reply (from req in groups)"
+          "description": "reply wake; from req in groups"
         },
         "reply": {
           "type": "object",

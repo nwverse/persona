@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -37,6 +38,8 @@ type todosList struct {
 	assistantwire.TodoClosedWindow
 	Todos  []listedTodo             `json:"todos"`
 	Counts assistantwire.TodoCounts `json:"counts"`
+	// TodoWriteSeq is the write high-water mark this list was read at; clients use it before calling a missing task gone.
+	TodoWriteSeq uint64 `json:"todo_write_seq,omitempty"`
 	// Partial: an extension's list left out a to-do it cannot be told about yet (todoUntold), which is not one that
 	// was deleted: read the list again later (#12216). Never on a device's list.
 	Partial bool `json:"partial,omitempty"`
@@ -122,7 +125,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	if err != nil {
 		return nil, err
 	}
-	_, cacheBuild := ctx.Value(todoListInputsKey{}).(*todoListInputs)
+	_, cacheBuild := todolist.InputsFromContext(ctx)
 	var reportIDs []string
 	var reports []*taskResultReport
 	for i := range list {
@@ -179,6 +182,9 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	slices.SortFunc(list, func(a, b listedTodo) int {
 		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), strings.Compare(a.ID, b.ID))
 	})
+	// The collaboration-role projection is one book read and at most one batch row read (zero while its Labs switch is
+	// off) and never one request per row.
+	s.hydrateTodoRolePipelines(ctx, list)
 	return list, nil
 }
 

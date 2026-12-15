@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -53,8 +54,12 @@ func (s *Service) askAcceptanceRound(t Todo, machine, session, reply string, aga
 		t = cur // read any delivery update written just before askAcceptance (advanceTaskReply / deploy_check)
 	}
 	a := s.acceptLines(ctx, t, machine, session, reply)
-	if r := triageLatestReview(t.Supervision); r != nil && again && r.UserCheck && r.DeferredScope != "" {
-		a.How = clip(r.DeferredScope, 120)
+	if r := triageLatestReview(t.Supervision); r != nil && again && r.UserCheck {
+		if r.FollowUpMode == taskapp.FollowUpModeDecide && r.FollowUpTodoID != "" {
+			a.How = i18n.T(s.botLang(ctx), "assistant-reports.accept_how_report_only")
+		} else if r.DeferredScope != "" {
+			a.How = clip(r.DeferredScope, 120)
+		}
 	}
 	if r := triageLatestReview(t.Supervision); r != nil && r.UserCheck {
 		a.Links = append([]visualLink(nil), r.Links...)
@@ -272,6 +277,9 @@ func (s *Service) acceptCard(ctx context.Context, t Todo, a acceptAsk, again boo
 	}
 	c.Markdown(i18n.T(l, "assistant-reports.accept_lines", i18n.Args{"changed": botcard.EscapeMarkdown(a.Changed), "link": link,
 		"how": botcard.EscapeMarkdown(how)}))
+	if notice := acceptedDeliveryNotice(l, t); notice != "" {
+		c.Markdown(botcard.EscapeMarkdown(strings.TrimSpace(notice)))
+	}
 	for _, item := range normalizedCardLinks(a.Link, a.Links) {
 		if item.URL != a.Link {
 			c.Markdown("[" + botcard.EscapeMarkdown(item.Label) + "](" + item.URL + ")")

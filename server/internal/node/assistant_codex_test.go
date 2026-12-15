@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -411,32 +412,43 @@ func TestCodexTerminalCleanupSkipsCanceledRequest(t *testing.T) {
 
 // fakeHub answers the node's calls the way the hub would: the Feishu gate config, the snapshot, and the phone's answers.
 type fakeHub struct {
-	modeSets  []proto.ModeSetEvent
-	mu        sync.Mutex
-	asked     []proto.Interaction
-	answer    func(proto.Interaction) proto.Resolution
-	deltas    []string
-	model     map[string]any        // assistant.model's answer; nil: an older hub without it
-	state     any                   // state.load's sessions value, in the hub's persisted representation
-	queried   map[string]string     // the session id the node asked about, by method
-	context   map[string]any        // assistant.context's answer; nil: just a snapshot
-	acks      []json.RawMessage     // assistant.context calls that acked view errors
-	mcp       []map[string]any      // the mcp.tools / mcp.call params relayed ("method" says which)
-	mcpTools  []proto.Tool          // optional tools list returned by mcp.tools; nil returns []proto.Tool{}
-	onModel   func()                // called as assistant.model is asked, before it answers (model_restore_test.go)
-	onContext func(context.Context) // optional isolated snapshot delay (assistant_send_latency_test.go)
-	pushed    map[string][]pushRow  // each row the node pushed (sessions.changed), by session id
+	modeSets      []proto.ModeSetEvent
+	mu            sync.Mutex
+	asked         []proto.Interaction
+	answer        func(proto.Interaction) proto.Resolution
+	deltas        []string
+	model         map[string]any    // assistant.model's answer; nil: an older hub without it
+	state         any               // state.load's sessions value, in the hub's persisted representation
+	queried       map[string]string // the session id the node asked about, by method
+	context       map[string]any    // assistant.context's answer; nil: just a snapshot
+	acks          []json.RawMessage // assistant.context calls that acked view errors
+	mcp           []map[string]any  // the mcp.tools / mcp.call params relayed ("method" says which)
+	catalogDigest string
+	onCatalog     func()
+	mcpTools      []proto.Tool          // optional tools list returned by mcp.tools; nil returns []proto.Tool{}
+	onModel       func()                // called as assistant.model is asked, before it answers (model_restore_test.go)
+	onContext     func(context.Context) // optional isolated snapshot delay (assistant_send_latency_test.go)
+	pushed        map[string][]pushRow  // each row the node pushed (sessions.changed), by session id
 	// pushedSessions is the latest full row the node pushed for each session id (including Compaction), so tests
 	// can assert the exact state clients receive.
 	pushedSessions map[string]proto.Session
 	// onApproval observes a Codex parent hint and can supply an extended resolution.
 	onApproval func(proto.Interaction, string) any
+
+	// larkErr, when set, is assistant.lark's error: a manager that cannot answer it.
+	larkErr error
 }
 
 // pushRow is a row's status in one sessions.changed push, and when it came.
 type pushRow struct {
 	status string
 	at     time.Time
+}
+
+func (h *fakeHub) setCatalog(digest string, probe func()) {
+	h.mu.Lock()
+	h.catalogDigest, h.onCatalog = digest, probe
+	h.mu.Unlock()
 }
 
 // rows are conversation id's rows in the node's pushes so far, in order.
@@ -468,6 +480,12 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 		case assistantwire.DeviceAssistantResumeCheck:
 			return map[string]any{"allowed": true}, nil
 		case "assistant.lark":
+			fh.mu.Lock()
+			err := fh.larkErr
+			fh.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
 			return proto.AssistantLark{}, nil
 		case "state.load":
 			fh.mu.Lock()
@@ -520,6 +538,15 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 			_ = json.Unmarshal(params, &p)
 			p["method"] = method
 			fh.mu.Lock()
+			if p["catalog_only"] == true {
+				digest, probe := fh.catalogDigest, fh.onCatalog
+				fh.onCatalog = nil
+				fh.mu.Unlock()
+				if probe != nil {
+					probe()
+				}
+				return map[string]any{"catalog_digest": digest}, nil
+			}
 			fh.mcp = append(fh.mcp, p)
 			tools := slices.Clone(fh.mcpTools)
 			fh.mu.Unlock()
@@ -660,7 +687,7 @@ func TestCodexStartAndTurns(t *testing.T) {
 	b, _ := json.Marshal(f.sent("thread/start")[0])
 	_ = json.Unmarshal(b, &start)
 	// No mode selected: keep the launcher's policy until the app makes an explicit choice below.
-	if start.Params.ApprovalPolicy != "" || start.Params.Sandbox != "" || !strings.HasPrefix(start.Params.DeveloperInstructions, "# 记忆") ||
+	if start.Params.ApprovalPolicy != "" || start.Params.Sandbox != "" || !strings.HasPrefix(start.Params.DeveloperInstructions, "# Memory") ||
 		strings.Contains(start.Params.DeveloperInstructions, "snapshot") { // the snapshot goes with each message, not here
 		t.Fatalf("thread/start params %+v", start.Params)
 	}
@@ -865,12 +892,9 @@ func TestUnwrapShell(t *testing.T) {
 }
 
 func TestCodexArgsAndShell(t *testing.T) {
-	args := strings.Join(codexArgs("/home/me/.persona/bin/personad", "proc-ab"), " ")
-	for _, want := range []string{`mcp_servers.persona.command="/home/me/.persona/bin/personad"`, `PERSONA_SESSION_ID="proc-ab"`,
-		"tool_timeout_sec=86400", "ignore_default_excludes=true"} {
-		if !strings.Contains(args, want) {
-			t.Errorf("args lack %s: %s", want, args)
-		}
+	args := codexTestNode(t).codexAssistantArgs("proc-ab", false)
+	if slices.Contains(args, "-c") || slices.Contains(args, "--config") {
+		t.Fatalf("unexpected process overrides: %q", args)
 	}
 	if sh := codexShell("cx_gpt"); !strings.Contains(sh, `codex "$@" app-server "${__persona_args[@]}"`) || !strings.HasSuffix(sh, "cx_gpt") {
 		t.Errorf("shell: %s", sh)
@@ -938,7 +962,7 @@ func TestCodexSharesTheAssistantMemory(t *testing.T) {
 	if got := codexMemoryPrompt(mem); !strings.Contains(got, "- [邮箱](mail.md) — 收信在 hub 上") || !strings.Contains(got, mem) {
 		t.Fatalf("memory prompt lacks the index or the directory:\n%s", got)
 	}
-	if got := codexMemoryPrompt(t.TempDir()); !strings.Contains(got, "还没有记忆") {
+	if got := codexMemoryPrompt(t.TempDir()); !strings.Contains(got, "no memories yet") {
 		t.Fatalf("empty memory: %s", got)
 	}
 	if p := codexSandboxPolicy("default", mem); p["writableRoots"].([]string)[0] != mem {
@@ -960,8 +984,10 @@ func TestCodexSharesTheAssistantMemory(t *testing.T) {
 		return d
 	}
 	n.noteModes(testThread, "default", "")
+	// The command is read as a POSIX shell line, which drops an unquoted backslash: the path goes in quoted and with
+	// forward slashes, as a shell on Windows takes it too, so the steps below run there as well (#32626).
 	res := f.request(9, "item/commandExecution/requestApproval", map[string]any{"kind": "command", "threadId": testThread,
-		"turnId": "turn-1", "itemId": "rd", "command": "/bin/zsh -lc 'timeout 20 head -n 50 " + filepath.Join(mem, "MEMORY.md") + "'", "cwd": cwd})
+		"turnId": "turn-1", "itemId": "rd", "command": "/bin/zsh -lc 'timeout 20 head -n 50 \"" + filepath.ToSlash(filepath.Join(mem, "MEMORY.md")) + "\"'", "cwd": cwd})
 	if res["decision"] != "accept" || len(fh.interactions()) != 0 {
 		t.Fatalf("reading the memory: %v, asked %d", res, len(fh.interactions()))
 	}
@@ -978,28 +1004,35 @@ func TestCodexSharesTheAssistantMemory(t *testing.T) {
 	if change(4, "fc4", filepath.Join(mem, "y.md")); len(fh.interactions()) != 3 {
 		t.Fatalf("plan mode writes nothing unasked: asked %d", len(fh.interactions()))
 	}
-	if !strings.Contains(strings.Join(codexArgs("/bin/personad", "k"), " "), "features.memories=false") {
-		t.Fatal("Codex's own memories not turned off")
+}
+
+func checkAssistantCodexFeatures(t *testing.T, args []string, want map[string]string) {
+	t.Helper()
+	got := make(map[string]string)
+	for index, arg := range args {
+		if strings.HasPrefix(arg, "features.") {
+			t.Errorf("legacy feature override: %q", arg)
+		}
+		if arg == "--enable" || arg == "--disable" {
+			got[args[index+1]] = arg
+		}
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("feature flags = %v, want %v", got, want)
 	}
 }
 
-// The ChatGPT apps of the machine's Codex sign-in are declared in full in every request (#10275): the assistant's
-// Codex starts without them, whichever MCP namespaces and compaction window it gets.
-func TestCodexAssistantStartsWithoutChatGPTApps(t *testing.T) {
-	for _, args := range [][]string{
-		codexArgs("/bin/personad", "k"),
-		codexArgs("/bin/personad", "k", 400000),
-		codexArgsForHome("/bin/personad", "k", "/home/me/.persona", false),
-	} {
-		if !slices.Contains(args, "features.apps=false") {
-			t.Fatalf("ChatGPT apps not turned off: %q", args)
-		}
-	}
+func TestCodexAssistantInheritsAppsPolicy(t *testing.T) {
+	n := codexTestNode(t)
+	checkAssistantCodexFeatures(t, n.codexAssistantArgs("proc-test", false), map[string]string{"memories": "--disable", "mcp_tool_list_changed": "--enable"})
 }
 
 func TestReadsOnlyMemory(t *testing.T) {
-	const mem = "/home/me/.claude/projects/-home-me--persona-assistant/memory"
-	const cwd = "/home/me/.persona/assistant"
+	// Absolute on every system: on Windows the same folders sit on the temp directory's drive (C:/home/me/…), so a
+	// path that climbs out of the memory is measured with Windows separators (#32626).
+	root := filepath.VolumeName(os.TempDir())
+	mem := root + "/home/me/.claude/projects/-home-me--persona-assistant/memory"
+	cwd := root + "/home/me/.persona/assistant"
 	for cmd, want := range map[string]bool{
 		"cat " + mem + "/MEMORY.md":                                     true,
 		"timeout 20 head -n 100 " + mem + "/a.md " + mem + "/MEMORY.md": true,
@@ -1022,6 +1055,38 @@ func TestReadsOnlyMemory(t *testing.T) {
 	} {
 		if got := readsOnlyMemory(cmd, cwd, mem); got != want {
 			t.Errorf("readsOnlyMemory(%q) = %v, want %v", cmd, got, want)
+		}
+	}
+}
+
+// allUnder measures a path against the memory in the system's own separators: on Windows filepath.Rel answers ..\x
+// for a path outside it, which a "../" test let through, so Codex's edits anywhere on that drive went unasked (#32626).
+func TestAllUnderKeepsToTheMemory(t *testing.T) {
+	root := t.TempDir()
+	mem := filepath.Join(root, ".claude", "projects", "assistant", "memory")
+	cwd := filepath.Join(root, ".persona", "assistant")
+	for _, d := range []string{filepath.Join(mem, "sub"), cwd, filepath.Join(root, "project")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		paths []string
+		want  bool
+	}{
+		{[]string{filepath.Join(mem, "a.md")}, true},
+		{[]string{filepath.Join(mem, "sub", "b.md"), filepath.Join(mem, "MEMORY.md")}, true},
+		{[]string{filepath.Join(mem, "..", "memory", "a.md")}, true},
+		{[]string{mem}, false},
+		{[]string{filepath.Join(mem, "..", "evil.md")}, false},
+		{[]string{filepath.Join(root, "project", "main.go")}, false},
+		{[]string{filepath.Join(mem, "a.md"), filepath.Join(cwd, "notes.md")}, false},
+		{[]string{filepath.Join("..", "memory", "a.md")}, false}, // from cwd: the assistant's folder, not the memory
+		{[]string{filepath.Join("..", "..", ".claude", "projects", "assistant", "memory", "a.md")}, true},
+		{nil, false},
+	} {
+		if got := allUnder(tc.paths, cwd, mem); got != tc.want {
+			t.Errorf("allUnder(%q) = %v, want %v", tc.paths, got, tc.want)
 		}
 	}
 }
@@ -1083,7 +1148,8 @@ func TestCodexGetsRealWritableRoots(t *testing.T) {
 				t.Fatalf("memory %s, want %s", mem, want)
 			}
 			// A path written through the link (an older turn's) is still inside the memory, and nothing climbs out.
-			if !readsOnlyMemory("cat "+filepath.Join(shown, "MEMORY.md"), root, mem) || !allUnder([]string{filepath.Join(shown, "new.md")}, root, mem) ||
+			// The command is a POSIX shell line: the path goes in quoted and with forward slashes, as on Windows too (#32626).
+			if !readsOnlyMemory("cat \""+filepath.ToSlash(filepath.Join(shown, "MEMORY.md"))+"\"", root, mem) || !allUnder([]string{filepath.Join(shown, "new.md")}, root, mem) ||
 				allUnder([]string{filepath.Join(shown, "..", "evil.md")}, root, mem) {
 				t.Fatalf("memory paths through %s are not matched against %s", shown, mem)
 			}

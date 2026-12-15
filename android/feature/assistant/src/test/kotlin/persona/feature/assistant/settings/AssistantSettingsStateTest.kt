@@ -90,6 +90,8 @@ class AssistantSettingsStateTest {
                 promptRuntimeSlim = update.promptRuntimeSlim ?: config.promptRuntimeSlim,
                 promptContextDedup = update.promptContextDedup ?: config.promptContextDedup,
                 promptWorkerSlim = update.promptWorkerSlim ?: config.promptWorkerSlim,
+                scheduleConclusionRelay = update.scheduleConclusionRelay ?: config.scheduleConclusionRelay,
+                scheduleLauncherFallback = update.scheduleLauncherFallback ?: config.scheduleLauncherFallback,
                 interjectBackground = update.interjectBackground ?: config.interjectBackground,
             )
             return updateAnswer?.invoke(update) ?: config
@@ -993,11 +995,20 @@ class AssistantSettingsStateTest {
     @Test fun promptSlimWritesOnlyItsFieldConfirmsEchoAndRollsBackOnRefusal() = runTest {
         val api = FakeApi().apply {
             config = config.copy(manager = "assistant", orchestrationPolicy = OrchestrationPolicy.Guided,
-                promptRuntimeSlim = false, promptContextDedup = false, promptWorkerSlim = true)
+                promptRuntimeSlim = false, promptContextDedup = false, promptWorkerSlim = true, scheduleConclusionRelay = false,
+                scheduleLauncherFallback = false)
         }
         val state = AssistantSettingsState(api, Zone())
         state.load()
 
+        assertTrue(state.setPromptSlim(PromptSlimSwitch.ConclusionRelay, true))
+        assertEquals(listOf(AssistantConfigUpdate(scheduleConclusionRelay = true)), api.updates)
+        assertEquals(true, state.state.value.config?.scheduleConclusionRelay)
+        api.updates.clear()
+        assertTrue(state.setPromptSlim(PromptSlimSwitch.LauncherFallback, true))
+        assertEquals(listOf(AssistantConfigUpdate(scheduleLauncherFallback = true)), api.updates)
+        assertEquals(true, state.state.value.config?.scheduleLauncherFallback)
+        api.updates.clear()
         assertTrue(state.setPromptSlim(PromptSlimSwitch.RuntimeSlim, true))
         assertEquals(listOf(AssistantConfigUpdate(promptRuntimeSlim = true)), api.updates)
         assertEquals(true, state.state.value.config?.promptRuntimeSlim)
@@ -1022,7 +1033,8 @@ class AssistantSettingsStateTest {
     @Test fun promptSlimIsReadOnlyWhereAutonomousTurnedItOnAndIgnoredOnAnOlderHub() = runTest {
         val api = FakeApi().apply {
             config = config.copy(manager = "assistant", orchestrationPolicy = OrchestrationPolicy.Autonomous,
-                promptRuntimeSlim = true, promptContextDedup = true, promptWorkerSlim = true)
+                promptRuntimeSlim = true, promptContextDedup = true, promptWorkerSlim = true, scheduleConclusionRelay = true,
+                scheduleLauncherFallback = true)
         }
         val state = AssistantSettingsState(api, Zone())
         state.load()
@@ -1119,5 +1131,21 @@ class AssistantSettingsStateTest {
         state.setInterjectBackground(false)
         assertEquals(true, state.state.value.config?.interjectBackground)
         assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun followUpBehaviorCopyCoversAssistantAndAgentsInAllLocales() {
+        val locales = listOf(
+            Triple(java.util.Locale.ENGLISH, "Assistant", "Agents"),
+            Triple(java.util.Locale.SIMPLIFIED_CHINESE, "助手", "Agent"),
+            Triple(java.util.Locale.JAPANESE, "アシスタント", "エージェント"),
+        )
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        for ((locale, assistantWord, agentWord) in locales) {
+            val cfg = android.content.res.Configuration(app.resources.configuration).apply { setLocale(locale) }
+            val localized = app.createConfigurationContext(cfg).resources
+            val caption = localized.getString(persona.feature.assistant.R.string.assistant_settings_follow_up_behavior_caption)
+            assertTrue("Expected '$assistantWord' in ${locale.language} caption: $caption", caption.contains(assistantWord))
+            assertTrue("Expected '$agentWord' in ${locale.language} caption: $caption", caption.contains(agentWord))
+        }
     }
 }

@@ -167,7 +167,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		s.conversationAttention().Refresh(sess, mainSession, mainMachine)
 	}
 	if len(list) > 0 && (len(before) == 0 || reconnected) {
-		go s.recheckMissingReplies(context.Background(), machine, list)
+		go s.recheckMissingReplies(context.Background(), machine, list, ownerTurnMax)
 	}
 	for _, ref := range inlineUpdates {
 		s.inOrder(func() { go s.viewsComp().RegisterInlineTurn(context.Background(), ref) })
@@ -419,7 +419,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	if s.directionTreeMachine(machine) && !s.todoRunsOn(machine) {
 		s.directionTreeSoon()
 	}
-	s.todoRunsChanged(machine) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
+	s.todoRunsChanged(machine, true) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
 	if err := s.hub.Tell(event, payload); err != nil && hello.SessionsPatch {
 		f.sent.Forget(machine) // the next change may only be sent against a list known to have been written
 	}
@@ -709,7 +709,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		list[i].TurnError, list[i].TurnErrorKind = turnError(list[i])
 		// A task Agent's turn with no output: interrupted or stopped, not done (silent_turns.go, #10187).
 		putQuietTurn(&list[i], quiet, lang)
-		decorateLimit(&list[i]) // a subscription's usage limit and when it resets (usage_limit.go)
+		decorateLimit(&list[i]) // a subscription's usage limit and when it resets (limitwait)
 		list[i].TurnErrorCode = sessionTurnErrorCode(list[i])
 		putUpstreamTurn(&list[i], upstream)
 		if list[i].TurnError != "" {

@@ -40,6 +40,12 @@ type DirectionLeadHost interface {
 	IsDirectionLead(ctx context.Context, sid string) bool
 }
 
+// DirectionLeadsHost lists the direction leads, so GET /api/v1/model-config/direction-pins can name the ones a client
+// may pin. A host without it lists none (the pins are still listed).
+type DirectionLeadsHost interface {
+	DirectionLeads(ctx context.Context) []string
+}
+
 func (c *Component) isDirectionLead(ctx context.Context, sid string) bool {
 	h, ok := c.host.(DirectionLeadHost)
 	return ok && sid != "" && h.IsDirectionLead(ctx, sid)
@@ -113,10 +119,51 @@ func (c *Component) writeDirectionPin(ctx context.Context, dir string, pin *assi
 			return false, err
 		}
 		if updated {
+			c.dropDirectionPinCache()
+			c.host.Publish(ctx) // a lead's model_pick.pinned follows its pin
 			return true, nil
 		}
 	}
 	return false, ErrModelConflict
+}
+
+// MigrateDirectionPin moves a direction model pin from old direction conversation from to replacement to
+// when from has a pin and to does not. A store without revision checks is a no-op.
+func (c *Component) MigrateDirectionPin(ctx context.Context, from, to string) error {
+	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
+	if from == "" || to == "" || from == to {
+		return nil
+	}
+	store, ok := c.host.Store().(overrideStore)
+	if !ok {
+		return nil
+	}
+	for range 2 {
+		pins, revision, err := c.readDirectionPins(ctx)
+		if err != nil {
+			return err
+		}
+		pin, had := pins[from]
+		if !had || pin.Provider == "" {
+			return nil
+		}
+		next := maps.Clone(pins)
+		delete(next, from)
+		if existing, exists := next[to]; !exists || existing.Provider == "" {
+			pin.DirectionID = wireids.SessionID(to)
+			next[to] = pin
+		}
+		_, updated, err := store.CompareSettingsRevisions(ctx, map[string]int64{DirectionPinsKey: revision}, map[string]any{DirectionPinsKey: next})
+		if err != nil {
+			return err
+		}
+		if updated {
+			c.dropDirectionPinCache()
+			c.host.Publish(ctx)
+			return nil
+		}
+	}
+	return ErrModelConflict
 }
 
 func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDirectionPins, error) {
@@ -129,6 +176,14 @@ func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDi
 		if pin := pins[id]; pin.Provider != "" {
 			pin.DirectionID = wireids.SessionID(id)
 			out.Pins = append(out.Pins, pin)
+		}
+	}
+	if h, ok := c.host.(DirectionLeadsHost); ok {
+		out.Leads = []assistantwire.ModelDirectionLead{}
+		for _, id := range h.DirectionLeads(ctx) {
+			title, _, _ := c.switchAllConversation(ctx, "", id)
+			out.Leads = append(out.Leads, assistantwire.ModelDirectionLead{DirectionID: wireids.SessionID(id), Title: cmp.Or(title, id),
+				Pinned: pins[id].Provider != ""})
 		}
 	}
 	return out, nil

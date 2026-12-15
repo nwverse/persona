@@ -6,8 +6,8 @@ import { splitInlineTrailer } from "./inline-mentions";
 // words before the next message as the answer.
 
 import { t } from "../i18n";
-import { errorSignature, CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
-import { foldCompactions, isCompaction, isCompactionCommand } from "./compaction";
+import { errorSignature, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, MEDIA_BUDGET_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
+import { foldCompactions, isCompaction, isCompactionCommand, isStandaloneCompaction } from "./compaction";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
@@ -83,7 +83,7 @@ export interface SideRequest {
 export const SIDE_REQUEST_KIND = "side-conversation";
 const SIDE_MARKER = /<persona-side-conversation\s*\/>[^\S\n]*\n?/g;
 
-/** A <persona-file kind="video" path="…" name="…" size="…" duration="…"/> in a message (docs/protocol/protocol.md "Sending video"). */
+/** A <persona-file kind="video" path="…" name="…" size="…" duration="…"/> in a message (docs/protocol/protocol.md "Sending videos"). */
 export interface AttachedFile {
   kind: string; // video | audio | image | file
   path: string; // on the session's machine
@@ -989,10 +989,11 @@ export function buildBlocks(items: readonly Item[], background = false, wide = f
       continue;
     }
     // a compaction is a divider of its own after the exchange; in the middle of work (more of it follows) it stays a
-    // step of that work, so an auto-compaction does not split the exchange
+    // step of that work, so an auto-compaction does not split the exchange. A standalone compaction (/compact, manual,
+    // or idle) always closes the exchange before it so post-checkpoint continuation never swallows the prior answer.
     if (isCompaction(it)) {
       const next = items[i + 1];
-      if (cur && next && !isUserInput(next)) {
+      if (cur && next && !isUserInput(next) && !isStandaloneCompaction(it)) {
         add(cur, it);
         continue;
       }
@@ -1414,13 +1415,14 @@ export function withSessionTurnError(
   if (!raw || session.turn_error_kind === "stopped") return lines;
   const last = lines[lines.length - 1];
   if (last.kind === "apiError" || (last.kind === "notice" && isInterruptNotice(last.item))) return lines;
-  const parsed = parseAPIError(raw) ?? parseRetryAPIError(raw);
-  if (!parsed) return lines;
-
   const kind = session.turn_error_kind;
   const code = session.turn_error_code;
+  const parsed: APIErrorInfo | null = code === CONTEXT_STALLED_CODE
+    ? { raw, code, transient: false, reason: t("lib-api-errors.context_stalled") }
+    : parseAPIError(raw) ?? parseRetryAPIError(raw);
+  if (!parsed) return lines;
   let transient = parsed.transient;
-  if (kind === "unrecoverable" || kind === "user" || code === "compaction_sealed" || code === IMAGE_LIMIT_CODE || code === CONTEXT_TOO_LONG_CODE) {
+  if (kind === "unrecoverable" || kind === "user" || code === "compaction_sealed" || code === MEDIA_BUDGET_CODE || code === IMAGE_LIMIT_CODE || code === CONTEXT_TOO_LONG_CODE) {
     transient = false;
   } else if (kind === "transient" || kind === "no_output") {
     transient = true;

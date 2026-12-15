@@ -317,9 +317,7 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlap(t *testing.T) {
 
 		// Ordinary space conversation sees its own /tmp subagent and its pending card, not sibling's or main's.
 		list, err := runJSON(t, s, "space-conv", "agents_list", map[string]any{"state": "all"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		if !strings.Contains(list, sub1.SessionID) || !strings.Contains(list, "ix_sub1_card") {
 			t.Fatalf("space-conv agents_list missing own subagent or card:\n%s", list)
 		}
@@ -327,25 +325,23 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlap(t *testing.T) {
 			t.Fatalf("space-conv agents_list leaked sibling or main agent:\n%s", list)
 		}
 
-		// Space lead with scope=space sees every space conversation's subagents and pending cards.
-		leadList, err := runJSON(t, s, "space-lead", "agents_list", map[string]any{"state": "all", "scope": "space"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, want := range []string{sub1.SessionID, "ix_sub1_card", sub2.SessionID, "ix_sub2_card"} {
-			if !strings.Contains(leadList, want) {
-				t.Fatalf("space-lead scope=space missing %q:\n%s", want, leadList)
+		// The default scope and explicit space scope expose the same custody boundary.
+		for _, args := range []map[string]any{{"state": "all"}, {"state": "all", "scope": "space"}} {
+			leadList, err := runJSON(t, s, "space-lead", "agents_list", args)
+			mustDo(t, err)
+			for _, want := range []string{sub1.SessionID, "ix_sub1_card", sub2.SessionID, "ix_sub2_card"} {
+				if !strings.Contains(leadList, want) {
+					t.Fatalf("space-lead scope=space missing %q:\n%s", want, leadList)
+				}
 			}
-		}
-		if strings.Contains(leadList, mainAgent.SessionID) {
-			t.Fatalf("space-lead scope=space leaked main agent:\n%s", leadList)
+			if strings.Contains(leadList, mainAgent.SessionID) {
+				t.Fatalf("space-lead scope=space leaked main agent:\n%s", leadList)
+			}
 		}
 
 		// Main defaults to all and sees mainAgent plus custody-tracked subagents.
 		mainList, err := runJSON(t, s, "conv1", "agents_list", map[string]any{"state": "all"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		for _, want := range []string{mainAgent.SessionID, sub1.SessionID, sub2.SessionID} {
 			if !strings.Contains(mainList, want) {
 				t.Fatalf("main default agents_list missing %q:\n%s", want, mainList)
@@ -415,13 +411,14 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlap(t *testing.T) {
 		s.todos.mu.Unlock()
 
 		// Main is authorized -> suggests agent_send.
-		mainErr := s.overlapErrorForMatch(ctx, "conv1", 0, PlanTask{}, todo, assistantwire.PlanOverlapCertaintySuspected, false, false)
+		match := s.makeOverlapMatch(ctx, 0, assistantwire.PlanOverlapCertaintySuspected, false, todo)
+		mainErr := s.overlapErrorForMatch(ctx, "conv1", PlanTask{}, match)
 		if !strings.Contains(mainErr.Error(), "Use agent_send to machine=box session_id=worker-main-1") {
 			t.Fatalf("authorized caller overlap missing agent_send suggestion: %v", mainErr)
 		}
 
 		// Unrelated space conversation is NOT authorized -> omits agent_send suggestion.
-		spaceErr := s.overlapErrorForMatch(ctx, "space-conv", 0, PlanTask{}, todo, assistantwire.PlanOverlapCertaintySuspected, false, false)
+		spaceErr := s.overlapErrorForMatch(ctx, "space-conv", PlanTask{}, match)
 		if strings.Contains(spaceErr.Error(), "agent_send") {
 			t.Fatalf("unauthorized caller overlap still suggested agent_send: %v", spaceErr)
 		}

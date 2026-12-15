@@ -73,10 +73,14 @@ const MCPScopeDesktop = "desktop"
 const ReadonlyReportTokenEnv = "PERSONA_READONLY_REPORT_TOKEN"
 
 type Request struct {
-	CompactScheduleOnce bool                            `json:"compact_schedule_once,omitempty"`
-	WithSOTASurface     bool                            `json:"with_sota_surface,omitempty"`
-	SOTAClient          *assistantwire.SOTAClientBudget `json:"sota_client,omitempty"`
-	Kind                string                          `json:"kind"`
+	ClientSchemaHash     string                          `json:"client_schema_hash,omitempty"`
+	ClientSchemaSOTA     bool                            `json:"client_schema_sota,omitempty"`
+	ClientSchemaCompact  bool                            `json:"client_schema_compact,omitempty"`
+	CompactScheduleOnce  bool                            `json:"compact_schedule_once,omitempty"`
+	WithSOTASurface      bool                            `json:"with_sota_surface,omitempty"`
+	WithSOTASurfaceScene bool                            `json:"with_sota_surface_scene,omitempty"`
+	SOTAClient           *assistantwire.SOTAClientBudget `json:"sota_client,omitempty"`
+	Kind                 string                          `json:"kind"`
 	// Locale is an optional display language for reports such as kind=preflight. Older nodes ignore it; absent keeps
 	// their legacy zh-Hans wording. Machine protocol fields never use it.
 	Locale    string          `json:"locale,omitempty"`
@@ -112,6 +116,9 @@ type Request struct {
 	// Attempt is the hook process's own id, the same on each reconnect; Resume marks those reconnects.
 	Attempt string `json:"attempt,omitempty"`
 	Resume  bool   `json:"resume,omitempty"`
+	// WriteBoundary: a PreToolUse hook of a conversation started with the main conversation's write boundary
+	// (PERSONA_MAIN_WRITE_BOUNDARY): a node that cannot check one of its writes refuses it. Older nodes ignore it.
+	WriteBoundary bool `json:"write_boundary,omitempty"`
 	// CreatedAt identifies the resumable hook occurrence across node reconnects.
 	// Older nodes ignore it and retain their legacy reconstruction behavior.
 	CreatedAt *time.Time `json:"created_at,omitempty"`
@@ -119,7 +126,8 @@ type Request struct {
 	AgentPID   int    `json:"agent_pid,omitempty"`
 	AgentStart string `json:"agent_start,omitempty"`
 	// ReportOnly: the hook is one of the global report-only entries (node/globalhooks.go), which never ask the phone.
-	ReportOnly bool `json:"report_only,omitempty"`
+	ReportOnly    bool `json:"report_only,omitempty"`
+	ResultContext bool `json:"result_context,omitempty"`
 	// AwayOK: the client takes {"away":true} (a resident node in standby) for no node. An older `personad mcp` does
 	// not, so standby gives one without it the answer of a node that cannot reach its manager.
 	AwayOK bool `json:"away_ok,omitempty"`
@@ -310,4 +318,27 @@ func NewAttempt() string {
 	b[6] = b[6]&0x0f | 0x40
 	b[8] = b[8]&0x3f | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// MCPCallParams builds the hub envelope using the node's verified caller.
+// Business arguments never supply discovery metadata.
+func (req Request) MCPCallParams(mcpSID string, assistant, guest bool, opID string) map[string]any {
+	params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
+		"assistant": assistant, "guest": guest, "op_id": opID}
+	if req.ClientSchemaHash != "" {
+		params["client_schema_hash"] = req.ClientSchemaHash
+		if req.ClientSchemaSOTA {
+			params["client_schema_sota"] = true
+		}
+		if req.ClientSchemaCompact {
+			params["client_schema_compact"] = true
+		}
+	}
+	if req.CompactScheduleOnce && req.Name == "schedule_followup" && assistant && !guest {
+		params["compact_schedule_once"] = true
+	}
+	if req.Via.Valid() {
+		params["via"] = req.Via
+	}
+	return params
 }

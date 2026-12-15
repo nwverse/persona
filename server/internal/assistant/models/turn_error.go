@@ -66,6 +66,9 @@ func TurnErrorCode(text string) string {
 		// Before the classes below: a gateway's words for it may say "not supported" next to "model". The node resent
 		// the turn once with every tool loaded and starts the conversation that way from now on (#10365).
 		return proto.TurnErrorToolSearchUnsupported
+	case assistantwire.InlineMediaBudgetErrorText(t):
+		// Accumulated mixed media (video/image/audio/PDF) exceeded Antigravity's inline media budget (#32515).
+		return proto.TurnErrorMediaBudgetExceeded
 	case assistantwire.ImageLimitErrorText(t):
 		// Accumulated pictures pushed the request past the model API's size or multi-image limit (#13045).
 		return proto.TurnErrorImagesTooLarge
@@ -120,6 +123,10 @@ func SessionTurnErrorCode(c proto.Session) string {
 			return proto.TurnErrorModelFallbackUnavailable
 		}
 	}
+	// Only the runtime can distinguish repeated timeouts from a single slow request.
+	if c.TurnErrorCode == proto.TurnErrorContextStalled && c.TurnErrorKind == proto.TurnErrorUser {
+		return c.TurnErrorCode
+	}
 	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
 	if code == "" && RuntimeStepDesync(c) {
 		return proto.TurnErrorRuntimeStepDesync
@@ -159,7 +166,7 @@ func SignedOut(c proto.Session) bool {
 // agent's record says so).
 func UserTurnError(code string) bool {
 	switch code {
-	case proto.TurnErrorNotLoggedIn, proto.TurnErrorAuthFailed, proto.TurnErrorModelRoute, proto.TurnErrorModelFallbackUnavailable, proto.TurnErrorImagesTooLarge, proto.TurnErrorContextTooLong:
+	case proto.TurnErrorNotLoggedIn, proto.TurnErrorAuthFailed, proto.TurnErrorModelRoute, proto.TurnErrorModelFallbackUnavailable, proto.TurnErrorImagesTooLarge, proto.TurnErrorMediaBudgetExceeded, proto.TurnErrorContextStalled, proto.TurnErrorContextTooLong:
 		return true
 	}
 	return false
@@ -193,14 +200,14 @@ func TurnErrorTransient(c proto.Session) bool {
 		return false
 	}
 	if code := SessionTurnErrorCode(c); safetyrefusal.BlocksAutoRetry(c, code) || code == proto.TurnErrorImagesTooLarge ||
-		code == proto.TurnErrorContextTooLong ||
+		code == proto.TurnErrorMediaBudgetExceeded || code == proto.TurnErrorContextTooLong ||
 		code == proto.TurnErrorModelRoute && !modelretry.GatewayOrUpstreamFailure(c.TurnError) {
 		return false
 	}
 	if RuntimeStepDesync(c) {
 		return true // the runtime says it cancelled its own steps: CANCELED in the text is no one's cancel (#18239)
 	} else if UpstreamInvalidArgument(c) {
-		return false // transient to its runtime, but the manager never continues it by itself (turn_error_desync.go)
+		return false // transient to its runtime; only autonomous recovers it within bounds (turn_error_desync.go)
 	}
 	switch c.TurnErrorKind {
 	case proto.TurnErrorTransient:
@@ -251,6 +258,9 @@ var (
 
 // PermanentUserError reports whether retrying the same input cannot fix the error.
 func PermanentUserError(text string) bool {
+	if assistantwire.InlineMediaBudgetErrorText(text) {
+		return true
+	}
 	text = strings.ToLower(text)
 	return userErrorStatus.MatchString(text) || slices.ContainsFunc(userErrorWords, func(word string) bool {
 		return strings.Contains(text, word)

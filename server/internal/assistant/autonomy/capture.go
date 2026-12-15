@@ -3,7 +3,10 @@ package autonomy
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -90,8 +93,11 @@ func ExecuteHubCard(ctx context.Context, engine *Engine, st SettingStore, caller
 	if !gate.Allowed() {
 		return proto.Resolution{}, false
 	}
-	if engine != nil && st != nil {
-		_, _ = engine.Record(ctx, st, NewCardAuditInput(caller, gate, ix))
+	if engine == nil || st == nil {
+		return proto.Resolution{}, false
+	}
+	if _, err := engine.Record(ctx, st, NewCardAuditInput(caller, gate, ix)); err != nil {
+		return proto.Resolution{}, false
 	}
 	return AutonomousCardResolution(proto.IxPermission), true
 }
@@ -103,8 +109,11 @@ func ExecuteAgentCard(ctx context.Context, engine *Engine, st SettingStore, call
 	if !gate.Allowed() {
 		return proto.Resolution{}, false
 	}
-	if engine != nil && st != nil {
-		_, _ = engine.Record(ctx, st, NewCardAuditInput(caller, gate, ix))
+	if engine == nil || st == nil {
+		return proto.Resolution{}, false
+	}
+	if _, err := engine.Record(ctx, st, NewCardAuditInput(caller, gate, ix)); err != nil {
+		return proto.Resolution{}, false
 	}
 	return AutonomousCardResolution(ix.Kind), true
 }
@@ -115,10 +124,86 @@ func ExecuteParkWatch(ctx context.Context, engine *Engine, st SettingStore, call
 	if !gate.Allowed() {
 		return false
 	}
-	if engine != nil && st != nil {
-		_, _ = engine.Record(ctx, st, NewAuditInput(caller, gate.ActionKind(), "park_watch", gate.Target(), command).WithBeforeAfter("watch_approval", "admitted"))
+	if engine == nil || st == nil {
+		return false
+	}
+	if _, err := engine.Record(ctx, st, NewAuditInput(caller, gate.ActionKind(), "park_watch", gate.Target(), command).WithBeforeAfter("watch_approval", "admitted")); err != nil {
+		return false
 	}
 	return true
+}
+
+// ParseParkWatchRequester recovers the server-attested requester (machine, session) of a parked
+// watch from AgentWait or Evidence.RecordedBy. Returns ok=false when no requester is recorded.
+func ParseParkWatchRequester(agentWaitMachine, agentWaitSession, recordedBy string, agentMachine func(session string) string) (machine, session string, ok bool) {
+	if s := strings.TrimSpace(agentWaitSession); s != "" {
+		m := strings.TrimSpace(agentWaitMachine)
+		if m == "" && agentMachine != nil {
+			m = strings.TrimSpace(agentMachine(s))
+		}
+		return m, s, true
+	}
+	rb := strings.TrimSpace(recordedBy)
+	if rb == "" {
+		return "", "", false
+	}
+	if s, isAgent := strings.CutPrefix(rb, "agent:"); isAgent {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return "", "", false
+		}
+		m := ""
+		if agentMachine != nil {
+			m = strings.TrimSpace(agentMachine(s))
+		}
+		return m, s, true
+	}
+	return "", rb, true
+}
+
+// AuthorizeParkWatchExecution evaluates whether a parked watch command may execute now without
+// writing a new audit entry. Callers must reclassify risk immediately before calling this.
+// Low-risk commands execute directly; high-risk commands require the opt-in auto-approve setting,
+// an exact durable approval, or a live autonomous caller evaluation. Forbidden or unknown risks
+// are always denied.
+func AuthorizeParkWatchExecution(
+	ctx context.Context,
+	risk, machine, command string,
+	settingAllowed bool,
+	approvedFn func(context.Context, string, string) (bool, error),
+	autonomousCaller func() (TrustDecision, bool),
+) (allowed bool, reason string, err error) {
+	switch strings.ToLower(strings.TrimSpace(risk)) {
+	case "low":
+		return true, "low_risk", nil
+	case "high":
+	case "forbidden":
+		return false, "forbidden_park_watch_command", nil
+	default:
+		return false, "unknown_park_watch_risk", nil
+	}
+	if settingAllowed {
+		return true, "park_watch_auto_approve", nil
+	}
+	if approvedFn == nil {
+		return false, "approval_store_unavailable", nil
+	}
+	approved, err := approvedFn(ctx, machine, command)
+	if err != nil {
+		return false, "approval_store_error", err
+	}
+	if approved {
+		return true, "exact_approval", nil
+	}
+	if autonomousCaller == nil {
+		return false, "approval_required", nil
+	}
+	caller, ok := autonomousCaller()
+	if !ok {
+		return false, "missing_watch_requester", nil
+	}
+	gate := EvaluateParkWatch(caller, risk, machine, command)
+	return gate.Allowed(), gate.Reason(), nil
 }
 
 // ExecuteRoutineCheck evaluates a schedule_routine run_if command card and records its audit entry when allowed.
@@ -136,8 +221,11 @@ func ExecuteRoutineCheck(ctx context.Context, engine *Engine, st SettingStore, c
 	if !gate.Allowed() {
 		return proto.Resolution{}, false
 	}
-	if engine != nil && st != nil {
-		_, _ = engine.Record(ctx, st, NewAuditInput(caller, gate.ActionKind(), "schedule_routine", gate.Target(), params.Command).WithBeforeAfter("run_if_approval", "approved"))
+	if engine == nil || st == nil {
+		return proto.Resolution{}, false
+	}
+	if _, err := engine.Record(ctx, st, NewAuditInput(caller, gate.ActionKind(), "schedule_routine", gate.Target(), params.Command).WithBeforeAfter("run_if_approval", "approved")); err != nil {
+		return proto.Resolution{}, false
 	}
 	return AutonomousCardResolution(proto.IxPermission), true
 }
@@ -182,12 +270,6 @@ func ExecutePreparedCard(
 		}
 	}
 
-	autoRes := AutonomousCardResolution(proto.IxPermission)
-	text, err := op.Apply(ctx, autoRes)
-	if err != nil {
-		return approvalops.Outcome{}, err
-	}
-
 	target := gate.Target()
 	summary := ix.Summary
 	if IsRedactedAuditKind(gate.ActionKind()) {
@@ -197,6 +279,44 @@ func ExecutePreparedCard(
 		summary, _, _ = RedactedAuditSummary(gate.ActionKind(), ix.ToolName, target)
 	}
 	in := NewAuditInput(caller, gate.ActionKind(), ix.ToolName, target, summary)
+	if engine == nil || st == nil || !gate.Allowed() {
+		return approvalops.Outcome{}, ErrRollbackUnavailable
+	}
+	runtimePatch := op.ExtensionConfig != nil && gate.Reason() == "runtime_patch"
+	if runtimePatch {
+		in = NewAuditInput(caller, gate.ActionKind(), ix.ToolName, target, "Extension runtime settings")
+	}
+	entry, err := engine.Record(ctx, st, in.WithBeforeAfter("requested", "authorized"))
+	if err != nil {
+		return approvalops.Outcome{}, err
+	}
+	failed := func(cause error) (approvalops.Outcome, error) {
+		// A canceled request must not prevent finalizing an already recorded decision.
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if auditErr := engine.complete(finish, st, entry.ID, in.WithBeforeAfter("requested", "failed")); auditErr != nil {
+			return approvalops.Outcome{}, errors.Join(cause, auditErr)
+		}
+		return approvalops.Outcome{}, cause
+	}
+	if runtimePatch {
+		id, base, b, a := op.ExtensionConfig.Snapshot()
+		rev, err := op.ExtensionConfig.Commit(ctx)
+		if err != nil {
+			return failed(err)
+		}
+		spec := NewExtensionConfigRollbackSpec(id, base, rev, b, a)
+		if spec == nil {
+			return approvalops.Outcome{}, ErrRollbackUnavailable
+		}
+		err = engine.complete(ctx, st, entry.ID, in.WithRollback(spec).WithBeforeAfter("previous configuration", "updated"))
+		return approvalops.Outcome{Text: target + " updated."}, err
+	}
+	text, err := op.Apply(ctx, AutonomousCardResolution(proto.IxPermission))
+	if err != nil {
+		return failed(err)
+	}
+
 	var beforeSum, afterSum string
 	var spec *RollbackSpec
 
@@ -268,10 +388,8 @@ func ExecutePreparedCard(
 	}
 
 	in = in.WithBeforeAfter(beforeSum, afterSum).WithRollback(spec)
-	if engine != nil && st != nil {
-		if _, recErr := engine.Record(ctx, st, in); recErr != nil && hooks.logf != nil {
-			hooks.logf("autonomy audit %s (%s): %v", gate.ActionKind(), ix.ToolName, recErr)
-		}
+	if err := engine.complete(ctx, st, entry.ID, in); err != nil {
+		return approvalops.Outcome{Text: text}, err
 	}
 	return approvalops.Outcome{Text: text}, nil
 }
@@ -370,4 +488,35 @@ func extractGenericBeforeAfter(toolInput json.RawMessage, appliedText string) (b
 		after = clipRunes(oneLine(appliedText), 240)
 	}
 	return before, after
+}
+
+func PhoneAudit(caller TrustDecision, name string, args json.RawMessage, privacy func() bool) (*AuditInput, bool) {
+	gate := EvaluatePhoneWrite(caller, name, args, privacy)
+	if !gate.Allowed() {
+		return nil, false
+	}
+	sum, before, after := RedactedAuditSummary(gate.ActionKind(), name, gate.Target())
+	in := NewAuditInput(caller, gate.ActionKind(), name, gate.Target(), sum).WithBeforeAfter(before, after)
+	return &in, true
+}
+func (e *Engine) RecordPhone(ctx context.Context, st SettingStore, in *AuditInput, failed bool) {
+	if in == nil || st == nil {
+		return
+	}
+	audit := *in
+	if failed {
+		audit.afterSummary = "phone_error (payload redacted)"
+	}
+	_, _ = e.Record(ctx, st, audit)
+}
+func (e *Engine) RecordPlan(ctx context.Context, st SettingStore, caller TrustDecision, outbound bool, step string, eligible bool, id string, count int, requested bool) bool {
+	if !eligible && !caller.Allowed() {
+		return false
+	}
+	gate := EvaluateTaskPlan(caller, outbound, step, requested)
+	if !gate.Allowed() {
+		return false
+	}
+	_, err := e.Record(ctx, st, NewAuditInput(caller, gate.ActionKind(), "task_plan", id, fmt.Sprintf("Authorize %d tasks", count)))
+	return err == nil
 }

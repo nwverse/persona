@@ -7,39 +7,39 @@ import (
 )
 
 func TestAdmitDraftReviewRefused(t *testing.T) {
-	d := Admit(Fact{Available: true, State: "open", Draft: true}, "merge_review", "")
-	if d.Refuse == "" {
+	d := Admit(Fact{available: true, state: "open", draft: true}, "merge_review", "")
+	if d.Refuse() == "" {
 		t.Fatal("draft merge_review must be refused")
 	}
-	d = Admit(Fact{Available: true, State: "open", Draft: true}, "external_event", "terminal_or_review")
-	if d.Refuse == "" {
+	d = Admit(Fact{available: true, state: "open", draft: true}, "external_event", "terminal_or_review")
+	if d.Refuse() == "" {
 		t.Fatal("draft terminal_or_review must be refused")
 	}
 }
 
 func TestAdmitDraftTerminalWarnsOnly(t *testing.T) {
-	d := Admit(Fact{Available: true, State: "open", Draft: true}, "external_event", "terminal")
-	if d.Refuse != "" || d.Warn == "" {
+	d := Admit(Fact{available: true, state: "open", draft: true}, "external_event", "terminal")
+	if d.Refuse() != "" || d.Warn() == "" {
 		t.Fatalf("draft terminal should warn, got %+v", d)
 	}
 }
 
 func TestAdmitClosedUnmergedRefused(t *testing.T) {
 	for _, event := range []string{"merged", "terminal", "terminal_or_review"} {
-		d := Admit(Fact{Available: true, State: "closed", Draft: false}, "external_event", event)
-		if d.Refuse == "" {
+		d := Admit(Fact{available: true, state: "closed", draft: false}, "external_event", event)
+		if d.Refuse() == "" {
 			t.Fatalf("closed-unmerged with event %s must be refused", event)
 		}
 	}
-	d := Admit(Fact{Available: true, State: "closed", Merged: false}, "merge_review", "")
-	if d.Refuse == "" {
+	d := Admit(Fact{available: true, state: "closed", merged: false}, "merge_review", "")
+	if d.Refuse() == "" {
 		t.Fatal("closed-unmerged merge_review must be refused")
 	}
 }
 
 func TestAdmitMergedRefusedForFutureEvent(t *testing.T) {
-	d := Admit(Fact{Available: true, State: "merged", Merged: true}, "external_event", "merged")
-	if d.Refuse == "" {
+	d := Admit(Fact{available: true, state: "merged", merged: true}, "external_event", "merged")
+	if d.Refuse() == "" {
 		t.Fatal("already merged PR must not register a future merged wait")
 	}
 }
@@ -53,16 +53,16 @@ func TestAdmitOpenReadyAllowed(t *testing.T) {
 		{"external_event", "merged"},
 		{"external_event", "terminal_or_review"},
 	} {
-		d := Admit(Fact{Available: true, State: "open"}, tc.kind, tc.event)
-		if d.Refuse != "" || d.Warn != "" {
+		d := Admit(Fact{available: true, state: "open"}, tc.kind, tc.event)
+		if d.Refuse() != "" || d.Warn() != "" {
 			t.Fatalf("open ready %s/%s rejected: %+v", tc.kind, tc.event, d)
 		}
 	}
 }
 
 func TestAdmitUnknownFactsNeverRefuse(t *testing.T) {
-	d := Admit(Fact{Available: false}, "merge_review", "")
-	if d.Refuse != "" || d.Warn != "" {
+	d := Admit(Fact{available: false}, "merge_review", "")
+	if d.Refuse() != "" || d.Warn() != "" {
 		t.Fatalf("unknown facts must defer to observation: %+v", d)
 	}
 }
@@ -78,14 +78,36 @@ func TestParseGitHubPR(t *testing.T) {
 }
 
 func TestCheckFetchErrorDefers(t *testing.T) {
-	d := Check(context.Background(), Binding{URL: "https://github.com/o/r/pull/1", Kind: "merge_review"},
+	d := Check(context.Background(), Binding{url: "https://github.com/o/r/pull/1", kind: "merge_review"},
 		func(context.Context, string, int) (Status, error) { return Status{}, errors.New("offline") })
-	if d.Refuse != "" {
-		t.Fatalf("fetch error must defer, got %q", d.Refuse)
+	if d.Refuse() != "" {
+		t.Fatalf("fetch error must defer, got %q", d.Refuse())
 	}
-	d = Check(context.Background(), Binding{URL: "https://github.com/o/r/pull/1", Kind: "merge_review"},
-		func(context.Context, string, int) (Status, error) { return Status{State: "open", Draft: true}, nil })
-	if d.Refuse == "" {
+	d = Check(context.Background(), Binding{url: "https://github.com/o/r/pull/1", kind: "merge_review"},
+		func(context.Context, string, int) (Status, error) { return Status{state: "open", draft: true}, nil })
+	if d.Refuse() == "" {
 		t.Fatal("draft review should refuse")
+	}
+}
+
+// A wait on the PR the current park already waits on is that park taken over or registered again, not a new wait.
+func TestSamePR(t *testing.T) {
+	const pr = "https://github.com/acme/widgets/pull/42"
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{pr, pr, true},
+		{pr, "https://github.com/Acme/Widgets/pull/42", true},
+		{pr, pr + "/files", true},
+		{pr, "https://github.com/acme/widgets/pull/43", false},
+		{pr, "https://github.com/acme/other/pull/42", false},
+		{pr, "", false},
+		{"", "", false},
+		{"https://example.org/acme/widgets/pull/42", "https://example.org/acme/widgets/pull/42", false},
+	} {
+		if got := SamePR(tc.a, tc.b); got != tc.want {
+			t.Errorf("SamePR(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
 	}
 }

@@ -367,13 +367,13 @@ func TestInboxGroupStateWakeRepliedRejectsStaleLast(t *testing.T) {
 // inboxGroupStateWakeBlockingSessionHub holds one session lookup outside the fake's lock, so a test can deliver a new
 // source reply while an older no-draft sweep is deciding what to do.
 type inboxGroupStateWakeBlockingSessionHub struct {
-	*fakeHub
+	Hub     Hub
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
 }
 
-func (h *inboxGroupStateWakeBlockingSessionHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *inboxGroupStateWakeBlockingSessionHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method == DeviceSessionGet {
 		h.once.Do(func() { close(h.entered) })
 		select {
@@ -382,7 +382,7 @@ func (h *inboxGroupStateWakeBlockingSessionHub) DeviceCall(ctx context.Context, 
 			return nil, ctx.Err()
 		}
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 func TestInboxGroupStateWakeOldSweepDoesNotSettleNewReply(t *testing.T) {
@@ -401,8 +401,8 @@ func TestInboxGroupStateWakeOldSweepDoesNotSettleNewReply(t *testing.T) {
 	it.Agent.StartedAt = &started
 	h.Service.inbox.mu.Unlock()
 
-	blocking := &inboxGroupStateWakeBlockingSessionHub{fakeHub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
-	h.Service.hub = blocking
+	blocking := &inboxGroupStateWakeBlockingSessionHub{Hub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
+	h.Service.hub = &hubOver{Hub: h.f, deviceCall: blocking.deviceCall}
 	swept := make(chan struct{})
 	go func() {
 		h.Service.sweepInboxAgents(ctx, InboxAgentConfig{Enabled: true}, time.Now())
@@ -444,13 +444,13 @@ func TestInboxGroupStateWakeOldSweepDoesNotSettleNewReply(t *testing.T) {
 // sweep asks for it after it has copied the turn (isWorkMachine, the timeout's words) and before it settles, so a test
 // can deliver a new source reply there; later hellos pass.
 type inboxGroupStateWakeBlockingHelloHub struct {
-	*fakeHub
+	Hub     Hub
 	armed   atomic.Bool
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (h *inboxGroupStateWakeBlockingHelloHub) Hello(ctx context.Context) (Hello, error) {
+func (h *inboxGroupStateWakeBlockingHelloHub) hello(ctx context.Context) (Hello, error) {
 	if h.armed.CompareAndSwap(true, false) {
 		close(h.entered)
 		select {
@@ -459,7 +459,7 @@ func (h *inboxGroupStateWakeBlockingHelloHub) Hello(ctx context.Context) (Hello,
 			return Hello{}, ctx.Err()
 		}
 	}
-	return h.fakeHub.Hello(ctx)
+	return h.Hub.Hello(ctx)
 }
 
 // The timeout branch of the same race (#8426): the old turn is past agentTimeout and its session still working, so the
@@ -486,9 +486,9 @@ func TestInboxGroupStateWakeOldTimeoutSweepDoesNotSettleNewReply(t *testing.T) {
 		t.Fatalf("setup: handling %q, back %q; want an old looking turn not from waiting", state, oldBack)
 	}
 
-	blocking := &inboxGroupStateWakeBlockingHelloHub{fakeHub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
+	blocking := &inboxGroupStateWakeBlockingHelloHub{Hub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
 	blocking.armed.Store(true)
-	h.Service.hub = blocking
+	h.Service.hub = &hubOver{Hub: h.f, hello: blocking.hello}
 	swept := make(chan struct{})
 	go func() {
 		h.Service.sweepInboxAgents(ctx, cfg, time.Now())
