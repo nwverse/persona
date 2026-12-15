@@ -109,4 +109,3 @@ var _ larkxdm.WorkspaceHost = larkxDMManagerHost{}
 func (h *Manager) notifyLarkxWorkspaceRevoked() {
 	larkxDMManagerHost{h: h}.NotifyWorkspaceRevoked(context.Background())
 }
-

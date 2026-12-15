@@ -1558,6 +1558,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
                 "output_file":"/private/tmp/…/b85polnoj.output","started_at":"...",
                 "expires_at":"...",          // Monitor: stops by itself at this time (the "expires in 30m" in the result); absent if not stated
                 "run_id":"wf_c1d9daf8-cd2",  // workflow: which run in workflows it is; only running workflows are here (old clients still treat it as a background task)
+                "daemon":true,               // Optional. A shell or monitor explicitly started as a service (Antigravity run_command or schedule with IsDaemon true). It stays available for inspection and stopping, and is excluded from work, wait and stall decisions. Missing means false.
                 "moved_from_foreground":true}], // shell: a foreground command Claude Code's timeout moved to the background, not one started there or backgrounded by hand; the node judges it stalled sooner (#16418). Omitted otherwise and by older nodes
  "background_ended":[{"id":"b85polnoj","kind":"shell|agent|monitor|workflow","description":"…","command":"…", // outcomes from the last day, oldest first. Claude Code retains up to 8 shell and Monitor outcomes. Antigravity retains up to 20 outcomes across all four kinds
                       "output_file":"/private/tmp/…/b85polnoj.output","started_at":"...","ended_at":"...",
@@ -5043,9 +5044,9 @@ Runtime summaries keep the existing snake_case names and decode as a `Session` w
 - Row content/progress: `last_text`, `activity`, `activity_at`, `activity_summary`, `activity_original`, `model`, `effort`, context-token/window counts; bounded `work` (phase/on/line/wait/then/wake/attempts/agent/deferred/just_finished), `plan`, `goal`, and `loop` timing with its prompt omitted.
 - Model identity: `model` is the runtime/transcript-reported display name. A node may also send `requested_model` on a Persona-managed session: the last model ID passed to its process, persisted with node state, or a model picked in the app since (a switch typed into its Claude Code, a launcher switch's model), which the node keeps while it runs. The apps' model pill names it, not `model` (#26534). An empty string explicitly means launcher default; omission means no recorded identity (observed session or older node). Assistant carry-over uses this identity before the reported name; explicit picks and configured model purposes still win. Missing-model fallback is returned through the existing localized `launcher_note` response, as with launcher replacement.
 - Routing/action safety: `capabilities`, `attached`, `can_fork`, `read_only_reason`, `started_by_persona`, `assistant`, `archived`, `space`, `origin`, `origin_ref`, and an assistant chat's `model_pick` (clients that replace a chat with its summary row keep it, #5033).
-- Additional scalar summaries: **`waiting`** (loop, running background tasks/subagents/workflows or an eligible hub wake), **`background_count`**, **`running_subagents`**, **`running_workflows`**. Counts of zero may be omitted; `waiting` is always a boolean. A summary-aware client uses these rather than inferring “none running” from missing arrays.
+- Additional scalar summaries: **`waiting`** (loop, running background tasks/subagents/workflows or an eligible hub wake), **`background_count`**, **`running_subagents`**, **`running_workflows`**. Only non-daemon entries in `background` contribute to these summaries, including `waiting`. Counts of zero may be omitted; `waiting` is always a boolean. A summary-aware client uses these rather than inferring “none running” from missing arrays.
 
-- Compact background progress (#3588): **`background_tasks_count`** is the independent count of live background entries other than `kind: workflow` and `kind: agent` (Bash commands, Monitor and other jobs). It is always present on a new summary, including **0**. **`workflow_progress`**, when present, is the newest running workflow, using the existing Workflow shape: `task_id`, `name`, `summary`, `status`, `running`, `phase`, `phase_index`, `phase_count`, `agents_started`, `agents_done`, `agents_running`, `started_at`. It has no `agents`, `phases`, `phase_stats`, tools, command, output or error content. Name/summary/phase are bounded to 256/180/120 Unicode characters. A disappeared projection clears the old run; omitted scalar counts on a summary mean zero, not a partial update. Legacy workflows/subagents reported only as background entries contribute to their respective running counts, not `background_tasks_count`.
+- Compact background progress (#3588): **`background_tasks_count`** is the independent count of live non-daemon background entries other than `kind: workflow` and `kind: agent` (Bash commands, Monitor and other jobs). It is always present on a new summary, including **0**. **`workflow_progress`**, when present, is the newest running workflow, using the existing Workflow shape: `task_id`, `name`, `summary`, `status`, `running`, `phase`, `phase_index`, `phase_count`, `agents_started`, `agents_done`, `agents_running`, `started_at`. It has no `agents`, `phases`, `phase_stats`, tools, command, output or error content. Name/summary/phase are bounded to 256/180/120 Unicode characters. A disappeared projection clears the old run; omitted scalar counts on a summary mean zero, not a partial update. Legacy workflows/subagents reported only as background entries contribute to their respective running counts, not `background_tasks_count`.
 
 Titles and to-do titles are capped at 256 Unicode characters; previews, error lines, work/plan/goal text at 180 (a `start_error` with a `start_error_code` at 600: the hub's sentence, its remedy last); activity/loop reason at 120. Summaries omit `background`, `subagents`, `workflows`, `queued`, ports and chat-only configuration. Do **not** replace an open chat's complete detail state with an incomplete row summary; fetch its existing `info`/`items` routes. A new client needs a summary-aware decoder/waiting rule, not just a query change.
 
@@ -8647,9 +8648,10 @@ every device of theirs follows it.
 - `overview` is how the user arranged Overview's extension cards (#9745, `overview_card`, `docs/extensions/extensions.md` "UI slots"),
   as the web keeps it (`web/src/lib/overview-cards.ts`): `[{"extension", "id", "hidden"?: true, "span"?: "half" | "full"}]`, the cards in
   the user's order, each named by its extension's id and its card's, hidden or not, and half a row (the default) or the whole row.
-  Which cards there are is the apps' business: a card the list does not name (an extension installed since) comes after the
-  named ones, half a row and shown, in the hub's order (by extension, then the manifest's); an entry naming a card that is not
-  there now is passed over and kept until the user saves another arrangement, which names only the cards there are then.
+  Web and Android keep unmentioned cards after the last named card in the editor, half a row in the hub's order.
+  New Core cards and sections stay hidden even with no saved layout or after Reset. Installed extensions retain
+  their original defaults on an empty layout. A saved page offered through Show on Overview is already a user
+  choice. Explicit visibility wins, and edits keep absent cards at their anchors.
   Overview's own sections (#10905) are entries of the same list, `{"section", "hidden"?: true}`, among the cards in the user's
   order: `needs_you`, `waiting_on_computer` (Stuck), `in_progress` (Tasks in progress), `working`, `unread` and `computers`, above
   the cards in that order by default (the cards last, #11147). A section has no card's fields, so it can never be taken for a card, nor a card for it.
@@ -8659,9 +8661,10 @@ every device of theirs follows it.
   the end, where the cards are by default. One naming a section the app does not have (a newer app's) is passed over and kept where it is
   when the app changes the arrangement. The web writes the sections only once one is moved or hidden, and from then all of
   them until Reset, so an arrangement of only cards still suits a default manager from before them.
-  The manager checks only the shape (at most 256 cards and sections, ids of the shape an extension's and a UI contribution's
-  have, `^[a-z0-9][a-z0-9_-]{0,31}$`, a section's `^[a-z][a-z0-9_]{0,31}$`, each card and section once, `span` of `half` or
-  `full`, and only on a card). `[]` is the default chosen (Reset), kept as such, sections included. A PUT whose list names
+  The manager checks the shape of at most 256 unique entries. Each card uses two extension-style ids matching
+  `^[a-z0-9][a-z0-9_-]{0,31}$` or the reserved Dashboard pair `-pages` and `^g_[0-9a-f]{16}$`.
+  A section's id matches `^[a-z][a-z0-9_]{0,31}$`. Only cards take `span`, either `half` or
+  `full`. `[]` is the default chosen (Reset), kept as such, sections included. A PUT whose list names
   cards and no section while the stored one names sections comes from an app that does not know them (#9745's web): the
   manager keeps the sections where they are and gives the cards the stored cards' places in the new order (one it did not
   have after the last of them; none: at the end, where the cards are by default), and stores and pushes that. Like the others, it is left out until stored, and an app hands

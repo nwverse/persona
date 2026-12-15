@@ -590,10 +590,10 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			if id, handoff, err := s.handoffOf(ctx, machine, p.SessionID()); err == nil && handoff {
 				return s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args())
 			}
-			if key, dm, err := s.larkxDMGuestOf(ctx, machine, p.SessionID()); err == nil && dm {
+			if key, dm, err := larkxDMGuestOf(s, ctx, machine, p.SessionID()); err == nil && dm {
 				switch {
 				case p.Name() == larkxdm.ReplyTool:
-					return s.LarkxDMReplyCall(ctx, key, p.SessionID(), p.Name(), p.Args())
+					return larkxDMReplyCall(s, ctx, key, p.SessionID(), p.Name(), p.Args())
 				case strings.HasPrefix(p.Name(), "workspace_"):
 					// The bounded workspace research tools keep their dedicated budget/revision/scope gate.
 					return (&s.guests.dm).WorkspaceRead(ctx, key, p.SessionID(), p.Name(), p.Args())
