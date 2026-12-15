@@ -349,12 +349,12 @@ func (s *Service) preserveDirectionTitleLockedCopy(ctx context.Context, cfg Sett
 	s.titleSet(machine, id, shown, by)
 }
 
-// handBackDirectionTasks gives the main conversation the open tasks of id, a direction that just ended (Unpin, or an
-// approved assistant.leaders without it), as the Unpin confirmation tells the owner: its open tasks go back to the main
-// chat's supervision. That one action of the owner's is the explicit transfer, so each task moves as agent_transfer
-// moves one (transferTaskLocked): an explicit assignment kept across restarts, with its supervisor-held cards and
-// queued signals; owner-escalated cards keep their state. Pinning id again does not take them back. It says how many
-// moved.
+// handBackDirectionTasks returns the number of open tasks transferred to main when a direction ends.
+// Ending the direction or approving its removal from assistant.leaders authorizes the transfer.
+// Each task moves as it would through agent_transfer (transferTaskLocked). Its new assignment survives restarts,
+// its supervisor-held cards and queued signals follow it, and owner-escalated cards keep their state.
+// Making the same chat a direction again leaves those tasks with main.
+// Pinning and unpinning the chat never trigger a transfer.
 //
 // Its open tasks are the ones whose ledger names id (planned by it, transferred to it, or assigned to it by hand) and
 // that are not closed for good: a failed start still waits on the owner (the To-dos SOP keeps it open). The ledger's
@@ -367,8 +367,8 @@ func (s *Service) preserveDirectionTitleLockedCopy(ctx context.Context, cfg Sett
 // The target, main, is checked as a Move to's is (transferTarget: main passes; it refuses a lead whose runtime
 // cannot take supervision policy), and delivery keeps digestTarget's runtime boundary as after any transfer. A task
 // that cannot be moved (its ledger or the card checkpoint not writable) is logged and keeps its supervisor, and the
-// direction stays ended: the owner's Unpin is saved already, undoing it for one task would leave the others moved
-// under a direction pinned again, and Move to still moves that task.
+// direction stays ended. Restoring the direction would leave the other tasks with main despite the restored role.
+// The owner can still move the remaining task with Move to.
 func (s *Service) handBackDirectionTasks(ctx context.Context, id string) int {
 	cfg := s.settings(ctx)
 	main := cfg.Main
