@@ -19,15 +19,15 @@ type documentCommentElement struct {
 }
 
 type documentCommentReply struct {
-	ID      string `json:"reply_id"`
-	UserID  string `json:"user_id"`
+	ID      larkcommentwire.ReplyID `json:"reply_id"`
+	UserID  larkcommentwire.OpenID  `json:"user_id"`
 	Content struct {
 		Elements []documentCommentElement `json:"elements"`
 	} `json:"content"`
 }
 
 func documentCommentPath(target larkcommentwire.Target) string {
-	return "/open-apis/drive/v1/files/" + url.PathEscape(target.FileToken) + "/comments"
+	return "/open-apis/drive/v1/files/" + url.PathEscape(string(target.FileToken)) + "/comments"
 }
 
 func commentReplyText(reply documentCommentReply) string {
@@ -42,19 +42,19 @@ func commentReplyText(reply documentCommentReply) string {
 
 // ReadDocumentComment reads only the triggering comment, then pages replies when the notification
 // points past the batch response's embedded replies. The event provides identity, not comment text.
-func (c *Client) ReadDocumentComment(ctx context.Context, target larkcommentwire.Target, replyID string) (larkcommentwire.Comment, error) {
+func (c *Client) ReadDocumentComment(ctx context.Context, target larkcommentwire.Target, replyID larkcommentwire.ReplyID) (larkcommentwire.Comment, error) {
 	const query = "?file_type=docx&user_id_type=open_id"
 	base := documentCommentPath(target)
 	var batch struct {
 		Items []struct {
-			ID        string `json:"comment_id"`
-			Quote     string `json:"quote"`
+			ID        larkcommentwire.CommentID `json:"comment_id"`
+			Quote     string                    `json:"quote"`
 			ReplyList struct {
 				Replies []documentCommentReply `json:"replies"`
 			} `json:"reply_list"`
 		} `json:"items"`
 	}
-	body := map[string][]string{"comment_ids": {target.CommentID}}
+	body := map[string][]string{"comment_ids": {string(target.CommentID)}}
 	if err := c.callRetry(ctx, "read document comment", http.MethodPost, base+"/batch_query"+query, body, &batch, true); err != nil {
 		return larkcommentwire.Comment{}, err
 	}
@@ -67,7 +67,7 @@ func (c *Client) ReadDocumentComment(ctx context.Context, target larkcommentwire
 				return larkcommentwire.Comment{Author: reply.UserID, Text: commentReplyText(reply), Quote: item.Quote}, nil
 			}
 		}
-		path := base + "/" + url.PathEscape(target.CommentID) + "/replies" + query + "&page_size=50"
+		path := base + "/" + url.PathEscape(string(target.CommentID)) + "/replies" + query + "&page_size=50"
 		var pageToken string
 		for range 3 {
 			var page struct {
@@ -107,7 +107,7 @@ func (c *Client) ReplyDocumentComment(ctx context.Context, target larkcommentwir
 	var out struct {
 		ReplyID string `json:"reply_id"`
 	}
-	path := documentCommentPath(target) + "/" + url.PathEscape(target.CommentID) + "/replies?file_type=docx"
+	path := documentCommentPath(target) + "/" + url.PathEscape(string(target.CommentID)) + "/replies?file_type=docx"
 	if err := c.call(ctx, "reply to document comment", http.MethodPost, path, body, &out); err != nil {
 		return "", err
 	}

@@ -38,7 +38,7 @@ type Client interface {
 	Send(ctx context.Context, idType, id, msgType, content, uuid string) (string, error)
 	SendUser(ctx context.Context, openID, msgType, content, uuid string) (messageID, chatID string, err error)
 	Reply(ctx context.Context, messageID, msgType, content, uuid string, inThread bool) (string, error)
-	ReadDocumentComment(ctx context.Context, target larkcommentwire.Target, replyID string) (larkcommentwire.Comment, error)
+	ReadDocumentComment(ctx context.Context, target larkcommentwire.Target, replyID larkcommentwire.ReplyID) (larkcommentwire.Comment, error)
 	ReplyDocumentComment(ctx context.Context, target larkcommentwire.Target, text string) (string, error)
 	AnswerContent(ctx context.Context, text string) (msgType, content string, err error)
 	UploadImage(ctx context.Context, filename string, data []byte) (string, error)
