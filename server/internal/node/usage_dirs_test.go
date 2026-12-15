@@ -97,6 +97,20 @@ func TestConfigRemote(t *testing.T) {
 	}
 }
 
+func TestFirstCwd(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"type":"mode"}` + "\n" + `{"parentUuid":null,"cwd":"/Users/me/code/app","message":{"content":"cd /tmp && \"cwd\":\"/x\""}}`: "/Users/me/code/app",
+		`{"type":"session_meta","payload":{"id":"t","cwd":"/work/a \"quoted\" dir","originator":"codex"}}`:                            `/work/a "quoted" dir`,
+		`{"type":"session","id":"s","cwd":"/srv/pi"}`:                                                                                 "/srv/pi",
+		`{"message":{"content":"he said \"cwd\":\"/no\""}}`:                                                                           "",
+		`{"cwd":"/cut-of`: "",
+	} {
+		if got := firstCwd([]byte(in)); got != want {
+			t.Errorf("%s = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func usageGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com",

@@ -284,3 +284,37 @@ func (c *OpenCounter) Reset() {
 	clear(c.counts)
 	c.mu.Unlock()
 }
+
+// LocalUsageHome configures an isolated temporary home and clears agent environment overrides
+// for PrepareLocalUsage tests.
+func LocalUsageHome(t testing.TB) string {
+	t.Helper()
+	home := t.TempDir()
+	for name, value := range map[string]string{
+		"HOME": home, "USERPROFILE": home, "PERSONA_HOME": filepath.Join(home, ".persona"),
+		"PERSONA_NODE_SESSION_DIR": "", "CLAUDE_CONFIG_DIR": filepath.Join(home, ".claude"),
+		"XDG_DATA_HOME": "", "PI_CODING_AGENT_DIR": "", "ANTIGRAVITY_CLI_CONFIG_DIR": "", "PERSONA_OPENCODE_DB": "",
+	} {
+		t.Setenv(name, value)
+	}
+	return home
+}
+
+// LocalUsageDir creates root/dirs... with 0700 permissions and returns the resulting path.
+func LocalUsageDir(t testing.TB, root string, dirs ...string) string {
+	t.Helper()
+	dir := filepath.Join(append([]string{root}, dirs...)...)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// WriteLocalUsageFile creates parent directories and writes trimmed data plus a trailing newline.
+func WriteLocalUsageFile(t testing.TB, path, data string) {
+	t.Helper()
+	LocalUsageDir(t, filepath.Dir(path))
+	if err := os.WriteFile(path, []byte(strings.TrimSpace(data)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
