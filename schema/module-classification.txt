@@ -134,6 +134,7 @@ go server/internal/assistant/agenthighlights/agenthighlightstest core
 go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/agentnaming core
+go server/internal/assistant/agentprefs core
 go server/internal/assistant/agentswitch core
 go server/internal/assistant/answerlang core
 go server/internal/assistant/appointments core
@@ -400,6 +401,7 @@ go server/internal/assistant/requestrole core
 go server/internal/assistant/reviewgate core
 go server/internal/assistant/reviews core
 go server/internal/assistant/reworkescalation core
+go server/internal/assistant/rolepipeline core
 go server/internal/assistant/routinecheck core
 go server/internal/assistant/rulebooks core
 go server/internal/assistant/runtimebusy core
