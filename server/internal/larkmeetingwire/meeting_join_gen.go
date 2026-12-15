@@ -243,8 +243,8 @@ func (v LarkMeetingJoinErrorCode) Valid() bool {
 // LarkMeetingJoinError: the body of a refusal of the four routes, as every hub error: error is the reason in the
 // owner's words (the request's language), code says which.
 type LarkMeetingJoinError struct {
-	Error string                   `json:"error"`
-	Code  LarkMeetingJoinErrorCode `json:"code"`
+	Message string                   `json:"error"`
+	Code    LarkMeetingJoinErrorCode `json:"code"`
 }
 
 // larkMeetingJoinDefs makes a value of each definition, for tests that read examples by definition name.

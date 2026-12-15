@@ -230,7 +230,8 @@
       ],
       "properties": {
         "error": {
-          "type": "string"
+          "type": "string",
+          "x-go-name": "Message"
         },
         "code": {
           "$ref": "#/$defs/LarkMeetingJoinErrorCode"
