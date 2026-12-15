@@ -155,7 +155,7 @@ private fun CockpitContent(
 
     // Keep the cockpit mounted, but exclude every spatial root until the switcher finishes fading out.
     val switcher = remember { MutableTransitionState(false) }
-    switcher.targetState = state.quickSwitcherOpen
+    switcher.targetState = state.quickSwitcherAvailable && state.quickSwitcherOpen
     val cockpitSemantics = if (switcher.currentState || !switcher.isIdle) {
         Modifier.clearAndSetSemantics { hideFromAccessibility() }
     } else {
@@ -998,7 +998,7 @@ private fun CockpitTitleBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
             ) {
-                if (state.quickSwitcherAvailable) {
+                if (state.workspaceMode != WorkspaceMode.Unpaired) {
                     Button(
                         onClick = onOpenQuickSwitcher,
                         size = ButtonDefaults.Regular,

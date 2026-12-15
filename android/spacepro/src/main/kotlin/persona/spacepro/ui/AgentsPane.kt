@@ -164,7 +164,7 @@ fun AgentsPane(
                         machine = machine,
                         onOpen = { onInspectSession(session.key) },
                         onPopOut = { onPopOutSession(session.key) },
-                        onOpenRemoteScreen = AgentToolbar.Row.remoteScreen(machine)?.let { m -> { onOpenRemoteScreen(m) } },
+                        onOpenRemoteScreen = machine?.takeIf { it.online && AgentToolbar.Row.remoteScreen }?.let { m -> { onOpenRemoteScreen(m) } },
                     )
                 }
             }

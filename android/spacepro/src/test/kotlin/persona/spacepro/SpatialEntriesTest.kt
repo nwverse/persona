@@ -2,7 +2,6 @@ package persona.spacepro
 
 import org.junit.Assert.*
 import org.junit.Test
-import persona.core.contracts.Machine
 import persona.core.contracts.SESSION_REVIEW_FEATURE
 import persona.core.contracts.Session
 import persona.spacepro.state.AgentQuickFilter
@@ -31,13 +30,10 @@ class SpatialEntriesTest {
 
     @Test fun agentToolsRequireBothAHostAndTheMatchingCapability() {
         val agent = Session(machineId = "m", sessionId = "a")
-        val online = Machine(id = "m", name = "Computer", online = true)
         val state = SpatialUiState(hubFeatures = setOf(SESSION_REVIEW_FEATURE, "future-tool"))
         for (toolbar in listOf(AgentToolbar.Row, AgentToolbar.Inspector, AgentToolbar.Detached)) {
             assertEquals(toolbar != AgentToolbar.Detached, toolbar.popOut)
-            assertNull(toolbar.remoteScreen(null))
-            assertNull(toolbar.remoteScreen(online.copy(online = false)))
-            assertEquals(online, toolbar.remoteScreen(online))
+            assertTrue(toolbar.remoteScreen)
             assertFalse(toolbar.canReview(state.copy(hubFeatures = setOf("future-tool")), agent))
             assertFalse(toolbar.canReview(state, agent.copy(assistant = true)))
             assertEquals(toolbar != AgentToolbar.Row, toolbar.canReview(state, agent))

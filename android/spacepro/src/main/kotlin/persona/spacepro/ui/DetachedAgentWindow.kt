@@ -123,9 +123,9 @@ fun DetachedAgentWindow(
                                 maxLines = 1,
                             )
                         }
-                        AgentToolbar.Detached.remoteScreen(machine)?.let { target ->
+                        if (machine != null && machine.online && AgentToolbar.Detached.remoteScreen) {
                             SpatialSecondaryIconButton(
-                                onClick = { controller.openRemoteScreenWindow(context, target) },
+                                onClick = { controller.openRemoteScreenWindow(context, machine) },
                                 modifier = Modifier.spatialCompactHitTarget(),
                             ) {
                                 Icon(
