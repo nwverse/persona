@@ -133,14 +133,36 @@ internal suspend fun createChatWiring(
         usage = usage,
         // Recent targets of Forward live in the pairing's own preferences, erased with it (#3901).
         forwardMemory = PreferencesForwardMemory(data.listPreferences),
-        tasks = persona.core.domain.tasks.TasksStore(persona.core.hub.HttpTasksApi(connection), group, data.coroutineScope,
-            repositories.snapshots.todoCache(), quickResults = quickResults),
+        tasks = persona.core.domain.tasks.TasksStore(
+            persona.core.hub.HttpTasksApi(connection),
+            group,
+            data.coroutineScope,
+            repositories.snapshots.todoCache(),
+            quickResults = quickResults,
+            answerDeliveryTracker = repositories.todoSendReceipts.tracker,
+            externalTodoSendSettlements = repositories.todoSendReceipts.settlements,
+        ),
         execution = persona.core.hub.HttpExecutionConfig(connection),
         review = persona.core.hub.HttpReviewApi(connection, ::current),
         uiPlacements = persona.core.hub.UIPlacementsReader(data.coroutineScope, connection),
         translation = HttpTranslationTransport(connection),
         translationSettings = translationSettings,
-        skillCatalog = HttpSkillCatalogApi(connection, ::current))
+        skillCatalog = HttpSkillCatalogApi(connection, ::current),
+        artifacts = HttpArtifactsApi(connection, ::current),
+        artifactsHubOrigins = {
+            buildSet {
+                connection.route.value?.endpoint?.url?.let {
+                    persona.core.domain.artifacts.ArtifactOriginSecurity.normalizeOrigin(it)?.let(::add)
+                }
+                persona.core.domain.artifacts.ArtifactOriginSecurity.normalizeOrigin(data.credentials.hubAddress)?.let(::add)
+                for (address in data.credentials.candidateAddresses) {
+                    persona.core.domain.artifacts.ArtifactOriginSecurity.normalizeOrigin(address)?.let(::add)
+                }
+                for (address in connection.knownAddresses()) {
+                    persona.core.domain.artifacts.ArtifactOriginSecurity.normalizeOrigin(address)?.let(::add)
+                }
+            }
+        })
 }
 
 /** Resolve each operation against the current route and reject late replies from a previous route. */
