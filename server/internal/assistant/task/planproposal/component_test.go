@@ -54,13 +54,13 @@ func (f *fakeHost) ProposeTaskPlan(_ context.Context, req assistantwire.TaskPlan
 		"tasks":        []map[string]any{{"reuse_todo": string(req.TodoID), "role": "worker", "prompt": req.Prompt}},
 	})
 	f.plans[string(req.PlanID)] = assistantwire.ProposedPlanView{
-		Plan:         raw,
+		Plan:         assistantwire.SerializedTaskPlan(raw),
 		Origin:       req.Origin,
 		TodoID:       req.TodoID,
 		Conversation: "conv_main",
 		Digest:       req.Digest,
 	}
-	return assistantwire.TaskPlanProposalResult{Plan: raw}, nil
+	return assistantwire.TaskPlanProposalResult{Plan: assistantwire.SerializedTaskPlan(raw)}, nil
 }
 func (f *fakeHost) StartOwnerBackendPlan(_ context.Context, _, _, _, _, _, _ string) (json.RawMessage, error) {
 	return json.RawMessage(`{"id":"plan_backend"}`), nil

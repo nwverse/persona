@@ -105,7 +105,7 @@ func (h planProposalHost) LoadPlanForProposal(ctx context.Context, id string, la
 		return assistantwire.ProposedPlanView{}, false, err
 	}
 	raw, err := json.Marshal(h.s.planWithSpace(ctx, h.s.planWithSuggestion(ctx, p, lang)))
-	v := assistantwire.ProposedPlanView{Plan: raw, Origin: p.Origin, Conversation: p.Conversation}
+	v := assistantwire.ProposedPlanView{Plan: assistantwire.SerializedTaskPlan(raw), Origin: p.Origin, Conversation: p.Conversation}
 	if len(p.Tasks) == 1 {
 		v.TodoID, v.Digest = wireids.TodoID(p.Tasks[0].ReuseTodo), p.Tasks[0].ProposalDigest
 	}
@@ -177,7 +177,7 @@ func (s *Service) proposeTodoPlan(ctx context.Context, req assistantwire.TaskPla
 			return assistantwire.TaskPlanProposalResult{}, planproposal.NewFailure(http.StatusConflict, "idempotency_conflict", "idempotency_key was already used with a different task plan proposal")
 		}
 		raw, mErr := json.Marshal(s.planWithSpace(ctx, s.planWithSuggestion(ctx, prior, s.lang(ctx))))
-		return assistantwire.TaskPlanProposalResult{Plan: raw, Replayed: true}, mErr
+		return assistantwire.TaskPlanProposalResult{Plan: assistantwire.SerializedTaskPlan(raw), Replayed: true}, mErr
 	}
 	s.appendPlanFeed(ctx, conv, p, now)
 	presented := s.planWithSpace(ctx, s.planWithSuggestion(ctx, p, s.lang(ctx)))
@@ -185,7 +185,7 @@ func (s *Service) proposeTodoPlan(ctx context.Context, req assistantwire.TaskPla
 	s.scheduleOpenPlanSuspectedRefresh(p.Conversation)
 	s.logf("task plan %s: proposed by %s for todo %s (conversation %s, open for owner start)", p.ID, cmp.Or(req.Origin, "owner"), todoID, conv)
 	raw, err := json.Marshal(presented)
-	return assistantwire.TaskPlanProposalResult{Plan: raw}, err
+	return assistantwire.TaskPlanProposalResult{Plan: assistantwire.SerializedTaskPlan(raw)}, err
 }
 
 func (s *Service) buildProposedPlanTask(ctx, checkCtx context.Context, convMachine, conv string, todo Todo, req assistantwire.TaskPlanProposalExec) (PlanTask, error) {

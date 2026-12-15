@@ -287,8 +287,8 @@ func validateProposal(todoID string, fromExt bool, extID, origin string, in assi
 	if !idempotencyKeyPattern.MatchString(key) {
 		return assistantwire.TaskPlanProposalExec{}, NewFailure(http.StatusBadRequest, "invalid_input", "idempotency_key is required and must be 1-128 ASCII letters, digits, '.', '_', ':', or '-'")
 	}
-	role := strings.TrimSpace(in.Role)
-	if role != "" && role != "worker" {
+	role := strings.TrimSpace(string(in.Role))
+	if role != "" && role != string(assistantwire.TaskPlanProposalRoleWorker) {
 		return assistantwire.TaskPlanProposalExec{}, NewFailure(http.StatusForbidden, "invalid_role", `task plan proposals only allow role "worker"`)
 	}
 	if in.ExpectMinutes < 0 {

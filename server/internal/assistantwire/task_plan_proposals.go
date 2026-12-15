@@ -19,6 +19,29 @@ func init() {
 // ProposalStartID is a caller-supplied deterministic start/idempotency identifier for a task-plan proposal.
 type ProposalStartID string
 
+// TaskPlanProposalRole names the requested task role in a task-plan proposal ("worker" or empty).
+type TaskPlanProposalRole string
+
+// TaskPlanProposalRoleWorker is the only non-empty role permitted on a task-plan proposal.
+const TaskPlanProposalRoleWorker TaskPlanProposalRole = "worker"
+
+// SerializedTaskPlan holds a JSON-encoded task plan payload for proposal responses and replay views.
+type SerializedTaskPlan json.RawMessage
+
+// MarshalJSON writes the raw JSON bytes of p (or "null" when empty).
+func (p SerializedTaskPlan) MarshalJSON() ([]byte, error) {
+	if len(p) == 0 {
+		return []byte("null"), nil
+	}
+	return p, nil
+}
+
+// UnmarshalJSON stores a copy of data as a SerializedTaskPlan.
+func (p *SerializedTaskPlan) UnmarshalJSON(data []byte) error {
+	*p = append((*p)[:0], data...)
+	return nil
+}
+
 // TaskPlanProposalWorkspace is the validated workspace request carried by POST /api/v1/todos/{id}/plans.
 // Resolved workspace paths and backend operation state remain hub-owned and are never accepted from callers.
 type TaskPlanProposalWorkspace struct {
@@ -58,7 +81,7 @@ type TaskPlanProposalRequest struct {
 	Speed                string                     `json:"speed,omitempty"`
 	Host                 string                     `json:"host,omitempty"`
 	Readonly             bool                       `json:"readonly,omitempty"`
-	Role                 string                     `json:"role,omitempty"`
+	Role                 TaskPlanProposalRole       `json:"role,omitempty"`
 	OwnerStep            string                     `json:"owner_step,omitempty"`
 }
 
@@ -103,14 +126,14 @@ type TaskPlanProposalExec struct {
 // TaskPlanProposalResult is the serialized plan returned by ProposeTaskPlan along with whether an existing
 // idempotent plan was replayed.
 type TaskPlanProposalResult struct {
-	Plan     json.RawMessage
+	Plan     SerializedTaskPlan
 	Replayed bool
 }
 
 // ProposedPlanView carries a stored plan's serialized wire form together with the hub-owned provenance fields needed
 // by planproposal to enforce ownership, idempotency, and hidden-space isolation.
 type ProposedPlanView struct {
-	Plan         json.RawMessage
+	Plan         SerializedTaskPlan
 	Origin       string
 	TodoID       wireids.TodoID
 	Conversation string
