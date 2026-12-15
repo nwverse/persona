@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
@@ -1350,7 +1351,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		launcher := s.models().StartLauncher(ctx, picked)
 		alt, note, moved := am, "", false
 		if a.Pool == "" && !proto.IsAgyAccountLauncher(launcher) {
-			alt, note, moved = s.models().HealthDetour(ctx, am, launcher)
+			admCfg := s.admissionSettings(sctx)
+			alt, note, moved = s.models().HealthDetour(ctx, am, launcher, func(cand Device) bool {
+				if key, args, err := admissionline.CheckTaskDedicatedMachine(firstNonEmpty(cand.Name, cand.ID), admCfg, cand.ID, s.canonical, nil); err != nil {
+					s.placementHit(ctx, cand.ID, key, args)
+					return false
+				}
+				return true
+			})
 		}
 		decision.Reason = note
 		if moved {
@@ -1718,9 +1726,9 @@ func startResultUnknown(err error) bool {
 		return p.Code == "operation_unknown"
 	}
 	var re *rpc.Error
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+	return nodeDelivered(err) != "none" && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
 		errors.Is(err, rpc.ErrClosed) || errors.As(err, &re) &&
-		(re.Message == rpc.ErrClosed.Error() || re.Code == proto.CodeStartOutcomeUnknown)
+		(re.Message == rpc.ErrClosed.Error() || re.Code == proto.CodeStartOutcomeUnknown))
 }
 
 // linkStartedAgentTask attaches a confirmed session to its prepared task. If the user closed that card while the start
