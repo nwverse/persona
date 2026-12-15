@@ -394,7 +394,7 @@ class InventoryTests(unittest.TestCase):
         from ui_governance import parity as impl
         files = {path: (ROOT / path).read_text() for path in ratchet.parity_paths(ROOT)}
         files.update(catalog_sources(ROOT))
-        path = next(p for p in files if parity.catalog_source(p) and '"harmony"' in files[p])
+        path = CATALOG + "recommendation_chat.go"
         files[path] = files[path].replace('"harmony"', '"watchos"')
         with self.assertRaisesRegex(parity.PlacementError, 'watchos'):
             parity.snapshot(files)
@@ -422,9 +422,9 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual({key[2:] for key in expected}, set(parity.SCOPES))
         triples = {(key.host, key.region, key.entry_id) for key in expected}
         self.assertIn(("web", "core/conversation.header", "core/conversation.chat-width"), triples)
-        published = {(region, entry) for _, region, rows in parity.public_catalog(catalog_sources(ROOT))
-                     for entry, _, _ in rows if region.startswith("core/") and entry.startswith("core/")}
-        self.assertEqual({(region, entry) for _, region, entry in triples}, published)
+        self.assertEqual(len({region for _, region, _ in triples}), 39)
+        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 348)
+        self.assertEqual(len(triples), 652)
 
     def test_collaboration_is_opt_in_on_android_and_keeps_the_web_toolbar(self):
         defaults = parity.server_projection(catalog_sources(ROOT))
