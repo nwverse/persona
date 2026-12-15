@@ -33,7 +33,8 @@ type FeedReportBody struct {
 	Evidence []string `json:"evidence,omitempty"`
 	Step     int      `json:"step,omitempty"`
 	Steps    int      `json:"steps,omitempty"`
-	Later    bool     `json:"later,omitempty"`
+	// Later marks a question deferred without waking the supervisor.
+	Later bool `json:"later,omitempty"`
 }
 
 // FeedAnsweredBody is the body of a line of kind "answered", the conversation's record of a task's card the user dealt
