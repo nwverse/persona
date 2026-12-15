@@ -3,7 +3,6 @@
 package assistant
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -23,21 +22,15 @@ func TestFeishuModelCommands(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "gw"}, proto.Session{SessionID: "side", Assistant: true, Launcher: "gw"})
 	f.agentModels = map[string][]proto.AgentModel{"gw": {{ID: "m1"}, {ID: "m2"}}}
 	var note string
-	f.answerApp(AppFeishu, FeishuText, func(raw json.RawMessage) (any, error) {
-		var p struct{ Text string }
-		_ = json.Unmarshal(raw, &p)
-		note = p.Text
-		return map[string]any{}, nil
-	})
 	s.larkModule().SetTarget(botTarget{Kind: targetMain})
 	said := 0
 	command := func(text string) {
 		t.Helper()
-		note = ""
-		before := len(sendOnces(f))
+		before, notes := len(sendOnces(f)), len(topicNotes(f))
 		said++
 		botSay(t, s, f, FeishuFeatures{Main: true}, fmt.Sprintf("om_%d", said), text, "", "")
-		if sent := len(sendOnces(f)) - before; sent != 0 || note == "" { // handled: answered with a note, nothing sent on
+		note = lastNote(t, f)
+		if sent := len(sendOnces(f)) - before; sent != 0 || note == "" || len(topicNotes(f)) != notes+1 { // handled: answered with a note, nothing sent on
 			t.Fatalf("%s: sent %d, note %q", text, sent, note)
 		}
 	}
