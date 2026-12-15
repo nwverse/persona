@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { agyBindings, agyProduct, isAgyAccount, isAgyProvider } from "./agy-account-group";
+import { agyBindings, agyProduct, agySpecAccount, isAgyAccount, isAgyProvider } from "./agy-account-group";
 import { executionProviderId } from "./execution-id";
 import { choiceCarries } from "./new-agent-panel";
 import { modelFirstView } from "./model-first";
@@ -34,21 +34,37 @@ it.each(["agy", "agy@work"])("never carries %s across computers with matching la
 });
 
 it("distinguishes a machine-local account from a managed channel using the same runtime", () => {
+  expect(agySpecAccount({ channel: "native:agy" })).toBe("agy");
+  expect(agySpecAccount({ runtime: "agy" })).toBe("");
   const choice = { launcher: "", runtime: "agy", model: "gemini", effort: "" };
   expect(choiceCarries({ ...choice, channel: "shell:agy@work" }, [])).toBe(false);
   expect(choiceCarries({ ...choice, channel: "gateway" }, [])).toBe(true);
 });
 
-it("finds the complete account stack when only the second account advertises the searched alias", () => {
+it.each(["neon", "Business", "agy@work"])("selects the matching account and keeps its alternatives for %s", query => {
   const input = {
     providers: providers.map((provider, index) => ({ ...provider, typable: true,
+      name: index === 1 ? "Business" : provider.name,
       models: [{ ...provider.models[0], aliases: index === 1 ? ["neon"] : [] }] })),
-    state: { current: null, recommended: [] }, query: "neon", favorites: [], recent: [], overrides: {}, openFamilies: new Set<string>(),
+    state: { current: null, recommended: [] }, query, favorites: [], recent: [], overrides: {}, openFamilies: new Set<string>(),
   };
   for (const rows of [modelFirstView(input).rows, launcherSearch(input)]) {
     expect(rows).toHaveLength(1);
+    expect(rows[0].setup.provider).toBe("agy@work");
+    expect(rows[0].provider.id).toBe("agy@work");
     expect(rows[0].accounts?.map(row => row.setup.provider)).toEqual(providers.map(provider => provider.id));
     expect(rows[0].accounts?.every(row => row.setup.model === "gemini")).toBe(true);
+  }
+});
+
+it("keeps a managed route separate from the native accounts for the same model", () => {
+  const gateway = { ...providers[0], id: "gateway", name: "Gateway", channel: "gateway", runtime: "agy" };
+  const input = { providers: [gateway, ...providers], state: { current: null, recommended: [] },
+    query: "gemini", favorites: [], recent: [], overrides: {}, openFamilies: new Set<string>() };
+  for (const rows of [modelFirstView(input).rows, launcherSearch(input)]) {
+    expect(rows.map(row => row.setup.provider)).toEqual(["gateway", "agy"]);
+    expect(rows[0].accounts).toBeUndefined();
+    expect(rows[1].accounts?.map(row => row.setup.provider)).toEqual(providers.map(provider => provider.id));
   }
 });
 

@@ -886,7 +886,9 @@ function AssistantModelPanelView({
         }
         if (!lastGood.machine && !await askConfirm({ title: t("agy-profiles.confirm_machine", { launcher: account, machine }),
           confirmLabel: t("agy-profiles.use_account") })) return;
-        if (executionMachineId(latest()) !== runningMachineId) return;
+        const current = latest();
+        if (!current || current.session_id !== keptSession.session_id || current.machine_id !== keptSession.machine_id ||
+            executionMachineId(current) !== runningMachineId) return;
         if (await onPick({ provider: account, model: model.id, effort: lastGood.spec.effort })) onClose();
         return;
       }

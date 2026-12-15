@@ -768,6 +768,31 @@ describe("a model error's Fix it", () => {
     expect(button(t("chat-modelpill.restore_last_good"))).toBeUndefined();
   });
 
+  it.each([["native:agy", "agy"], ["shell:agy@work", "agy@work"]])("binds %s to the verified computer and conversation epoch", async (channel, launcher) => {
+    await showChat(chat({ turn_error_code: "model_route", launcher, agent: "agy", execution_machine_id: "target" }));
+    const spec = { runtime: "agy", channel, model: "gemini", effort: "high" };
+    pickAnswer = () => json({ last_good: { machine: "target", spec } });
+    await act(async () => button(t("chat-modelpill.restore_last_good"))!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(calls.find(call => call.url.endsWith("/c1/switch"))?.body).toMatchObject({
+      ...spec, launcher, machine_id: "target", source_machine_id: mid(), expected_epoch: 4,
+    });
+    expect(calls.some(call => call.url.endsWith("/model/restore"))).toBe(false);
+  });
+
+  it("stops when a different client replaces the verified record during preparation", async () => {
+    await showChat(chat({ turn_error_code: "model_route", launcher: "agy", agent: "agy" }));
+    let reads = 0;
+    pickAnswer = () => json({ last_good: { machine: ++reads === 1 ? mid() : "other", spec: { channel: "native:agy", model: "gemini" } } });
+    await act(async () => button(t("chat-modelpill.restore_last_good"))!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(toast).toHaveBeenCalledWith(t("agy-profiles.choose", { machine: mid() }), "info");
+    expect(calls.some(call => call.url.endsWith("/model/restore") || call.url.endsWith("/switch"))).toBe(false);
+  });
+
   it.each(["another-machine", ""])("does not restore a namesake AGY account from a different or unknown machine (%s)", async machine => {
     await showChat(chat({ turn_error_code: "model_route", launcher: "agy@work", agent: "agy" }));
     pickAnswer = () => json({ last_good: { machine, spec: { runtime: "agy", channel: "shell:agy@work", model: "gemini" } } });

@@ -39,7 +39,7 @@ import {
 import { OrchestratorPickers } from "./settings/OrchestratorPickers";
 import { isOrchestratorModelId, normalizeOrchestratorConfig, resolveOrchestratorRoleDefaults, validateRoleModelInput } from "../lib/orchestrator-models";
 import { choiceCarries, type ModelChoice } from "../lib/new-agent-panel";
-import { usesAgyAccount } from "../lib/agy-account-group";
+import { agySpecAccount, isAgyAccount, usesAgyAccount } from "../lib/agy-account-group";
 import { machinePath } from "../lib/machine-route";
 import type { ModelPickerIntent } from "../lib/model-switch";
 import { hostListChoice, hostListKey, listedHost } from "../lib/new-agent-host";
@@ -484,6 +484,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // one picked when that one can run it (Cindy keeps a choice the target can run and falls back to its default otherwise)
   const shownMid = useRef("");
   const [accountIntent, setAccountIntent] = useState<ModelPickerIntent>();
+  const [confirmedAccount, setConfirmedAccount] = useState<{ machine: string; launcher: string }>();
   const choiceNow = useRef<ModelChoice>({ launcher: "", model: "", effort: "" });
   choiceNow.current = { launcher, model, effort, ...executionRoute };
   const previousLauncher = useRef("");
@@ -519,6 +520,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       shownMid.current = "";
       previousLauncher.current = "";
       setAccountIntent(undefined);
+      setConfirmedAccount(undefined);
       touched.current = false;
       carrying.current = null;
       readThisTime.current.clear();
@@ -714,6 +716,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     if (!autoMachineRef.current) localStorage.setItem("new.machine", mid);
     // another computer picked while the sheet is open: the choice made on the one before goes along if this one can run it
     const before = shownMid.current;
+    if (before !== mid) setConfirmedAccount(undefined);
     shownMid.current = mid;
     const prior = hostCarry.current ?? choiceNow.current;
     const effectivePrior = prior.launcher || prior.channel ? prior : { ...prior, launcher: previousLauncher.current };
@@ -941,7 +944,6 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // A choice made by hand (a model or the follow row picked in the panel, a preset, Try anyway): the launcher, model and
   // effort it runs on. A preset is marked until something else is picked (picking its own setup again keeps it).
   const pickModel = (c: ModelChoice, preset: PickerTier | null = null) => {
-    setAccountIntent(undefined);
     touched.current = true;
     carrying.current = null;
     hostCarry.current = null;
@@ -1063,6 +1065,9 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // the launcher this start runs (the chosen one, or the one Model settings' default runs) when this computer can't start
   // it now (#1643): said under the box with a way to see how to fix it; Start stays enabled
   const runs = launchersOf === mid ? listLauncher : "";
+  const exactLauncher = explicitRoute ? agySpecAccount(executionRoute) : launcher;
+  const accountRequired = accountIntent && !(confirmedAccount?.machine === mid &&
+    confirmedAccount.launcher === exactLauncher && launchers.some(item => item.name === exactLauncher));
   const runsBlock = runs ? launcherBlock(launchers.find((l) => l.name === runs)) : null;
   // A start in a desktop app (lib/desktop-start.ts, #5480 Claude's, #5726 the Codex App): no folder picked is a temporary
   // session, browsing starts in the folder holding the app's projects (worked out when the computer or the launcher
@@ -1301,7 +1306,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // A tap fills every field and puts the focus in the first message; Start stays the user's.
   const pickSetup = ({ setup, online: up }: RecentCard) => {
     if (!up || !online.some((m) => m.id === setup.machine)) return;
-    setAccountIntent(undefined);
+    setConfirmedAccount(isAgyAccount(setup.launcher) ? { machine: setup.machine, launcher: setup.launcher } : undefined);
+    if (setup.launcher && !isAgyAccount(setup.launcher)) setAccountIntent(undefined);
     setPickedSetup(setupKey(setup));
     setTier(null);
     presetModeRestore.current = null;
@@ -1340,7 +1346,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     hasPickedMachine: Boolean(pickedMachine),
     targetOnline,
     loadingModels: loadingModels || (Boolean(mid) && targetOnline && cwdFor !== mid),
-    accountRequired: Boolean(accountIntent),
+    accountRequired: Boolean(accountRequired),
     presetUnavailable,
     presetNeedsModels,
     presetCatalogFailed,
@@ -1702,7 +1708,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 <span title={t("newagent.attach_hint")} className="min-w-0 flex-1 truncate text-submeta text-ink-3 max-sm:hidden">{t("newagent.attach_hint")}</span>
                 <span className="ml-auto flex min-w-0 shrink justify-end" data-testid="new-agent-model">
                   <NewAgentModel
-                    intent={accountIntent}
+                    intent={accountRequired ? accountIntent : undefined}
                     exhaustedLauncher={preset?.machineId === mid ? preset.accountIntent?.launcher : undefined}
                     onManageAccounts={() => {
                       dismiss();
@@ -1724,7 +1730,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                     speed={speedOptions && speedKey ? { options: speedOptions, value: speed, onChange: (value) => setSpeedChoice({ key: speedKey, value }) } : undefined}
                     ultracode={ultracodeShown ? <div data-testid="new-agent-ultracode"><UltracodeStartRow on={ultracode} onChange={setUltracode} blocked={ultracodeBlocked} /></div> : undefined}
                     ultracodeOn={ultracodeShown && !ultracodeBlocked && ultracode}
-                    onChoice={pickModel}
+                    onChoice={choice => {
+                      if (!usesAgyAccount(choice) && (choice.launcher || choice.channel)) setAccountIntent(undefined);
+                      pickModel(choice);
+                    }}
+                    onAccountChoice={choice => {
+                      setConfirmedAccount({ machine: mid, launcher: choice.launcher });
+                      pickModel(choice);
+                    }}
                     onPreset={(name) => {
                       const x = tiers.find((v) => v.name === name);
                       if (x) pickTier(x);

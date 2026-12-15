@@ -4,15 +4,16 @@
 // launcher and its engine come with it, and the engine's mark stays on the pill and on every row. A "Follow Model
 // settings" row on top goes back to the default, the profile's presets are a group of their own, the thinking effort and
 // Claude Code's ultracode switch are in the chosen model's flyout. The panel's data is lib/new-agent-panel.ts.
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { startCatalogHost, type PickerTier, type UnavailableLauncher } from "../lib/launcher-models";
 import type { ModelBinding } from "../lib/model-config";
 import type { PanelConfig } from "../lib/model-panel";
 import type { ModelPickerIntent } from "../lib/model-switch";
 import { t } from "../i18n";
 import { usePanelQuotas } from "../lib/panel-quotas";
-import { queryAGYQuota } from "../lib/manual-quota";
-import { chosenManager } from "../lib/manager-choice";
+import { checkAGYQuota } from "../lib/manual-quota";
+import { defaultManager } from "../lib/manager-choice";
+import { getState } from "../lib/store";
 import { isAgyAccount } from "../lib/agy-account-group";
 import type { SpeedOption } from "../lib/session-speed";
 import { lazyPage } from "../lib/lazy-page";
@@ -75,6 +76,7 @@ export interface NewAgentModelProps {
   /** The workflow mark on the pill: ultracode is on. */
   ultracodeOn?: boolean;
   onChoice: (choice: ModelChoice) => void;
+  onAccountChoice?: (choice: ModelChoice) => void;
   onPreset: (name: string) => void;
   onFollow: () => void;
   /** "How to fix" of a launcher that failed its check here (#1643), or of a provider in `unavailable`. */
@@ -130,8 +132,14 @@ export function NewAgentModel(props: NewAgentModelProps) {
 /** The panel while it is open: the computer's launchers with their lists, read again behind the ones shown once per
  *  opening (the one that runs first; not the ones that can't start here, whose rows are off anyway; at most three at a
  *  time, as each may start its agent's CLI on the computer). */
-function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configured, tiers, unavailable, follow, speed, ultracode, onChoice, onPreset, onFollow, onHelp, onConfigure, anchor, onClose, intent, onManageAccounts, exhaustedLauncher }: NewAgentModelProps & { anchor: HTMLElement; onClose: () => void }) {
+function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configured, tiers, unavailable, follow, speed, ultracode, onChoice, onAccountChoice, onPreset, onFollow, onHelp, onConfigure, anchor, onClose, intent, onManageAccounts, exhaustedLauncher }: NewAgentModelProps & { anchor: HTMLElement; onClose: () => void }) {
   const version = useModelLists();
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, [mid]);
+  const owner = () => getState().machines.find(machine => machine.id === mid)?.manager || defaultManager();
   const omp = launchers.find((l) => l.name === "omp");
   const catalogHost = (name: string) => name === "omp" ? startCatalogHost(omp, host, startHost) : host;
   useEffect(() => {
@@ -172,10 +180,11 @@ function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configur
       onManageAccounts={onManageAccounts}
       quotas={quotas}
       onCheckQuota={async provider => {
-        const manager = chosenManager();
-        await queryAGYQuota(mid, provider, manager ?? undefined);
-        if (chosenManager() !== manager) throw new DOMException("Superseded", "AbortError");
+        const manager = owner();
+        await checkAGYQuota(mid, provider, manager);
+        if (!active.current || owner() !== manager) throw new DOMException("Superseded", "AbortError");
         await readModels(mid, provider, { again: true, host: catalogHost(provider) });
+        if (!active.current || owner() !== manager) throw new DOMException("Superseded", "AbortError");
       }}
       anchor={anchor}
       onClose={onClose}
@@ -183,6 +192,12 @@ function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configur
       state={state}
       scope="agent"
       onPick={onPick}
+      onPickAccount={async config => {
+        const selected = formChoice(config);
+        if (!active.current || !isAgyAccount(selected.launcher) || !launchers.some(item => item.name === selected.launcher)) return false;
+        (onAccountChoice ?? onChoice)(selected);
+        return true;
+      }}
       onApplyCurrent={intent ? undefined : onApplyCurrent}
       onReload={(provider) => {
         const route = providers.find((p) => p.id === provider);

@@ -101,7 +101,7 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
     </span>
   );
   const setupTitle = [isDirectApiEngine(provider.engine, provider.direct) ? t("ui-modelpanel.direct_api") : agentName(provider.engine, provider.engineLabel), effort && effortTitle(effort), speedName].filter(Boolean).join(" · ");
-  const off = Boolean(model.unavailable) || Boolean(blocked) || Boolean(frozen);
+  const off = Boolean(frozen) || (!stack && Boolean(model.unavailable || blocked));
   // the running model's row stays reachable while picks are off: its Customize still opens the flyout (effort, Fast), so it
   // is not announced as disabled (its pick is a no-op anyway, and Enter does nothing while blocked)
   const ariaOff = off && !(row.current && customizable && !frozen);
@@ -229,7 +229,7 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
         {showPrice && !stack && <RowPrice model={model} />}
         {dense ? (
           <span className="ml-auto flex shrink-0 items-center gap-1.5">
-            {routeTag && !stack && (
+            {routeTag && (
               <span data-row-route title={routeTag.title ?? routeTag.label} className="flex max-w-[120px] shrink items-center gap-1 truncate text-submeta text-ink-3">
                 <span className="truncate">{routeTag.label}</span>
                 {routeTag.quota && (

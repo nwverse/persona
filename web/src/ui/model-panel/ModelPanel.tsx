@@ -66,6 +66,7 @@ export interface ModelPanelProps {
   /** Applies a whole setup (a row, a favorite, a recent entry); true when it was applied: the panel then records it in
    *  Recent and closes. false: the caller has said why; the panel stays open with the old setup. */
   onPick: (config: PanelConfig) => Promise<boolean>;
+  onPickAccount?: (config: PanelConfig) => Promise<boolean>;
   /** A live effort or speed edit on the current model keeps the panel open. */
   onApplyCurrent?: (patch: PanelOverride) => Promise<boolean>;
   /** Refreshes a provider's catalog (also used for Retry). */
@@ -146,12 +147,16 @@ interface Geometry {
 
 const rowsOf = (list: HTMLElement | null) => (list ? [...list.querySelectorAll<HTMLElement>("[data-panel-row], [data-panel-launcher]")] : []);
 
-export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId, intent, onManageAccounts }: ModelPanelProps): ReactNode {
+export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, onPickAccount = onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId, intent, onManageAccounts }: ModelPanelProps): ReactNode {
   const store = usePanelStore(scope, machineId);
   const accountData = useAgyProfiles(machineId ?? "", providers.some(provider => isAgyAccount(provider.id)));
   const profiles = accountData.data?.profiles ?? [];
   const bindings = agyBindings(profiles);
+  const accountCount = (items: PanelProvider[]) => !accountData.loading && !accountData.error && items.length &&
+    items.every(item => profiles.some(profile => profile.launcher === item.id)) ? bindings.count(items) : undefined;
+  const retryAccounts = accountData.error ? accountData.retry : undefined;
   const [stackKey, setStackKey] = useState<string>();
+  const [chosenAccount, setChosenAccount] = useState<string>();
   const hiddenStore = useHiddenLaunchers(scope, machineId);
   const effectiveHidden = useMemo(() => {
     const out = new Set<string>();
@@ -624,11 +629,18 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     if (ok && !columns) onClose();
     return ok;
   };
-  const pick = async (row: PanelRow) => {
+  const needsAccount = (row: PanelRow) => intent && state.starting && accounts.length > 1 &&
+    row.kind === "model" && isAgyAccount(row.provider.id) && chosenAccount !== row.provider.id;
+  const pick = async (row: PanelRow, fromAccount = false) => {
+    if (!fromAccount && (row.accounts || needsAccount(row))) {
+      setStackKey(row.key);
+      return false;
+    }
     if (legacySaved(row) && !await confirmSaved(row)) return false;
     if (columns) setSelectedKey(row.key);
     const was = state.current?.effort;
-    const ok = await apply(() => (row.kind === "preset" && row.preset && onPreset ? onPreset(row.preset.key) : onPick(row.setup)), row.setup);
+    const select = isAgyAccount(row.provider.id) ? onPickAccount : onPick;
+    const ok = await apply(() => (row.kind === "preset" && row.preset && onPreset ? onPreset(row.preset.key) : select(row.setup)), row.setup);
     // a switch keeps the effort (rowSetup); one the new model doesn't take is said, never dropped quietly (#26534)
     if (ok && row.kind === "model" && !row.current && !state.starting && was && was !== AUTO_EFFORT && !row.setup.effort && !row.model.variants) {
       toast(t("ui-modelpanel.effort_not_kept", { model: row.model.name, effort: effortTitle(was) }), "info");
@@ -728,6 +740,10 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   // picked with that level (a model listed per level: that level's own model). Either way the level is kept as the
   // one this model opens at next time.
   const chooseLevel = async (row: PanelRow, effort: string) => {
+    if (row.accounts || needsAccount(row)) {
+      setStackKey(row.key);
+      return;
+    }
     if (legacySaved(row) && !await confirmSaved(row)) return;
     if (row.current && row.kind === "model") {
       await edit(row, { effort });
@@ -753,16 +769,17 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   };
   const manageAccounts = machineId ? () => leave(onManageAccounts ?? (() => navigate(`${machinePath(machineId, { subview: "management" })}#agy-accounts`))) : undefined;
   const accountStrip = (provider: PanelProvider) => isAgyAccount(provider.id) && (
-    <AgyAccountStrip accounts={accounts} profiles={profiles} quotas={quotas} selected={provider.id} frozen={picking}
+    <AgyAccountStrip accounts={accounts} profiles={profiles} onRetry={retryAccounts} selected={provider.id} frozen={picking}
       model={intent?.model || levelRow?.setup.model || (isAgyAccount(state.current?.provider) ? state.current?.model : undefined)}
       onManage={manageAccounts} onSelect={account => {
+        setChosenAccount(account.id);
         chooseSide(account.id);
         setExpanded(now => new Set([...Array.from(now).filter(id => !isAgyAccount(id)), account.id]));
         const target = intent?.model && account.models?.find(item => item.id === intent.model && !item.custom);
         const profile = profiles.find(item => item.launcher === account.id);
         if (target && !account.error && !account.loading && profile?.signed_in !== false && profile?.enabled !== false && !rowBlock(account, state, false, target)) {
           const setup = { provider: account.id, model: target.id };
-          void apply(() => onPick(setup), setup);
+          void apply(() => onPickAccount(setup), setup);
         }
       }} />
   );
@@ -820,7 +837,8 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     } else if (e.key === "Enter" && searching) {
       // a search and Enter: the first row that can be picked (a typed ID's "Use …" too)
       e.preventDefault();
-      const first = rows.find((r) => !rowBlock(r.provider, state, r.current, r.model));
+      const first = (intent && rows.find(row => row.accounts)) ??
+        rows.find(row => row.accounts || !rowBlock(row.provider, state, row.current, row.model));
       if (first) void pick(first);
     }
   };
@@ -840,7 +858,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     if (row.kind === "preset") return { text: `${name} · ${row.preset?.description || row.model.name}` };
     if (row.model.custom) return { text: `${name} · ${t("ui-modelpanel.typed_before")}` };
     if (modelFirst && !columns && row.kind === "model") {
-      const q = weeklyQuota(quotas?.[row.provider.id]);
+      const q = isAgyAccount(row.provider.id) ? undefined : weeklyQuota(quotas?.[row.provider.id]);
       const via = q ? `${name} · ${q.remaining}%` : name;
       return { text: row.model.description ? `${via} · ${row.model.description}` : via };
     }
@@ -856,7 +874,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
 
   const routeTagOf = (row: PanelRow) => {
     if (!modelFirst || !columns || row.kind === "favorite" || row.kind === "recent" || row.kind === "typed") return undefined;
-    const q = weeklyQuota(quotas?.[row.provider.id]);
+    const q = isAgyAccount(row.provider.id) ? undefined : weeklyQuota(quotas?.[row.provider.id]);
     if (!modelFirst.multiProvider && !q) return undefined;
     return {
       label: row.provider.name,
@@ -869,9 +887,9 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     const customizable = rowCustomizable(row, state, live);
     const removes = row.kind === "favorite" || (row.kind === "recent" && Boolean(row.starredUid));
     const two = second(row);
-    const stack = row.accounts;
+    const stack = row.accounts ?? (stackKey === row.key && needsAccount(row) ? [row] : undefined);
     const first = stack?.find(item => item.provider.id === row.provider.id) ?? stack?.[0];
-    const extra = stack ? bindings.count(stack.map(item => item.provider)) - 1 : 0;
+    const extra = stack ? (accountCount(stack.map(item => item.provider)) ?? 1) - 1 : 0;
     const identity = first?.provider.id === "agy" ? t("agy-profiles.default_badge") : first?.provider.id.slice(4);
     return (
       <Fragment key={row.key}>
@@ -900,10 +918,10 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
       />
       {stack && stackKey === row.key && <AgyAccountStrip accounts={stack.map(item => item.provider)} rows={stack}
         model={row.model.variants ? row.model.id : undefined}
-        selected={state.current?.provider} profiles={profiles} quotas={quotas} frozen={picking || Boolean(state.busy)}
+        selected={state.current?.provider} profiles={profiles} onRetry={retryAccounts} frozen={picking || Boolean(state.busy)}
         onManage={manageAccounts} onSelect={account => {
           const choice = stack.find(item => item.provider === account);
-          if (choice && !rowBlock(account, state, choice.current, choice.model)) void pick(choice);
+          if (choice && !rowBlock(account, state, choice.current, choice.model)) void pick(choice, true);
         }} />}
       </Fragment>
     );
@@ -1123,7 +1141,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
               ) : (
                 <LauncherColumn
                   providers={products}
-                  accountCount={machineId || accounts.length > 1 ? bindings.count(accounts) : undefined}
+                  accountCount={machineId || accounts.length > 1 ? accountCount(accounts) ?? null : undefined}
                   state={state}
                   quotas={quotas}
                   side={side}
@@ -1246,6 +1264,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
                           <LauncherRow
                             key={p.id}
                             provider={p}
+                            product={isAgyAccount(p.id) && accounts.length > 1}
                             state={state}
                             quota={quotas?.[p.id]}
                             expanded={false}
@@ -1267,6 +1286,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
                           <div key={s.key} role="group" aria-label={s.provider!.name} data-panel-section="provider">
                             <LauncherRow
                               provider={s.provider!}
+                              product={isAgyAccount(s.provider!.id) && accounts.length > 1}
                               state={state}
                               quota={quotas?.[s.provider!.id]}
                               expanded={expanded.has(s.provider!.id)}

@@ -48,5 +48,5 @@ export function launcherSearch(input: Omit<SectionsInput, "view">): PanelRow[] {
     view: { kind: "all" },
     favorites: [],
     presets: [],
-  }).flatMap((s) => s.rows));
+  }).flatMap((s) => s.rows), input.query.trim());
 }

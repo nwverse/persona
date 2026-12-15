@@ -173,7 +173,8 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const [failure, setFailure] = useState("");
   const [launchers, setLaunchers] = useState<MachineLauncher[] | null>(null);
   const [profileCount, setProfileCount] = useState<number>();
-  const agyCount = profileCount ?? launchers?.filter(item => isAgyAccount(item.name)).length;
+  const agyLaunchers = launchers?.filter(item => isAgyAccount(item.name));
+  const agyCount = profileCount ?? agyLaunchers?.length;
   const otherLaunchers = launchers?.filter(item => !isAgyAccount(item.name));
   const scrollToAccounts = () => {
     const card = document.getElementById("agy-accounts");
@@ -665,6 +666,12 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
           <Heading title={t("machines-machinedetail.launchers")} count={online && launchers?.length ? (otherLaunchers?.length ?? 0) + (agyCount ? 1 : 0) : undefined} />
           <div id="agy-accounts" tabIndex={-1} className="mb-3 rounded-card bg-surface px-4 py-3 shadow-card">
             <AgyProfilesSection key={m.id} mid={mid} machineName={m.name} online={online} onCount={setProfileCount}
+              launcherSummary={agyLaunchers?.map(item => (
+                <div key={item.name} className="flex flex-wrap items-center gap-2 text-meta text-ink-2">
+                  <ProviderName of={item} className="min-w-0 truncate text-ink" idClassName="truncate text-submeta text-ink-3" />
+                  {item.model && <code className="break-all text-submeta">{item.model}</code>}
+                </div>
+              ))}
               heading={<h3 id="agy-profiles-heading" className="flex items-center gap-2 text-sm font-medium text-ink"><Icon name="profile" size={14} />{t("machines-machinedetail.agy_profiles")}</h3>} />
           </div>
           <div className="overflow-hidden rounded-card bg-surface shadow-card">

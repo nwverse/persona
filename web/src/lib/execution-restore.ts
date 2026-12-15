@@ -1,11 +1,9 @@
-// "Restore the last working setup" on a Persona chat's model error card (views/chat/ModelPill.tsx useAssistantTurnFix):
-// POST …/model/restore puts back the four dimensions the chat last finished a turn on (docs/assistant/execution-spec.md
-// "last good"). Loaded on the tap, not with the first screen.
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { errorText } from "./api";
 import { agySpecAccount } from "./agy-account-group";
-import { conversationLastGood, restoreConversationLastGood } from "./execution";
+import { prepareConversationSwitch, submitConversationSwitch } from "./conversation-switch";
+import { conversationLastGood, restoreConversationLastGood, sameSpec } from "./execution";
 import { executionMachineId } from "./mesh";
 import { requestModelPicker } from "./model-switch";
 import { getSession, upsertSession } from "./store";
@@ -21,12 +19,27 @@ export async function restoreLastGood(s: Session, pickerKey: string): Promise<bo
     }
     const launcher = agySpecAccount(last.spec);
     if (launcher !== undefined) {
-      const machine = executionMachineId(getSession(s.machine_id, s.session_id) ?? s);
-      if (!launcher || !last.machine || last.machine !== machine || launcher !== s.launcher) {
-        toast(t("agy-profiles.choose", { machine }), "info");
+      const latest = () => getSession(s.machine_id, s.session_id) ?? s;
+      const machine = executionMachineId(s);
+      const choose = () => {
+        toast(t("agy-profiles.choose", { machine: executionMachineId(latest()) }), "info");
         requestModelPicker(pickerKey, { intent: "switch-account", launcher: launcher || s.launcher || "agy", model: last.spec.model });
         return false;
+      };
+      const unchanged = () => {
+        const current = latest();
+        return executionMachineId(current) === machine && current.launcher === launcher &&
+          current.model_pick?.launcher === s.model_pick?.launcher && current.permission_mode === s.permission_mode;
+      };
+      if (!launcher || !machine || last.machine !== machine || launcher !== s.launcher || !unchanged()) return choose();
+      const request = await prepareConversationSwitch(s, { ...last.spec, launcher }, machine);
+      const verified = await conversationLastGood(s);
+      if (!unchanged() || verified?.machine !== machine || verified.at !== last.at || !sameSpec(verified.spec, last.spec)) {
+        return choose();
       }
+      await submitConversationSwitch(s, request);
+      toast(t("chat-modelpanel.switch_requested"), "ok");
+      return true;
     }
     const r = await restoreConversationLastGood(s);
     if (!r) {

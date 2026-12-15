@@ -1,6 +1,7 @@
 import type { AgyProfileView } from "./agy-profiles";
 import type { ExecutionSpec } from "./execution";
 import { parseExecutionProviderId } from "./execution-id";
+import { matches } from "./launcher-models";
 import type { PanelProvider, PanelRow } from "./model-panel";
 
 export function isAgyAccount(id?: string): boolean {
@@ -10,7 +11,8 @@ export function isAgyAccount(id?: string): boolean {
 export function agySpecAccount(spec?: ExecutionSpec) {
   const channel = spec?.channel;
   if (channel?.startsWith("shell:") && isAgyAccount(channel.slice(6))) return channel.slice(6);
-  if (channel === "native:agy" || (!channel && spec?.runtime === "agy")) return "";
+  if (channel === "native:agy") return "agy";
+  if (!channel && spec?.runtime === "agy") return "";
   return undefined;
 }
 
@@ -57,7 +59,7 @@ function accountVariant(account: PanelRow, selected: PanelRow): PanelRow {
   return { ...account, model: exact, setup: { ...account.setup, model: exact.id } };
 }
 
-export function withAgyStacks(rows: PanelRow[], candidates?: PanelRow[]): PanelRow[] {
+export function withAgyStacks(rows: PanelRow[], query: string, candidates?: PanelRow[]): PanelRow[] {
   const stacks = new Map<string, Map<string, PanelRow>>();
   for (const row of candidates ?? rows) {
     if (!isAgyAccount(row.provider.id) || row.kind !== "model" || row.model.providerDefault) continue;
@@ -71,9 +73,13 @@ export function withAgyStacks(rows: PanelRow[], candidates?: PanelRow[]): PanelR
     const key = modelKey(row);
     const group = stacks.get(key);
     if (!group || group.size < 2 || row.kind !== "model" || row.model.providerDefault) return [row];
-    if (!candidates && !isAgyAccount(row.provider.id)) return [row];
+    if (!isAgyAccount(row.provider.id)) return [row];
     if (seen.has(key)) return [];
     seen.add(key);
-    return [{ ...row, accounts: [...group.values()].map(account => accountVariant(account, row)) }];
+    const accounts = [...group.values()];
+    const primary = query && [row, ...accounts].find(({ provider, model }) =>
+      matches([provider.name, provider.id, model.name, model.id, model.resolved, model.description, ...(model.aliases ?? [])], query));
+    const selected = primary || row;
+    return [{ ...selected, accounts: accounts.map(account => accountVariant(account, selected)) }];
   });
 }

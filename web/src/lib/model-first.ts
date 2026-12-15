@@ -159,7 +159,7 @@ export function modelFirstView({
 
   const chosenByKey = new Map<string, RankedCandidate>();
   for (const cand of candidates) {
-    const k = modelKey(cand.row);
+    const k = (isAgyAccount(cand.row.provider.id) ? "agy\n" : "route\n") + modelKey(cand.row);
     const prev = chosenByKey.get(k);
     if (!prev || compareRank(cand.rank, prev.rank) < 0) {
       chosenByKey.set(k, { ...cand, order: prev ? Math.min(prev.order, cand.order) : cand.order });
@@ -168,7 +168,7 @@ export function modelFirstView({
 
   const deduped = withAgyStacks([...chosenByKey.values()]
     .sort((a, b) => a.order - b.order)
-    .map((c) => c.row), accounts);
+    .map((c) => c.row), q, accounts);
 
   if (q) {
     const matched = deduped.filter((row) =>
@@ -180,7 +180,7 @@ export function modelFirstView({
     if (
       typed &&
       validModelId(typed) &&
-      !matched.some(row => matchesQuery({ name: "" }, row.model, q)
+      !matched.some(row => isAgyAccount(row.provider.id) || matchesQuery({ name: "" }, row.model, q)
         || row.accounts?.some(account => matchesQuery({ name: "" }, account.model, q)))
     ) {
       const targetProvider =

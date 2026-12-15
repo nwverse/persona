@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { crossAccount, deleteAgyProfile, patchAgyProfile, type AgyPoolMode, type AgyProfilesResponse, type AgyProfileView } from "../../lib/agy-profiles";
 import { agyBindings } from "../../lib/agy-account-group";
@@ -8,11 +8,11 @@ import { Button, Dialog, Switch, toast } from "../../ui/atoms";
 import { AgyProfileWizard } from "./AgyProfileWizard";
 import { DisclosureSection } from "../../ui/DisclosureSection";
 
-export function AgyProfilesSection({ mid, heading, online = true, machineName = mid, onCount }: {
+export function AgyProfilesSection({ mid, heading, online = true, machineName = mid, onCount, launcherSummary }: {
   mid: string; heading: ReactNode; online?: boolean; machineName?: string; onCount?: (count?: number) => void;
+  launcherSummary?: ReactNode;
 }) {
-  const { data, error, loading, retry, setSnapshot } = useAgyProfiles(mid, online);
-  const setData = useCallback((data: AgyProfilesResponse) => setSnapshot({ mid, data }), [mid, setSnapshot]);
+  const { data, error, loading, retry, mutate, setData } = useAgyProfiles(mid, online);
   const [saving, setBusy] = useState(false);
   const busy = saving || !online || !data || Boolean(error || loading);
   const [login, setLogin] = useState<AgyProfileView | true>();
@@ -41,8 +41,7 @@ export function AgyProfilesSection({ mid, heading, online = true, machineName = 
   async function save(update: () => Promise<AgyProfilesResponse>) {
     setBusy(true);
     try {
-      setData(await update());
-      return true;
+      return await mutate(update);
     } catch (error) {
       toast(errorText(error), "error");
       return false;
@@ -63,6 +62,7 @@ export function AgyProfilesSection({ mid, heading, online = true, machineName = 
           {t("agy-profiles.load_failed", { error })}
           <Button size="sm" onClick={retry}>{t("agy-profiles.retry")}</Button>
         </div> : loading && <p role="status" className="text-meta text-ink-3">{t("common.loading")}</p>}
+      {error && !profiles.length && launcherSummary}
       {profiles.length > 0 &&
         <ul className="divide-y divide-line">
           {profiles.map((profile) => (

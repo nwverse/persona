@@ -139,6 +139,31 @@ afterEach(() => {
 });
 
 describe("AgyProfilesSection", () => {
+  it("invalidates a reconnect read when a pending change completes and reads the new state", async () => {
+    let completePatch!: (response: Response) => void;
+    let completeReconnect!: (response: Response) => void;
+    const updated = { ...defaultProfiles, pool_mode: "explicit" };
+    const stale = { ...defaultProfiles, pool_mode: "pooled" };
+    let reads = 0;
+    vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "PATCH") return new Promise<Response>(resolve => { completePatch = resolve; });
+      reads++;
+      if (reads === 2) return new Promise<Response>(resolve => { completeReconnect = resolve; });
+      return json(reads === 1 ? stale : updated);
+    });
+    const render = (online: boolean) => act(async () => root.render(<AgyProfilesSection mid="m1" online={online} heading={<h3>Agy</h3>} />));
+    await render(true);
+    act(() => poolBtn(host, "explicit")!.click());
+    await render(false);
+    await render(true);
+    expect(reads).toBe(2);
+    await act(async () => completePatch(json(updated)));
+    expect(reads).toBe(3);
+    await act(async () => completeReconnect(json(stale)));
+    expect(poolBtn(host, "explicit")?.getAttribute("aria-pressed")).toBe("true");
+    expect(poolBtn(host, "pooled")?.disabled).toBe(false);
+  });
+
   it("renders row metadata for the default and managed profile", async () => {
     act(() => root.render(<AgyProfilesSection mid="m1" heading={<h3>Agy</h3>} />));
     await flush();

@@ -103,7 +103,7 @@ export function LauncherColumn({
   onRestoreAll,
 }: {
   providers: PanelProvider[];
-  accountCount?: number;
+  accountCount?: number | null;
   state: PanelState;
   quotas?: Readonly<Record<string, LauncherQuotaAnswer>>;
   /** The entry chosen: a provider's id or SAVED_SIDE. */
@@ -131,16 +131,16 @@ export function LauncherColumn({
   const inspectedPools = inspectedId ? quotas?.[inspectedId]?.quota?.pool_summaries : undefined;
 
   const renderProvider = (p: PanelProvider) => {
-    const product = isAgyAccount(p.id) && accountCount !== undefined;
-    const label = product ? "Antigravity" : p.name;
+    const product = isAgyAccount(p.id);
+    const label = product && accountCount !== undefined ? "Antigravity" : p.name;
     const named = p.idNote ? `${label} (${p.idNote})` : label;
     const unavailable = p.unavailable && p.unavailableUntil
       ? `${p.unavailable} · ${t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(p.unavailableUntil) })}`
       : p.unavailable;
     const why = unavailable || p.locked;
     const current = state.current?.provider === p.id;
-    const answer = quotas?.[p.id];
-    const quota = product && accountCount > 1 ? undefined : weeklyQuota(answer);
+    const answer = product ? undefined : quotas?.[p.id];
+    const quota = weeklyQuota(answer);
     const poolText = formatPoolSummaries(answer?.quota?.pool_summaries);
     const description = [why, poolText].filter(Boolean).join(" · ") || undefined;
     const titleText = [why ? `${named}: ${why}` : named, poolText].filter(Boolean).join(" · ");
@@ -166,7 +166,7 @@ export function LauncherColumn({
         <span className="flex min-w-0 flex-1 items-center gap-1">
           <span className="min-w-0 truncate">{label}</span>
           <DirectApiTag engine={p.engine} direct={p.direct} />
-          {product && accountCount > 1 && <span className="rounded-full bg-inset px-1.5 text-submeta tabular-nums">{accountCount}</span>}
+          {product && accountCount != null && accountCount > 1 && <span className="rounded-full bg-inset px-1.5 text-submeta tabular-nums">{accountCount}</span>}
         </span>
         {current && <span aria-label={t("ui-modelpanel.current_launcher")} title={t("ui-modelpanel.current_launcher")} className="size-1.5 shrink-0 rounded-full bg-accent" />}
         {quota && (

@@ -67,6 +67,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.unstubAllGlobals();
   host.remove();
   anchor.remove();
 });
@@ -117,10 +118,41 @@ describe("the model panel's columns", () => {
     act(() => document.querySelector<HTMLButtonElement>("[data-account-stack]")!.click());
     const first = document.querySelector<HTMLButtonElement>('[data-agy-account="agy"]')!;
     expect(first.disabled).toBe(true);
-    expect(first.textContent).toContain("20%");
+    expect(first.textContent).not.toContain("20%");
+    expect(first.textContent).toContain(t("agy-profiles.usage_unknown"));
     expect(first.textContent).toContain(t("ui-modelpanel.quota_exhausted"));
     await act(async () => document.querySelector<HTMLButtonElement>('[data-agy-account="agy@work"]')!.click());
     expect(onPick).toHaveBeenCalledWith({ provider: "agy@work", model: "gemini" });
+  });
+
+  it.each([404, 409])("omits counts until profile identities are known and retries after %i", async status => {
+    let finish!: (response: Response) => void;
+    const profiles = [{ launcher: "agy", gemini_5h: 0 }, { launcher: "agy@work", duplicate_of: "agy", claude_gpt_5h: 42 }];
+    vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(Response.json({ profiles })));
+    await act(async () => root.render(<ModelPanel anchor={anchor} machineId="studio" onClose={vi.fn()} providers={pair} state={active}
+      scope="agent" initialView="models" onPick={async () => true} />));
+    const stack = document.querySelector<HTMLButtonElement>("[data-account-stack]")!;
+    expect(stack.textContent).not.toContain("+1");
+    await act(async () => finish(Response.json({ error: "unavailable" }, { status })));
+    expect(stack.textContent).not.toContain("+1");
+    act(() => stack.click());
+    const retry = [...document.querySelectorAll<HTMLButtonElement>("[data-agy-accounts] button")].find(button => button.textContent === t("agy-profiles.retry"));
+    await act(async () => retry!.click());
+    expect(stack.textContent).not.toContain("+1");
+    expect(document.querySelectorAll("[data-duplicate-binding]")).toHaveLength(2);
+    expect(document.querySelector('[data-agy-account="agy"]')?.textContent).toContain("Gemini 0%");
+    expect(document.querySelector('[data-agy-account="agy@work"]')?.textContent).toContain("Claude/GPT 42%");
+  });
+
+  it("retains both route labels and submits the managed route without a native account", async () => {
+    const gateway = { ...agy, name: "Team gateway", id: "gateway", models: [shared] };
+    const onPick = vi.fn(async () => true);
+    await act(async () => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={[gateway, ...pair]} state={active}
+      initialView="models" scope="agent" onPick={onPick} />));
+    expect(rows().map(row => row.querySelector("[data-row-route]")?.textContent)).toEqual(["Team gateway", "agy"]);
+    await act(async () => rows()[0].click());
+    expect(onPick).toHaveBeenCalledWith({ provider: "gateway", model: "gemini" });
   });
 
   it("confirms a legacy favorite before using the named account and scopes new recent entries to the machine", async () => {

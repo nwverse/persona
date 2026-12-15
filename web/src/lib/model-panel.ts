@@ -347,8 +347,9 @@ export function rowCustomizable(row: Pick<PanelRow, "kind" | "current" | "provid
 
 /** The search (every word, any case): the model's name, id, the model it stands for, the spellings folded into it, its
  *  description, the provider's name. */
-export function matchesQuery(provider: Pick<PanelProvider, "name">, model: Pick<PanelModel, "id" | "name" | "resolved" | "aliases" | "description">, query: string): boolean {
-  return matches([model.name, model.id, model.resolved, ...(model.aliases ?? []), model.description, provider.name], query);
+export function matchesQuery(provider: Pick<PanelProvider, "name"> & { id?: string }, model: Pick<PanelModel, "id" | "name" | "resolved" | "aliases" | "description">, query: string): boolean {
+  return matches([model.name, model.id, model.resolved, ...(model.aliases ?? []), model.description, provider.name,
+    isAgyAccount(provider.id) ? provider.id : undefined], query);
 }
 
 function matchingAccountModels(providers: PanelProvider[], query: string) {
