@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
@@ -1149,9 +1150,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.RolePipeline != nil && a.RolePipeline.Enabled && s.rolePipelineOn(ctx) {
 			in, enabled := rolePipelineStartRequest(a.RolePipeline, s.collaborationRoles(ctx))
 			if enabled {
-				preview, err := normalizeRolePipeline("agent-start", a.Prompt, in, maxReworkRoundsOf(s.settings(ctx)), time.Now(), s.collaborationRoles(ctx))
+				preview, err := rolepipeline.Normalize("agent-start", a.Prompt, in, maxReworkRoundsOf(s.settings(ctx)), time.Now(), s.collaborationRoles(ctx))
 				if err != nil {
 					return "", fmt.Errorf("the role pipeline is not valid; no agent was started: %w", err)
+				}
+				if preview.Stages[0].PersonalAgent != nil {
+					return "", errors.New("use a task plan or the task pipeline to start with a personal Agent; no terminal was started")
 				}
 				a.Prompt = preview.Stages[0].Prompt
 				rolePipeline = &in

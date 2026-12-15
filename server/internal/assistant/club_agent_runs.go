@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -24,9 +25,9 @@ import (
 // call. The connector does not push session state, so clubAgentRunLoop reads each followed session's latest turn.
 
 const (
-	clubAgentStartTool = "club_agent_start"
-	clubAgentSendTool  = "club_agent_send"
-	clubAgentReadTool  = "club_agent_read"
+	clubAgentStartTool = rolepipeline.StartTool
+	clubAgentSendTool  = rolepipeline.SendTool
+	clubAgentReadTool  = rolepipeline.ReadTool
 	clubAgentRunSource = "club_agent"
 	// clubAgentNoTodo as todo_id: do not follow this run on any to-do.
 	clubAgentNoTodo = "none"
@@ -291,6 +292,7 @@ func (s *Service) clubAgentRunLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.pollClubAgentRuns(ctx)
+			s.pollPersonalStages(ctx)
 		}
 	}
 }

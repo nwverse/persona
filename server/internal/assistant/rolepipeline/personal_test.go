@@ -1,0 +1,94 @@
+package rolepipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+type fakeConnector string
+
+func (fakeConnector) ConnectorTool(string) bool { return true }
+func (c fakeConnector) CallTool(context.Context, string, string, string, json.RawMessage, bool) (proto.ToolResult, bool) {
+	return proto.TextResult("External data:\n"+string(c), false), true
+}
+
+func TestPersonalStageDiscoveryUsesConnectorPermissions(t *testing.T) {
+	const catalog fakeConnector = `{"accounts":[
+   {"account_id":"read","status":"active","assistant_control":"read","can_start":true},
+   {"account_id":"paused","status":"paused","assistant_control":"auto","can_start":true},
+   {"name":"Research","account_id":"a","status":"active","assistant_control":"confirm","can_start":true,
+    "sessions":[{"session_key":"chat","can_send":true},{"session_key":"readonly","can_send":false}]},
+   {"name":"Review","account_id":"b","status":"active","assistant_control":"follow","sessions":[
+    {"session_key":"check","can_send":true,"follow_lease":{"status":"active","remaining_turns":2,"allow_background":true}}]}
+ ]}`
+	list := PersonalAgents(t.Context(), catalog, "")
+	if len(list) != 3 || list[0].AccountID != "a" || list[1].SessionKey != "chat" || !list[2].Background {
+		t.Fatal(list)
+	}
+	target := &assistantwire.RolePersonalAgent{AccountID: "a", SessionKey: "chat", Background: true}
+	if got, err := Resolve(t.Context(), catalog, target); err != nil || got.Background {
+		t.Fatalf("unexpected background access: %+v %v", got, err)
+	}
+	target.SessionKey = "check"
+	if _, err := Resolve(t.Context(), catalog, target); err == nil {
+		t.Fatal("session from a different account")
+	}
+	_, err := Normalize("t", "test", assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "fix", PersonalAgent: target}}}, 2, time.Now(), testCollaborationRoles())
+	if err == nil {
+		t.Fatal("personal Agent was allowed to use a local worktree")
+	}
+}
+
+func TestPersonalStageRejectsUnrelatedOrIncompleteResponses(t *testing.T) {
+	now := time.Now()
+	p := testPipeline(2)
+	p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "a"}
+	p.PersonalTurn = &assistantwire.RolePersonalTurn{ID: "expected", SessionKey: "chat", StartedAt: now}
+	reply := func(key, role, turn string, truncated bool) fakeConnector {
+		text := fmt.Sprintf(`{"turn":%q,"kind":"done","artifact_ref":"result.md"}`, turn)
+		return fakeConnector(fmt.Sprintf(`{"session_key":%q,"status":"idle","messages":[{"role":%q,"text":%q,"truncated":%t}]}`, key, role, text, truncated))
+	}
+	for _, c := range []fakeConnector{reply("other", "assistant", "expected", false), reply("chat", "user", "expected", false), reply("chat", "assistant", "old", false), reply("chat", "assistant", "expected", true)} {
+		if got := Poll(t.Context(), c, p, now); got != nil {
+			t.Fatalf("accepted %+v", got)
+		}
+	}
+	valid := reply("chat", "assistant", "expected", false)
+	if got := Poll(t.Context(), valid, p, now); got == nil || got.ArtifactRef != "result.md" {
+		t.Fatal(got)
+	}
+	if got := Poll(t.Context(), valid, p, now.Add(25*time.Hour)); got == nil || got.Kind != assistantwire.RoleReceiptBlocked {
+		t.Fatal("missing timeout")
+	}
+	p.State = assistantwire.RolePipelineCancelled
+	if got := Poll(t.Context(), valid, p, now); got != nil {
+		t.Fatal("cancelled turn advanced")
+	}
+}
+
+func TestPersonalStageReviewChecksProducedCommit(t *testing.T) {
+	p := testPipeline(2)
+	p.Stages[2].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "review"}
+	p.PersonalTurn = &assistantwire.RolePersonalTurn{ID: "turn", SessionKey: "review", StartedAt: time.Now()}
+	p.Current = 2
+	p.StageHeads = []string{"", strings.Repeat("f", 40), ""}
+	if !strings.Contains(StageMessage("en", "review", "", p, 2), p.StageHeads[1]) {
+		t.Fatal("missing exact head in review instructions")
+	}
+	text := fmt.Sprintf(`{"turn":"turn","kind":"done","head":"%s","verdict":"pass"}`, strings.Repeat("a", 40))
+	c := fakeConnector(fmt.Sprintf(`{"session_key":"review","messages":[{"role":"assistant","text":%q}]}`, text))
+	got := Poll(t.Context(), c, p, time.Now())
+	if got == nil {
+		t.Fatal("no review result")
+	}
+	if _, err := Decide(p, *got, time.Now()); err == nil {
+		t.Fatal("approved a different commit")
+	}
+}
