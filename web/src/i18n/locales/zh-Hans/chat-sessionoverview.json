@@ -17,5 +17,9 @@
   "finished_count": "{count} 个已结束",
   "show_in_chat": "定位到调用处",
   "open_as_page": "在独立页面中打开",
-  "stop": "停止"
+  "stop": "停止",
+  "subagent_switcher_nav": "子 Agent 切换",
+  "subagent_switcher_main": "主会话",
+  "subagent_switcher_more": "+{count}",
+  "subagent_switcher_more_aria": "还有 {count} 个子 Agent"
 }

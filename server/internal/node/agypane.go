@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -284,11 +283,11 @@ func agySubagentSteps(steps []agyStep) []agysubagent.Step {
 			calls = make([]*agysubagent.ToolCall, len(s.ToolCalls))
 			for k, tc := range s.ToolCalls {
 				if tc != nil {
-					calls[k] = &agysubagent.ToolCall{Name: tc.Name, Args: tc.Args}
+					calls[k] = agysubagent.NewToolCall(tc.Name, tc.Args)
 				}
 			}
 		}
-		out[i] = agysubagent.Step{Seq: s.seq, Index: s.Index, Type: s.Type, Status: s.Status, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt, Content: s.Content, Error: s.Error, Key: s.key, TruncatedContent: slices.Contains(s.TruncatedFields, "content"), ToolCalls: calls}
+		out[i] = agysubagent.NewStep(s.seq, s.Index, s.Type, s.Status, s.CreatedAt, s.UpdatedAt, s.Content, s.Error, s.key, slices.Contains(s.TruncatedFields, "content"), calls)
 	}
 	return out
 }
@@ -298,7 +297,7 @@ func extractAgyParentSubagents(root *os.Root, raw []byte, parent string) (bool, 
 		return false, nil
 	}
 	res := agysubagent.Extract(parent, agySubagentSteps(parseAgyStepsMeta(raw, parent)), agysubagent.ExternalReader(root), time.Time{})
-	return res.HasInvoke, res.Children
+	return res.HasInvoke(), res.Children()
 }
 
 func (n *Node) agyParentSubagents(dir, parent string) agyParentSubagentInfo {
@@ -765,17 +764,27 @@ func (n *Node) agySubagentCall(ctx context.Context, method, id string, raw json.
 	if !ok {
 		return nil, nil, false
 	}
-	if method == "session.unwatch" {
-		n.unwatch(id)
-		return okResult(nil), nil, true
-	}
 	var parentConv string
 	if a, live := n.agent(parent); live && a.Agent == agyAgent {
 		parentConv = n.agyConversation(parent, a.PaneID)
 	} else if conv, isAgy := agyConversationID(parent); isAgy {
 		parentConv = conv
 	} else {
+		if method == "session.unwatch" {
+			n.mu.Lock()
+			w := n.watches[id]
+			isAgyWatch := w != nil && w.agy != nil
+			n.mu.Unlock()
+			if isAgyWatch {
+				n.unwatch(id)
+				return okResult(nil), nil, true
+			}
+		}
 		return nil, nil, false
+	}
+	if method == "session.unwatch" {
+		n.unwatch(id)
+		return okResult(nil), nil, true
 	}
 	switch method {
 	case "session.info", "session.items", "session.item", "session.image", "session.watch", proto.MethodSessionInputPreviews, proto.MethodSessionItemsWindow:

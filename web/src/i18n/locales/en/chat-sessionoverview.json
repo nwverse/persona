@@ -18,5 +18,9 @@
   "finished_count": "{count} finished",
   "show_in_chat": "Show in chat",
   "open_as_page": "Open as page",
-  "stop": "Stop"
+  "stop": "Stop",
+  "subagent_switcher_nav": "Subagent switcher",
+  "subagent_switcher_main": "Main",
+  "subagent_switcher_more": "+{count}",
+  "subagent_switcher_more_aria": "{count} more subagents"
 }

@@ -32,31 +32,53 @@ var (
 
 // ToolCall is the minimal tool call projection needed from an agyStep.
 type ToolCall struct {
-	Name string
-	Args json.RawMessage
+	name string
+	args json.RawMessage
+}
+
+// NewToolCall constructs a ToolCall projection.
+func NewToolCall(name string, args json.RawMessage) *ToolCall {
+	return &ToolCall{name: name, args: args}
 }
 
 // Step is the minimal parsed step projection needed from an agyStep.
 type Step struct {
-	Seq               int
-	Index             *int
-	Type              string
-	Status            string
-	CreatedAt         string
-	UpdatedAt         string
-	Content           string
-	Error             string
-	Key               string
-	TruncatedContent  bool
-	ToolCalls         []*ToolCall
+	seq              int
+	index            *int
+	typ              string
+	status           string
+	createdAt        string
+	updatedAt        string
+	content          string
+	errText          string
+	key              string
+	truncatedContent bool
+	toolCalls        []*ToolCall
+}
+
+// NewStep constructs a Step projection.
+func NewStep(seq int, index *int, typ, status, createdAt, updatedAt, content, errText, key string, truncatedContent bool, calls []*ToolCall) Step {
+	return Step{
+		seq: seq, index: index, typ: typ, status: status, createdAt: createdAt, updatedAt: updatedAt,
+		content: content, errText: errText, key: key, truncatedContent: truncatedContent, toolCalls: calls,
+	}
 }
 
 // Result holds the parent-child authorization set and projected Session.Subagents entries.
 type Result struct {
-	HasInvoke bool
-	Children  map[string]bool
-	Subagents []proto.Subagent
+	hasInvoke bool
+	children  map[string]bool
+	subagents []proto.Subagent
 }
+
+// HasInvoke reports whether the transcript referenced any subagent tool.
+func (r Result) HasInvoke() bool { return r.hasInvoke }
+
+// Children returns the authorized child subagent UUID set.
+func (r Result) Children() map[string]bool { return r.children }
+
+// Subagents returns the projected Session.Subagents entries.
+func (r Result) Subagents() []proto.Subagent { return r.subagents }
 
 // ExternalReader reads truncated step output.txt files inside an opened AGY brain root.
 func ExternalReader(root *os.Root) func(int) string {
@@ -87,18 +109,18 @@ func SplitID(id string) (parent, subUUID string, ok bool) {
 }
 
 type pendingCall struct {
-	name        string
-	role        string
-	typeName    string
-	toolUseID   string
-	action      string
-	targetIDs   []string
-	calledAt    time.Time
-	used        bool
+	name      string
+	role      string
+	typeName  string
+	toolUseID string
+	action    string
+	targetIDs []string
+	calledAt  time.Time
+	used      bool
 }
 
 type subRecord struct {
-	sub      proto.Subagent
+	sub       proto.Subagent
 	lastOrder int
 }
 
@@ -114,10 +136,10 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 		if !uuidExactRe.MatchString(id) || strings.EqualFold(id, parent) {
 			return "", false
 		}
-		if res.Children == nil {
-			res.Children = make(map[string]bool)
+		if res.children == nil {
+			res.children = make(map[string]bool)
 		}
-		res.Children[id] = true
+		res.children[id] = true
 		return id, true
 	}
 
@@ -153,52 +175,58 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 	}
 
 	var slots []pendingCall
-	var plannerSeq int
+	var plannerNum int
 	var plannerHasIndex bool
 	var sawOther bool
 
+	stepNum := func(s Step) (int, bool) {
+		if s.index != nil && *s.index >= 0 {
+			return *s.index, true
+		}
+		return s.seq - 1, false
+	}
+
 	for stepIdx, step := range steps {
-		stepAt := parseStepTime(step.CreatedAt, step.UpdatedAt)
-		switch step.Type {
+		stepAt := parseStepTime(step.createdAt, step.updatedAt)
+		switch step.typ {
 		case "PLANNER_RESPONSE":
 			slots = slots[:0]
-			plannerSeq = 0
+			plannerNum = 0
 			plannerHasIndex = false
 			sawOther = false
-			if len(step.ToolCalls) > 0 {
-				slots = make([]pendingCall, len(step.ToolCalls))
-				plannerSeq = step.Seq
-				plannerHasIndex = step.Index != nil && *step.Index >= 0
+			if len(step.toolCalls) > 0 {
+				slots = make([]pendingCall, len(step.toolCalls))
+				plannerNum, plannerHasIndex = stepNum(step)
 			}
-			for k, tc := range step.ToolCalls {
+			for k, tc := range step.toolCalls {
 				if tc == nil {
 					continue
 				}
-				name := stripDefaultAPI(tc.Name)
+				name := stripDefaultAPI(tc.name)
 				pc := pendingCall{name: name, calledAt: stepAt}
-				if step.Key != "" {
-					pc.toolUseID = "call_" + step.Key + "_" + itoa(k)
+				if step.key != "" {
+					pc.toolUseID = "call_" + step.key + "_" + itoa(k)
 				}
 				switch name {
 				case "invoke_subagent":
-					res.HasInvoke = true
-					args := decodeArgs(tc.Args)
+					res.hasInvoke = true
+					args := decodeArgs(tc.args)
 					pc.typeName = toolString(args["TypeName"])
 					pc.role = firstNonEmpty(toolString(args["Role"]), toolString(args["toolSummary"]), pc.typeName)
 				case "send_message":
-					args := decodeArgs(tc.Args)
+					args := decodeArgs(tc.args)
 					if recipient := toolString(args["Recipient"]); recipient != "" {
-						res.HasInvoke = true
+						res.hasInvoke = true
 						if id, ok := addChild(recipient); ok {
 							rec := ensureRecord(id, stepAt, stepIdx)
 							rec.sub.Running = true
 						}
 					}
 				case "manage_subagents":
-					args := decodeArgs(tc.Args)
+					args := decodeArgs(tc.args)
 					pc.action = strings.ToLower(strings.TrimSpace(toolString(args["Action"])))
 					if cids := toolStringSlice(args["ConversationIds"]); len(cids) > 0 {
-						res.HasInvoke = true
+						res.hasInvoke = true
 						for _, cid := range cids {
 							if id, ok := addChild(cid); ok {
 								pc.targetIDs = append(pc.targetIDs, id)
@@ -210,24 +238,24 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 			}
 		case "USER_INPUT", "ERROR_MESSAGE":
 			slots = slots[:0]
-			plannerSeq = 0
+			plannerNum = 0
 			plannerHasIndex = false
 			sawOther = false
 		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
 			sawOther = true
-			if strings.Contains(step.Content, "has gone idle") {
-				if m := subagentIdleRe.FindStringSubmatchIndex(step.Content); m != nil {
-					rawID := step.Content[m[2]:m[3]]
+			if strings.Contains(step.content, "has gone idle") {
+				if m := subagentIdleRe.FindStringSubmatchIndex(step.content); m != nil {
+					rawID := step.content[m[2]:m[3]]
 					if id, ok := addChild(rawID); ok {
 						rec := ensureRecord(id, stepAt, stepIdx)
 						rec.sub.Running = false
-						if preview := extractIdlePreview(step.Content[m[1]:]); preview != "" {
+						if preview := extractIdlePreview(step.content[m[1]:]); preview != "" {
 							rec.sub.LastText = preview
 						}
 					}
 				}
 			}
-			if strings.Contains(step.Content, "server restart") && serverRestartRe.MatchString(step.Content) {
+			if strings.Contains(step.content, "server restart") && serverRestartRe.MatchString(step.content) {
 				for _, rec := range ordered {
 					if rec.sub.Running {
 						rec.sub.Running = false
@@ -238,18 +266,19 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 				}
 			}
 		case "GENERIC":
-			slotIdx := pairSlot(slots, step.Seq, plannerSeq, plannerHasIndex, step.Index != nil && *step.Index >= 0, sawOther)
+			curNum, curHasIndex := stepNum(step)
+			slotIdx := pairSlot(slots, curNum, plannerNum, plannerHasIndex, curHasIndex, sawOther)
 			if slotIdx < 0 {
 				continue
 			}
 			pc := &slots[slotIdx]
 			pc.used = true
-			failed := step.Error != "" || strings.EqualFold(step.Status, "ERROR")
+			failed := step.errText != "" || strings.EqualFold(step.status, "ERROR")
 			switch pc.name {
 			case "invoke_subagent":
-				text := step.Content
-				if readExternal != nil && step.Error == "" && (step.TruncatedContent || strings.Contains(text, "The tool's output was truncated")) {
-					if extra := readExternal(step.Seq - 1); extra != "" {
+				text := step.content
+				if readExternal != nil && step.errText == "" && (step.truncatedContent || strings.Contains(text, "The tool's output was truncated")) {
+					if extra := readExternal(curNum); extra != "" {
 						text = text + "\n" + extra
 					}
 				}
@@ -299,7 +328,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 						}
 					}
 				case "list":
-					out := strings.TrimSpace(stripGenericHeader(step.Content))
+					out := strings.TrimSpace(stripGenericHeader(step.content))
 					if emptySubagentList.MatchString(out) {
 						for _, rec := range ordered {
 							rec.sub.Running = false
@@ -315,7 +344,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 	if len(ordered) == 0 {
 		return res
 	}
-	res.Subagents = make([]proto.Subagent, 0, len(ordered))
+	res.subagents = make([]proto.Subagent, 0, len(ordered))
 	for _, rec := range ordered {
 		sub := rec.sub
 		refTime := sub.UpdatedAt
@@ -328,9 +357,9 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 		if !sub.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > endedRetainFor {
 			continue
 		}
-		res.Subagents = append(res.Subagents, sub)
+		res.subagents = append(res.subagents, sub)
 	}
-	sortSubagents(res.Subagents)
+	sortSubagents(res.subagents)
 	return res
 }
 

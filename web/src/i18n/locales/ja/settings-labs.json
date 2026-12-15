@@ -299,5 +299,17 @@
   "health_dashboard_sample_recent": "前回のトレーニング",
   "health_dashboard_sample_sets": "本番12セット",
   "health_dashboard_sample_report": "健康診断レポート",
-  "health_dashboard_sample_manage": "管理"
+  "health_dashboard_sample_manage": "管理",
+  "area_subagents": "サブエージェント",
+  "subagent_switcher_title": "サブエージェント切替バー",
+  "subagent_switcher_hint": "サブエージェントがある Agent セッションの上部に1行のタブバーを表示し、チャットを離れずに各サブエージェントの履歴へすぐ切り替えられます。オフでは既存のレイアウトを維持します。",
+  "subagent_switcher_activation": "開いている Agent セッションと新しく開くセッションにすぐ反映されます。",
+  "subagent_switcher_rollback": "オフにするとバーはすぐ非表示になります。セッションやサブエージェントの履歴には影響しません。",
+  "subagent_switcher_preview_session": "Agent セッション",
+  "subagent_switcher_preview_overview": "概要",
+  "subagent_switcher_preview_main": "メイン",
+  "subagent_switcher_preview_sub_1": "調査",
+  "subagent_switcher_preview_sub_2": "テスト",
+  "subagent_switcher_preview_on": "オン：履歴の上部にメインとサブエージェントの1行切替バーを表示します。",
+  "subagent_switcher_preview_off": "オフ：これまで通り履歴をそのまま表示します。"
 }

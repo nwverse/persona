@@ -17,5 +17,9 @@
   "finished_count": "{count} 件が終了",
   "show_in_chat": "呼び出し元へ",
   "open_as_page": "ページで開く",
-  "stop": "停止"
+  "stop": "停止",
+  "subagent_switcher_nav": "サブエージェント切替",
+  "subagent_switcher_main": "メイン",
+  "subagent_switcher_more": "+{count}",
+  "subagent_switcher_more_aria": "他 {count} 件のサブエージェント"
 }

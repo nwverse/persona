@@ -299,5 +299,17 @@
   "health_dashboard_sample_recent": "上次训练",
   "health_dashboard_sample_sets": "12 个正式组",
   "health_dashboard_sample_report": "体检报告",
-  "health_dashboard_sample_manage": "管理"
+  "health_dashboard_sample_manage": "管理",
+  "area_subagents": "子 Agent",
+  "subagent_switcher_title": "顶部子 Agent 切换栏",
+  "subagent_switcher_hint": "当 Agent 会话有子 Agent 时，在对话顶部显示单行标签栏，一键切到任意子 Agent 对话记录。关闭后保持原有界面不变。",
+  "subagent_switcher_activation": "立即对当前已打开和新打开的 Agent 会话生效。",
+  "subagent_switcher_rollback": "关闭后立即隐藏顶部切换栏，会话与子 Agent 历史不受任何影响。",
+  "subagent_switcher_preview_session": "Agent 会话",
+  "subagent_switcher_preview_overview": "概览",
+  "subagent_switcher_preview_main": "主会话",
+  "subagent_switcher_preview_sub_1": "调研",
+  "subagent_switcher_preview_sub_2": "测试",
+  "subagent_switcher_preview_on": "开启：在对话记录上方显示单行主会话与子 Agent 切换栏。",
+  "subagent_switcher_preview_off": "关闭：保持现有对话顶部布局。"
 }

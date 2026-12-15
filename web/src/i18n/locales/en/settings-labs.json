@@ -299,5 +299,17 @@
   "health_dashboard_sample_recent": "Last workout",
   "health_dashboard_sample_sets": "12 working sets",
   "health_dashboard_sample_report": "Health reports",
-  "health_dashboard_sample_manage": "Manage"
+  "health_dashboard_sample_manage": "Manage",
+  "area_subagents": "Subagents",
+  "subagent_switcher_title": "Subagent switcher bar",
+  "subagent_switcher_hint": "Show a compact one-line tab strip at the top of an Agent session when it has subagents, so you can jump straight into any subagent transcript without leaving the chat. Off keeps the existing layout.",
+  "subagent_switcher_activation": "Takes effect immediately on open and newly opened Agent sessions.",
+  "subagent_switcher_rollback": "Turn it off to hide the bar immediately. Your sessions and subagent histories are untouched.",
+  "subagent_switcher_preview_session": "Agent session",
+  "subagent_switcher_preview_overview": "Overview",
+  "subagent_switcher_preview_main": "Main",
+  "subagent_switcher_preview_sub_1": "Research",
+  "subagent_switcher_preview_sub_2": "Tests",
+  "subagent_switcher_preview_on": "On: a single-row Main and subagent switcher sits above the transcript.",
+  "subagent_switcher_preview_off": "Off: the chat opens directly to the transcript as before."
 }
