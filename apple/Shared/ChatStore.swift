@@ -631,21 +631,6 @@ final class ChatStore {
         pending.remove(at: i)
         return true
     }
-    /// Settles local pending bubbles and send feedback for Persona-sent messages removed from a native runtime queue
-    /// before ever reaching the transcript (`withdrawn_queued_ids`, #32509). Does not restore into the composer or hide
-    /// real transcript items. Returns whether any pending bubble was removed.
-    @discardableResult func settleWithdrawnQueued(_ ids: [String]) -> Bool {
-        let wanted = Set(ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
-        guard !wanted.isEmpty else { return false }
-        let before = pending.count
-        pending.removeAll { wanted.contains($0.id.uuidString.lowercased()) }
-        if var feedback = sendFeedback, feedback.phase != .finished,
-           wanted.contains(feedback.id.uuidString.lowercased()) {
-            feedback.finish(feedback.id)
-            if feedback != sendFeedback { sendFeedback = feedback }
-        }
-        return pending.count != before
-    }
     /// Sent messages whose transcript copy has arrived (gone from `pending`) while the rows with that copy are still
     /// being built: still drawn as they were until those rows are in, the same pass. Dropped at once, the message was
     /// off the screen for a pass, the first one of a new conversation with it (#1911).
