@@ -2678,27 +2678,27 @@ func (s *Service) setModelTiers(ctx context.Context, raw json.RawMessage) (*ownC
 	return ch, nil
 }
 
-// compactSetting binds one independent-key compact setting; validation and card text live in settings (#32648).
+// compactSetting binds one independent-key compact setting; validation/card logic lives in settings (#32648).
 func (s *Service) compactSetting(key string, get func(prompts.CompactInstructionsConfig) string) ownSetting {
-	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}), get: func(ctx context.Context) (string, error) {
-		return get(settings.ReadCompact(ctx, s.store())), nil
-	}, set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-		if s.store() == nil {
-			return nil, errors.New("no database on this manager")
-		}
-		cs, err := settings.PrepareCompactSet(ctx, s.store(), key, raw)
-		if err != nil {
-			return nil, err
-		}
-		if !cs.Changed() {
-			return &ownChange{summary: cs.UnchangedText(s.lang(ctx), key)}, nil
-		}
-		return &ownChange{cardText: cs.CardText, apply: func(ctx context.Context) (string, error) {
-			if err := settings.PersistCompactSet(ctx, s.store(), cs); err != nil {
-				return "", err
+	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}),
+		get: func(ctx context.Context) (string, error) { return get(settings.ReadCompact(ctx, s.store())), nil },
+		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			if s.store() == nil {
+				return nil, errors.New("no database on this manager")
 			}
-			s.settingsChanged(ctx)
-			return cs.SavedText(s.lang(ctx), key), nil
-		}}, nil
-	}}
+			cs, err := settings.PrepareCompactSet(ctx, s.store(), key, raw)
+			if err != nil {
+				return nil, err
+			}
+			if !cs.Changed() {
+				return &ownChange{summary: cs.UnchangedText(s.lang(ctx), key)}, nil
+			}
+			return &ownChange{cardText: cs.CardText, apply: func(ctx context.Context) (string, error) {
+				if err := settings.PersistCompactSet(ctx, s.store(), cs); err != nil {
+					return "", err
+				}
+				s.settingsChanged(ctx)
+				return cs.SavedText(s.lang(ctx), key), nil
+			}}, nil
+		}}
 }
