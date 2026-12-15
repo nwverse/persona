@@ -96,6 +96,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.PinnedConversations = nil
+	in.PinnedDirectionsMigrated = false
 	if jsonHasKey(raw, "conversation_groups") && settings.Conditional(s.store()) {
 		if s.tagEditor().PutLegacyGroupList(w, r, raw, s.prefs.profile.Expire) {
 			apierr.WriteJSON(w, response())

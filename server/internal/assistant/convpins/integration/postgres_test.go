@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
@@ -31,7 +32,7 @@ func postgres(t *testing.T) (*repositorystore.Store, *pgx.Conn, string) {
 	t.Helper()
 	database, observer, url := pooltest.OpenObserved(t, pooltest.Migrated(t, db.ManagerSet, true))
 	store := repositorystore.New(database)
-	seed(t, store, assistant.Settings{})
+	seed(t, store, assistant.Settings{PinnedDirectionsMigrated: true})
 	return store, observer, url
 }
 
@@ -85,7 +86,7 @@ func TestPostgresArchiveRollback(t *testing.T) {
 		t.Run(target, func(t *testing.T) {
 			store, observer, _ := postgres(t)
 			service, _ := manager(store)
-			edit(t, service, "POST", pin, true)
+			new(g.Trace).Do(t, service, "POST", direction+"/make", "", 200)
 			before := observed(t, observer)
 			if _, err := observer.Exec(t.Context(), `ALTER TABLE settings ADD CONSTRAINT reject_write CHECK (key <> '`+target+`' OR value ? 'pinned_conversations')`); err != nil {
 				t.Fatal(err)
@@ -106,6 +107,9 @@ func TestPostgresArchiveRollback(t *testing.T) {
 				t.Fatal("archive did not commit both rows exactly once")
 			}
 			wantPins(t, profile(t, store))
+			if slices.Contains(profile(t, store).Leaders, g.Other) {
+				t.Fatal("archived chat still leads a direction")
+			}
 			new(g.Trace).Refusal(t, service, "POST", pin, "")
 			new(g.Trace).Do(t, service, "POST", chat+"/unarchive", "", 200)
 			wantPins(t, profile(t, store))
@@ -148,7 +152,9 @@ func TestPostgresCompetingManagers(t *testing.T) {
 			if committed[0].Rev == 0 || observed(t, observer) != committed {
 				t.Fatal("losing request overwrote the winner")
 			}
-			if test.winner == otherPin {
+			if test.loser == convert {
+				wantPins(t, view(t, loser, "full", true, true), second, g.Other)
+			} else if test.winner == otherPin {
 				wantPins(t, view(t, loser, "full", true, true), second)
 			}
 			if test.loser == convert && !slices.Contains(profile(t, store).Leaders, g.Other) {
@@ -238,7 +244,8 @@ func TestPostgresApprovalRevalidatesIdentity(t *testing.T) {
 			defer cancel()
 			done := make(chan proto.ToolResult, 1)
 			go func() {
-				done <- service.Tool(ctx, assistant.ToolCall{Name: "persona_settings", MachineID: "mac", SessionID: g.Main, Arguments: json.RawMessage(`{"action":"set","key":"assistant.leaders","value":["` + g.Other + `"]}`)})
+				// Trusted reversible edits apply immediately. An external-data turn requires the owner card.
+				done <- service.Tool(autonomy.WithExternalDataTurnContext(ctx), assistant.ToolCall{Name: "persona_settings", MachineID: "mac", SessionID: g.Main, Arguments: json.RawMessage(`{"action":"set","key":"assistant.leaders","value":["` + g.Other + `"]}`)})
 			}()
 			var card proto.Interaction
 			select {
@@ -394,4 +401,89 @@ func TestPostgresExplicitKeepSurvivesSegmentChangeAndExtraLimit(t *testing.T) {
 	if extras != logicalrow.MaxExtraLogicalKeep {
 		t.Fatalf("explicit pin displaced an extra: %d", extras)
 	}
+}
+
+func TestPostgresDirectionsMigrateOnce(t *testing.T) {
+	store, observer, url := postgres(t)
+	initial := fullProfile()
+	initial.Leaders = []string{g.Other, "outside", "archived", "deleted", "remote", "pin-0", g.Main, "supervisor", "invalid/id"}
+	initial.BackgroundSupervisor = "supervisor"
+	initial.Main, initial.MachineID = g.Main, "mac"
+	if err := store.CreateOutsideDirection(t.Context(), "outside", db.OutsideDirection{}, map[string]any{
+		settings.ProfileKey:    initial,
+		settings.DirectionsKey: map[string]any{"outside": map[string]any{"name": "Outside"}, "remote": map[string]any{"machine_id": "other"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g.Put(t, store, convpins.ArchiveKey, map[string]any{"archived": map[string]string{"machine_id": "mac"}})
+	g.Put(t, store, db.ConversationDeletionsKey, map[string]any{g.JSON(t, []string{"mac", "deleted"}): map[string]string{"machine_id": "mac", "session_id": "deleted"}})
+	before := observed(t, observer)
+	service, _ := manager(store)
+	got := view(t, service, "full", true, true)
+	want := append(slices.Clone(initial.PinnedConversations), w.ConversationPin{ConversationID: g.Other, MachineID: "mac"}, w.ConversationPin{ConversationID: "remote", MachineID: "other"})
+	after := observed(t, observer)
+	saved := profile(t, store)
+	if !slices.Equal(got.PinnedConversations, want) || !slices.Equal(saved.PinnedConversations, want) || !saved.PinnedDirectionsMigrated || !slices.Equal(initial.Leaders, saved.Leaders) || after[0].Rev != before[0].Rev+1 {
+		t.Fatalf("migration lost order, rewrote leaders or failed to persist in one edit: %+v, migrated=%t", got.PinnedConversations, saved.PinnedDirectionsMigrated)
+	}
+	answer := new(g.Trace).Do(t, service, "POST", otherPin, "", 409)
+	if !strings.Contains(answer.Body.String(), "conversation_pin_limit") {
+		t.Fatal(answer.Body)
+	}
+	edit(t, service, "DELETE", pin, true)
+	for _, method := range []string{"PUT", "PATCH"} {
+		new(g.Trace).Do(t, service, method, g.Root, `{"pinned_directions_migrated":false,"pinned_conversations":[],"notes":"stale"}`, 200)
+	}
+	before = observed(t, observer)
+	peer, _, _ := pooltest.OpenObserved(t, url)
+	restarted, _ := manager(repositorystore.New(peer))
+	got = view(t, restarted, "full", true, true)
+	if !slices.Equal(got.PinnedConversations, slices.Delete(want, convpins.Limit, convpins.Limit+1)) || !slices.Contains(got.Leaders, g.Other) || observed(t, observer) != before || !profile(t, store).PinnedDirectionsMigrated {
+		t.Fatal("restart repeated migration or changed supervision")
+	}
+	edit(t, restarted, "POST", g.Root+"/directions/remote/end-and-pin", true)
+	if slices.Contains(profile(t, store).Leaders, "remote") {
+		t.Fatal("legacy conversion kept the pinned direction")
+	}
+}
+
+func TestPostgresPinEditsKeepDirectionTasks(t *testing.T) {
+	store, _, _ := postgres(t)
+	ctx, now := t.Context(), time.Now().UTC()
+	seed(t, store, assistant.Settings{Leaders: []string{g.Other}, PinnedDirectionsMigrated: true})
+	if err := store.CreateTodo(ctx, db.TodoRow{ID: "task", Title: "Make a plan", ItemType: db.ItemTypeTask, Origin: g.Other, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "task", Supervisor: g.Other, SupervisorSource: "manual", DoneWhen: []string{"Plan ready"}, Reviews: json.RawMessage(`[]`), UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	service, _ := manager(store)
+	for _, method := range []string{"POST", "DELETE"} {
+		edit(t, service, method, pin, true)
+		supervision, err := store.ListTodoSupervision(ctx)
+		if err != nil || len(supervision) != 1 || supervision[0].Supervisor != g.Other || !slices.Equal(profile(t, store).Leaders, []string{g.Other}) {
+			t.Fatalf("%s changed supervision: %+v, %v", method, supervision, err)
+		}
+	}
+}
+
+func TestPostgresMigrationConflictsWithArchive(t *testing.T) {
+	store, observer, url := postgres(t)
+	seed(t, store, assistant.Settings{Leaders: []string{g.Other, second}})
+	peer, _, _ := pooltest.OpenObserved(t, url)
+	other := repositorystore.New(peer)
+	before := observed(t, observer)
+	service, _ := manager(&intercepted{Store: store, before: func() {
+		g.Put(t, other, convpins.ArchiveKey, map[string]any{g.Other: map[string]string{"machine_id": "mac"}})
+	}})
+	request := httptest.NewRequest("GET", g.Root, nil)
+	request.Header.Set(w.RoleHeader, "full")
+	request.Header.Set(w.ConversationPinsHeader, "1")
+	response := httptest.NewRecorder()
+	service.ServeHTTP(response, request)
+	if response.Code != 503 || observed(t, observer)[0] != before[0] {
+		t.Fatal("migration committed against stale archive evidence")
+	}
+	restarted, _ := manager(store)
+	wantPins(t, view(t, restarted, "full", true, true), second)
 }

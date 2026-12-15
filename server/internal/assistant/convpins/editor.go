@@ -2,7 +2,9 @@ package convpins
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -93,6 +95,80 @@ func CheckLeaders(ctx context.Context, write settings.ProfileEdit, ids []string,
 		}
 	}
 	return nil
+}
+
+// Migrate appends existing direction chats in leader order. The manual limit
+// applies only to new pins. Offline leads keep their recorded computer.
+func Migrate(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders []string,
+	sameMachine func(string, string) bool, fallback func(string) string) error {
+	if len(leaders) == 0 {
+		return nil
+	}
+	facts, err := readEvidence(ctx, write.ReadGuarded, sameMachine)
+	if err != nil {
+		return err
+	}
+	var directions map[string]struct {
+		Machine string     `json:"machine_id"`
+		EndedAt *time.Time `json:"ended_at"`
+	}
+	if err := write.ReadGuarded(ctx, settings.DirectionsKey, &directions); err != nil {
+		return err
+	}
+	var outside map[string]db.OutsideDirection
+	if store, ok := write.Store().(interface {
+		OutsideDirections(context.Context) (map[string]db.OutsideDirection, error)
+	}); ok {
+		outside, err = store.OutsideDirections(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	next := slices.Clone(*pins)
+	for _, id := range leaders {
+		d := directions[id]
+		if _, external := outside[id]; external || d.EndedAt != nil || contains(next, id) {
+			continue
+		}
+		machine := d.Machine
+		if machine == "" {
+			machine = fallback(id)
+		}
+		if machine != "" && facts.check(machine, id) == nil {
+			next = append(next, pinRef(id, machine))
+		}
+	}
+	*pins = next
+	return nil
+}
+
+func pinRef(id, machine string) assistantwire.ConversationPin {
+	return assistantwire.ConversationPin{ConversationID: wireids.ConversationID(id), MachineID: wireids.MachineID(machine)}
+}
+
+// Promote defaults a new direction to pinned. Repeated requests respect an
+// explicit unpin, and a full list never prevents promotion.
+func Promote(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders *[]string,
+	id, machine string, maxLeaders int, sameMachine func(string, string) bool) (bool, error) {
+	facts, err := readEvidence(ctx, write.ReadGuarded, sameMachine)
+	if err != nil {
+		return false, err
+	}
+	if err := facts.check(machine, id); err != nil {
+		return false, err
+	}
+	if slices.Contains(*leaders, id) {
+		return false, nil
+	}
+	if len(*leaders) >= maxLeaders {
+		return false, fmt.Errorf("at most %d directions: end one first", maxLeaders)
+	}
+	*leaders = append(slices.Clone(*leaders), id)
+	active := facts.visible(*pins)
+	if !contains(active, id) && len(active) < Limit {
+		*pins = slices.Insert(active, 0, pinRef(id, machine))
+	}
+	return true, nil
 }
 
 func Eligible(row proto.Session, manager, origin, ref string) bool {
@@ -188,7 +264,7 @@ func (cmd Command) Apply(ctx context.Context, write settings.ProfileEdit, pins *
 	if cmd.convert {
 		End(leaders, cmd.id)
 	}
-	*pins = slices.Insert(active, 0, assistantwire.ConversationPin{ConversationID: receipt.ConversationID, MachineID: wireids.MachineID(machine)})
+	*pins = slices.Insert(active, 0, pinRef(cmd.id, machine))
 	receipt.Changed = true
 	return receipt, nil
 }
@@ -204,9 +280,9 @@ func (cmd Command) Finish(receipt assistantwire.ConversationPinReceipt, end func
 	}
 }
 
-func Save[T any](changed *bool) func(context.Context, settings.ProfileEdit, T) error {
+func Save[T any](changed, migrated *bool) func(context.Context, settings.ProfileEdit, T) error {
 	return func(ctx context.Context, write settings.ProfileEdit, record T) error {
-		if *changed {
+		if *changed || *migrated {
 			return write.Put(ctx, map[string]any{settings.ProfileKey: record})
 		}
 		return write.CheckGuards(ctx)

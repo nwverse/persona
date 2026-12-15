@@ -52,6 +52,7 @@ type profileSave func(context.Context, settings.ProfileEdit, storedSettings) err
 
 type profileEditOptions struct {
 	save        profileSave
+	changed     *bool // conditional profile edit, including the first migration
 	check       func(Settings) error
 	sideRowOnly func(Settings) bool // the JSON profile was checked but not written
 	leaders     func(*[]string, settings.ProfileEdit) error
@@ -243,8 +244,9 @@ type Settings struct {
 	RecentTaskChats *bool `json:"recent_task_chats,omitempty"`
 	// ConversationOrder is the user's manual order of ordinary conversation ids (#12017). Empty keeps activity-time
 	// ordering. Clients append ids they do not currently hold so a limited read cannot silently discard the rest.
-	ConversationOrder   []string                        `json:"conversation_order,omitempty"`
-	PinnedConversations []assistantwire.ConversationPin `json:"pinned_conversations,omitempty"`
+	ConversationOrder        []string                        `json:"conversation_order,omitempty"`
+	PinnedConversations      []assistantwire.ConversationPin `json:"pinned_conversations,omitempty"`
+	PinnedDirectionsMigrated bool                            `json:"pinned_directions_migrated,omitempty"`
 	// ConversationTagFilters is the user's exact filter-entry order above the conversation list (#12018). Nil keeps
 	// the automatic all-in-use-tag row; a non-nil empty list is a deliberately customized empty row.
 	ConversationTagFilters []string `json:"conversation_tag_filters"`
@@ -682,9 +684,21 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	}
 	before, floor := settings.MCPToolSettings{}, ""
 	var previous Settings
+	var migrated bool
+	if edit.changed != nil {
+		edit.save = convpins.Save[storedSettings](edit.changed, &migrated)
+	}
 	change := func(v *Settings, write settings.ProfileEdit) error {
 		previous = *v
 		before, floor = mcpSettings(*v), deliveryGateOf(*v)
+		if !v.PinnedDirectionsMigrated && settings.Conditional(write.Store()) && edit.sideRowOnly == nil {
+			if err := convpins.Migrate(ctx, write, &v.PinnedConversations, v.Leaders, s.sameMachine, func(id string) string {
+				return s.directionMachine(ctx, s.effective(ctx, *v), id)
+			}); err != nil {
+				return err
+			}
+			migrated, v.PinnedDirectionsMigrated = true, true
+		}
 		if err := fn(v, write); err != nil {
 			return err
 		}
@@ -1224,32 +1238,12 @@ func (s *Service) profile(ctx context.Context, tasks []TaskView, todos *TodoRepo
 // scheduled tasks, open todo agents, background supervisor, current leaders, spaceKeep, and directionKeep (#4510,
 // #10941, #11392, #11515). logicalrow.ResolveKeep resolves logical entries to active physical segments.
 func keptSessions(v Settings, tasks []TaskView, links []TodoLink, leads, convs, placed []SessionRef) []SessionRef {
-	out := []SessionRef{}
-	add := func(machine, id string) {
-		if machine != "" && id != "" && !slices.Contains(out, SessionRef{MachineID: machine, SessionID: id}) {
-			out = append(out, SessionRef{MachineID: machine, SessionID: id})
-		}
+	main := []SessionRef{{MachineID: v.mainRouteMachine(), SessionID: v.Main}}
+	for _, f := range v.Former {
+		main = append(main, SessionRef{MachineID: f.MachineID, SessionID: f.SessionID})
 	}
-	add(v.mainRouteMachine(), v.Main)
-	for _, f := range v.Former { // archived, still to be found
-		add(f.MachineID, f.SessionID)
-	}
-	for _, t := range tasks {
-		add(t.RunMachineID, t.RunSessionID)
-	}
-	for _, l := range links {
-		add(l.MachineID, l.SessionID)
-	}
-	add(v.BackgroundSupervisorMachineID, v.BackgroundSupervisor)
-	for _, pin := range v.PinnedConversations {
-		add(string(pin.MachineID), string(pin.ConversationID))
-	}
-	for _, group := range [][]SessionRef{leads, convs, placed} {
-		for _, r := range group {
-			add(r.MachineID, r.SessionID)
-		}
-	}
-	return out
+	background := SessionRef{MachineID: v.BackgroundSupervisorMachineID, SessionID: v.BackgroundSupervisor}
+	return logicalrow.ExplicitKeep(main, tasks, links, background, v.PinnedConversations, leads, convs, placed)
 }
 
 // leadSessions are the current leaders' conversations (assistant.leaders without the main one), each on the computer
@@ -1551,6 +1545,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		v.OwnerWordsTriageEnabled = moduleValue(setting.Value(json.RawMessage(v.OwnerWordsTriageEnabled)))
 	}
 	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
+	v.PinnedDirectionsMigrated = false
 	sp := ""
 	if len(space) > 0 {
 		sp = space[0]
@@ -1798,6 +1793,16 @@ func (s *Service) profileRoutes() {
 			return
 		}
 		cfg, membership, ok := s.settingsAndMembership(r.Context())
+		caps := convpins.Capabilities(r, space == "" && settings.Conditional(s.store()))
+		if ok && caps.ConversationPinsSupported && !cfg.PinnedDirectionsMigrated {
+			// Re-read the pair after the conditional edit. A concurrent writer may also have changed groups.
+			_, err := s.updateSettingsSaveChecked(r.Context(), func(*Settings) error { return nil }, profileEditOptions{changed: new(bool)})
+			if err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, convpins.ErrUnavailable)
+				return
+			}
+			cfg, membership, ok = s.settingsAndMembership(r.Context())
+		}
 		if !ok {
 			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 			return
@@ -1826,7 +1831,7 @@ func (s *Service) profileRoutes() {
 			cfg.PinnedConversations = pins
 		}
 		out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, space)
-		out.ConversationPinCapabilities = convpins.Capabilities(r, space == "" && settings.Conditional(s.store()))
+		out.ConversationPinCapabilities = caps
 		membership.Apply(out.Conversations, out.Manager, s.sameMachine)
 		if topicsFilter != "" {
 			if !topicsAvailable || topicsErr != nil {

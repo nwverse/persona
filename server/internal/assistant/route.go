@@ -191,17 +191,10 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		if id == v.Main || id == v.BackgroundSupervisor {
 			return convpins.ErrRole
 		}
-		if err := convpins.CheckLeaders(ctx, write, []string{id}, s.sameMachine, func(string) string { return machine }); err != nil {
-			return err
-		}
-		if added = !slices.Contains(v.Leaders, id); added {
-			if len(v.Leaders) >= leadersMost {
-				return fmt.Errorf("at most %d directions: end one first", leadersMost)
-			}
-			v.Leaders = append(slices.Clone(v.Leaders), id)
-		}
-		return nil
-	}, profileEditOptions{save: convpins.Save[storedSettings](&added)}); err != nil {
+		var err error
+		added, err = convpins.Promote(ctx, write, &v.PinnedConversations, &v.Leaders, id, machine, leadersMost, s.sameMachine)
+		return err
+	}, profileEditOptions{changed: &added}); err != nil {
 		return nil, err
 	}
 	if added {
@@ -271,10 +264,10 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 // leader is a no-op.
 func (s *Service) endDirection(ctx context.Context, id string) (bool, error) {
 	var ended bool
-	if _, err := s.updateSettingsSave(ctx, func(v *Settings) error {
+	if _, err := s.updateSettingsSaveChecked(ctx, func(v *Settings) error {
 		ended = convpins.End(&v.Leaders, id)
 		return nil
-	}, convpins.Save[storedSettings](&ended)); err != nil {
+	}, profileEditOptions{changed: &ended}); err != nil {
 		return false, err
 	}
 	if ended {
@@ -531,7 +524,7 @@ func (s *Service) editPin(ctx context.Context, command convpins.Command) (receip
 			return s.canonical(machine), nil
 		})
 		return err
-	}, profileEditOptions{save: convpins.Save[storedSettings](&receipt.Changed)})
+	}, profileEditOptions{changed: &receipt.Changed})
 	if err == nil {
 		ctx = context.WithoutCancel(ctx)
 		command.Finish(receipt, func(id string) { s.afterDirectionEnd(ctx, id) }, func() { s.publishSnapshot(ctx, false) })

@@ -127,7 +127,7 @@ func edit(t *testing.T, service http.Handler, method, path string, changed bool)
 	result := trace.Do(t, service, method, path, "", 200)
 	var receipt w.EndAndPinReceipt
 	id := strings.Split(path, "/")[5]
-	if json.Unmarshal(result.Body.Bytes(), &receipt) != nil || string(receipt.ConversationID) != id || receipt.Changed != changed || receipt.Pinned != (method == "POST") || receipt.Ended != (path == convert) {
+	if json.Unmarshal(result.Body.Bytes(), &receipt) != nil || string(receipt.ConversationID) != id || receipt.Changed != changed || receipt.Pinned != (method == "POST") || receipt.Ended != strings.HasSuffix(path, "/end-and-pin") {
 		t.Fatalf("%s %s = %s", method, path, result.Body)
 	}
 	if changed {
@@ -139,7 +139,7 @@ func edit(t *testing.T, service http.Handler, method, path string, changed bool)
 
 func TestManagerProjectionAndSnapshotReplay(t *testing.T) {
 	store := new(g.CompositeStore)
-	seed(t, store, assistant.Settings{Leaders: []string{"existing"}})
+	seed(t, store, assistant.Settings{Leaders: []string{"existing"}, PinnedDirectionsMigrated: true})
 	service, host := manager(store)
 	wantPins(t, view(t, service, "full", true, true))
 	edit(t, service, "POST", pin, true)
@@ -313,12 +313,78 @@ func TestDirectionTransitions(t *testing.T) {
 	}
 }
 
-func TestFullConversionAndRefusalsDoNotPublish(t *testing.T) {
+func TestMigrationOnFirstProfileReadOrWrite(t *testing.T) {
+	for _, method := range []string{"GET", "PUT", "PATCH"} {
+		t.Run(method, func(t *testing.T) {
+			store := new(g.Store)
+			seed(t, store, assistant.Settings{Leaders: []string{g.Other}})
+			service, _ := manager(store)
+			if method == "GET" {
+				got := view(t, service, "full", true, true)
+				if got.PinnedDirectionsMigrated {
+					t.Fatal("leaked the internal marker")
+				}
+				wantPins(t, got, g.Other)
+			} else {
+				new(g.Trace).Do(t, service, method, g.Root, `{"pinned_directions_migrated":true,"pinned_conversations":[],"notes":"new"}`, 200)
+			}
+			saved := profile(t, store)
+			if !saved.PinnedDirectionsMigrated {
+				t.Fatal("migration marker missing")
+			}
+			wantPins(t, saved, g.Other)
+			edit(t, service, "DELETE", pin, true)
+			restarted, _ := manager(store)
+			wantPins(t, view(t, restarted, "full", true, true))
+		})
+	}
+}
+
+func TestPromotionPinsOnceAndEndPreservesChoice(t *testing.T) {
 	store := new(g.Store)
-	initial := assistant.Settings{Leaders: []string{g.Other}}
+	seed(t, store, assistant.Settings{})
+	service, _ := manager(store)
+	trace := new(g.Trace)
+	trace.Do(t, service, "POST", direction+"/make", "", 200)
+	wantPins(t, profile(t, store), g.Other)
+	edit(t, service, "DELETE", pin, true)
+	new(g.Trace).Do(t, service, "POST", direction+"/make", "", 200)
+	wantPins(t, profile(t, store))
+	new(g.Trace).Do(t, service, "POST", direction+"/end", "", 200)
+	wantPins(t, profile(t, store))
+	new(g.Trace).Do(t, service, "POST", direction+"/make", "", 200)
+	wantPins(t, profile(t, store), g.Other)
+	new(g.Trace).Do(t, service, "POST", direction+"/end", "", 200)
+	wantPins(t, profile(t, store), g.Other)
+}
+
+func fullProfile() assistant.Settings {
+	initial := assistant.Settings{}
 	for index := range convpins.Limit {
 		initial.PinnedConversations = append(initial.PinnedConversations, w.ConversationPin{ConversationID: wireids.ConversationID(fmt.Sprintf("pin-%d", index)), MachineID: "mac"})
 	}
+	return initial
+}
+
+func TestPromotionAtPinLimit(t *testing.T) {
+	store := new(g.Store)
+	initial := fullProfile()
+	seed(t, store, initial)
+	service, _ := manager(store)
+	new(g.Trace).Do(t, service, "POST", direction+"/make", "", 200)
+	restarted, _ := manager(store)
+	v := view(t, restarted, "full", true, true)
+	if !slices.Equal(v.Leaders, []string{g.Other}) || !slices.Equal(v.PinnedConversations, initial.PinnedConversations) {
+		t.Fatal("full list blocked promotion or changed across restart")
+	}
+	edit(t, restarted, "DELETE", g.Root+"/conversations/pin-0/pin", true)
+	edit(t, restarted, "POST", pin, true)
+}
+
+func TestFullConversionAndRefusalsDoNotPublish(t *testing.T) {
+	store := new(g.Store)
+	initial := fullProfile()
+	initial.Leaders, initial.PinnedDirectionsMigrated = []string{g.Other}, true
 	seed(t, store, initial)
 	service, host := manager(store)
 	before := g.ReadRow(t, store, settings.ProfileKey)
