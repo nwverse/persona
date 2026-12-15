@@ -51,19 +51,19 @@ func (client *Client) provider(ctx context.Context) (extmgr.Installation, bool) 
 	return extmgr.Installation{}, false
 }
 
-// Available waits for the extension host, as a review call does.
 func (client *Client) Available(ctx context.Context) bool {
-	_, ok := client.tool(ctx)
+	_, ok := client.Tool(ctx)
 	return ok
 }
 
-// Tool is the review tool for a tool list. A list never waits for the extension host (#30586, #32110): until the
-// host is ready it offers no review tool, and the host's tool-change notice once it is ready lists the tool again.
-func (client *Client) Tool(ctx context.Context) (proto.Tool, bool) {
+// AssistantTool is the review tool for the assistant's main-conversation list, which never waits for the extension host
+// (#30586, #32110): until the host is ready it offers no review tool, and the host's tool-change notice once it is ready
+// lists the tool again. Tool, for a supervised Agent's list, still waits: most Agents never list their tools again.
+func (client *Client) AssistantTool(ctx context.Context) (proto.Tool, bool) {
 	if !client.hostReady() {
 		return proto.Tool{}, false
 	}
-	return client.tool(ctx)
+	return client.Tool(ctx)
 }
 
 // hostReady asks the host without waiting; a host that cannot say is asked for the installation as before.
@@ -75,7 +75,7 @@ func (client *Client) hostReady() bool {
 	return !ok || host.Available()
 }
 
-func (client *Client) tool(ctx context.Context) (proto.Tool, bool) {
+func (client *Client) Tool(ctx context.Context) (proto.Tool, bool) {
 	slot, ok := client.installation(ctx)
 	if !ok {
 		return proto.Tool{}, false
