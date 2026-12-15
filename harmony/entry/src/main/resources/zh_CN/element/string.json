@@ -13773,22 +13773,6 @@
       "value": "同时适用于助手与 Agent，决定在回复过程中发送后续消息的处理方式。选择「排队等待」会等当前回复完成后再处理（仍可随时点「立即发送」）；选择「立即发送」会在支持时直接切入当前回复，否则先停止当前回复再发送新消息。等待你确认的卡片消息始终保持排队。"
     },
     {
-      "name": "follow_up_queue_short",
-      "value": "排队"
-    },
-    {
-      "name": "follow_up_steer_short",
-      "value": "立即发送"
-    },
-    {
-      "name": "follow_up_queue_tip",
-      "value": "回复时排队等待，点按切换为立即发送"
-    },
-    {
-      "name": "follow_up_steer_tip",
-      "value": "回复时立即发送，点按切换为排队等待"
-    },
-    {
       "name": "follow_up_toggle_failed",
       "value": "无法更新回复时发送方式：{error}"
     },

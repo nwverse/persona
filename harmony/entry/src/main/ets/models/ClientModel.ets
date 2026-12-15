@@ -6,8 +6,7 @@ import {
   followUpSendPlan,
   hasHeldBackgroundWait,
   isBackgroundOnlySession,
-  parseInterjectBackground,
-  showsFollowUpModeToggle
+  parseInterjectBackground
 } from '../core/FollowUpDelivery';
 import type { FollowUpDeliveryOptions, FollowUpSendPlan } from '../core/FollowUpDelivery';
 import { turnChangesFromWork } from '../core/WorkPresentation';
@@ -6621,15 +6620,6 @@ export class ClientModel {
     const trimmed = text.trim();
     const isControl = controlOrEdit || trimmed === '/clear' || trimmed === '/compact';
     return followUpSendPlan(liveRow.data(), this.followUpDeliveryOptions(row), { controlOrEdit: isControl });
-  }
-  canShowFollowUpModeToggle(): boolean {
-    if (!this.isChat() || this.demo) return false;
-    const liveRow = this.sessionRow(this.selected);
-    return showsFollowUpModeToggle(liveRow.data(), this.followUpDeliveryOptions(this.selected), {
-      readOnly: !this.canSend(),
-      enabled: this.canCompose() && this.connected,
-      blocked: this.decisionBlocksMessage()
-    });
   }
   followUpWillQueue(): boolean {
     if (!this.isChat()) return false;

@@ -258,27 +258,27 @@ test('ClientModel and HubRepository send explicit steer true/false without /inte
   model.selected = workingAgent;
   model.decisionReadyTarget = model.target();
 
-  // Older hub omitting interject_background: toggle hidden, steer omitted.
+  // Older hub omitting interject_background: steer omitted.
   model.acceptAssistantSettings({ main: 'm1' }, false, true);
   assert.equal(model.interjectBackgroundSupported, false);
-  assert.equal(model.canShowFollowUpModeToggle(), false);
   assert.equal(await model.send(undefined, 'hello older hub'), true);
   const olderSend = requests.find((r) => r.path === '/api/v1/sessions/m1/s1/messages');
   assert.ok(olderSend);
   assert.equal('steer' in olderSend.body, false);
 
-  // Modern hub exposing interject_background: false -> toggle shown, sends steer: false.
+  // Modern hub exposing interject_background: false -> sends steer: false.
   model.acceptAssistantSettings({ manager: 'default', interject_background: false }, false, true);
   assert.equal(model.interjectBackgroundSupported, true);
   assert.equal(model.interjectBackground, false);
-  assert.equal(model.canShowFollowUpModeToggle(), true);
+  assert.equal(model.agentQueuesMessages(), true);
   const messagePosts = () => requests.filter((r) => r.method === 'POST' && r.path === '/api/v1/sessions/m1/s1/messages');
   assert.equal(await model.send(undefined, 'queue me'), true);
   assert.equal(messagePosts().at(-1).body.steer, false);
 
-  // Optimistic toggle to Steer (true), confirms via PUT /api/v1/assistant, and sends steer: true without /interrupt.
+  // Setting update to Steer (true) confirms via PUT /api/v1/assistant, updates queue state, and sends steer: true without /interrupt.
   assert.equal(await model.setInterjectBackground(true), true);
   assert.equal(model.interjectBackground, true);
+  assert.equal(model.agentQueuesMessages(), false);
   assert.equal(await model.send(undefined, 'steer me'), true);
   assert.equal(messagePosts().at(-1).body.steer, true);
   assert.equal(requests.filter((r) => r.path.endsWith('/interrupt')).length, 0);
@@ -299,7 +299,7 @@ test('ClientModel and HubRepository send explicit steer true/false without /inte
   assert.equal(await model.setInterjectBackground(false), false);
   assert.equal(model.interjectBackground, true);
 
-  // Safety guard (compaction running) hides toggle and omits steer even while interjectBackground === true.
+  // Safety guard (compaction running) keeps queued and omits steer even while interjectBackground === true.
   const compacting = ResourceRow.from({
     id: 's1', session_id: 's1', machine_id: 'm1', title: 'Claude Agent',
     status: 'working', state: 'working', agent: 'claude', pane_id: 'herdr:1',
@@ -307,24 +307,20 @@ test('ClientModel and HubRepository send explicit steer true/false without /inte
   }, 'session');
   model.sessions = [compacting];
   model.selected = compacting;
-  assert.equal(model.canShowFollowUpModeToggle(), false);
+  assert.equal(model.agentQueuesMessages(), true);
   assert.equal(await model.send(undefined, 'during compaction'), true);
   assert.equal('steer' in messagePosts().at(-1).body, false);
 
   stopClientTimers(model);
 });
 
-test('HarmonyOS localization and UI files wire unified follow-up copy and guarded toggle cleanly', () => {
+test('HarmonyOS localization and settings UI wire unified follow-up copy without an ungoverned composer toggle', () => {
   const requiredKeys = [
     'admin_interject_background',
     'follow_up_behavior_title',
     'follow_up_behavior_queue',
     'follow_up_behavior_steer',
     'follow_up_behavior_note',
-    'follow_up_queue_short',
-    'follow_up_steer_short',
-    'follow_up_queue_tip',
-    'follow_up_steer_tip',
     'follow_up_toggle_failed',
     'follow_up_toggle_unconfirmed'
   ];
@@ -346,14 +342,8 @@ test('HarmonyOS localization and UI files wire unified follow-up copy and guarde
   }
 
   const conversationSrc = readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets', import.meta.url), 'utf8');
-  assert.match(conversationSrc, /FollowUpModeToggle\(/);
-  assert.match(conversationSrc, /canShowFollowUpModeToggle\(\)/);
-  assert.ok(conversationSrc.trimEnd().split('\n').length <= 7045, 'Conversation.ets must stay within line budget');
-
-  const toggleSrc = readFileSync(new URL('../entry/src/main/ets/components/FollowUpModeToggle.ets', import.meta.url), 'utf8');
-  assert.match(toggleSrc, /\.id\('chat\.follow_up_mode'\)/);
-  assert.match(toggleSrc, /constraintSize\(\{\s*minHeight:\s*28\s*\}\)/);
-  assert.doesNotMatch(toggleSrc, /\.height\(28\)/);
+  assert.doesNotMatch(conversationSrc, /FollowUpModeToggle/);
+  assert.equal(existsSync(new URL('../entry/src/main/ets/components/FollowUpModeToggle.ets', import.meta.url)), false);
 
   const adminPageSrc = readFileSync(new URL('../entry/src/main/ets/components/AdminWorkspacePage.ets', import.meta.url), 'utf8');
   assert.match(adminPageSrc, /Wire\.has\(this\.workspace\.assistantData,\s*'interject_background'\)/);
