@@ -722,7 +722,7 @@ class MergePrTests(unittest.TestCase):
                 "PERSONA_MERGE_VERIFY_BUILD_TIMEOUT": "1",
             },
         )
-        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
         self.assertEqual(self.merges(calls), [])
         self.assertIn("timed out", res.stderr)
         self.assertIn("PERSONA_MERGE_SKIP_VERIFY=1", res.stderr)

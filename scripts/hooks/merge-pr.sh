@@ -192,8 +192,15 @@ python3 "$root/scripts/ci/merge_assistant_root.py" --root "$root" --base "$base_
 if [ "${PERSONA_MERGE_SKIP_VERIFY:-0}" = "1" ]; then
   echo "merge-pr: WARNING: skipping pre-merge build/test verification for #$pr (PERSONA_MERGE_SKIP_VERIFY=1)" >&2
 else
-  python3 "$root/scripts/ci/merge_verify.py" --root "$root" --base "$base_sha" --head "$head" \
-    || { echo "merge-pr: #$pr not merged: pre-merge build/test verification failed on the latest $base (above). Fix in the PR first, or set PERSONA_MERGE_SKIP_VERIFY=1 for an emergency bypass." >&2; exit 1; }
+  verify_rc=0
+  python3 "$root/scripts/ci/merge_verify.py" --root "$root" --base "$base_sha" --head "$head" || verify_rc=$?
+  if [ "$verify_rc" -eq 1 ]; then
+    echo "merge-pr: #$pr not merged: pre-merge build/test verification failed on the latest $base (above). Fix in the PR first, or set PERSONA_MERGE_SKIP_VERIFY=1 for an emergency bypass." >&2
+    exit 1
+  elif [ "$verify_rc" -ne 0 ]; then
+    echo "merge-pr: #$pr not merged: pre-merge build/test verification could not complete (exit $verify_rc, above). Fix the environment/timeout or set PERSONA_MERGE_SKIP_VERIFY=1 for an emergency bypass." >&2
+    exit "$verify_rc"
+  fi
 fi
 # From outside the repository, by name: gh then only merges on GitHub. (--delete-branch inside a worktree also checks
 # out the base branch locally and fails when another worktree holds it; and it fails when GitHub already deleted the

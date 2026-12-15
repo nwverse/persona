@@ -683,8 +683,10 @@ class Watcher:
             # merge-pr.sh owns the shared lock for this path. Acquiring it in
             # another process while self.merging() holds it would deadlock.
             wrapper = str(Path(__file__).resolve().parents[2] / "scripts" / "hooks" / "merge-pr.sh")
+            # merge-pr.sh holds persona-pr-merge.lock while running static gates and merge_verify.py (up to 420s);
+            # 900s covers lock wait behind one in-flight merge plus this PR's verification and squash merge.
             result = run([host_bash.bash(), wrapper, "--expect-head", pr["headRefOid"],
-                          "--expect-base", pr["baseRefOid"], str(number)], cwd=root, timeout=600)
+                          "--expect-base", pr["baseRefOid"], str(number)], cwd=root, timeout=900)
             if result.returncode:
                 raise WatchError("exact-head merge failed: " + bounded(result.stderr or result.stdout, 2000))
         else:
