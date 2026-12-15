@@ -120,12 +120,6 @@
     <string name="chat_composer_old_version">这份草稿来自会话旧版本，请核对后再发送</string>
     <string name="chat_composer_will_queue">会排队发送</string>
     <string name="chat_composer_placeholder_working">补充说明（会排队发送）</string>
-    <string name="chat_composer_follow_up_queue_short">排队</string>
-    <string name="chat_composer_follow_up_steer_short">立即发送</string>
-    <string name="chat_composer_follow_up_queue_tip">回复时排队等待，点按切换为立即发送</string>
-    <string name="chat_composer_follow_up_steer_tip">回复时立即发送，点按切换为排队等待</string>
-    <string name="chat_composer_follow_up_toggle_failed">无法更新回复时发送方式：%1$s</string>
-    <string name="chat_composer_follow_up_toggle_unconfirmed">服务器未能确认该更改。</string>
     <string name="chat_composer_menu_title">附件和快捷指令</string>
     <string name="chat_composer_photos">照片</string>
     <string name="chat_composer_take_photo">拍照</string>

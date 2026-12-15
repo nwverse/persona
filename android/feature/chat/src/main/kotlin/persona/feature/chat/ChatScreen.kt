@@ -1107,11 +1107,6 @@ private fun ChatPage(inputs: ChatPageInputs) {
         assistantManagement = chrome.assistantManagement,
         connection = connection,
         managerId = session?.manager ?: pageSources.managerChoice.value.shown,
-        onNotice = { message ->
-            if (feedback?.notice(message, persona.core.designsystem.FeedbackStyle.Error) != true) {
-                interactionController.notice.value = message
-            }
-        },
     )
     val questionReadsActive = lifecycle == Lifecycle.State.RESUMED && !pageCovered && !readOnly && !rewindEdit.branchView.viewingHistory
     val onQuestionReadJump = rememberChatQuestionReadsEffect(
@@ -2066,13 +2061,6 @@ private fun ChatPageActiveFooter(
     val composerWorking = !ctx.pageAwait.withdrawnTail && session?.isForegroundWorking == true && !(ctx.agentChat && ctx.pageRequests.machine?.online == false)
     val followUpOpts = ctx.followUpOptions()
     val followUpDeliveryMode = persona.core.domain.FollowUpDelivery.deliveryMode(session, followUpOpts)
-    val showFollowUpToggle = persona.core.domain.FollowUpDelivery.showsModeToggle(
-        session = session,
-        options = followUpOpts,
-        readOnly = ctx.readOnly || ctx.rewindEdit.branchView.viewingHistory,
-        enabled = ctx.canSend,
-        blocked = LocalMainChatBlocked.current && assistantChat,
-    )
     LargeWindowComposer(
         ctx.key, composer, composerWorking,
         ctx.interactionController.sending.value || ctx.interactionController.submittedDraft.value != null,
@@ -2172,7 +2160,6 @@ private fun ChatPageActiveFooter(
         onMention = { ref -> linkContexts = withMention(linkContexts, ref) },
         onMentionTask = { id -> ctx.pageRequests.tasks?.setRoute(ctx.key.sessionId, id) },
         onModel = if (claudeCommands && session.canChangeModes) ({ flags.openModes.value = true }) else null,
-        followUpMode = if (showFollowUpToggle) ctx.followUpState.toComposerMode() else null,
         willQueue = composerWorking && followUpDeliveryMode == persona.core.domain.FollowUpDeliveryMode.Queue,
         onPermissions = if (SessionModes.offersPermissions(session)) ({ flags.openPermissions.value = true }) else null,
         loop = claudeCommands,

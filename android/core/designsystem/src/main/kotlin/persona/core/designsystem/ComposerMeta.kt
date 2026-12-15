@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -18,7 +17,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -111,78 +109,5 @@ fun ComposerMetaChip(
         if (dropdown) {
             JIcon(PhIcons.CaretDown, null, size = Tokens.Size.markXS, tint = iconTint)
         }
-    }
-}
-
-/**
- * Quiet busy-turn toggle beside Stop/Send in the chat composer showing whether follow-up messages
- * will Queue or Steer (#32511). Uses only design-system tokens across Glass, Brief, and Board,
- * clips only drawing so Compose retains Android's 48dp touch target, and never wraps its label.
- */
-@Composable
-fun ComposerFollowUpModeToggle(
-    steer: Boolean,
-    label: String,
-    description: String,
-    busy: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val palette = PersonaTheme.palette
-    val style = PersonaTheme.style
-    val haptics = rememberHaptics()
-    val shape = if (style == AppStyle.Board) RoundedCornerShape(PersonaTheme.shapes.chip) else CircleShape
-    val fill = if (steer) palette.accentSoft else palette.sunken
-    val borderColor = if (steer) palette.accent.copy(alpha = 0.4f) else palette.line
-    val contentColor = when {
-        steer && style == AppStyle.Brief -> palette.ink
-        steer -> palette.accent
-        else -> palette.ink2
-    }
-    val iconTint = when {
-        steer && style == AppStyle.Brief -> palette.ink
-        steer -> palette.accent
-        else -> palette.ink3
-    }
-    val textStyle = PersonaTheme.type.label.copy(
-        fontWeight = if (steer) FontWeight.SemiBold else FontWeight.Medium,
-    )
-    Row(
-        modifier
-            .heightIn(min = Tokens.Size.wellXS)
-            .clipDrawing(shape)
-            .background(fill)
-            .border(Tokens.Size.hairline, borderColor, shape)
-            .stableAlpha(if (busy) 0.6f else 1f)
-            .toggleable(
-                value = steer,
-                enabled = !busy,
-                role = Role.Switch,
-                onValueChange = {
-                    haptics(Haptic.Tap)
-                    onToggle()
-                },
-            )
-            .semantics {
-                contentDescription = description
-            }
-            .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.xxs),
-        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        JIcon(
-            if (steer) PhIcons.Lightning else PhIcons.Clock,
-            null,
-            size = Tokens.Size.markS,
-            tint = iconTint,
-        )
-        Text(
-            text = label,
-            style = textStyle,
-            color = contentColor,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }

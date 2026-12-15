@@ -21,7 +21,6 @@ import androidx.compose.ui.semantics.semantics
 import persona.core.designsystem.BlockedSendButton
 import persona.core.designsystem.ComposerAction
 import persona.core.designsystem.ComposerActionSlot
-import persona.core.designsystem.ComposerFollowUpModeToggle
 import persona.core.designsystem.Haptic
 import persona.core.designsystem.JIcon
 import persona.core.designsystem.JIconButton
@@ -53,7 +52,6 @@ internal fun RowScope.ComposerTrailingControls(
     onSend: () -> Unit,
     onStop: () -> Unit,
     trailingAction: ComposerStarterAction?,
-    followUpMode: ComposerFollowUpMode? = null,
 ) {
     if (tools.micInTrailingSlot) {
         DictationMic(requireNotNull(dictate), stringResource(R.string.chat_composer_dictate), enabled = !sending)
@@ -66,22 +64,6 @@ internal fun RowScope.ComposerTrailingControls(
     val primaryActionInPlace = activeAction != null && activeAction.primary && !hasContent && !working
     if (activeAction != null && !primaryActionInPlace) {
         ComposerModuleTrailingButton(activeAction, primary = false)
-    }
-    if (followUpMode != null && enabled && dictate?.active != true) {
-        ComposerFollowUpModeToggle(
-            steer = followUpMode.steer,
-            label = stringResource(
-                if (followUpMode.steer) R.string.chat_composer_follow_up_steer_short
-                else R.string.chat_composer_follow_up_queue_short,
-            ),
-            description = stringResource(
-                if (followUpMode.steer) R.string.chat_composer_follow_up_steer_tip
-                else R.string.chat_composer_follow_up_queue_tip,
-            ),
-            busy = followUpMode.busy,
-            onToggle = followUpMode.onToggle,
-            modifier = Modifier.testTag("chat-composer-follow-up-mode"),
-        )
     }
     if (primaryActionInPlace) {
         ComposerModuleTrailingButton(activeAction, primary = true)

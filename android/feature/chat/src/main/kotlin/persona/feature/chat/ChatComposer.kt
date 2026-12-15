@@ -123,10 +123,8 @@ fun ChatComposer(
     covered: Boolean = false,
     /** Optional module-contributed trailing action (e.g. voice call on the new-conversation composer). */
     trailingAction: persona.core.moduleapi.ComposerStarterAction? = null,
-    /** Quiet busy-turn Queue / Steer mode toggle (#32511); null hides it. */
-    followUpMode: ComposerFollowUpMode? = null,
     /** Whether sending right now will queue behind an active turn (controls queue placeholder and caption). */
-    willQueue: Boolean = working && followUpMode?.steer != true,
+    willQueue: Boolean = working,
 ) {
     val context = LocalContext.current
     val currentImageLimits by rememberUpdatedState(imageLimits)
@@ -594,7 +592,6 @@ fun ChatComposer(
                     }
                 },
                 trailingAction = trailingAction,
-                followUpMode = followUpMode,
             )
         },
         accessory = {
