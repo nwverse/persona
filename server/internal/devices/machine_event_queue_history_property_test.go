@@ -75,12 +75,12 @@ func generateQueueHistory(master, history uint64) (int, []queueHistoryOp) {
 			historyList, historyPatch, historyPatch, historyOrdinary,
 			historyConsume, historyConsume, historyPatch, historyFlush,
 		})
-	case 3: // The final arrival is discarded but flush can still finish.
+	case 3: // A full usage FIFO rejects the new report but flush can still finish.
 		capacity = 1
-		copy(ops[len(ops)-4:], []queueHistoryOp{historyFlush, historyPut, historyUsage, historyFlush})
-	case 4: // Old telemetry wins the tie with incoming telemetry.
-		capacity = 3
-		copy(ops, []queueHistoryOp{historyOrdinary, historyMetrics, historyUsage, historyRevs, historyFlush})
+		copy(ops[len(ops)-4:], []queueHistoryOp{historyFlush, historyUsage, historyUsage, historyFlush})
+	case 4: // Replaced samples give way to the latest without consuming FIFO space.
+		capacity = 1
+		copy(ops, []queueHistoryOp{historyOrdinary, historyMetrics, historyUsage, historyMetrics, historyFlush})
 	}
 	return capacity, ops
 }
@@ -94,6 +94,9 @@ type queueHistoryEntry struct {
 type queueHistoryModel struct {
 	capacity     int
 	waiting      []queueHistoryEntry
+	usage        []queueHistoryEntry
+	metrics      queueHistoryEntry
+	lastLane     queueHistoryOp
 	dropped      int64
 	lastSentList string
 	lastReadList string
@@ -101,6 +104,18 @@ type queueHistoryModel struct {
 
 func (m *queueHistoryModel) send(op queueHistoryOp, token string) {
 	entry := queueHistoryEntry{op: op, token: token}
+	switch op {
+	case historyMetrics:
+		m.metrics = entry
+		return
+	case historyUsage:
+		if len(m.usage) == m.capacity {
+			m.dropped++
+		} else {
+			m.usage = append(m.usage, entry)
+		}
+		return
+	}
 	if op.isList() {
 		entry.previousList, m.lastSentList = m.lastSentList, token
 	}
@@ -121,8 +136,7 @@ func (m *queueHistoryModel) send(op queueHistoryOp, token string) {
 }
 
 func (m *queueHistoryModel) priority(i int) int {
-	switch m.waiting[i].op {
-	case historyMetrics, historyUsage, historyRevs:
+	if m.waiting[i].op == historyRevs {
 		return 0
 	}
 	if i == len(m.waiting)-1 {
@@ -138,9 +152,34 @@ func (op queueHistoryOp) isList() bool {
 	return op == historyList || op == historyPatch
 }
 
+func (m *queueHistoryModel) depth() int {
+	depth := len(m.waiting) + len(m.usage)
+	if m.metrics.op != "" {
+		depth++
+	}
+	return depth
+}
+
 func (m *queueHistoryModel) read() []string {
-	entry := m.waiting[0]
-	m.waiting = m.waiting[1:]
+	var entry queueHistoryEntry
+	order := []queueHistoryOp{historyMetrics, historyUsage, historyOrdinary}
+	last := slices.Index(order, m.lastLane)
+	for turn := 1; entry.op == ""; turn++ {
+		lane := order[(last+turn)%len(order)]
+		switch lane {
+		case historyMetrics:
+			entry, m.metrics = m.metrics, queueHistoryEntry{}
+		case historyUsage:
+			if len(m.usage) > 0 {
+				entry, m.usage = m.usage[0], m.usage[1:]
+			}
+		case historyOrdinary:
+			if len(m.waiting) > 0 {
+				entry, m.waiting = m.waiting[0], m.waiting[1:]
+			}
+		}
+		m.lastLane = lane
+	}
 	trace := make([]string, 0, 2)
 	if entry.op.isList() {
 		// The wire predecessor is independent of queue survivors. If it was missed,
@@ -209,6 +248,17 @@ func (r *queueHistoryRun) checkQueue() error {
 			return fmt.Errorf("queue[%d]=%s %s, want %s %s", i, queued.event, queued.params, want.op, want.token)
 		}
 	}
+	if len(r.queue.usage) != len(r.model.usage) || len(r.queue.usage) > r.model.capacity {
+		return fmt.Errorf("usage depth=%d, want %d (capacity=%d)", len(r.queue.usage), len(r.model.usage), r.model.capacity)
+	}
+	for i, queued := range r.queue.usage {
+		if queued.event != "usage" || string(queued.params) != r.model.usage[i].token {
+			return fmt.Errorf("usage[%d]=%s %s, want usage %s", i, queued.event, queued.params, r.model.usage[i].token)
+		}
+	}
+	if got, want := string(r.queue.metrics.params), r.model.metrics.token; got != want {
+		return fmt.Errorf("pending metrics=%q, want %q", got, want)
+	}
 	if dropped := r.queue.dropped.Load(); dropped != r.model.dropped {
 		return fmt.Errorf("dropped=%d, want %d", dropped, r.model.dropped)
 	}
@@ -224,10 +274,11 @@ func (r *queueHistoryRun) consume(flushed <-chan bool) error {
 	r.queue.mu.Lock()
 	event, ok := r.queue.popLocked()
 	r.queue.mu.Unlock()
-	if ok != (len(r.model.waiting) > 0) {
-		return fmt.Errorf("consume returned event=%t with %d expected survivors", ok, len(r.model.waiting))
+	if ok != (r.model.depth() > 0) {
+		return fmt.Errorf("consume returned event=%t with %d expected survivors", ok, r.model.depth())
 	}
 	if !ok {
+		r.model.lastLane = ""
 		return nil
 	}
 
@@ -265,10 +316,10 @@ func (r *queueHistoryRun) flush(ctx context.Context) error {
 	flushed := make(chan bool, 1)
 	go func() { flushed <- r.queue.flush(ctx) }()
 	synctest.Wait()
-	for len(r.model.waiting) > 0 {
+	for r.model.depth() > 0 {
 		select {
 		case done := <-flushed:
-			return fmt.Errorf("flush returned %t with %d events left", done, len(r.model.waiting))
+			return fmt.Errorf("flush returned %t with %d events left", done, r.model.depth())
 		default:
 		}
 		if err := r.consume(flushed); err != nil {

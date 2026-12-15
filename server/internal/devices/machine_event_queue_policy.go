@@ -1,14 +1,23 @@
 package devices
 
-// eventQueueOverflowVictim returns the index to evict. len(queued) means
-// the arriving event itself should be discarded before it receives a sequence.
+type eventQueueLane uint8
+
+const (
+	eventQueueMetrics eventQueueLane = iota
+	eventQueueUsage
+	eventQueueMain
+	eventQueueLaneCount
+)
+
+// eventQueueOverflowVictim applies only to the main FIFO. Session revisions are
+// replaceable. len(queued) means the arrival is discarded before admission.
 func eventQueueOverflowVictim(queued []queuedMachineEvent, incoming string) int {
 	for i, item := range queued {
-		if isDroppableTelemetryEvent(item.event) {
+		if item.event == "sessions.revs" {
 			return i
 		}
 	}
-	if isDroppableTelemetryEvent(incoming) {
+	if incoming == "sessions.revs" {
 		return len(queued)
 	}
 	// Prefer keeping queued state writes. Fall back to the oldest event when
