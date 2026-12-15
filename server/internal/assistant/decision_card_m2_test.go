@@ -107,8 +107,6 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 			s.todos.todos[todo.ID].Title = tc.taskTitle
 			s.todos.mu.Unlock()
 
-			// Inject the 7-topic historical brief.Request.Text and active Stands to verify neither
-			// dumps inline onto the first screen.
 			askedAt := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
 			s.tbriefs.mu.Lock()
 			if tb := s.tbriefs.briefs[s.tbriefs.links[todo.ID].Brief]; tb != nil {
@@ -156,9 +154,6 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 				t.Errorf("header tag truncated: %q", card.Header.TextTagList[0].Text.Content)
 			}
 
-			// 2. Inspect element layout: decoupled headline/options/meta budgets before buttons, buttons
-			// reachable, bordered collapsible_panel with chevron icon collapsed by default holding metrics
-			// + raw URL + historical request.
 			assertStyledDecisionPanelAndCardLimits(t, after[0], true)
 			btnIdx, panelIdx := -1, -1
 			visibleRunes := 0
@@ -226,6 +221,11 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 			if panelIdx < 0 {
 				t.Fatalf("decision card missing collapsible_panel:\n%s", after[0])
 			}
+			hint, _ := card.Body.Elements[btnIdx+1]["text"].(map[string]any)
+			if got, want := hint["content"], i18n.T(tc.lang, "assistant-reports.verdict_decide_hint"); got != want {
+				t.Errorf("reply hint directly after actions = %q, want %q", got, want)
+			}
+
 			if visibleRunes > decisionCardFirstScreenMaxRunes {
 				t.Errorf("visible first-screen runes before buttons = %d, want <= %d\nvisible blocks:\n%s",
 					visibleRunes, decisionCardFirstScreenMaxRunes, strings.Join(visibleTexts, "\n---\n"))
@@ -240,6 +240,11 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 			}
 			if n := utf8.RuneCountInString(optionsPlain); n > decisionCardOptionsMaxRunes {
 				t.Errorf("options block = %d runes, want <= %d:\n%s", n, decisionCardOptionsMaxRunes, optionsPlain)
+			}
+			for _, caption := range actionButtonLabels {
+				if !strings.Contains(optionsPlain, caption) {
+					t.Errorf("first-screen options do not identify button %q:\n%s", caption, optionsPlain)
+				}
 			}
 			for _, o := range tc.options {
 				if !strings.Contains(optionsPlain, o["label"]) {
@@ -572,7 +577,7 @@ func TestDecisionTightOptionAndCostBudgets(t *testing.T) {
 		t.Fatalf("expected 1 card, got %d", len(after))
 	}
 	panelContent := extractCollapsibleContent(t, after[0])
-	for _, want := range []string{"**Options**", "1. Enable all: " + longLeads, "2. Minimal: " + shortLeads, "Cost of waiting: " + longCost} {
+	for _, want := range []string{"**Options**", "Take the recommendation: Enable all · " + longLeads, "Option 2: Minimal · " + shortLeads, "Cost of waiting: " + longCost} {
 		if !strings.Contains(panelContent, want) {
 			t.Errorf("collapsible_panel missing localized option/cost detail %q:\n%s", want, panelContent)
 		}
@@ -1777,7 +1782,7 @@ func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 		if n := utf8.RuneCountInString(block); n > 190 {
 			t.Fatalf("block len = %d > 190:\n%s", n, block)
 		}
-		if !strings.Contains(block, "3. Hold: "+shortLeads) {
+		if !strings.Contains(block, "Option 3: Hold · "+shortLeads) {
 			t.Errorf("short option should remain completely intact via water-filling:\n%s", block)
 		}
 		for _, lbl := range []string{"Enable all", "Shadow run", "Hold"} {
@@ -1785,7 +1790,6 @@ func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 				t.Errorf("full label %q was unnecessarily truncated:\n%s", lbl, block)
 			}
 		}
-		// Water-filling should leave >= 40 runes of leads_to for each of the two longer options.
 		lines := strings.Split(block, "\n")
 		if len(lines) != 3 {
 			t.Fatalf("want 3 lines, got %d:\n%s", len(lines), block)
@@ -1804,7 +1808,6 @@ func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 				{Label: "Option Gamma full descriptive label", LeadsTo: "Long consequence explaining what choosing option gamma triggers on cluster-b."},
 			},
 		}
-		// Label-only is ~135 runes; budget 165 leaves only ~10 runes per option (< decisionOptionMinLeadsRunes).
 		block, trimmed := fitDecisionOptions(i18n.En, ask, 165)
 		if !trimmed {
 			t.Fatalf("expected trimmed=true")
@@ -1812,7 +1815,7 @@ func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 		if n := utf8.RuneCountInString(block); n > 165 {
 			t.Fatalf("block len = %d > 165:\n%s", n, block)
 		}
-		if strings.Contains(block, "—") || strings.Contains(block, "Long con") {
+		if strings.Contains(block, " · ") || strings.Contains(block, "Long con") {
 			t.Errorf("should show clean full labels without shredded <16-rune leads_to fragments:\n%s", block)
 		}
 		for _, o := range ask.Options {
@@ -1890,8 +1893,6 @@ func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 			OptionLeadsFull: []string{longLeads, ""},
 			AskedAt:         time.Now().UTC(),
 		}
-		// Tight 80-rune budget: shortLines take ~30 runes; empty option #2 consumes 0 separator/pool runes,
-		// so option #1 gets the entire remaining ~47 runes of leads_to.
 		block, trimmed := fitDecisionOptions(i18n.En, &ask, 80)
 		if !trimmed || utf8.RuneCountInString(block) > 80 {
 			t.Fatalf("fitDecisionOptions = (%q, %v), want trimmed <= 80 runes", block, trimmed)
@@ -1900,14 +1901,13 @@ func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 		if len(lines) != 2 {
 			t.Fatalf("want 2 lines, got %d:\n%s", len(lines), block)
 		}
-		if lines[1] != "2. Hold" {
-			t.Errorf("empty leads_to line = %q, want %q without dangling separator", lines[1], "2. Hold")
+		if lines[1] != "Option 2: Hold" {
+			t.Errorf("empty leads_to line = %q, want %q without dangling separator", lines[1], "Option 2: Hold")
 		}
 		if !strings.Contains(lines[0], "Activates daily 13:17") {
 			t.Errorf("non-empty option did not receive full available pool:\n%s", block)
 		}
 
-		// Collapsed Panel also formats the empty leads_to option via decision_option_short (no trailing ": ").
 		s, f, todo, _, _ := conclusionService(t, false)
 		f.mu.Lock()
 		f.hello.Locale = string(i18n.En)
@@ -1915,13 +1915,13 @@ func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 		js := s.conclusionCard(context.Background(), todo, ask).JSON()
 		assertStyledDecisionPanelAndCardLimits(t, js, true)
 		panel := html.UnescapeString(extractCollapsibleContent(t, js))
-		if !strings.Contains(panel, "1. Enable: "+longLeads) {
+		if !strings.Contains(panel, "Take the recommendation: Enable · "+longLeads) {
 			t.Errorf("panel missing full long leads_to:\n%s", panel)
 		}
-		if strings.Contains(panel, "2. Hold:") {
+		if strings.Contains(panel, "Option 2: Hold ·") {
 			t.Errorf("panel emitted dangling separator for empty leads_to:\n%s", panel)
 		}
-		if !strings.Contains(panel, "2. Hold") {
+		if !strings.Contains(panel, "Option 2: Hold") {
 			t.Errorf("panel missing short option line for empty leads_to:\n%s", panel)
 		}
 	})

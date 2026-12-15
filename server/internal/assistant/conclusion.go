@@ -363,14 +363,8 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	if optionsNeedDetail && len(a.Options) > 0 {
 		optLines := make([]string, 0, len(a.Options))
 		for i, o := range a.Options {
-			leads := fullOptionLeadsTo(&a, i)
-			if leads != "" {
-				optLines = append(optLines, botcard.EscapeMarkdown(i18n.T(l, "assistant-reports.decision_option",
-					i18n.Args{"n": i + 1, "label": o.Label, "leads_to": leads})))
-			} else {
-				optLines = append(optLines, botcard.EscapeMarkdown(i18n.T(l, "assistant-reports.decision_option_short",
-					i18n.Args{"n": i + 1, "label": o.Label})))
-			}
+			optLines = append(optLines, botcard.EscapeMarkdown(decisionformat.CardOptionLine(l, i, o.Label,
+				fullOptionLeadsTo(&a, i), decisionformat.IsRecommendedCardOption(i, a.Recommend, o.Label))))
 		}
 		detailSections = append(detailSections,
 			i18n.T(l, "assistant-reports.decision_detail_options_heading")+"\n"+strings.Join(optLines, "\n"))
@@ -416,34 +410,16 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	if a.Recommend != "" {
 		hint = "assistant-reports.verdict_decide_hint"
 	}
-	c.Buttons(decisionformat.CardActions(l, t.ID, a.Recommend, a.Options, ownerResponses)...)
+	c.Buttons(decisionformat.CardActions(l, t.ID, a.Recommend, a.Options, ownerResponses)...).Note(i18n.T(l, hint))
 	if followUpNotice != "" {
 		c.Note(followUpNotice)
 	}
 	if deadlineLine != "" && !deadlineShownInMeta {
 		c.Note(deadlineLine)
 	}
-	hintText := i18n.T(l, hint)
-	appendTail := func(dst *botcard.Card) {
-		dst.Note(hintText)
-		appendLinksTo(dst)
-	}
-	appendBoundedDecisionPanel(c, l, detailsTitle, visual, detailSections, appendTail)
-	appendTail(c)
+	appendBoundedDecisionPanel(c, l, detailsTitle, visual, detailSections, appendLinksTo)
+	appendLinksTo(c)
 	return c
-}
-
-func formatDecisionOptionLine(l i18n.Lang, idx int, label, leadsTo string, recommended bool) string {
-	if leadsTo == "" {
-		if recommended {
-			return i18n.T(l, "assistant-reports.decision_option_recommended_short", i18n.Args{"n": idx + 1, "label": label})
-		}
-		return i18n.T(l, "assistant-reports.decision_option_short", i18n.Args{"n": idx + 1, "label": label})
-	}
-	if recommended {
-		return i18n.T(l, "assistant-reports.decision_option_recommended", i18n.Args{"n": idx + 1, "label": label, "leads_to": leadsTo})
-	}
-	return i18n.T(l, "assistant-reports.decision_option", i18n.Args{"n": idx + 1, "label": label, "leads_to": leadsTo})
 }
 
 // fitDecisionOptions formats a decision's options to fit strictly within budget runes without cutting
@@ -466,7 +442,7 @@ func fitDecisionOptions(l i18n.Lang, a *acceptAsk, budget int) (string, bool) {
 	leadsPreCapped := false
 	for i, o := range a.Options {
 		rawLabels[i] = oneLine(o.Label)
-		recs[i] = i == 0 && a.Recommend != "" && o.Label == a.Recommend
+		recs[i] = decisionformat.IsRecommendedCardOption(i, a.Recommend, o.Label)
 		lt := oneLine(o.LeadsTo)
 		if utf8.RuneCountInString(lt) > decisionOptionLeadsToMaxRunes {
 			lt = clipWordSafe(lt, decisionOptionLeadsToMaxRunes)
@@ -477,7 +453,7 @@ func fitDecisionOptions(l i18n.Lang, a *acceptAsk, budget int) (string, bool) {
 
 	fullLines := make([]string, n)
 	for i := range a.Options {
-		fullLines[i] = formatDecisionOptionLine(l, i, rawLabels[i], leads[i], recs[i])
+		fullLines[i] = decisionformat.CardOptionLine(l, i, rawLabels[i], leads[i], recs[i])
 	}
 	if full := strings.Join(fullLines, "\n"); utf8.RuneCountInString(full) <= budget {
 		return full, leadsPreCapped
@@ -493,7 +469,7 @@ func fitDecisionOptions(l i18n.Lang, a *acceptAsk, budget int) (string, bool) {
 				lbl = clipWordSafe(lbl, labelCap)
 			}
 			labels[i] = lbl
-			shortLines[i] = formatDecisionOptionLine(l, i, lbl, "", recs[i])
+			shortLines[i] = decisionformat.CardOptionLine(l, i, lbl, "", recs[i])
 		}
 		shortJoined := strings.Join(shortLines, "\n")
 		smallestShort = shortJoined
@@ -521,7 +497,7 @@ func fitOptionLeadsWaterFill(l i18n.Lang, labels, leads []string, recs []bool, s
 			continue
 		}
 		want[i] = utf8.RuneCountInString(leads[i])
-		sep := utf8.RuneCountInString(formatDecisionOptionLine(l, i, labels[i], "x", recs[i])) - utf8.RuneCountInString(shortLines[i]) - 1
+		sep := utf8.RuneCountInString(decisionformat.CardOptionLine(l, i, labels[i], "x", recs[i])) - utf8.RuneCountInString(shortLines[i]) - 1
 		if sep > 0 {
 			totalSep += sep
 		}
@@ -591,7 +567,7 @@ func fitOptionLeadsWaterFill(l i18n.Lang, labels, leads []string, recs []bool, s
 		if want[i] > 0 && alloc[i] < want[i] {
 			lt = clipWordSafe(lt, alloc[i])
 		}
-		lines[i] = formatDecisionOptionLine(l, i, labels[i], lt, recs[i])
+		lines[i] = decisionformat.CardOptionLine(l, i, labels[i], lt, recs[i])
 	}
 	joined := strings.Join(lines, "\n")
 	if utf8.RuneCountInString(joined) > totalBudget {
