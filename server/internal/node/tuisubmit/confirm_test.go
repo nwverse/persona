@@ -76,7 +76,65 @@ func fastConfig() config {
 	c.settle = time.Millisecond
 	c.poll = time.Millisecond
 	c.window = 2 * time.Millisecond
+	c.transcriptGrace = 5 * time.Millisecond
 	return c
+}
+
+// lateTranscriptDriver keeps the box empty after the first Enter but only makes
+// the transcript prove the prompt after several Observe calls, modeling the
+// scheduled/direction turn whose jsonl row lands a few seconds after the box
+// clears. The old loop returned ReasonMismatch after a single Enter; the grace
+// wait must absorb the lag and deliver without another Enter.
+type lateTranscriptDriver struct {
+	pastes, enters int
+	obsCalls       int
+	landAfter      int
+}
+
+func (d *lateTranscriptDriver) Paste(context.Context) error                { d.pastes++; return nil }
+func (d *lateTranscriptDriver) Enter(context.Context) error                { d.enters++; return nil }
+func (d *lateTranscriptDriver) Sleep(context.Context, time.Duration) error { return nil }
+func (d *lateTranscriptDriver) Observe(context.Context) (obs, error) {
+	// During the pre-Enter paste wait the freshly pasted draft is still Mine.
+	if d.enters == 0 {
+		return obs{box: BoxMine, transcriptKnown: true}, nil
+	}
+	d.obsCalls++
+	return obs{box: BoxEmpty, transcriptKnown: true, transcript: d.obsCalls > d.landAfter}, nil
+}
+
+func TestRunWaitsForLateTranscriptAfterEmptyBox(t *testing.T) {
+	d := &lateTranscriptDriver{landAfter: 3}
+	res := run(context.Background(), d, fastConfig(), nil)
+	if !res.delivered {
+		t.Fatalf("late transcript row must be absorbed by the grace wait: %+v", res)
+	}
+	if d.enters != 1 {
+		t.Fatalf("empty box must not trigger another Enter, got %d", d.enters)
+	}
+	if d.pastes != 1 {
+		t.Fatalf("paste must happen once, got %d", d.pastes)
+	}
+}
+
+// If the transcript never lands inside the grace, the empty-box mismatch is
+// still reported after one Enter (no blind extra Enter on an empty box).
+func TestRunEmptyBoxTranscriptNeverLandsMismatch(t *testing.T) {
+	d := &lateTranscriptDriver{landAfter: 1 << 30}
+	var alertReason Reason
+	alertCalls := 0
+	res := run(context.Background(), d, fastConfig(), func(r Reason, _ int) {
+		alertReason, alertCalls = r, alertCalls+1
+	})
+	if res.delivered || res.reason != ReasonMismatch {
+		t.Fatalf("want Mismatch, got %+v", res)
+	}
+	if alertCalls != 1 || alertReason != ReasonMismatch {
+		t.Fatalf("want one Mismatch alert, got %d %v", alertCalls, alertReason)
+	}
+	if d.enters != 1 {
+		t.Fatalf("an empty box must not be re-entered, got %d Enters", d.enters)
+	}
 }
 
 // The first Enter is lost: the box stays Mine and the transcript lacks the

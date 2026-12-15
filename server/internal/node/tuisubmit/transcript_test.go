@@ -72,3 +72,47 @@ func TestNormalizedPrefixStable(t *testing.T) {
 		t.Fatalf("normalization differs: %q vs %q", a, b)
 	}
 }
+
+// TestTranscriptMatchesAttributedSourceAfterTagNormalization reproduces the
+// #33116 rework false negatives (scheduled/direction sessions 612ed26e etc.):
+// the pasted source starts with an ATTRIBUTED <persona-context kind=… title=…>
+// block, but Claude Code persists that leading tag as a BARE <persona-context>.
+// Whitespace-only prefix comparison could never match the two, so a message
+// that had already landed in the transcript and completed its turn was reported
+// as "did not confirm the message in the transcript" after one Enter.
+func TestTranscriptMatchesAttributedSourceAfterTagNormalization(t *testing.T) {
+	// The context block body is preserved verbatim by Claude Code; only the
+	// opening tag's attributes are dropped on persist (real 612ed26e row).
+	inner := "\n实时快照（这条消息发出时的；之后的变化用工具查）：\n- 现在：2026-12-16 周三 06:11（Asia/Shanghai）\n- 模型档位：经济 (economy)\n"
+	// What the bridge pasted (the manager-produced prompt with attributes).
+	source := `<persona-context kind="context" title="项目 · Persona 上游贡献 · 方向记忆" url="">` + inner + `</persona-context>
+
+定时巡检任务：现在 2026-12-16 周三 06:11，请检查币安盯盘与软止盈状态并只读复核。
+`
+	// What Claude Code actually wrote to the jsonl: bare opening tag, same body.
+	stored := "\n\n<pasted_content id=\"f967\">\n<persona-context>" + inner + `</persona-context>
+
+定时巡检任务：现在 2026-12-16 周三 06:11，请检查币安盯盘与软止盈状态并只读复核。
+</pasted_content id="f967">` // real rows carry the id on the closing tag too
+	line, err := json.Marshal(map[string]any{
+		"type":    "user",
+		"message": map[string]any{"role": "user", "content": stored},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := writeTranscript(t, string(line))
+	tr := newTranscript(p, 0, source)
+	if !tr.seen() {
+		t.Fatal("attributed source must match the attribute-stripped transcript row (false negative)")
+	}
+}
+
+// A bare-tagged source must still match a bare stored tag.
+func TestNormalizedPrefixStripsTags(t *testing.T) {
+	a := string(normalizedPrefix(`<persona-context kind="x" title="t" url="">abc</persona-context> 定时消息`))
+	b := string(normalizedPrefix(`<persona-context>abc</persona-context>定时消息`))
+	if a != b {
+		t.Fatalf("tag normalization mismatch:\nwant %q\ngot  %q", b, a)
+	}
+}

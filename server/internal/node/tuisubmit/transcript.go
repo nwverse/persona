@@ -3,14 +3,26 @@ package tuisubmit
 import (
 	"bytes"
 	"encoding/json"
+	"html"
 	"os"
 	"regexp"
 	"strings"
 )
 
 // pastedBlock strips the <pasted_content id="…">…</pasted_content id="…">
-// wrapper Claude Code writes around a long paste, keeping its words.
+// wrapper Claude Code writes around a long paste. Observed transcripts carry
+// the id on BOTH the opening and the closing tag (e.g. </pasted_content
+// id="f967">), so the close must accept attributes too.
 var pastedBlock = regexp.MustCompile(`(?s)<pasted_content(?:\s+id="[^"]*")?\s*>(.*?)</pasted_content(?:\s+id="[^"]*")?\s*>`)
+
+// anyTag removes an XML-ish tag while keeping the text inside it. Claude Code
+// normalizes context tags on persist: it strips attributes from the leading
+// <persona-context kind=… title=…> (the live transcript shows the bare tag), so
+// comparing raw prefixes that include the tag syntax cannot match the pasted
+// source. Dropping the tags (and decoding entities) makes both sides compare
+// the same surviving words. Only real tags are matched, so code such as "a < b"
+// is left intact.
+var anyTag = regexp.MustCompile(`</?[A-Za-z][^>]*>`)
 
 // promptWords is how many normalized leading runes of the prompt must match a
 // transcript line, mirroring node.promptWatch.
@@ -161,9 +173,14 @@ func userText(raw json.RawMessage) string {
 	return b.String()
 }
 
-// normalizedPrefix collapses whitespace and keeps the first promptWords runes,
-// matching the prefix identity node.promptWatch uses.
+// normalizedPrefix removes XML-ish tags (Claude strips context-tag attributes on
+// persist), decodes entities, collapses whitespace and keeps the first
+// promptWords runes. Tag removal is what makes the pasted source and the stored
+// transcript compare equal for scheduled/direction prompts whose leading
+// <persona-context …> is normalized to a bare tag.
 func normalizedPrefix(s string) []rune {
+	s = anyTag.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
 	r := []rune(strings.Join(strings.Fields(s), ""))
 	if len(r) > promptWords {
 		r = r[:promptWords]

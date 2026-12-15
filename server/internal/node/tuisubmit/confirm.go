@@ -84,22 +84,34 @@ func ReasonError(r Reason) error {
 }
 
 type config struct {
-	strict       bool
-	pasteWait    time.Duration
-	settle       time.Duration
-	poll         time.Duration
-	window       time.Duration
+	strict bool
+	// pasteWait bounds how long the paste may take to appear in the box.
+	pasteWait time.Duration
+	// settle is the wait after an Enter before the first observation.
+	settle time.Duration
+	// poll is the interval between observations inside a window.
+	poll time.Duration
+	// window bounds one confirmation observation window.
+	window time.Duration
+	// transcriptGrace is how long an already-empty box may wait for the
+	// transcript row to land. Claude Code can persist the user row a few
+	// seconds after the box clears (scheduled/direction turns), so a prefix
+	// mismatch or a late write must not be reported as undelivered.
+	transcriptGrace time.Duration
+	// maxFollowups is the number of Enter-only follow-ups while our draft is
+	// still held.
 	maxFollowups int
 }
 
 func defaultConfig() config {
 	return config{
-		strict:       true,
-		pasteWait:    5 * time.Second,
-		settle:       3 * time.Second,
-		poll:         250 * time.Millisecond,
-		window:       3 * time.Second,
-		maxFollowups: 3,
+		strict:          true,
+		pasteWait:       5 * time.Second,
+		settle:          3 * time.Second,
+		poll:            250 * time.Millisecond,
+		window:          3 * time.Second,
+		transcriptGrace: 12 * time.Second,
+		maxFollowups:    3,
 	}
 }
 
@@ -109,6 +121,7 @@ func legacyConfig() config {
 	c.settle = 150 * time.Millisecond
 	c.poll = 150 * time.Millisecond
 	c.window = 3 * time.Second
+	c.transcriptGrace = 3 * time.Second
 	c.maxFollowups = 2 // the legacy loop sends three Enters total
 	return c
 }
@@ -126,6 +139,9 @@ func (c config) withDefaults() config {
 	}
 	if c.window <= 0 {
 		c.window = d.window
+	}
+	if c.transcriptGrace <= 0 {
+		c.transcriptGrace = d.transcriptGrace
 	}
 	if c.maxFollowups < 0 {
 		c.maxFollowups = d.maxFollowups
@@ -210,6 +226,14 @@ func runStrict(ctx context.Context, d driver, cfg config, alertFn alert) result 
 				r.delivered = true
 				return r // slash command / no transcript: empty box is enough
 			}
+			// The box is already empty, so Enter did submit; the transcript row
+			// may simply land late (scheduled/direction turns persist after the
+			// box clears). Wait out a bounded persistence grace before calling
+			// this a mismatch. Never send another Enter on an empty box.
+			if waitTranscript(ctx, d, cfg, cfg.transcriptGrace) {
+				r.delivered = true
+				return r
+			}
 			return r.fail(ReasonMismatch, alertFn)
 		case BoxMine:
 			if followups >= cfg.maxFollowups {
@@ -219,9 +243,33 @@ func runStrict(ctx context.Context, d driver, cfg config, alertFn alert) result 
 			r.followupEnters++
 			continue // Enter only; never Paste again
 		case BoxOther:
+			// The box now holds a different draft; our message is gone from it.
+			// Give the transcript the same persistence grace before mismatch.
+			if waitTranscript(ctx, d, cfg, cfg.transcriptGrace) {
+				r.delivered = true
+				return r
+			}
 			return r.fail(ReasonMismatch, alertFn)
 		default: // BoxUnknown: never press Enter into an unknown state
 			return r.fail(ReasonUnreadable, alertFn)
+		}
+	}
+}
+
+// waitTranscript polls Observe until the transcript proves the prompt, or the
+// grace expires. Screen-read errors are retried, not fatal.
+func waitTranscript(ctx context.Context, d driver, cfg config, grace time.Duration) bool {
+	deadline := time.Now().Add(grace)
+	for {
+		o, err := d.Observe(ctx)
+		if err == nil && o.transcript {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		if err := d.Sleep(ctx, cfg.poll); err != nil {
+			return false
 		}
 	}
 }
