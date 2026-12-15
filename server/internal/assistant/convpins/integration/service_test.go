@@ -89,6 +89,31 @@ func profile(t *testing.T, store assistant.Store) assistant.Settings {
 	return g.Read[assistant.Settings](t, store, settings.ProfileKey)
 }
 
+func wantActiveDirection(t *testing.T, service http.Handler, id string, active bool) {
+	t.Helper()
+	result := new(g.Trace).Do(t, service, "GET", g.Root+"/leaders", "", 200)
+	var response struct {
+		Directions []w.LeaderChangedEvent `json:"leaders"`
+	}
+	if err := json.Unmarshal(result.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(response.Directions, func(d w.LeaderChangedEvent) bool { return d.ID == id && !d.Ended }) != active {
+		t.Fatalf("want active direction %s = %v, got %v", id, active, response.Directions)
+	}
+}
+
+// Compare the persisted wire field, including order and legacy entries that the active directory omits.
+func wantStoredDirectionIDs(t *testing.T, store assistant.Store, ids ...string) {
+	t.Helper()
+	row := g.Read[struct {
+		IDs []string `json:"leaders"`
+	}](t, store, settings.ProfileKey)
+	if !slices.Equal(row.IDs, ids) {
+		t.Fatalf("saved direction IDs = %v, want %v", row.IDs, ids)
+	}
+}
+
 func wantPins(t *testing.T, value assistant.Settings, ids ...string) {
 	t.Helper()
 	var want []w.ConversationPin
@@ -193,8 +218,9 @@ func TestOlderManagerPreservesUnknownPinsAcrossPromotion(t *testing.T) {
 	new(g.Trace).Do(t, upgraded, "PATCH", g.Root, `{"notes":"newer client"}`, 200)
 	value := profile(t, store)
 	wantPins(t, value, second, g.Other)
-	if !slices.Equal(value.ConversationOrder, []string{g.Other, second}) || !slices.Equal(value.Leaders, []string{g.Other}) {
-		t.Fatal("upgrade reordered conversations or changed directions")
+	wantStoredDirectionIDs(t, store, g.Other)
+	if !slices.Equal(value.ConversationOrder, []string{g.Other, second}) {
+		t.Fatal("upgrade reordered conversations")
 	}
 	new(g.Trace).Do(t, upgraded, "PATCH", g.Root, `{"main":"`+second+`"}`, 200)
 	wantPins(t, profile(t, store), g.Other)
@@ -296,9 +322,7 @@ func TestDirectionTransitions(t *testing.T) {
 			edit(t, service, "DELETE", pin, true)
 			wantPins(t, profile(t, store), second)
 			edit(t, service, "POST", pin, true)
-			if !slices.Equal(profile(t, store).Leaders, []string{g.Other}) {
-				t.Fatal("pin edits ended supervision")
-			}
+			wantActiveDirection(t, service, g.Other, true)
 			edit(t, service, "POST", convert, true)
 			edit(t, service, "POST", convert, false)
 			after := profile(t, store)
@@ -358,8 +382,8 @@ func TestPromotionPinsOnceAndEndPreservesChoice(t *testing.T) {
 	wantPins(t, profile(t, store), g.Other)
 }
 
-func fullProfile() assistant.Settings {
-	initial := assistant.Settings{}
+func fullProfile(leads ...string) assistant.Settings {
+	initial := assistant.Settings{Leaders: leads}
 	for index := range convpins.Limit {
 		initial.PinnedConversations = append(initial.PinnedConversations, w.ConversationPin{ConversationID: wireids.ConversationID(fmt.Sprintf("pin-%d", index)), MachineID: "mac"})
 	}
@@ -374,7 +398,8 @@ func TestPromotionAtPinLimit(t *testing.T) {
 	new(g.Trace).Do(t, service, "POST", direction+"/make", "", 200)
 	restarted, _ := manager(store)
 	v := view(t, restarted, "full", true, true)
-	if !slices.Equal(v.Leaders, []string{g.Other}) || !slices.Equal(v.PinnedConversations, initial.PinnedConversations) {
+	wantActiveDirection(t, restarted, g.Other, true)
+	if !slices.Equal(v.PinnedConversations, initial.PinnedConversations) {
 		t.Fatal("full list blocked promotion or changed across restart")
 	}
 	edit(t, restarted, "DELETE", g.Root+"/conversations/pin-0/pin", true)
@@ -383,8 +408,8 @@ func TestPromotionAtPinLimit(t *testing.T) {
 
 func TestFullConversionAndRefusalsDoNotPublish(t *testing.T) {
 	store := new(g.Store)
-	initial := fullProfile()
-	initial.Leaders, initial.PinnedDirectionsMigrated = []string{g.Other}, true
+	initial := fullProfile(g.Other)
+	initial.PinnedDirectionsMigrated = true
 	seed(t, store, initial)
 	service, host := manager(store)
 	before := g.ReadRow(t, store, settings.ProfileKey)

@@ -666,7 +666,7 @@ func (v Settings) normalizedPins() []assistantwire.ConversationPin {
 func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error, edit profileEditOptions) (Settings, error) {
 	b := &s.prefs
 	b.change.Lock()
-	gateChanged, notify := false, false
+	var gateChanged, notify, migrated bool
 	defer func() {
 		b.change.Unlock()
 		if notify {
@@ -684,7 +684,6 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	}
 	before, floor := settings.MCPToolSettings{}, ""
 	var previous Settings
-	var migrated bool
 	if edit.changed != nil {
 		edit.save = convpins.Save[storedSettings](edit.changed, &migrated)
 	}
@@ -722,14 +721,14 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	if collided {
 		s.tags.Unpair() // still under change, never take the book lock while holding prefs.mu
 	}
-	after := v.Leaders
-	if !slices.Equal(previous.Leaders, after) || previous.Main != v.Main || previous.BackgroundSupervisor != v.BackgroundSupervisor {
-		s.directions.seats.ProfileChanged(v.Main, v.BackgroundSupervisor, after)
+	priorLeads, currentLeads := previous.Leaders, v.Leaders
+	if !slices.Equal(priorLeads, currentLeads) || previous.Main != v.Main || previous.BackgroundSupervisor != v.BackgroundSupervisor {
+		s.directions.seats.ProfileChanged(v.Main, v.BackgroundSupervisor, currentLeads)
 	}
 	gateChanged = floor != deliveryGateOf(v)
 	notify = !slices.Equal(previous.normalizedPins(), v.PinnedConversations)
-	if len(previous.Leaders) != len(v.Leaders) || slices.ContainsFunc(previous.Leaders, func(id string) bool { return !slices.Contains(v.Leaders, id) }) {
-		s.directionRolesChanged(context.WithoutCancel(ctx), previous.Leaders, v.Leaders)
+	if len(priorLeads) != len(currentLeads) || slices.ContainsFunc(priorLeads, func(id string) bool { return !slices.Contains(currentLeads, id) }) {
+		s.directionRolesChanged(context.WithoutCancel(ctx), priorLeads, currentLeads)
 		notify = true
 	}
 	if before.Changed(mcpSettings(v)) {

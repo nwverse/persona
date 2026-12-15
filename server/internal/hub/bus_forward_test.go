@@ -39,8 +39,7 @@ func TestConversationPinsForwarding(t *testing.T) {
 		hashToken("pin-device"): {ID: "device-1", Role: roleFull},
 		hashToken("watch"):      {ID: "device-2", Role: roleAnswer},
 	}, rev: map[string]bool{}}
-	requests := mirrorManagerRequests(t, hub)
-	routes := hub.routes()
+	requests, routes := mirrorManagerRequests(t, hub), hub.routes()
 	for _, pattern := range []string{"GET /api/v1/assistant", "PUT /api/v1/assistant", "PATCH /api/v1/assistant",
 		"POST /api/v1/assistant/conversations/chat/pin", "DELETE /api/v1/assistant/conversations/chat/pin", "POST /api/v1/assistant/directions/chat/end-and-pin"} {
 		method, path, _ := strings.Cut(pattern, " ")

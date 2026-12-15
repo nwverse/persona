@@ -107,9 +107,8 @@ func TestPostgresArchiveRollback(t *testing.T) {
 				t.Fatal("archive did not commit both rows exactly once")
 			}
 			wantPins(t, profile(t, store))
-			if slices.Contains(profile(t, store).Leaders, g.Other) {
-				t.Fatal("archived chat still leads a direction")
-			}
+			wantActiveDirection(t, service, g.Other, false)
+			wantStoredDirectionIDs(t, store)
 			new(g.Trace).Refusal(t, service, "POST", pin, "")
 			new(g.Trace).Do(t, service, "POST", chat+"/unarchive", "", 200)
 			wantPins(t, profile(t, store))
@@ -405,8 +404,8 @@ func TestPostgresExplicitKeepSurvivesSegmentChangeAndExtraLimit(t *testing.T) {
 
 func TestPostgresDirectionsMigrateOnce(t *testing.T) {
 	store, observer, url := postgres(t)
-	initial := fullProfile()
-	initial.Leaders = []string{g.Other, "outside", "archived", "deleted", "remote", "pin-0", g.Main, "supervisor", "invalid/id"}
+	ids := []string{g.Other, "outside", "archived", "deleted", "remote", "pin-0", g.Main, "supervisor", "invalid/id"}
+	initial := fullProfile(ids...)
 	initial.BackgroundSupervisor = "supervisor"
 	initial.Main, initial.MachineID = g.Main, "mac"
 	if err := store.CreateOutsideDirection(t.Context(), "outside", db.OutsideDirection{}, map[string]any{
@@ -423,7 +422,8 @@ func TestPostgresDirectionsMigrateOnce(t *testing.T) {
 	want := append(slices.Clone(initial.PinnedConversations), w.ConversationPin{ConversationID: g.Other, MachineID: "mac"}, w.ConversationPin{ConversationID: "remote", MachineID: "other"})
 	after := observed(t, observer)
 	saved := profile(t, store)
-	if !slices.Equal(got.PinnedConversations, want) || !slices.Equal(saved.PinnedConversations, want) || !saved.PinnedDirectionsMigrated || !slices.Equal(initial.Leaders, saved.Leaders) || after[0].Rev != before[0].Rev+1 {
+	wantStoredDirectionIDs(t, store, ids...)
+	if !slices.Equal(got.PinnedConversations, want) || !slices.Equal(saved.PinnedConversations, want) || !saved.PinnedDirectionsMigrated || after[0].Rev != before[0].Rev+1 {
 		t.Fatalf("migration lost order, rewrote leaders or failed to persist in one edit: %+v, migrated=%t", got.PinnedConversations, saved.PinnedDirectionsMigrated)
 	}
 	answer := new(g.Trace).Do(t, service, "POST", otherPin, "", 409)
@@ -438,30 +438,32 @@ func TestPostgresDirectionsMigrateOnce(t *testing.T) {
 	peer, _, _ := pooltest.OpenObserved(t, url)
 	restarted, _ := manager(repositorystore.New(peer))
 	got = view(t, restarted, "full", true, true)
-	if !slices.Equal(got.PinnedConversations, slices.Delete(want, convpins.Limit, convpins.Limit+1)) || !slices.Contains(got.Leaders, g.Other) || observed(t, observer) != before || !profile(t, store).PinnedDirectionsMigrated {
+	wantStoredDirectionIDs(t, store, ids...)
+	if !slices.Equal(got.PinnedConversations, slices.Delete(want, convpins.Limit, convpins.Limit+1)) || observed(t, observer) != before || !profile(t, store).PinnedDirectionsMigrated {
 		t.Fatal("restart repeated migration or changed supervision")
 	}
 	edit(t, restarted, "POST", g.Root+"/directions/remote/end-and-pin", true)
-	if slices.Contains(profile(t, store).Leaders, "remote") {
-		t.Fatal("legacy conversion kept the pinned direction")
-	}
+	wantStoredDirectionIDs(t, store, slices.DeleteFunc(ids, func(id string) bool { return id == "remote" })...)
 }
 
 func TestPostgresPinEditsKeepDirectionTasks(t *testing.T) {
 	store, _, _ := postgres(t)
 	ctx, now := t.Context(), time.Now().UTC()
-	seed(t, store, assistant.Settings{Leaders: []string{g.Other}, PinnedDirectionsMigrated: true})
+	service, _ := manager(store)
+	new(g.Trace).Do(t, service, "POST", direction+"/make", "", 200)
+	edit(t, service, "DELETE", pin, true)
 	if err := store.CreateTodo(ctx, db.TodoRow{ID: "task", Title: "Make a plan", ItemType: db.ItemTypeTask, Origin: g.Other, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "task", Supervisor: g.Other, SupervisorSource: "manual", DoneWhen: []string{"Plan ready"}, Reviews: json.RawMessage(`[]`), UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	service, _ := manager(store)
 	for _, method := range []string{"POST", "DELETE"} {
 		edit(t, service, method, pin, true)
 		supervision, err := store.ListTodoSupervision(ctx)
-		if err != nil || len(supervision) != 1 || supervision[0].Supervisor != g.Other || !slices.Equal(profile(t, store).Leaders, []string{g.Other}) {
+		wantActiveDirection(t, service, g.Other, true)
+		wantStoredDirectionIDs(t, store, g.Other)
+		if err != nil || len(supervision) != 1 || supervision[0].Supervisor != g.Other {
 			t.Fatalf("%s changed supervision: %+v, %v", method, supervision, err)
 		}
 	}
