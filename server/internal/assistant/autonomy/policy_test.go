@@ -94,3 +94,13 @@ func TestGuidedTier1GateBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestGuidedTier1ReopenDoesNotResume(t *testing.T) {
+	d := EvaluateCallerTrust(NewCallerContext("guided", "srv", "owner").WithRoles(true, false, false, false))
+	guard := guardOf(map[string]todoState{"item": {}})
+	for _, raw := range []string{`{"id":"item","resume":true}`, `{"id":"item","session_id":"old"}`, `{"id":"item","machine":"computer"}`, `{"id":"item","resume":true,"resume":false}`} {
+		if EvaluateTodoManage(d, todoCard("todo_reopen", raw), "item", privacy(false), guard).Allowed() {
+			t.Fatal(raw)
+		}
+	}
+}
