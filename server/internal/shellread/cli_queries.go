@@ -1,8 +1,10 @@
 package shellread
 
 import (
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 var (
@@ -273,35 +275,115 @@ func YqQuery(w []string) bool {
 	}
 	return len(a) == 1 && strings.HasPrefix(a[0], ".") && isSafeJqFilterExpr(a[0])
 }
+
+// Consume a required flag argument exactly once, including the inline form.
+// A following option must never disappear into a missing value.
+func optionValue(w []string, i *int) (string, string, bool) {
+	k, v, inline := strings.Cut(w[*i], "=")
+	if !inline {
+		if *i+1 >= len(w) {
+			return k, "", false
+		}
+		*i++
+		v = w[*i]
+	}
+	return k, v, v != "" && !strings.HasPrefix(v, "-")
+}
+
+func safeSince(s string) bool {
+	if digits(s) {
+		return true
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		return d >= 0
+	}
+	_, err := time.Parse(time.RFC3339, s)
+	return err == nil
+}
+
+var dockerProjection = lazyre.New("^[{][{][.][A-Za-z0-9_.]+[}][}]([\\t :|-]+[{][{][.][A-Za-z0-9_.]+[}][}])*$")
+
 func ContainerQuery(w []string) bool {
 	if len(w) < 2 || w[0] != "docker" {
 		return false
 	}
-	if w[1] == "network" || w[1] == "volume" {
+	cmd := w[1]
+	switch cmd {
+	case "network", "volume":
 		return len(w) == 3 && w[2] == "ls"
-	}
-	if w[1] == "compose" {
+	case "compose":
 		return len(w) == 3 && w[2] == "ps"
-	}
-	switch w[1] {
 	case "ps", "images", "logs", "inspect", "version", "info", "stats":
 	default:
 		return false
 	}
-	for _, a := range w[2:] {
-		switch a {
-		case "-a", "--all", "-q", "--quiet", "--no-trunc", "--no-stream", "--tail", "--since", "--format":
-			continue
+	formatted, noStream := false, false
+	operands := 0
+	for i := 2; i < len(w); i++ {
+		switch w[i] {
+		case "--no-stream":
+			if cmd != "stats" {
+				return false
+			}
+			noStream = true
+		case "-a", "--all", "-q", "--quiet", "--no-trunc":
+			if cmd != "ps" && cmd != "images" && cmd != "stats" {
+				return false
+			}
+		default:
+			if !strings.HasPrefix(w[i], "-") {
+				if !BareName(w[i]) {
+					return false
+				}
+				operands++
+				continue
+			}
+			k, v, ok := optionValue(w, &i)
+			if !ok {
+				return false
+			}
+			switch k {
+			case "--tail":
+				if cmd != "logs" || !digits(v) {
+					return false
+				}
+			case "--since":
+				if cmd != "logs" || !safeSince(v) {
+					return false
+				}
+			case "--format":
+				if formatted || cmd == "logs" {
+					return false
+				}
+				formatted = true
+				if cmd == "inspect" {
+					switch v {
+					case "{{.State.Status}}", "{{.State.Health.Status}}", "{{.Name}}", "{{.Image}}":
+					default:
+						return false
+					}
+				} else {
+					lower := strings.ToLower(v)
+					if !dockerProjection.MatchString(v) || strings.Contains(lower, "env") || strings.Contains(lower, "config") || strings.Contains(lower, "mounts") {
+						return false
+					}
+				}
+			default:
+				return false
+			}
 		}
-		if strings.HasPrefix(a, "--tail=") && digits(a[7:]) {
-			continue
-		}
-		if !BareName(a) && !(strings.HasPrefix(a, "{{.") && strings.HasSuffix(a, "}}")) {
-			return false
-		}
+	}
+	switch cmd {
+	case "stats":
+		return noStream
+	case "inspect":
+		return formatted && operands > 0
+	case "logs":
+		return operands == 1
 	}
 	return true
 }
+
 func KubeQuery(w []string) bool {
 	if len(w) < 2 || w[0] != "kubectl" {
 		return false
@@ -311,21 +393,52 @@ func KubeQuery(w []string) bool {
 	default:
 		return false
 	}
-	for _, a := range w[2:] {
-		for _, part := range strings.FieldsFunc(strings.ToLower(a), func(r rune) bool { return strings.ContainsRune(",./=:", r) }) {
-			if part == "secret" || part == "secrets" || part == "sec" {
+	for _, arg := range w[2:] {
+		lower := strings.ToLower(arg)
+		if strings.Contains(lower, "secret") || strings.Contains(lower, "template") || strings.Contains(lower, "file") || strings.Contains(arg, "..") {
+			return false
+		}
+		for _, part := range strings.FieldsFunc(lower, func(r rune) bool { return strings.ContainsRune(",./=:", r) }) {
+			if strings.TrimSpace(part) == "sec" {
 				return false
 			}
 		}
-		if strings.HasPrefix(a, "-") {
-			k, _, _ := strings.Cut(a, "=")
-			switch k {
-			case "-A", "--all-namespaces", "-n", "--namespace", "-o", "--output", "--tail", "--since", "--client", "--no-headers", "-l", "--selector", "-c", "--container":
+	}
+	for i := 2; i < len(w); i++ {
+		if !strings.HasPrefix(w[i], "-") {
+			continue
+		}
+		switch w[i] {
+		case "-A", "--all-namespaces", "--client", "--no-headers":
+			continue
+		}
+		k, v, ok := optionValue(w, &i)
+		if !ok {
+			return false
+		}
+		switch k {
+		case "-n", "--namespace", "-c", "--container":
+			if !BareName(v) {
+				return false
+			}
+		case "--tail":
+			if !digits(v) {
+				return false
+			}
+		case "--since":
+			if !safeSince(v) {
+				return false
+			}
+		case "-o", "--output":
+			switch v {
+			case "wide", "yaml", "json", "name":
 			default:
-				return false
+				if !strings.HasPrefix(v, "jsonpath=") {
+					return false
+				}
 			}
-		}
-		if strings.Contains(a, "template") || strings.Contains(a, "file") || strings.Contains(a, "..") {
+		case "-l", "--selector":
+		default:
 			return false
 		}
 	}

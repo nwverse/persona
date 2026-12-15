@@ -12,9 +12,12 @@ var sub = lazyre.New("^[A-Za-z0-9_+][A-Za-z0-9_+-]{0,63}$")
 func BareName(s string) bool { return bare.MatchString(s) }
 
 // Exclude executors and tools whose operands may be actions or writable files.
-const MetaDenyList = "git op hostname sh bash zsh dash fish ksh csh tcsh env exec eval sudo su doas xargs nohup setsid chroot nsenter shutdown reboot halt poweroff kill pkill killall osascript powershell pwsh cmd source busybox timeout nice time watch ssh scp rsync rm mv cp mkdir touch tee dd chmod chown ln curl wget make npm npx pip pip3 bun deno vim vi emacs open start systemctl service mount umount printf echo cd export unset alias read trap exit return break continue set shift umask ulimit"
-const ShortHelpDenyList = "uptime hostname docker kubectl uname date whoami nproc id basename dirname uniq cut tr nl diff cmp comm paste tac rev fold fmt expand unexpand stat sha1sum sha256sum sha512sum md5sum shasum pwd egrep fgrep readlink realpath ls df du sort tail head grep rg cat find wc ps command type which lsof tree sed awk jq yq"
-const HelpSubcmdDenyList = ShortHelpDenyList + " tar zip unzip gzip gunzip file man less more"
+const MetaDenyList = "git op hostname sh bash zsh dash fish ksh csh tcsh env exec eval sudo su doas xargs nohup setsid chroot nsenter shutdown reboot halt poweroff kill pkill killall osascript powershell pwsh cmd source busybox timeout nice time watch ssh scp rsync rm mv cp mkdir touch tee dd chmod chown ln curl wget make npx pip pip3 bun deno vim vi emacs open start systemctl service mount umount printf echo cd export unset alias read trap exit return break continue set shift umask ulimit " +
+	"rmdir unlink mkfifo mknod script sqlite3 pbcopy pbpaste sponge truncate install split csplit patch ed ex shred launchctl defaults plutil security crontab at yes xdg-open"
+
+// Only these public command families parse help after a topic. Ordinary
+// utilities can interpret every word after the first operand as another file.
+const topicCommands = "gh docker kubectl go cargo personad helm terraform aws gcloud brew npm"
 
 func listed(list, name string) bool { return strings.Contains(" "+list+" ", " "+name+" ") }
 
@@ -31,10 +34,20 @@ func MetadataQuery(w []string) bool {
 	if len(w) == 2 && (last == "--version" || last == "--help") {
 		return true
 	}
-	if listed("go cargo", cmd) && w[1] != "help" {
+	return TopicHelp(w)
+}
+
+// TopicHelp is the explicit help grammar of commands with subcommands.
+func TopicHelp(w []string) bool {
+	if len(w) < 2 || len(w) > 5 || !listed(topicCommands, w[0]) || !BareName(w[0]) {
 		return false
 	}
-	if strings.HasPrefix(cmd, "python") || listed("node nodejs ruby perl php lua", cmd) || listed(HelpSubcmdDenyList, cmd) {
+	last := w[len(w)-1]
+	if len(w) == 2 && last == "--version" {
+		return true
+	}
+	// Some subcommands hand the remaining arguments to another executable.
+	if len(w) > 2 && listed("run exec x dlx start test build apply destroy provisioner ssh scp proxy port-forward", w[1]) {
 		return false
 	}
 	if w[1] == "help" && len(w) <= 4 {

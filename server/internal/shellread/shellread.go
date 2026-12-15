@@ -155,7 +155,9 @@ const (
 // literal is w after quote removal and where it has an unquoted pattern character. It fails on anything the shell
 // would expand or evaluate: parameters, command and process substitution, arithmetic, extended globs, brace expansion
 // (unquoted `{` or `}`), and ANSI-C or locale quoting.
-func literal(w *syntax.Word) (value string, pattern int, ok bool) {
+func literal(w *syntax.Word) (string, int, bool) { return wordLiteral(w, true) }
+
+func wordLiteral(w *syntax.Word, allowHome bool) (value string, pattern int, ok bool) {
 	if w == nil {
 		return "", noPattern, false
 	}
@@ -180,6 +182,9 @@ func literal(w *syntax.Word) (value string, pattern int, ok bool) {
 					// home directory and expands to an absolute path.
 					switch {
 					case c == '~' && b.Len() == 0:
+						if !allowHome {
+							return "", noPattern, false
+						}
 					case b.Len() == 0:
 						pattern = leadingPattern
 					case pattern == noPattern:
@@ -339,7 +344,7 @@ func SplitPipeline(line string, filter func([]string) bool) ([][]string, bool) {
 					return false
 				}
 				if a.Value != nil {
-					v, p, ok := literal(a.Value)
+					v, p, ok := wordLiteral(a.Value, false)
 					if !ok || p != noPattern || strings.ContainsAny(v, "/~") {
 						return false
 					}
@@ -347,7 +352,7 @@ func SplitPipeline(line string, filter func([]string) bool) ([][]string, bool) {
 			}
 			var words []string
 			for _, w := range c.Args {
-				v, p, ok := literal(w)
+				v, p, ok := wordLiteral(w, false)
 				// Git ancestry notation is literal in Bash.
 				if !ok || p != noPattern && !(len(words) > 0 && words[0] == "git" && p == innerPattern && strings.Contains(v, "~") && !strings.ContainsAny(v, "*?[#^")) {
 					return false

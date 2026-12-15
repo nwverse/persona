@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -1192,19 +1193,25 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any,
 			req.cwd = cwd
 			loaded = true
 		}
+		valid := known && !n.assistantLarkInvalid()
+		literal := func(int) bool { return true }
 		if i := gateOf(req.config.Gates, cmd); i >= 0 {
 			gate := req.config.Gates[i]
 			if gateUsageRequested(args) {
-				return true, known && n.hasGateUsageWrapper(st.Cwd, gate)
+				_, launch := n.assistantOriginCwd(in.SessionID)
+				return true, readonlyguard.GateUsageAllowed(valid, larkgateport.LocalQuery(gate.Command, args, nil, literal), launch, st.Cwd, func(dir string) bool { return n.hasGateUsageWrapper(dir, gate) })
 			}
-			return true, known && proveGateReadOnlyArgs(gate, i, args, req, func(int) bool { return true })
+			return true, valid && proveGateReadOnlyArgs(gate, i, args, req, literal)
 		}
 		if cmd != "lark-cli" {
 			return false, false
 		}
+		if !valid {
+			return true, false
+		}
 		req.remote = n.isRemoteRuntimeSession(in.SessionID)
 		req.risk = n.larkCLIRisk(req.config)
-		return true, known && proveLarkCLIReadOnlyArgs(args, req)
+		return true, proveLarkCLIReadOnlyArgs(args, req)
 	}
 	v := readonlyguard.Evaluate(in.ToolName, in.ToolInput, cmp.Or(in.Cwd, st.Cwd), classify, n.dir, identity.DataDir(n.home))
 	if v.Allowed {

@@ -107,6 +107,7 @@ func (policy scope) safeFind(args []string, cwd string) bool {
 // The zero scope is a permission card. Only the executing node can
 // interpret symlinks, home and state directories on its own filesystem.
 type scope struct {
+	stdinOnly                   bool
 	root, home, space, rootHint string
 	denied                      *bool
 	state                       []string
@@ -268,6 +269,18 @@ func (policy scope) inWorkspace(arg, cwd string) bool {
 	return ok && within(target, cwd)
 }
 
+func (policy scope) protectedAncestor(target string) bool {
+	if filepath.Dir(target) == target || within(policy.home, target) {
+		return true
+	}
+	for _, dir := range policy.state {
+		if within(dir, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func (policy scope) readPath(arg, cwd string, recursive bool) (allowed bool) {
 	defer func() {
 		if !allowed && policy.denied != nil {
@@ -284,13 +297,8 @@ func (policy scope) readPath(arg, cwd string, recursive bool) (allowed bool) {
 	if !ok || !recursive {
 		return ok
 	}
-	if within(policy.home, target) || within(filepath.Join(policy.home, ".config", "gh"), target) || within(filepath.Join(policy.home, "Library", "Keychains"), target) || filepath.Dir(target) == target {
+	if policy.protectedAncestor(target) || within(filepath.Join(policy.home, ".config", "gh"), target) || within(filepath.Join(policy.home, "Library", "Keychains"), target) {
 		return false
-	}
-	for _, dir := range policy.state {
-		if within(dir, target) {
-			return false
-		}
 	}
 	if within(target, policy.root) {
 		// A custom space may be nested under an otherwise ordinary workspace.
@@ -309,12 +317,12 @@ func (policy scope) readPath(arg, cwd string, recursive bool) (allowed bool) {
 		return true
 	}
 	remaining := 100000
-	return inspectTree(target, policy.space, &remaining, 0)
+	return policy.inspectTree(target, target, &remaining, 0)
 }
 
 // Limit both directory fan-out and depth. Never treat a partial scan,
 // a special file inside an external tree as proof of safety.
-func inspectTree(dir, ownSpace string, remaining *int, depth int) bool {
+func (policy scope) inspectTree(dir, treeRoot string, remaining *int, depth int) bool {
 	if depth > 64 {
 		return false
 	}
@@ -340,14 +348,20 @@ func inspectTree(dir, ownSpace string, remaining *int, depth int) bool {
 			if protected(name) {
 				return false
 			}
-			if sp := identity.SpaceOf(name); sp != "" && sp != ownSpace {
+			if sp := identity.SpaceOf(name); sp != "" && sp != policy.space {
 				return false
 			}
 			if entry.Type()&os.ModeSymlink != 0 {
+				// A link is safe only if its resolved target is in this same
+				// fully inspected tree and passes all normal node path checks.
+				target, ok := policy.resolve(name, dir)
+				if !ok || !within(target, treeRoot) {
+					return false
+				}
 				continue
 			}
 			if entry.IsDir() {
-				if !inspectTree(name, ownSpace, remaining, depth+1) {
+				if !policy.inspectTree(name, treeRoot, remaining, depth+1) {
 					return false
 				}
 			} else if !entry.Type().IsRegular() {

@@ -15,3 +15,29 @@ func TestGateVerdict(t *testing.T) {
 		t.Fatal(v)
 	}
 }
+
+func TestGateUsageRequiresCurrentConfig(t *testing.T) {
+	for _, tc := range []struct {
+		valid, local              bool
+		origin, fallback, wrapper string
+		want                      bool
+	}{
+		{true, false, "launch", "work", "launch", true},
+		{true, false, "", "work", "work", true},
+		{true, false, "launch", "work", "work", false},
+		{true, true, "", "work", "", true},
+		{false, true, "launch", "work", "launch", false},
+		{false, false, "launch", "work", "launch", false},
+		{true, false, "", "", "", false},
+	} {
+		got := GateUsageAllowed(tc.valid, tc.local, tc.origin, tc.fallback, func(dir string) bool {
+			if !tc.valid || tc.local {
+				t.Error("unexpected filesystem lookup")
+			}
+			return dir == tc.wrapper
+		})
+		if got != tc.want {
+			t.Errorf("%+v got %t", tc, got)
+		}
+	}
+}

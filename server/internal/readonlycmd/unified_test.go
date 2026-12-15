@@ -20,7 +20,7 @@ func TestUnifiedDispatch(t *testing.T) {
 			"git -h",
 			"git status -h",
 			"git ls-remote origin",
-			"git config --list",
+			"git config --get core.bare",
 			"git config --get user.name",
 			"LC_ALL=C grep -n foo source.go | sed -n '1,10p'",
 			"rg foo | awk '{print $1}'",
@@ -147,6 +147,84 @@ func TestWorktreeRootBoundary(t *testing.T) {
 		want := arg == root+"/source.go"
 		if SafeForDispatch(raw, root) != want || Safe(raw, root) != want {
 			t.Errorf("boundary for %s", arg)
+		}
+	}
+}
+
+func TestInspectionBoundaries(t *testing.T) {
+	root := t.TempDir()
+	for want, lines := range map[bool][]string{
+		true: {
+			"example --help", "example --version", "gh pr view --help", "kubectl get -h", "docker help ps", "personad -V",
+			"git config --get user.email", "git config --get core.ignorecase", "git config --get init.defaultbranch",
+			"git status | sort -k 2", "ps aux | cut -d ' ' -f 1", "cat file | cut -d : -f 1", "cat file | cut -f 1",
+			"git log | uniq -w 10", "cat file | nl -b a", "cat file | expand -t 4", "cat file | unexpand -t 8",
+			"grep -rn word .", "rg -S word .", "docker stats --no-stream", "docker inspect --format '{{.Image}}' app",
+		},
+		false: {
+			"rmdir d1 -h", "script out1 -h", "mkfifo pipe1 -h", "sqlite3 help VACUUM", "pbcopy help", "pbpaste --version",
+			"example -h", "example help delete", "example target --help", "example -V", "rmdir --help", "script --version",
+			"grep -rS word .", "grep -rO word .", "grep -rp word .", "grep --dereference word .", "grep --dereference-recursive word .",
+			"git config --list", "git config --get http.extraheader", "git config --get remote.origin.url", "git config --get credential.helper",
+			"git config --get core.sshcommand", "git config --get core.fsmonitor", "git config --get core.askpass", "git config --get url.foo.insteadOf",
+			"docker inspect app", "docker inspect --format '{{.Config.Env}}' app", "docker stats", "kubectl get pods,ExternalSecrets",
+			"gh api ~/.ssh/id_rsa", "cat file | sort -k 2 .env", "cat file | sort -o out", "cat file | cut -f 1 other",
+			"cat file | uniq -w 10 other", "cat file | nl -b a other", "cat file | expand -t 4 other", "cat file | unexpand -t 8 other",
+		},
+	} {
+		for _, line := range lines {
+			raw, _ := json.Marshal(map[string]string{"command": line})
+			if v := EvaluateForDispatch(raw, root, nil); v.Allowed != want {
+				t.Errorf("%s: %+v, want %t", line, v, want)
+			}
+			if Safe(raw, root) != want {
+				t.Errorf("card %s: want %t", line, want)
+			}
+		}
+	}
+}
+
+func TestLinkedTreeAndGitDirectoryBoundaries(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "work")
+	tree := filepath.Join(base, "tree")
+	state := filepath.Join(base, "runtime", "state")
+	for _, dir := range []string{root, tree, state, filepath.Join(base, ".ssh")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{filepath.Join(tree, "source"), filepath.Join(base, ".ssh", "id_rsa")} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(line string, want bool) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]string{"command": line})
+		if v := EvaluateForDispatch(raw, root, nil, state); v.Allowed != want {
+			t.Errorf("%s: %+v, want %t", line, v, want)
+		}
+	}
+	check("git -C / status", false)
+	check("git -C ../runtime status", false)
+	check("git -C ../tree status", true)
+	check("git -C ../tree config --list", false)
+	for _, tc := range []struct {
+		target string
+		want   bool
+	}{
+		{"source", true}, {"../.ssh/id_rsa", false}, {"../runtime/state", false}, {"../work", false},
+	} {
+		link := filepath.Join(tree, "link")
+		if err := os.Symlink(tc.target, link); err != nil {
+			t.Fatal(err)
+		}
+		check("grep -rn word ../tree", tc.want)
+		check("rg word ../tree", tc.want)
+		check("grep -rS word ../tree", false)
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

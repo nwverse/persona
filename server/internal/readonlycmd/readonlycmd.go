@@ -73,17 +73,14 @@ func matchesLongFlagPrefix(flag, blocked string, minLen int) bool {
 }
 
 func (policy scope) safeReadonlySegment(words []string, cwd string) bool {
-	if shellread.MetadataQuery(words) {
-		return true
-	}
 	if words[0] == "find" {
-		return policy.safeFind(words[1:], cwd)
+		return policy.safeFind(words[1:], cwd) || len(words) == 2 && (words[1] == "--help" || words[1] == "--version")
 	}
 	switch words[0] {
 	case "docker":
-		return shellread.ContainerQuery(words)
+		return shellread.ContainerQuery(words) || shellread.TopicHelp(words)
 	case "kubectl":
-		return shellread.KubeQuery(words)
+		return shellread.KubeQuery(words) || shellread.TopicHelp(words)
 	case "lsof":
 		return shellread.LsofQuery(words)
 	case "tree":
@@ -131,9 +128,9 @@ func (policy scope) safeReadonlySegment(words []string, cwd string) bool {
 	case "git":
 		return policy.safeReadonlyGit(words[1:], cwd)
 	case "gh":
-		return shellread.GitHubQuery(words[1:])
+		return shellread.GitHubQuery(words[1:]) || shellread.TopicHelp(words)
 	case "personad":
-		return policy.safeReadonlyPersonaTool(words[1:], cwd)
+		return policy.safeReadonlyPersonaTool(words[1:], cwd) || shellread.TopicHelp(words)
 	case "rg":
 		return policy.safeReadonlySearch(words[1:], cwd, true)
 	case "grep", "egrep", "fgrep":
@@ -220,7 +217,7 @@ func (policy scope) safeReadonlySegment(words []string, cwd string) bool {
 		}
 		return true
 	default:
-		return false
+		return shellread.MetadataQuery(words)
 	}
 }
 
@@ -259,7 +256,7 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 				if !ok {
 					return false
 				}
-				if within(policy.home, resolved) {
+				if policy.protectedAncestor(resolved) {
 					return false
 				}
 				curCwd = resolved
@@ -311,7 +308,14 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 			}
 			a = a[2:]
 		}
-		return len(a) == 1 && a[0] == "--list" || len(a) == 2 && a[0] == "--get" && shellread.BareName(a[1])
+		if len(a) != 2 || a[0] != "--get" {
+			return false
+		}
+		switch strings.ToLower(a[1]) {
+		case "user.name", "user.email", "core.bare", "core.autocrlf", "core.ignorecase", "init.defaultbranch":
+			return true
+		}
+		return false
 
 	case "branch":
 		return policy.safeReadonlyGitBranch(args[i+1:], curCwd)
@@ -945,7 +949,7 @@ func (policy scope) safeReadonlySearch(args []string, cwd string, isRG bool) boo
 					return false
 				}
 				if !isRG && (matchesLongFlagPrefix(flag, "--file", len("--fi")) ||
-					matchesLongFlagPrefix(flag, "--dereference-recursive", len("--der"))) {
+					strings.HasPrefix(flag, "--dereference") || matchesLongFlagPrefix(flag, "--dereference-recursive", len("--der"))) {
 					return false
 				}
 				if !isRG && flag != "--regexp" && matchesLongFlagPrefix(flag, "--regexp", 3) {
@@ -990,7 +994,7 @@ func (policy scope) safeReadonlySearch(args []string, cwd string, isRG bool) boo
 				bundle := a[1:]
 				for j := 0; j < len(bundle); j++ {
 					ch := bundle[j]
-					if ch == 'f' || (isRG && (ch == 'z' || ch == 'L' || ch == 'u' || ch == '.')) || (!isRG && ch == 'R') {
+					if ch == 'f' || (isRG && (ch == 'z' || ch == 'L' || ch == 'u' || ch == '.')) || (!isRG && strings.ContainsRune("RSOp", rune(ch))) {
 						return false
 					}
 					if ch == 'e' {
@@ -1017,6 +1021,9 @@ func (policy scope) safeReadonlySearch(args []string, cwd string, isRG bool) boo
 			}
 		}
 		pos = append(pos, a)
+	}
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "--version") {
+		return true
 	}
 	if !filesMode && !typeListMode && !hasPatternFlag {
 		if len(pos) == 0 {
@@ -1173,7 +1180,7 @@ func (policy scope) safeReadonlyStrictFileTool(args []string, cwd, shortBool, sh
 		seenOperand = true
 		files = append(files, fileOperand{val: arg, afterEnd: afterEnd})
 	}
-	if maxFiles >= 0 && len(files) > maxFiles {
+	if policy.stdinOnly && len(files) > 0 || maxFiles >= 0 && len(files) > maxFiles {
 		return false
 	}
 	for _, f := range files {
@@ -1849,15 +1856,8 @@ func stdinStage(w []string) bool {
 		return w[0] == "tr" || len(a) == 0
 	case "paste":
 		return len(a) == 3 && a[0] == "-sd" && a[2] == "-"
-	case "expand", "unexpand":
-		return len(a) == 3 && a[0] == "-a" && a[1] == "-t"
-	case "sort", "uniq", "cut", "nl":
-		for _, flag := range a {
-			if !strings.HasPrefix(flag, "-") {
-				return false
-			}
-		}
-		return true
+	case "expand", "unexpand", "sort", "uniq", "cut", "nl":
+		return scope{stdinOnly: true}.safeReadonlySegment(w, "")
 	}
 	return shellread.StreamFilter(w)
 }
