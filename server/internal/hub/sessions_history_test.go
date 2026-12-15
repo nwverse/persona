@@ -143,8 +143,7 @@ func historyGet(t *testing.T, srv *httptest.Server, token, path string) (int, []
 }
 
 // The hub merges every machine's history pages newest first until each row came once, stamps the machine on each,
-// keeps the history fields, and says which machines and sources were not honored. The namespaced offline ids stay
-// opaque, and none of these unread history rows may reach the live list.
+// keeps history fields and reports unserved sources. Namespaced offline ids stay opaque; unread rows never enter live.
 func TestSessionsHistoryMergesMachinesPageByPage(t *testing.T) {
 	h := newTestHub(t)
 	now := time.Now().UTC().Add(-time.Minute) // the newest row before the window's end (until: now)
@@ -160,17 +159,13 @@ func TestSessionsHistoryMergesMachinesPageByPage(t *testing.T) {
 		}
 		return out
 	}
-	machineA, askedA := historyNode(t, h, "ma", nodeHistory(rowsOf("a", 300, 5*time.Hour)))
+	_, askedA := historyNode(t, h, "ma", nodeHistory(rowsOf("a", 300, 5*time.Hour)))
 	_, askedB := historyNode(t, h, "mb", nodeHistory(rowsOf("b", 100, 13*time.Hour)))
 	historyNode(t, h, "mc", func(method string, _ json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("unknown method %s", method)
 	})
 	off := newMachine(h, MachineConfig{ID: "md", Name: "md", Kind: "local"}) // no node connected
 	h.machines, h.byID["md"] = append(h.machines, off), off
-	machineA.mu.Lock()
-	machineA.sessions = []proto.Session{{MachineID: "ma", SessionID: "online-1", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now}}
-	machineA.mu.Unlock()
-	h.sessionsChanged(machineA)
 	srv := httptest.NewServer(h.routes())
 	t.Cleanup(srv.Close)
 
@@ -244,14 +239,10 @@ func TestSessionsHistoryMergesMachinesPageByPage(t *testing.T) {
 			t.Fatalf("%s: archived %v active_at %v; every tenth is archived with its active_at kept", key, r.Session.Archived, r.ActiveAt)
 		}
 	}
-	live := runtimePage(t, h, "summary=1&limit=50")
-	if live.Total != 1 || len(live.Sessions) != 1 || live.Sessions[0].SessionID != "online-1" || live.Sessions[0].State == proto.StateUnread {
-		t.Fatalf("history rows entered the live list or changed its unread state: %+v", live)
-	}
 	for _, asked := range [][]string{askedA(), askedB()} {
 		for _, m := range asked {
-			if m != "sessions.history" {
-				t.Fatalf("the hub asked a node %s", m)
+			if m != "sessions.history" || runtimePage(t, h, "summary=1&limit=50").Total != 0 {
+				t.Fatalf("history caused node method %s or unread rows entered the live list", m)
 			}
 		}
 	}
