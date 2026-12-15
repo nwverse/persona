@@ -69,16 +69,6 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
 			Value: "true or false (default false)",
 		},
-		"assistant.inbox_automation": {
-			Title: "Inbox command sources and run-script rules",
-			About: "Off by default. Registers scheduled read-only commands whose output records become Inbox items without the triage model, and scripts that run when a rule matches an item. Only absolute paths the owner registered are executed, with timeouts, output caps and an audit ring; every write requires phone confirmation.",
-			Value: `{"enabled":false,"sources":[],"scripts":[],"rules":[]}`,
-		},
-		"assistant.inbox_automation_audit": {
-			Title: "Inbox automation run audit",
-			About: "The newest command-source and script executions (bounded ring). Read-only.",
-			Value: `{"entries":[]}`,
-		},
 		AgentNotesDispatchKey:      LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchKey}, i18n.En),
 		AgentNotesDispatchBytesKey: LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchBytesKey}, i18n.En),
 		AgentBackgroundSearchKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentBackgroundSearchKey}, i18n.En),

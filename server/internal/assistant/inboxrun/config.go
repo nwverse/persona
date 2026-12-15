@@ -19,6 +19,7 @@ import (
 )
 
 // Setting keys are manager settings KV keys (the same store inbox_policies uses).
+// They mirror the catalog keys in the settings package's standalone file.
 const (
 	ConfigKey = "assistant.inbox_automation"
 	AuditKey  = "assistant.inbox_automation_audit"

@@ -487,7 +487,7 @@ func (s *Service) setInboxRunFYI(ctx context.Context, id, note string) error {
 
 // inboxRunSettings binds the registration and its audit ring into persona_settings.
 func (s *Service) inboxRunSettings() []ownSetting {
-	cfg := ownSetting{Setting: settings.ManagerEntry(inboxrun.ConfigKey, []string{"get", "set"}),
+	cfg := ownSetting{Setting: settings.InboxAutomationEntry(inboxrun.ConfigKey, []string{"get", "set"}),
 		get: func(ctx context.Context) (string, error) {
 			c, err := inboxrun.LoadConfig(ctx, s.store())
 			if err != nil {
@@ -514,7 +514,7 @@ func (s *Service) inboxRunSettings() []ownSetting {
 				return "Inbox command-source/run-script registration saved.", nil
 			}}, nil
 		}}
-	audit := ownSetting{Setting: settings.ManagerEntry(inboxrun.AuditKey, []string{"get"}),
+	audit := ownSetting{Setting: settings.InboxAutomationEntry(inboxrun.AuditKey, []string{"get"}),
 		get: func(ctx context.Context) (string, error) {
 			e, err := inboxrun.RecentAudit(ctx, s.store(), 50)
 			if err != nil {
