@@ -599,11 +599,10 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 					return (&s.guests.dm).WorkspaceRead(ctx, key, p.SessionID(), p.Name(), p.Args())
 				case larkxdm.IsReadOnlyTool(p.Name()):
 					// The curated standard read-only hub tools are assistant-owned tools, so dispatch as the
-					// assistant; guestRefuses above already enforced the persisted allowlist. assistantCaller also
-					// admits a guest session explicitly.
-					session := s.guestEffectiveSession(ctx, machine, p.SessionID())
-					res := s.mcpCallWithOrigin(ctx, machine, session, p.Name(), p.Args(), true, p.Origin())
-					res = s.a2aAttachInTurn(ctx, session, res)
+					// assistant on the caller's own session id: guestRefuses above and assistantCaller resolve the
+					// guest book by that id. Do not remap to the runtime session here, or the guest lookup fails.
+					res := s.mcpCallWithOrigin(ctx, machine, p.SessionID(), p.Name(), p.Args(), true, p.Origin())
+					res = s.a2aAttachInTurn(ctx, p.SessionID(), res)
 					return res
 				default:
 					// Any other name is not part of this guest kind's surface; guestRefuses normally rejects it first.
