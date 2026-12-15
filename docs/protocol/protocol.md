@@ -8134,7 +8134,7 @@ never maps a Feishu code or a reason to an affordance itself.
 | --- | --- | --- |
 | POST | `/api/v1/meetings/lark/join` | `LarkMeetingJoinRequest {meeting_no, password?, event_id?}` → 200 `LarkMeetingJoin {recording_id?, state, reason?, message?, give_up_at?, retryable?, action?}` |
 | GET | `/api/v1/meetings/lark/join/{id}` | 200 `LarkMeetingJoin`: where the join `id` (a `recording_id` a join answered) is now |
-| GET | `/api/v1/meetings/lark/upcoming` | 200 `LarkUpcomingMeetings {calendar, events, grant_pending?}` |
+| GET | `/api/v1/meetings/lark/upcoming` | 200 `LarkUpcomingMeetings {calendar, events, grant_pending?, grant_link?}` |
 | POST | `/api/v1/meetings/lark/calendar-grant` | 200 `LarkCalendarGrant {link}` |
 
 **Refusals.** Every refusal is `LarkMeetingJoinError {error, code}`: `error` is the reason in the owner's words, `code`
@@ -8176,8 +8176,9 @@ Every `message` and `error` is in the language of the request's `Accept-Language
   again). `action` is what else to offer:
   - `password`: ask for the password and send the join again with it;
   - `enable_permissions`: offer Enable meeting permissions, `POST /api/v1/bots/feishu/meetings/configure`. Its answer's
-    `ok`, `reason` and `apply_url` are as in [bots.md](../extensions/bots.md); `apply_url` is a page the owner opens
-    with a tap;
+    `ok`, `reason`, `apply_url` and `console_url` are as in [bots.md](../extensions/bots.md). When it is not `ok`, show
+    `reason` with a link to `apply_url` (one tap approves the scopes), or to `console_url`, the app's page in the
+    developer console, when there is no `apply_url`; the owner opens either with a tap;
   - `none`: nothing besides the message.
 
   Always offer recording with the device instead. `recording_id` is absent when the join failed at once.
@@ -8236,7 +8237,8 @@ happened:
 - 404: the bot never got in (the join failed or was cancelled), so drop the card.
 
 A client may keep a waiting join across a relaunch: its `recording_id`, the meeting's name and `give_up_at`, never
-the password. On launch it reads the status again.
+the password. On launch it reads the status again. To offer Try again when that status is a retryable `failed`, it keeps
+the `meeting_no` it sent too (and the `event_id`, when one was sent): the new join is that request again.
 
 **Cancelling.** `POST /api/v1/recordings/{recording_id}/stop` on a waiting join ends the wait and answers
 `{"state": "ended"}`: the recording module asks the capture kinds about an id that is no recording yet,
@@ -8249,9 +8251,11 @@ the password. On launch it reads the status again.
 **The calendar.** `upcoming` lists the owner's Feishu video meetings (`vchat.vc_type` `vc`) going on now or starting
 in the next 12 hours, those going on first, then by start, at most 5. `calendar` is:
 
-- `needs_grant`: the owner has not let the bot's app read their calendar. `events` is empty, and `grant_pending` is
-  true while an authorization they were asked for is still open (show that Persona waits for them to allow it; asking
-  again gives the same page).
+- `needs_grant`: the owner has not let the bot's app read their calendar. `events` is empty. While an authorization
+  they were asked for is still open, `grant_pending` is true and `grant_link` is its page: show that Persona waits for
+  them to allow it, with that page to open again. A reload or another device reads the page here and never sends
+  `calendar-grant` for it: near its end that would start a new authorization and stop following the page the owner
+  may be on.
 - `unavailable`: it cannot be asked for here.
 - `ready`: `events` lists the meetings.
 
@@ -8259,8 +8263,9 @@ in the next 12 hours, those going on first, then by start, at most 5. `calendar`
 the app, but never in a notification, a lock-screen or widget surface, a Live Activity or anything shared with others.
 
 `calendar-grant` starts, or joins, the owner's one-tap device authorization of `calendar:calendar:readonly` on the
-bot's app, and answers its page. The client opens the link from the owner's tap: a page opened after an await is
-blocked by Safari and iOS, so render it as a link or button.
+bot's app, and answers its page. Send it only when the owner taps Allow and `upcoming` says `needs_grant` without
+`grant_pending`. The client opens the link from the owner's tap: a page opened after an await is blocked by Safari and
+iOS, so render it as a link or button.
 
 The calendar is read with the owner's user access token for the bot's app (`POST
 /open-apis/calendar/v4/calendars/primary`, then `GET …/calendars/{id}/events/instance_view`, repeating events

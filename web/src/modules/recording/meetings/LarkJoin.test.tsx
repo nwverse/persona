@@ -213,7 +213,7 @@ describe("the picker", () => {
     await open();
     expect(q('[data-testid="lark-calendar"]')?.getAttribute("data-state")).toBe("needs_grant");
     expect(q('[data-testid="lark-grant"]')?.textContent).toContain(t("recording.meet_lark_grant_title"));
-    answer("GET /meetings/lark/upcoming", { calendar: "needs_grant", events: [], grant_pending: true });
+    answer("GET /meetings/lark/upcoming", { calendar: "needs_grant", events: [], grant_pending: true, grant_link: "https://accounts.example.com/authorize?code=ABCD" });
     await click('[data-testid="lark-grant-allow"]');
     await flush();
     // nothing opened behind the owner's back once the answer came: a link they tap
@@ -241,17 +241,34 @@ describe("the picker", () => {
     expect(reads()).toBe(settled);
   });
 
-  it("waits for the owner when the hub says a grant is open (a reload), with the same page again to tap", async () => {
-    answer("GET /meetings/lark/upcoming", { calendar: "needs_grant", events: [], grant_pending: true });
-    answer("POST /meetings/lark/calendar-grant", { link: "https://accounts.example.com/authorize?code=ABCD" });
+  it("waits for the owner when the hub says a grant is open (a reload, another tab): its page comes with the meetings, and no other is asked for", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    answer("GET /meetings/lark/upcoming", { calendar: "needs_grant", events: [], grant_pending: true, grant_link: "https://accounts.example.com/authorize?code=ABCD" });
     await open();
     await flush();
     expect(q('[data-testid="lark-calendar"]')?.getAttribute("data-state")).toBe("grant_pending");
     expect(q('[data-testid="lark-grant-allow"]')).toBeNull();
     expect(q('[data-testid="lark-grant"] [role="status"]')?.textContent).toContain(t("recording.meet_lark_grant_pending_title"));
-    expect(hub.calls.filter((c) => c.method === "POST" && c.path === "/meetings/lark/calendar-grant")).toHaveLength(1);
     expect(q<HTMLAnchorElement>('a[data-testid="lark-grant-open"]')?.getAttribute("href")).toBe("https://accounts.example.com/authorize?code=ABCD");
+    // read again while it shows, never asking for another authorization: near its end that would start a new one and
+    // stop the one the owner may be on
+    const reads = () => hub.calls.filter((c) => c.path === "/meetings/lark/upcoming").length;
+    const before = reads();
+    await act(async () => vi.advanceTimersByTime(15_000));
+    await flush();
+    expect(reads()).toBeGreaterThan(before);
+    expect(hub.calls.filter((c) => c.method === "POST" && c.path === "/meetings/lark/calendar-grant")).toHaveLength(0);
     expect(opened).toEqual([]);
+  });
+
+  it("reads a grant said to be open without a page it can open as none open: Allow asks for one", async () => {
+    answer("GET /meetings/lark/upcoming", { calendar: "needs_grant", events: [], grant_pending: true, grant_link: "javascript:alert(1)" });
+    await open();
+    await flush();
+    expect(q('[data-testid="lark-calendar"]')?.getAttribute("data-state")).toBe("needs_grant");
+    expect(q('[data-testid="lark-grant-allow"]')).not.toBeNull();
+    expect(q('a[data-testid="lark-grant-open"]')).toBeNull();
+    expect(hub.calls.filter((c) => c.method === "POST" && c.path === "/meetings/lark/calendar-grant")).toHaveLength(0);
   });
 
   it("asks for the number when the calendar can't be read, and when the hub doesn't offer the grant", async () => {

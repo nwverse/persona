@@ -191,9 +191,9 @@ func (g *scopeGrants) OwnerToken(_ context.Context, owner, scope, refused string
 func (g *scopeGrants) AskOwner(context.Context, string, string, func()) (string, error) {
 	return "", nil
 }
-func (g *scopeGrants) AwaitOwner(context.Context, string, func()) bool   { return false }
-func (g *scopeGrants) CanAskOwner(context.Context) bool                  { return true }
-func (g *scopeGrants) OwnerAskOpen(context.Context, string, string) bool { return false }
+func (g *scopeGrants) AwaitOwner(context.Context, string, func()) bool             { return false }
+func (g *scopeGrants) CanAskOwner(context.Context) bool                            { return true }
+func (g *scopeGrants) OwnerAskLink(context.Context, string, string) (string, bool) { return "", false }
 
 // The calendar is read only with a grant that opens both the primary calendar (calendar:calendar:read or :readonly)
 // and its events (calendar:calendar, calendar:calendar.event:read or :readonly).
@@ -235,7 +235,7 @@ var _ interface {
 	OpenSecret(sealed string) (string, error)
 	OwnerCalendarToken(ctx context.Context, refused string) (string, bool, error)
 	CanAskOwnerCalendar(ctx context.Context) bool
-	OwnerCalendarGrantOpen(ctx context.Context) bool
+	OwnerCalendarGrantLink(ctx context.Context) (string, bool)
 	AskOwnerCalendarGrant(ctx context.Context, done func()) (string, error)
 } = larkMeetingHost{}
 

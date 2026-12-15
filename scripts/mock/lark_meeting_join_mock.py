@@ -6,7 +6,7 @@ mode to start with (MOCK_LARK_MEETING_JOIN=waiting). Off, the hub answers as one
 
   GET  /api/v1/meetings/lark/upcoming         the owner's Feishu meetings going on or in the next 12 hours (made up,
                                               around now), or the calendar's state: needs_grant, grant_pending (needs_grant
-                                              with an authorization open), grant_unavailable (needs_grant, and the grant is
+                                              with an authorization open, and its grant_link), grant_unavailable (needs_grant, and the grant is
                                               not offered), unavailable, failed (502 lark_calendar_failed), off (409
                                               lark_meeting_join_off), forbidden (403)
   POST /api/v1/meetings/lark/calendar-grant   a made-up authorization link (the same one while one is open); the
@@ -149,7 +149,9 @@ def upcoming(h, req):
     if cal == "failed":
         return refuse(h, "lark_calendar_failed")
     if cal in ("needs_grant", "grant_pending", "grant_unavailable"):
-        return h.send_json({"calendar": "needs_grant", "events": [], **({"grant_pending": True} if pending else {})}) or True
+        # an open authorization comes with its page, as the hub gives it: a reload shows it without asking again
+        return h.send_json({"calendar": "needs_grant", "events": [],
+                            **({"grant_pending": True, "grant_link": GRANT_LINK} if pending else {})}) or True
     if cal == "unavailable":
         return h.send_json({"calendar": "unavailable", "events": []}) or True
     return h.send_json({"calendar": "ready", "events": [] if cal == "empty" else events()}) or True

@@ -152,18 +152,22 @@ export interface LarkUpcomingMeeting {
  * GET /api/v1/meetings/lark/upcoming: the owner's Feishu video meetings going on now or starting in the next 12
  * hours, those going on first, then by start, at most 5. events is empty unless calendar is ready. grant_pending:
  * calendar is needs_grant and an authorization the owner was asked for (POST /api/v1/meetings/lark/calendar-grant) is
- * still open: show that Persona waits for them to allow it; asking again gives the same page. Absent is false.
+ * still open: show that Persona waits for them to allow it, with grant_link, that authorization's Feishu page, for
+ * the owner to open again. Absent is false. grant_link is present exactly when grant_pending is true; a client never
+ * POSTs calendar-grant again for it (a page reload or a second device reads the link here).
  */
 export interface LarkUpcomingMeetings {
   calendar: LarkCalendarAccess;
   events: LarkUpcomingMeeting[];
   grant_pending?: boolean;
+  grant_link?: string;
 }
 
 /**
  * POST /api/v1/meetings/lark/calendar-grant: the Feishu page that lets the bot's app read the owner's calendar in one
- * tap. The client opens it and reads GET /api/v1/meetings/lark/upcoming again until calendar is no longer
- * needs_grant.
+ * tap. A client sends it only when the owner taps Allow while GET /api/v1/meetings/lark/upcoming says needs_grant
+ * without grant_pending (while one is open its page is grant_link there), opens the page, and reads upcoming again
+ * until calendar is no longer needs_grant.
  */
 export interface LarkCalendarGrant {
   link: string;

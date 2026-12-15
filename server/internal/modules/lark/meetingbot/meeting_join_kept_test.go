@@ -3,6 +3,7 @@ package meetingbot
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -427,5 +428,121 @@ func TestJoinedPasswordMeetingRejoinsAfterARestart(t *testing.T) {
 	}
 	if k := host.kept(t); len(k) != 0 {
 		t.Fatalf("kept after the meeting ended: %+v", k)
+	}
+}
+
+// joinedCounts is how many waits and joined password meetings svc keeps in memory.
+func joinedCounts(svc *Service) (waits, joined int) {
+	svc.joins.mu.Lock()
+	defer svc.joins.mu.Unlock()
+	return len(svc.joins.waiting), len(svc.joins.joined)
+}
+
+// F3: the owner changes (and is forgotten) while Feishu is asked to join the meeting they picked. Nothing is kept for
+// them, the bot leaves a meeting it got into for them, and the device that asked hears it failed and may try again.
+func TestOwnerChangedDuringAPickKeepsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+	}{{"joined", 0}, {"not started", 121014}} {
+		t.Run(tc.name, func(t *testing.T) {
+			feishu := newJoinFeishu(t)
+			started, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			feishu.fakeFeishuServer.extra = func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/open-apis/vc/v1/bots/join" {
+					return feishu.handle(w, r)
+				}
+				once.Do(func() { close(started) })
+				<-release
+				if tc.code != 0 {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": tc.code, "msg": "meeting not started"})
+					return true
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"meeting_id": feishu.joinMeetingID}})
+				return true
+			}
+			host := newJoinHost(t, feishu.fakeFeishuServer, newFakeCapturePort(true), t.Context())
+			svc := joinService(t, host)
+			svc.SetJoinRetry(time.Hour)
+			answers := make(chan larkmeetingwire.LarkMeetingJoin, 1)
+			go func() {
+				out, _ := svc.JoinByNumber(t.Context(), larkmeetingwire.LarkMeetingJoinRequest{MeetingNo: "123456789", Password: "2468"})
+				answers <- out
+			}()
+			<-started
+			host.setOwner("ou_new")
+			svc.ForgetOwner(t.Context())
+			close(release)
+			out := <-answers
+			if out.State != larkmeetingwire.LarkMeetingJoinStateFailed || out.Reason != larkmeetingwire.LarkMeetingJoinReasonJoinFailed || !out.Retryable {
+				t.Fatalf("answer = %+v, want failed (join_failed), retryable", out)
+			}
+			if kept := host.kept(t); len(kept) != 0 {
+				t.Fatalf("kept for the previous owner: %+v", kept)
+			}
+			if waits, joined := joinedCounts(svc); waits+joined != 0 {
+				t.Fatalf("in memory for the previous owner: %d waits, %d joined", waits, joined)
+			}
+			if tc.code == 0 {
+				waitUntil(t, "the bot to leave the meeting it got into for the previous owner", func() bool { return feishu.leaveCount() >= 1 })
+			}
+		})
+	}
+}
+
+// F3: a wait's try gets in just as the owner stops the wait, or as its owner is forgotten: the bot leaves at once and
+// no password is kept for the meeting.
+func TestWaitEndedJustAsItGotInLeaves(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(t *testing.T, svc *Service, host *joinHost, capPort *fakeCapturePort, id string)
+	}{
+		{"stopped by the owner", func(t *testing.T, _ *Service, _ *joinHost, capPort *fakeCapturePort, id string) {
+			capPort.mu.Lock()
+			stopper := capPort.waitStopper
+			capPort.mu.Unlock()
+			if !stopper(t.Context(), id) {
+				t.Error("the wait was not stopped")
+			}
+		}},
+		{"its owner forgotten", func(t *testing.T, svc *Service, host *joinHost, _ *fakeCapturePort, _ string) {
+			host.setOwner("ou_new")
+			svc.ForgetOwner(t.Context())
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			feishu := newJoinFeishu(t)
+			feishu.joinErrFn = func(call int) int {
+				if call == 1 {
+					return 121014
+				}
+				return 0
+			}
+			capPort := newFakeCapturePort(true)
+			host := newJoinHost(t, feishu.fakeFeishuServer, capPort, t.Context())
+			svc := joinService(t, host)
+			svc.SetJoinRetry(20 * time.Millisecond)
+			out, _ := svc.JoinByNumber(t.Context(), larkmeetingwire.LarkMeetingJoinRequest{MeetingNo: "123456789", Password: "2468"})
+			if out.State != larkmeetingwire.LarkMeetingJoinStateWaiting {
+				t.Fatalf("answer = %+v, want waiting", out)
+			}
+			var once sync.Once
+			svc.joins.mu.Lock()
+			svc.joins.gotIn = func() {
+				once.Do(func() { tc.end(t, svc, host, capPort, string(out.RecordingID)) })
+			}
+			svc.joins.mu.Unlock()
+			waitUntil(t, "the bot to leave the meeting it got into as the wait ended", func() bool { return feishu.leaveCount() >= 1 })
+			if waits, joined := joinedCounts(svc); waits+joined != 0 {
+				t.Fatalf("in memory after the wait ended: %d waits, %d joined", waits, joined)
+			}
+			for _, k := range host.kept(t) {
+				if k.Joined || k.PasswordEnc != "" {
+					t.Fatalf("kept after the wait ended: %+v", k)
+				}
+			}
+		})
 	}
 }

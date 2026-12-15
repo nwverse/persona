@@ -182,7 +182,7 @@ type ownerGrants interface {
 	AskOwner(ctx context.Context, ownerOpenID, scope string, done func()) (link string, err error)
 	AwaitOwner(ctx context.Context, ownerOpenID string, done func()) bool
 	CanAskOwner(ctx context.Context) bool
-	OwnerAskOpen(ctx context.Context, ownerOpenID, scope string) bool
+	OwnerAskLink(ctx context.Context, ownerOpenID, scope string) (link string, ok bool)
 }
 
 // meetingOwnerScope is the user scope the realtime meeting endpoint needs when it is asked as the owner.
@@ -333,10 +333,14 @@ func (a larkMeetingHost) OwnerCalendarToken(ctx context.Context, refused string)
 	return ownerCalendarToken(ctx, g, owner, refused)
 }
 
-// OwnerCalendarGrantOpen reports whether an authorization of the owner that asks for the calendar is still open.
-func (a larkMeetingHost) OwnerCalendarGrantOpen(ctx context.Context) bool {
+// OwnerCalendarGrantLink is the page of an authorization of the owner that asks for the calendar and is still open;
+// ok false when there is none. It only reads.
+func (a larkMeetingHost) OwnerCalendarGrantLink(ctx context.Context) (string, bool) {
 	g, owner := a.grants()
-	return g != nil && owner != "" && g.OwnerAskOpen(ctx, owner, larkCalendarAskScope)
+	if g == nil || owner == "" {
+		return "", false
+	}
+	return g.OwnerAskLink(ctx, owner, larkCalendarAskScope)
 }
 
 // CanAskOwnerCalendar reports whether the owner's one-tap authorization can be asked for here.

@@ -277,11 +277,13 @@ export function leaveLark() {
 
 /** The owner's Feishu meetings as the page shows them: a calendar access this app does not know reads as
  *  unavailable (type the number), and an event without what a row needs is left out. `grantPending`: the owner was
- *  asked to let the calendar be read and has not yet (only while it is needs_grant). */
+ *  asked to let the calendar be read and has not yet (only while it is needs_grant), and `grantLink` is that
+ *  authorization's page, which the hub gives with it (a reload reads it; it never asks for another). */
 export interface Upcoming {
   calendar: LarkCalendarAccess;
   events: LarkUpcomingMeeting[];
   grantPending: boolean;
+  grantLink: string | null;
 }
 
 const usable = (e: unknown): e is LarkUpcomingMeeting => {
@@ -305,7 +307,9 @@ export async function readUpcoming(): Promise<Upcoming | null> {
       const now = events.find((e) => e.event_id === picked.event_id) ?? null;
       if (now?.meeting_no !== picked.meeting_no || now?.title !== picked.title) setPick({ event: now });
     }
-    return { calendar, events, grantPending: calendar === "needs_grant" && r.grant_pending === true };
+    const grantLink = (calendar === "needs_grant" && r.grant_pending === true ? safeWebURL(r.grant_link, true) : undefined) ?? null;
+    // a pending grant without a page this app can open reads as none open: Allow asks for one
+    return { calendar, events, grantPending: grantLink !== null, grantLink };
   } catch (e) {
     if (hides(refusal(e))) {
       set({ off: true });
@@ -315,9 +319,10 @@ export async function readUpcoming(): Promise<Upcoming | null> {
   }
 }
 
-/** POST …/calendar-grant: the Feishu page that lets the bot's app read the owner's calendar (while one is open, the
- *  same page again). The page shows it as a link the owner taps: a tab opened after the answer comes is one Safari
- *  blocks. "unavailable": the hub doesn't offer it (lark_calendar_grant_unavailable), so the number is typed; null: the
+/** POST …/calendar-grant, when the owner taps Allow with no authorization open: the Feishu page that lets the bot's
+ *  app read the owner's calendar. While one is open the meetings' read gives its page (grantLink), and this is not
+ *  sent: near its end it would start another and stop the one the owner may be on. The page shows it as a link the
+ *  owner taps: a tab opened after the answer comes is one Safari blocks. "unavailable": the hub doesn't offer it (lark_calendar_grant_unavailable), so the number is typed; null: the
  *  hub can't join meetings after all. Throws otherwise. */
 export async function askCalendarGrant(): Promise<string | "unavailable" | null> {
   try {

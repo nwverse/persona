@@ -4362,7 +4362,8 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   else organizes it and a lock when it is private). While the bot's app may not read the calendar, **Allow** asks the hub
   for Feishu's authorization page (`POST …/calendar-grant`) and shows it as a link to tap, **Open Feishu**: a tab opened
   once an answer came is one Safari and iOS block. While the hub says one is open (`grant_pending`, also after a reload)
-  the row says it waits for the owner to allow it in Feishu, with the same page again (asked for at once), and the
+  the row says it waits for the owner to allow it in Feishu, with its page again (`grant_link`, read with the meetings:
+  the page never asks for another, which near its end would replace the one the owner is on), and the
   meetings are read every 5 seconds while the page shows, for up to 10 minutes from then or from the last tap on the
   link, and when the page is shown again. A hub that can't ask (`unavailable`, or `lark_calendar_grant_unavailable`)
   says to type the number. It also says loading, none in the next 12 hours, and couldn't load (`lark_calendar_failed`)

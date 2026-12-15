@@ -381,6 +381,9 @@ type Service struct {
 
 	lastPrune time.Time
 
+	// ownerBegin is held while AskOwner joins or starts the owner's authorization, so two asked at once (the meeting's
+	// and the calendar's) never both start one without the other's scopes: the second joins the first, or covers it.
+	ownerBegin sync.Mutex
 	// ownerAsk is the meetings' authorization of the owner this hub polls (meeting_grant.go), nil when none.
 	ownerMu  sync.Mutex
 	ownerAsk *ownerAsk

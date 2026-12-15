@@ -83,39 +83,30 @@ function useUpcoming() {
   return { loaded, read, reading };
 }
 
-/** The one-tap calendar grant (POST …/calendar-grant): Allow asks the hub for Feishu's page, which shows as a link the
- *  owner taps. While the hub says one is open (grant_pending: after Allow, or found so after a reload) the row waits for
- *  them, with the page again (the same one), and the meetings are read every 5 seconds while the page shows, for up to
- *  10 minutes from then or from their last tap on the link. */
+/** The one-tap calendar grant: Allow (POST …/calendar-grant) gets Feishu's page, which shows as a link the owner taps.
+ *  While the hub says one is open (grant_pending: after Allow, or found so after a reload or in another tab) its read
+ *  of the meetings gives that page too, so the row waits for them with it and never asks for another (near its end
+ *  that would start a new one and stop the one they may be on). The meetings are read every 5 seconds while it
+ *  shows, for up to 10 minutes from then or from their last tap on the link. */
 function useGrant(loaded: Loaded, read: (quiet: boolean) => Promise<void>, reading: (patch: Partial<Upcoming>) => void) {
-  const [link, setLink] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
-  const [lost, setLost] = useState(false);
   const [opened, setOpened] = useState(0);
-  const pending = loaded.state === "ready" && loaded.up.calendar === "needs_grant" && loaded.up.grantPending;
-  const ask = useCallback(async (quiet: boolean) => {
+  const up = loaded.state === "ready" ? loaded.up : null;
+  const link = up?.calendar === "needs_grant" && up.grantPending ? up.grantLink : null;
+  const pending = link !== null;
+  const allow = useCallback(async () => {
     setAsking(true);
-    setLost(false);
     try {
       const got = await askCalendarGrant();
-      if (got === "unavailable") reading({ calendar: "unavailable", grantPending: false });
-      else if (got) {
-        setLink(got);
-        // the hub has one open now; its next read says so too
-        reading({ grantPending: true });
-      }
+      if (got === "unavailable") reading({ calendar: "unavailable", grantPending: false, grantLink: null });
+      // the hub has it open now; its next read says so too, with the same page
+      else if (got) reading({ grantPending: true, grantLink: got });
     } catch {
-      setLost(true);
-      if (!quiet) toast(t("recording.meet_lark_grant_failed"), "error");
+      toast(t("recording.meet_lark_grant_failed"), "error");
     } finally {
       setAsking(false);
     }
   }, [reading]);
-  // open before this page came (a reload, another tab): the same page again, ready to tap
-  const fetchAgain = pending && !link && !asking && !lost;
-  useEffect(() => {
-    if (fetchAgain) void ask(true);
-  }, [fetchAgain, ask]);
   useEffect(() => {
     if (!pending) return;
     const until = Date.now() + GRANT_WAIT_MS;
@@ -129,9 +120,8 @@ function useGrant(loaded: Loaded, read: (quiet: boolean) => Promise<void>, readi
     return () => clearTimeout(timer);
   }, [pending, opened, read]);
   return {
-    pending, link: pending ? link : null, asking, lost, opened: opened > 0,
-    allow: () => void ask(false),
-    again: () => void ask(true),
+    pending, link, asking, opened: opened > 0,
+    allow: () => void allow(),
     tapped: () => setOpened((n) => n + 1),
   };
 }
@@ -185,17 +175,13 @@ function CalendarSection({ picked }: { picked: string | null }) {
               {grant.pending ? t("recording.meet_lark_grant_pending_detail") : t("recording.meet_lark_grant_detail")}
             </span>
           </span>
-          {!grant.pending ? (
-            <Button tone="primary" size="sm" busy={grant.asking} testId="lark-grant-allow" onClick={grant.allow}>{t("recording.meet_lark_grant_allow")}</Button>
-          ) : grant.link ? (
+          {grant.link ? (
             // a link the owner taps: a tab opened once the hub answered is one Safari blocks
             <Button tone={grant.opened ? "secondary" : "primary"} size="sm" href={grant.link} testId="lark-grant-open" onClick={grant.tapped}>
               {grant.opened ? t("recording.meet_lark_grant_open_again") : t("recording.meet_lark_grant_open")}
             </Button>
-          ) : grant.lost ? (
-            <Button tone="secondary" size="sm" icon="retry" testId="lark-grant-again" onClick={grant.again}>{t("recording.meet_lark_retry")}</Button>
           ) : (
-            <Button tone="primary" size="sm" busy testId="lark-grant-open">{t("recording.meet_lark_grant_open")}</Button>
+            <Button tone="primary" size="sm" busy={grant.asking} testId="lark-grant-allow" onClick={grant.allow}>{t("recording.meet_lark_grant_allow")}</Button>
           )}
         </div>
       ) : loaded.up.events.length === 0 ? (

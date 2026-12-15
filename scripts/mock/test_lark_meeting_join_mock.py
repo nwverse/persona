@@ -47,12 +47,15 @@ class LarkMeetingJoinMockTests(Hub, unittest.TestCase):
         self.mode("calendar=needs_grant&grant_after=60")
         link = self.call("POST", "/api/v1/meetings/lark/calendar-grant", {})[1]["link"]
         self.assertEqual(self.call("GET", "/api/v1/meetings/lark/upcoming")[1],
-                         {"calendar": "needs_grant", "events": [], "grant_pending": True})
+                         {"calendar": "needs_grant", "events": [], "grant_pending": True, "grant_link": link})
         self.assertEqual(self.call("POST", "/api/v1/meetings/lark/calendar-grant", {})[1]["link"], link)
         self.mode("calendar=grant_pending&grant_after=60")
-        self.assertTrue(self.call("GET", "/api/v1/meetings/lark/upcoming")[1]["grant_pending"])
+        pending = self.call("GET", "/api/v1/meetings/lark/upcoming")[1]
+        self.assertTrue(pending["grant_pending"])
+        self.assertEqual(pending["grant_link"], link)
         self.mode("calendar=grant_unavailable")
         self.assertNotIn("grant_pending", self.call("GET", "/api/v1/meetings/lark/upcoming")[1])
+        self.assertNotIn("grant_link", self.call("GET", "/api/v1/meetings/lark/upcoming")[1])
         status, out = self.call("POST", "/api/v1/meetings/lark/calendar-grant", {})
         self.assertEqual((status, out["code"]), (503, "lark_calendar_grant_unavailable"))
         self.assertTrue(out["error"])

@@ -107,16 +107,29 @@ type twoCodeAuth struct {
 	scopes map[string][]string
 	done   map[string]bool
 	polls  map[string]int
+	// holdFirst, when set, holds the first DeviceBegin's answer until it is closed.
+	holdFirst chan struct{}
 }
 
 func (a *twoCodeAuth) DeviceBegin(_ context.Context, _ larksyncwire.App, scopes []string) (larksyncwire.DeviceChallenge, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.begun++
-	code := fmt.Sprintf("device_%d", a.begun)
+	n := a.begun
+	code := fmt.Sprintf("device_%d", n)
 	a.scopes[code] = slices.Clone(scopes)
+	hold := a.holdFirst
+	a.mu.Unlock()
+	if n == 1 && hold != nil {
+		<-hold // the first authorization's answer is late
+	}
 	return larksyncwire.DeviceChallenge{DeviceCode: code, URL: "https://accounts.example.com/device?code=" + code,
 		UserCode: code, ExpiresIn: 300, Interval: 5}, nil
+}
+
+func (a *twoCodeAuth) begunCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.begun
 }
 
 func (a *twoCodeAuth) DevicePoll(_ context.Context, _ larksyncwire.App, code string) (larksyncwire.DevicePoll, error) {
@@ -238,29 +251,115 @@ func TestOlderOwnerAskCompletedFirstChangesNothing(t *testing.T) {
 	}
 }
 
-// OwnerAskOpen says an authorization that asks for the scope is open, here or kept for a restart, until it runs out.
-func TestOwnerAskOpen(t *testing.T) {
+// OwnerAskLink gives the page of an authorization that asks for the scope and is open, here or kept for a restart,
+// until it runs out.
+func TestOwnerAskLink(t *testing.T) {
 	w, _ := newTwoCodeWorld(t)
 	w.svc.ownerPoll = time.Hour
-	if w.svc.OwnerAskOpen(t.Context(), "ou_owner", calendarScope) {
+	if _, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", calendarScope); ok {
 		t.Fatal("open before any ask")
 	}
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, nil); err != nil {
+	asked, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !w.svc.OwnerAskOpen(t.Context(), "ou_owner", calendarScope) || w.svc.OwnerAskOpen(t.Context(), "ou_other", calendarScope) {
-		t.Fatal("the owner's open ask is not reported, or reported for someone else")
+	if link, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", calendarScope); !ok || link != asked {
+		t.Fatalf("the owner's open ask = %q %v, want its page %q", link, ok, asked)
 	}
-	if w.svc.OwnerAskOpen(t.Context(), "ou_owner", "im:message:readonly") {
+	if _, ok := w.svc.OwnerAskLink(t.Context(), "ou_other", calendarScope); ok {
+		t.Fatal("reported for someone else")
+	}
+	if _, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", "im:message:readonly"); ok {
 		t.Fatal("open for a scope it does not ask for")
 	}
 	again := NewService(w.host)
 	again.userAuth, again.now = w.svc.userAuth, w.now
-	if !again.OwnerAskOpen(t.Context(), "ou_owner", calendarScope) {
-		t.Fatal("a restarted hub does not see the kept ask")
+	if link, ok := again.OwnerAskLink(t.Context(), "ou_owner", calendarScope); !ok || link != asked {
+		t.Fatalf("a restarted hub reads the kept ask's page as %q %v, want %q", link, ok, asked)
 	}
 	w.advance(6 * time.Minute)
-	if again.OwnerAskOpen(t.Context(), "ou_owner", calendarScope) {
+	if _, ok := again.OwnerAskLink(t.Context(), "ou_owner", calendarScope); ok {
 		t.Fatal("still open after it ran out")
+	}
+}
+
+// F1: the picker reloaded in an authorization's last 2 minutes (when AskOwner would replace it) reads its page and
+// starts nothing: no second device code, and the page the owner is on is still polled and completes it.
+func TestOwnerAskLinkInItsLastMinutesStartsNothing(t *testing.T) {
+	w, a := newTwoCodeWorld(t)
+	told := make(chan struct{}, 1)
+	asked, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, func() { told <- struct{}{} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.advance(4 * time.Minute) // 1 of its 5 minutes left: under ownerShareMin
+	for range 3 {
+		if link, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", calendarScope); !ok || link != asked {
+			t.Fatalf("reload = %q %v, want the open page %q", link, ok, asked)
+		}
+	}
+	if n := a.begunCount(); n != 1 {
+		t.Fatalf("device authorizations begun = %d, want the one the owner is on", n)
+	}
+	before := a.pollsOf("device_1")
+	waitFor(t, "the open page to be polled on", func() bool { return a.pollsOf("device_1") > before })
+	a.complete("device_1")
+	select {
+	case <-told:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the page the owner completed was not polled to the end")
+	}
+	if !grantHolds(t, w, calendarScope) {
+		t.Fatal("the grant does not hold the calendar")
+	}
+}
+
+// F4: two authorizations asked at once for different scopes (the meeting's and the calendar's) start one after the
+// other: the second asks for the first's scopes too and replaces it, so one page grants both and both callers hear it.
+func TestOwnerAsksStartedAtOnceCoverEachOther(t *testing.T) {
+	w, a := newTwoCodeWorld(t)
+	a.holdFirst = make(chan struct{})
+	meetingTold, calendarTold := make(chan struct{}, 1), make(chan struct{}, 1)
+	errs := make(chan error, 2)
+	go func() {
+		_, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, func() { meetingTold <- struct{}{} })
+		errs <- err
+	}()
+	waitFor(t, "the meeting's ask to begin", func() bool { return a.begunCount() == 1 })
+	go func() {
+		_, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, func() { calendarTold <- struct{}{} })
+		errs <- err
+	}()
+	// The calendar's ask may not begin while the meeting's has not answered yet.
+	deadline := time.After(100 * time.Millisecond)
+	for waiting := true; waiting; {
+		select {
+		case <-deadline:
+			waiting = false
+		case <-time.After(2 * time.Millisecond):
+			if a.begunCount() > 1 {
+				t.Fatal("a second authorization began beside the one under way")
+			}
+		}
+	}
+	close(a.holdFirst)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := a.asked("device_2"); !slices.Contains(got, MeetingScope) || !slices.Contains(got, calendarScope) {
+		t.Fatalf("the second authorization asked for %v, want both scopes", got)
+	}
+	a.complete("device_2")
+	for _, ch := range []chan struct{}{meetingTold, calendarTold} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a caller was not told when the page granting both was completed")
+		}
+	}
+	if !grantHolds(t, w, MeetingScope, calendarScope) {
+		t.Fatal("the grant does not hold both scopes")
 	}
 }

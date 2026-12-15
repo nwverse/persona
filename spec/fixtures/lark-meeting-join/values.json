@@ -176,7 +176,8 @@
         "value": {
           "calendar": "needs_grant",
           "events": [],
-          "grant_pending": true
+          "grant_pending": true,
+          "grant_link": "https://accounts.example.com/oauth/v1/device/verify?user_code=ABCD-EFGH"
         }
       }
     },

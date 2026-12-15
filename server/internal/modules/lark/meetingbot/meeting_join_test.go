@@ -37,7 +37,7 @@ type joinHost struct {
 	calendarTok string // "" when the owner has not granted the calendar
 	refused     []string
 	canAsk      bool
-	grantOpen   bool
+	grantLink   string // the open calendar authorization's page; empty when none is open
 	askLink     string
 	owner       string        // when set, the paired owner (else fakeHost's), changed under the lock
 	off         bool          // Join online meetings turned off, under the lock
@@ -140,10 +140,10 @@ func (h *joinHost) OwnerCalendarToken(_ context.Context, refused string) (string
 
 func (h *joinHost) CanAskOwnerCalendar(context.Context) bool { return h.canAsk }
 
-func (h *joinHost) OwnerCalendarGrantOpen(context.Context) bool {
+func (h *joinHost) OwnerCalendarGrantLink(context.Context) (string, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.grantOpen
+	return h.grantLink, h.grantLink != ""
 }
 
 func (h *joinHost) AskOwnerCalendarGrant(_ context.Context, _ func()) (string, error) {
@@ -738,9 +738,26 @@ func TestUpcomingListsTheOwnersFeishuMeetings(t *testing.T) {
 		t.Fatalf("no grant, not offered: %+v, %v", got, err)
 	}
 	host.canAsk = true
-	if got, _ = svc.Upcoming(t.Context()); got.Calendar != larkmeetingwire.LarkCalendarAccessNeedsGrant || got.Events == nil {
+	if got, _ = svc.Upcoming(t.Context()); got.Calendar != larkmeetingwire.LarkCalendarAccessNeedsGrant || got.Events == nil ||
+		got.GrantPending || got.GrantLink != "" {
 		t.Fatalf("no grant: %+v, want needs_grant with an empty list", got)
 	}
+	// F1: one the owner was asked for and has not finished comes with its page, read only: reading the meetings
+	// again (a reload, another tab) never asks for another authorization.
+	host.mu.Lock()
+	host.grantLink = "https://accounts.example.com/device?code=ABCD"
+	host.mu.Unlock()
+	for range 3 {
+		if got, _ = svc.Upcoming(t.Context()); !got.GrantPending || got.GrantLink != "https://accounts.example.com/device?code=ABCD" {
+			t.Fatalf("open grant: %+v, want grant_pending with its page", got)
+		}
+	}
+	if host.asks != 0 {
+		t.Fatalf("reading the meetings asked for %d authorizations", host.asks)
+	}
+	host.mu.Lock()
+	host.grantLink = ""
+	host.mu.Unlock()
 	host.mu.Lock()
 	host.calendarTok = "u-owner"
 	host.mu.Unlock()

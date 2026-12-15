@@ -108,8 +108,9 @@ type calendarGrantHost interface {
 	OwnerCalendarToken(ctx context.Context, refused string) (token string, ok bool, err error)
 	// CanAskOwnerCalendar reports whether the one-tap authorization can be asked for on this server.
 	CanAskOwnerCalendar(ctx context.Context) bool
-	// OwnerCalendarGrantOpen reports whether an authorization that asks for the calendar is still open for the owner.
-	OwnerCalendarGrantOpen(ctx context.Context) bool
+	// OwnerCalendarGrantLink is the page of an authorization that asks for the calendar and is still open for the
+	// owner; ok false when there is none. It only reads.
+	OwnerCalendarGrantLink(ctx context.Context) (link string, ok bool)
 	// AskOwnerCalendarGrant starts the owner's one-tap authorization for the calendar, or joins the one under way
 	// that asks for it, and gives its page; done runs once it is in, while ctx lives.
 	AskOwnerCalendarGrant(ctx context.Context, done func()) (link string, err error)
@@ -154,6 +155,11 @@ type joinBook struct {
 	joined   map[larkmeetingwire.LarkJoinRecordingID]*keptJoin
 	outcomes map[larkmeetingwire.LarkJoinRecordingID]joinOutcome
 	retry    time.Duration
+	// era counts the times every kept join was dropped (dropKept: the owner changed or left, or joining is off): a
+	// pick that began before cannot keep anything after.
+	era int
+	// gotIn runs when a wait's try got in, before its end is kept (tests).
+	gotIn func()
 
 	// picking serializes picks of one meeting number (a double tap, two devices): the second sees the first's wait or
 	// session instead of racing it to Feishu.
@@ -264,6 +270,7 @@ func (s *Service) JoinByNumber(ctx context.Context, req larkmeetingwire.LarkMeet
 		return larkmeetingwire.LarkMeetingJoin{}, larkmeetingwire.ErrJoinOff
 	}
 	s.loadWaiting(ctx)
+	era := s.joinEra()
 	lang := s.lang(ctx)
 	now := s.clock().UTC()
 
@@ -296,6 +303,15 @@ func (s *Service) JoinByNumber(ctx context.Context, req larkmeetingwire.LarkMeet
 	}
 
 	recID, err := s.join(ctx, joinSpec{invite: larkmeetingwire.Invite{MeetingNo: meetingNo, Topic: title}, byOwner: true, password: password})
+	if s.currentOwner() != owner || s.joinEra() != era {
+		// The owner changed or left while Feishu was asked (ForgetOwner): nothing is kept for them, and a meeting
+		// the bot got into for them is left at once. Asked again, it joins for whoever the owner is then.
+		if err == nil {
+			s.leaveJoined(recID)
+		}
+		s.logf("meetingbot: the owner changed while joining meeting_no=%s; not kept", larkmeetingwire.MeetingNoTail(meetingNo))
+		return failedAnswer(lang, "", larkmeetingwire.LarkMeetingJoinReasonJoinFailed, organizer), nil
+	}
 	switch {
 	case errors.Is(err, errJoinedAlready) && recID == "":
 		err = errors.New("the session in this meeting ended meanwhile") // asked again, it joins afresh
@@ -303,7 +319,10 @@ func (s *Service) JoinByNumber(ctx context.Context, req larkmeetingwire.LarkMeet
 		id := larkmeetingwire.LarkJoinRecordingID(recID)
 		if err == nil {
 			s.logf("meetingbot: joined the meeting the owner picked meeting_no=%s", larkmeetingwire.MeetingNoTail(meetingNo))
-			s.keepJoinedPassword(ctx, id, meetingNo, password, owner)
+			if !s.keepJoinedPassword(ctx, id, meetingNo, password, owner, era) {
+				s.leaveJoined(recID)
+				return failedAnswer(lang, "", larkmeetingwire.LarkMeetingJoinReasonJoinFailed, organizer), nil
+			}
 		}
 		s.noteOutcome(id, joinOutcome{recording: id, state: larkmeetingwire.LarkMeetingJoinStateJoined, at: now})
 		return larkmeetingwire.LarkMeetingJoin{RecordingID: id, State: larkmeetingwire.LarkMeetingJoinStateJoined}, nil
@@ -316,7 +335,10 @@ func (s *Service) JoinByNumber(ctx context.Context, req larkmeetingwire.LarkMeet
 		return failedAnswer(lang, "", reason, organizer), nil
 	}
 	w := s.startWaiting(&keptJoin{Recording: newJoinRecordingID(), MeetingNo: meetingNo, Event: event, Title: title,
-		Organizer: organizer, Owner: owner, Since: now, GiveUpAt: giveUp, password: password})
+		Organizer: organizer, Owner: owner, Since: now, GiveUpAt: giveUp, password: password}, era)
+	if w == nil {
+		return failedAnswer(lang, "", larkmeetingwire.LarkMeetingJoinReasonJoinFailed, organizer), nil // the owner changed meanwhile
+	}
 	s.saveKept(ctx)
 	return s.waitingAnswer(w, lang), nil
 }
@@ -493,6 +515,7 @@ func (s *Service) loadWaiting(ctx context.Context) {
 		return
 	}
 	s.joins.loaded = true
+	era := s.joins.era
 	s.joins.mu.Unlock()
 	store, ok := s.host.(joinStoreHost)
 	if !ok {
@@ -527,6 +550,10 @@ func (s *Service) loadWaiting(ctx context.Context) {
 		}
 		if k.Joined {
 			s.joins.mu.Lock()
+			if s.joins.era != era {
+				s.joins.mu.Unlock()
+				return // dropped meanwhile with their owner
+			}
 			if s.joins.joined == nil {
 				s.joins.joined = map[larkmeetingwire.LarkJoinRecordingID]*keptJoin{}
 			}
@@ -538,7 +565,9 @@ func (s *Service) loadWaiting(ctx context.Context) {
 	}
 	for _, w := range waits {
 		s.logf("meetingbot: waiting again for meeting_no=%s to start", larkmeetingwire.MeetingNoTail(w.MeetingNo))
-		s.startWaiting(w)
+		if s.startWaiting(w, era) == nil {
+			return // dropped meanwhile with their owner
+		}
 	}
 	if dropped > 0 {
 		s.logf("meetingbot: dropped %d kept joins of another owner or long past", dropped)
@@ -557,6 +586,7 @@ func (s *Service) dropKept(ctx context.Context) {
 	s.joins.waiting, s.joins.joined = nil, nil
 	s.joins.outcomes = nil
 	s.joins.loaded = true
+	s.joins.era++
 	s.joins.mu.Unlock()
 	for _, w := range waits {
 		if w.stop != nil {
@@ -621,18 +651,40 @@ func (s *Service) saveKept(ctx context.Context) {
 	}
 }
 
-// keepJoinedPassword keeps a password meeting the bot joined until its recording ends, so a restart joins it again.
-func (s *Service) keepJoinedPassword(ctx context.Context, id larkmeetingwire.LarkJoinRecordingID, meetingNo, password, owner string) {
-	if id == "" || password == "" {
-		return
-	}
+// keepJoinedPassword keeps a password meeting the bot joined until its recording ends, so a restart joins it again;
+// false, keeping nothing, when every kept join was dropped since the pick began (era: the owner changed or left).
+func (s *Service) keepJoinedPassword(ctx context.Context, id larkmeetingwire.LarkJoinRecordingID, meetingNo, password, owner string, era int) bool {
 	s.joins.mu.Lock()
+	if s.joins.era != era {
+		s.joins.mu.Unlock()
+		return false
+	}
+	if id == "" || password == "" {
+		s.joins.mu.Unlock()
+		return true
+	}
 	if s.joins.joined == nil {
 		s.joins.joined = map[larkmeetingwire.LarkJoinRecordingID]*keptJoin{}
 	}
 	s.joins.joined[id] = &keptJoin{Recording: id, MeetingNo: meetingNo, Owner: owner, Since: s.clock().UTC(), Joined: true, password: password}
 	s.joins.mu.Unlock()
 	s.saveKept(ctx)
+	return true
+}
+
+// joinEra is the count of times every kept join was dropped (joinBook.era).
+func (s *Service) joinEra() int {
+	s.joins.mu.Lock()
+	defer s.joins.mu.Unlock()
+	return s.joins.era
+}
+
+// leaveJoined makes the bot leave the meeting it just joined as recording id: whoever it joined for no longer wants
+// it there (they stopped waiting, or are no longer the owner).
+func (s *Service) leaveJoined(recordingID string) {
+	if sess := s.sessionByRecordingID(recordingID); sess != nil {
+		sess.requestEnd("owner_stop")
+	}
 }
 
 // joinedPassword is the password kept for the meeting recording id is of ("" when none).
@@ -702,10 +754,16 @@ func (s *Service) waitingForLocked(meetingNo string) *keptJoin {
 }
 
 // startWaiting keeps w and tries it again until it is in, fails, is given up or cancelled, and gives it; when a wait
-// for the same meeting number is kept already (two asks at once), that one is given instead and w is dropped.
-func (s *Service) startWaiting(w *keptJoin) *keptJoin {
+// for the same meeting number is kept already (two asks at once), that one is given instead and w is dropped. nil, w
+// dropped, when every kept join was dropped since era (the owner changed or left).
+func (s *Service) startWaiting(w *keptJoin, era int) *keptJoin {
 	ctx, stop := context.WithCancel(s.baseContext(nil))
 	s.joins.mu.Lock()
+	if s.joins.era != era {
+		s.joins.mu.Unlock()
+		stop()
+		return nil
+	}
 	if s.joins.waiting == nil {
 		s.joins.waiting = map[larkmeetingwire.LarkJoinRecordingID]*keptJoin{}
 	}
@@ -777,26 +835,32 @@ func (s *Service) waitLoop(ctx context.Context, w *keptJoin) {
 			// Cancelled (or the hub stopping) while trying: a join that got in meanwhile leaves again at once, so the
 			// bot never stays in a meeting the owner stopped waiting for.
 			if err == nil && !s.stillWaiting(w) {
-				if sess := s.sessionByRecordingID(recID); sess != nil {
-					sess.requestEnd("owner_stop")
-				}
+				s.leaveJoined(recID)
 			}
 			return
 		}
 		if err == nil || errors.Is(err, errJoinedAlready) {
-			s.logf("meetingbot: the meeting the owner picked started; joined meeting_no=%s", larkmeetingwire.MeetingNoTail(w.MeetingNo))
-			if err == nil {
-				s.joins.mu.Lock()
-				if s.joins.joined == nil {
-					s.joins.joined = map[larkmeetingwire.LarkJoinRecordingID]*keptJoin{}
-				}
-				if password != "" {
-					s.joins.joined[larkmeetingwire.LarkJoinRecordingID(recID)] = &keptJoin{Recording: larkmeetingwire.LarkJoinRecordingID(recID),
-						MeetingNo: w.MeetingNo, Owner: w.Owner, Since: s.clock().UTC(), Joined: true, password: password}
-				}
-				s.joins.mu.Unlock()
+			// The wait ends and a password meeting is kept as joined in one step, only while the wait is still kept:
+			// one the owner stopped, or that was dropped with its owner, while Feishu was asked leaves at once.
+			s.joins.mu.Lock()
+			gotIn := s.joins.gotIn
+			s.joins.mu.Unlock()
+			if gotIn != nil {
+				gotIn()
 			}
-			s.endWaiting(ctx, w, larkmeetingwire.LarkMeetingJoinStateJoined, "", larkmeetingwire.LarkJoinRecordingID(recID))
+			var keep *keptJoin
+			if err == nil && password != "" {
+				keep = &keptJoin{Recording: larkmeetingwire.LarkJoinRecordingID(recID), MeetingNo: w.MeetingNo, Owner: w.Owner,
+					Since: s.clock().UTC(), Joined: true, password: password}
+			}
+			if !s.takeWaiting(w, keep) {
+				if err == nil {
+					s.leaveJoined(recID)
+				}
+				return
+			}
+			s.logf("meetingbot: the meeting the owner picked started; joined meeting_no=%s", larkmeetingwire.MeetingNoTail(w.MeetingNo))
+			s.finishWaiting(ctx, w, larkmeetingwire.LarkMeetingJoinStateJoined, "", larkmeetingwire.LarkJoinRecordingID(recID))
 			return
 		}
 		if errors.Is(err, errJoinUnavailable) {
@@ -838,17 +902,36 @@ func (s *Service) stillWaiting(w *keptJoin) bool {
 // endWaiting ends w's wait in state (with reason when it failed; joined names the recording it joined, which is w's
 // own unless the bot was in that meeting already), keeps the joins left, and tells the owner of a failure.
 func (s *Service) endWaiting(ctx context.Context, w *keptJoin, state larkmeetingwire.LarkMeetingJoinState, reason larkmeetingwire.LarkMeetingJoinReason, joined larkmeetingwire.LarkJoinRecordingID) {
+	if s.takeWaiting(w, nil) {
+		s.finishWaiting(ctx, w, state, reason, joined)
+	}
+}
+
+// takeWaiting drops w from the waits and stops it, keeping keep (when not nil) as a password meeting joined in the same
+// step; false, doing nothing, when w was ended already (cancelled, or dropped with its owner, meanwhile).
+func (s *Service) takeWaiting(w *keptJoin, keep *keptJoin) bool {
 	s.joins.mu.Lock()
 	if s.joins.waiting[w.Recording] != w {
 		s.joins.mu.Unlock()
-		return // ended already (cancelled meanwhile)
+		return false
 	}
 	delete(s.joins.waiting, w.Recording)
+	if keep != nil {
+		if s.joins.joined == nil {
+			s.joins.joined = map[larkmeetingwire.LarkJoinRecordingID]*keptJoin{}
+		}
+		s.joins.joined[keep.Recording] = keep
+	}
 	stop := w.stop
 	s.joins.mu.Unlock()
 	if stop != nil {
 		stop()
 	}
+	return true
+}
+
+// finishWaiting notes how w's wait ended (taken by takeWaiting), keeps the joins left, and tells the owner of a failure.
+func (s *Service) finishWaiting(ctx context.Context, w *keptJoin, state larkmeetingwire.LarkMeetingJoinState, reason larkmeetingwire.LarkMeetingJoinReason, joined larkmeetingwire.LarkJoinRecordingID) {
 	now := s.clock().UTC()
 	answer := w.Recording
 	if joined != "" {
@@ -1019,7 +1102,11 @@ func (s *Service) Upcoming(ctx context.Context) (larkmeetingwire.LarkUpcomingMee
 		none.Calendar = larkmeetingwire.LarkCalendarAccessUnavailable
 		if grants.CanAskOwnerCalendar(ctx) {
 			none.Calendar = larkmeetingwire.LarkCalendarAccessNeedsGrant
-			none.GrantPending = grants.OwnerCalendarGrantOpen(ctx)
+			// The open authorization's page comes with it, so a reload shows it again without asking for another
+			// (AskCalendarGrant would replace one near its end, and stop polling the page the owner is on).
+			if link, open := grants.OwnerCalendarGrantLink(ctx); open && link != "" {
+				none.GrantPending, none.GrantLink = true, link
+			}
 		}
 		return none, nil
 	}

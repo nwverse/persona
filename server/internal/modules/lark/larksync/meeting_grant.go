@@ -119,6 +119,8 @@ func (s *Service) AskOwner(ctx context.Context, ownerOpenID, scope string, done 
 	if s.getUserAuth() == nil || strings.TrimSpace(ownerOpenID) == "" {
 		return "", errUnavailable
 	}
+	s.ownerBegin.Lock()
+	defer s.ownerBegin.Unlock()
 	if link, ok := s.joinOwnerAsk(ctx, ownerOpenID, scope, done, ownerShareMin); ok {
 		return link, nil
 	}
@@ -179,8 +181,8 @@ func (s *Service) AskOwner(ctx context.Context, ownerOpenID, scope string, done 
 		return "", err
 	}
 	s.host.Audit(ctx, auditAuthorize, map[string]any{"bot_id": larksyncwire.PrimaryBot, "mode": modeDevice, "purpose": "meeting"})
-	// One about to run out is left to run out on its own (a card may still show its page); this one is the one new
-	// meetings share from now on.
+	// This one is the one new meetings share from now on. An older one it does not cover (it asks for a scope this one
+	// does not) is left to run out on its own (a card may still show its page).
 	s.ownerMu.Lock()
 	a := &ownerAsk{link: ch.URL, owner: ownerOpenID, scopes: scopes, started: now, expires: now.Add(expires), waiters: map[int]ownerWaiter{}}
 	id := s.addOwnerWaiterLocked(ctx, a, done) // before the poller starts: it never finds the ask without its first meeting
@@ -218,25 +220,35 @@ func coversScopes(have, want []string) bool {
 	return true
 }
 
-// OwnerAskOpen reports whether an authorization of the owner that asks for scope is open: one this hub polls, or one a
-// restart left kept, not run out. The meeting picker says "waiting for you to allow it" by it.
-func (s *Service) OwnerAskOpen(ctx context.Context, ownerOpenID, scope string) bool {
+// OwnerAskLink is the page of an authorization of the owner that asks for scope and is still open (one this hub polls,
+// or one a restart left kept), up to the moment it runs out; ok is false when there is none. It only reads: the
+// meeting picker shows "waiting for you to allow it" with this page, so reloading it never starts another
+// authorization (AskOwner replaces one with under ownerShareMin left, and stops polling the page the owner may be on).
+func (s *Service) OwnerAskLink(ctx context.Context, ownerOpenID, scope string) (link string, ok bool) {
 	if !s.available() || strings.TrimSpace(ownerOpenID) == "" {
-		return false
+		return "", false
 	}
 	now := s.clock()
 	s.ownerMu.Lock()
 	if a := s.ownerAsk; a != nil && a.owner == ownerOpenID && slices.Contains(a.scopes, scope) && now.Before(a.expires) {
+		link := a.link
 		s.ownerMu.Unlock()
-		return true
+		return link, true
 	}
 	s.ownerMu.Unlock()
 	st, err := s.load(ctx)
 	if err != nil {
-		return false
+		return "", false
 	}
 	p := st.binding(ownerAskKey)
-	return p != nil && p.AuthOwner == ownerOpenID && slices.Contains(askedScopes(p), scope) && now.Before(p.AuthExpiresAt)
+	if p == nil || p.AuthOwner != ownerOpenID || !slices.Contains(askedScopes(p), scope) || !now.Before(p.AuthExpiresAt) {
+		return "", false
+	}
+	link, err = s.open(p.AuthLinkEnc)
+	if err != nil || link == "" {
+		return "", false
+	}
+	return link, true
 }
 
 // CanAskOwner reports whether AskOwner can start an authorization of the owner here: the user authorization is offered
@@ -434,6 +446,9 @@ func (s *Service) pollOwner(ctx context.Context, a *ownerAsk, app larksyncwire.A
 				finish()
 				s.host.Logf("lark sync: the meeting authorization was given by someone other than the owner; not kept")
 				return
+			}
+			if ctx.Err() != nil {
+				return // replaced while it was asked (a newer authorization that covers it keeps the grant)
 			}
 			if _, err := s.adoptAs(context.WithoutCancel(ctx), larksyncwire.PrimaryBot, "", "", app, res.Token, false); err != nil {
 				finish()
