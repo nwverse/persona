@@ -185,6 +185,7 @@ go server/internal/assistant/channelimages core
 go server/internal/assistant/channelpace core
 go server/internal/assistant/channelroute core
 go server/internal/chatsearch core
+go server/internal/chatsearch/searchtext core
 go server/internal/assistant/checkup core
 go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
@@ -230,6 +231,7 @@ go server/internal/assistant/donealert core
 go server/internal/assistant/duphints core
 go server/internal/assistant/durablehistory core
 go server/internal/assistant/entitylinks core
+go server/internal/assistant/entries core
 go server/internal/assistant/externalbinding core
 go server/internal/assistant/externalbinding/externalbindingadapt core
 go server/internal/assistant/externalsources core
@@ -562,6 +564,8 @@ go server/internal/connector/proc core
 go server/internal/connector/serve core
 go server/internal/connectorwire core
 go server/internal/conversationlog core
+go server/internal/conversationlog/logread core
+go server/internal/conversationlog/logwire core
 go server/internal/cronrule core
 go server/internal/db core
 go server/internal/db/dbtest core
@@ -604,6 +608,7 @@ go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/mailhost core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/storage core
+go server/internal/extmgr/xcall core
 go server/internal/extwire core
 go server/internal/githubwire core
 go server/internal/imessagewire core
@@ -673,6 +678,7 @@ go server/internal/netaddr core
 go server/internal/netproxy core
 go server/internal/netshape core
 go server/internal/node core
+go server/internal/node/agypanebind core
 go server/internal/node/checkpointrewind core
 go server/internal/node/clipshare core
 go server/internal/node/diskmap core
