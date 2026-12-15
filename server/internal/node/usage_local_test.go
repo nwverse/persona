@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/tokenuse"
+	"github.com/nwverse/persona/server/internal/usagemeter"
 )
 
 func TestLocalUsageAdaptersAndPrivacy(t *testing.T) {
@@ -78,7 +79,7 @@ func TestLocalUsageAdaptersAndPrivacy(t *testing.T) {
 		}
 		seen[r.Agent] = true
 	}
-	for _, agent := range tokenuse.FileAgents() {
+	for _, agent := range usagemeter.FileAgents() {
 		if agent != tokenuse.Opencode && !seen[agent] {
 			t.Errorf("%s did not produce a step", agent)
 		}

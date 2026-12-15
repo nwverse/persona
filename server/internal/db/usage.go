@@ -10,7 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/tokenuse"
+	"github.com/nwverse/persona/server/internal/usagemeter"
 )
 
 // ---- token usage by machine (docs/server/machines.md "Token usage") ----
@@ -59,7 +59,7 @@ func (d *DB) AddUsage(ctx context.Context, machine string, buckets []proto.Usage
 func (d *DB) RecentRuntimeUsage(ctx context.Context, from time.Time) (map[string][]proto.UsageBucket, error) {
 	rows, err := d.pool.Query(ctx, `SELECT machine_id, extract(epoch FROM ts)::bigint, model, launcher, agent, dir,
 		input, cache_write, cache_read, output, requests FROM machine_usage
-		WHERE step = 60 AND ts >= $1 AND agent <> ALL($2)`, from, append(tokenuse.FileAgents(), ""))
+		WHERE step = 60 AND ts >= $1 AND agent <> ALL($2)`, from, append(usagemeter.FileAgents(), ""))
 	if err != nil {
 		return nil, err
 	}
