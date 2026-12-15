@@ -52,6 +52,8 @@ type chatData struct {
 	pendingIx      func(id string) (proto.Interaction, bool)
 	deadline       func(ix proto.Interaction) (time.Time, bool)
 	gone           func(ix proto.Interaction) bool
+	routes         []assistantwire.ChatTarget
+	startErr       error
 	todoOf         func(chat, thread string) (assistantwire.ChatTodo, bool)
 	decision       func(todoID, text, messageID string) string
 	closeAsk       func(context.Context, string) error
@@ -220,7 +222,7 @@ func (s *Service) StartRun(_ context.Context, rt assistantwire.ChatResolved, t a
 	d.started = append(d.started, startedRun{rt: rt, t: t, start: start, messageID: messageID, text: text, images: images, probe: probe,
 		reaction: reaction, ext: ext})
 	s.tmu.Unlock()
-	return nil
+	return d.startErr
 }
 
 func (s *Service) Hello(context.Context) assistantwire.Hello { return s.ch().hello }
@@ -510,7 +512,7 @@ func (s *Service) TodoOfThread(chat, thread string) (assistantwire.ChatTodo, boo
 func (s *Service) ThreadNoReply(context.Context, string, string, assistantwire.ChannelTarget) {}
 
 func (s *Service) ThreadRouteCandidates(context.Context, string) []assistantwire.ChatTarget {
-	return nil
+	return s.ch().routes
 }
 
 func (s *Service) TopicDecision(_ context.Context, todoID, _, text, messageID string) string {

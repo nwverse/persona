@@ -66,6 +66,9 @@ func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st Fei
 	}
 	// Who gets it is settled before anything is written; with no one, the words are still recorded and the user is told so.
 	routes, routeErr := s.threadRoutes(ctx, t.ID, st.Features)
+	if len(routes) > 0 && routes[0].Kind == targetPersona && s.handleModel(ctx, ev, content, routes[0], topic, st.Features) {
+		return
+	}
 	recorded := false
 	if text != "" {
 		// Noted as the to-do's decision (the core's ledger; a failure there is only logged: the words still go to the
@@ -144,10 +147,17 @@ func (s core) unboundTopicMessage(ctx context.Context, ev botcard.MessageEvent, 
 			note(err.Error())
 			return
 		}
+		if s.handleModel(ctx, ev, content, boundTarget, topic, st.Features) {
+			return
+		}
 		if err := s.botSendIn(ctx, &ev, content, boundTarget, topic); err != nil {
 			s.logf("bots: answer in bound topic session: %v", err)
 			note(i18n.T(l, "assistant-feishu.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)}))
 		}
+		return
+	}
+	space := strings.TrimSpace(st.TopicSpaces[topic.Chat])
+	if !content.Forward && space != "" && s.handleModel(ctx, ev, content, botTarget{Kind: targetPersona, Space: space}, topic, st.Features) {
 		return
 	}
 	if text, open := topicOpening(ev, content, mode); open {
@@ -166,7 +176,7 @@ func (s core) unboundTopicMessage(ctx context.Context, ev botcard.MessageEvent, 
 	}
 	// A topic group bound to a domain space starts an isolated conversation in that space per topic,
 	// inheriting the space's directory, SPACE.md and context without disturbing the main conversation.
-	if space := strings.TrimSpace(st.TopicSpaces[topic.Chat]); space != "" {
+	if space != "" {
 		target := botTarget{Kind: targetPersona, Space: space}
 		if err := s.botAllowed(l, st.Features, target); err != nil {
 			note(err.Error())
@@ -185,6 +195,9 @@ func (s core) unboundTopicMessage(ctx context.Context, ev botcard.MessageEvent, 
 	}
 	topic.UnboundMode = mode
 	topic.Pairing = pairingKey(st)
+	if s.handleModel(ctx, ev, content, target, topic, st.Features) {
+		return
+	}
 	if err := s.botSendIn(ctx, &ev, content, target, topic); err != nil {
 		s.logf("bots: answer in unbound topic: %v", err)
 		note(i18n.T(l, "assistant-feishu.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)}))
