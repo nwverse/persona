@@ -451,8 +451,8 @@ class ConversationPlacementSettingsTest {
         open("Message actions")
         capture("$name-messages") { row("Quote", "Hide").assertIsEnabled() }
         capture("$name-selection") { row("Export selected messages as images", "Hide").performScrollTo().assertIsEnabled() }
-        open("Message actions")
-        open("Composer tools")
+        rule.onNodeWithText("Message actions").performScrollTo().performClick()
+        rule.onNodeWithText("Composer tools").performScrollTo().performClick()
         capture("$name-composer") {
             row("Attach from this device", "Show in toolbar").assertIsEnabled()
             rule.onNodeWithText("Message actions").assertExists()

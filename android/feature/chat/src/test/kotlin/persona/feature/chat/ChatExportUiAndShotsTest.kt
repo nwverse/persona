@@ -24,6 +24,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
@@ -205,9 +206,10 @@ class ChatExportUiAndShotsTest {
         rule.onNodeWithText("检查清单", substring = true, useUnmergedTree = true).performTouchInput { longClick() }
         rule.waitForIdle()
         val selectLabel = context.getString(R.string.chat_export_select_messages)
-        rule.onNodeWithText(selectLabel).assertDoesNotExist()
-        rule.onNodeWithText(context.getString(R.string.chat_menu_forward)).assertExists()
-        rule.onNodeWithText(context.getString(R.string.chat_menu_copy)).assertExists()
+        fun menuItem(text: String) = rule.onNode(hasAnyAncestor(isDialog()) and hasText(text))
+        menuItem(selectLabel).assertDoesNotExist()
+        menuItem(context.getString(R.string.chat_menu_forward)).assertIsEnabled()
+        menuItem(context.getString(R.string.chat_menu_copy)).assertIsEnabled()
         captureWindow("default-menu-$label")
         rule.runOnIdle { placements.value = selectionLayout(SecondaryAction.SelectMessages) }
         val menuTexts = rule.onAllNodes(hasAnyAncestor(isDialog()), useUnmergedTree = true).fetchSemanticsNodes()
@@ -217,7 +219,7 @@ class ChatExportUiAndShotsTest {
         captureWindow("menu-$label")
 
         // 2. Tap "多选" -> immediately enters picking mode with m4 checked and m3 brought along!
-        rule.onNodeWithText(selectLabel).performClick()
+        menuItem(selectLabel).performClick()
         rule.waitForIdle()
         rule.onNodeWithTag("forward-pick-m4", useUnmergedTree = true).assertIsOn()
         rule.onNodeWithTag("pick-include-questions", useUnmergedTree = true).assertExists()
