@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -361,7 +362,11 @@ exit 0
 		t.Fatalf("launcherModels(antigravity) = (%+v, %v), want desktop-model from external runtime", models, err)
 	}
 
-	// If a matching shell/PATH launcher of the same name actually exists, it still takes precedence.
+	// If a matching shell/PATH launcher of the same name actually exists, it still takes precedence. PATH launchers are
+	// scripts found by #! and the executable bit, which Windows has neither of (#32726).
+	if runtime.GOOS == "windows" {
+		return
+	}
 	writeScript(t, filepath.Join(bin, "antigravity"), `#!/bin/sh
 exec "$HOME/.local/bin/agy" "$@"
 `, 0o755)
