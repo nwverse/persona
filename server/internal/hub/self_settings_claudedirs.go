@@ -21,8 +21,7 @@ func (h *Hub) blockedClaudeDirsSetting() selfSetting {
 			"not scanned, not remembered, their sessions not listed (for automations that run claude with a directory of " +
 			"their own). get lists each machine's directories and patterns",
 		value: `add: {"machine": machine id, "pattern": a path or glob starting with / or ~/ (~ is that machine's home) or, on Windows, ` +
-			`with a drive or share (C:\…, \\server\share\…), ` +
-			`e.g. "~/.automation/*"}; remove: "<machine id>:<pattern>"`,
+			`with a drive or share (C:\…, \\server\share\…), e.g. "~/.automation/*"}; remove: "<machine id>:<pattern>"`,
 		get: h.getBlockedClaudeDirs, add: h.addBlockedClaudeDir, remove: h.removeBlockedClaudeDir}
 }
 

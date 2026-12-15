@@ -23,8 +23,7 @@ func (h *Hub) blockedCodexDirsSetting() selfSetting {
 			"not discovered, not remembered in codex_inventory, not hooked, not scanned with sqlite3, their sessions not listed " +
 			"(for automations that run codex with ephemeral CODEX_HOME directories). get lists each machine's directories and patterns",
 		value: `add: {"machine": machine id, "pattern": a path or glob starting with /, ~/ or * (~ is that machine's home) or, on ` +
-			`Windows, with a drive or share (C:\…, \\server\share\…), ` +
-			`e.g. "~/multica_workspaces_*/**/codex-home"}; remove: "<machine id>:<pattern>"`,
+			`Windows, with a drive or share (C:\…, \\server\share\…), e.g. "~/multica_workspaces_*/**/codex-home"}; remove: "<machine id>:<pattern>"`,
 		get: h.getBlockedCodexDirs, add: h.addBlockedCodexDir, remove: h.removeBlockedCodexDir,
 	}
 }
