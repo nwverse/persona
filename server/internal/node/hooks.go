@@ -717,6 +717,9 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	if decision, blocked := n.dispatchReadonlyDecision(ctx, in); blocked {
 		return decision, nil
 	}
+	if !req.ReportOnly && !req.Resume && in.HookEventName == "PostToolUse" {
+		n.hooks.readonlyProgress(in.SessionID, in.AgentID)
+	}
 	if !req.ReportOnly {
 		switch in.HookEventName {
 		case "Stop", "SessionStart":
@@ -1191,6 +1194,15 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any,
 	if !ok || !st.DispatchReadonly {
 		return nil, false
 	}
+	if in.ToolName == "Agent" || in.ToolName == "Task" {
+		var child struct{ Prompt string }
+		if json.Unmarshal(in.ToolInput, &child) == nil &&
+			n.hooks.readonlyChildCopy(in.SessionID, strings.TrimSpace(child.Prompt), in.ToolUseID, time.Now()) {
+			msg := i18n.T(i18n.From(ctx), "node-dispatch-readonly.retry_stopped")
+			return readonlyStopDecision(msg, msg), true
+		}
+		return nil, false
+	}
 	var req gatewayRequest
 	loaded, known := false, false
 	classify := func(cmd string, args []string, cwd string) (bool, bool) {
@@ -1223,7 +1235,21 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any,
 	if v.Allowed {
 		return nil, false
 	}
-	return preToolDecision("deny", i18n.T(i18n.From(ctx), "node-dispatch-readonly."+v.Code, i18n.Args{"subject": v.Subject})), true
+	lang := i18n.From(ctx)
+	reason := i18n.T(lang, "node-dispatch-readonly."+v.Code, i18n.Args{"subject": v.Subject})
+	if stop, alert := n.hooks.readonlyDenied(in.SessionID, in.AgentID, in.ToolName, v.Code, in.ToolUseID, time.Now()); stop {
+		if alert && n.reportTodo(in.SessionID) != "" {
+			go n.reportReadonlyStop(context.WithoutCancel(ctx), in.SessionID)
+		}
+		return readonlyStopDecision(reason, i18n.T(lang, "node-dispatch-readonly.retry_stopped")), true
+	}
+	return preToolDecision("deny", reason), true
+}
+
+func readonlyStopDecision(reason, stop string) map[string]any {
+	d := preToolDecision("deny", reason).(map[string]any)
+	d["continue"], d["stopReason"] = false, stop
+	return d
 }
 
 // hookEventParams is hook.event's params for what a hook saw.

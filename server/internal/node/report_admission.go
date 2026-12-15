@@ -4,13 +4,12 @@ import (
 	"cmp"
 	"context"
 	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,28 +50,27 @@ func (n *Node) submitWorkerReport(ctx context.Context, c net.Conn, req sockReque
 // Store just the verified binding and arguments. Neither grant credentials
 // nor the worker's process tree are needed to deliver an accepted report.
 func (n *Node) acceptWorkerReport(ctx context.Context, session, pane, thread, op string, args json.RawMessage) proto.ToolResult {
+	return n.acceptBoundReport(ctx, nodeclient.BoundReport, session, pane, thread, op, args)
+}
+
+func (n *Node) reportReadonlyStop(ctx context.Context, session string) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res := n.acceptBoundReport(ctx, nodeclient.ReadonlyStopReport, session, "", "", "", json.RawMessage("{}"))
+	if res.IsError {
+		n.logf("read-only stop: could not queue supervisor alert for %s", short(session))
+	}
+}
+
+func (n *Node) acceptBoundReport(ctx context.Context, kind, session, pane, thread, op string, args json.RawMessage) proto.ToolResult {
 	if n.awaitStateLoaded(ctx) != nil || !n.workerReportAllowed(session) {
 		return reportRefused()
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(args, &fields) != nil || fields == nil {
+	raw := nodeclient.BoundReportArgs(args, op, n.reportTodo(session), time.Now())
+	if raw == nil {
 		return reportRefused()
 	}
-	for k := range fields {
-		if strings.EqualFold(k, "report_id") || strings.EqualFold(k, "reported_at") || strings.EqualFold(k, "report_todo_id") {
-			delete(fields, k)
-		}
-	}
-	if len(op) != 36 || !validID(op) {
-		op = nodeclient.NewAttempt()
-	}
-	fields["report_id"], _ = json.Marshal(op)
-	fields["reported_at"], _ = json.Marshal(time.Now().UTC())
-	if todo := n.reportTodo(session); todo != "" {
-		fields["report_todo_id"], _ = json.Marshal(todo)
-	}
-	raw, _ := json.Marshal(fields)
-	r := sockRequest{Kind: nodeclient.BoundReport, Name: "report_to_supervisor", SessionID: session, Pane: pane, CodexThreadID: thread, Args: raw}
+	r := sockRequest{Kind: kind, Name: "report_to_supervisor", SessionID: session, Pane: pane, CodexThreadID: thread, Args: raw}
 	tag, err := n.reportTag(r)
 	if err != nil {
 		return nodeclient.ReportStorageFailure()
@@ -107,15 +105,7 @@ func (n *Node) reportTag(r sockRequest) ([]byte, error) {
 	n.mu.Lock()
 	machine := n.machineID
 	n.mu.Unlock()
-	r.Input = nil
-	raw, err := json.Marshal(r)
-	if err != nil {
-		return nil, err
-	}
-	mac := hmac.New(sha256.New, []byte(key))
-	mac.Write([]byte("persona-worker-report-v1\x00" + machine + "\x00"))
-	mac.Write(raw)
-	return mac.Sum(nil), nil
+	return nodeclient.BoundReportTag(r, machine, key)
 }
 
 func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) {
@@ -159,7 +149,11 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var result proto.ToolResult
-	if err := n.peer.Call(callCtx, "mcp.call", params, &result); err != nil {
+	method := "mcp.call"
+	if r.Kind == nodeclient.ReadonlyStopReport {
+		method = assistantwire.NodeReadonlyStop
+	}
+	if err := n.peer.Call(callCtx, method, params, &result); err != nil {
 		return nil, err
 	}
 	n.toolViews.stripResult(session, r.Name, &result)

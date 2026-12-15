@@ -1109,18 +1109,7 @@ func criteriaWords(list []string, v *Supervision) string {
 	return strconv.Quote(strings.Join(list, "; "))
 }
 
-// reportBody is a report feed item's body (feedReport).
-type reportBody struct {
-	Kind     string   `json:"kind"`
-	Text     string   `json:"text"`
-	Evidence []string `json:"evidence,omitempty"`
-	Step     int      `json:"step,omitempty"`
-	Steps    int      `json:"steps,omitempty"`
-	// Later: a question deferred without waking the supervisor (the main briefing queue or a reporting conversation's feed).
-	Later bool `json:"later,omitempty"`
-}
-
-// ---- report_to_supervisor ----
+type reportBody = supervisequeue.ReportBody
 
 // Report kinds an agent sends its supervisor.
 const (
@@ -1158,6 +1147,8 @@ func joinReports(cur, g superviseSignal) superviseSignal {
 }
 
 var errNoSupervisor = errors.New("no supervisor")
+
+type readonlyStopReportKey struct{}
 
 // agentTool runs one of the agents' own tools for agent session on machine.
 func (s *Service) agentTool(ctx context.Context, machine, session, name string, args json.RawMessage) proto.ToolResult {
@@ -1252,6 +1243,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", supervisequeue.FormatReportArgsError(err)
+	}
+	readonlyStop, _ := ctx.Value(readonlyStopReportKey{}).(bool)
+	if readonlyStop {
+		if a.ReportID == "" || a.ReportTask == "" {
+			return "", errNoSupervisor
+		}
+		a.Kind, a.Text = upReportBlocked, i18n.T(s.lang(ctx), "node-dispatch-readonly.supervisor_alert")
 	}
 	switch a.Kind {
 	case upReportProgress, upReportQuestion, upReportBlocked, upReportDone:
@@ -1351,6 +1349,9 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		rejectionKey = receiptKey + ".rejection"
 		now = a.ReportedAt.UTC()
 		ctx = context.WithValue(ctx, queuedReportDeliveryKey{}, receiptKey)
+	}
+	if readonlyStop {
+		return s.reportNowSignal(ctx, t, machine, session, upReportBlocked, text, text, nil, 0, 0, now, true)
 	}
 	if s.agentSupervised(t) {
 		// A leader whose task closed leaves the worker to the conversation above it: rehome it now, so this report is
@@ -1659,6 +1660,9 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	s.progressReported(machine, session, len(evidence), step, now) // evidence or a later step is progress (supervise_progress.go)
 	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: machine,
 		Session: session, Report: effectiveKind, Detail: signalText, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
+	if stop, _ := ctx.Value(readonlyStopReportKey{}).(bool); stop {
+		g.Key, g.To = supervisequeue.ReadonlyStopKey+g.Key, t.Supervision.Supervisor
+	}
 	if len(associationPR) > 0 {
 		g.DeliveryAssociationPR = associationPR[0]
 	}

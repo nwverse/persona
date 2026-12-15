@@ -122,3 +122,31 @@ func TestFormatReportArgsError(t *testing.T) {
 		})
 	}
 }
+
+func TestDigestWait(t *testing.T) {
+	now := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	gather := 10 * time.Second
+	for _, tc := range []struct {
+		name                     string
+		at, cooldown, batchUntil time.Time
+		immediate                bool
+		want                     time.Duration
+	}{
+		{"first", now, time.Time{}, time.Time{}, false, gather},
+		{"already gathered", now.Add(-time.Minute), time.Time{}, time.Time{}, false, 0},
+		{"routine notice", now, now.Add(9 * time.Minute), time.Time{}, false, 9 * time.Minute},
+		{"recipient cooldown", now, now.Add(9 * time.Minute), now.Add(10 * time.Minute), false, 10 * time.Minute},
+		{"review and blocked report", now, now.Add(9 * time.Minute), now.Add(10 * time.Minute), true, gather},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var due DigestDue
+			if _, ok := due.Wait(now); ok {
+				t.Fatal("empty digest is due")
+			}
+			due.Add(tc.at.Add(gather), time.Time{}, tc.cooldown, tc.batchUntil, tc.immediate)
+			if wait, ok := due.Wait(now); !ok || wait != tc.want {
+				t.Fatalf("wait=%v, ok=%v, want %v", wait, ok, tc.want)
+			}
+		})
+	}
+}

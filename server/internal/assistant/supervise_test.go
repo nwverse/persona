@@ -22,37 +22,6 @@ import (
 	"time"
 )
 
-// The first signal waits superviseGather; after a message, a notice waits superviseEvery from it, and a signal that
-// hands work back or waits on a decision (custodyClass, #22427) only its gather.
-func TestDigestWait(t *testing.T) {
-	now := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
-	stalled := superviseSignal{Kind: sigStalled, At: now}
-	review := superviseSignal{Kind: sigReview, At: now}
-	needs := superviseSignal{Kind: sigNeedsYou, At: now}
-	for _, c := range []struct {
-		name    string
-		last    time.Time
-		pending []superviseSignal
-		want    time.Duration
-		ok      bool
-	}{
-		{"none", time.Time{}, nil, 0, false},
-		{"first", time.Time{}, []superviseSignal{stalled}, superviseGather, true},
-		{"gathered", time.Time{}, []superviseSignal{{Kind: sigStalled, At: now.Add(-time.Minute)}}, 0, true},
-		{"notice after a message", now.Add(-time.Minute), []superviseSignal{stalled}, superviseEvery - time.Minute, true},
-		{"review after a message", now.Add(-time.Minute), []superviseSignal{review}, superviseGather, true},
-		{"done report after a message", now.Add(-time.Minute), []superviseSignal{{Kind: sigReport, Report: upReportDone, At: now}}, superviseGather, true},
-		{"decision after a message", now.Add(-time.Minute), []superviseSignal{needs}, superviseGather, true},
-		{"the soonest of them", now.Add(-time.Minute), []superviseSignal{stalled, needs}, superviseGather, true},
-		{"long after", now.Add(-time.Hour), []superviseSignal{stalled}, superviseGather, true},
-	} {
-		got, ok := digestWait(now, c.last, c.pending, (withKnowledge(&Service{})).superviseTimings())
-		if got != c.want || ok != c.ok {
-			t.Errorf("%s: digestWait = %v, %v; want %v, %v", c.name, got, ok, c.want, c.ok)
-		}
-	}
-}
-
 // A Service's own supervision timings take the place of the package's, each one it sets; the rest stay the package's.
 func TestSuperviseTimingsOnService(t *testing.T) {
 	want := superviseTimings{gather: superviseGather, every: superviseEvery, urgent: superviseUrgentEvery}

@@ -10,6 +10,45 @@ import (
 	"time"
 )
 
+// ReportBody is the payload of a supervisor's report feed item.
+type ReportBody struct {
+	Kind     string   `json:"kind"`
+	Text     string   `json:"text"`
+	Evidence []string `json:"evidence,omitempty"`
+	Step     int      `json:"step,omitempty"`
+	Steps    int      `json:"steps,omitempty"`
+	Later    bool     `json:"later,omitempty"`
+}
+
+const ReadonlyStopKey = "readonly-stop:"
+
+// DigestDue selects the first deliverable signal from a batch.
+type DigestDue struct{ next time.Time }
+
+func (d *DigestDue) Add(at, notBefore, cooldown, batchUntil time.Time, immediate bool) {
+	if notBefore.After(at) {
+		at = notBefore
+	}
+	if !immediate {
+		if cooldown.After(at) {
+			at = cooldown
+		}
+		if batchUntil.After(at) {
+			at = batchUntil
+		}
+	}
+	if d.next.IsZero() || at.Before(d.next) {
+		d.next = at
+	}
+}
+
+func (d DigestDue) Wait(now time.Time) (time.Duration, bool) {
+	if d.next.IsZero() {
+		return 0, false
+	}
+	return max(0, d.next.Sub(now)), true
+}
+
 // FoldReportTime keeps the latest occurrence time when multiple reports share a queue slot.
 // The original key supplies the time for older entries without a saved occurrence time.
 func FoldReportTime(oldKey, newKey string, oldLatest, newLatest time.Time) time.Time {

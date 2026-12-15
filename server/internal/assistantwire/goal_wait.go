@@ -6,6 +6,9 @@ import "github.com/nwverse/persona/server/internal/wireids"
 // NodeGoalSync after a task's wait state changes; the query stays for rolling-upgrade nodes.
 const NodeGoalWait = "agent.goal_wait"
 
+// NodeReadonlyStop carries a node-generated read-only stop through the worker report outbox.
+const NodeReadonlyStop = "agent.readonly_stop"
+
 // NodeGoalSync is the manager-to-node reconciliation of one Agent's task wait. The node makes at most
 // one transition for a new generation and does not retry a failed generation on repeated syncs.
 const NodeGoalSync = "agent.goal_sync"

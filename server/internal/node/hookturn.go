@@ -1,11 +1,12 @@
 package node
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 )
 
 // Turn state from Persona's own hooks (docs/protocol/agent-states.md "Hook turn signals").
@@ -15,19 +16,6 @@ import (
 // outnumber the Stops that answered them. A session without hooks (started outside Persona) never gets here and keeps
 // the heuristics of claudeStatus. The counters live in memory: after a node restart a session is hookless until its
 // next hook event, which is the safe direction (the heuristics decide meanwhile).
-
-// Tunables of the judgement.
-const (
-	// hookStopGrace: how long after a Stop the transcript may still be written by the turn that Stop ended (the closing
-	// lines are flushed around the hook); only a write later than this is a new turn the hooks did not announce.
-	hookStopGrace = 5 * time.Second
-	// hookQuietWaiting: an open turn whose transcript has been quiet this long while Claude's title shows its waiting
-	// mark (✳) and the host says it is not working was interrupted: Esc fires no Stop.
-	hookQuietWaiting = 8 * time.Second
-	// hookQuietUnknown: the same without a title to tell (an older Claude, a title the user set): longer, since a tool
-	// call can be silent for a while.
-	hookQuietUnknown = 2 * claudeFresh
-)
 
 // hookTurn is what a session's hooks have told the node since it started.
 type hookTurn struct {
@@ -40,6 +28,7 @@ type hookTurn struct {
 	start     string    // that process' start ("linux:<starttime>", "windows:<creation time>"), "" when the platform cannot tell
 	bypass    bool      // that process can be switched to Allow All while it runs (claudeCanBypass), read once per process
 	touched   time.Time
+	readonly  readonlyguard.Turn
 }
 
 // seen: the hooks have said something about a turn, so they decide (SessionStart and Notification alone say nothing).
@@ -135,6 +124,38 @@ func (h *hookTurns) prompt(id string, now time.Time) {
 	t := h.entry(id, now)
 	t.prompts++
 	t.promptAt = now
+	t.readonly = readonlyguard.Turn{}
+}
+
+// readonlyChildCopy rejects a repeated child brief in a turn that has already hit the refusal limit.
+func (h *hookTurns) readonlyChildCopy(id, prompt, use string, now time.Time) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.entry(id, now).readonly.ChildCopy(prompt, use)
+}
+
+// readonlyDenied counts distinct calls within each worker, while one alert covers its parent turn.
+func (h *hookTurns) readonlyDenied(id, agent, tool, reason, use string, now time.Time) (stop, alert bool) {
+	if h == nil {
+		return false, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.entry(id, now).readonly.Refuse(agent, tool, reason, use)
+}
+
+func (h *hookTurns) readonlyProgress(id, agent string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if t := h.m[id]; t != nil {
+		t.readonly.Progress(agent)
+	}
 }
 
 // stop counts a Stop: every prompt so far is answered. A Stop first seen after a node restart (nothing counted) still
@@ -187,73 +208,23 @@ type hookSignals struct {
 	now        time.Time
 }
 
-// hookVerdict is what the hooks make of the session.
-type hookVerdict int
+type hookVerdict = nodekit.HookVerdict
 
 const (
-	hookSilent  hookVerdict = iota // the hooks have no say: the heuristics decide
-	hookWorking                    // a turn is running
-	hookResting                    // no turn is running: the host's word stands, nothing upgrades it to working
+	hookSilent  = nodekit.HookSilent
+	hookWorking = nodekit.HookWorking
+	hookResting = nodekit.HookResting
 )
 
-// judgeHookTurn decides from the hooks' counters, with the transcript and title only to catch what the hooks cannot
-// say:
-//
-//   - prompts > Stops: a turn is open, so working, unless it ended without a Stop. Esc (and a local command that took
-//     a prompt hook but never reaches Stop) fires none, so an open turn ends when the transcript says so (an interrupt
-//     line after the prompt), or when it is quiet and nothing shows work: no spinner in the title and the host not
-//     working. A title with Claude's waiting mark is proof enough after a few seconds; without one, a tool call can be
-//     silent for a while, so it takes longer.
-//   - prompts == Stops and a Stop seen: no turn, however a stale spinner in the title reads. Except a turn the hooks
-//     did not announce (a background task or a /loop waking Claude, a Stop hook that sent it on): the transcript has an
-//     open turn written after the Stop, then the heuristics of claudeStatus apply to it.
-//   - nothing counted yet: silent.
 func judgeHookTurn(s hookSignals) hookVerdict {
-	t := s.turn
-	if !t.seen() {
-		return hookSilent
-	}
-	if t.open() {
-		if s.hasFile && s.turnClosed && !s.fileMod.Before(t.promptAt) {
-			return hookResting // the turn closed in the transcript after the prompt: finished or interrupted
-		}
-		if s.spinner {
-			return hookWorking
-		}
-		last := t.promptAt
-		if s.hasFile && s.fileMod.After(last) {
-			last = s.fileMod
-		}
-		limit := hookQuietUnknown
-		if s.waiting {
-			limit = hookQuietWaiting
-		}
-		if s.now.Sub(last) >= limit {
-			return hookResting
-		}
-		return hookWorking
-	}
-	if !t.stopped {
-		return hookSilent
-	}
-	if s.hasFile && s.turnOpen && s.fileMod.After(t.stopAt.Add(hookStopGrace)) &&
-		(s.spinner || s.now.Sub(s.fileMod) < claudeFresh) {
-		return hookWorking
-	}
-	return hookResting
+	return nodekit.JudgeHookTurn(nodekit.HookObservation{
+		Open: s.turn.open(), Stopped: s.turn.stopped, Spinner: s.spinner, Waiting: s.waiting, HasFile: s.hasFile,
+		TurnOpen: s.turnOpen, TurnClosed: s.turnClosed, PromptAt: s.turn.promptAt,
+		StopAt: s.turn.stopAt, FileMod: s.fileMod, Now: s.now,
+	}, claudeFresh)
 }
 
-// stopSignature identifies the reply a Stop ended the turn with ("" for none): the hub does not push the same
-// completion twice (hub/machine.go, stopSig). Only a hash leaves the hook handler for it; the text itself goes
-// as the snippet it always did.
-func stopSignature(reply string) string {
-	reply = strings.TrimSpace(reply)
-	if reply == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(reply))
-	return hex.EncodeToString(sum[:8])
-}
+var stopSignature = nodekit.StopSignature
 
 // sameProcess says whether pid is still the process that was seen with that start. Where the start is known it is the
 // check against a reused pid (a different program with the old number); otherwise only whether the pid is alive.

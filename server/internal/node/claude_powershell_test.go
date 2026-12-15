@@ -52,7 +52,7 @@ func TestClaudePowerShellGeneratedHooksPreserveLegacyBash(t *testing.T) {
 		s := hookSettingsForOS("windows", "personad.exe", dir, assistant)
 		hooks := s["hooks"].(map[string]any)
 		pre := hooks["PreToolUse"].([]any)
-		want := []string{"AskUserQuestion", "Bash", readonlyguard.ToolMatcher}
+		want := []string{"AskUserQuestion", "Bash", readonlyguard.ToolMatcher, "Agent|Task"}
 		if len(pre) != len(want) {
 			t.Fatalf("assistant=%v: wrong PreToolUse lifecycle: %v", assistant, pre)
 		}

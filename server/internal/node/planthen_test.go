@@ -117,6 +117,66 @@ func TestDispatchReadonlyPreToolExecutionGuard(t *testing.T) {
 	}
 }
 
+func TestDispatchReadonlyStopsRepeatedRefusals(t *testing.T) {
+	n := codexTestNode(t)
+	n.hooks = &hookTurns{}
+	const parent = "50000000-0000-4000-8000-000000000001"
+	const independent = "50000000-0000-4000-8000-000000000002"
+	n.state.put(parent, sessionState{Cwd: t.TempDir(), DispatchReadonly: true})
+	n.state.put(independent, sessionState{Cwd: t.TempDir(), DispatchReadonly: true})
+	hook := func(session, agent, event, tool, use, input string) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(hookInput{HookEventName: event, SessionID: session, AgentID: agent,
+			ToolName: tool, ToolUseID: use, ToolInput: json.RawMessage(input)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := n.handleHook(t.Context(), sockRequest{Input: raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision, _ := result.(map[string]any)
+		return decision
+	}
+	pre := func(session, agent, tool, use, input string) map[string]any {
+		return hook(session, agent, "PreToolUse", tool, use, input)
+	}
+	const unsafe = `{"command":"grep needle sample.txt > /tmp/should-not-exist"}`
+	const brief = `{"prompt":"Inspect the fixture"}`
+	if decision := pre(parent, "", "Agent", "child", brief); decision != nil {
+		t.Fatalf("first child launch was refused: %v", decision)
+	}
+	for _, session := range []string{parent, independent} {
+		first := pre(session, "worker", "Bash", "first", unsafe)
+		if first == nil || first["continue"] != nil {
+			t.Fatalf("first refusal of %s: %v", session, first)
+		}
+	}
+	if decision := pre(parent, "worker", "Bash", "first", unsafe); decision == nil || decision["continue"] != nil {
+		t.Fatalf("replayed hook counted as another tool call: %v", decision)
+	}
+	if decision := pre(parent, "worker", "Bash", "second", unsafe); decision["continue"] != false {
+		t.Fatalf("second refusal did not end the worker turn: %v", decision)
+	}
+	if decision := pre(parent, "", "Agent", "clone", brief); decision["continue"] != false {
+		t.Fatalf("child brief could be copied after the stop: %v", decision)
+	}
+	if decision := pre(parent, "", "Agent", "other", `{"prompt":"Inspect different evidence"}`); decision != nil {
+		t.Fatalf("independent child blocked: %v", decision)
+	}
+	if decision := pre(parent, "", "Bash", "read", `{"command":"git --version"}`); decision != nil {
+		t.Fatalf("normal inspection was blocked: %v", decision)
+	}
+	hook(independent, "worker", "PostToolUse", "Read", "read", "{}")
+	if decision := pre(independent, "worker", "Bash", "next", unsafe); decision == nil || decision["continue"] != nil {
+		t.Fatalf("successful read did not break that worker's streak: %v", decision)
+	}
+	hook(parent, "", "UserPromptSubmit", "", "", "{}")
+	if decision := pre(parent, "", "Agent", "resume", brief); decision != nil {
+		t.Fatalf("child path remained stopped on a fresh prompt: %v", decision)
+	}
+}
+
 func fastPlanThen(t *testing.T) {
 	t.Helper()
 	watch, every := planThenWatch, planThenEvery
