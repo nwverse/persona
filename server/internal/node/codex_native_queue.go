@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"strings"
 	"time"
 
@@ -106,26 +105,27 @@ func (n *Node) echoMatchedLine(sessionID, clientID string) bool {
 }
 
 func (n *Node) codexQueuedItemInTranscript(sessionID, clientID string) (inTranscript, alreadyWithdrawn, readable bool) {
-	if rec, ok := n.echoes.record(sessionID, clientID); ok {
-		if rec.Line != "" {
-			return true, false, true
+	fromEcho := func() (inT, withdrawn, decided bool) {
+		if rec, ok := n.echoes.record(sessionID, clientID); ok {
+			if rec.Line != "" {
+				return true, false, true
+			}
+			if !rec.Withdrawn.IsZero() {
+				return false, true, true
+			}
 		}
-		if !rec.Withdrawn.IsZero() {
-			return false, true, true
-		}
+		return false, false, false
+	}
+	if inT, w, ok := fromEcho(); ok {
+		return inT, w, true
 	}
 	f, err := n.file(sessionID)
 	if err != nil || f == nil || n.refresh(sessionID, f) != nil {
 		return false, false, false
 	}
 	n.echoed(sessionID, f, nil)
-	if rec, ok := n.echoes.record(sessionID, clientID); ok {
-		if rec.Line != "" {
-			return true, false, true
-		}
-		if !rec.Withdrawn.IsZero() {
-			return false, true, true
-		}
+	if inT, w, ok := fromEcho(); ok {
+		return inT, w, true
 	}
 	loaded, _ := f.LoadedItems()
 	for _, it := range loaded {
@@ -139,22 +139,11 @@ func (n *Node) codexQueuedItemInTranscript(sessionID, clientID string) (inTransc
 func (n *Node) codexQueuedItemStillQueued(cand codexqueue.Candidate) (inQueue, readable bool) {
 	if cand.Source() == codexqueue.SourceWire {
 		if c, t, err := n.codexOwner(cand.SessionID()); err == nil && c != nil && c.wire != nil && t.id != "" {
-			baseCtx := c.ctx
-			if baseCtx == nil {
-				baseCtx = context.Background()
-			}
-			ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
-			defer cancel()
-			_, entries, err := codexQueueListAll(ctx, c, t.id)
+			_, clientIDs, err := listCodexQueueSnapshot(c, t.id)
 			if err != nil {
 				return false, false
 			}
-			for _, e := range entries {
-				if cid := e.ClientMsgID(); cid != "" && strings.EqualFold(cid, cand.ClientMsgID()) {
-					return true, true
-				}
-			}
-			return false, true
+			return codexqueue.ContainsClientID(clientIDs, cand.ClientMsgID()), true
 		}
 	}
 	if cand.Home() != "" && cand.ThreadID() != "" {
@@ -162,12 +151,7 @@ func (n *Node) codexQueuedItemStillQueued(cand codexqueue.Candidate) (inQueue, r
 		if err != nil || !hasDB {
 			return false, false
 		}
-		for _, cid := range clientIDs[cand.ThreadID()] {
-			if strings.EqualFold(cid, cand.ClientMsgID()) {
-				return true, true
-			}
-		}
-		return false, true
+		return codexqueue.ContainsClientID(clientIDs[cand.ThreadID()], cand.ClientMsgID()), true
 	}
 	return false, false
 }

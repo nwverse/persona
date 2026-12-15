@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -76,9 +77,9 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 		// The session snapshot may be stale right after a queue push; the persistent list is authoritative.
 		want = entries[0].Text()
 	}
-	entry, perr := planCodexQueuedNow(want, entries)
+	entry, perr := nodekit.PlanCodexQueuedNow(want, entries)
 	if perr != nil {
-		return perr
+		return refusal(perr.Code, perr.Message, nil)
 	}
 
 	if err := c.wire.call(ctx, "turn/steer", map[string]any{

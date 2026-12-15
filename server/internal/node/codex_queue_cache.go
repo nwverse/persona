@@ -52,10 +52,10 @@ func (n *Node) codexBusyAppServerRoute(id string) bool {
 	return t.status == proto.StatusWorking || t.status == proto.StatusBlocked || t.turn != ""
 }
 
-func (n *Node) sendCodexQueuedAppServer(ctx context.Context, id, text string, images []proto.Image) error {
-	return n.sendCodex(ctx, id, text, images)
-}
-
+// refreshCodexQueueFromWire lists every queue page for one live remote and replaces the
+// cached projection. Called from the queue/changed notification and after queue mutations; it
+// coalesces per-thread refreshes and fences stale responses against newer writes/triggers
+// without blocking session listing.
 func (n *Node) refreshCodexQueueFromWire(c *codexRemote, threadID string) {
 	if c == nil || c.wire == nil || threadID == "" {
 		return
@@ -84,15 +84,6 @@ func listCodexQueueSnapshot(c *codexRemote, threadID string) ([]string, []string
 	if err != nil {
 		return nil, nil, err
 	}
-	texts := make([]string, 0, len(entries))
-	clientIDs := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if tx := e.Text(); tx != "" {
-			texts = append(texts, tx)
-		}
-		if cid := e.ClientMsgID(); cid != "" {
-			clientIDs = append(clientIDs, cid)
-		}
-	}
+	texts, clientIDs := codexqueue.ExtractSnapshot(entries)
 	return texts, clientIDs, nil
 }
