@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
-	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -419,10 +418,4 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	for ref, ids := range refs {
 		p.ReadA2A(ctx, st, a2aSessionCaller(ref).Owner, ref.Machine, ref.Session, ids)
 	}
-}
-
-// compactInstructions renders the owner-configured additional compact instruction from independent settings keys
-// (#32648); the defaults render byte-identically to the shipped template.
-func (s *Service) compactInstructions(ctx context.Context) string {
-	return assistantsettings.RenderCompact(ctx, s.store(), answerLanguage(s.hello(ctx).Locale))
 }
