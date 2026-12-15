@@ -1804,15 +1804,15 @@ func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 	n, f, home := herdrNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	const (
-		parentID     = agyTestID
-		otherParent  = agyOtherTestID
-		subA         = "aaaaaaaa-5555-4444-8555-666666666661"
-		subB         = "aaaaaaaa-5555-4444-8555-666666666662"
-		subNoSender  = "aaaaaaaa-5555-4444-8555-666666666663"
-		subRaceNew   = "aaaaaaaa-5555-4444-8555-666666666664"
-		clearedOld   = "aaaaaaaa-5555-4444-8555-666666666665"
-		clearedSub   = "aaaaaaaa-5555-4444-8555-666666666666"
-		freshParent  = "aaaaaaaa-5555-4444-8555-666666666667"
+		parentID    = agyTestID
+		otherParent = agyOtherTestID
+		subA        = "aaaaaaaa-5555-4444-8555-666666666661"
+		subB        = "aaaaaaaa-5555-4444-8555-666666666662"
+		subNoSender = "aaaaaaaa-5555-4444-8555-666666666663"
+		subRaceNew  = "aaaaaaaa-5555-4444-8555-666666666664"
+		clearedOld  = "aaaaaaaa-5555-4444-8555-666666666665"
+		clearedSub  = "aaaaaaaa-5555-4444-8555-666666666666"
+		freshParent = "aaaaaaaa-5555-4444-8555-666666666667"
 	)
 	root := n.agyDataRoot()
 	agyTestFile(t, root, parentID, strings.Join([]string{
