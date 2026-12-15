@@ -79,11 +79,10 @@ import { Icon } from "../../ui/icons";
 import { subscribe as subscribeLook } from "../../ui/look";
 import { warmMarkdown } from "../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../ui/code-terminal";
-import { useSidebarDerivedNav, useSubagentSwitcherLab, workspaceLab } from "../../lib/labs";
+import { useSidebarDerivedNav, workspaceLab } from "../../lib/labs";
 import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../lib/shell-entry";
 const SessionRelationBar = lazy(() => import("./SessionRelationBar").then((m) => ({ default: m.SessionRelationBar })));
-const SubagentTabBar = lazy(() => import("./SubagentTabBar").then((m) => ({ default: m.SubagentTabBar })));
 const ArchivedNotice = lazy(() => import("../../ui/ArchivedNotice"));
 const TakeoverAction = lazy(() => import("./TakeoverAction"));
 const ClosedTaskNotice = lazy(() => import("./ClosedTaskNotice"));
@@ -4119,13 +4118,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const sideControl = useMemo(() => (sideCount > 0 ? { count: sideCount, open: sidesOpen, needs: sideNeeds, onToggle: toggleSide } : undefined), [sideCount, sidesOpen, sideNeeds, toggleSide]);
   const subagentPanel = panel?.kind === "subagent" && panelBelongsToAgent(panel, mid, sid) ? panel : undefined;
   const subagentShown = panelDrawn && subagentPanel ? { mid: subagentPanel.mid, sid: subagentPanel.sid } : undefined;
-  const subagentSwitcherOn = useSubagentSwitcherLab();
-  const openSubagentFromBar = useCallback((item: { mid: string; sid: string; call?: string }) => {
-    openPanel({ kind: "subagent", mid: item.mid, sid: item.sid, parentMid: mid, parentSid: sid, call: item.call, from: "link" }, { push: false });
-  }, [mid, sid]);
-  const closeSubagentFromBar = useCallback(() => {
-    if (getPanel()?.kind === "subagent") openPanel(null);
-  }, []);
   const subagentMid = subagentShown?.mid;
   const subagentSid = subagentShown?.sid;
   const elsewhere = useCallback((ix: Interaction) =>
@@ -4579,20 +4571,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {chromePlacements.showRelationBar && derivedNav && !embedded && !isMain && !notFound && session && (
         <Suspense fallback={null}>
           <SessionRelationBar session={session} assistant={assistantInfo} />
-        </Suspense>
-      )}
-      {subagentSwitcherOn && !assistant && !embedded && !notFound && session && (
-        <Suspense fallback={null}>
-          <SubagentTabBar
-            session={session}
-            subagents={subagents}
-            children={kids.rows}
-            items={tr.items}
-            tasks={tasks}
-            activeSubagent={subagentShown}
-            onSelectMain={closeSubagentFromBar}
-            onSelectSubagent={openSubagentFromBar}
-          />
         </Suspense>
       )}
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}

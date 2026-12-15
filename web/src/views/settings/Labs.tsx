@@ -36,7 +36,6 @@ import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { useStore } from "../../lib/store";
 import { WORKSPACE_LABS_ID, workspaceLabsSource } from "../../lib/labs-workspace";
 import { SELECTION_MENU_LABS_ID, selectionMenuLabsSource } from "../../lib/labs-selection-menu";
-import { SUBAGENT_SWITCHER_LABS_ID, subagentSwitcherLabsSource } from "../../lib/labs-subagent-switcher";
 import { TERMINAL_LABS_FIELD, TERMINAL_LOCAL_OUTPUT_FIELD, terminalLabsSource, terminalLocalOutputLabsSource } from "../../lib/labs-terminal";
 import { Icon } from "../../ui/icons";
 import { Button, Dialog, Loading } from "../../ui/atoms";
@@ -47,7 +46,6 @@ import { HEALTH_DASHBOARD_ID, healthDashboardLabsSource } from "../../lib/labs-h
 import { HealthDashboardPreview } from "./HealthDashboardPreview";
 import { HealthWorkspaceLab } from "./HealthWorkspaceLab";
 import { GraphNarrowPreview } from "./GraphNarrowPreview";
-import { SubagentSwitcherPreview } from "./SubagentSwitcherPreview";
 import { Group, Pill, SettingsHint } from "./SettingsParts";
 
 export interface LabsModule {
@@ -62,7 +60,6 @@ const sideWorkspace = workspaceLabsSource();
 const sessionInsights = sessionInsightsLabsSource();
 const graphNarrow = graphNarrowLabsSource();
 const selectionMenu = selectionMenuLabsSource();
-const subagentSwitcher = subagentSwitcherLabsSource();
 const assistantSources = {
   timeline_highlights: timelineHighlightsLabsSource,
   agents_highlights: agentsHighlightsLabsSource,
@@ -120,28 +117,6 @@ function GraphNarrowLab() {
       fieldExtra={(field, _ctl, state) => {
         if (field.id !== "graph_narrow") return undefined;
         return <GraphNarrowPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />;
-      }}
-    />
-  );
-}
-
-/** The subagent switcher lab with its live Before / After miniature (docs/design/PRINCIPLES.md, "Visual and layout switches"). */
-function SubagentSwitcherLab() {
-  const [ctl, setCtl] = useState<ConfigurationController | null>(null);
-  useEffect(() => {
-    const controller = new ConfigurationController(subagentSwitcher);
-    setCtl(controller);
-    controller.start();
-    return () => controller.dispose();
-  }, []);
-  if (!ctl) return <Group><div className="px-4 py-3"><Loading /></div></Group>;
-  return (
-    <ConfigurationFormView
-      ctl={ctl}
-      tocTitle={labTocTitle}
-      fieldExtra={(field, _ctl, state) => {
-        if (field.id !== "enabled") return undefined;
-        return <SubagentSwitcherPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />;
       }}
     />
   );
@@ -410,7 +385,6 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
       {card("review_report", reviewReportLabsSource(manager), "review_report", "review-report-lab")}
       <div key={sessionInsights.key} data-settings-group="session-insights-lab" className="mb-6"><ConfigurationForm source={sessionInsights} tocTitle={labTocTitle} /></div>
       <div key={GRAPH_NARROW_ID} data-settings-group="graph-narrow-lab" className="mb-6"><GraphNarrowLab /></div>
-      <div key={SUBAGENT_SWITCHER_LABS_ID} data-settings-group="subagent-switcher-lab" className="mb-6"><SubagentSwitcherLab /></div>
       <div key={SELECTION_MENU_LABS_ID} data-settings-group="selection-menu-lab" className="mb-6"><ConfigurationForm source={selectionMenu} tocTitle={labTocTitle} /></div>
     </>
   );

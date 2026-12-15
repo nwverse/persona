@@ -2807,14 +2807,6 @@ chat opens Persona's menu with the floating bar's actions instead of the browser
 "Comments", "The menu over selected words"); Shift + right click keeps the browser's. Off, the browser's menu is back at
 once and nothing is lost.
 
-**Subagent switcher bar** (#33014, `web/src/lib/labs-subagent-switcher.ts`) is a browser-local experiment outside the
-seen-tracking catalog, stored under `persona.labs.subagent_switcher` (`web/src/lib/labs.ts`), off by default. On, an Agent
-session that has embedded or folded subagents renders a compact one-line tab strip (`Main`, up to three active or recent
-subagents, and a `+N` overflow menu) above the transcript (`web/src/views/chat/SubagentTabBar.tsx`, lazy-loaded); clicking a
-subagent opens its transcript in the side panel, and clicking `Main` returns focus to the main session. Settings › Labs
-shows a live Before / After miniature beside the switch. Off, the bar is hidden immediately, its chunk is never fetched, and
-nothing in the conversation or subagent history changes. Graduation or removal is tracked in #33014.
-
 **Expand main chat tasks in the sidebar** (#22401) is no longer in Labs: #29760 replaced it with **Expand tasks & agents
 in sidebar** under Settings › Appearance › Icons & Navigation (`web/src/lib/sidebar-conversation-tree.ts`), off by default
 and stored in this browser. Turning it on lets Main and ordinary chats, including pinned ones, expand to their open tasks and

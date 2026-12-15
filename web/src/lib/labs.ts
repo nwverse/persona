@@ -211,24 +211,3 @@ export function workspaceLab(): boolean {
     return false;
   }
 }
-
-// Settings › Labs › "Subagent switcher bar" (#33014, docs/web/web.md "Labs"): browser-local opt-in, off by default.
-// The Labs page (lib/labs-subagent-switcher.ts) writes the same key and dispatches a storage event; a test holds them equal.
-export const SUBAGENT_SWITCHER_LAB_KEY = "persona.labs.subagent_switcher";
-const subagentSwitcherListeners = new Set<() => void>();
-
-export function subagentSwitcherLab(): boolean {
-  try {
-    return localStorage.getItem(SUBAGENT_SWITCHER_LAB_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function useSubagentSwitcherLab(): boolean {
-  return useSyncExternalStore(
-    (l) => subscribePreference(SUBAGENT_SWITCHER_LAB_KEY, subagentSwitcherListeners, () => l()),
-    subagentSwitcherLab,
-    () => false,
-  );
-}
