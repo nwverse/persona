@@ -90,6 +90,7 @@ go server/cmd/persona-carrier core
 go server/cmd/persona-hub core
 go server/cmd/persona-link core
 go server/cmd/persona-manager core
+go server/cmd/persona-memory-eval core
 go server/cmd/persona-node core
 go server/cmd/persona-projects core
 go server/cmd/personad core
@@ -171,6 +172,7 @@ go server/internal/assistant/briefingadapt core
 go server/internal/assistant/callerror core
 go server/internal/assistant/capability core
 go server/internal/assistant/capability/capabilityadapt core
+go server/internal/assistant/capabilitymatrix core
 go server/internal/assistant/captures core
 go server/internal/assistant/cardanswer core
 go server/internal/assistant/clientapps core
@@ -315,6 +317,7 @@ go server/internal/assistant/mcpwaitreport core
 go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorydream core
+go server/internal/assistant/memorylab core
 go server/internal/assistant/memorymerge core
 go server/internal/assistant/memoryread core
 go server/internal/assistant/memrecall core
@@ -367,6 +370,7 @@ go server/internal/assistant/placement/integration core
 go server/internal/assistant/platform core
 go server/internal/assistant/platform/platformtest core
 go server/internal/assistant/ports core
+go server/internal/assistant/prefscope core
 go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
 go server/internal/assistant/matter/truth core
@@ -413,6 +417,7 @@ go server/internal/assistant/sessionspatch core
 go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/settings/integration core
+go server/internal/assistant/settingsmeta core
 go server/internal/assistant/sharedelegation core
 go server/internal/assistant/sharedresources core
 go server/internal/assistant/sidebar core
