@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/extmgr/githubport"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
@@ -43,10 +42,7 @@ func (h *Manager) addConnector(c connector.Connector) error {
 	return h.connectors.Add(c)
 }
 
-// replaceConnector registers c by atomically replacing the connector already holding its id. It is the hand-off
-// path for a reserved id whose previous provider is the compiled-in module (the imessage module Remote -> the
-// official package's proc.Conn, #16271 T16271-5 follow-up): the hub-tool shadow check and the registry swap both
-// complete before the incumbent is dropped, so a refused replacement leaves the previous connector serving.
+// Check tool names before switching the registered Messages program atomically.
 func (h *Manager) replaceConnector(c connector.Connector) error {
 	if err := h.checkConnectorTools(c); err != nil {
 		return err
@@ -120,7 +116,15 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	// Snapshot the authenticated call context before any card waits: Apply may run later under the owner-resolution
 	// or durable-replay context, which carries neither (connector_call_origin.go).
 	origin := snapshotConnectorCallOrigin(ctx)
-	if inSpace(h.askerCwd(by)) { // a space conversation's writes: on the phone each time (hubglue.go inSpace)
+	// The pending write must own its inputs across detachment. Neither the
+	// caller's buffer nor the displayed card can change the approved targets.
+	if isMailAction(name) {
+		args = slices.Clone(args)
+	}
+	// A standing send rule never releases files. Ask about this send first,
+	// then confirm the exact files and recipients in the mail connector.
+	files := mailHasAttachments(name, args)
+	if inSpace(h.askerCwd(by)) || files {
 		ctx = connector.ConfirmEach(ctx)
 	}
 	// The ledger of what went out (sent_ledger.go) is told of the write with this ctx: who asked, and the card the user answered.
@@ -166,8 +170,11 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		ID: "ix_" + randomHex(6), MachineID: by.machine, SessionID: by.session,
 		Kind: proto.IxPermission, ToolName: name, Summary: summary, Format: prep.Format(), ToolInput: prep.Input(),
 		SessionTitle: "Persona", Cwd: h.askerCwd(by),
-		DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: privacyReview,
+		DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: privacyReview || files,
 		CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+	}
+	if isMailAction(name) {
+		ix.ToolInput = slices.Clone(ix.ToolInput)
 	}
 	var (
 		followRule connector.UserRule
@@ -180,7 +187,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		yes := true
 		ix.AlwaysLabel = clubFollowAlwaysLabel
 		ix.AlwaysHonored = &yes
-	} else if !workspace {
+	} else if !workspace && !files {
 		ix.AutoAllowOptions = h.autoAllowOptions(ctx, by, name, prep.Input(), privacyReview)
 	}
 	confirmEach := connector.ConfirmsEach(ctx)
@@ -210,7 +217,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!privacyReview && !confirmEach && !inSpace(ix.Cwd) && proto.AutonomousAllowed(ix, r, time.Now())) {
 				return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 			}
-			if privacyReview && r.Remembered {
+			if (privacyReview || files) && r.Remembered {
 				return "", fmt.Errorf("%w: outbound privacy review requires a fresh owner decision", approval.ErrNotApplied)
 			}
 			// Restore call context values needed by connector execution and sent-ledger recording.
@@ -798,7 +805,7 @@ func (h *Manager) startConnectors(ctx context.Context) {
 	if h.cfg.Lark.CLI != nil {
 		h.larkCLIRecovery.preferencesUnread.Store(true)
 	}
-	h.registerConnectors()
+	h.registerConfiguredConnectors()
 	h.attachExtensions(ctx) // the plugins' connectors, after the hub's own: those ids are taken
 	h.migrateIMessage(ctx)  // manager.json's imessage.machine into Settings › Extensions › Messages, once (imessage_extension.go)
 	h.applyIMessage()       // Messages on the Mac picked there, else manager.json's
@@ -806,20 +813,8 @@ func (h *Manager) startConnectors(ctx context.Context) {
 	h.connectors.Start(db.Background(ctx), h.connectorChanged, h.logf) // GitHub's old muted repositories move when the manager connects
 }
 
-// registerConnectors registers the connectors hub.json sets up.
-func (h *Manager) registerConnectors() {
-	if h.mail != nil {
-		if err := h.addConnector(mailConnector{h}); err != nil {
-			h.logf("mail connector: %v", err)
-		}
-	}
-	// GitHub on every hub that has its module (githubport): hub.json's github.auth.from_machine reads that computer's
-	// gh login; without it (or before it) the user signs in from the app with the device flow.
-	if factory := githubport.Factory(h.modules()); factory != nil {
-		if err := h.addConnector(h.newGitHubConnector(context.Background(), factory)); err != nil {
-			h.logf("github connector: %v", err)
-		}
-	}
+// registerConfiguredConnectors registers the connectors hub.json sets up.
+func (h *Manager) registerConfiguredConnectors() {
 	// lark-cli is a separate source from the optional Lark gateway extension. It
 	// is deliberately absent when lark.cli is unset, preserving existing hubs.
 	if h.cfg.Lark.CLI != nil && cliport.Available(h.modules()) {

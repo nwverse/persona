@@ -27,10 +27,10 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
-	"github.com/nwverse/persona/server/internal/extmgr/mailport"
+
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/mailwire"
+
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -65,15 +65,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	}
 	defer close(h.stopped)
 	h.ctx = ctx
-	if ms, ok := h.store.(mailStore); ok && mailport.Factory(h.modules()) != nil {
-		var err error
-		if h.mail, err = mailport.Factory(h.modules())(mailwire.Config{DataDir: h.cfg.dir, SecretKey: h.secretKeyPath(), Store: ms,
-			GoogleClientID: h.cfg.Google.ClientID, GoogleProxy: h.cfg.Google.Proxy,
-			MicrosoftClientID: h.cfg.Microsoft.ClientID, MicrosoftRedirect: h.cfg.Microsoft.RedirectURI}); err != nil {
-			h.logf("mail disabled: %v", err)
-			h.mail = nil
-		}
-	}
+	h.startMail()
 	h.initAgents()
 	h.startConnectorGate(ctx) // the connectors' registry, with the gate's rules: connector_gate and the user's own
 	h.migrateWeChatState(ctx) // into the channels' state before the assistant and the WeChat program read it
@@ -127,6 +119,7 @@ func (h *Manager) publishReady() {
 	h.moduleUpdates.Lock()
 	defer h.moduleUpdates.Unlock()
 	h.syncGitHubConnector()
+	h.syncMailConnector()
 	close(h.started)
 }
 
@@ -316,6 +309,10 @@ func (h *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	p := principalFrom(r)
+	if p.Role == "" || p.Role == "guest" || p.Role != roleExtension && p.Extension != "" {
+		writeErr(w, http.StatusForbidden, extension.ErrIdentity)
+		return
+	}
 	ctx := withPrincipal(r.Context(), p)
 	if i18n.Valid(p.Lang) {
 		ctx = i18n.With(ctx, p.Lang)
@@ -943,8 +940,8 @@ func (h *Manager) NodeConnected(machine string) {
 	if m == nil {
 		return
 	}
+	h.imessageProviderMachineOnline(machine) // retire old replies before waking the connector
 	h.connectors.MachineOnline(machine)
-	h.imessageProviderMachineOnline(machine) // the approved package's reader bridge pokes its status loop too
 	bg := context.Background()
 	h.reconcileNodePrograms(bg, m) // cua, ego and the extensions' programs on this computer (builtin_programs.go)
 }

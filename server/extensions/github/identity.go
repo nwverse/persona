@@ -1,5 +1,5 @@
-// Package github shares GitHub account, sign-in and query logic between the
-// built-in connector and standalone builds. The host owns secret storage.
+// Package github shares GitHub authentication, queries, archive and Inbox sync
+// between the built-in connector and standalone builds. The host owns storage.
 //
 //persona:layer library
 package github
@@ -97,7 +97,8 @@ func MatchesHost(saved, configured string) bool {
 // CheckRedirect preserves GitHub's signed download redirects without letting a
 // credential or device-code form follow a redirect across origins.
 func CheckRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 {
+	// A 307 or 308 must never repeat a write, even on the same origin.
+	if len(via) >= 10 || via[0].Method == http.MethodPost {
 		return http.ErrUseLastResponse
 	}
 	first := via[0]
