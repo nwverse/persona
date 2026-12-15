@@ -574,7 +574,14 @@ func TestDistBudget(t *testing.T) {
 	// Recognizing agy 1.5.31 unified OAuth token files (`antigravity-oauth-token-unified` +
 	// `antigravity-oauth-token-unified-session`) in `integrations/antigravity/{src/sign-in.ts,lib/sign-in.js,lib/inbox-policy.js}`
 	// (#32446) adds 137 B packed (478,966 B -> 479,103 B, measured on d7c198e301 with Go 1.27.1).
-	const budget = 479_103
+	// Awaiting an in-flight update and waking the idle-wait timer in `createLoader().stop()`
+	// (`integrations/runtime-sdk/lib/loader.js`, #32543) adds 86 B packed (478,966 B on main 70ef752de1 to
+	// 479,052 B, measured with Go 1.27.1).
+	// The merge keeps both raises in separate packed parts: #32446 only repacks the antigravity directory part
+	// and #32543 only the runtime-sdk directory part, and `byDirectory`/`pack` writes each directory as its own
+	// gzip stream, so the two measured deltas add exactly (478,966 + 137 + 86 = 479,189 B); the fixed-length
+	// 16-char part hashes leave index.json the same size. This is the exact combined ceiling, not a headroom raise.
+	const budget = 479_189
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

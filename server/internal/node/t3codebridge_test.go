@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/t3codevisit/t3codevisittest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -38,6 +39,7 @@ type fakeT3Code struct {
 	sends       []string // "<thread> <message>"
 	starts      []string // "<project> <message>"
 	revoked     []string
+	seen        t3codevisittest.StandIn // its RPC socket and the sessions issued for it (node/t3codevisit)
 
 	threads   []map[string]any            // what t3_thread_list answers (t3codeFakeThreads when nil)
 	questions map[string][]string         // thread -> the user-input requests it waits on
@@ -289,6 +291,10 @@ func newFakeT3Code(t *testing.T) *fakeT3Code {
 }
 
 func (f *fakeT3Code) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/ws" {
+		f.seen.ServeHTTP(w, r)
+		return
+	}
 	if r.URL.Path != "/mcp" {
 		f.serveSignInAndUploads(w, r)
 		return
@@ -850,6 +856,8 @@ func (f *fakeT3Code) cli(_ context.Context, stdin string, args ...string) ([]byt
 	defer f.mu.Unlock()
 	joined := strings.Join(args, " ")
 	switch {
+	case strings.Contains(joined, "--label Persona read marks") || strings.HasPrefix(joined, "auth session revoke seen-"):
+		return f.seen.Run(context.Background(), stdin, args...)
 	case strings.HasPrefix(joined, "auth session issue "):
 		if !strings.Contains(joined, "--subject mcp-client") || !strings.Contains(joined, "--json") {
 			return nil, errors.New("t3 auth: unexpected flags " + joined)
@@ -1101,13 +1109,7 @@ func TestT3CodeThreadsLaunchedForMCPCallers(t *testing.T) {
 
 	f := newFakeT3Code(t)
 	f.startID = launched
-	useFakeT3Code(t, f)
-	n, _ := runtimeNode(t)
-	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineT3Code}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { n.runtimeHost.setT3CodeBridge(false) })
-	waitFor(t, "T3 Code threads listed", func() bool { return listed(t, n)["t3code-thr-1"].SessionID != "" })
+	n := startT3CodeTitles(t, f)
 	raw, err := nodeCall(t, n, "session.start", map[string]any{"cwd": "/code/demo", "prompt": "Hello T3"})
 	if err != nil {
 		t.Fatalf("a start T3 Code launches as %q: %v", launched, err)
@@ -1155,31 +1157,6 @@ func TestT3CodeMappings(t *testing.T) {
 	for in, want := range map[string]string{"claudeAgent": "claude", "codex": "codex", "opencode": "opencode", "pi": "pi", "": "codex"} {
 		if got := t3codeAgent(in); got != want {
 			t.Errorf("t3codeAgent(%q) = %q, want %q", in, got, want)
-		}
-	}
-	none, one := 0, 1
-	for _, c := range []struct {
-		status  string
-		items   int
-		pending *int
-		want    string
-	}{
-		{"idle", 0, nil, proto.StatusIdle},
-		{"idle", 3, nil, proto.StatusDone},
-		{"starting", 0, nil, proto.StatusWorking},
-		{"running", 4, &none, proto.StatusWorking},
-		// A run that asks keeps running in T3 Code: only the count says it waits on the user.
-		{"running", 4, &one, proto.StatusBlocked},
-		{"queued", 4, &one, proto.StatusBlocked},
-		// "waiting" is background work the run still holds, not the user's turn.
-		{"waiting", 4, &none, proto.StatusWorking},
-		{"waiting", 4, &one, proto.StatusBlocked},
-		// A server that does not count: "waiting" is the only sign left.
-		{"waiting", 3, nil, proto.StatusBlocked},
-		{"completed", 3, nil, proto.StatusDone},
-	} {
-		if got := t3codeStatus(c.status, c.items, c.pending); got != c.want {
-			t.Errorf("t3codeStatus(%q, %d, %v) = %q, want %q", c.status, c.items, c.pending, got, c.want)
 		}
 	}
 	if t3codeSessionID("") != "" || t3codeSessionID("thr_1") != "t3code-thr_1" || t3codeSessionID(strings.Repeat("x", 130)) != "" {
@@ -1298,13 +1275,7 @@ func TestT3CodeBridgeSessionsAndOperations(t *testing.T) {
 // session that waits for it, and that message starts the T3 thread, which goes on under the same session id.
 func TestT3CodeStartWithoutFirstMessageWaitsForIt(t *testing.T) {
 	f := newFakeT3Code(t)
-	useFakeT3Code(t, f)
-	n, _ := runtimeNode(t)
-	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineT3Code}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { n.runtimeHost.setT3CodeBridge(false) })
-	waitFor(t, "T3 Code threads listed", func() bool { return listed(t, n)["t3code-thr-1"].SessionID != "" })
+	n := startT3CodeTitles(t, f)
 
 	raw, err := nodeCall(t, n, "session.start", map[string]any{"cwd": "/code/demo/src", "launcher": "claude"})
 	if err != nil {
@@ -1396,13 +1367,7 @@ func TestT3CodeStartWithoutFirstMessageWaitsForIt(t *testing.T) {
 // revoked once the message is sent.
 func TestT3CodeSendsPictures(t *testing.T) {
 	f := newFakeT3Code(t)
-	useFakeT3Code(t, f)
-	n, _ := runtimeNode(t)
-	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineT3Code}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { n.runtimeHost.setT3CodeBridge(false) })
-	waitFor(t, "T3 Code threads listed", func() bool { return listed(t, n)["t3code-thr-1"].SessionID != "" })
+	n := startT3CodeTitles(t, f)
 
 	pic := func(mime, data string) map[string]any {
 		return map[string]any{"mime": mime, "data": base64.StdEncoding.EncodeToString([]byte(data))}

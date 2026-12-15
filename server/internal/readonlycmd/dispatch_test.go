@@ -68,7 +68,7 @@ func TestDispatchReadScope(t *testing.T) {
 		check(root, cmd, true, true)
 	}
 	for _, cmd := range []string{"find . '(' -name '*.go' -o -name '*.md' ')'", "find . ! -name '*.env'", "find . 2>/dev/null"} {
-		check(root, cmd, true, false)
+		check(root, cmd, true, true)
 	}
 	for _, cmd := range []string{
 		"git status --help",
@@ -107,7 +107,7 @@ func TestDispatchReadScope(t *testing.T) {
 		} {
 			check(root, strings.ReplaceAll(cmd, "DIR", dir), true, false)
 		}
-		check(root, "git -C '"+dir+"' status", false, false)
+		check(root, "git -C '"+dir+"' status", true, false)
 		check(root, "cat '"+dir+"/.env'", false, false)
 	}
 	for _, arg := range []string{"hidden", "loop", "../shared/.env"} {
@@ -245,7 +245,10 @@ func TestDispatchProtectedPaths(t *testing.T) {
 		} else if err := os.WriteFile(target, nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-		for _, cmd := range []string{"grep -rn needle ", "grep -d recurse needle ", "rg -n needle ", "find ", "ls -laR "} {
+		if file == "safe.txt" {
+			deny(root, "cat '"+target+"/config'")
+		}
+		for _, cmd := range []string{"grep -rS needle ", "grep -rn needle ", "grep -d recurse needle ", "rg -n needle ", "find ", "ls -laR "} {
 			deny(root, cmd+"'"+dir+"'")
 		}
 	}

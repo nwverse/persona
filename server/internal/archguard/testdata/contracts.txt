@@ -6,6 +6,7 @@
 extensions/github/internal/wire
 extensions/imessage/reader/internal/wire
 extensions/lark/botcodec/internal/wire
+extensions/lark/larkauth/internal/wire
 extensions/lark/syncalgo/internal/wire
 extensions/mail/internal/wire
 internal/agentviewwire
@@ -19,10 +20,12 @@ internal/collabwire
 internal/connectorwire
 internal/devicewire
 internal/dialogwire
+internal/extension/hostmodule
 internal/extwire
 internal/githubwire
 internal/imessagewire
 internal/kbwire
+internal/larkcommentwire
 internal/larkmeetingwire
 internal/larksyncwire
 internal/linkwire
@@ -32,6 +35,7 @@ internal/nodegraphwire
 internal/nodeproto
 internal/noderunner/runnerproto
 internal/proto
+internal/readonlycmd/readonlywire
 internal/recordingwire
 internal/relayproto
 internal/repositorywire

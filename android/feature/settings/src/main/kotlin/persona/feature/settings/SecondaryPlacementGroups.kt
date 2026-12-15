@@ -94,6 +94,9 @@ internal val SecondaryAction.layoutLabel: Int get() = when (this) {
     SecondaryAction.TerminalNew -> R.string.settings_layout_action_terminal_new
     SecondaryAction.TerminalSettings -> R.string.settings_layout_action_terminal_settings
     SecondaryAction.TerminalWrap -> R.string.settings_layout_action_terminal_wrap
+    SecondaryAction.TerminalFind -> R.string.settings_layout_action_terminal_find
+    SecondaryAction.TerminalLineInput -> R.string.settings_layout_action_terminal_line_input
+    SecondaryAction.TerminalShortcuts -> R.string.settings_layout_action_terminal_shortcuts
     SecondaryAction.FileViewMode -> R.string.settings_layout_action_file_view_mode
     SecondaryAction.FileReload -> R.string.settings_layout_action_file_reload
     SecondaryAction.FileHidden -> R.string.settings_layout_action_file_hidden
@@ -106,6 +109,11 @@ internal val SecondaryAction.layoutLabel: Int get() = when (this) {
     SecondaryAction.WorkspaceGit -> R.string.settings_layout_action_workspace_git
     SecondaryAction.GitRefresh -> R.string.settings_layout_action_git_refresh
     SecondaryAction.GitHistory -> R.string.settings_layout_action_git_history
+    SecondaryAction.WorkspaceReview -> R.string.settings_layout_action_workspace_review
+    SecondaryAction.GitBranches -> R.string.settings_layout_action_git_branches
+    SecondaryAction.GitStashes -> R.string.settings_layout_action_git_stashes
+    SecondaryAction.GitPush -> R.string.settings_layout_action_git_push
+    SecondaryAction.GitStageAll -> R.string.settings_layout_action_git_stage_all
     SecondaryAction.LinkCopy -> R.string.settings_layout_action_link_copy
     SecondaryAction.LinkOpen -> R.string.settings_layout_action_link_open
 }

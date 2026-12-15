@@ -22,7 +22,7 @@ import { ChartFrame, ChartSeriesTable, LABEL_H, plotHeight } from "./ChartFrame"
 import { useTween } from "../../ui/motion";
 import { useWidth } from "../../lib/use-width";
 import { dragAxis } from "../../lib/drawer";
-import { isV17Chart } from "../../lib/extension-chart-v17";
+import { annotationText, isV17Chart } from "../../lib/extension-chart-v17";
 import { ExtensionChartV17 } from "./ExtensionChartV17";
 
 const FONT = 10.5; // axis text, px
@@ -401,13 +401,14 @@ function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
 
             {/* labels under the plot: thinned so none overlap; the first and last flush with the edges */}
             {shown.map((i) => {
-              const w = labelWidth(labels[i], FONT);
+              const text = annotationText(labels[i], plotW - 12, FONT);
+              const w = labelWidth(text, FONT);
               const anchor = xs[i] - w / 2 < 0 ? "start" : xs[i] + w / 2 > plotW ? "end" : "middle";
               const tx = anchor === "start" ? 0 : anchor === "end" ? plotW : xs[i];
               const dim = hover !== null && hover !== i;
               return (
                 <text key={i} x={tx} y={full + 13} textAnchor={anchor} fontSize={FONT} fill="var(--ink-3)" opacity={dim ? 0.55 : 1} className="tabular-nums">
-                  {labels[i]}
+                  {text}
                 </text>
               );
             })}
@@ -571,7 +572,7 @@ function RoundChart({ item, compact }: { item: UIItem; compact?: boolean }) {
   const hovered = hover !== null ? points[hover] : undefined;
   return (
     <div className={cx(compact ? "px-4 py-2" : "px-4 pt-3 pb-2.5")}>
-      {item.title && <h4 className={cx("mb-1.5 min-w-0 truncate font-medium text-ink-2", compact ? "text-[11.5px]" : "text-[12.5px]")}>{item.title}</h4>}
+      {item.title && <h4 className={cx("mb-1.5 min-w-0 truncate font-medium text-ink-2", compact ? "text-submeta" : "text-tree-row")}>{item.title}</h4>}
       <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
         <div className="relative shrink-0" style={{ width: size, height: size }}>
           <svg
@@ -614,7 +615,7 @@ function RoundChart({ item, compact }: { item: UIItem; compact?: boolean }) {
               {hovered ? (
                 <>
                   <span className="max-w-full truncate text-[10.5px] text-ink-3">{hovered.label}</span>
-                  <span className={cx("max-w-full truncate font-semibold text-ink tabular-nums", compact ? "text-[11.5px]" : "text-[13px]")}>{shareText(parts[hover!].share)}</span>
+                  <span className={cx("max-w-full truncate font-semibold text-ink tabular-nums", compact ? "text-submeta" : "text-meta")}>{shareText(parts[hover!].share)}</span>
                 </>
               ) : (
                 <CenterWords text={item.center ?? ""} compact={compact} />
@@ -628,7 +629,7 @@ function RoundChart({ item, compact }: { item: UIItem; compact?: boolean }) {
               key={i}
               onPointerEnter={() => setHover(i)}
               onPointerLeave={() => setHover(null)}
-              className={cx("flex items-center gap-2 rounded-[6px] px-1 text-[12px] whitespace-nowrap transition-opacity", hover !== null && hover !== i && "opacity-55")}
+              className={cx("flex items-center gap-2 rounded-[6px] px-1 text-label whitespace-nowrap transition-opacity", hover !== null && hover !== i && "opacity-55")}
             >
               <span aria-hidden className="inline-block size-2 shrink-0 rounded-[2px]" style={{ background: colors[i] }} />
               <span className="min-w-0 flex-1 truncate text-ink-2">{p.label}</span>
@@ -638,7 +639,7 @@ function RoundChart({ item, compact }: { item: UIItem; compact?: boolean }) {
           ))}
         </ul>
       </div>
-      {item.detail && <p className={cx("mt-1.5 text-ink-3", compact ? "text-[11px]" : "text-[11.5px]")}>{item.detail}</p>}
+      {item.detail && <p className={cx("mt-1.5 text-ink-3", compact ? "text-[11px]" : "text-submeta")}>{item.detail}</p>}
     </div>
   );
 }
@@ -648,7 +649,7 @@ function CenterWords({ text, compact }: { text: string; compact?: boolean }) {
   const [head, tail] = centerLines(text);
   return (
     <>
-      <span className={cx("max-w-full truncate font-semibold text-ink tabular-nums", compact ? "text-[12px]" : "text-[15px]")}>{head}</span>
+      <span className={cx("max-w-full truncate font-semibold text-ink tabular-nums", compact ? "text-label" : "text-[15px]")}>{head}</span>
       {tail && <span className="max-w-full truncate text-submeta leading-tight text-ink-3">{tail}</span>}
     </>
   );

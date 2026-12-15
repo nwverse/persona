@@ -1,7 +1,6 @@
-"""Compare native Core shell entries, not every button in a native source file.
+"""Compare actions in native Core shell, message and task hosts.
 
-The host ledgers name the roots; BUILDERS also names the concrete factories they
-delegate to. Anonymous controls are counted by surface and kind. Named targets,
+The slot catalog names containers, action builders and their bindings. Anonymous controls are counted by surface and kind. Named targets,
 IDs and placement keys distinguish substitutions without comparing closure bodies.
 compare() takes two path-to-text snapshots. check() reads the relevant Git blobs
 for a changed_ratchets.Change, including the result of merging onto the base.
@@ -10,55 +9,14 @@ from collections import Counter
 from functools import lru_cache
 import re
 
-from . import parity
+from . import parity, slots
 from .lexical import closing_tokens, literal
 
 
 VIEWS = 'apple/Persona/Views/'
-ASSISTANT = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/'
-ETS = 'harmony/entry/src/main/ets/'
-INDEX = ETS + 'pages/Index.ets'
+INDEX = 'harmony/entry/src/main/ets/pages/Index.ets'
 CHROME = parity.ANDROID_CHAT + 'ChatChrome.kt'
 AGENT_MENU = VIEWS + 'Chats/AgentActionMenu.swift'
-FACTORY = ETS + 'components/RemovalActions.ets'
-
-BUILDERS = {
-    VIEWS + 'Chat/ChatView.swift': {
-        'moreMenu', 'moreMenuItems', 'legacyMoreMenuItems', 'hostedMenuItems', 'hostedMenuActions', 'sessionTitleControl',
-        'pinnedAgentShortcut', 'headerRowOne', 'devChrome', 'sideHeader', 'sideHeaderRows', 'headerBack',
-        'headerBackButton', 'sideBarItems', 'infoTitleButton',
-    },
-    VIEWS + 'Assistant/AssistantTopBar.swift': {
-        'body', 'bar', 'drawerRow', 'shellBar', 'shellRow', 'classicBar', 'sidebarFace', 'knowledgeShortcut', 'newChatShortcut',
-        'namePill', 'menu', 'menuItems', 'sessionActions',
-    },
-    AGENT_MENU: {'items', 'AgentActionMenu'},
-    VIEWS + 'Assistant/AssistantSidebar.swift': {'unifiedHeader', 'topBar'},
-    VIEWS + 'Shell/UnifiedSidebar.swift': {'SidebarUsageStrip', 'UnifiedSidebarColumn'},
-    VIEWS + 'Shell/ShellView.swift': set(),
-    'apple/Persona/DesignSystem/ShellTabBar.swift': {'ShellSystemTabs'},
-    parity.ANDROID_CHAT + 'ChatScreen.kt': {'ChatPageTopBar'},
-    CHROME: {'ChatSlimHeader'},
-    ASSISTANT + 'AssistantScreen.kt': {'assistantHeaderActions'},
-    ASSISTANT + 'SidebarDrawerHeader.kt': {
-        'NarrowSidebarHead', 'NarrowSidebarHeaderTrailing', 'WideSidebarHead', 'SidebarDrawerTopBar',
-    },
-    'android/app/src/main/java/persona/android/ui/Root.kt': {'navigationItems', 'ShellTopNavigationPages'},
-    INDEX: {
-        'phoneHeader', 'compactPlaces', 'slimSessionHeader', 'quickPaletteButton', 'shellMenu', 'menus', 'personaRail',
-        'navigationMenus', 'destinationMenus', 'destinationMenuItems', 'sessionMoreButton', 'placedChatTitleActions',
-        'chatActionsMenu', 'collectChatActions', 'placedChatMenuActions', 'pinnedChatActions', 'destinationTitle',
-    },
-    ETS + 'components/ConversationHeaderShortcuts.ets': {
-        'build', 'topicsBadge', 'pinnedConversationActions', 'overflowConversationActions', 'guardConversationLayoutActions',
-    },
-    ETS + 'components/PhoneSessionHeading.ets': {'build', 'compactTitle'},
-    ETS + 'components/SessionReviewMenu.ets': {'TitleSessionActionsMenu'},
-    ETS + 'components/ShellHoverDeck.ets': {'build'},
-    FACTORY: {'buildWave40ChatActions'},
-}
-PLACEMENTS = {'apple': parity.APPLE_HEADER, 'android': parity.ANDROID_HEADER, 'harmony': parity.HARMONY_CHAT}
-PATHS = set(BUILDERS) | set(PLACEMENTS.values())
 
 
 TOKEN = re.compile(r'//[^\n]*|/\*|(?P<raw>\#+)?(?P<quote>"""|["\'`])|[\w$]+|::|==|!=|=>|\S')
@@ -196,33 +154,52 @@ def placements(path, source):
                 yield words[index + 1], literal(words[index + 3:index + 4]), words[index + 1] in hidden
 
 
-def regions(path, source):
+def task_toolbar(source, start, scope):
+    """Only the inline action row, excluding Harmony task content, forms and retry states."""
+    layout, marker = ('Row', 'boardPlacement') if scope == 'listPane' else ('Flex', 'topTaskActions')
+    for pos in range(start + 1, source.ends[start]):
+        if source.words[pos] == layout:
+            body = source.after(pos + 1, '(')
+            if source.words[body] == '{' and marker in source.words[body:source.ends[body]]:
+                yield body + 1, source.ends[body], scope
+
+
+def regions(path, source, builders):
     """Only declarations and actual action slots, never the body of a chat screen."""
     words = source.words
+    slot_owners = {name.partition('.')[0] for name in builders if '.' in name}
     for index, word in enumerate(words[:-1]):
         previous = words[index - 1] if index else ''
-        if word in BUILDERS[path] and (previous in ('struct', 'func', 'fun', 'var', 'get') or
-                                       path.endswith('.ets') and previous != '.' and words[index + 1] == '('):
+        if word in builders and (previous in ('struct', 'enum', 'func', 'fun', 'var', 'get') or
+                                 path.endswith('.ets') and previous != '.' and words[index + 1] == '('):
             if word == 'navigationItems':
                 start = words.index('listOf', index) + 1
             else:
                 start = source.body(index)
-            if start is not None:
+            if start is None:
+                continue
+            if word in ('listPane', 'detailBody'):
+                yield from task_toolbar(source, start, word)
+            else:
                 yield start + 1, source.ends[start], word
-        if path.endswith('.swift') and word in ('ToolbarItem', 'ToolbarItemGroup', 'toolbar'):
+        if path.endswith('.swift') and ('toolbar' in builders and word in ('ToolbarItem', 'ToolbarItemGroup', 'toolbar')
+                                        or word == 'pageToolbar' and word in builders):
             start = source.after(index + 1, '(')
             if words[start:start + 1] == ['{']:
-                yield index, source.ends[start] + 1, 'toolbar'
+                yield index, source.ends[start] + 1, 'pageToolbar' if word == 'pageToolbar' else 'toolbar'
         if not path.endswith('.kt'):
             continue
-        if path == CHROME and words[index:index + 4] == ['optional', '=', 'buildMap', '{']:
+        if 'optional' in builders and words[index:index + 4] == ['optional', '=', 'buildMap', '{']:
             yield index + 4, source.ends[index + 3], 'optional'
-        if previous == 'fun' or word not in ('TopAppBar', 'CenterAlignedTopAppBar', 'JTopBar', 'ChatTopBar', 'ChatActionsSheet'):
+        app_bar = word in ('TopAppBar', 'CenterAlignedTopAppBar', 'JTopBar', 'ChatTopBar', 'ChatActionsSheet')
+        if previous == 'fun' or not (app_bar or word in slot_owners):
             continue
         if words[index + 1] == '(':
             for first, end in source.arguments(index + 1):
-                if words[first] in ('actions', 'navigationIcon') and words[first + 1] == '=':
-                    yield first + 2, end, word + '.' + words[first]
+                slot = word + '.' + words[first]
+                if words[first + 1] == '=' and (slot in builders or
+                                                app_bar and words[first] in ('actions', 'navigationIcon')):
+                    yield first + 2, end, slot
         start = source.after(index + 1, '(')
         if word in ('ChatTopBar', 'JTopBar') and words[start:start + 1] == ['{']:
             yield start + 1, source.ends[start], word + '.actions'
@@ -254,7 +231,7 @@ def control(source, index):
                 target = args[position]
     if words[index] == 'onClick' and words[index - 6:index - 3] == ['.', 'id', '(']:
         name = literal(words[index - 3:index - 2]) or name
-    if modifier := fields.get('modifier'):
+    if not name and (modifier := fields.get('modifier')):
         if 'testTag' in modifier:
             tag = modifier.index('testTag')
             name = literal(modifier[tag + 2:tag + 3]) or name
@@ -264,7 +241,7 @@ def control(source, index):
     while words[after:after + 1] == ['.'] and words[after + 2:after + 3] == ['(']:
         end = source.ends[after + 2]
         if words[after + 1] in ('id', 'accessibilityIdentifier', 'testTag'):
-            name = identity(words[after + 3:end]) or name
+            name = name or identity(words[after + 3:end])
         if words[after + 1] == 'onClick':
             target = words[after + 3:end]
         after = end + 1
@@ -274,7 +251,8 @@ def control(source, index):
 CONTROLS = {
     'Button', 'NavigationLink', 'Tab', 'ShellCircleButton', 'ShellPersonaButton', 'IconButton', 'IconToggleButton',
     'JIconButton', 'JButton', 'TextButton', 'CompactSidebarIconButton', 'DropdownMenuItem', 'JAction', 'NavItem',
-    'NavigationBarItem', 'PhoneIconButton', 'MenuItem', 'onClick',
+    'NavigationBarItem', 'PhoneIconButton', 'MenuItem', 'onClick', 'QuickActionIconButton', 'barButton',
+    'messageShortcut', 'secondaryAction', 'taskPlacementButton',
 }
 FILTERED = {'collectChatActions', 'buildWave40ChatActions'}
 COLLECTIONS = FILTERED | {'menus', 'destinationMenuItems', 'pinnedChatActions', 'placedChatMenuActions',
@@ -332,6 +310,21 @@ def actions(path, source, start, end, scope, binding=''):
                     yield from actions(path, source, body + 1, source.ends[body], scope + '.' + words[after + 2], name)
                     index = source.ends[body] + 1
                     continue
+        elif path.startswith('apple/Mac/') and word in ('add', 'addItem', 'Shortcut'):
+            args = [words[left:right] for left, right in source.arguments(index + 1)]
+            if args and args[0][:2] != ['.', 'separator']:
+                target = source.fields(index + 1).get('action')
+                if word == 'Shortcut':
+                    target = args[-2]
+                elif word == 'add' and len(args) > 1 and args[1][0] == '#':
+                    target = args[1]
+                yield scope, word, ''.join(target or []), binding
+        elif path.endswith('.swift') and word in ('Action', 'AgentActionItem', 'init'):
+            fields = source.fields(index + 1)
+            if word != 'init' or 'placement' in fields or 'id' in fields:
+                yield scope, 'action', identity(fields.get('placement') or fields.get('id') or []), binding
+        elif scope == 'sideButtons' and word == 'append' and words[index + 2] == '.':
+            yield scope, 'pane', words[index + 3], binding
         elif path == AGENT_MENU and word == 'add' and words[index + 2] == '.':
             yield scope, 'add', words[index + 3], binding
         elif word in ('put', 'more') and words[index + 2] in ('HeaderAction', 'ConversationHeaderAction'):
@@ -346,15 +339,15 @@ def actions(path, source, start, end, scope, binding=''):
         index += 1
 
 
-def snapshot(files):
+def snapshot(files, catalog, parse):
     entries = Counter()
     hidden = set()
     offered = set()
-    for path in sorted(PATHS.intersection(files), key=lambda path: (path in BUILDERS, path)):
+    for path in sorted(catalog.native_paths.intersection(files), key=lambda path: (path in catalog.builders, path)):
         platform = path.split('/')[0]
         try:
-            source = Source(files[path], path.rsplit('.', 1)[1])
-            if path not in BUILDERS:
+            source = parse(files[path], path.rsplit('.', 1)[1])
+            if path not in catalog.builders:
                 for name, wire, is_hidden in placements(path, source):
                     if not name or not wire:
                         raise ValueError('missing header ID or binding')
@@ -364,7 +357,7 @@ def snapshot(files):
                         entries[path, 'default must be hidden', name, wire, ''] += 1
                 continue
             covered = 0
-            for start, end, scope in regions(path, source):
+            for start, end, scope in regions(path, source, catalog.builders[path]):
                 if start < covered:
                     continue
                 covered = end
@@ -379,8 +372,11 @@ def snapshot(files):
     return entries
 
 
-def compare(base, head):
-    added = snapshot(head) - snapshot(base)
+def compare(base, head, catalog=None):
+    catalog = catalog or slots.local()
+    # A binding-only change compares unchanged consumers with two different sets of defaults.
+    parse = lru_cache(maxsize=None)(Source)
+    added = snapshot(head, catalog, parse) - snapshot(base, catalog, parse)
     failures = []
     for (path, scope, kind, name, binding), count in sorted(added.items()):
         entry = ' '.join(dict.fromkeys(filter(None, (kind, name, binding))))
@@ -388,12 +384,17 @@ def compare(base, head):
     return failures
 
 
-def check(change):
-    touched = PATHS.intersection(change.touched)
+def check(change, catalog):
+    touched = catalog.native_paths.intersection(change.touched)
     if not touched:
         return []
-    paths = touched | {PLACEMENTS[path.split('/')[0]] for path in touched}
-    paths.update(path for path in BUILDERS if PLACEMENTS[path.split('/')[0]] in touched)
+    paths = set(touched)
+    for platform, placement in catalog.placements.items():
+        consumers = {path for path in catalog.builders if path.startswith(platform + '/')}
+        if placement in touched:
+            paths.update(consumers)
+        elif touched & consumers:
+            paths.add(placement)
     before = change.repo.blobs(change.base, sorted(paths))
     after = {**before, **change.as_merged(sorted(touched))}
 
@@ -403,4 +404,4 @@ def check(change):
                 raise ValueError(f'{path}: resolve the merge conflict before checking native hosts')
         return {path: data.decode('utf-8') for path, data in blobs.items() if data is not None}
 
-    return compare(decode(before), decode(after))
+    return compare(decode(before), decode(after), catalog)
