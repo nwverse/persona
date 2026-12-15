@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -167,14 +165,6 @@ func parkedAnswer(id string, p Parked, loc *time.Location) string {
 	return parkedAnswerForPolicy(id, p, loc, false)
 }
 
-func watchRecheckAnswer(id string, until time.Time, state assistantwire.WaitRecheckState, instruction string) string {
-	result, _ := json.Marshal(assistantwire.WaitRecheckReceipt{
-		OK: true, TodoID: assistantwire.TaskID(id), Until: until.UTC(),
-		State: state, WatchFallback: assistantwire.WatchFallbackApprovalRequired, Instruction: instruction,
-	})
-	return string(result)
-}
-
 // parkedAnswerForPolicy is what task_review answers a park of task id under the active orchestration policy.
 func parkedAnswerForPolicy(id string, p Parked, loc *time.Location, modelLed bool) string {
 	owner := ""
@@ -276,16 +266,6 @@ func (s *Service) parkedDueTold(ctx context.Context, list []superviseSignal) {
 	}
 }
 
-// decisionEndsPark: a decision from source is the owner's own call: written or chosen by them in the apps or on a
-// card of the task's (manual), their answer to a question card of its agent (card), or their reply in its topic
-// (thread). Not an agent's note, a supervisor's answer to a routed card or the hub's default at a deadline (agent),
-// and not what the hub or an extension writes of a task's outcome (outcome, reported): none of those is what a task
-// parked for the owner or for someone else waits for, and its supervisor is not woken for them.
-func decisionEndsPark(source string) bool { return parkwatch.DecisionEndsPark(source) }
-
-// parkWaitsForDecision reports whether the park waits on an answer an owner decision may end.
-func parkWaitsForDecision(on string) bool { return parkwatch.WaitForDecision(on) }
-
 // decidedPark is the latest park of v that a recorded decision ended (parkDecided), whatever was reviewed since: a
 // review that followed it, parking it again included, does not mean its supervisor heard of the decision, so the
 // decision is told until a supervision message carried it (DecidedTold). nil when no park of v was ended so.
@@ -321,7 +301,7 @@ func (s *Service) parkDecided(ctx context.Context, row db.TodoDecisionRow) {
 
 // endParkOnDecision is parkDecided's work: an error only when the ledger could not be written.
 func (s *Service) endParkOnDecision(ctx context.Context, row db.TodoDecisionRow) error {
-	if !decisionEndsPark(row.Source) {
+	if !parkwatch.DecisionEndsPark(row.Source) {
 		return nil
 	}
 	t, ok := s.todoNow(row.TodoID)
@@ -330,7 +310,7 @@ func (s *Service) endParkOnDecision(ctx context.Context, row db.TodoDecisionRow)
 	}
 	v, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
 		r := v.decisionPark()
-		if r == nil || !parkWaitsForDecision(r.WaitingOn) ||
+		if r == nil || !parkwatch.WaitForDecision(r.WaitingOn) ||
 			!row.CreatedAt.IsZero() && row.CreatedAt.Before(r.At.Truncate(time.Microsecond)) {
 			return false // not parked for an answer, or parked again after this decision (parkDecidedRetry)
 		}
@@ -366,7 +346,7 @@ func (s *Service) endParkOnDecision(ctx context.Context, row db.TodoDecisionRow)
 // legacy reconciliation must not run ahead of an answer that is stored, pending or unknown.
 func (s *Service) parkDecidedRetry(ctx context.Context, t Todo) bool {
 	r := t.Supervision.decisionPark()
-	if t.DoneAt != nil || r == nil || !parkWaitsForDecision(r.WaitingOn) {
+	if t.DoneAt != nil || r == nil || !parkwatch.WaitForDecision(r.WaitingOn) {
 		return false
 	}
 	st := s.todoDB()
@@ -379,7 +359,7 @@ func (s *Service) parkDecidedRetry(ctx context.Context, t Todo) bool {
 		return true
 	}
 	for i := len(list) - 1; i >= 0; i-- {
-		if d := list[i]; decisionEndsPark(d.Source) && !d.CreatedAt.Before(r.At.Truncate(time.Microsecond)) {
+		if d := list[i]; parkwatch.DecisionEndsPark(d.Source) && !d.CreatedAt.Before(r.At.Truncate(time.Microsecond)) {
 			if err := s.endParkOnDecision(ctx, d); err != nil {
 				s.logf("task %s: decision %s on a parked task: %v (tried again on the next look)", t.ID, d.ID, err)
 			}
