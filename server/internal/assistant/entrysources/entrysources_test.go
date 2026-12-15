@@ -71,6 +71,8 @@ type todoRow struct{ project, supervisor, direction string }
 
 // fakeHost is the root's side: the settings, the guests, the to-do book, the leaders, the sessions, the ledger's list
 // and the memory recall, each a value a test sets. It records every call but Store's, in order, with its arguments.
+// RecallMemory and JournalMemory record each entry by its id (JournalMemory with its extension), marked "and more"
+// when the entry carries any other field.
 type fakeHost struct {
 	store     platform.Store
 	owner     string
@@ -136,7 +138,7 @@ func (h *fakeHost) ListEntries(_ context.Context, p proto.AssistantEntriesParams
 	return h.page, h.listErr
 }
 func (h *fakeHost) RecallMemory(_ context.Context, session string, entries []proto.AssistantEntry) []proto.AssistantEntry {
-	h.call("RecallMemory %s %v", session, idsOf(entries))
+	h.call("RecallMemory %s %v", session, itemsOf(entries))
 	if h.recall == nil {
 		return entries
 	}
@@ -158,12 +160,17 @@ func (h *fakeHost) JournalMemory(_ context.Context, session, role, scene string,
 	h.call("JournalMemory %s %q %s %v", session, role, scene, delivered)
 }
 
-func idsOf(entries []proto.AssistantEntry) []string {
-	ids := []string{}
+// itemsOf is each entry's id, marked "and more" when the entry carries any other field.
+func itemsOf(entries []proto.AssistantEntry) []string {
+	items := []string{}
 	for _, e := range entries {
-		ids = append(ids, string(e.ID))
+		item := string(e.ID)
+		if !reflect.DeepEqual(e, proto.AssistantEntry{ID: e.ID}) {
+			item += " and more"
+		}
+		items = append(items, item)
 	}
-	return ids
+	return items
 }
 
 // rig is the component on a fake Host over a ledger, the owner's machine "box".
