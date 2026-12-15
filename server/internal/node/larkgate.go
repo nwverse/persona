@@ -246,7 +246,8 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 			origin:         origin,
 			cwd:            cwd,
 			config:         cfg,
-			risk:           n.larkCLIRisk(cfg),
+			risk:           n.larkCLIRiskIn(ctx, cfg, false),
+			readonlyRisk:   n.larkCLIRiskIn(ctx, cfg, true),
 			enforceOpGate:  opGateApplies(),
 			hasManagedWrapper: func(g proto.CommandGate) bool {
 				return n.hasGateUsageWrapper(gwLaunchCwd, g)
@@ -538,6 +539,10 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	ix.Kind, ix.ToolName = proto.IxPermission, cmp.Or(title, "Bash")
 	ix.GatedCommand = summarizeGatedCommand(cfg.Gates, v, command)
 	lang := i18n.From(ctx)
+	// The approval concerns the surrounding shell operation, not the local query.
+	if gatewayTier2 != nil && len(ask) == 1 && ask[0].localQuery {
+		ix.GatedCommand.Risk = proto.GatedCommandUnknown
+	}
 	if ix.GatedCommand.Risk == proto.GatedCommandUnknown {
 		ix.Summary = gatedCommandFallback(lang, ix.GatedCommand, command)
 	} else {
