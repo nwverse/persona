@@ -85,6 +85,14 @@ func (h *Manager) botEventFrom(ctx context.Context, payload []byte, api botport.
 		b.line = done
 		b.mu.Unlock()
 		go h.botMessage(ev, env.Event, time.Now(), prev, done, queued)
+	case botcard.EventDocumentComment:
+		if botcard.FromOfficialConnection(ctx) {
+			var ev botcard.DocumentCommentEvent
+			if err := json.Unmarshal(env.Event, &ev); err != nil {
+				return nil, err
+			}
+			h.queueDocumentComment(api, env.Header.AppID, env.Header.EventID, botcard.MsTime(env.Header.CreateTime), ev)
+		}
 	case botcard.EventCardAction:
 		h.bots.mu.Lock()
 		current := h.bots.acceptBotEventLocked(api, env.Header.AppID)

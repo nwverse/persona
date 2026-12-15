@@ -37,6 +37,8 @@ type Client interface {
 	Send(ctx context.Context, idType, id, msgType, content, uuid string) (string, error)
 	SendUser(ctx context.Context, openID, msgType, content, uuid string) (messageID, chatID string, err error)
 	Reply(ctx context.Context, messageID, msgType, content, uuid string, inThread bool) (string, error)
+	ReadDocumentComment(ctx context.Context, target botcard.DocumentCommentTarget, replyID string) (botcard.DocumentComment, error)
+	ReplyDocumentComment(ctx context.Context, target botcard.DocumentCommentTarget, text string) (string, error)
 	AnswerContent(ctx context.Context, text string) (msgType, content string, err error)
 	UploadImage(ctx context.Context, filename string, data []byte) (string, error)
 	React(ctx context.Context, messageID, emoji string) (string, error)
