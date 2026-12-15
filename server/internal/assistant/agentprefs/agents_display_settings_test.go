@@ -342,6 +342,32 @@ func TestDisplaySettingsReadUnknownWordsAsUnset(t *testing.T) {
 	}
 }
 
+// What an earlier version saved is read back: the keys are written out as users' stores already hold them, not taken
+// from the constants, so a key whose text changed, and with it every saved choice, fails here.
+func TestDisplaySettingsReadWhatEarlierVersionsSaved(t *testing.T) {
+	st := &platformtest.MemStore{}
+	c, _ := newPrefs(t, st)
+	for key, v := range map[string]string{
+		"agents.show_botmux": `false`, "agents.use_herdr_tab_name": `true`, "agents.sort_by_activity": `true`,
+		"agents.show_filter": `true`, "agents.keep_seen_unread": `true`, "agents.hide_agent_introduced_unread": `true`,
+		"agents.grouping": `"space"`, "agents.row_style": `"cards"`,
+	} {
+		st.SetRaw(key, []byte(v))
+	}
+	got, err := c.ReadDisplay(context.Background())
+	want := assistantwire.AgentsDisplay{ShowBotmux: false, Configured: true, UseHerdrTabName: true, SortByActivity: true,
+		ShowFilter: true, KeepSeenUnread: true, HideAgentIntroducedUnread: true, Grouping: "space", Sort: "updated",
+		RowStyle: "cards"}
+	if err != nil || got != want {
+		t.Fatalf("saved choices: %+v %v, want %+v", got, err, want)
+	}
+	st.SetRaw("agents.sort", []byte(`"structural"`))
+	want.Sort, want.SortByActivity = "structural", false
+	if got, err := c.ReadDisplay(context.Background()); err != nil || got != want {
+		t.Fatalf("saved sort: %+v %v, want %+v", got, err, want)
+	}
+}
+
 // The BotMux Owner Union ID is read with the settings, saved trimmed and handed to the computers after it was saved;
 // a refused id reaches none of it, and a read that fails fails the answer.
 func TestDisplaySettingsKeepTheBotmuxOwner(t *testing.T) {
