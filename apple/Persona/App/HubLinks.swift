@@ -40,14 +40,18 @@ final class HubLink: Identifiable {
         #endif
     }
 
-    @ObservationIgnored lazy var uiPlacements = UIPlacementReader(
-        scope: Self.placementScope, region: ConversationHeaderPlacement.region,
-        additionalRegions: [MessageProcessBlock.registration(on: Self.placementScope)]
-            + (Self.placementScope == .mac ? [] : [MessageFooterPlacement.region, ComposerActionPlacement.region])
-            + (Self.placementScope == .iPhone ? [PhoneTabPlacement.region] : [])
-            + SecondaryPlacementRegion.registrations(on: Self.placementScope)
-    )
+    @ObservationIgnored lazy var uiPlacements = Self.placementReader(for: Self.placementScope)
     private var placementsCredential: String?
+
+    static func placementReader(for placementScope: AppleUIPlacementScope) -> UIPlacementReader {
+        UIPlacementReader(
+            scope: placementScope, region: ConversationHeaderPlacement.region,
+            additionalRegions: [MessageProcessBlock.registration(on: placementScope)]
+                + (placementScope == .mac ? [] : [MessageFooterPlacement.region, ComposerActionPlacement.region])
+                + (placementScope == .iPhone ? [PhoneTabPlacement.region] : [])
+                + SecondaryPlacementRegion.registrations(on: placementScope)
+        )
+    }
 
     var uiPlacementProjection: UIPlacementProjection? {
         placementsCredential == config.token ? uiPlacements.projection : nil

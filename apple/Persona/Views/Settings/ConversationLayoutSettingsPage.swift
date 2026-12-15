@@ -118,11 +118,13 @@ private enum PublicLayoutGroup: String {
                 Action(id: $0.id, title: $0.title, defaultVisibility: $0.defaultVisibility(on: scope))
             }
         case .messages:
-            MessageFooterPlacement.allCases.map { Action(id: $0.id, title: $0.title, defaultVisibility: $0.nativeVisibility) }
+            MessageFooterPlacement.allCases.map {
+                Action(id: $0.id, title: $0.title, defaultVisibility: $0.nativeVisibility, fixedPosition: $0 == .selectMessages)
+            }
         case .composer:
             ComposerActionPlacement.allCases.map {
                 Action(id: $0.id, title: $0.title, defaultVisibility: $0.nativeVisibility,
-                       fixedPosition: $0.defaultVisibility == .hidden)
+                       fixedPosition: $0.fixedPosition != nil)
             }
         case .phoneTabs:
             [Action(id: PhoneTabPlacement.messages, title: "Messages [Quote Views 4da199]", defaultVisibility: MessagesPreference.shared.shows ? .pinned : .hidden)]

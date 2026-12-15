@@ -68,21 +68,19 @@ public enum ComposerActionPlacement: String, CaseIterable, Sendable {
 
     /// The catalog starts new bindings hidden. Registering a control that already shipped must
     /// preserve its native position until the owner makes a choice for this device.
-    public var nativeVisibility: UIPlacementVisibility {
+    public var fixedPosition: UIPlacementVisibility? {
         switch self {
         case .referenceKnowledge, .referenceTodo, .referenceInbox, .camera, .scanDocument,
              .glassesPhoto, .extensionPrompts: .more
         case .voiceCall, .pinConversationModel: .pinned
-        default: defaultVisibility
+        default: nil
         }
     }
 
-    public func visibility(in projection: UIPlacementProjection?) -> UIPlacementVisibility {
-        projection?.deviceVisibility(of: id) ?? nativeVisibility
-    }
+    public var nativeVisibility: UIPlacementVisibility { fixedPosition ?? defaultVisibility }
 
     public func shows(in projection: UIPlacementProjection?) -> Bool {
-        visibility(in: projection) != .hidden
+        (projection?.deviceVisibility(of: id) ?? nativeVisibility) != .hidden
     }
 
     public static func attachment(module: ModuleID, action: String) -> Self? {
