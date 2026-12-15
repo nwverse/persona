@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -24,6 +25,26 @@ class CountDeltaTests(unittest.TestCase):
         with patch.object(delta, "failures", side_effect=[result(head), result(before)]), \
                 patch.object(delta.subprocess, "run"), redirect_stdout(StringIO()):
             return delta.check(Path.cwd(), "base")
+
+    def test_guard_diagnostic_only_matches_the_first_error_line(self):
+        # Go 1.27 -json events from #32544, with the continuation text shortened.
+        test = "TestAssistantRootOnlyShrinks"
+        events = [
+            dict(Action="output", Test=test, OutputType="error",
+                 Output="    assistant_root_test.go:654: Violated: RULE assistant-root-src-lines internal/assistant "
+                        "has 308812 source lines, above its limit 307727: baseline 307727 + 0 allowances in the "
+                        "tree; 308824 at the merge base\n"),
+            dict(Action="output", Test=test, OutputType="error-continue", Output="        Fix: Move code. GOOD example\n"),
+            dict(Action="output", Test=test, OutputType="error-continue", Output="        Verify: go test\n"),
+            dict(Action="fail", Test=test), dict(Action="fail"),
+        ]
+        with patch.object(delta.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            run.return_value.stdout = "\n".join(json.dumps(dict(event, Package="archguard")) for event in events)
+            errors, _ = delta.failures(Path.cwd(), "base")["archguard", test]
+        self.assertEqual(errors, Counter([lines(308812)]))
+        self.assertTrue(delta.inherited(test, Counter([lines(308824)]), errors))
+        self.assertIsNone(delta.over_limit(test, lines(308812).rstrip() + ". WHY reason. FIX advice. GOOD example\n"))
 
     def test_existing_excess_can_shrink_or_stay_flat(self):
         for actual in (308812, 308824):

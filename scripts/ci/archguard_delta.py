@@ -52,6 +52,8 @@ def failures(root, base, only=()):
 
 def over_limit(test, message):
     """Match whole count diagnostics. Named additions and baseline edits stay literal."""
+    # guardDiagnostic in server/internal/archguard/archguard_test.go cuts at ". FIX " and ". WHY ".
+    # Go 1.27 marks only the resulting "Violated: ..." line as OutputType == "error".
     if test == "TestAssistantRootOnlyShrinks":
         match = re.fullmatch(
             r"Violated: RULE assistant-root-((?:test-)?files|fields|(?:src|test)-lines) internal/assistant "
