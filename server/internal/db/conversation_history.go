@@ -262,7 +262,50 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 	}
 	query := conversationItemsQuery(newest)
 	var out []conversationlog.Item
-	err := pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+	err := d.visitConversationItems(ctx, machine, session, history, query, []any{machine, session, history, after, through, limit}, func(row conversationlog.Item) error {
+		out = append(out, row)
+		return nil
+	})
+	return out, err
+}
+
+// VisitConversationHighlights streams only candidates for the compact timeline, in source order.
+// Keep keys, not payloads, in the CTE so a result can match a call anywhere in the range.
+// Drive indexed lookups from the candidates. A semi-join can rescan the CTE per row
+// when statistics do not know this conversation yet (#19453).
+// Include incomplete text for the caller's safety check and legacy supervision text for
+// ParseInjected. The suffix match includes namespaced tools. The transcript classifier makes the final decision.
+// Postgres cannot decode escaped NULs. Replace them only in the filter, never in the returned bytes.
+func (d *DB) VisitConversationHighlights(ctx context.Context, machine, session, history string, through int, tools, pending, starred []string, visit func(conversationlog.Item) error) error {
+	const query = `WITH meta AS MATERIALIZED (
+		SELECT i.item_id, i.seq, i.position, x.kind, x.tool_use_id,
+			x.kind = 'tool_use' AND x.tool_name LIKE ANY($4) AS relevant,
+			(x.role = 'user' AND x.kind IN ('text','image'))
+				OR (x.kind = 'text' AND (NOT i.complete OR position('persona-supervision'::bytea IN i.payload)>0))
+				OR x.wake OR x.supervision_user OR x.injected IS NOT NULL OR x.fold IS NOT NULL
+				OR i.item_id = ANY($6) OR (x.kind = 'tool_use' AND x.tool_use_id = ANY($5)) AS keep
+		FROM conversation_items i
+		CROSS JOIN LATERAL json_to_record(replace(convert_from(i.payload,'UTF8'),'\u0000','\ufffd')::json)
+			AS x(role text, kind text, tool_use_id text, tool_name text, wake bool, supervision_user bool, injected json, fold json)
+		WHERE i.machine_id=$1 AND i.session_id=$2 AND i.seq<=$3
+	)
+	SELECT i.payload,i.complete,i.source_bytes FROM meta m
+	CROSS JOIN LATERAL (
+		SELECT payload,complete,source_bytes FROM conversation_items
+		WHERE machine_id=$1 AND session_id=$2 AND seq=m.seq AND position=m.position AND item_id=m.item_id LIMIT 1
+	) i
+	WHERE m.keep OR m.relevant OR
+		(m.kind='tool_result' AND m.tool_use_id IN (SELECT tool_use_id FROM meta WHERE relevant))
+	ORDER BY m.seq,m.position,m.item_id`
+	patterns := make([]string, len(tools))
+	for i, tool := range tools {
+		patterns[i] = "%" + tool
+	}
+	return d.visitConversationItems(ctx, machine, session, history, query, []any{machine, session, through, patterns, pending, starred}, visit)
+}
+
+func (d *DB) visitConversationItems(ctx context.Context, machine, session, history, query string, args []any, visit func(conversationlog.Item) error) error {
+	return pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var current string
 		if err := tx.QueryRow(ctx, `SELECT history FROM conversation_histories WHERE machine_id=$1 AND session_id=$2`, machine, session).Scan(&current); err != nil {
 			return err
@@ -270,7 +313,7 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 		if current != history {
 			return ErrConversationHistoryChanged
 		}
-		rows, err := tx.Query(ctx, query, machine, session, history, after, through, limit)
+		rows, err := tx.Query(ctx, query, args...)
 		if err != nil {
 			return err
 		}
@@ -284,11 +327,12 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 			if err := json.Unmarshal(raw, &row.Item); err != nil {
 				return err
 			}
-			out = append(out, row)
+			if err := visit(row); err != nil {
+				return err
+			}
 		}
 		return rows.Err()
 	})
-	return out, err
 }
 
 // ConversationItemsContaining returns up to limit durable items of the expected generation

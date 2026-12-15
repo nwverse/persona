@@ -722,6 +722,10 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 	return out, coveragePartial, payloadIncomplete, err == nil
 }
 
+type highlightStore interface {
+	VisitConversationHighlights(context.Context, string, string, string, int, []string, []string, []string, func(conversationlog.Item) error) error
+}
+
 // historyUserInputs serves user_inputs=1 directly from durable conversation_items
 // when [0, end] is completely covered, fresh against the live session revision,
 // and every item that affects the projection retains its semantic fields.
@@ -749,66 +753,45 @@ func (s *Component) historyUserInputs(ctx context.Context, st PageStore, h *db.C
 	if !conversationlog.Covers(h.Coverage, 0, end) {
 		return nil, false
 	}
-	const (
-		batchLimit = 5000
-		maxBatches = 20
-	)
-	var (
-		compact    transcript.CompactInputIndex
-		all        []proto.Item
-		useCompact = p.MetaOnly && !p.Highlights
-	)
-	after := 0
-	read, cancel := s.DurableRead(ctx) // one bound for every batch: the reader waits for all of them
+	var compact transcript.CompactInputIndex
+	var highlights *transcript.CompactHighlightIndex
+	if p.MetaOnly && p.Highlights {
+		highlights = transcript.NewCompactHighlightIndex(p.PendingToolUseIDs, p.StarredItemIDs)
+	}
+	var all []proto.Item // only previews need the bodies across turns
+	read, cancel := s.DurableRead(ctx)
 	defer cancel()
-	for batch := 0; after < end; batch++ {
-		if batch >= maxBatches {
-			return nil, false
+	err := visitUserInputRows(read, st, h, end, p, func(row conversationlog.Item) error {
+		if row.Item.Fold != nil || !row.Complete && !userInputRowSafe(row, p.MetaOnly && !p.Highlights) {
+			return errors.New("incomplete user input data")
 		}
-		rows, err := st.ConversationItems(read, h.MachineID, h.SessionID, h.History, after, end, batchLimit, false)
-		if err != nil {
-			s.historyDurableReadFailed(ctx, read, h, "user inputs", err)
-			return nil, false
+		switch {
+		case highlights != nil:
+			highlights.Add([]proto.Item{row.Item})
+		case p.MetaOnly:
+			compact.Add([]proto.Item{row.Item})
+		default:
+			all = append(all, row.Item)
 		}
-		if len(rows) == 0 {
-			break
-		}
-		chunk := make([]proto.Item, 0, len(rows))
-		for _, row := range rows {
-			if row.Item.Fold != nil {
-				return nil, false
-			}
-			if !row.Complete && !userInputRowSafe(row, useCompact) {
-				return nil, false
-			}
-			chunk = append(chunk, row.Item)
-		}
-		if useCompact {
-			compact.Add(chunk)
-		} else {
-			all = append(all, chunk...)
-		}
-		lastSeq := rows[len(rows)-1].Item.Seq
-		if lastSeq <= after {
-			return nil, false
-		}
-		after = lastSeq
-		if len(rows) < batchLimit {
-			break
-		}
+		return nil
+	})
+	if err != nil {
+		s.historyDurableReadFailed(ctx, read, h, "user inputs", err)
+		return nil, false
 	}
 	var index proto.UserInputIndex
 	switch {
-	case useCompact:
+	case highlights != nil:
+		index = highlights.Index(h.History)
+	case p.MetaOnly:
 		index = compact.Index(h.History)
-	case p.Highlights:
-		positions := transcript.UserInputPositionsWithHighlights(all, p.MetaOnly, p.PendingToolUseIDs, p.StarredItemIDs)
-		if positions == nil {
-			positions = []proto.UserInputPosition{}
-		}
-		index = proto.UserInputIndex{Total: len(positions), Inputs: positions, History: h.History}
 	default:
-		positions := transcript.UserInputPositions(all)
+		var positions []proto.UserInputPosition
+		if p.Highlights {
+			positions = transcript.UserInputPositionsWithHighlights(all, false, p.PendingToolUseIDs, p.StarredItemIDs)
+		} else {
+			positions = transcript.UserInputPositions(all)
+		}
 		if positions == nil {
 			positions = []proto.UserInputPosition{}
 		}
@@ -816,6 +799,41 @@ func (s *Component) historyUserInputs(ctx context.Context, st PageStore, h *db.C
 	}
 	out, err := json.Marshal(index)
 	return out, err == nil
+}
+
+func visitUserInputRows(ctx context.Context, st PageStore, h *db.ConversationHistory, end int, p Params, visit func(conversationlog.Item) error) error {
+	if projected, ok := st.(highlightStore); ok && p.MetaOnly && p.Highlights {
+		return projected.VisitConversationHighlights(ctx, h.MachineID, h.SessionID, h.History, end,
+			transcript.HighlightToolNames(), p.PendingToolUseIDs, p.StarredItemIDs, visit)
+	}
+	const (
+		batchLimit = 5000
+		maxBatches = 20
+	)
+	after := 0
+	for batch := 0; after < end; batch++ {
+		if batch >= maxBatches {
+			return errors.New("user input page limit exceeded")
+		}
+		rows, err := st.ConversationItems(ctx, h.MachineID, h.SessionID, h.History, after, end, batchLimit, false)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if err := visit(row); err != nil {
+				return err
+			}
+		}
+		if len(rows) < batchLimit {
+			break
+		}
+		lastSeq := rows[len(rows)-1].Item.Seq
+		if lastSeq <= after {
+			return errors.New("user input page did not advance")
+		}
+		after = lastSeq
+	}
+	return nil
 }
 
 // userInputRowSafe reports whether an incomplete durable row still preserves every
