@@ -1661,12 +1661,7 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 		out := expandKnownVars(s, vars)
 		return out, !strings.Contains(out, "$")
 	}
-	if g.Command == "ol" && len(env) == 0 && (len(args) == 1 && slices.Contains([]string{"status", "events", "help", "--help", "--version"}, args[0]) || slices.Equal(args, []string{"events", "list"})) {
-		for i := range args {
-			if literal == nil || !literal(i) {
-				return larkCall{}, "", false
-			}
-		}
+	if larkgateport.LocalQuery(g.Command, args, env, literal) {
 		return larkCall{localQuery: true, Method: "LOCAL", Path: "/local/" + strings.Join(args, "/")}, "", true
 	}
 	// A literal method is part of the call's identity: even a previously
@@ -1923,7 +1918,7 @@ func isSafeFilterInvocation(base string, args []string) bool {
 	case "date":
 		return safeDateArgs(args)
 	case "uniq":
-		return safeUniqArgs(args)
+		return larkgateport.SafeUniqArgs(args)
 	default:
 		return true
 	}
@@ -2033,45 +2028,6 @@ func safeDateArgs(args []string) bool {
 		}
 		// GNU and BSD date treat any positional operand not starting with '+' as a clock-setting timestamp.
 		if !strings.HasPrefix(arg, "+") {
-			return false
-		}
-	}
-	return true
-}
-
-// safeUniqArgs rejects uniq invocations with a second positional operand, which uniq writes to as its output file.
-func safeUniqArgs(args []string) bool {
-	operands := 0
-	afterEnd := false
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if !afterEnd && arg == "--" {
-			afterEnd = true
-			continue
-		}
-		if !afterEnd && strings.HasPrefix(arg, "--") {
-			if !strings.Contains(arg, "=") {
-				switch arg {
-				case "--skip-fields", "--skip-chars", "--check-chars":
-					i++
-				}
-			}
-			continue
-		}
-		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			for j := 1; j < len(arg); j++ {
-				switch arg[j] {
-				case 'f', 's', 'w':
-					if j+1 == len(arg) {
-						i++
-					}
-					j = len(arg)
-				}
-			}
-			continue
-		}
-		operands++
-		if operands > 1 {
 			return false
 		}
 	}

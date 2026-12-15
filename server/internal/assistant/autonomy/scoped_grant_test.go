@@ -171,3 +171,31 @@ func TestScopedGrantPreparedSwitch(t *testing.T) {
 		t.Fatal(list, err)
 	}
 }
+
+func TestScopedGrantIssuanceFailureKeepsCommittedResult(t *testing.T) {
+	ctx := t.Context()
+	engine, store := NewEngine(), newMemSettingStore()
+	ix := proto.Interaction{Kind: proto.IxPermission, MachineID: "machine", SessionID: "session", ToolName: "persona_settings", ToolInput: []byte(`{"key":"extension.example.enabled","action":"set","value":true}`)}
+	resolve := func(context.Context) (TrustDecision, string, bool) {
+		return EvaluateCallerTrust(NewCallerContext("guided", "machine", "session").WithRoles(true, false, false, false)), "todo", true
+	}
+	calls := 0
+	request := true
+	op := approval.Operation{
+		ScopedSwitch: func() (string, string, string, bool, bool) {
+			return "extension.example.enabled", "install", "revision", true, request
+		},
+		Apply: func(context.Context, proto.Resolution) (string, error) { calls++; return "enabled", nil },
+	}
+	if _, handled, err := engine.PrepareSwitch(ctx, rejectGrantWrite{store}, ix, &op, resolve); handled || err != nil {
+		t.Fatal("owner approval required")
+	}
+	yes := true
+	if text, err := op.Apply(ctx, proto.Resolution{Allow: &yes}); text != "enabled" || err != nil || calls != 1 {
+		t.Fatalf("committed switch: %q %v, calls=%d", text, err, calls)
+	}
+	request = false
+	if _, handled, err := engine.PrepareSwitch(ctx, store, ix, &op, resolve); handled || err != nil || calls != 1 {
+		t.Fatal("failed issuance authorized another switch")
+	}
+}

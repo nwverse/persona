@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -166,8 +167,12 @@ func (e *Engine) PrepareSwitch(ctx context.Context, st SettingStore, ix proto.In
 			if err != nil {
 				return text, err
 			}
-			_, err = e.issueGrant(actx, st, g, r)
-			return text, err
+			// The switch has committed. A missing grant must only cause another
+			// owner check on a later call, never a retry of the committed change.
+			if _, err := e.issueGrant(actx, st, g, r); err != nil {
+				slog.WarnContext(actx, "Extension switch applied without a follow-up grant")
+			}
+			return text, nil
 		}
 		return approval.Outcome{}, false, nil
 	}
@@ -188,4 +193,13 @@ func (e *Engine) PrepareSwitch(ctx context.Context, st SettingStore, ix proto.In
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	return approval.Outcome{Text: text}, true, errors.Join(err, e.complete(finish, st, entry.ID, in))
+}
+
+// RetireTodo revokes approvals after a terminal task transition or deletion.
+func (e *Engine) RetireTodo(st SettingStore, id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := e.RevokeTodo(ctx, st, id); err != nil {
+		slog.WarnContext(ctx, "Could not revoke closed task grants")
+	}
 }
