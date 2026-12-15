@@ -8,6 +8,8 @@ import { isAside } from "./conversation-origins";
 import { currentHeaders, ownerHeaders, sameManager } from "./manager-choice";
 import type { AssistantInfo, Session } from "./types";
 
+export { canHandoffDirection, type DirectionHandoffEligibilityOptions } from "./direction-handoff-gate";
+
 export type DirectionHandoffCarry = "summary" | "none";
 export type DirectionHandoffOldPolicy = "archive" | "keep";
 
@@ -34,15 +36,6 @@ export interface DirectionHandoffResponse {
   transferred_todos: number;
   direction_name?: string;
   project?: string;
-}
-
-export interface DirectionHandoffEligibilityOptions {
-  assistant?: Pick<AssistantInfo, "main" | "background_supervisor" | "leaders" | "manager"> | null;
-  main?: boolean;
-  leader?: boolean;
-  builtIn?: boolean;
-  external?: boolean;
-  readOnly?: boolean;
 }
 
 const DISALLOWED_TARGET_ORIGINS = new Set(["aside", "subagent", "meeting", "weekly_review"]);
@@ -76,29 +69,6 @@ export function buildDirectionHandoffBody(req: DirectionHandoffRequest = {}): Di
   const channel = req.channel?.trim();
   if (channel) body.channel = channel;
   return body;
-}
-
-/** Whether `session` is an active conversation-backed direction that can be handed off. */
-export function canHandoffDirection(
-  session: Session | null | undefined,
-  opts: DirectionHandoffEligibilityOptions = {},
-): boolean {
-  if (!session || !session.session_id || opts.readOnly || opts.main || opts.builtIn || opts.external) {
-    return false;
-  }
-  const assistant = opts.assistant;
-  if (assistant && (session.session_id === assistant.main || isBackgroundSupervisor(assistant, session.session_id))) {
-    return false;
-  }
-  const isLeader = opts.leader ?? Boolean(assistant?.leaders?.includes(session.session_id));
-  if (!isLeader) return false;
-  if (session.assistant === false || session.archived || session.deleted || session.space || session.is_subagent) {
-    return false;
-  }
-  if (session.manager && assistant?.manager && !sameManager(session.manager, assistant.manager)) {
-    return false;
-  }
-  return true;
 }
 
 /** Filters existing conversations that are eligible targets to take over `directionId`. */
