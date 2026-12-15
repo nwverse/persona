@@ -76,7 +76,7 @@ export interface Handoff {
   /** Launch claimed or prerequisites just cleared; show starting even while the to-do view still reads "queued". */
   startingFromQueue?: boolean;
   /** The task has no Agent and never will: closed before one started, or deleted since (no `todo`; only once its own
-   *  read answered 404, store.ts lookUpTodo). */
+   *  read answered 404, lib/todo-lookup.ts). */
   ended?: boolean;
   /** The caught-up list has no row for the task and its own read has not settled it yet: neither starting nor gone. */
   checking?: boolean;

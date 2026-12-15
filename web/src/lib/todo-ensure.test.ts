@@ -10,6 +10,11 @@ describe("ensureTodo", () => {
   const notFound = () => new Response(JSON.stringify({ error: "not found", code: "todo_not_found" }), { status: 404, headers: { "Content-Type": "application/json" } });
   let rowAnswer: (id: string) => Response = notFound;
 
+  const settle = async () => {
+    await vi.dynamicImportSettled(); // the row read loads with the first row the list leaves out
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+
   beforeEach(() => {
     reset();
     listReads = 0;
@@ -34,12 +39,11 @@ describe("ensureTodo", () => {
     }));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await settle(); // a row read a test started finishes inside it
     reset();
     vi.unstubAllGlobals();
   });
-
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
   it("coalesces concurrent unknown ids into one forced full read and records the confirmation", async () => {
     await Promise.all([ensureTodo("todo_missing_a", 5), ensureTodo("todo_missing_b", 5)]);

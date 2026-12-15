@@ -308,7 +308,7 @@ view gives the row a quiet completion cue.
 The Web's list keeps every open to-do but only the first 20 closed ones by `created_at`. A task made weeks ago and
 closed a minute ago is not in it. A hand-off card took a caught-up list without its row for proof of deletion and said
 "This task no longer exists" for a closed task. Ask the row itself (`GET /api/v1/todos/{id}`, `lookUpTodo` in
-`lib/store.ts`): a closed row joins the older closed rows, and only a 404 makes it gone. A failed read decides nothing.
+`lib/todo-lookup.ts`): a closed row joins the older closed rows, and only a 404 makes it gone. A failed read decides nothing.
 Keep the card's `ensureTodo` trigger off anything that flips with a list read in flight: when its gone state came and went
 with `todoRefreshing`, each read re-armed the next one and the page read the full list dozens of times a second.
 

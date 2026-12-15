@@ -116,7 +116,7 @@ export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | unde
     },
   }) : undefined;
   // a caught-up list without the row does not prove it gone: the list keeps only the newest closed to-dos. The row's
-  // own read does (store.ts lookUpTodo): it brings a closed row in, or answers 404 for a deleted one.
+  // own read does (lib/todo-lookup.ts): it brings a closed row in, or answers 404 for a deleted one.
   const deleted = !todo && Boolean(planned?.deleted);
   const checking = !todo && !deleted && !failure && missing === "gone";
   const ended = !failure && (todo ? Boolean(todo.done_at) : deleted);
