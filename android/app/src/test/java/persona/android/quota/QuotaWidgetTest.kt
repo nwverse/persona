@@ -36,6 +36,15 @@ class QuotaWidgetTest {
     private val now = Instant.parse("2026-01-10T10:00:00Z")
     private val demo = demoSnapshot(now).display(now.epochSecond, false, true)
 
+    @Test fun removedWidgetsDoNotStartBackgroundWorkFromStaleBroadcasts() {
+        val widget = QuotaWidget()
+        assertTrue(QuotaWidget.ids(context).isEmpty())
+        for (action in listOf(QuotaWidget.REFRESH, QuotaWidget.NEXT_PAGE, AppWidgetManager.ACTION_APPWIDGET_UPDATE)) {
+            widget.onReceive(context, Intent(action).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 7))
+            assertNull(widget.goAsync())
+        }
+    }
+
     @Test fun packageChangeRebroadcastDoesNotScheduleAnotherRead() {
         val store = QuotaStore(context)
         assertTrue(store.claimRefresh(1000, false))
