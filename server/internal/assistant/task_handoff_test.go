@@ -70,6 +70,9 @@ func taskHandoffTestStart(t *testing.T, s *Service, f *fakeHub, tool string) str
 
 func taskHandoffTestCall(t *testing.T, s *Service, f *fakeHub, tool string, args json.RawMessage) string {
 	t.Helper()
+	if tool == "task_plan" {
+		seedVerifiedOwnerTurn(t, s, f, "server", "conv1", "Inspect the regression")
+	}
 	if _, err := s.runTool(context.Background(), "server", "conv1", tool, args); err != nil {
 		t.Fatal(err)
 	}

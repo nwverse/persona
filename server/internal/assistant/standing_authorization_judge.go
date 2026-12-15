@@ -3,8 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
@@ -46,22 +44,13 @@ func assessStandingWith(ctx context.Context, m jsonModel, ix proto.Interaction, 
 	if !a.WithinTask || !a.Complete || !a.Proceed {
 		return a, nil
 	}
-	if strings.TrimSpace(a.Reason) == "" || len(a.Actions) == 0 {
-		return standingCardAssessment{}, errors.New("incomplete standing action classification")
+	actions, err := cardpolicy.StandingValidateAssessment(ix, a.Reason, a.Actions)
+	if err != nil {
+		return standingCardAssessment{}, err
 	}
-	for _, action := range a.Actions {
-		if !cardpolicy.StandingKnownAction(action) {
-			return standingCardAssessment{}, errors.New("unknown standing action classification")
-		}
-	}
+	a.Actions = actions
 	if ix.Kind == proto.IxQuestion {
-		hasOptions := true
-		for _, q := range ix.Questions {
-			if len(q.Options) == 0 {
-				hasOptions = false
-			}
-		}
-		if hasOptions {
+		if cardpolicy.StandingAllQuestionsHaveOptions(ix) {
 			raw, _ := json.Marshal(out.Answers)
 			answers, err := interactionAnswers(ix, raw)
 			if err != nil {
@@ -69,35 +58,14 @@ func assessStandingWith(ctx context.Context, m jsonModel, ix proto.Interaction, 
 			}
 			a.Answers = answers
 		} else {
-			a.Answers = map[string]string{}
-			for _, q := range ix.Questions {
-				var answer string
-				if json.Unmarshal(out.Answers[q.Question], &answer) != nil || strings.TrimSpace(answer) == "" {
-					return standingCardAssessment{}, errors.New("missing standing question answer")
-				}
-				if len(q.Options) > 0 && checkOptions(q, answer) != nil {
-					return standingCardAssessment{}, errors.New("invalid standing question answer")
-				}
-				a.Answers[q.Question] = answer
+			answers, err := cardpolicy.StandingDecodeFreeformAnswers(ix, out.Answers, checkOptions)
+			if err != nil {
+				return standingCardAssessment{}, err
 			}
+			a.Answers = answers
 		}
-		for _, q := range ix.Questions {
-			answer := a.Answers[q.Question]
-			for _, picked := range strings.Split(answer, ", ") {
-				if cardpolicy.StandingNegativeAnswer(picked) {
-					return standingCardAssessment{}, errors.New("standing answer holds off the action")
-				}
-				for _, option := range q.Options {
-					if option.Label == picked && option.Action != "" {
-						return standingCardAssessment{}, errors.New("selected answer has a runtime action")
-					}
-				}
-			}
-		}
-	}
-	for _, action := range cardpolicy.StandingSensitiveActions(standingCardText(ix)) {
-		if !slices.Contains(a.Actions, action) {
-			a.Actions = append(a.Actions, action)
+		if err := cardpolicy.StandingValidateAnswers(ix, a.Answers); err != nil {
+			return standingCardAssessment{}, err
 		}
 	}
 	return a, nil
@@ -108,22 +76,9 @@ func standingAssessmentAllowed(grant StandingAuthorization, a standingCardAssess
 }
 
 func (s *Service) assessStandingInteraction(ctx context.Context, ix proto.Interaction, task string, directory ...string) (standingCardAssessment, error) {
-	if action, _, question, ok := standingInteractionAction(ix); ok {
-		answers := map[string]string{question: ""}
-		if ix.Kind == proto.IxQuestion && len(ix.Questions[0].Options) > 0 {
-			picked := ""
-			for _, option := range ix.Questions[0].Options {
-				if !cardpolicy.StandingNegativeAnswer(option.Label) {
-					if picked != "" {
-						return standingCardAssessment{}, errors.New("ambiguous confirmation options")
-					}
-					picked = option.Label
-				}
-			}
-			if picked == "" {
-				return standingCardAssessment{}, errors.New("no affirmative confirmation option")
-			}
-			answers[question] = picked
+	if action, answers, ok, err := cardpolicy.StandingPlainConfirmation(ix); ok {
+		if err != nil {
+			return standingCardAssessment{}, err
 		}
 		return standingCardAssessment{WithinTask: true, Complete: true, Proceed: true, Actions: []string{action}, Answers: answers, Reason: "Plain action confirmation"}, nil
 	}

@@ -214,8 +214,10 @@ func (d *DB) UpdateTaskPlanIfUnchanged(ctx context.Context, id, from, to string,
 }
 
 // UpdateTaskPlanWithSettingRevision moves a plan atomically only while the named JSONB setting's
-// revision equals expectedRev (0 matches an absent row or unset revision). Locking the setting row
-// FOR SHARE serializes admission with concurrent CompareSetting writers.
+// revision equals expectedRev (0 matches an absent row or unset revision). Taking the shared
+// setting-key advisory lock and FOR SHARE serializes admission with concurrent CompareSetting writers
+// even when the setting row does not exist yet; rechecking after the UPDATE also guards against
+// uncoordinated inserts while waiting on the task_plans row lock.
 func (d *DB) UpdateTaskPlanWithSettingRevision(ctx context.Context, id, from, to string, tasks json.RawMessage, at time.Time, previous *time.Time, settingKey string, expectedRev int64) (bool, error) {
 	var moved bool
 	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
@@ -242,10 +244,10 @@ func (d *DB) UpdateTaskPlanWithSettingRevision(ctx context.Context, id, from, to
 			}
 			rows = tag.RowsAffected()
 		}
+		if err := checkSettingRevisionTx(ctx, tx, d.settingsTable(), settingKey, expectedRev); err != nil {
+			return err
+		}
 		if rows == 0 {
-			if err := checkSettingRevisionTx(ctx, tx, d.settingsTable(), settingKey, expectedRev); err != nil {
-				return err
-			}
 			return nil
 		}
 		moved = true
@@ -255,6 +257,9 @@ func (d *DB) UpdateTaskPlanWithSettingRevision(ctx context.Context, id, from, to
 }
 
 func checkSettingRevisionTx(ctx context.Context, tx pgx.Tx, table, key string, expectedRev int64) error {
+	if err := lockSettingKeyTx(ctx, tx, key, false); err != nil {
+		return err
+	}
 	var curRev int64
 	err := tx.QueryRow(ctx, `SELECT COALESCE((value->>'revision')::bigint, 0) FROM `+table+` WHERE key = $1 FOR SHARE`, key).Scan(&curRev)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -301,8 +306,14 @@ func (d *DB) EditStartedPlanTaskWithSettingRevision(ctx context.Context, id stri
 			return tx.QueryRow(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans WHERE id = $1`, id).
 				Scan(&row.ID, &row.Conversation, &row.Tasks, &row.State, &row.CreatedAt, &row.UpdatedAt)
 		}
-		changed = err == nil
-		return err
+		if err != nil {
+			return err
+		}
+		if cerr := checkSettingRevisionTx(ctx, tx, d.settingsTable(), settingKey, expectedRev); cerr != nil {
+			return cerr
+		}
+		changed = true
+		return nil
 	})
 	if err != nil || row.ID == "" {
 		return nil, false, err

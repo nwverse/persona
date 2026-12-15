@@ -30,6 +30,7 @@ func (n *Node) gitIdentity(ctx context.Context, cwd string) (proto.RepositoryIde
 	result := proto.RepositoryIdentity{Version: 1, Cwd: realPath(dir), PathResolved: true}
 	root, err := git(ctx, result.Cwd, "rev-parse", "--show-toplevel")
 	if err != nil && strings.Contains(err.Error(), "not a git repository (or any ") {
+		result.NonRepoVerified = true
 		return result, nil
 	} else if err != nil {
 		return proto.RepositoryIdentity{}, err

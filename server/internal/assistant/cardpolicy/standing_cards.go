@@ -3,9 +3,13 @@ package cardpolicy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"path"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -248,4 +252,318 @@ func StandingInteractionAction(ix proto.Interaction) (action, target, question s
 		action = "spend"
 	}
 	return action, target, question, true
+}
+
+// StandingQuestionHasNoOptions reports whether ix has a question matching question with no selectable options.
+func StandingQuestionHasNoOptions(ix proto.Interaction, question string) bool {
+	for _, q := range ix.Questions {
+		if q.Question == question {
+			return len(q.Options) == 0
+		}
+	}
+	return false
+}
+
+// Quoted paths stay whole: unsupported quoting, shell expansion and ambiguous paths remain manual.
+var (
+	standingPathToken   = lazyre.New("\"[^\"]*\"|'[^']*'|`[^`]*`|[^\\s\"'`()<>;,!?。；，！？]+") // i18n-ignore: punctuation separates paths in incoming text
+	standingPRReference = lazyre.New(`(?i)https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*|(?:\bPR\s*#?|#)([1-9][0-9]*)`)
+)
+
+// StandingCardPaths extracts candidate filesystem paths mentioned in ix, returning false on unsupported quoting or shell syntax.
+func StandingCardPaths(ix proto.Interaction) ([]string, bool) {
+	texts := []string{ix.Plan, ix.Summary, ix.Reason}
+	for _, q := range ix.Questions {
+		texts = append(texts, q.Question, q.Header)
+		for _, option := range q.Options {
+			texts = append(texts, option.Label, option.Description, option.Action)
+		}
+	}
+	var paths []string
+	for _, text := range texts {
+		for _, token := range standingPathToken.FindAllString(text, -1) {
+			if strings.ContainsAny(token[:1], "\"'`") && strings.ContainsAny(token, "~$") {
+				return nil, false
+			}
+			token = strings.Trim(token, "\"'`")
+			if strings.HasPrefix(token, "https://") || strings.HasPrefix(token, "http://") {
+				if strings.ContainsAny(token, "$;|&`\\*?[]<>(){}") || strings.IndexFunc(token, unicode.IsSpace) >= 0 {
+					return nil, false
+				}
+				continue
+			}
+			if !strings.ContainsAny(token, "/~$\\") && token != "." && token != ".." {
+				continue
+			}
+			if strings.ContainsAny(token, "\\*?[];|&<>=()") || strings.IndexFunc(token, unicode.IsSpace) >= 0 {
+				return nil, false
+			}
+			paths = append(paths, token)
+		}
+	}
+	return paths, true
+}
+
+// StandingNormalizePathToken expands known safe session variables ($HOME/$PWD) and resolves relative paths against cwd.
+func StandingNormalizePathToken(token, cwd string) (string, bool) {
+	for _, variable := range []struct{ name, value string }{
+		{"${HOME}", "~"}, {"$HOME", "~"}, {"${PWD}", cwd}, {"$PWD", cwd},
+	} {
+		if token == variable.name || strings.HasPrefix(token, variable.name+"/") {
+			token = variable.value + strings.TrimPrefix(token, variable.name)
+			break
+		}
+	}
+	if strings.ContainsAny(token, "$\\{}") || strings.Contains(token, "~") && token != "~" && !strings.HasPrefix(token, "~/") {
+		return "", false
+	}
+	if !path.IsAbs(token) && token != "~" && !strings.HasPrefix(token, "~/") {
+		token = cwd + "/" + token
+	}
+	return token, true
+}
+
+// StandingCardTarget extracts a unique GitHub PR reference from ix, returning false if multiple distinct PRs appear.
+func StandingCardTarget(ix proto.Interaction) (string, bool) {
+	var target string
+	for _, match := range standingPRReference.FindAllStringSubmatch(StandingCardText(ix), -1) {
+		next := match[0]
+		if match[1] != "" {
+			next = "#" + match[1]
+		}
+		if target != "" && target != next {
+			if strings.HasSuffix(target, "/pull/"+strings.TrimPrefix(next, "#")) {
+				continue
+			}
+			if strings.HasSuffix(next, "/pull/"+strings.TrimPrefix(target, "#")) {
+				target = next
+				continue
+			}
+			return "", false
+		}
+		target = next
+	}
+	return target, true
+}
+
+type standingPRSnapshot struct {
+	PR *struct {
+		URL            string `json:"url"`
+		Number         int    `json:"number"`
+		HeadOID        string `json:"head_oid"`
+		State          string `json:"state"`
+		Draft          bool   `json:"draft"`
+		Mergeable      string `json:"mergeable"`
+		ChecksComplete bool   `json:"checks_complete"`
+		Checks         []struct {
+			State string `json:"state"`
+		} `json:"checks"`
+	} `json:"pr"`
+}
+
+// StandingKnownConditions reports whether every condition in conditions is independently verifiable.
+func StandingKnownConditions(conditions []string) bool {
+	for _, c := range conditions {
+		if c != "ci_green" && c != "no_conflicts" {
+			return false
+		}
+	}
+	return true
+}
+
+// StandingActionRequiresHeadMatch reports whether action requires the local HEAD OID to match the PR head.
+func StandingActionRequiresHeadMatch(action string) bool {
+	parts := strings.Split(action, ",")
+	return slices.Contains(parts, "push") || slices.Contains(parts, "deploy-test")
+}
+
+// StandingPRConditionsValid decodes the git.pr JSON response and checks target, open/non-draft PR state,
+// and ci_green/no_conflicts, returning the PR head OID on success.
+func StandingPRConditionsValid(raw json.RawMessage, target string, conditions []string) (string, bool) {
+	var snapshot standingPRSnapshot
+	if json.Unmarshal(raw, &snapshot) != nil || snapshot.PR == nil {
+		return "", false
+	}
+	pr := snapshot.PR
+	if target != "" && pr.URL != target && "#"+strconv.Itoa(pr.Number) != target {
+		return "", false
+	}
+	if len(conditions) == 0 {
+		return pr.HeadOID, true
+	}
+	if pr.HeadOID == "" || pr.Draft || pr.State != "OPEN" {
+		return "", false
+	}
+	for _, c := range conditions {
+		switch c {
+		case "no_conflicts":
+			if pr.Mergeable != "MERGEABLE" {
+				return "", false
+			}
+		case "ci_green":
+			if !pr.ChecksComplete || len(pr.Checks) == 0 || len(pr.Checks) >= 100 {
+				return "", false
+			}
+			for _, check := range pr.Checks {
+				if check.State != "pass" {
+					return "", false
+				}
+			}
+		}
+	}
+	return pr.HeadOID, true
+}
+
+// StandingPlainConfirmation picks the unique affirmative option on a plain confirmation card.
+func StandingPlainConfirmation(ix proto.Interaction) (action string, answers map[string]string, matched bool, err error) {
+	act, _, question, ok := StandingInteractionAction(ix)
+	if !ok {
+		return "", nil, false, nil
+	}
+	answers = map[string]string{question: ""}
+	if ix.Kind == proto.IxQuestion && len(ix.Questions[0].Options) > 0 {
+		picked := ""
+		for _, option := range ix.Questions[0].Options {
+			if !StandingNegativeAnswer(option.Label) {
+				if picked != "" {
+					return "", nil, true, errors.New("ambiguous confirmation options")
+				}
+				picked = option.Label
+			}
+		}
+		if picked == "" {
+			return "", nil, true, errors.New("no affirmative confirmation option")
+		}
+		answers[question] = picked
+	}
+	return act, answers, true, nil
+}
+
+// StandingValidateAnswers verifies that selected question answers are affirmative and carry no runtime actions.
+func StandingValidateAnswers(ix proto.Interaction, answers map[string]string) error {
+	for _, q := range ix.Questions {
+		for _, picked := range strings.Split(answers[q.Question], ", ") {
+			if StandingNegativeAnswer(picked) {
+				return errors.New("standing answer holds off the action")
+			}
+			for _, option := range q.Options {
+				if option.Label == picked && option.Action != "" {
+					return errors.New("selected answer has a runtime action")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// CachedIdentityReader wraps read in a per-call cache keyed by (machine, directory).
+func CachedIdentityReader(read func(machine, dir string) (proto.RepositoryIdentity, bool)) func(machine, dir string) (proto.RepositoryIdentity, bool) {
+	type entry struct {
+		id proto.RepositoryIdentity
+		ok bool
+	}
+	cache := map[[2]string]entry{}
+	return func(machine, dir string) (proto.RepositoryIdentity, bool) {
+		key := [2]string{machine, dir}
+		if c, seen := cache[key]; seen {
+			return c.id, c.ok
+		}
+		id, ok := read(machine, dir)
+		cache[key] = entry{id: id, ok: ok}
+		return id, ok
+	}
+}
+
+// StandingCardQuestionText returns the combined question prompt text of ix for decision logging.
+func StandingCardQuestionText(ix proto.Interaction) string {
+	if ix.Kind != proto.IxQuestion {
+		return ix.Plan
+	}
+	questions := make([]string, 0, len(ix.Questions))
+	for _, q := range ix.Questions {
+		questions = append(questions, q.Question)
+	}
+	return strings.Join(questions, "\n")
+}
+
+// StandingCardResolution builds the assistant-approved proto.Resolution for ix from answers, answer text, and reason.
+func StandingCardResolution(ix proto.Interaction, answers map[string]string, answer, reason string) proto.Resolution {
+	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: answer + "\n" + reason}
+	if ix.Kind == proto.IxQuestion {
+		r.Answers = make(map[string]string, len(answers))
+		for q, picked := range answers {
+			if picked == "" || StandingQuestionHasNoOptions(ix, q) {
+				picked = answer + "\n" + reason
+			}
+			r.Answers[q] = picked
+		}
+		return r
+	}
+	approve := true
+	r.Approve, r.Mode, r.Feedback = &approve, "default", answer+"\n"+reason
+	return r
+}
+
+// StandingValidateAssessment validates model-assessed standing actions and augments them with deterministic sensitive actions.
+func StandingValidateAssessment(ix proto.Interaction, reason string, actions []string) ([]string, error) {
+	if strings.TrimSpace(reason) == "" || len(actions) == 0 {
+		return nil, errors.New("incomplete standing action classification")
+	}
+	for _, action := range actions {
+		if !StandingKnownAction(action) {
+			return nil, errors.New("unknown standing action classification")
+		}
+	}
+	out := slices.Clone(actions)
+	for _, action := range StandingSensitiveActions(StandingCardText(ix)) {
+		if !slices.Contains(out, action) {
+			out = append(out, action)
+		}
+	}
+	return out, nil
+}
+
+// StandingDecodeFreeformAnswers decodes freeform question answers when options are omitted.
+func StandingDecodeFreeformAnswers(ix proto.Interaction, raw map[string]json.RawMessage, checkOptions func(proto.Question, string) error) (map[string]string, error) {
+	out := make(map[string]string, len(ix.Questions))
+	for _, q := range ix.Questions {
+		var answer string
+		if json.Unmarshal(raw[q.Question], &answer) != nil || strings.TrimSpace(answer) == "" {
+			return nil, errors.New("missing standing question answer")
+		}
+		if len(q.Options) > 0 && checkOptions != nil && checkOptions(q, answer) != nil {
+			return nil, errors.New("invalid standing question answer")
+		}
+		out[q.Question] = answer
+	}
+	return out, nil
+}
+
+// StandingAllQuestionsHaveOptions reports whether every question on ix provides explicit options.
+func StandingAllQuestionsHaveOptions(ix proto.Interaction) bool {
+	for _, q := range ix.Questions {
+		if len(q.Options) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// StandingFormatCardLines renders the plain-text summary lines for a standing-authorization approval card.
+func StandingFormatCardLines(title, note, addedLabel string, addedMessageScopes [][2]string, fields [][2]string) string {
+	var lines []string
+	quotes := make(map[string]string, len(addedMessageScopes))
+	for _, pair := range addedMessageScopes {
+		lines = append(lines, pair[0], "")
+		quotes[pair[0]+"\n"+pair[1]] = pair[1]
+	}
+	lines = append(lines, title, note)
+	for _, f := range fields {
+		v := f[1]
+		if quote, ok := quotes[v]; ok && f[0] == addedLabel {
+			v = quote
+		}
+		lines = append(lines, f[0]+" · "+v)
+	}
+	return strings.Join(lines, "\n")
 }

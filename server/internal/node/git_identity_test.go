@@ -40,7 +40,7 @@ func TestGitIdentityAcrossWorktreesAndClones(t *testing.T) {
 	if main.Root != realPath(f.local) || worktree.Cwd != realPath(tree) {
 		t.Fatalf("physical paths: %+v %+v", main, worktree)
 	}
-	if info, err := f.node.gitIdentity(context.Background(), t.TempDir()); err != nil || info.IsRepo || info.Version != 1 {
+	if info, err := f.node.gitIdentity(context.Background(), t.TempDir()); err != nil || info.IsRepo || !info.NonRepoVerified || info.Version != 1 {
 		t.Fatalf("plain directory: %+v %v", info, err)
 	}
 	if status := runPullGit(t, f.local, "status", "--porcelain"); status != "" {

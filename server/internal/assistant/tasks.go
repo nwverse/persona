@@ -156,13 +156,15 @@ type PlanTask struct {
 	// assistant.start_requested_tasks on it starts without the card's "Start".
 	UserRequested          bool `json:"user_requested,omitempty"`
 	OwnerRequestedVerified bool `json:"owner_requested_verified,omitempty"`
+	OwnerDelivery          bool `json:"owner_delivery,omitempty"`
 	// OwnerStep declares spending (money), speaking as the owner (outward), or irreversible work (irreversible).
 	// Irreversible plans always wait for the owner's Start. Other steps can be released by the autonomous policy.
 	OwnerStep string `json:"owner_step,omitempty"`
 	Why       string `json:"why,omitempty"`
 	// OwnerStarted: the owner tapped Start on the plan's card (POST …/start), as against the hub starting it without
 	// asking; the hub's, never what a tool call or an edit says. What a suggested rule counts (rule_suggest.go, #4929).
-	OwnerStarted bool `json:"owner_started,omitempty"`
+	OwnerStarted  bool   `json:"owner_started,omitempty"`
+	LaunchClaimID string `json:"launch_claim_id,omitempty"`
 	// MemoryTopic: the categories the plan's words were tagged with when they made it wait for the owner's Start
 	// (task_plan's confirmation decision, #13532): a start carries a sensitive memory entry only when it is OwnerStarted
 	// and this carries every one of the entry's categories (memory_handoff.go). The hub's: set when the plan is made,
@@ -758,11 +760,6 @@ func (s *Service) movePlanWithStandingRevision(ctx context.Context, p *TaskPlan,
 	if writer, ok := s.store().(interface {
 		UpdateTaskPlanWithSettingRevision(context.Context, string, string, string, json.RawMessage, time.Time, *time.Time, string, int64) (bool, error)
 	}); ok {
-		if from == planOpen && p.State != planOpen {
-			defer func() {
-				// callers inspect moved before broadcast; planPushOver runs on success below
-			}()
-		}
 		p.UpdatedAt = time.Now().UTC()
 		moved, err := writer.UpdateTaskPlanWithSettingRevision(ctx, p.ID, from, p.State, marshalPlanTasks(p.Tasks), p.UpdatedAt, previous, standingAuthorizationsKey, expectedRev)
 		if moved && err == nil && from == planOpen && p.State != planOpen {
@@ -1098,7 +1095,7 @@ func (s *Service) planAutoStartReasons(ctx context.Context, tasks []PlanTask, gr
 			reasons[i] = "read-only"
 		case s.pureReadOnlyRolePipeline(ctx, t):
 			reasons[i] = "read-only role pipeline"
-		case requested && t.UserRequested:
+		case requested && t.OwnerRequestedVerified:
 			reasons[i] = "requested by the user this turn"
 		case trustedTask(trusted, t):
 			reasons[i] = "trusted directory or repository"

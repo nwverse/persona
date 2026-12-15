@@ -168,14 +168,16 @@ func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session stri
 		return nil, false
 	}
 	var res struct {
-		Items []proto.Item `json:"items"`
+		Items    []proto.Item `json:"items"`
+		Partial  bool         `json:"partial"`
+		Fallback bool         `json:"fallback"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "turns": 1, "lazy_images": true}, &res); err != nil {
 		return nil, false
 	}
-	if len(res.Items) == 0 || len(res.Items) >= sharedelegation.HandoffTurnMost {
+	if res.Partial || res.Fallback || len(res.Items) == 0 || len(res.Items) >= sharedelegation.HandoffTurnMost {
 		return nil, false
 	}
 	if scheduledTurn(res.Items) {

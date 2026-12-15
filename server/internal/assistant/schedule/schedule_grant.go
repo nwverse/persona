@@ -590,7 +590,7 @@ func isScheduledTurnFirstItem(first proto.Item) bool {
 		case proto.SourcePatrol, proto.SourceFollowup, proto.SourceScheduledTask,
 			proto.SourceAutoContinue, proto.SourceWeeklyReview, proto.SourceOwnerWordsProgress,
 			proto.SourceMeeting, proto.SourceExtension, proto.SourceNotice,
-			proto.SourceSideConversation, proto.SourceSupervision:
+			proto.SourceConversation, proto.SourceSideConversation, proto.SourceSupervision:
 			return true
 		}
 	}
@@ -705,9 +705,6 @@ func (c *Component) TurnProvenance(ctx context.Context, machine, session string)
 		return TurnScheduled
 	}
 	if first.Source != nil || first.Injected != nil || first.From != "" || first.Task != nil || prompts.ItemSource(first) != nil {
-		if src := prompts.ItemSource(first); src != nil && src.Kind == proto.SourceConversation && first.From == "" && first.Task == nil && first.Injected == nil {
-			return TurnInteractive
-		}
 		return TurnUnknown
 	}
 	return TurnInteractive

@@ -545,6 +545,7 @@ func TestRolePipelineSummaryClearsReworkAfterPass(t *testing.T) {
 func TestTrustedWriteRolePipelinePlanAutoStarts(t *testing.T) {
 	st := &pipelinePlanStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}, rp: newPipelineTestStore()}
 	s, f := newQuietServiceOn(t, st)
+	seedVerifiedOwnerTurn(t, s, f, s.mainMachine(t.Context()), "conv1", "Implement the fix")
 	enablePipeline(t, s, nil)
 	if err := s.store().PutSetting(t.Context(), trustSetting, []string{trustKey(PlanTask{Machine: "box", Cwd: "/code/app"})}); err != nil {
 		t.Fatal(err)

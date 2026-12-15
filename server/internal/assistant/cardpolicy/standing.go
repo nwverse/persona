@@ -80,6 +80,48 @@ const (
 	MaxRevokedScopesBytes = 16384
 )
 
+// RevokedScopeSelector names one retained revocation for selective owner-approved reconciliation.
+// All fields stay unexported; JSON unmarshaling accepts machine_id, directory, and optional resolved_cwd.
+type RevokedScopeSelector struct {
+	machine     string
+	directory   string
+	resolvedCwd string
+}
+
+// NewRevokedScopeSelector constructs a selector for selective revocation removal.
+func NewRevokedScopeSelector(machine, directory, resolvedCwd string) RevokedScopeSelector {
+	return RevokedScopeSelector{machine: machine, directory: directory, resolvedCwd: resolvedCwd}
+}
+
+func (s *RevokedScopeSelector) UnmarshalJSON(raw []byte) error {
+	var w struct {
+		MachineID   string `json:"machine_id"`
+		Directory   string `json:"directory"`
+		ResolvedCwd string `json:"resolved_cwd,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return err
+	}
+	*s = RevokedScopeSelector{machine: w.MachineID, directory: w.Directory, resolvedCwd: w.ResolvedCwd}
+	return nil
+}
+
+// RevokedScopeInput carries a removed or active directory grant's coordinates plus any verified identity
+// captured while the grant was live (used as fallback if the node is offline during revocation).
+type RevokedScopeInput struct {
+	machine       string
+	directory     string
+	savedIdentity *proto.RepositoryIdentity
+}
+
+// NewRevokedScopeInput constructs a RevokedScopeInput for standing revocation updates or capacity checks.
+func NewRevokedScopeInput(machine, directory string, savedIdentity *proto.RepositoryIdentity) RevokedScopeInput {
+	return RevokedScopeInput{machine: machine, directory: directory, savedIdentity: savedIdentity}
+}
+
+// ValidRepoIdentity reports whether id is a well-formed, normalized version-1 repository identity.
+func ValidRepoIdentity(id proto.RepositoryIdentity) bool { return validRepoIdentity(id) }
+
 func validRepoIdentity(id proto.RepositoryIdentity) bool {
 	if id.Version != 1 || !path.IsAbs(id.Cwd) || id.Cwd != path.Clean(id.Cwd) {
 		return false
@@ -94,12 +136,22 @@ func validRepoIdentity(id proto.RepositoryIdentity) bool {
 
 func (r RevokedScope) identity() proto.RepositoryIdentity {
 	return proto.RepositoryIdentity{
-		Version:   1,
-		IsRepo:    r.isRepo,
-		Cwd:       r.resolvedCwd,
-		Root:      r.root,
-		CommonDir: r.commonDir,
+		Version:         1,
+		PathResolved:    true,
+		NonRepoVerified: !r.isRepo,
+		IsRepo:          r.isRepo,
+		Cwd:             r.resolvedCwd,
+		Root:            r.root,
+		CommonDir:       r.commonDir,
 	}
+}
+
+// Label returns a concise human-readable identifier for approval cards and audit descriptions.
+func (r RevokedScope) Label() string {
+	if r.hasIdentity && r.resolvedCwd != "" && r.resolvedCwd != r.directory {
+		return fmt.Sprintf("%s:%s (%s)", r.machine, r.directory, r.resolvedCwd)
+	}
+	return fmt.Sprintf("%s:%s", r.machine, r.directory)
 }
 
 // NewRevokedScope builds a RevokedScope preserving the exact validated machine and directory names.
@@ -119,43 +171,77 @@ func NewRevokedScope(machine, directory string, id *proto.RepositoryIdentity) (R
 	return sc, true
 }
 
-// AppendRevokedScope appends sc, upgrades an existing (machine, directory) entry with a captured identity,
-// and compacts verified redundant narrower scopes on the same machine without ever evicting uncovered denials.
+// scopeProvablySubsumes reports whether broader provably covers every coordinate narrower protects,
+// including physical descendants AND (when narrower is a Git repository) all external linked worktrees
+// sharing narrower's CommonDir. A non-Git parent never subsumes a child Git repository.
+func scopeProvablySubsumes(broader, narrower RevokedScope) bool {
+	if broader.machine != narrower.machine || !broader.hasIdentity || !narrower.hasIdentity {
+		return false
+	}
+	b, n := broader.identity(), narrower.identity()
+	if !validRepoIdentity(b) || !validRepoIdentity(n) {
+		return false
+	}
+	if !standingDirContains(b.Cwd, n.Cwd) {
+		return false
+	}
+	if !n.IsRepo {
+		return true
+	}
+	if !b.IsRepo || b.CommonDir != n.CommonDir {
+		return false
+	}
+	rel := strings.TrimPrefix(b.Cwd, b.Root)
+	return standingDirContains(path.Clean(n.Root+rel), n.Cwd)
+}
+
+// regrantCoversRevoked reports whether an explicitly owner-reapproved grant identity covers every
+// coordinate protected by a revoked scope identity. Unlike point-match ScopeMatchesIdentity, a non-Git
+// parent grant never clears a child Git repo's revocation (whose external linked worktrees live outside
+// the parent directory), while an equivalent linked checkout of the same repository root does cover it.
+func regrantCoversRevoked(grant, revoked proto.RepositoryIdentity) bool {
+	if !validRepoIdentity(grant) || !validRepoIdentity(revoked) {
+		return false
+	}
+	if !revoked.IsRepo {
+		return standingDirContains(grant.Cwd, revoked.Cwd)
+	}
+	if !grant.IsRepo || grant.CommonDir != revoked.CommonDir {
+		return false
+	}
+	rel := strings.TrimPrefix(grant.Cwd, grant.Root)
+	return standingDirContains(path.Clean(revoked.Root+rel), revoked.Cwd)
+}
+
+// AppendRevokedScope appends sc and compacts only entries provably subsumed on every protected coordinate.
+// Distinct physical/repository identities under the same alias spelling are always preserved, and live
+// denials are never overwritten or evicted.
 func AppendRevokedScope(scopes []RevokedScope, sc RevokedScope) []RevokedScope {
 	if sc.machine == "" || sc.directory == "" {
 		return scopes
 	}
 	out := make([]RevokedScope, 0, len(scopes)+1)
-	replaced := false
 	for _, existing := range scopes {
-		if existing.machine == sc.machine && existing.directory == sc.directory {
-			if sc.hasIdentity {
-				out = append(out, sc)
-			} else {
-				out = append(out, existing)
-			}
-			replaced = true
-			continue
+		if !sc.hasIdentity && !existing.hasIdentity && existing.machine == sc.machine && existing.directory == sc.directory {
+			return slices.Clone(scopes)
 		}
 		if sc.hasIdentity && existing.hasIdentity && existing.machine == sc.machine {
-			if revokedIdentityCovers(existing.identity(), sc.identity()) {
+			if scopeProvablySubsumes(existing, sc) {
 				return slices.Clone(scopes)
 			}
-			if revokedIdentityCovers(sc.identity(), existing.identity()) {
+			if scopeProvablySubsumes(sc, existing) {
 				continue
 			}
 		}
 		out = append(out, existing)
 	}
-	if !replaced {
-		out = append(out, sc)
-	}
+	out = append(out, sc)
 	return out
 }
 
 // ClearRegrantedScope removes revoked scopes covered by an explicitly owner-regranted (machine, directory) scope.
 // When a revoked scope captured a verified physical/repository identity, string equality alone never clears it:
-// a moved symlink or narrower subdirectory grant preserves the prior physical denial.
+// a moved symlink, narrower subdirectory grant, or non-Git parent grant preserves the prior denial.
 func ClearRegrantedScope(scopes []RevokedScope, machine, directory string, id *proto.RepositoryIdentity) []RevokedScope {
 	if len(scopes) == 0 || machine == "" || directory == "" {
 		return scopes
@@ -165,7 +251,7 @@ func ClearRegrantedScope(scopes []RevokedScope, machine, directory string, id *p
 	for _, sc := range scopes {
 		if sc.machine == machine {
 			if sc.hasIdentity {
-				if validID && ScopeMatchesIdentity(*id, sc.identity()) {
+				if validID && regrantCoversRevoked(*id, sc.identity()) {
 					continue
 				}
 			} else if sc.directory == directory {
@@ -177,9 +263,50 @@ func ClearRegrantedScope(scopes []RevokedScope, machine, directory string, id *p
 	return out
 }
 
-// UpdateRevokedScopes computes net scope changes: records net removals first (skipping exact same-edit
-// replacements of the same (machine, directory)), then clears scopes explicitly reapproved by added grants.
+// RemoveRevokedScopes selectively removes entries matching selectors (for explicit owner-approved
+// reconciliation) and returns the remaining scopes plus the removed entries for card display.
+func RemoveRevokedScopes(scopes []RevokedScope, selectors []RevokedScopeSelector) (remaining, removed []RevokedScope) {
+	if len(scopes) == 0 || len(selectors) == 0 {
+		return slices.Clone(scopes), nil
+	}
+	matches := func(sc RevokedScope) bool {
+		for _, sel := range selectors {
+			if sel.machine == "" || sel.directory == "" {
+				continue
+			}
+			if sc.machine != sel.machine || sc.directory != sel.directory {
+				continue
+			}
+			if sel.resolvedCwd != "" && sc.resolvedCwd != sel.resolvedCwd {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	for _, sc := range scopes {
+		if matches(sc) {
+			removed = append(removed, sc)
+			continue
+		}
+		remaining = append(remaining, sc)
+	}
+	return remaining, removed
+}
+
+// UpdateRevokedScopes computes net scope changes without saved grant snapshots.
 func UpdateRevokedScopes(base []RevokedScope, removed, added [][2]string, read func(machine, dir string) (proto.RepositoryIdentity, bool)) []RevokedScope {
+	inputs := make([]RevokedScopeInput, 0, len(removed))
+	for _, pair := range removed {
+		inputs = append(inputs, NewRevokedScopeInput(pair[0], pair[1], nil))
+	}
+	return UpdateRevokedScopesWithSnapshots(base, inputs, added, read)
+}
+
+// UpdateRevokedScopesWithSnapshots computes net scope changes: records net removals first (skipping exact
+// same-edit replacements of the same (machine, directory) and falling back to each removed grant's saved
+// live identity when the node is unreachable), then clears scopes explicitly reapproved by added grants.
+func UpdateRevokedScopesWithSnapshots(base []RevokedScope, removed []RevokedScopeInput, added [][2]string, read func(machine, dir string) (proto.RepositoryIdentity, bool)) []RevokedScope {
 	type cacheEntry struct {
 		id proto.RepositoryIdentity
 		ok bool
@@ -209,11 +336,17 @@ func UpdateRevokedScopes(base []RevokedScope, removed, added [][2]string, read f
 		addedExact[pair] = true
 	}
 	scopes := slices.Clone(base)
-	for _, pair := range removed {
+	for _, rem := range removed {
+		pair := [2]string{rem.machine, rem.directory}
 		if addedExact[pair] {
 			continue
 		}
-		if sc, ok := NewRevokedScope(pair[0], pair[1], readCached(pair)); ok {
+		id := readCached(pair)
+		if id == nil && rem.savedIdentity != nil && validRepoIdentity(*rem.savedIdentity) {
+			cp := *rem.savedIdentity
+			id = &cp
+		}
+		if sc, ok := NewRevokedScope(rem.machine, rem.directory, id); ok {
 			scopes = AppendRevokedScope(scopes, sc)
 		}
 	}
@@ -223,17 +356,47 @@ func UpdateRevokedScopes(base []RevokedScope, removed, added [][2]string, read f
 	return scopes
 }
 
-// CheckRevokedScopeCapacity reserves room for revoking active directory grants within the bounded
-// revocation history. Callers invoke this only when adding new directory grants, never on revocation.
-func CheckRevokedScopeCapacity(revoked []RevokedScope, activeDirCount int) error {
-	raw, err := json.Marshal(revoked)
+// BuildActiveDirScopes converts active directory grants (and their saved or freshly read identities)
+// into projected RevokedScopes for capacity reservation.
+func BuildActiveDirScopes(inputs []RevokedScopeInput, read func(machine, dir string) (proto.RepositoryIdentity, bool)) []RevokedScope {
+	out := make([]RevokedScope, 0, len(inputs))
+	for _, in := range inputs {
+		id := in.savedIdentity
+		if id == nil && read != nil {
+			if got, ok := read(in.machine, in.directory); ok && validRepoIdentity(got) {
+				cp := got
+				id = &cp
+			}
+		}
+		if sc, ok := NewRevokedScope(in.machine, in.directory, id); ok {
+			out = append(out, sc)
+		}
+	}
+	return out
+}
+
+// CheckRevokedScopeCapacity reserves both entry count and serialized byte budget (including full
+// repository identities) for revoking all active directory grants within the bounded history.
+// Callers invoke this only when adding new directory grants, never on revocation.
+func CheckRevokedScopeCapacity(revoked []RevokedScope, activeDirScopes []RevokedScope) error {
+	combined := make([]RevokedScope, 0, len(revoked)+len(activeDirScopes))
+	combined = append(combined, revoked...)
+	combined = append(combined, activeDirScopes...)
+	raw, err := json.Marshal(combined)
 	if err != nil {
 		return err
 	}
-	if len(revoked)+activeDirCount > MaxRevokedScopes || len(raw) > MaxRevokedScopesBytes {
+	projectedBytes := len(raw)
+	for _, sc := range activeDirScopes {
+		if !sc.hasIdentity {
+			// Reserve worst-case identity fields (resolved_cwd, root, common_dir + keys) if node is offline at grant time.
+			projectedBytes += 3*len(sc.directory) + 160
+		}
+	}
+	if len(combined) > MaxRevokedScopes || projectedBytes > MaxRevokedScopesBytes {
 		return fmt.Errorf(
-			"standing authorization revocation history is at capacity (%d revoked, %d bytes); clear resolved revocations (clear_revoked_scopes: true) before adding new directory authorizations",
-			len(revoked), len(raw),
+			"standing authorization revocation history is at capacity (%d revoked + %d active reserved, %d/%d projected bytes); reapprove an existing revoked directory, selectively clear resolved entries via remove_revoked_scopes, or pass clear_revoked_scopes: true before adding new directory authorizations",
+			len(revoked), len(activeDirScopes), projectedBytes, MaxRevokedScopesBytes,
 		)
 	}
 	return nil
@@ -341,19 +504,22 @@ func MatchRevokedScopes(scopes []RevokedScope, machine string, targetPaths []str
 			continue
 		}
 		for _, sc := range onMachine {
-			var grantID proto.RepositoryIdentity
-			var grantOK bool
-			if sc.hasIdentity {
-				grantID, grantOK = sc.identity(), true
-			} else {
-				grantID, grantOK = lookup(sc.directory)
+			if !sc.hasIdentity {
+				// Never re-resolve today's alias path as yesterday's revoked identity: require confirmation/reconciliation.
+				unknown = true
+				continue
 			}
-			if !grantOK || !validRepoIdentity(grantID) {
+			grantID := sc.identity()
+			if !validRepoIdentity(grantID) {
 				unknown = true
 				continue
 			}
 			if revokedIdentityCovers(grantID, taskID) {
 				return ScopeMatch
+			}
+			// Legacy nodes without NonRepoVerified cannot distinguish a plain non-repo from a broken linked worktree.
+			if grantID.IsRepo && !taskID.IsRepo && !taskID.NonRepoVerified {
+				unknown = true
 			}
 		}
 	}

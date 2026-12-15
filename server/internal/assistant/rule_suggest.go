@@ -944,6 +944,16 @@ func (s *Service) ruleGrant(ctx context.Context, c *ruleCandidate, l i18n.Lang) 
 			Conditions: ruleStandingConditions(c.action), Quote: c.quote,
 			Source: i18n.T(l, "assistant-rule_suggest.source", i18n.Args{"n": c.count}), Reversible: true}
 	}
+	var readIdentity func(machine, dir string) (proto.RepositoryIdentity, bool)
+	if c.messages == nil {
+		id, ok := readStandingIdentity(ctx, s, c.machineID, c.directory)
+		readIdentity = func(machine, dir string) (proto.RepositoryIdentity, bool) {
+			if machine == c.machineID && dir == c.directory {
+				return id, ok
+			}
+			return readStandingIdentity(ctx, s, machine, dir)
+		}
+	}
 	s.standingMu.Lock()
 	defer s.standingMu.Unlock()
 	before, err := s.standingAuthorizations(ctx)
@@ -958,7 +968,7 @@ func (s *Service) ruleGrant(ctx context.Context, c *ruleCandidate, l i18n.Lang) 
 		return StandingAuthorizations{}, errRuleSuggestionGone
 	}
 	in := StandingAuthorizations{Revision: before.Revision, Authorizations: append(slices.Clone(before.Authorizations), grant)}
-	after, err := prepareStandingChange(before, in, time.Now())
+	after, _, err := prepareStandingChangeWith(before, in, time.Now(), false, nil, readIdentity)
 	if err != nil {
 		return StandingAuthorizations{}, err
 	}

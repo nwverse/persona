@@ -76,8 +76,10 @@ type guidedPgHub struct {
 	itemsFn          func(machine, session string) ([]proto.Item, error)
 	itemsRawFn       func(machine, session string) (json.RawMessage, error)
 	worktreeCreateFn func(machine string, params json.RawMessage) (proto.WorktreeCreateResult, error)
+	worktreeRemoveFn func(machine string, params json.RawMessage) error
 	worktreeStatusFn func(machine, cwd string) (proto.WorktreeStatus, error)
 	workspaceResFn   func(machine, path string) (proto.Workspace, error)
+	onSessionStart   func(machine string, params json.RawMessage) (json.RawMessage, error, bool)
 	startPrompt      []string
 	startCalls       []guidedStartCall
 	startedCh        chan struct{}
@@ -208,7 +210,26 @@ func (h *guidedPgHub) DeviceCall(ctx context.Context, call assistant.DeviceCall)
 		return json.Marshal(workspacenaming.Resolve(src, workspacenaming.NodeContext{Home: "/home/example"}))
 	case "task.workspace.capabilities":
 		return json.Marshal(map[string]any{"capability": taskworkspace.Capability, "start": true})
+	case "worktree.remove":
+		h.mu.Lock()
+		fn := h.worktreeRemoveFn
+		h.mu.Unlock()
+		if fn != nil {
+			if err := fn(call.Device, call.Params); err != nil {
+				return nil, err
+			}
+			return json.RawMessage(`{}`), nil
+		}
+		return json.RawMessage(`{}`), nil
 	case "session.start":
+		h.mu.Lock()
+		hook := h.onSessionStart
+		h.mu.Unlock()
+		if hook != nil {
+			if raw, err, handled := hook(call.Device, call.Params); handled {
+				return raw, err
+			}
+		}
 		var p struct {
 			Cwd    string `json:"cwd"`
 			Prompt string `json:"prompt"`
@@ -422,10 +443,10 @@ func TestGuidedRevokingLastStandingAuthDoesNotBlockUnrelatedDirsPostgres(t *test
 // Item 2: An active matching standing authorization (no user_requested, no tasks.trust, non-supervisor)
 // must still allow ordinary reversible audited auto-start and inject the active grant into the prompt.
 func TestGuidedActiveStandingAuthStillAllowsAuditedAutoStartPostgres(t *testing.T) {
-	st, _ := openGuidedPgStore(t)
+	st, database := openGuidedPgStore(t)
 	hub := newGuidedPgHub()
 	hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
-		return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: cwd, Root: "/code/app", CommonDir: "/code/app/.git"}, nil
+		return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: cwd, Root: "/code/app", CommonDir: "/code/app/.git"}, nil
 	}
 	grant := assistant.StandingAuthorization{
 		ID: "sa_active", MachineID: "box", Directory: "/code/app",
@@ -444,9 +465,13 @@ func TestGuidedActiveStandingAuthStillAllowsAuditedAutoStartPostgres(t *testing.
 	if !strings.Contains(hub.prompts()[0], grant.ID) {
 		t.Fatalf("dispatched prompt omitted active standing authorization %s:\n%s", grant.ID, hub.prompts()[0])
 	}
+	plans, err := database.TaskPlans(t.Context(), "chat-1")
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("TaskPlans: err=%v plans=%+v", err, plans)
+	}
 	var auditRaw json.RawMessage
-	if ok, err := st.Store.Setting(t.Context(), autonomy.AuditStorageKey, &auditRaw); err != nil || !ok || len(auditRaw) == 0 {
-		t.Fatalf("expected persisted autonomy audit entry, ok=%v err=%v raw=%s", ok, err, string(auditRaw))
+	if ok, err := st.Store.Setting(t.Context(), autonomy.AuditStorageKey, &auditRaw); err != nil || !ok || !strings.Contains(string(auditRaw), plans[0].ID) {
+		t.Fatalf("expected persisted autonomy audit entry naming plan %s, ok=%v err=%v raw=%s", plans[0].ID, ok, err, string(auditRaw))
 	}
 }
 
@@ -633,7 +658,7 @@ func TestGuidedRevocationThreeStateAndAllRepoPathsPostgres(t *testing.T) {
 		case cwd == "/code/other" || strings.HasSuffix(cwd, "/other"):
 			return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: "/real/other/.git"}, nil
 		default:
-			return proto.RepositoryIdentity{Version: 1, IsRepo: false, Cwd: cwd}, nil
+			return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, NonRepoVerified: true, Cwd: cwd}, nil
 		}
 	}
 	grant := assistant.StandingAuthorization{
@@ -1039,8 +1064,11 @@ func TestGuidedAllAutoStartEntriesEnforceRevocationAndTerminalGatePostgres(t *te
 		if err != nil || len(plans) != 1 || plans[0].State != "open" {
 			t.Fatalf("expected open plan, err=%v plans=%+v", err, plans)
 		}
-		if strings.Contains(string(plans[0].Tasks), `"terminal_authorized":true`) {
-			t.Fatalf("saved plan retained terminal_authorized:true: %s", string(plans[0].Tasks))
+		var tasks []struct {
+			TerminalAuthorized bool `json:"terminal_authorized"`
+		}
+		if err := json.Unmarshal(plans[0].Tasks, &tasks); err != nil || len(tasks) != 1 || tasks[0].TerminalAuthorized {
+			t.Fatalf("saved plan retained terminal_authorized=true: err=%v raw=%s", err, string(plans[0].Tasks))
 		}
 	})
 
@@ -1080,15 +1108,16 @@ func TestGuidedAllAutoStartEntriesEnforceRevocationAndTerminalGatePostgres(t *te
 }
 
 // Item C: Actual launch targets (e.g. engine-returned worktree path for workspace:new) must be
-// rechecked against standing revocations before any automatic node start.
+// rechecked against standing revocations before any automatic node start; a revoked actual path
+// releases the unused worktree and produces a durable open Start card, while a clean twin launches once.
 func TestGuidedActualLaunchWorktreePathRecheckedPostgres(t *testing.T) {
-	st, _ := openGuidedPgStore(t)
+	st, database := openGuidedPgStore(t)
 	hub := newGuidedPgHub()
 	hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
-		if cwd == "/engine/actual-checkout" {
-			return proto.RepositoryIdentity{Version: 1, IsRepo: false, Cwd: "/engine/actual-checkout"}, nil
+		if cwd == "/engine/actual-checkout" || cwd == "/engine/clean-checkout" {
+			return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, NonRepoVerified: true, Cwd: cwd}, nil
 		}
-		return proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+		return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
 	}
 	hub.worktreeStatusFn = func(machine, cwd string) (proto.WorktreeStatus, error) {
 		return proto.WorktreeStatus{Path: cwd, Branch: "main"}, nil
@@ -1096,13 +1125,19 @@ func TestGuidedActualLaunchWorktreePathRecheckedPostgres(t *testing.T) {
 	hub.workspaceResFn = func(machine, p string) (proto.Workspace, error) {
 		return proto.Workspace{ID: p, Cwd: p, Available: true}, nil
 	}
-	wtCreated := make(chan struct{}, 1)
+	wtCreated := make(chan string, 4)
+	wtRemoved := make(chan string, 4)
+	nextPath := "/engine/actual-checkout"
 	hub.worktreeCreateFn = func(machine string, params json.RawMessage) (proto.WorktreeCreateResult, error) {
-		select {
-		case wtCreated <- struct{}{}:
-		default:
-		}
-		return proto.WorktreeCreateResult{Path: "/engine/actual-checkout", Branch: "feat/test"}, nil
+		p := nextPath
+		wtCreated <- p
+		return proto.WorktreeCreateResult{Path: p, Branch: "feat/test"}, nil
+	}
+	hub.worktreeRemoveFn = func(machine string, params json.RawMessage) error {
+		var p struct{ Path string }
+		_ = json.Unmarshal(params, &p)
+		wtRemoved <- p.Path
+		return nil
 	}
 
 	gRev := assistant.StandingAuthorization{
@@ -1123,21 +1158,58 @@ func TestGuidedActualLaunchWorktreePathRecheckedPostgres(t *testing.T) {
 		t.Fatalf("unexpected task_plan error: %s", text)
 	}
 	select {
-	case <-wtCreated:
+	case got := <-wtCreated:
+		if got != "/engine/actual-checkout" {
+			t.Fatalf("created worktree = %q, want /engine/actual-checkout", got)
+		}
 	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worktree.create on revoked actual path")
 	}
+	select {
+	case got := <-wtRemoved:
+		if got != "/engine/actual-checkout" {
+			t.Fatalf("removed worktree = %q, want /engine/actual-checkout", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for unused worktree.remove on late hold")
+	}
+	var holdPlan *db.TaskPlanRow
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(hub.starts()) > 0 {
+		plans, err := database.TaskPlans(t.Context(), "chat-1")
+		if err == nil {
+			for i := range plans {
+				if plans[i].State == "open" {
+					cp := plans[i]
+					holdPlan = &cp
+					break
+				}
+			}
+		}
+		if holdPlan != nil {
 			break
 		}
-		plans, err := st.Store.TaskPlans(t.Context(), "chat-1")
-		if err == nil && len(plans) == 1 && (plans[0].State == "open" || strings.Contains(string(plans[0].Tasks), "standing authorization")) {
-			break
-		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if len(hub.starts()) != 0 {
 		t.Fatalf("engine-returned revoked worktree path launched agent: %+v", hub.starts())
+	}
+	if holdPlan == nil {
+		t.Fatal("expected durable open hold plan after late revocation discovery")
+	}
+
+	// Clean positive twin: non-revoked engine checkout launches once.
+	nextPath = "/engine/clean-checkout"
+	resClean, textClean := callTaskPlan(t, s, "chat-1", map[string]any{
+		"title": "New worktree into clean dir", "prompt": "Edit clean code", "machine": "box", "cwd": "/code/app",
+		"workspace": map[string]any{"new": map[string]any{"branch": "feat/clean"}},
+	})
+	if resClean.IsError {
+		t.Fatalf("clean worktree task_plan error: %s", textClean)
+	}
+	waitForStarts(t, hub, 1)
+	if got := hub.starts()[0].Cwd; got != "/engine/clean-checkout" {
+		t.Fatalf("clean twin started on %q, want /engine/clean-checkout", got)
 	}
 }
 
@@ -1203,8 +1275,11 @@ func TestGuidedTurnProvenanceGateAndSourcesPostgres(t *testing.T) {
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("TaskPlans: err=%v plans=%+v", err, plans)
 			}
-			if strings.Contains(string(plans[0].Tasks), `"user_requested":true`) {
-				t.Fatalf("source %q retained user_requested=true: %s", kind, string(plans[0].Tasks))
+			var tasks []struct {
+				UserRequested bool `json:"user_requested"`
+			}
+			if err := json.Unmarshal(plans[0].Tasks, &tasks); err != nil || len(tasks) != 1 || tasks[0].UserRequested {
+				t.Fatalf("source %q retained user_requested=true: err=%v raw=%s", kind, err, string(plans[0].Tasks))
 			}
 		})
 	}
@@ -1387,12 +1462,12 @@ func TestGuidedStandingRevocationHistoryBoundedPostgres(t *testing.T) {
 	st, _ := openGuidedPgStore(t)
 	hub := newGuidedPgHub()
 	hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
-		return proto.RepositoryIdentity{Version: 1, IsRepo: false, Cwd: cwd}, nil
+		return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, NonRepoVerified: true, Cwd: cwd}, nil
 	}
-	revoked := make([]cardpolicy.RevokedScope, 0, 64)
-	for i := range 64 {
+	revoked := make([]cardpolicy.RevokedScope, 0, cardpolicy.MaxRevokedScopes-1)
+	for i := range cardpolicy.MaxRevokedScopes - 1 {
 		dir := fmt.Sprintf("/code/rev-%03d", i)
-		id := proto.RepositoryIdentity{Version: 1, IsRepo: false, Cwd: dir}
+		id := proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, NonRepoVerified: true, Cwd: dir}
 		sc, ok := cardpolicy.NewRevokedScope("box", dir, &id)
 		if !ok {
 			t.Fatalf("NewRevokedScope failed for %s", dir)
@@ -1430,8 +1505,8 @@ func TestGuidedStandingRevocationHistoryBoundedPostgres(t *testing.T) {
 	addRes, _, sawAddCard := runToolWithCardDeny(t, s, hub.fleetTestHub, assistant.ToolCall{
 		Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: addArgs,
 	})
-	if sawAddCard || !addRes.IsError || !strings.Contains(strings.ToLower(toolText(addRes)), "revoked") {
-		t.Fatalf("expected capacity error prompting owner to clear revoked history, got sawCard=%v err=%v text=%s", sawAddCard, addRes.IsError, toolText(addRes))
+	if sawAddCard || !addRes.IsError || !strings.Contains(strings.ToLower(toolText(addRes)), "remove_revoked_scopes") {
+		t.Fatalf("expected capacity error prompting selective reconciliation, got sawCard=%v err=%v text=%s", sawAddCard, addRes.IsError, toolText(addRes))
 	}
 
 	if w := deleteStandingHTTP(t, s, active.ID); w.Code != http.StatusOK {
@@ -1441,8 +1516,9 @@ func TestGuidedStandingRevocationHistoryBoundedPostgres(t *testing.T) {
 	if _, err := st.Store.Setting(t.Context(), "assistant.standing_authorizations", &afterDel); err != nil {
 		t.Fatal(err)
 	}
-	if len(afterDel.Authorizations) != 0 || len(afterDel.RevokedScopes) != 65 {
-		t.Fatalf("DELETE at capacity dropped revocations or failed: active=%d revoked=%d", len(afterDel.Authorizations), len(afterDel.RevokedScopes))
+	rawDel, _ := json.Marshal(afterDel.RevokedScopes)
+	if len(afterDel.Authorizations) != 0 || len(afterDel.RevokedScopes) != cardpolicy.MaxRevokedScopes || len(rawDel) > cardpolicy.MaxRevokedScopesBytes {
+		t.Fatalf("DELETE at reserved cap out of bounds: active=%d revoked=%d bytes=%d", len(afterDel.Authorizations), len(afterDel.RevokedScopes), len(rawDel))
 	}
 
 	clearArgs, _ := json.Marshal(map[string]any{

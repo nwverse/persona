@@ -115,8 +115,44 @@ func TestRevokedStandingScopesThreeState(t *testing.T) {
 		t.Fatalf("expected broader scope to compact narrower scope, got %d: %+v", len(compacted), compacted)
 	}
 	// Capacity bound rejects additions past MaxRevokedScopes.
-	if err := CheckRevokedScopeCapacity(make([]RevokedScope, MaxRevokedScopes), 1); err == nil {
+	extraScope, _ := NewRevokedScope("box", "/code/extra", &otherID)
+	if err := CheckRevokedScopeCapacity(make([]RevokedScope, MaxRevokedScopes), []RevokedScope{extraScope}); err == nil {
 		t.Fatal("expected capacity error when revoked + active exceeds MaxRevokedScopes")
+	}
+	// Legacy node returning IsRepo=false without NonRepoVerified fails closed as ScopeUnknown when repo revocation exists.
+	legacyNonRepo := proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, Cwd: "/wt/broken"}
+	if got := MatchRevokedScopes(loaded, "box", []string{"/wt/broken"}, func(string) (proto.RepositoryIdentity, bool) {
+		return legacyNonRepo, true
+	}); got != ScopeUnknown {
+		t.Fatalf("legacy ambiguous non-repo = %v, want ScopeUnknown", got)
+	}
+	verifiedNonRepo := proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, NonRepoVerified: true, Cwd: "/tmp/plain"}
+	if got := MatchRevokedScopes(loaded, "box", []string{"/tmp/plain"}, func(string) (proto.RepositoryIdentity, bool) {
+		return verifiedNonRepo, true
+	}); got != ScopeNoMatch {
+		t.Fatalf("verified disjoint non-repo = %v, want ScopeNoMatch", got)
+	}
+	// Non-Git parent revocation/regrant must NOT compact or clear a child Git repo's linked-worktree denial.
+	parentNonGit := proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, NonRepoVerified: true, Cwd: "/real"}
+	parentScope, _ := NewRevokedScope("box", "/real", &parentNonGit)
+	if kept := AppendRevokedScope(loaded, parentScope); len(kept) != 2 {
+		t.Fatalf("non-Git parent compacted child Git repo revocation: %+v", kept)
+	}
+	if kept := ClearRegrantedScope(loaded, "box", "/real", &parentNonGit); len(kept) != 1 {
+		t.Fatalf("non-Git parent regrant cleared child Git repo revocation: %+v", kept)
+	}
+	// Repointed alias under same spelling preserves both distinct identities.
+	aliasA, _ := NewRevokedScope("box", "/code/current", &appID)
+	aliasB, _ := NewRevokedScope("box", "/code/current", &otherID)
+	if both := AppendRevokedScope(AppendRevokedScope(nil, aliasA), aliasB); len(both) != 2 {
+		t.Fatalf("repointed alias overwrote prior identity: %+v", both)
+	} else if rem, gone := RemoveRevokedScopes(both, []RevokedScopeSelector{NewRevokedScopeSelector("box", "/code/current", "/real/other")}); len(rem) != 1 || len(gone) != 1 {
+		t.Fatalf("selective RemoveRevokedScopes failed: rem=%+v gone=%+v", rem, gone)
+	}
+	// Unresolved identity-less revocation never re-resolves today's alias to prove disjointness.
+	noIDScope, _ := NewRevokedScope("box", "/code/current", nil)
+	if got := MatchRevokedScopes([]RevokedScope{noIDScope}, "box", []string{"/code/other"}, read); got != ScopeUnknown {
+		t.Fatalf("unresolved identity-less revocation = %v, want ScopeUnknown", got)
 	}
 }
 

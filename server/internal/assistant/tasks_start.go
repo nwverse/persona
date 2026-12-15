@@ -102,7 +102,6 @@ func (s *Service) startPlanWithOptions(ctx context.Context, id string, edits []P
 
 type automaticPlanRelease struct {
 	replacement   *TaskPlan
-	standingRev   int64
 	checkStanding bool
 }
 
@@ -140,7 +139,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		attempt := *p
 		attempt.Tasks = slices.Clone(p.Tasks)
 		defer func() {
-			if err != nil && !admitted {
+			if err != nil && !admitted && !errors.Is(err, errStandingRequiresCard) {
 				s.recordAutomaticStartFailure(ctx, &attempt, retryVersion, err)
 			}
 		}()
@@ -758,7 +757,7 @@ func (s *Service) applyTaskDispatchDefaults(ctx context.Context, conversation, s
 		t.DirectionID = effSup
 	}
 	subtask := t.PartOf != "" || t.Parent != "" || existing != nil && existing.PartOf != ""
-	if t.Audience == "" && (existing == nil || existing.Audience == "") && (isLeaderSup || !t.UserRequested || subtask) {
+	if t.Audience == "" && (existing == nil || existing.Audience == "") && (isLeaderSup || (!t.UserRequested && !t.OwnerDelivery) || subtask) {
 		t.Audience = db.AudienceAutonomous
 	}
 }
@@ -1683,6 +1682,11 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		s.handleDuplicateQueuedStart(ctx, &t, duplicate)
 		return
 	}
+	var holdErr *standingLaunchHoldError
+	if errors.As(err, &holdErr) {
+		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr)
+		return
+	}
 	var blocked *todoStartBlocked
 	var lost startLinkLost
 	var quota *gatewayQuotaWaitError
@@ -1734,6 +1738,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			case <-ctx.Done():
 			}
 		}
+	}
+	if errors.As(err, &holdErr) {
+		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr)
+		return
 	}
 	if !t.reconnectReplay && err != nil && autoRetryableStart(err) {
 		// Still failing for a passing reason: the hub retries it by itself, with a growing wait, before anyone is told

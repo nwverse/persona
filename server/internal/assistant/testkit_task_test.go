@@ -1546,7 +1546,6 @@ func workspaceQueueService(t *testing.T, database *db.DB) (*Service, *fakeHub) {
 		{ID: "box", Name: "Box", Home: "/home/me", Online: true, Reachable: true},
 	}
 	f.sessions["server"], f.sessions["box"] = nil, nil
-	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Proceed"})
 	f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}}
 	f.ownModels = true
 	f.nodes = map[string]nodeAnswer{
@@ -1572,11 +1571,15 @@ func workspaceQueueService(t *testing.T, database *db.DB) (*Service, *fakeHub) {
 	}
 	s.briefsOptional = true
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "conv1", "server" })
+	seedVerifiedOwnerTurn(t, s, f, "server", "conv1", "Proceed")
 	return s, f
 }
 
 func planWorkspaceQueueTask(t *testing.T, s *Service, chat string, task map[string]any) (string, *TaskPlan) {
 	t.Helper()
+	if f, ok := s.hub.(*fakeHub); ok && chat != "" {
+		seedVerifiedOwnerTurn(t, s, f, s.mainMachine(context.Background()), chat, fmt.Sprint(task["title"]))
+	}
 	if _, ok := task["role"]; !ok {
 		task["role"] = "worker"
 	}
@@ -2810,6 +2813,39 @@ func (s *Service) toolTaskPlan(ctx context.Context, sessionID string, args json.
 		}
 	}
 	return s.toolTaskPlanFrom(ctx, s.mainMachine(ctx), sessionID, args)
+}
+
+func seedInteractiveTurn(t testing.TB, s *Service, f *fakeHub, machine, session, words string) string {
+	t.Helper()
+	machine = firstNonEmpty(machine, "server")
+	msgID := "cm_" + randomHex(6)
+	f.mu.Lock()
+	f.hello.Assistant.MachineID = firstNonEmpty(f.hello.Assistant.MachineID, machine)
+	if !slices.Contains(f.hello.Assistant.Machines, machine) {
+		f.hello.Assistant.Machines = append(f.hello.Assistant.Machines, machine)
+	}
+	if _, ok := f.sessions[machine]; !ok {
+		f.sessions[machine] = nil
+	}
+	if f.sentItems == nil {
+		f.sentItems = map[string][]proto.Item{}
+	}
+	f.sentItems[session] = []proto.Item{{ClientMsgID: msgID, Role: "user", Kind: proto.KindText, Text: words}}
+	f.mu.Unlock()
+	if s.store() != nil {
+		setSettings(t, s, func(v *Settings) { v.MachineID = machine })
+	}
+	return msgID
+}
+
+func seedVerifiedOwnerTurn(t testing.TB, s *Service, f *fakeHub, machine, session, words string) {
+	t.Helper()
+	msgID := seedInteractiveTurn(t, s, f, machine, session, words)
+	f.mu.Lock()
+	f.sentItems[session][0].ID = msgID
+	f.mu.Unlock()
+	s.originSet(context.Background(), firstNonEmpty(machine, "server"), session, OriginUser, "", "")
+	s.humanSent.note(session, msgID, words)
 }
 
 // newTaskService is an assistant on a fake hub with machine box, whose task agents are followed at once.
