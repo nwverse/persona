@@ -395,6 +395,8 @@ data class SpatialUiState(
         else -> copy(approvalReceipt = null)
     }
 
+    val quickSwitcherAvailable: Boolean get() = workspaceMode != WorkspaceMode.Unpaired
+
     val remoteScreenTarget: RemoteScreenTarget?
         get() = RemoteScreenTargets.resolveUnbound(this)
 

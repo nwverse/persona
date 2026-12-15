@@ -123,9 +123,9 @@ fun DetachedAgentWindow(
                                 maxLines = 1,
                             )
                         }
-                        if (machine != null && machine.online) {
+                        AgentToolbar.Detached.remoteScreen(machine)?.let { target ->
                             SpatialSecondaryIconButton(
-                                onClick = { controller.openRemoteScreenWindow(context, machine) },
+                                onClick = { controller.openRemoteScreenWindow(context, target) },
                                 modifier = Modifier.spatialCompactHitTarget(),
                             ) {
                                 Icon(
@@ -136,6 +136,7 @@ fun DetachedAgentWindow(
                             }
                         }
                         SpatialSessionReviewHeaderAction(
+                            toolbar = AgentToolbar.Detached,
                             state = state,
                             session = s,
                             onTogglePicker = { controller.toggleSessionReviewPicker(s.key) },

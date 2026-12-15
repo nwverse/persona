@@ -559,17 +559,6 @@ private fun CockpitContextPane(
 ) {
     val palette = LocalSpatialPalette.current
     var workspaceExpanded by rememberSaveable { mutableStateOf(false) }
-    val workspaceItems = remember {
-        listOf(
-            HubWebDestination.Inbox,
-            HubWebDestination.Todos,
-            HubWebDestination.Knowledge,
-            HubWebDestination.TokenUsage,
-            HubWebDestination.Machines,
-            HubWebDestination.Extensions,
-        )
-    }
-
     Column(
         modifier = Modifier
             .fillMaxHeight()
@@ -684,7 +673,7 @@ private fun CockpitContextPane(
                     )
                 }
 
-                if (workspaceExpanded) items(workspaceItems, key = { "ws-${it.name}" }) { dest ->
+                if (workspaceExpanded) items(SpatialEntries.workbenches, key = { "ws-${it.name}" }) { dest ->
                     val badgeMeta = workspaceBadgeMeta(state, dest)
                     val isSelected = !state.settingsOpen && state.activeWebDestination == dest
                     ContextPaneRow(
@@ -1009,7 +998,7 @@ private fun CockpitTitleBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
             ) {
-                if (state.workspaceMode != WorkspaceMode.Unpaired) {
+                if (state.quickSwitcherAvailable) {
                     Button(
                         onClick = onOpenQuickSwitcher,
                         size = ButtonDefaults.Regular,
