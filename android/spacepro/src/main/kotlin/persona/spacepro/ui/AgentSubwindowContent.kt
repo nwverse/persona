@@ -644,7 +644,6 @@ private fun ApprovalCard(
         return
     }
     val palette = LocalSpatialPalette.current
-    val quickReplies = SpatialEntries.quickReplies(interaction.kind)
 
     Column(
         modifier = Modifier
@@ -705,12 +704,12 @@ private fun ApprovalCard(
             containerColor = palette.controlFill,
             contentColor = palette.primaryInk,
         )
-        if (onQuickReply != null && quickReplies.isNotEmpty()) {
+        if (onQuickReply != null && (interaction.kind == "permission" || interaction.kind == "plan")) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
                 verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
             ) {
-                for (label in quickReplies) {
+                for (label in SpatialEntries.reviewPrompts) {
                     val text = stringResource(label)
                     Button(
                         onClick = { onQuickReply(text) },

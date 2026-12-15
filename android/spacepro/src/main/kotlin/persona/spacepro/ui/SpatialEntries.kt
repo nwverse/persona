@@ -15,11 +15,7 @@ internal object SpatialEntries {
     )
     val agentFilters = AgentQuickFilter.entries.filter { it.shownByDefault }
 
-    private val reviewPrompts = listOf(R.string.spacepro_quick_chip_summarize_diff, R.string.spacepro_quick_chip_run_tests)
-    fun quickReplies(kind: String) = when (kind) {
-        "permission", "plan" -> reviewPrompts
-        else -> emptyList()
-    }
+    val reviewPrompts = listOf(R.string.spacepro_quick_chip_summarize_diff, R.string.spacepro_quick_chip_run_tests)
 }
 
 internal enum class AgentTool { RemoteScreen, PopOut, Review }

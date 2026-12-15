@@ -40,9 +40,8 @@ class SpatialEntriesTest {
         }
     }
 
-    @Test fun onlyPlanAndPermissionCardsOfferTheExistingQuickRepliesInOrder() {
+    @Test fun reviewPromptsKeepTheirOrder() {
         val expected = listOf(R.string.spacepro_quick_chip_summarize_diff, R.string.spacepro_quick_chip_run_tests)
-        for (kind in listOf("plan", "permission")) assertEquals(expected, SpatialEntries.quickReplies(kind))
-        for (kind in listOf("question", "screen", "future-kind")) assertTrue(SpatialEntries.quickReplies(kind).isEmpty())
+        assertEquals(expected, SpatialEntries.reviewPrompts)
     }
 }
