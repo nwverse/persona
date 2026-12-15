@@ -13,11 +13,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
 const fixtureCheckVersion = "v2.0.0"
+
+type checkProgressFixture struct {
+	ID      string `json:"check_id"`
+	Stage   string `json:"check_stage"`
+	Version string `json:"candidate_version,omitempty"`
+}
 
 func newCheckPublisher(t *testing.T, checks string) *fakePublisher {
 	t.Helper()
@@ -82,11 +89,11 @@ func TestAsyncUpdateCheckSlowCandidateAndLegacyJoin(t *testing.T) {
 	mux := http.NewServeMux()
 	u.routes(mux)
 	ctx, cancel := context.WithCancel(t.Context())
-	first := decodeCheckReply[updateCheckProgress](t, serveUpdateCheck(ctx, mux, "POST", "?async=1", "{}"), 202)
+	first := decodeCheckReply[checkProgressFixture](t, serveUpdateCheck(ctx, mux, "POST", "?async=1", "{}"), 202)
 	cancel() // Disconnecting the initiating client must leave the shared download running.
 	waitFor(t, "candidate download", func() bool { return downloads.Load() == 1 })
-	progress := decodeCheckReply[updateCheckProgress](t, serveUpdateCheck(t.Context(), mux, "GET", "/"+string(first.ID), ""), 202)
-	if first.ID == "" || progress.ID != first.ID || progress.Stage != checkDownload || progress.Version != fixtureCheckVersion {
+	progress := decodeCheckReply[checkProgressFixture](t, serveUpdateCheck(t.Context(), mux, "GET", "/"+first.ID, ""), 202)
+	if first.ID == "" || progress.ID != first.ID || progress.Stage != "downloading" || progress.Version != fixtureCheckVersion {
 		t.Fatalf("download progress = %+v, initial reply = %+v", progress, first)
 	}
 	const concurrent = 4
@@ -95,7 +102,7 @@ func TestAsyncUpdateCheckSlowCandidateAndLegacyJoin(t *testing.T) {
 		go func() { replies <- serveUpdateCheck(t.Context(), mux, "POST", "?async=1", "{}") }()
 	}
 	for range concurrent {
-		if joined := decodeCheckReply[updateCheckProgress](t, <-replies, 202); joined.ID != first.ID {
+		if joined := decodeCheckReply[checkProgressFixture](t, <-replies, 202); joined.ID != first.ID {
 			t.Fatalf("second check got %s, want %s", joined.ID, first.ID)
 		}
 	}
@@ -104,7 +111,7 @@ func TestAsyncUpdateCheckSlowCandidateAndLegacyJoin(t *testing.T) {
 	// client that understands background checks started the work.
 	legacy := make(chan *httptest.ResponseRecorder, 1)
 	go func() { legacy <- serveUpdateCheck(t.Context(), mux, "POST", "", "{}") }()
-	legacyStillWaiting := time.NewTimer(2 * checkQuickReply)
+	legacyStillWaiting := time.NewTimer(2 * updateprogram.QuickReply)
 	defer legacyStillWaiting.Stop()
 	select {
 	case w := <-legacy:
@@ -121,7 +128,7 @@ func TestAsyncUpdateCheckSlowCandidateAndLegacyJoin(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("legacy check did not return after the download")
 	}
-	final := decodeCheckReply[updateView](t, serveUpdateCheck(t.Context(), mux, "GET", "/"+string(first.ID), ""), 200)
+	final := decodeCheckReply[updateView](t, serveUpdateCheck(t.Context(), mux, "GET", "/"+first.ID, ""), 200)
 	if final.Latest == nil || final.Latest.Version != fixtureCheckVersion || !final.CanUpdate || final.LastCheck == nil {
 		t.Fatalf("final check = %+v", final)
 	}
@@ -146,9 +153,9 @@ func TestAsyncUpdateCheckReturnsCandidateBlock(t *testing.T) {
 	u.routes(mux)
 	w := serveUpdateCheck(t.Context(), mux, "POST", "?async=1", `{"preview":true}`)
 	if w.Code == http.StatusAccepted {
-		pending := decodeCheckReply[updateCheckProgress](t, w, 202)
+		pending := decodeCheckReply[checkProgressFixture](t, w, 202)
 		waitFor(t, "final block", func() bool {
-			w = serveUpdateCheck(t.Context(), mux, "GET", "/"+string(pending.ID), "")
+			w = serveUpdateCheck(t.Context(), mux, "GET", "/"+pending.ID, "")
 			return w.Code != http.StatusAccepted
 		})
 	}
@@ -179,9 +186,9 @@ func TestAsyncUpdateCheckReadsOriginalPublisherFailure(t *testing.T) {
 	u.routes(mux)
 	w := serveUpdateCheck(t.Context(), mux, "POST", "?async=1", "{}")
 	close(unblock)
-	job := decodeCheckReply[updateCheckProgress](t, w, 202)
+	job := decodeCheckReply[checkProgressFixture](t, w, 202)
 	waitFor(t, "publisher failure", func() bool {
-		w = serveUpdateCheck(t.Context(), mux, "GET", "/"+string(job.ID), "")
+		w = serveUpdateCheck(t.Context(), mux, "GET", "/"+job.ID, "")
 		return w.Code != http.StatusAccepted
 	})
 	reply := decodeCheckReply[map[string]any](t, w, 502)

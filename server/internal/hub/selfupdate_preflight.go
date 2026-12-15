@@ -8,7 +8,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -145,7 +145,7 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 	defer func() {
 		blocked := installupgrade.DecideHubUpgrade(result.checks, nil) == proto.HubUpgradeRiskHardBlock
 		if !started.IsZero() && (failed != nil || result.problem != "" || result.bridge != nil || blocked) {
-			u.logCheckStage(m.Version, checkPreflight, started, failed)
+			updateprogram.LogStage(u.h.logf, m.Version, updateprogram.Preflight(), started, failed)
 		}
 	}()
 	unavailable := func(err error) preflightResult {
@@ -187,7 +187,7 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 			return unavailable(err)
 		}
 	}
-	u.setCheckStage(ctx, checkPreflight, m.Version)
+	u.setCheckStage(ctx, updateprogram.Preflight(), m.Version)
 	started = time.Now()
 	// Read the live state after staging so a slow download neither consumes
 	// the preflight deadline nor ages the compatibility snapshot.
@@ -279,65 +279,10 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 }
 
 func (u *updater) stageHubPreflight(ctx context.Context, r *update.Published, dir string) (string, error) {
-	version := r.Manifest.Version
-	downloadStarted := time.Now()
-	u.setCheckStage(ctx, checkDownload, version)
-	platform := runtime.GOOS + "-" + runtime.GOARCH
-	file := r.Manifest.Files[platform]
-	if self, err := u.self(); err == nil && isProgram(self, "persona-hub") {
-		file = r.Manifest.Programs["persona-hub"][platform]
-	}
-	if file.Name == "" {
-		err := errors.New("release has no candidate Hub program for this installation")
-		u.logCheckStage(version, checkDownload, downloadStarted, err)
-		return "", err
-	}
-	var bin string
-	var err error
-	downloadCtx, cancel := context.WithTimeout(ctx, updateDownloadLimit)
-	defer cancel()
-	if r.Source != "" {
-		bin, err = update.Download(downloadCtx, u.client, r.Source, file, dir)
-	} else {
-		var source updateSource
-		source, err = u.installSource(r.Manifest)
-		if err == nil {
-			bin, err = update.DownloadRelease(downloadCtx, u.client, source.url, r.Manifest, file, dir)
-		}
-	}
-	if downloadCtx.Err() != nil {
-		err = downloadCtx.Err()
-	}
-	if err != nil {
-		// Fetch errors may contain the private update source or a signed URL.
-		u.logCheckStage(version, checkDownload, downloadStarted, err)
-		return "", err
-	}
-	u.setCheckStage(ctx, checkVerify, version)
-	verifyStarted := time.Now()
-	verifyCtx, stopVerify := context.WithTimeout(ctx, 20*time.Second)
-	defer stopVerify()
-	err = update.CheckBinary(verifyCtx, bin, r.Manifest)
-	if verifyCtx.Err() != nil {
-		err = verifyCtx.Err()
-	}
-	if err != nil {
-		u.logCheckStage(version, checkVerify, verifyStarted, err)
-	}
-	return bin, err
-}
-
-func (u *updater) logCheckStage(version string, stage updateCheckStage, started time.Time, err error) {
-	outcome := "blocked"
-	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		outcome = "timed out"
-	case errors.Is(err, context.Canceled):
-		outcome = "cancelled"
-	case err != nil:
-		outcome = "failed"
-	}
-	u.h.logf("update: candidate %q stage %s %s (elapsed %s)", version, stage, outcome, time.Since(started).Round(time.Millisecond))
+	self, err := u.self()
+	return updateprogram.StageCandidate(ctx, u.client, r, err == nil && isProgram(self, "persona-hub"), dir, updateDownloadLimit,
+		func() (string, error) { source, err := u.installSource(r.Manifest); return source.url, err },
+		func(stage updateprogram.Stage) { u.setCheckStage(ctx, stage, r.Manifest.Version) }, u.h.logf)
 }
 
 func (u *updater) collectUpgradeExtensions(ctx context.Context, policy installupgrade.HubPolicy, snapshot *installupgrade.HubSnapshot) error {

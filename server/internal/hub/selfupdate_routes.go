@@ -120,23 +120,23 @@ func (u *updater) routes(api *http.ServeMux) {
 			return
 		}
 		if background {
-			u.writeAsyncCheck(w, r, job, checkQuickReply)
+			u.writeAsyncCheck(w, r, job, true)
 			return
 		}
 		_ = job.wait(r.Context())
 		if r.Context().Err() == nil {
-			u.writeAsyncCheck(w, r, job, 0)
+			u.writeAsyncCheck(w, r, job, false)
 		}
 	})
 	api.HandleFunc("GET /api/v1/hub/update/check/{id}", func(w http.ResponseWriter, r *http.Request) {
 		u.mu.Lock()
-		job := u.findCheckLocked(updateCheckID(r.PathValue("id")), time.Now())
+		job := u.findCheckLocked(updateCheckID{r.PathValue("id")}, time.Now())
 		u.mu.Unlock()
 		if job == nil {
 			writeErr(w, http.StatusNotFound, i18n.Err("http-status.not_found"))
 			return
 		}
-		u.writeAsyncCheck(w, r, job, 0)
+		u.writeAsyncCheck(w, r, job, false)
 	})
 	api.HandleFunc("POST /api/v1/hub/update", func(w http.ResponseWriter, r *http.Request) {
 		if err := u.load(r.Context()); err != nil {

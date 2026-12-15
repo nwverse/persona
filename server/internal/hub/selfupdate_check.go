@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -185,7 +186,7 @@ func (u *updater) performCheck(ctx context.Context, preview, dev bool) (*update.
 		active := u.updateActiveLocked()
 		u.mu.Unlock()
 		if !active && u.h.build.Newer(r.Manifest.Build) {
-			u.setCheckStage(ctx, checkPreflight, r.Manifest.Version)
+			u.setCheckStage(ctx, updateprogram.Preflight(), r.Manifest.Version)
 			preflight = u.candidatePreflight(ctx, r, "")
 		}
 		if err := u.admitUpdate(); err != nil {

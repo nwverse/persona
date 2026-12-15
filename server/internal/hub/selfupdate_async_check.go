@@ -7,33 +7,25 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
 const (
-	checkQuickReply = 150 * time.Millisecond
-	checkRecentFor  = 15 * time.Second
-	checkReadFor    = 2 * time.Minute
-	checkReadKeep   = 32
-	checkRunLimit   = 12 * time.Minute
+	checkRecentFor = 15 * time.Second
+	checkReadFor   = 2 * time.Minute
+	checkReadKeep  = 32
 )
 
-type updateCheckID string
+type updateCheckID struct{ value string }
 
-type updateCheckStage string
-
-const (
-	checkResolving updateCheckStage = "resolving"
-	checkDownload  updateCheckStage = "downloading"
-	checkVerify    updateCheckStage = "verifying"
-	checkPreflight updateCheckStage = "preflight"
-)
+func (id updateCheckID) MarshalText() ([]byte, error) { return []byte(id.value), nil }
 
 type updateCheckProgress struct {
-	ID      updateCheckID    `json:"check_id"`
-	Stage   updateCheckStage `json:"check_stage"`
-	Version string           `json:"candidate_version,omitempty"`
+	ID      updateCheckID       `json:"check_id"`
+	Stage   updateprogram.Stage `json:"check_stage"`
+	Version string              `json:"candidate_version,omitempty"`
 }
 
 type updateCheckKey struct{}
@@ -94,7 +86,7 @@ func (u *updater) reserveCheck(ctx context.Context, options updateCheckOptions) 
 		job = &updateCheckRun{
 			done: make(chan struct{}), generation: u.opGen, preview: options.preview, dev: u.developmentLocked(),
 			auto: u.autoLocked(), requester: requester, http: options.fromHTTP, applyAuto: options.autoAfter,
-			progress:   updateCheckProgress{ID: updateCheckID(randomHex(16)), Stage: checkResolving},
+			progress:   updateCheckProgress{ID: updateCheckID{randomHex(16)}, Stage: updateprogram.Resolving()},
 			requesters: []upgradeRequester{requester},
 		}
 		u.checkRun = job
@@ -131,7 +123,7 @@ func (u *updater) findCheckLocked(id updateCheckID, now time.Time) *updateCheckR
 	return nil
 }
 
-func (u *updater) setCheckStage(ctx context.Context, stage updateCheckStage, version string) {
+func (u *updater) setCheckStage(ctx context.Context, stage updateprogram.Stage, version string) {
 	if job, _ := ctx.Value(updateCheckKey{}).(*updateCheckRun); job != nil {
 		u.mu.Lock()
 		job.progress.Stage, job.progress.Version = stage, version
@@ -140,14 +132,9 @@ func (u *updater) setCheckStage(ctx context.Context, stage updateCheckStage, ver
 }
 
 func (u *updater) finishHTTPCheck(ctx context.Context, job *updateCheckRun) {
-	ctx, cancel := context.WithTimeout(ctx, checkRunLimit)
+	ctx, cancel := updateprogram.BackgroundCheckContext(ctx, u.h.deployCtx)
 	defer cancel()
-	life := u.h.deployCtx
-	if life != nil {
-		stop := context.AfterFunc(life, cancel)
-		defer stop()
-	}
-	u.finishCheck(ctx, job, life)
+	u.finishCheck(ctx, job, u.h.deployCtx)
 }
 
 func (u *updater) finishCheck(ctx context.Context, job *updateCheckRun, automationCtx context.Context) {
@@ -198,17 +185,10 @@ func (job *updateCheckRun) wait(ctx context.Context) error {
 	}
 }
 
-func (u *updater) writeAsyncCheck(w http.ResponseWriter, r *http.Request, job *updateCheckRun, wait time.Duration) {
+func (u *updater) writeAsyncCheck(w http.ResponseWriter, r *http.Request, job *updateCheckRun, brief bool) {
 	w.Header().Set("Cache-Control", "no-store")
-	if wait > 0 {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-job.done:
-		case <-timer.C:
-		case <-r.Context().Done():
-			return
-		}
+	if brief && !updateprogram.WaitForReply(r.Context(), job.done) {
+		return
 	}
 	lang := u.h.requestLang(r)
 	u.mu.Lock()
