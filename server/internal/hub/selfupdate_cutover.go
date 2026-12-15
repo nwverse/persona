@@ -23,16 +23,9 @@ var hubCutoverRegistry, hubCutoverPolicy = installupgrade.HubMigrationRegistry, 
 var hubCutoverCompatibility = db.CurrentCompatibility
 
 var publishedManagerPredecessor func() int64 // optional handover fixture
-var compiledManagerPredecessor = sync.OnceValues(func() (int64, error) {
+var managerPredecessor = sync.OnceValues(func() (int64, error) {
 	return installupgrade.ManagerPredecessor(installupgrade.PublishedHubPolicy())
 })
-
-func managerPredecessor() (int64, error) {
-	if publishedManagerPredecessor != nil {
-		return publishedManagerPredecessor(), nil
-	}
-	return compiledManagerPredecessor()
-}
 
 // The Hub restarts its child or service-bound Manager during a controlled switch. Its authenticated
 // hello comes after the Manager opens its stores, even when it has no Nodes to reconnect.

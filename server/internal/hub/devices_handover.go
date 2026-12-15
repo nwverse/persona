@@ -17,7 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/link"
 )
 
-// ---- the handover ----
+// Each Manager normally uses the same package source as the Hub.
+var managerPackageSource = func(h *Hub, _ string) (string, string) { return h.nodePackages() }
 
 // devicesConfigFor is what the hub hands manager id: the machines it carries (ownership.go); the mesh's members
 // only to the carrier.
@@ -68,7 +69,7 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 		out.WebURL = h.webURL()
 		out.LinkSwitch = h.linkPairable() // and it answers devices.link_switch.* (link_switch.go)
 	}
-	out.NodePackagesURL, out.NodePackagesProxy = h.nodePackages()
+	out.NodePackagesURL, out.NodePackagesProxy = managerPackageSource(h, id)
 	if h.upd != nil {
 		target, hold := h.upd.confirmedDevelopment()
 		if id != assistantwire.AssistantID {
@@ -77,6 +78,8 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 			if err != nil {
 				h.logf("holding Manager update: %v", err)
 				target, hold = nil, true
+			} else if publishedManagerPredecessor != nil {
+				out.ManagerFromGeneration = publishedManagerPredecessor()
 			}
 		}
 		if !hold && h.managerCan(id, devicewire.PublishedPackagesCapability) {

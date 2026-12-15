@@ -40,15 +40,6 @@ type CompatibilityPolicy struct {
 	RequiredMigrations []string
 }
 
-// CurrentCompatibility declares the generations supported by this build, independently of its upgrade registry.
-func CurrentCompatibility(track MigrationTrack) CompatibilityPolicy {
-	baseline := GenerationRange{BaselineGeneration, BaselineGeneration}
-	if track == HubMigrationTrack() {
-		baseline.Max = 2
-	}
-	return CompatibilityPolicy{Track: track, Read: baseline, Write: baseline}
-}
-
 // SupportsWritesAt checks both generation windows. Ledger classification also checks required milestones.
 func (p CompatibilityPolicy) SupportsWritesAt(generation int64) bool {
 	return p.Read.includes(generation) && p.Write.includes(generation)
