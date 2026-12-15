@@ -21,7 +21,7 @@ func TestScopedGrant(t *testing.T) {
 	e := NewEngine().WithClock(func() time.Time { return now })
 	st := newMemSettingStore()
 	c := NewCallerContext("guided", "machine", "session").WithRoles(true, false, false, false)
-	grant := ScopedGrant{EvaluateCallerTrust(c), Tier2OwnerSixClassSoft, "persona_settings", "extension.example.enabled", "todo", "installation", true}
+	grant := ScopedGrant{EvaluateCallerTrust(c), Tier2OwnerSixClassSoft, "persona_settings", "extension.example.enabled", "todo", "installation", "revision", true}
 	yes := true
 	owner := proto.Resolution{Allow: &yes}
 	issue := func() string {
@@ -130,7 +130,20 @@ func TestScopedGrantPreparedSwitch(t *testing.T) {
 			ScopedSwitch: func() (string, string, string, bool, bool) {
 				return "extension.example.enabled", "install", "rev", true, request
 			},
-			Apply: func(context.Context, proto.Resolution) (string, error) { calls++; return "ok", nil },
+			Apply: func(context.Context, proto.Resolution) (string, error) {
+				if !request {
+					doc, err := loadAuditDoc(ctx, st)
+					if err != nil || len(doc.Entries) != 2 || len(doc.Grants) != 1 || doc.Grants[0].UsedCount != 1 {
+						t.Fatal("missing reservation", err)
+					}
+					rec := doc.Entries[0]
+					if rec.Entry.GrantID == "" || rec.Entry.Reversible || rec.Rollback == nil || rec.Rollback.BaseRevision != "rev" || rec.Rollback.Action != "true" {
+						t.Fatal("missing pre-write inverse", rec)
+					}
+				}
+				calls++
+				return "ok", nil
+			},
 		}
 	}
 	op := operation(true)

@@ -389,8 +389,10 @@ func (e *Engine) recordLocked(ctx context.Context, st SettingStore, doc auditDoc
 	if in.rollback != nil {
 		cp := in.rollback.payload
 		payload = &cp
-		entry.Reversible = true
-		entry.RollbackState = assistantwire.AutonomousRollbackAvailable
+		if cp.TargetKind != switchRollback || cp.AfterDigest != "" {
+			entry.Reversible = true
+			entry.RollbackState = assistantwire.AutonomousRollbackAvailable
+		}
 	}
 
 	rec := auditRecord{Entry: entry, Rollback: payload}

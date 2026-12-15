@@ -21,10 +21,10 @@ const switchRollback = "extension_switch"
 // ScopedGrant binds a single server-verified target. No caller-provided glob,
 // free-form payload, cascade or cross-product of keys and tools is accepted.
 type ScopedGrant struct {
-	caller                        TrustDecision
-	tier                          RiskTier
-	tool, key, todo, installation string
-	enabled                       bool
+	caller                                  TrustDecision
+	tier                                    RiskTier
+	tool, key, todo, installation, revision string
+	enabled                                 bool
 }
 
 type grantRecord struct {
@@ -45,7 +45,7 @@ func (g ScopedGrant) eligible() bool {
 	id := g.extensionID()
 	return g.caller.Policy() == settings.OrchestrationGuided && g.caller.MachineID() != "" && g.caller.SessionID() != "" &&
 		Authorize(g.caller, g.caller.Policy(), g.tier) == DispositionRequireOwnerOrGrant &&
-		g.tool == "persona_settings" && g.installation != "" && id != "" && !strings.ContainsAny(id, "*/? []\\") && g.key == "extension."+id+".enabled" &&
+		g.tool == "persona_settings" && g.installation != "" && g.revision != "" && id != "" && !strings.ContainsAny(id, "*/? []\\") && g.key == "extension."+id+".enabled" &&
 		settings.SettingRiskTier(g.key, "set", false, true) == Tier2OwnerSixClassSoft
 }
 func (g ScopedGrant) extensionID() string {
@@ -55,6 +55,13 @@ func (g ScopedGrant) matches(r grantRecord) bool {
 	return r.Machine == g.caller.MachineID() && r.Conversation == g.caller.SessionID() && r.TodoID == g.todo && r.Installation == g.installation &&
 		slices.Equal(r.AllowedTools, []string{g.tool}) && slices.Equal(r.AllowedKeys, []string{g.key})
 }
+
+// The pre-write record holds the exact inverse and base revision. Rollback
+// becomes available only after the registry confirms the committed revision.
+func (g ScopedGrant) rollback(after string) *RollbackSpec {
+	return &RollbackSpec{payload: rollbackPayload{TargetKind: switchRollback, TargetID: g.extensionID(), Action: strconv.FormatBool(g.enabled), BaseRevision: g.revision, AfterDigest: after}}
+}
+
 func (g ScopedGrant) audit() AuditInput {
 	return NewAuditInput(g.caller, assistantwire.AutonomousActionPersonaSettings, g.tool, g.key, "Extension switch")
 }
@@ -102,7 +109,7 @@ func (e *Engine) ConsumeGrant(ctx context.Context, st SettingStore, g ScopedGran
 			continue
 		}
 		r.UsedCount++
-		in := g.audit().WithBeforeAfter(strconv.FormatBool(!g.enabled), "authorized: "+strconv.FormatBool(g.enabled))
+		in := g.audit().WithBeforeAfter(strconv.FormatBool(!g.enabled), "authorized: "+strconv.FormatBool(g.enabled)).WithRollback(g.rollback(""))
 		entry, err := e.recordLocked(ctx, st, doc, in, r.ID)
 		return entry, err == nil, err
 	}
@@ -137,7 +144,7 @@ func (e *Engine) revokeMatching(ctx context.Context, st SettingStore, match func
 func (e *Engine) PrepareSwitch(ctx context.Context, st SettingStore, ix proto.Interaction, op *approval.Operation, resolve func(context.Context) (TrustDecision, string, bool)) (approval.Outcome, bool, error) {
 	key, install, revision, enabled, request := op.ScopedSwitch()
 	caller, todo, ok := resolve(ctx)
-	g := ScopedGrant{caller, settings.SettingRiskTier(key, "set", len(ix.Fields) > 0, ok), ix.ToolName, key, todo, install, enabled}
+	g := ScopedGrant{caller, settings.SettingRiskTier(key, "set", len(ix.Fields) > 0, ok), ix.ToolName, key, todo, install, revision, enabled}
 	var payload settingsCardPayload
 	if connector.HasRepeatedField(ix.ToolInput) || json.Unmarshal(ix.ToolInput, &payload) != nil || payload.Redacted || payload.Key != key || payload.Action != "set" || len(payload.Changes) != 0 || string(payload.Value) != strconv.FormatBool(enabled) || ix.HasVoiceLintHardBlocks() || proto.InternalMaintenanceApproval(ix) {
 		return approval.Outcome{}, false, nil
@@ -152,7 +159,7 @@ func (e *Engine) PrepareSwitch(ctx context.Context, st SettingStore, ix proto.In
 				return "", approval.ErrNotApplied
 			}
 			live, current, valid := resolve(actx)
-			if !valid || current != todo || !live.CanAudit() || live.SessionID() != caller.SessionID() || live.MachineID() != caller.MachineID() {
+			if !valid || current != todo || live.Policy() != caller.Policy() || !live.CanAudit() || live.SessionID() != caller.SessionID() || live.MachineID() != caller.MachineID() {
 				return "", approval.ErrStale
 			}
 			text, err := apply(actx, r)
@@ -175,7 +182,7 @@ func (e *Engine) PrepareSwitch(ctx context.Context, st SettingStore, ix proto.In
 		if afterInstall != install || after == "" {
 			err = ErrRollbackUnavailable
 		} else {
-			in = g.audit().WithBeforeAfter(strconv.FormatBool(!enabled), strconv.FormatBool(enabled)).WithRollback(&RollbackSpec{payload: rollbackPayload{TargetKind: switchRollback, TargetID: g.extensionID(), Action: strconv.FormatBool(enabled), AfterDigest: after}})
+			in = g.audit().WithBeforeAfter(strconv.FormatBool(!enabled), strconv.FormatBool(enabled)).WithRollback(g.rollback(after))
 		}
 	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
