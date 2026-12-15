@@ -34,13 +34,8 @@ const maxGuestTools = 8
 // maxMeetingGuestTools bounds MCP tools for a meeting room guest (meeting tools + scoped work lookups).
 const maxMeetingGuestTools = 24
 
-// maxLarkxDMGuestTools bounds a private-DM visitor's tool set: reply, the curated standard read-only tier
-// (9 hub reads) and up to six bounded workspace reads. Keep in sync with assistant/larkxdm.StartToolNames.
-const maxLarkxDMGuestTools = 24
-
-// guestLarkxDM is the kind the hub sends for an allowlisted Lark private-DM guest; it mirrors
-// assistant/larkxdm.GuestKind.
-const guestLarkxDM = "larkx_dm"
+const maxLarkxDMGuestTools = 24 // private-DM visitor cap; keep in sync with assistant/larkxdm.StartToolNames
+const guestLarkxDM = "larkx_dm" // mirrors assistant/larkxdm.GuestKind
 
 // meetingGuestDefaultBuiltinTools is the default read-only web search built-in exposed to Claude Code meeting
 // rooms; WebFetch is added only when the hub explicitly grants guest.web_read=true.
