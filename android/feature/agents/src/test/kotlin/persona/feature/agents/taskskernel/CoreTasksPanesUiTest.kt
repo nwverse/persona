@@ -27,6 +27,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -464,12 +465,14 @@ class CoreTasksPanesUiTest {
     }
 
     @Test
-    fun medium900dp_autoFoldsDetailWithEyebrow_andRestoresThreePanesWhenWidened() {
+    fun medium900dp_startsWithDetail_andRestoresExplicitChoicesAcrossRecreationAndResize() {
         val controller = CoreTasksController(managerId, buildApi(), canWrite = true)
         val renderer = buildEmbeddedChatRenderer(mutableListOf())
         var widthDp by mutableStateOf(900.dp)
 
-        rule.setContent {
+        val shown = mutableListOf<SessionKey>()
+        val restoration = StateRestorationTester(rule)
+        restoration.setContent {
             PersonaTheme(style = AppStyle.Glass, darkTheme = false) {
                 CompositionLocalProvider(LocalReduceMotion provides true) {
                     Box(Modifier.width(widthDp).height(800.dp).background(PersonaTheme.palette.background)) {
@@ -486,6 +489,7 @@ class CoreTasksPanesUiTest {
                             pendingInteractions = pendingInteractions,
                             todos = todos,
                             sessionRenderer = renderer,
+                            onSessionShown = { shown += it },
                         )
                     }
                 }
@@ -493,28 +497,46 @@ class CoreTasksPanesUiTest {
         }
         rule.waitForIdle()
 
-        // At 900dp: list + session visible, detail auto-folded, task eyebrow visible, no self-fold on session.
         rule.onNodeWithTag("core-tasks-list-pane").assertIsDisplayed()
-        rule.onNodeWithTag("core-tasks-detail-pane").assertDoesNotExist()
-        rule.onNodeWithTag("core-tasks-session-pane").assertIsDisplayed()
-        rule.onNodeWithTag("tasks-session-eyebrow").assertIsDisplayed()
-        rule.onNodeWithTag("tasks-toggle-detail").assertIsDisplayed().assertIsSelected()
-        rule.onNodeWithTag("tasks-toggle-session").assertDoesNotExist()
-
-        // Widening to 1280dp restores all three panes because auto-fold did not overwrite user preference.
-        rule.runOnIdle { widthDp = 1280.dp }
-        rule.waitForIdle()
-        rule.onNodeWithTag("core-tasks-detail-pane").assertIsDisplayed()
-        rule.onNodeWithTag("core-tasks-session-pane").assertIsDisplayed()
-        rule.onNodeWithTag("tasks-session-eyebrow").assertDoesNotExist()
-
-        // Narrow back to 900dp and tap the eyebrow to reveal detail (folding session instead).
-        rule.runOnIdle { widthDp = 900.dp }
-        rule.waitForIdle()
-        rule.onNodeWithTag("tasks-session-eyebrow").performClick()
-        rule.waitForIdle()
         rule.onNodeWithTag("core-tasks-detail-pane").assertIsDisplayed()
         rule.onNodeWithTag("core-tasks-session-pane").assertDoesNotExist()
+        rule.onNodeWithTag("tasks-toggle-session-dot").assertIsDisplayed()
+        assertTrue(shown.isEmpty())
+
+        // Resizing alone must never record a choice.
+        rule.runOnIdle { widthDp = 1280.dp }
+        rule.onNodeWithTag("core-tasks-detail-pane").assertIsDisplayed()
+        rule.onNodeWithTag("core-tasks-session-pane").assertIsDisplayed()
+        rule.runOnIdle { widthDp = 900.dp }
+        restoration.emulateSavedInstanceStateRestore()
+        rule.onNodeWithTag("tasks-toggle-session").assertIsSelected().performClick()
+        restoration.emulateSavedInstanceStateRestore()
+        rule.onNodeWithTag("core-tasks-detail-pane").assertDoesNotExist()
+        rule.onNodeWithTag("core-tasks-session-pane").assertIsDisplayed()
+        rule.onNodeWithTag("tasks-toggle-detail").assertIsDisplayed().assertIsSelected()
+        rule.onNodeWithTag("tasks-toggle-session").assertDoesNotExist()
+        rule.onNodeWithTag("tasks-session-eyebrow").performClick()
+        rule.onNodeWithTag("core-tasks-detail-pane").assertIsDisplayed()
+        rule.onNodeWithTag("core-tasks-session-pane").assertDoesNotExist()
+
+        // Explicitly hiding the session survives a wider window and restoration.
+        rule.runOnIdle { widthDp = 1280.dp }
+        restoration.emulateSavedInstanceStateRestore()
+        rule.onNodeWithTag("core-tasks-session-pane").assertDoesNotExist()
+        rule.onNodeWithTag("tasks-toggle-session").performClick()
+        rule.onNodeWithTag("tasks-toggle-detail").performClick()
+        restoration.emulateSavedInstanceStateRestore()
+        rule.onNodeWithTag("core-tasks-detail-pane").assertDoesNotExist()
+        rule.runOnIdle { widthDp = 900.dp }
+        rule.onNodeWithTag("tasks-toggle-detail").performClick()
+        rule.onNodeWithTag("core-tasks-detail-pane").assertIsDisplayed()
+
+        // A linked Agent row opens its conversation even when only one right pane fits.
+        val row = "core-detail-agent-row-macbook-sess-work"
+        rule.onNodeWithTag("core-task-detail-screen").performScrollToNode(hasTestTag(row))
+        rule.onNodeWithTag(row).performClick()
+        rule.onNodeWithTag("core-tasks-detail-pane").assertDoesNotExist()
+        rule.onNodeWithText("Capturing light and dark Robolectric viewport screenshots now.").assertIsDisplayed()
     }
 
     @Test
@@ -722,6 +744,8 @@ class CoreTasksPanesUiTest {
         }
         rule.waitForIdle()
 
+        rule.onNodeWithTag("tasks-toggle-session").performClick()
+        rule.waitForIdle()
         val statusBarPx = 48
         rule.runOnUiThread {
             val view = requireNotNull(rootView)
@@ -828,7 +852,7 @@ class CoreTasksPanesUiTest {
             rule.onNodeWithTag("core-task-detail-screen").performScrollToNode(hasTestTag("core-detail-agent-row-macbook-sess-needs"))
             capture("wide_1280_$suffix")
 
-            // 2. Medium 900dp 2-column (auto-folded detail + Task name > eyebrow).
+            // 2. Medium 900dp starts with detail and opens the session on request.
             rule.runOnIdle {
                 darkTheme = dark
                 viewportWidth = 900.dp
@@ -836,6 +860,8 @@ class CoreTasksPanesUiTest {
                 scenarioKey = "medium-$suffix"
             }
             capture("medium_900_$suffix")
+            rule.onNodeWithTag("tasks-toggle-session").performClick()
+            capture("medium_session_900_$suffix")
 
             // 3. Folded session state (detail header chat toggle with NeedsYou status dot).
             rule.runOnIdle {
