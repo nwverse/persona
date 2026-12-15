@@ -66,14 +66,54 @@ class TextWindowSelectionTest {
     }
 
     @Test
-    fun summaryListsWindowTopology() {
+    fun summaryListsWindowTopologyAndAlwaysClosesBracket() {
         val app = window(id = 7, type = AccessibilityWindowInfo.TYPE_APPLICATION, pkg = "com.taobao.idlefish", focused = false, active = true)
         val ime = window(id = 9, type = AccessibilityWindowInfo.TYPE_INPUT_METHOD, pkg = "com.sohu.inputmethod", focused = true, active = true)
 
-        val summary = listOf(app, ime).windowFocusSummary("com.taobao.idlefish")
+        val summary = listOf(app, ime).windowFocusSummary()
         // First flag is focused (F/-), second is active (A/-): app is unfocused but active, IME is both.
         assertTrue(summary.contains("7:app-A:"))
         assertTrue(summary.contains("9:imeFA:"))
+        assertTrue(summary.endsWith("]"))
+    }
+
+    @Test
+    fun focusedEditableWindowIdRequiresOwnerWindowAndUniqueness() {
+        val owner = "com.taobao.idlefish"
+        val app7 = window(id = 7, type = AccessibilityWindowInfo.TYPE_APPLICATION, pkg = owner, focused = true, active = true)
+        val app8 = window(id = 8, type = AccessibilityWindowInfo.TYPE_APPLICATION, pkg = owner, focused = true, active = true)
+        val sys3 = window(id = 3, type = AccessibilityWindowInfo.TYPE_SYSTEM, pkg = "com.android.systemui", focused = true, active = true)
+        val windows = listOf(app7, app8, sys3)
+
+        val focusedNode = { wid: Int ->
+            val w = when (wid) {
+                3 -> sys3
+                8 -> app8
+                else -> app7
+            }
+            CollectedNode(
+                element = UiElement(ref = "@e1", role = "EditText", name = "", centerX = 0, centerY = 0,
+                    bounds = listOf(0, 0, 10, 10), editable = true, focused = true),
+                node = AccessibilityNodeInfo.obtain().also { shadowOf(it).setAccessibilityWindowInfo(w) },
+            )
+        }
+
+        // Exactly one focused editable in one owner window -> anchor there.
+        assertEquals(7, focusedEditableWindowId(listOf(focusedNode(7)), windows, owner))
+        // Focused editable inside a non-owner system window -> null (never anchor out of owner).
+        assertEquals(null, focusedEditableWindowId(listOf(focusedNode(3)), windows, owner))
+        // Several focused editables in distinct owner windows -> ambiguous -> null.
+        assertEquals(null, focusedEditableWindowId(listOf(focusedNode(7), focusedNode(8)), windows, owner))
+        // Multiple focused nodes sharing one window are not ambiguous.
+        assertEquals(7, focusedEditableWindowId(listOf(focusedNode(7), focusedNode(7)), windows, owner))
+        // No focused editable -> null.
+        assertEquals(null, focusedEditableWindowId(
+            listOf(CollectedNode(element = UiElement(ref = "@e2", role = "TextView", name = "", centerX = 0, centerY = 0,
+                bounds = listOf(0, 0, 10, 10), editable = true, focused = false), node = AccessibilityNodeInfo.obtain())),
+            windows, owner,
+        ))
+        // Blank owner -> null.
+        assertEquals(null, focusedEditableWindowId(listOf(focusedNode(7)), windows, null))
     }
 
     private fun window(
