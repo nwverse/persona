@@ -758,6 +758,9 @@ function ComposerBody({
   const quickPrompts = useQuickPrompts(draft.startsWith("/"));
   const activeManager = useShownManager();
   const composerPlacements = useContext(ComposerLayout)!;
+  const followUpControl = followUpMode && !editor && !blocked && !disabled
+    ? <FollowUpModeToggle key="core/composer.follow-up-mode" {...followUpMode} />
+    : null;
   const action = offeredAction && composerPlacements.trailingActions.has(offeredAction.placementId) ? offeredAction : undefined;
   const privatePlacements = usePrivateUIPlacements();
   const privateGeneration = usePrivateUIPlacementsGeneration();
@@ -1363,6 +1366,7 @@ function ComposerBody({
                 }} />
               );
               if (isStatusControl(id)) return <StatusControl key={id} entry={entry} />;
+              if (id === "core/composer.follow-up-mode") return followUpControl;
               if (id === "core/composer.model") return <Fragment key={id}>{trailing}</Fragment>;
               if (id === "core/composer.permission-mode") return <Fragment key={id}>{leading}</Fragment>;
               return null;
@@ -1766,6 +1770,7 @@ function ComposerBody({
                 {toolbar.map((entry) => {
                   const { id } = entry;
                   if (isStatusControl(id)) return <StatusControl key={id} entry={entry} />;
+                  if (id === "core/composer.follow-up-mode") return followUpControl;
                   if (id === "core/composer.permission-mode") return !composerPlacements.leadingPermission && <Fragment key={id}>{leading}</Fragment>;
                   if (id === "core/composer.model") {
                     return (
@@ -1809,7 +1814,6 @@ function ComposerBody({
               </>
             );
           })()}
-          {followUpMode && !editor && !blocked && !disabled && <FollowUpModeToggle {...followUpMode} />}
           {showStop && <StopButton stopping={stopping} onStop={onStop!} />}
           {editor || (showStop && !typed) ? null : roundAction ? (
             // ui-placement-ok: module action occupying the delivery slot

@@ -106,7 +106,8 @@ export function planComposerBuckets(buckets: readonly UIPlacementBucket[], scene
   return {
     inComposer, bottomBar, overflow, hidden, needsOverflowTrigger,
     leadingPermission: visibility[permission] === "pinned" && (!unified || scene === "standalone" || !accepted.get(permission)?.slot),
-    live: COMPOSER_ACTIONS_ENTRY_IDS.some((id) => accepted.has(id)),
+    // Adopting only a new hidden action must not reorder the existing resource groups.
+    live: COMPOSER_ACTIONS_ENTRY_IDS.some((id) => accepted.has(id) && COMPOSER_ACTIONS_DEFAULTS[id] !== "hidden"),
     resourceKinds: fixedChatKeys(buckets, attachmentsMenuPlacementBinding),
     trailingActions: fixedChatKeys(buckets, composerTrailingPlacementBinding),
     visibility, variants, plusMenuOrder: order.filter(isMenuAction),

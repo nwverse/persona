@@ -638,7 +638,7 @@ function ComposerPanelView({
   const plusPlacements = from === "plus" ? menuPlacements ?? nativeMenu : undefined;
   const overflowControls = renderOverflowControl && plusPlacements?.overflow
     .filter(({ id }) => !isMenuAction(id))
-    .map(renderOverflowControl);
+    .map(renderOverflowControl).filter(Boolean);
   const searchLabel = t(source?.directions ? "chat-composerpanel.search_assistant" : source?.skills || hasSkillStatus ? "chat-composerpanel.search_skills" : "chat-composerpanel.search");
   const browsing = Boolean(source && browseTarget(q, source.cwd));
   const empty = !q.trim();

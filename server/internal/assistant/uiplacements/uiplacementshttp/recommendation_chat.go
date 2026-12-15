@@ -208,6 +208,7 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/composer.reference-session", more, "web", "android", "harmony", "ios"),
 				web("core/composer.reference-skill", more),
 				web("core/composer.permission-mode", pinned),
+				web("core/composer.follow-up-mode", hidden),
 			},
 		},
 		{

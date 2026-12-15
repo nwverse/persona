@@ -88,6 +88,7 @@
         "web/src/views/chat/ChatHeaderActions.tsx": ["ChatHeaderActions", "ChatHeaderActionItem"],
         "web/src/views/chat/Composer.tsx": ["ComposerBody", "OverflowDictationButton"],
         "web/src/views/chat/ComposerPanel.tsx": ["ComposerPanelView"],
+        "web/src/views/chat/FollowUpModeToggle.tsx": ["FollowUpModeToggle"],
         "web/src/views/chat/ComposerPinnedTool.tsx": ["ComposerPinnedTool"],
         "web/src/views/chat/MessageActions.tsx": ["MessageActions"],
         "web/src/views/chat/ReplyBar.tsx": ["MessageMenu", "ReplyBar", "TouchReplyBar"]

@@ -169,7 +169,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
           { category: "integrations", integrationSub: "builtin_module:voice", anchor: "voice-dictation" }, "source_manager"),
         "core/composer.context-meter", "core/composer.attach-local", "core/composer.attach-plan",
         "core/composer.reference-file", "core/composer.reference-session", "core/composer.reference-skill",
-        "core/composer.permission-mode"),
+        "core/composer.permission-mode", "core/composer.follow-up-mode"),
       migratedHosts: [
         "web/src/views/chat/Composer.tsx",
         "web/src/views/chat/ComposerPanel.tsx",
