@@ -268,23 +268,37 @@ func (n *Node) checkTurnUsage(p *assistantProc, tooLong bool) {
 		return
 	}
 	n.logger.Printf("assistant %s: %d replies reported an impossible usage (up to %d tokens), set to 0 (copy: %s)", p.id[:8], r.lines, r.largest, r.backup)
-	unlock, ok := n.assistantLife.tryLock(p.id)
-	if !ok {
-		return
-	}
 	p.mu.Lock()
+	busy := p.busy
 	launcher, cwd, execution := p.launcher, p.cwd, p.model
 	p.mu.Unlock()
-	if !n.stopIdleAssistant(p.id, p) {
-		// A message sent meanwhile is being answered, or background tasks/subagents would go with it: it stays, and
-		// the file is repaired for its next start.
+	if !tooLong {
+		unlock, ok := n.assistantLife.tryLock(p.id)
+		if !ok {
+			return
+		}
+		if !n.stopIdleAssistant(p.id, p) {
+			// A message sent meanwhile is being answered, or background tasks/subagents would go with it: it stays, and
+			// the file is repaired for its next start.
+			unlock()
+			return
+		}
+		n.forgetCacheWarm(p.id)
+		n.cancelAssistantRecovery(p.id)
 		unlock()
+		select {
+		case <-p.exited:
+		case <-time.After(10 * time.Second):
+		}
 		return
 	}
-	n.forgetCacheWarm(p.id)
-	n.cancelAssistantRecovery(p.id)
+	if busy {
+		// A message sent meanwhile is being answered: it stays, and the file is repaired for its next start.
+		return
+	}
 	n.mu.Lock()
-	retry := tooLong && time.Since(n.usageRetried[p.id]) > usageRetryEvery
+	mine := n.procs[p.id] == p
+	retry := mine && time.Since(n.usageRetried[p.id]) > usageRetryEvery
 	if retry {
 		if n.usageRetried == nil {
 			n.usageRetried = map[string]time.Time{}
@@ -292,7 +306,10 @@ func (n *Node) checkTurnUsage(p *assistantProc, tooLong bool) {
 		n.usageRetried[p.id] = time.Now()
 	}
 	n.mu.Unlock()
-	unlock()
+	if !mine {
+		return // a newer process took over: it read the file after this turn
+	}
+	n.stopAssistant(p.id)
 	select {
 	case <-p.exited:
 	case <-time.After(10 * time.Second):

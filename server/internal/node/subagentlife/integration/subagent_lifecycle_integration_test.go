@@ -231,11 +231,11 @@ func waitUntil(t *testing.T, desc string, timeout time.Duration, cond func() boo
 // TestHeadlessSubagentsSurviveTurnEndAndDeliverArtifacts reproduces #29494 end to end:
 // a headless `claude -p` turn launches background subagents (emitting task_started
 // without background_tasks_changed, plus unfinished subagent meta files on disk) and
-// ends its turn with an impossible-usage "Prompt is too long" result (which triggers
-// checkTurnUsage(p, tooLong=true) immediately at turn end). While the background
-// subagents are running, checkTurnUsage, supervise_round, role-change send, and
-// restore_model must all leave the live process intact so the background workers
-// finish writing their output artifacts; once they complete, the process becomes idle.
+// ends its turn normally while an impossible-usage entry triggers checkTurnUsage(p, false)
+// at turn end. While the background subagents are running, checkTurnUsage(false),
+// supervise_round, role-change send, and restore_model must all leave the live process
+// intact so the background workers finish writing their output artifacts; once they
+// complete, the process becomes idle.
 func TestHeadlessSubagentsSurviveTurnEndAndDeliverArtifacts(t *testing.T) {
 	script := `#!/bin/sh
 set -eu
@@ -300,8 +300,8 @@ EOF
           printf '{"type":"system","subtype":"task_notification","task_id":"sub2","status":"completed"}\n'
         ) &
 
-        # End the parent turn with Prompt is too long to exercise checkTurnUsage(p, tooLong=true).
-        printf '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Prompt is too long","session_id":"%s"}\n' "$SID"
+        # End the parent turn normally while impossible usage in the transcript exercises checkTurnUsage(p, tooLong=false).
+        printf '{"type":"result","subtype":"success","is_error":false,"result":"dispatched","session_id":"%s"}\n' "$SID"
         touch "$PWD/.turn-ended"
       else
         printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"%s"}\n' "$SID"
@@ -646,5 +646,81 @@ done
 	}
 	if afterRes.Context != "fresh" {
 		t.Fatalf("supervise_round after subagent finished = %+v, want fresh", afterRes)
+	}
+}
+
+// TestTooLongRepairStillRetriesWithBackgroundTasks verifies that when a turn is
+// rejected with "Prompt is too long" due to an impossible usage entry, checkTurnUsage
+// still recycles the process and resends the refused message even if background tasks
+// were reported, so the user's message is never left stuck.
+func TestTooLongRepairStillRetriesWithBackgroundTasks(t *testing.T) {
+	script := `#!/bin/sh
+set -eu
+SID=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version) echo "2.1.332 (Claude Code)"; exit 0 ;;
+    --session-id|--resume) SID="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+PROJ="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/test-proj"
+mkdir -p "$PROJ"
+TRANSCRIPT="$PROJ/$SID.jsonl"
+printf '%s\n' "$$" >> "$PWD/.pids"
+
+if [ ! -f "$TRANSCRIPT" ]; then
+  cat > "$TRANSCRIPT" <<'EOF'
+{"type":"user","uuid":"u1","parentUuid":null,"version":"2.1.332","message":{"role":"user","content":"hello"}}
+{"type":"assistant","uuid":"a1","parentUuid":"u1","version":"2.1.332","message":{"id":"msg_1","role":"assistant","model":"claude-sonnet-4-6","stop_reason":"end_turn","content":[{"type":"text","text":"reply"}],"usage":{"input_tokens":1706464,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":20}}}
+{"type":"assistant","uuid":"r1","parentUuid":"a1","version":"2.1.332","isApiErrorMessage":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Prompt is too long"}],"usage":{"input_tokens":0,"output_tokens":0}}}
+EOF
+fi
+
+printf '{"type":"system","subtype":"init","session_id":"%s","claude_code_version":"2.1.332","tools":["Bash"]}\n' "$SID"
+
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      REQ=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$REQ"
+      ;;
+    *'"type":"user"'*)
+      if [ ! -f "$PWD/.first-refused" ]; then
+        touch "$PWD/.first-refused"
+        printf '{"type":"system","subtype":"task_started","task_id":"bg1","task_type":"local_bash","description":"dev server","is_backgrounded":true}\n'
+        printf '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Prompt is too long","session_id":"%s"}\n' "$SID"
+      else
+        touch "$PWD/.retried"
+        printf '{"type":"result","subtype":"success","is_error":false,"result":"recovered","session_id":"%s"}\n' "$SID"
+      fi
+      ;;
+  esac
+done
+`
+	h := newFakeClaudeHarness(t, script)
+	var sendRes struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := h.call("assistant.send", map[string]any{
+		"cwd":      h.cwd,
+		"launcher": "claude",
+		"text":     "please answer",
+	}, &sendRes); err != nil {
+		t.Fatalf("assistant.send: %v", err)
+	}
+
+	waitUntil(t, "tooLong repair recycled process and retried refused message", 15*time.Second, func() bool {
+		_, err := os.Stat(filepath.Join(h.cwd, ".retried"))
+		return err == nil
+	})
+	pidBytes, err := os.ReadFile(filepath.Join(h.cwd, ".pids"))
+	if err != nil {
+		t.Fatalf("read .pids: %v", err)
+	}
+	pids := strings.Fields(strings.TrimSpace(string(pidBytes)))
+	if len(pids) < 2 || pids[0] == pids[1] {
+		t.Fatalf("expected process recycle on tooLong repair with background task, got pids=%v", pids)
 	}
 }
