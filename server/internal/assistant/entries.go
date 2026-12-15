@@ -113,6 +113,17 @@ func (s *Service) listEntriesForExtension(ctx context.Context, p proto.Assistant
 	return out, nil
 }
 
+func (s *Service) extensionEntries(ctx context.Context, p assistantwire.AssistantEntriesParams) (assistantwire.AssistantEntriesResult, error) {
+	personal, err := s.extensionEntriesPersonal(ctx)
+	if err != nil {
+		return assistantwire.AssistantEntriesResult{}, err
+	}
+	if extID := assistantwire.EntriesReader(ctx); extID != "" {
+		ctx = s.withExtensionReader(ctx, extID)
+	}
+	return s.listEntriesForExtension(ctx, p, personal)
+}
+
 // listMemoryDeliveries answers assistant.memory_deliveries.list for the authenticated extension in ctx. The id is
 // transport identity, never a request field; memoryapp owns validation and retention.
 func (s *Service) listMemoryDeliveries(ctx context.Context, raw json.RawMessage) (proto.AssistantMemoryDeliveriesResult, error) {

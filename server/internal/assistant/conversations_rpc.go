@@ -90,17 +90,6 @@ func (s *Service) extensionRead(ctx context.Context, p assistantwire.AssistantEx
 	return rpc.Marshal(out)
 }
 
-func (s *Service) extensionEntries(ctx context.Context, p assistantwire.AssistantEntriesParams) (assistantwire.AssistantEntriesResult, error) {
-	personal, err := s.extensionEntriesPersonal(ctx)
-	if err != nil {
-		return assistantwire.AssistantEntriesResult{}, err
-	}
-	if extID := assistantwire.EntriesReader(ctx); extID != "" {
-		ctx = s.withExtensionReader(ctx, extID)
-	}
-	return s.listEntriesForExtension(ctx, p, personal)
-}
-
 func strictParams(method string, raw json.RawMessage, out any) error {
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
