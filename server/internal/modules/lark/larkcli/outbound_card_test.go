@@ -856,3 +856,37 @@ func TestRenderOutboundCardContainerClosedEmptyAndListMarkerCodeFences(t *testin
 		}
 	})
 }
+
+func TestHistoricalOutboundBytes(t *testing.T) {
+	const md = "<at user_id=\"ou_example\">Example</at>\r\n# Status\r\n\r\n**Ready** & <ok>"
+	const card = `{"schema":"2.0","config":{"update_multi":true,"width_mode":"fill"},"body":{"direction":"vertical","elements":[{"content":"Status","tag":"markdown","text_size":"heading-2"},{"content":"**Ready** & <ok>","tag":"markdown"},{"tag":"hr"},{"content":"<font color='grey'><at id=ou_example></at></font>","tag":"markdown","text_size":"notation"}]}}`
+	const plain = `{"text":"\u003cat user_id=\"ou_example\"\u003eExample\u003c/at\u003e\r\n# Status\r\n\r\n**Ready** \u0026 \u003cok\u003e"}`
+	for _, tc := range []struct{ identity, kind, body string }{
+		{"bot", "interactive", card},
+		{"user", "text", plain},
+	} {
+		kind, body, err := marshalOutboundMessage(tc.identity, md)
+		if err != nil || kind != tc.kind || body != tc.body {
+			t.Fatalf("%s got %s %s, %v", tc.identity, kind, body, err)
+		}
+	}
+}
+
+func TestHistoricalOutboundLimits(t *testing.T) {
+	// The report's card envelope takes 206 bytes. Count UTF-8 bytes, including the last two-byte character.
+	exact := "# Report\n\n" + strings.Repeat("x", 29792) + "é"
+	if kind, body, err := marshalOutboundMessage("bot", exact); err != nil || kind != "interactive" || len(body) != 30000 {
+		t.Fatalf("at byte limit got %s, %d bytes, %v", kind, len(body), err)
+	}
+	// One table plus one header and 198 rows in a single column.
+	table := "| x |\n| --- |" + strings.Repeat("\n| x |", 198)
+	if kind, _, err := marshalOutboundMessage("bot", table); err != nil || kind != "interactive" {
+		t.Fatalf("at component limit got %s, %v", kind, err)
+	}
+	for _, input := range []string{exact + "x", table + "\n| x |"} {
+		kind, body, err := marshalOutboundMessage("bot", input)
+		if err != nil || kind != "text" || body != `{"text":"`+strings.ReplaceAll(input, "\n", `\n`)+`"}` {
+			t.Fatalf("over limit got %s, %d bytes, %v", kind, len(body), err)
+		}
+	}
+}
