@@ -304,6 +304,29 @@ func scanConversationItem(rows pgx.Rows) (conversationlog.Item, error) {
 	return row, err
 }
 
+// UserInputRowSafe reports whether a stored row retains the fields needed for input positions. Plain
+// metadata can omit answer text, while highlights also inspect legacy supervision.
+func UserInputRowSafe(row conversationlog.Item, plainMetadata bool) bool {
+	if row.Item.Fold != nil {
+		return false
+	}
+	if row.Complete {
+		return true
+	}
+	it := row.Item
+	lazyImageOnly := it.Kind == proto.KindImage && it.FullSize == 0 && row.SourceBytes <= conversationlog.MaxItemBytes
+	if it.Role == "user" && (it.Kind == proto.KindText || it.Kind == proto.KindImage) && it.ToolUseID == "" {
+		return lazyImageOnly
+	}
+	if plainMetadata {
+		return true
+	}
+	if it.Role == "assistant" && it.Kind == proto.KindText && it.ToolUseID == "" {
+		return false
+	}
+	return true
+}
+
 // conversationHighlightsQuery selects candidates for the compact timeline, in source order.
 // Keep keys, not payloads, in the CTE so a result can match a call anywhere in the range.
 // Drive indexed lookups from the candidates. A semi-join can rescan the CTE per row
@@ -352,7 +375,7 @@ func (d *DB) ConversationHighlights(ctx context.Context, machine, session, histo
 			if err != nil {
 				return err
 			}
-			if !transcript.UserInputRowSafe(row, false) {
+			if !UserInputRowSafe(row, false) {
 				return errors.New("incomplete highlight data")
 			}
 			index.Add([]proto.Item{row.Item})

@@ -797,7 +797,7 @@ func (s *Component) historyUserInputs(ctx context.Context, st PageStore, h *db.C
 		}
 		chunk := make([]proto.Item, 0, len(rows))
 		for _, row := range rows {
-			if !transcript.UserInputRowSafe(row, p.MetaOnly && !p.Highlights) {
+			if !db.UserInputRowSafe(row, p.MetaOnly && !p.Highlights) {
 				return nil, false
 			}
 			chunk = append(chunk, row.Item)
