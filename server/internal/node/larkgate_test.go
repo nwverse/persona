@@ -385,13 +385,13 @@ func TestLarkCallHasVoiceHardBlocksRespectsGateMode(t *testing.T) {
 func TestLarkGateLocalQueries(t *testing.T) {
 	gates := olGate("example.com")
 	gates[0].Command = "ol"
-	for _, line := range []string{"ol status", "ol help", "ol --version", "ol events list | jq .", "ol status | head -n 1", "ol status | grep ok"} {
+	for _, line := range []string{"ol status", "ol help", "ol --version", "ol events list | jq .", "ol status | head -n 1", "ol status | head -c 128", "ol status | grep ok"} {
 		v := classifyLark(line, gates, "", nil)
 		if len(v.calls) != 1 || v.other || !larkCallRead(gates, v.calls[0]) || larkDecision(proto.AssistantLark{Gates: gates}, v.calls[0]) != "allow" || wholeCommandOutwardWrite(gates, v, false, "query") {
 			t.Errorf("%s: %+v", line, v)
 		}
 	}
-	for _, line := range []string{"ol events delete", "ol POST /messages", "ol status | sh", "ol status | sed -i x f", "ol status | awk 'system(1)'", "ol status | rg --pre=sh x", "ol status | python3"} {
+	for _, line := range []string{"ol events delete", "ol POST /messages", "ol status | sh", "ol status | sed -i x f", "ol status | awk 'system(1)'", "ol status | rg --pre=sh x", "ol status | python3", "ol status | head -c 128 doc.json", "ol status | jq . doc.json", "ol status | jq env"} {
 		v := classifyLark(line, gates, "", nil)
 		if !v.other && !v.unknown && len(v.calls) == 1 && larkCallRead(gates, v.calls[0]) {
 			t.Errorf("unsafe: %s", line)

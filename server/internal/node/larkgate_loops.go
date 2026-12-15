@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -187,7 +188,7 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 				plainTest = larkPlainTest(checkArgs) && !slices.ContainsFunc(checkArgs, func(w *syntax.Word) bool { return !larkPlainTestWordSafe(w) })
 			}
 			ordinary := plainTest || map[string]bool{":": true, "false": true, "cd": true, "ls": true, "stat": true, "rm": true, "mkdir": true, "git": true, "go": true, "pwd": true, "sleep": true, "cat": true, "tee": true, "python": true, "python3": true, "sha256sum": true}[name] ||
-				filter
+				filter || larkgateport.FileProjection(words[index:], nil, larkReadPath)
 			external := (filepath.IsAbs(name) || strings.HasPrefix(name, "~/")) && !commandShells[base] && !indirectLarkCommand(base) && isSafeFilterInvocation(base, words[index+1:])
 			control := index == 0 && len(n.Assigns) == 0 && len(stmt.Redirs) == 0 && literalLoopControl(n.Args)
 			if !gated && !ordinary && !external && !control {
