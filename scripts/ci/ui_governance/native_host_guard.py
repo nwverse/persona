@@ -21,6 +21,7 @@ AGENT_MENU = VIEWS + 'Chats/AgentActionMenu.swift'
 
 TOKEN = re.compile(r'//[^\n]*|/\*|(?P<raw>\#+)?(?P<quote>"""|["\'`])|[\w$]+|::|==|!=|=>|\S')
 COMMENT = re.compile(r'/\*|\*/')
+SWIFT_REGEX_START = re.compile(r'(#+)/')
 
 
 @lru_cache(maxsize=16)
@@ -52,12 +53,13 @@ def literal_end(text, match, language):
 
 
 def tokens(text, language, offset=0):
-    """Keep quoted IDs atomic; punctuation in copy, raw strings or comments is never syntax."""
+    """Keep literals atomic so their punctuation is never treated as syntax."""
     while match := TOKEN.search(text, offset):
         offset = match.end()
-        if match[0].startswith('//'):
+        word = match[0]
+        if word.startswith('//'):
             continue
-        if match[0] == '/*':
+        if word == '/*':
             depth = 1
             while depth:
                 marker = COMMENT.search(text, offset)
@@ -68,8 +70,15 @@ def tokens(text, language, offset=0):
         elif match['quote']:
             offset = literal_end(text, match, language)
             yield text[match.start():offset], offset
+        elif word == '#' and language == 'swift' and (start := SWIFT_REGEX_START.match(text, match.start())):
+            delimiter = '/' + start[1]
+            end = text.find(delimiter, start.end())
+            if end < 0:
+                raise ValueError('unterminated regex literal')
+            offset = end + len(delimiter)
+            yield text[match.start():offset], offset
         else:
-            yield match[0], offset
+            yield word, offset
 
 
 class Source:

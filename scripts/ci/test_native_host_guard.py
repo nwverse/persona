@@ -55,6 +55,11 @@ class NativeHosts(unittest.TestCase):
         self.assertEqual(guard.compare(sources, dict(sources)), [])
         self.assertLess(time.perf_counter() - started, 2)
 
+    def test_swift_tool_views_with_extended_regex(self):
+        path = guard.VIEWS + 'Chat/ToolViews.swift'
+        sources = {path: read(path)}
+        self.assertEqual(guard.compare(sources, sources), [])
+
     def test_all_native_slot_declarations_are_live(self):
         for path, scopes in CATALOG.builders.items():
             with self.subTest(path=path):
@@ -296,17 +301,23 @@ class NativeHosts(unittest.TestCase):
     def test_lexical_noise_and_nested_delimiters(self):
         for path, wrap, noise in [
             (CHAT, toolbar, '/* a /* } */ Button {} */ let name = #"ToolbarItem { Button() }"#'),
+            (CHAT, toolbar, 'let title = #"""\n#/ Button() }\n"""#'),
+            (CHAT, toolbar, """let regex = #/['"`({]Button()/#"""),
+            (CHAT, toolbar, 'let regex = ##/prefix/#Button()[}]/##'),
+            (CHAT, toolbar, 'let regex = #/\nButton()\n[")]\n/#'),
             (SCREEN, app_bar, 'val title = """ }\nIconButton(onClick = {}) { } """ // }\n'),
             (INDEX, collection, "let title = `} \n Button().onClick(f)`; /* sheets.push({ action: f }) */"),
             (CHAT, toolbar, r'let title = "\(localized("Button { action() }") )"'),
             (SCREEN, app_bar, 'val title = "${localized("IconButton(onClick = run)")}"'),
             (INDEX, collection, 'const copy = `text ${format(`Button().onClick(run)`)}`;'),
         ]:
-            with self.subTest(path=path):
+            with self.subTest(path=path, noise=noise):
                 self.assertEqual(guard.compare({path: wrap('')}, {path: wrap(noise)}), [])
                 self.blocked(path, wrap(''), wrap(noise + '\nButton() {}'), 'Button')
         with self.assertRaisesRegex(ValueError, 'ChatScreen'):
             guard.compare({}, {SCREEN: 'TopAppBar(actions = { IconButton() }) {'})
+        with self.assertRaisesRegex(ValueError, 'unterminated regex'):
+            guard.Source('let regex = ##/missing/#', 'swift')
 
     def test_conditional_content_controls_31079_and_31324(self):
         form = ETS + 'components/InteractionDecisionForm.ets'
