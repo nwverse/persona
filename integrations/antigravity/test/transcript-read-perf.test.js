@@ -155,16 +155,19 @@ function installReadMeter(t, targetPrefix, filter = () => true) {
   }
 }
 
+// Some tests install several clocks. Their after hooks run in registration
+// order, so each must restore the real clock before the next file-age check.
+const realNow = Date.now
 function installFakeNow(t, initialMs) {
-  const origNow = Date.now
   let current = initialMs
   Date.now = () => current
-  t.after(() => { Date.now = origNow })
+  const restore = () => { Date.now = realNow }
+  t.after(restore)
   return {
     get: () => current,
     set: (ms) => { current = ms },
     advance: (deltaMs) => { current += deltaMs },
-    restore: () => { Date.now = origNow },
+    restore,
   }
 }
 
