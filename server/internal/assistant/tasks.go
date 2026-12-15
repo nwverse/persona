@@ -329,8 +329,6 @@ type PlanTask struct {
 	spawnedSubagent bool
 	// freshRerun is set only by the owner handoff route after resolving the task's original request.
 	freshRerun bool
-	// reworkGoalFeedback carries the current review into the replacement's goal without changing the task brief.
-	reworkGoalFeedback string
 	// handoffLauncherSwitch marks a continuation whose launcher or agent kind changed (not only machine);
 	// cross-launcher / cross-provider switches always require explicit owner confirmation on the plan card.
 	handoffLauncherSwitch bool

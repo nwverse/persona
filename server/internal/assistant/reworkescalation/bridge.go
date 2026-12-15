@@ -22,6 +22,14 @@ type Deps interface {
 // Bridge adapts Deps to the policy Host and runs one rework round. It holds no state.
 type Bridge struct{ d Deps }
 
+type goalFeedbackKey struct{}
+
+// GoalFeedback is the current review for a replacement launched by the ladder.
+func GoalFeedback(ctx context.Context) string {
+	feedback, _ := ctx.Value(goalFeedbackKey{}).(string)
+	return feedback
+}
+
 // NewBridge builds the adapter.
 func NewBridge(d Deps) Bridge { return Bridge{d: d} }
 
@@ -53,7 +61,7 @@ func (b Bridge) ReworkContinuation(ctx context.Context, id, machine, launcher, m
 			return "", "", fmt.Errorf("tier %q no longer has rework candidate %d", tier, idx)
 		}
 	}
-	err := b.d.ReworkHandoff(ctx, id, machine, launcher, model, effort, tier, prompt, action, idx, round)
+	err := b.d.ReworkHandoff(context.WithValue(ctx, goalFeedbackKey{}, prompt), id, machine, launcher, model, effort, tier, prompt, action, idx, round)
 	return model, effort, err
 }
 

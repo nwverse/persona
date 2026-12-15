@@ -201,9 +201,6 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 		return nil, status, code, err
 	}
 	task := &plan.task
-	if req.rework {
-		task.reworkGoalFeedback = task.Prompt
-	}
 	if req.Rerun {
 		original, err := s.todoRerunPrompt(ctx, todo)
 		if err != nil {
