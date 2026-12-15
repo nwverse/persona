@@ -17,7 +17,21 @@ import (
 
 // Routes registers the module's HTTP routes; engine is the knowledge base for a route.
 func (s *Recordings) Routes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
-	s.recordingRoutes(engine)
+	s.recordingRoutes(func(w http.ResponseWriter, r *http.Request) *recordingRequest {
+		e := engine(w, r)
+		if e == nil {
+			return nil
+		}
+		return &recordingRequest{
+			sync:         e,
+			read:         kb.RecordingCore(e),
+			readDayRecap: e.ReadDayRecap,
+			writers:      writersOf(e),
+			put: func(id string, u recordingwire.RecordingUpload) (recordingwire.RecordingPut, error) {
+				return s.putKBRecording(e, id, u)
+			},
+		}
+	})
 }
 
 // AudioSocket serves GET /api/v1/recordings/{id}/audio.
@@ -47,10 +61,7 @@ func writersOf(e *kb.Engine) *writers.Writers {
 	return writers.New(kb.RecordingCore(e), nil)
 }
 
-func (s *Recordings) AttendResume(e *kb.Engine)                    { s.attendResume(e) }
-func (s *Recordings) FinalPasses(ctx context.Context)              { s.finalPasses(ctx) }
-func (s *Recordings) RoomsSweep(ctx context.Context, e *kb.Engine) { s.meetingRoomsSweep(ctx, e) }
-func (s *Recordings) HubSweep(e *kb.Engine)                        { s.hubSweep(e) }
+func (s *Recordings) FinalPasses(ctx context.Context) { s.finalPasses(ctx) }
 
 // TranscriptionChanged: the meeting transcription the owner chose, or whether it is ready, changed: the live jobs of
 // a choice no longer standing are ended (transcriptionJobsCheck), never under the caller's locks.
