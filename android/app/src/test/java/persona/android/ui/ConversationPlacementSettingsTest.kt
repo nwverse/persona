@@ -557,6 +557,34 @@ class ConversationPlacementSettingsTest {
         assertTrue(editor.edits.isEmpty())
     }
 
+    @Test fun existingMenuToolsStayVisibleUntilTheUserHidesOne() {
+        showSecondaryPages(secondarySnapshot("old", accepted = false))
+        open("Agents")
+        open("Agent menu")
+        capture("agent-menu") { row("Branch to new chat", "Move to More").performScrollTo().assertIsEnabled() }
+        row("Share conversation", "Move to More").assertIsEnabled()
+        open("Agents")
+        open("Files and Git")
+        open("File preview")
+        capture("file-preview") { row("Share", "Move to More").performScrollTo().assertIsEnabled() }
+        open("File preview")
+        open("File browser")
+        capture("file-browser") { row("Share", "Move to More").performScrollTo().assertIsEnabled() }
+        for (tool in listOf("Open terminal here", "Download folder as ZIP", "Compress")) {
+            row(tool, "Move to More").assertIsEnabled()
+        }
+        open("Files and Git")
+        open("Web and document previews")
+        capture("link-preview") { row("Share", "Move to More").performScrollTo().assertIsEnabled() }
+        row("Open in Lark", "Move to More").assertIsEnabled()
+        select("Share", "Hide")
+        val changes = editor.edits.single().let { (base, edit) -> edit.patch(base).operations }
+        val change = changes.filterIsInstance<UIPlacementSetVisibility>().single()
+        assertEquals(SecondaryAction.LinkShare.id, change.target.id)
+        assertEquals(phone, change.target.scope)
+        assertEquals(UIPlacementVisibility.Hidden, change.visibility)
+    }
+
     @Test fun capturesTheSecondaryGroupsInEveryStyleAndAppearance() {
         showSecondaryPages(secondarySnapshot("current"))
         capture("secondary-groups") {
