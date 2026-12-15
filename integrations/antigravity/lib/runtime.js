@@ -4308,7 +4308,7 @@ function queuedPromptBusy(reason = "background_tasks") { // #32474: background w
   return new RpcError("Antigravity session is busy", "busy", { delivered: "none", reason, retryable: true });
 }
 function markUndeliveredHead(pid, entry) { // Not a failed turn. The hub keeps a refused Persona message (as for Claude)
-  if (entry.reject && entry.isAsst) shiftQueue(pid, entry);
+  if (entry.isAsst && entry.reject) shiftQueue(pid, entry);
   entry.reject?.(queuedPromptBusy());
   entry.resolve = entry.reject = undefined;
   rt.sessionsChanged(0);
