@@ -26,6 +26,9 @@ import web_font_ratchet  # noqa: E402
 import wire_types_ratchet  # noqa: E402
 from ui_governance import native_host_guard as native, registry, slots, web_host_guard as web
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
+
 GO = "server/internal/demo/demo_test.go"
 NEW_GO = "server/internal/demo/new_test.go"
 WEB = "web/src/views/Demo.tsx"
@@ -420,6 +423,29 @@ class BaselineRaiseTests(RepositoryCase):
         self.commit("an entry in an empty baseline")
         self.assertEqual(self.raised(), ["scripts/test/apple_module_refs_baseline.json: adds "
                                          "apple/Persona/App/Signpost.swift = 1"])
+
+    def test_internal_temp_cannot_admit_a_module_in_the_same_change(self):
+        inventory = "server/internal/archguard/testdata/internal_temp.txt"
+        voice = "voice internal/modules/voice\n"
+        self.on_main(lambda: self.write(inventory, voice))
+        self.git("merge", "-q", "main")
+        self.write("server/internal/modules/weather/module.json", '{"id":"weather"}')
+        self.write("server/internal/modules/weather/module.go", """package weather
+import "github.com/nwverse/persona/server/internal/modapi"
+type Module struct{}
+func (Module) Register(modapi.Host) error { return nil }
+""")
+        self.write(inventory, voice + "weather internal/modules/weather\n")
+        self.commit("Add a temporary implementation and list it")
+        self.assertEqual(self.raised(), [inventory + ': adds "weather internal/modules/weather"'])
+
+        self.write(inventory, "voice internal/modules/voice/alias\n")
+        self.commit("Move the allowance")
+        self.assertEqual(self.raised(), [inventory + ': adds "voice internal/modules/voice/alias"'])
+
+        self.write(inventory, "# All retired\n")
+        self.commit("Remove the last entry")
+        self.assertEqual(self.raised(), [])
 
     def test_lines_list_items_and_lint_issues_never_grow(self):
         self.write(SHOTS, "# only shrinks\ndocs/a.png\ndocs/c.png\n")
@@ -1474,7 +1500,7 @@ class CoreUIGovernanceTests(CommandCase):
                 env["PERSONA_UI_TYPESCRIPT"] = str(WEB_TS)
             else:
                 env["PERSONA_UI_FETCH_TYPESCRIPT"] = step["env"]["PERSONA_UI_FETCH_TYPESCRIPT"]
-            result = subprocess.run(["bash", "-c", step["run"]], cwd=checkout, env=env, capture_output=True,
+            result = subprocess.run([host_bash.bash(), "-c", step["run"]], cwd=checkout, env=env, capture_output=True,
                                     encoding="utf-8", timeout=30)
             self.assertFalse((checkout / "web").exists())
             self.assertFalse((checkout / slots.PATH).exists())
