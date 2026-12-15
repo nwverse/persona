@@ -8,10 +8,11 @@ import (
 	"io"
 )
 
-// ParseLarkAgentModelValue decodes the persona_settings value for the Lark /agent model group. It accepts a bare
-// provider ID string, null (clear the override), or one JSON object with only provider/model/effort. The root
-// settings binding forwards the parsed patch to the shared model-group edit path.
-func ParseLarkAgentModelValue(v json.RawMessage) (ModelPatch, error) {
+// ParseLarkStyleModelValue decodes the persona_settings value for a Lark-style model group (the Lark /agent and
+// private-chat guest purposes). It accepts a bare provider ID string, null (clear the override), or one JSON object
+// with only provider/model/effort. label names the purpose in error text. The root settings binding forwards the
+// parsed patch to the shared model-group edit path.
+func ParseLarkStyleModelValue(v json.RawMessage, label string) (ModelPatch, error) {
 	trimmed := bytes.TrimSpace(v)
 	if len(trimmed) == 0 {
 		return ModelPatch{}, errors.New(`value must be a provider ID, null, or {"provider"?, "model"?, "effort"?}`)
@@ -29,11 +30,11 @@ func ParseLarkAgentModelValue(v json.RawMessage) (ModelPatch, error) {
 		dec := json.NewDecoder(bytes.NewReader(trimmed))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&patch); err != nil {
-			return ModelPatch{}, fmt.Errorf("invalid Lark /agent model value: %w", err)
+			return ModelPatch{}, fmt.Errorf("invalid %s model value: %w", label, err)
 		}
 		var trailing any
 		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-			return ModelPatch{}, errors.New("Lark /agent model value must be one JSON object")
+			return ModelPatch{}, errors.New(label + " model value must be one JSON object")
 		}
 		if patch.Revision != nil {
 			return ModelPatch{}, errors.New("revision is read from the current setting; read it again and retry")
@@ -43,7 +44,7 @@ func ParseLarkAgentModelValue(v json.RawMessage) (ModelPatch, error) {
 		}
 	case 'n':
 		if !bytes.Equal(trimmed, []byte("null")) {
-			return ModelPatch{}, errors.New("invalid Lark /agent model value")
+			return ModelPatch{}, errors.New("invalid " + label + " model value")
 		}
 		patch.Provider, patch.Model, patch.Effort = json.RawMessage("null"), json.RawMessage("null"), json.RawMessage("null")
 	default:

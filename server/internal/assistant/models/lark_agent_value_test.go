@@ -6,16 +6,20 @@ import (
 )
 
 // The moved parser keeps the exact accepted shapes and error wording the root settings binding had.
-func TestParseLarkAgentModelValue(t *testing.T) {
-	patch, err := ParseLarkAgentModelValue(json.RawMessage(`"launcher.x"`))
+func TestParseLarkStyleModelValue(t *testing.T) {
+	const label = "Lark /agent"
+	parse := func(raw string) (ModelPatch, error) {
+		return ParseLarkStyleModelValue(json.RawMessage(raw), label)
+	}
+	patch, err := parse(`"launcher.x"`)
 	if err != nil || string(patch.Provider) != `"launcher.x"` {
 		t.Fatalf("provider string: patch=%+v err=%v", patch, err)
 	}
-	patch, err = ParseLarkAgentModelValue(json.RawMessage(`null`))
+	patch, err = parse(`null`)
 	if err != nil || string(patch.Provider) != "null" || string(patch.Model) != "null" || string(patch.Effort) != "null" {
 		t.Fatalf("null reset: patch=%+v err=%v", patch, err)
 	}
-	patch, err = ParseLarkAgentModelValue(json.RawMessage(`{"model":"m","effort":"high"}`))
+	patch, err = parse(`{"model":"m","effort":"high"}`)
 	if err != nil || string(patch.Model) != `"m"` || string(patch.Effort) != `"high"` {
 		t.Fatalf("object: patch=%+v err=%v", patch, err)
 	}
@@ -28,12 +32,12 @@ func TestParseLarkAgentModelValue(t *testing.T) {
 		`{"unknown":1}`,
 		`nope`,
 	} {
-		if _, err := ParseLarkAgentModelValue(json.RawMessage(bad)); err == nil {
-			t.Fatalf("ParseLarkAgentModelValue(%q) accepted invalid value", bad)
+		if _, err := parse(bad); err == nil {
+			t.Fatalf("ParseLarkStyleModelValue(%q) accepted invalid value", bad)
 		}
 	}
 	// A provider-only object is valid and must parse without error.
-	if _, err := ParseLarkAgentModelValue(json.RawMessage(`{"provider":"a"}`)); err != nil {
+	if _, err := parse(`{"provider":"a"}`); err != nil {
 		t.Fatalf("provider-only object rejected: %v", err)
 	}
 }

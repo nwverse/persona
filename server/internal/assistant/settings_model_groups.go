@@ -18,14 +18,15 @@ import (
 func (s *Service) modelGroupOwnSettings() []ownSetting {
 	actions := []string{"get", "set", "test"}
 	out := make([]ownSetting, 0, len(models.BackgroundModelGroupIDs))
-	for _, id := range append(slices.Clone(models.BackgroundModelGroupIDs), models.PurposeLarkAgent) {
+	for _, id := range append(slices.Clone(models.BackgroundModelGroupIDs), models.PurposeLarkAgent, models.PurposeLarkxGuest) {
 		id := id
-		lark := id == models.PurposeLarkAgent
+		larkStyle := id == models.PurposeLarkAgent || id == models.PurposeLarkxGuest
 		canFollow := id != "kb"
 		about := "provider for this background model group; get returns the effective provider, model, effort and revision plus valid provider IDs; set waits for phone approval and a provider change clears the old provider's model, effort and permission mode; test makes one bounded connection request and saves no model-group setting"
 		value := "provider ID string from get's purpose.provider_ids (set and test)"
-		if lark {
-			about = "model and thinking effort for Lark /agent conversations started by the trigger prefix or self-mention; get returns the effective binding, override, revision and valid provider IDs; set waits for phone approval and writes the same record as Settings › Model configuration › Lark /agent; empty provider/model/effort inherit the conversation defaults; test makes one bounded connection request and saves nothing"
+		if larkStyle {
+			label := models.PurposeName(i18n.En, id)
+			about = "model and thinking effort for " + label + " conversations; get returns the effective binding, override, revision and valid provider IDs; set waits for phone approval and writes the same record as Settings › Model configuration › " + label + "; empty provider/model/effort inherit the conversation defaults; test makes one bounded connection request and saves nothing"
 			value = `{"provider": provider ID from purpose.provider_ids, "model": model id or null, "effort": effort or null}; only fields to change, or null to clear the whole override and inherit; a provider ID string is also accepted and clears that provider's old model/effort/permission mode`
 		} else if canFollow {
 			value += "; set also accepts null to clear this group's override and follow its default"
@@ -40,8 +41,8 @@ func (s *Service) modelGroupOwnSettings() []ownSetting {
 			},
 			get: func(ctx context.Context) (string, error) { return s.models().ModelGroupSetting(ctx, id) },
 			set: func(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-				if lark {
-					return s.setLarkAgentModel(ctx, v)
+				if larkStyle {
+					return s.setLarkStyleModel(ctx, id, v)
 				}
 				if canFollow && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
 					clear := json.RawMessage("null")
@@ -191,15 +192,16 @@ func (s *Service) setTerminalCooldown(ctx context.Context, raw json.RawMessage) 
 		preview: &settingChangePreview{before: change.Before(), after: change.After()}, apply: change.Apply}, nil
 }
 
-// setLarkAgentModel accepts the same fields as the Web purpose editor. Unlike the older provider-only model groups,
-// it can set just model/effort and can clear the whole override with null; writes still need the owner's approval.
-// The value parser lives in the models component to keep the assistant root package from growing.
-func (s *Service) setLarkAgentModel(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	patch, err := models.ParseLarkAgentModelValue(v)
+// setLarkStyleModel accepts the same fields as the Web purpose editor for the Lark /agent and private-chat guest
+// research purposes. Unlike the older provider-only model groups, it can set just model/effort and can clear the
+// whole override with null; writes still need the owner's approval. The value parser lives in the models component
+// to keep the assistant root package from growing.
+func (s *Service) setLarkStyleModel(ctx context.Context, id string, v json.RawMessage) (*ownChange, error) {
+	patch, err := models.ParseLarkStyleModelValue(v, models.PurposeName(i18n.En, id))
 	if err != nil {
 		return nil, err
 	}
-	return s.setModelGroupPatch(ctx, models.PurposeLarkAgent, patch)
+	return s.setModelGroupPatch(ctx, id, patch)
 }
 
 func (s *Service) setModelGroupPatch(ctx context.Context, id string, patch models.ModelPatch) (*ownChange, error) {
