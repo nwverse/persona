@@ -54,9 +54,9 @@ func (s *Service) conversationsRequest(ctx context.Context, method string, param
 	case assistantwire.MethodAssistantSessionPlaces:
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantSessionPlacesMethod, decode, s.extensionSessionPlaces)
 	case assistantwire.MethodAssistantEntriesList:
-		return models.HandleAssistantRequest(ctx, assistantwire.AssistantEntriesListMethod, decode, s.extensionEntries)
+		return models.HandleAssistantRequest(ctx, assistantwire.AssistantEntriesListMethod, decode, s.entries().ExtensionEntries)
 	case assistantwire.MethodAssistantMemoryDeliveriesList:
-		out, err := s.listMemoryDeliveries(ctx, params)
+		out, err := s.entries().MemoryDeliveries(ctx, params)
 		return out, true, err
 	case assistantwire.MethodAssistantMemory:
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantMemoryMethod, decode, s.extensionMemory)
