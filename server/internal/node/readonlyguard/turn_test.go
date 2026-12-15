@@ -5,6 +5,10 @@ import (
 	"testing"
 )
 
+func recordedTool(use, batch string) ToolMessages {
+	return ToolMessages{byUse: map[string]string{use: batch}}
+}
+
 func TestReadonlyTurnRefusals(t *testing.T) {
 	cwd := t.TempDir()
 	key := func(command string) DenialKey {
@@ -27,7 +31,7 @@ func TestReadonlyTurnRefusals(t *testing.T) {
 	var turn Turn
 	check := func(worker, id string, refusal DenialKey, wantStop, wantAlert bool) {
 		t.Helper()
-		if stop, alert := turn.Refuse(worker, id, id, refusal); stop != wantStop || alert != wantAlert {
+		if stop, alert := turn.Refuse(worker, id, recordedTool(id, id), refusal); stop != wantStop || alert != wantAlert {
 			t.Fatalf("%s/%s: stop=%v alert=%v, want %v/%v", worker, id, stop, alert, wantStop, wantAlert)
 		}
 	}
@@ -62,7 +66,7 @@ func TestReadonlyTurnDoesNotStopForUnattributedCommands(t *testing.T) {
 		if verdict.Allowed || verdict.Code != "deny_shell_syntax" || verdict.Subject != "Bash" {
 			t.Fatalf("fixture %d: want an unattributed shell refusal, got %+v", i, verdict)
 		}
-		if stop, alert := turn.Refuse("child", tc.id, tc.id, RefusalKey("Bash", verdict, raw)); stop || alert {
+		if stop, alert := turn.Refuse("child", tc.id, recordedTool(tc.id, tc.id), RefusalKey("Bash", verdict, raw)); stop || alert {
 			t.Fatalf("fixture %d: stop=%v alert=%v", i, stop, alert)
 		}
 	}
@@ -89,7 +93,7 @@ func TestReadonlyTurnStopsOnlyAcrossAssistantMessages(t *testing.T) {
 					t.Fatal("fixture must be denied")
 				}
 				want := i == 2
-				if stop, alert := turn.Refuse("", call.id, call.batch, RefusalKey(tc.tool, verdict, raw)); stop != want || alert != want {
+				if stop, alert := turn.Refuse("", call.id, recordedTool(call.id, call.batch), RefusalKey(tc.tool, verdict, raw)); stop != want || alert != want {
 					t.Fatalf("%s: stop=%v alert=%v, want %v", call.id, stop, alert, want)
 				}
 			}
@@ -101,11 +105,12 @@ func TestReadonlyTurnRequiresKnownMessageBoundary(t *testing.T) {
 	var turn Turn
 	key := DenialKey{tool: "Write", reason: "write_denied"}
 	for i, batch := range []string{"", "message-a", "", "message-b"} {
-		if stop, alert := turn.Refuse("", string(rune('a'+i)), batch, key); stop || alert {
+		use := string(rune('a' + i))
+		if stop, alert := turn.Refuse("", use, recordedTool(use, batch), key); stop || alert {
 			t.Fatalf("call %d with incomplete boundary: stop=%v alert=%v", i, stop, alert)
 		}
 	}
-	if stop, alert := turn.Refuse("", "e", "message-c", key); !stop || !alert {
+	if stop, alert := turn.Refuse("", "e", recordedTool("e", "message-c"), key); !stop || !alert {
 		t.Fatalf("known boundary: stop=%v alert=%v", stop, alert)
 	}
 }

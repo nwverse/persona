@@ -9,59 +9,66 @@ import (
 	"strings"
 )
 
-// ToolMessage returns the Claude assistant message that contains the call.
-// A hook can arrive before that message has been persisted.
-func ToolMessage(path, session, agent, use string) string {
+// ToolMessages is a bounded snapshot of assistant messages from one Claude transcript.
+type ToolMessages struct {
+	byUse  map[string]string
+	latest string
+}
+
+// ReadToolMessages opens the transcript for the executor that called the hook.
+func ReadToolMessages(path, session, agent, use string) ToolMessages {
 	if !filepath.IsAbs(path) || session == "" || use == "" {
-		return ""
+		return ToolMessages{}
 	}
 	base := filepath.Base(path)
 	if agent != "" {
 		agent = strings.TrimPrefix(agent, "agent-")
 		if agent == "" || strings.ContainsAny(agent, "/.\\:") {
-			return ""
+			return ToolMessages{}
 		}
 		child := "agent-" + agent + ".jsonl"
 		if base == child && filepath.Base(filepath.Dir(path)) == "subagents" {
-			return toolMessageIn(path, use)
+			return toolMessagesIn(path)
 		}
 		if base == session+".jsonl" {
 			dir := filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents")
-			if message := toolMessageIn(filepath.Join(dir, child), use); message != "" {
-				return message
+			if messages := toolMessagesIn(filepath.Join(dir, child)); messages.latest != "" {
+				return messages
 			}
+			// Some hooks name an agent whose exact tool call is in the session transcript.
+			// Only use the exact match in this case, keeping its other messages out of inference.
+			message := toolMessagesIn(path).byUse[use]
+			return ToolMessages{byUse: map[string]string{use: message}}
 		}
 	}
 	if base == session+".jsonl" {
-		return toolMessageIn(path, use)
+		return toolMessagesIn(path)
 	}
-	return ""
+	return ToolMessages{}
 }
 
-func toolMessageIn(path, use string) string {
+func toolMessagesIn(path string) ToolMessages {
 	st, err := os.Stat(path)
 	if err != nil || !st.Mode().IsRegular() {
-		return ""
+		return ToolMessages{}
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return ToolMessages{}
 	}
 	defer f.Close()
 	const tailBytes = 256 << 10
 	start := max(0, st.Size()-tailBytes)
 	data, err := io.ReadAll(io.NewSectionReader(f, start, st.Size()-start))
 	if err != nil {
-		return ""
+		return ToolMessages{}
 	}
 	lines := bytes.Split(data, []byte{'\n'})
 	if start > 0 {
 		lines = lines[1:] // the first record may start outside the window
 	}
-	for i := len(lines) - 1; i >= 0; i-- {
-		if !bytes.Contains(lines[i], []byte(use)) {
-			continue
-		}
+	messages := ToolMessages{byUse: make(map[string]string)}
+	for _, line := range lines {
 		var row struct {
 			Type    string `json:"type"`
 			Message struct {
@@ -72,14 +79,15 @@ func toolMessageIn(path, use string) string {
 				} `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(lines[i], &row) != nil || row.Type != "assistant" || row.Message.ID == "" {
+		if json.Unmarshal(line, &row) != nil || row.Type != "assistant" || row.Message.ID == "" {
 			continue
 		}
+		messages.latest = row.Message.ID
 		for _, block := range row.Message.Content {
-			if block.Type == "tool_use" && block.ID == use {
-				return row.Message.ID
+			if block.Type == "tool_use" && block.ID != "" {
+				messages.byUse[block.ID] = row.Message.ID
 			}
 		}
 	}
-	return ""
+	return messages
 }

@@ -1229,8 +1229,8 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any,
 	lang := i18n.From(ctx)
 	reason := i18n.T(lang, "node-dispatch-readonly."+v.Code, i18n.Args{"subject": v.Subject})
 	d := preToolDecision("deny", reason).(map[string]any)
-	batch := readonlyguard.ToolMessage(in.TranscriptPath, in.SessionID, in.AgentID, in.ToolUseID)
-	if stop, alert := n.hooks.readonlyDenied(in.SessionID, in.AgentID, in.ToolUseID, batch, readonlyguard.RefusalKey(in.ToolName, v, in.ToolInput), time.Now()); stop {
+	messages := readonlyguard.ReadToolMessages(in.TranscriptPath, in.SessionID, in.AgentID, in.ToolUseID)
+	if stop, alert := n.hooks.readonlyDenied(in.SessionID, in.AgentID, in.ToolUseID, messages, readonlyguard.RefusalKey(in.ToolName, v, in.ToolInput), time.Now()); stop {
 		if alert && n.reportTodo(in.SessionID) != "" {
 			go n.reportReadonlyStop(context.WithoutCancel(ctx), in.SessionID, in.ToolName, v.Code)
 		}

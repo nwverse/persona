@@ -41,21 +41,32 @@ type Turn struct {
 
 type refusal struct {
 	key   DenialKey
+	use   string
 	batch string
 }
 
-func (t *Turn) Refuse(agent, use, batch string, key DenialKey) (stop, alert bool) {
+func (t *Turn) Refuse(agent, use string, messages ToolMessages, key DenialKey) (stop, alert bool) {
 	event := [2]string{agent, use}
 	if stopped, seen := t.replays[event]; seen && use != "" {
 		return stopped, false
 	}
 	prior, seen := t.workers[agent]
-	stop = seen && prior.key == key && prior.batch != "" && batch != "" && prior.batch != batch &&
+	batch := messages.byUse[use]
+	priorBatch := prior.batch
+	if recorded := messages.byUse[prior.use]; recorded != "" {
+		priorBatch = recorded
+		if batch == "" {
+			// Claude writes transcript rows asynchronously. An assistant row after the
+			// previous tool call can identify this batch before its tool row appears.
+			batch = messages.latest
+		}
+	}
+	stop = seen && prior.key == key && priorBatch != "" && batch != "" && priorBatch != batch &&
 		(key.tool != "Bash" || key.command != [32]byte{})
 	if t.workers == nil {
 		t.workers = make(map[string]refusal)
 	}
-	t.workers[agent] = refusal{key: key, batch: batch}
+	t.workers[agent] = refusal{key: key, use: use, batch: messages.byUse[use]}
 	if use != "" {
 		if t.replays == nil {
 			t.replays = make(map[[2]string]bool)

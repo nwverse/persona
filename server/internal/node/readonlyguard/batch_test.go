@@ -33,8 +33,63 @@ func TestToolMessageFindsAssistantMessageAcrossTranscriptRows(t *testing.T) {
 		{parent, "child", "pending", ""},
 		{parent, "", "use-1", ""},
 	} {
-		if got := ToolMessage(tc.path, "session", tc.agent, tc.use); got != tc.want {
+		if got := ReadToolMessages(tc.path, "session", tc.agent, tc.use).byUse[tc.use]; got != tc.want {
 			t.Errorf("%s with agent %q: got %q, want %q", tc.use, tc.agent, got, tc.want)
+		}
+	}
+}
+
+func TestReadonlyRetryWithUnflushedClaudeToolCalls(t *testing.T) {
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "session.jsonl")
+	childDir := filepath.Join(dir, "session", "subagents")
+	if err := os.MkdirAll(childDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(childDir, "agent-child.jsonl")
+	const firstBatch = `{"type":"assistant","message":{"id":"batch-1","content":[{"type":"text"}]}}
+`
+	const firstCall = `{"type":"assistant","message":{"id":"batch-1","content":[{"type":"tool_use","id":"first"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"first","is_error":true}]}}
+`
+	const siblingCall = `{"type":"assistant","message":{"id":"batch-1","content":[{"type":"tool_use","id":"sibling"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"sibling","is_error":true}]}}
+`
+	const secondBatch = `{"type":"assistant","message":{"id":"batch-2","content":[{"type":"thinking"}]}}
+`
+	// A parent message cannot establish a new batch for a still-running child.
+	if err := os.WriteFile(parent, []byte(secondBatch), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var turn Turn
+	for _, tc := range []struct {
+		use, transcript, input string
+		stop                   bool
+	}{
+		{"first", firstBatch, `{"command":"find . -maxdepth 0 -fprint /dev/null"}`, false},
+		{"sibling", firstBatch + firstCall, `{"command":"find . -maxdepth 1 -fprint /dev/null"}`, false},
+		{"retry", firstBatch + firstCall + siblingCall + secondBatch, `{"command":"find . -maxdepth 2 -fprint /dev/null"}`, true},
+	} {
+		if err := os.WriteFile(child, []byte(tc.transcript), 0600); err != nil {
+			t.Fatal(err)
+		}
+		messages := ReadToolMessages(parent, "session", "child", tc.use)
+		if messages.byUse[tc.use] != "" {
+			t.Fatalf("%s: the current tool call must still be unflushed", tc.use)
+		}
+		input := []byte(tc.input)
+		verdict := Evaluate("Bash", input, dir, nil)
+		if verdict.Allowed || verdict.Code != "deny_command_unproven" {
+			t.Fatalf("%s: unexpected verdict %+v", tc.use, verdict)
+		}
+		key := RefusalKey("Bash", verdict, input)
+		if stop, alert := turn.Refuse("child", tc.use, messages, key); stop != tc.stop || alert != tc.stop {
+			t.Fatalf("%s: stop=%v alert=%v, want %v/%v", tc.use, stop, alert, tc.stop, tc.stop)
+		}
+		if tc.stop {
+			if stop, alert := turn.Refuse("child", tc.use, messages, key); !stop || alert {
+				t.Fatalf("%s replay: stop=%v alert=%v, want true/false", tc.use, stop, alert)
+			}
 		}
 	}
 }
