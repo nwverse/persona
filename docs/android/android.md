@@ -1088,6 +1088,13 @@ subst R: /D                                 # when done
 the Ghostty patches stay LF in a Windows checkout (`.gitattributes`), whatever `core.autocrlf` says; the repository's
 other files still need the LF checkout described in [the Windows lessons](../lessons/windows.md) ("Development environment").
 
+Every Android module's JVM tests also compile and register the shared Robolectric shadows in
+`android/build-logic/robolectric-shadows` (the library and application conventions add them). They make framework code
+that the tests run on the host's file system behave as on a device where Windows differs: the framework's `AtomicFile`,
+for one, cannot replace its file through `File.renameTo` on Windows (#32501). On Linux and macOS they call the
+framework's own code. The other Windows test pitfalls are in [the Android lessons](../lessons/android.md) ("Robolectric
+tests on a Windows host").
+
 ## Build commit
 
 Settings › About shows the commit an APK was built from, below the version name and version code. The value is explicit build
@@ -2323,6 +2330,8 @@ Photo image blocks previously used `mimeType`; the hub only recognizes `mime_typ
 Mock hub: `GET /mock/tool_call?name=phone_device_info&args=<JSON>` calls a phone declaring that tool like the hub; `GET /mock/phone` shows registrations and responses. Unit tests passed. Verified 2026-11-02 on API 35 emulator: calendar permission prompt, confirmation dialog (three styles × light / dark), Deny returns `The user declined on the phone.`, Allow writes to local Persona calendar; background App's lock-screen confirmation Allow followed by unlock also writes (fixed, see Lessons); `phone_photos_recent` and `phone_photo_get` (image block `mime_type: image/jpeg`, `max_size` applied).
 
 **Calling (2026-11-21, #4050).** `phone_call_start` joins the catalog with the exact iOS description and schema (the fixture export no longer excludes Calls). The Calls switch is off by default and needs no system permission. A call is offered only while Persona is in the foreground and uses the same one-Allow-per-call confirmation as the other writes. Android accepts the iOS phone-number syntax and normalization, but `facetime` and `facetime_audio` fail as unsupported before confirmation. After Allow, `ACTION_DIAL` opens the normalized `tel:` URI; `handed_to_android` does not mean the call connected. There is no `ACTION_CALL` or `CALL_PHONE`. A missing dialer or a failed launch returns a definite "no call was started" error, not an uncertain write. `CallToolTest` covers validation, confirmation, foreground and launch failures in Robolectric; a real dialer and device remain unverified.
+
+**Maps (2026-12-15, #4050).** `phone_location_search`, `phone_maps_search_nearby` and `phone_maps_navigate` join the catalog with the exact iOS descriptions and schemas (the fixture export now keeps them and reads `Schema.number`; `phone_maps_route` stays iOS only). They use the Location switch and permission and, as on iOS and in the hub's `phoneConfirmedTools`, ask nothing first. Android has no place search like MapKit's for apps, so both searches use the phone's `Geocoder` (`MapsTool.kt`): place search keeps its candidates and sorts them nearest to the last known fix; nearby search asks in the square around the given point or a current fix (that one needs Persona on screen), drops places past 1.5 × the radius as iOS does and returns iOS's keys without `category`. A geocoder finds places by name or address, so a kind of place ("pharmacy") often finds nothing, and the error says so. Navigation opens Google Maps' documented directions link (`/maps/dir/?api=1&destination=…&travelmode=…`, the route preview; never `dir_action=navigate` or `google.navigation:`) when Google Maps is installed, else a `geo:` link in any maps app (`mode_applied: false`); with no maps app nothing opens and the error says so. Coordinates pass through as given (WGS-84), as on iOS. `MapsToolTest` covers sorting, radius filtering, foreground, refusals, both handoffs and their failures.
 
 **Calendar and contact write tools (2026-11-15).** `phone_calendar_update_event`, `phone_calendar_delete_event`, `phone_contacts_create` and `phone_contacts_update` join `phone_calendar_create_event` as confirmed writes, declared exactly like iOS (the fixture export no longer excludes them). Calendar writes need `READ_CALENDAR` + `WRITE_CALENDAR`, contact writes `READ_CONTACTS` + `WRITE_CONTACTS`; with only the read permission the read tools stay offered, the write tools are not registered and the settings row says "Read only".
 
