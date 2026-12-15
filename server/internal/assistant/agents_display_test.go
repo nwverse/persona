@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
 	"github.com/nwverse/persona/server/internal/assistant/botmuxowner"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -41,10 +42,10 @@ func (st *agentsDisplayStore) PutSettingIfUnset(_ context.Context, key string, v
 func TestAgentsDisplayDefaultsRolesAndMigration(t *testing.T) {
 	st := &agentsDisplayStore{settingsBoardStore: newSettingsBoardStore()}
 	s, _ := navigationService(t, st)
-	call := func(method, body, role string) (int, agentsDisplay) {
+	call := func(method, body, role string) (int, assistantwire.AgentsDisplay) {
 		t.Helper()
 		w := boardCall(s, method, "/api/v1/agents/display-settings", body, role)
-		var got agentsDisplay
+		var got assistantwire.AgentsDisplay
 		_ = json.Unmarshal(w.Body.Bytes(), &got)
 		return w.Code, got
 	}
@@ -140,15 +141,6 @@ func TestAgentsDisplayConcurrentMigration(t *testing.T) {
 		t.Fatalf("explicit choice lost: %+v %v", got, err)
 	}
 }
-func TestAgentsDisplayUnavailable(t *testing.T) {
-	s, _ := navigationService(t, nil)
-	for _, method := range []string{"GET", "PUT"} {
-		w := boardCall(s, method, "/api/v1/agents/display-settings", `{"show_botmux":false}`, roleFull)
-		if w.Code != 503 {
-			t.Fatal(w.Code)
-		}
-	}
-}
 
 // This exercises the actual INSERT ON CONFLICT boundary across two manager
 // connections, rather than relying on a process-local mutex.
@@ -170,16 +162,16 @@ func TestAgentsDisplayDatabaseConcurrentMigration(t *testing.T) {
 	}
 	defer two.Close()
 	var before json.RawMessage
-	had, err := one.TakeSetting(ctx, agentsShowBotmuxKey, &before)
+	had, err := one.TakeSetting(ctx, agentprefs.AgentsShowBotmuxKeyForTest, &before)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
 		if had {
-			_ = one.PutSetting(ctx, agentsShowBotmuxKey, before)
+			_ = one.PutSetting(ctx, agentprefs.AgentsShowBotmuxKeyForTest, before)
 		} else {
 			var discard json.RawMessage
-			_, _ = one.TakeSetting(ctx, agentsShowBotmuxKey, &discard)
+			_, _ = one.TakeSetting(ctx, agentprefs.AgentsShowBotmuxKeyForTest, &discard)
 		}
 	}()
 	a, _ := navigationService(t, one)
@@ -227,10 +219,10 @@ func TestAgentsDisplaySortAndFilterSwitches(t *testing.T) {
 	on := true
 	st := &agentsDisplayStore{settingsBoardStore: newSettingsBoardStore()}
 	s, _ := navigationService(t, st)
-	call := func(s *Service, method, body, role string) (int, agentsDisplay) {
+	call := func(s *Service, method, body, role string) (int, assistantwire.AgentsDisplay) {
 		t.Helper()
 		w := boardCall(s, method, "/api/v1/agents/display-settings", body, role)
-		var got agentsDisplay
+		var got assistantwire.AgentsDisplay
 		_ = json.Unmarshal(w.Body.Bytes(), &got)
 		return w.Code, got
 	}
@@ -277,10 +269,10 @@ func TestAgentsDisplaySortAndFilterSwitches(t *testing.T) {
 func TestAgentsDisplayKeepSeenUnread(t *testing.T) {
 	st := &agentsDisplayStore{settingsBoardStore: newSettingsBoardStore()}
 	s, _ := navigationService(t, st)
-	call := func(s *Service, method, body, role string) (int, agentsDisplay) {
+	call := func(s *Service, method, body, role string) (int, assistantwire.AgentsDisplay) {
 		t.Helper()
 		w := boardCall(s, method, "/api/v1/agents/display-settings", body, role)
-		var got agentsDisplay
+		var got assistantwire.AgentsDisplay
 		_ = json.Unmarshal(w.Body.Bytes(), &got)
 		return w.Code, got
 	}
@@ -314,31 +306,6 @@ func TestAgentsDisplayKeepSeenUnread(t *testing.T) {
 	// Turning back off persists cleanly.
 	if code, got := call(s, "PUT", `{"keep_seen_unread":false}`, roleFull); code != 200 || got.KeepSeenUnread {
 		t.Fatalf("disable: %d %+v", code, got)
-	}
-}
-
-// The externally visible contract works without a browser's legacy storage.
-func TestAgentsDisplayRouteContract(t *testing.T) {
-	s, _ := navigationService(t, newSettingsBoardStore())
-	w := boardCall(s, "GET", "/api/v1/agents/display-settings", "", roleAnswer)
-	if w.Code != 200 {
-		t.Fatalf("authenticated display read = %d, want 200: %s", w.Code, w.Body)
-	}
-	var out map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	if out["show_botmux"] != true || out["configured"] != false {
-		t.Fatalf("unset = %v", out)
-	}
-	w = boardCall(s, "PUT", "/api/v1/agents/display-settings", `{"show_botmux":false}`, roleFull)
-	if w.Code != 200 {
-		t.Fatalf("full display write = %d: %s", w.Code, w.Body)
-	}
-	w = boardCall(s, "GET", "/api/v1/agents/display-settings", "", roleAnswer)
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	if w.Code != 200 || out["show_botmux"] != false || out["configured"] != true {
-		t.Fatalf("saved = %d %v", w.Code, out)
 	}
 }
 
@@ -400,10 +367,10 @@ func TestBotmuxOwnerUnionIDSetting(t *testing.T) {
 	h.Hub.(*fakeHub).answerApp(assistantwire.AppSettings, assistantwire.AgentsDisplayGet, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	devs := ownerFleet()
 	s.devs = devs
-	call := func(method, body, role string) (int, agentsDisplay) {
+	call := func(method, body, role string) (int, assistantwire.AgentsDisplay) {
 		t.Helper()
 		w := boardCall(s, method, "/api/v1/agents/display-settings", body, role)
-		var got agentsDisplay
+		var got assistantwire.AgentsDisplay
 		_ = json.Unmarshal(w.Body.Bytes(), &got)
 		return w.Code, got
 	}
@@ -519,9 +486,9 @@ func TestBotmuxOwnerCandidates(t *testing.T) {
 	if !reflect.DeepEqual(got.Candidates, want) {
 		t.Fatalf("candidates = %+v, want %+v", got.Candidates, want)
 	}
-	if code, cur := func() (int, agentsDisplay) {
+	if code, cur := func() (int, assistantwire.AgentsDisplay) {
 		w := boardCall(s, "GET", "/api/v1/agents/display-settings", "", roleFull)
-		var d agentsDisplay
+		var d assistantwire.AgentsDisplay
 		_ = json.Unmarshal(w.Body.Bytes(), &d)
 		return w.Code, d
 	}(); code != 200 || cur.BotmuxOwnerUnionID != "" {

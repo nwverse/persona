@@ -1,4 +1,4 @@
-package assistant
+package agentprefs
 
 import (
 	"context"
@@ -9,6 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentlistview/agentlistviewadapt"
 	"github.com/nwverse/persona/server/internal/assistant/botmuxowner"
+	"github.com/nwverse/persona/server/internal/assistant/reqbody"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,32 +35,13 @@ const agentsRowStyleKey = "agents.row_style"
 // Quiet mode for Agent-introduced sessions in Unread (#19545): off by default until the user opts in.
 const agentsHideAgentIntroducedUnreadKey = "agents.hide_agent_introduced_unread"
 
-// agentsDisplay is the answer of GET / PUT display-settings. SortByActivity and ShowFilter are the effective values: the
-// saved choice, else manager.json's agents.sort_by_activity / agents.show_filter, else off.
-// BotmuxOwnerUnionID is the BotMux Owner Union ID, "" for none (package botmuxowner); always sent, so a client knows
-// this manager takes it. Grouping and Sort are the Agents list's (#18750), "" while nobody chose one; a saved Sort also
-// decides SortByActivity (on for updated only), and without one Sort follows a saved or configured SortByActivity
-// (updated on, the default priority off, #21940).
-type agentsDisplay struct {
-	ShowBotmux         bool                         `json:"show_botmux"`
-	Configured         bool                         `json:"configured"`
-	UseHerdrTabName    bool                         `json:"use_herdr_tab_name"`
-	SortByActivity     bool                         `json:"sort_by_activity"`
-	ShowFilter         bool                         `json:"show_filter"`
-	KeepSeenUnread     bool                         `json:"keep_seen_unread"`
-	BotmuxOwnerUnionID proto.BotmuxOwnerUnionID     `json:"botmux_owner_union_id"`
-	Grouping           assistantwire.AgentsGrouping `json:"grouping"`
-	Sort               assistantwire.AgentsSort     `json:"sort"`
-	RowStyle           assistantwire.AgentsRowStyle `json:"row_style"`
-
-	HideAgentIntroducedUnread bool `json:"hide_agent_introduced_unread"`
-}
-
-func (s *Service) readAgentsDisplay(ctx context.Context) (agentsDisplay, error) {
-	agents := s.hello(ctx).Agents
-	out := agentsDisplay{ShowBotmux: true, SortByActivity: agents.SortByActivity != nil && *agents.SortByActivity,
+// ReadDisplay is the display settings as GET display-settings answers them; reading them also sets the quiet mode's
+// cache. It fails without a store.
+func (c *Component) ReadDisplay(ctx context.Context) (assistantwire.AgentsDisplay, error) {
+	agents := c.host.Hello(ctx).Agents
+	out := assistantwire.AgentsDisplay{ShowBotmux: true, SortByActivity: agents.SortByActivity != nil && *agents.SortByActivity,
 		ShowFilter: agents.ShowFilter != nil && *agents.ShowFilter}
-	st := s.store()
+	st := c.host.Store()
 	if st == nil {
 		return out, errors.New("Agents display settings need a database")
 	}
@@ -78,13 +61,13 @@ func (s *Service) readAgentsDisplay(ctx context.Context) (agentsDisplay, error) 
 		_, err = st.Setting(ctx, agentsKeepSeenUnreadKey, &out.KeepSeenUnread)
 	}
 	if err == nil {
-		out.BotmuxOwnerUnionID, err = s.botmuxOwner().Read(ctx)
+		out.BotmuxOwnerUnionID, err = c.host.BotmuxOwner().Read(ctx)
 	}
 	if err == nil {
 		_, err = st.Setting(ctx, agentsHideAgentIntroducedUnreadKey, &out.HideAgentIntroducedUnread)
 	}
 	if err == nil {
-		s.setHideAgentIntroducedUnreadCached(out.HideAgentIntroducedUnread)
+		c.setHideAgentIntroducedUnreadCached(out.HideAgentIntroducedUnread)
 		err = readAgentsListView(ctx, st, &out, activitySaved || agents.SortByActivity != nil)
 	}
 	return out, err
@@ -95,7 +78,7 @@ func (s *Service) readAgentsDisplay(ctx context.Context) (agentsDisplay, error) 
 // stands for one.
 func readAgentsListView(ctx context.Context, st interface {
 	Setting(context.Context, string, any) (bool, error)
-}, out *agentsDisplay, activityKnown bool) error {
+}, out *assistantwire.AgentsDisplay, activityKnown bool) error {
 	var grouping assistantwire.AgentsGrouping
 	found, err := st.Setting(ctx, agentsGroupingKey, &grouping)
 	if err != nil {
@@ -123,38 +106,41 @@ func readAgentsListView(ctx context.Context, st interface {
 	return nil
 }
 
-func (s *Service) useHerdrTabName(ctx context.Context) bool {
-	if s.fleetOn() {
+// UseHerdrTabName says whether Agent rows take the herdr tab's name: the default manager's choice while the assistant
+// runs a fleet and the hub answers within 2 s, else the one in this manager's store; off when neither has one.
+func (c *Component) UseHerdrTabName(ctx context.Context) bool {
+	if c.host.FleetOn() {
 		// An Agent's manager may differ from the one that stores this hub-wide choice.
 		var shared struct {
 			UseHerdrTabName *bool `json:"use_herdr_tab_name"`
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := s.appCall(readCtx, assistantwire.AppSettings, assistantwire.AgentsDisplayGet, nil, &shared)
+		err := c.host.AppCall(readCtx, assistantwire.AppSettings, assistantwire.AgentsDisplayGet, nil, &shared)
 		cancel()
 		if err == nil && shared.UseHerdrTabName != nil {
 			return *shared.UseHerdrTabName
 		}
 	}
 	var on bool
-	if st := s.store(); st != nil {
+	if st := c.host.Store(); st != nil {
 		_, err := st.Setting(ctx, agentsUseHerdrTabNameKey, &on)
 		return err == nil && on
 	}
 	return false
 }
 
-func (s *Service) agentsDisplayRoutes() {
-	s.handle("GET /api/v1/agents/display-settings", func(w http.ResponseWriter, r *http.Request) {
-		out, err := s.readAgentsDisplay(r.Context())
+// Routes serves GET and PUT /api/v1/agents/display-settings; only a full device may PUT.
+func (c *Component) Routes() {
+	c.host.Handle("GET /api/v1/agents/display-settings", func(w http.ResponseWriter, r *http.Request) {
+		out, err := c.ReadDisplay(r.Context())
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		apierr.WriteJSON(w, out)
 	})
-	s.handle("PUT /api/v1/agents/display-settings", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
+	c.host.Handle("PUT /api/v1/agents/display-settings", func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("only full access may change Agents display settings"))
 			return
 		}
@@ -173,7 +159,7 @@ func (s *Service) agentsDisplayRoutes() {
 			RowStyle    *assistantwire.AgentsRowStyle `json:"row_style"`
 			OnlyIfUnset bool                          `json:"only_if_unset"`
 		}
-		err := decodeBody(w, r, &in, 1<<16)
+		err := reqbody.Decode(w, r, &in, 1<<16)
 		sent := 0
 		for _, p := range []*bool{in.ShowBotmux, in.UseHerdrTabName, in.SortByActivity, in.ShowFilter, in.KeepSeenUnread, in.HideAgentIntroducedUnread} {
 			if p != nil {
@@ -186,7 +172,7 @@ func (s *Service) agentsDisplayRoutes() {
 			}
 		}
 		if err != nil || sent != 1 || in.OnlyIfUnset && in.ShowBotmux == nil {
-			writeBodyErr(w, err, errors.New("send one of show_botmux, use_herdr_tab_name, sort_by_activity, show_filter, keep_seen_unread, hide_agent_introduced_unread, botmux_owner_union_id, grouping, sort or row_style, with only_if_unset allowed for show_botmux"))
+			reqbody.WriteErr(w, err, errors.New("send one of show_botmux, use_herdr_tab_name, sort_by_activity, show_filter, keep_seen_unread, hide_agent_introduced_unread, botmux_owner_union_id, grouping, sort or row_style, with only_if_unset allowed for show_botmux"))
 			return
 		}
 		var grouping assistantwire.AgentsGrouping
@@ -221,7 +207,7 @@ func (s *Service) agentsDisplayRoutes() {
 				return
 			}
 		}
-		st := s.store()
+		st := c.host.Store()
 		if st == nil {
 			apierr.Write(w, http.StatusServiceUnavailable, errors.New("Agents display settings need a database"))
 			return
@@ -248,7 +234,7 @@ func (s *Service) agentsDisplayRoutes() {
 		} else if in.RowStyle != nil {
 			err = st.PutSetting(r.Context(), agentsRowStyleKey, style)
 		} else if in.BotmuxOwnerUnionID != nil {
-			err = s.botmuxOwner().Save(r.Context(), owner)
+			err = c.host.BotmuxOwner().Save(r.Context(), owner)
 		} else if in.KeepSeenUnread != nil {
 			err = st.PutSetting(r.Context(), agentsKeepSeenUnreadKey, *in.KeepSeenUnread)
 		} else if in.HideAgentIntroducedUnread != nil {
@@ -261,13 +247,13 @@ func (s *Service) agentsDisplayRoutes() {
 			return
 		}
 		if in.BotmuxOwnerUnionID != nil {
-			s.botmuxOwner().SyncToNodes(r.Context())
+			c.host.BotmuxOwner().SyncToNodes(r.Context())
 		}
 		if in.HideAgentIntroducedUnread != nil {
-			s.setHideAgentIntroducedUnreadCached(*in.HideAgentIntroducedUnread)
-			s.fleetLive().LiveChanged(false)
+			c.setHideAgentIntroducedUnreadCached(*in.HideAgentIntroducedUnread)
+			c.host.LiveChanged()
 		}
-		out, err := s.readAgentsDisplay(r.Context())
+		out, err := c.ReadDisplay(r.Context())
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
@@ -278,17 +264,17 @@ func (s *Service) agentsDisplayRoutes() {
 
 const hideAgentIntroSharedTTL = 30 * time.Second
 
-func (s *Service) updateHideAgentIntro(cur uint64, force, on bool) bool {
+func (c *Component) updateHideAgentIntro(cur uint64, force, on bool) bool {
 	code := uint64(1)
 	if on {
 		code = 2
 	}
 	for {
 		if force {
-			cur = s.fleet.hideAgentIntro.Load()
+			cur = c.hideAgentIntro.Load()
 		}
-		if s.fleet.hideAgentIntro.CompareAndSwap(cur, ((cur>>2)+1)<<2|code) {
-			s.fleet.hideAgentIntroAt.Store(time.Now().UnixNano())
+		if c.hideAgentIntro.CompareAndSwap(cur, ((cur>>2)+1)<<2|code) {
+			c.hideAgentIntroAt.Store(time.Now().UnixNano())
 			return on
 		}
 		if !force {
@@ -297,29 +283,29 @@ func (s *Service) updateHideAgentIntro(cur uint64, force, on bool) bool {
 	}
 }
 
-func (s *Service) setHideAgentIntroducedUnreadCached(on bool) { s.updateHideAgentIntro(0, true, on) }
+func (c *Component) setHideAgentIntroducedUnreadCached(on bool) { c.updateHideAgentIntro(0, true, on) }
 
-// hideAgentIntroducedUnread reports whether quiet mode for Agent-introduced Unread is enabled (#19545).
-func (s *Service) hideAgentIntroducedUnread(ctx context.Context) bool {
-	cur := s.fleet.hideAgentIntro.Load()
-	if state := cur & 3; state != 0 && (!s.fleetOn() || s.store() != nil || time.Since(time.Unix(0, s.fleet.hideAgentIntroAt.Load())) < hideAgentIntroSharedTTL) {
+// HideAgentIntroducedUnread reports whether quiet mode for Agent-introduced Unread is enabled (#19545).
+func (c *Component) HideAgentIntroducedUnread(ctx context.Context) bool {
+	cur := c.hideAgentIntro.Load()
+	if state := cur & 3; state != 0 && (!c.host.FleetOn() || c.host.Store() != nil || time.Since(time.Unix(0, c.hideAgentIntroAt.Load())) < hideAgentIntroSharedTTL) {
 		return state == 2
 	}
-	if s.fleetOn() {
+	if c.host.FleetOn() {
 		var shared struct {
 			HideAgentIntroducedUnread *bool `json:"hide_agent_introduced_unread"`
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := s.appCall(readCtx, assistantwire.AppSettings, assistantwire.AgentsDisplayGet, nil, &shared)
+		err := c.host.AppCall(readCtx, assistantwire.AppSettings, assistantwire.AgentsDisplayGet, nil, &shared)
 		cancel()
 		if err == nil && shared.HideAgentIntroducedUnread != nil {
-			return s.updateHideAgentIntro(cur, false, *shared.HideAgentIntroducedUnread)
+			return c.updateHideAgentIntro(cur, false, *shared.HideAgentIntroducedUnread)
 		}
 	}
-	if st := s.store(); st != nil {
+	if st := c.host.Store(); st != nil {
 		var on bool
 		if _, err := st.Setting(ctx, agentsHideAgentIntroducedUnreadKey, &on); err == nil {
-			return s.updateHideAgentIntro(cur, false, on)
+			return c.updateHideAgentIntro(cur, false, on)
 		}
 	}
 	return cur&3 == 2
