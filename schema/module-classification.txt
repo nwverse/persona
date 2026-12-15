@@ -599,6 +599,7 @@ go server/internal/extmgr core
 go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/hostmodule core
 go server/internal/extmgr/mailhost core
+go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/storage core
 go server/internal/extwire core
 go server/internal/githubwire core
