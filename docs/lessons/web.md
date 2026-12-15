@@ -455,6 +455,9 @@ saw it: the palette, the extension chart and Files find on the first screen (en 
 startup-preload reported as unlisted first-screen keys. Listing those namespaces (#25235) hid the symptom. A plan root
 the graph does not hold now stops the build. When a Windows-only build reports first-screen keys that macOS and Linux
 builds do not, compare the module ids before adding keys: simulate by making `src()` return backslashes.
+The same bug, under Vite 7's `manualChunks`, was behind the two "Windows gzip drift" raises of `IDLE_TIER_BUDGET`
+(#24868, #25001): with it fixed, Windows and Linux builds of one commit send the same idle tier (#25313). Before raising
+a byte budget for one platform, build that platform and Linux at the same commit with the same Node and compare.
 
 ## Translate the full item, not the page's preview (#8650)
 
@@ -1960,7 +1963,9 @@ nothing new say so. The node tells held from merely unconfirmed by the session's
 
 ### Flat work traces keep expansion separate from execution (#10247)
 
-Changing a live action group's header must not change its identity: search and jump-to-step open those keys, and folded history may replace the first visible item. Close a superseded run inside an already inspected trace, preserve explicit reopen/jump choices, and keep the outer summary's live override separate so completion still collapses it. Count action kinds from the complete group, not the progressive rendering budget; otherwise headers change as idle batches mount. Preview edits only in the current run, while every edit row still opens the complete changes view.
+Changing a live action group's header must not change its identity: search and jump-to-step open those keys, and folded history may replace the first visible item. Close a superseded run inside an already inspected trace, preserve explicit reopen/jump choices, and keep the outer summary's live override separate so completion still collapses it. Count action kinds from the complete group, not the progressive rendering budget; otherwise headers change as idle batches mount. Edits no longer preview in the current run (#32362): every edit row starts folded, opens in place, and has its own button for the complete changes view.
+
+A second button on a row that is itself a button (an edit row's Open in side panel, #32362) goes in the same grid cell as the row, over an empty slot the row keeps for it, not inside it (no button in a button) and not in a wrapper around the row. Give the second button a span of its own as the grid item: as a direct child it also matched `[data-action-row] > button`, which `querySelector` hides (it takes the first) but a strict Playwright locator refuses. The chevron column stays where every other row has it.
 
 ## Filter history after folding, and reconcile search snapshots (#10240)
 

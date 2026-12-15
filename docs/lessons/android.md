@@ -209,6 +209,32 @@ undeclared output is only safe where the task cannot be restored, so `--tests` r
 skip the build cache (`android/build-logic/convention/src/main/kotlin/persona/buildlogic/TestRuns.kt`), and a
 whole-suite capture adds `--rerun`.
 
+## Native libraries on a Windows host (#32355)
+
+Building `:core:rustcore-android` and `:core:terminal-vt-android` on Windows (`docs/android/android.md`, "Windows host")
+ran into these:
+
+- **The Windows NDK's per-target clang is a `.cmd` script** (`aarch64-linux-android30-clang.cmd`), which Rust cannot run
+  as its linker. Run `clang.exe` with the `--target=aarch64-linux-android30` the script adds: for cargo through
+  `CARGO_TARGET_<TRIPLE>_LINKER` plus `-Clink-arg=--target=…` in the target's RUSTFLAGS, with `cygpath -m` paths, since
+  cargo is not an MSYS program and does not get Git Bash's path conversion.
+- **Rust's default Windows host links with MSVC's `link.exe`**, which every build script and proc macro needs even in an
+  Android cross build. Without Visual Studio's C++ build tools, the self-contained `1.98.0-x86_64-pc-windows-gnu` links
+  them. The Android targets' standard library belongs to one toolchain, so `rustup target add --toolchain` names the one
+  in use, and Gradle's inputs read that toolchain's sysroot. Decide by linking an empty program (`RustHostToolchain`):
+  the `link.exe` Git Bash finds first is coreutils' `link`.
+- **Ghostty's header declares its API `__declspec(dllimport)` for a Windows target** unless `GHOSTTY_STATIC` is defined;
+  linking the static archive into the host DLL then fails with `undefined symbol: __declspec(dllimport) ghostty_…`. Zig
+  also names a Windows target's static library `ghostty-vt-static.lib`, not `libghostty-vt.a`.
+- **KSP refuses a processor argument with whitespace**, and `:core:data` passes `room.schemaLocation` as an absolute
+  path, so a checkout under `C:\Users\<first last>` fails while Gradle stores the configuration cache:
+  `Processor arguments not in the format \S+=\S+`. Other modules' KSP runs there fine. Build through a `subst` drive.
+- **The build scripts stay bash 3.2**: on macOS Gradle runs `/bin/bash`, which has no `mapfile`, `readarray` or
+  associative arrays. A function that runs the right compiler works in both.
+- **Check the other hosts with stubs**: a change made for Windows should leave the macOS and Linux commands as they were.
+  Running origin/main's script and the changed one with stub `cargo`, `rustup`, NDK tools and Python helpers that record
+  their arguments and environment, then diffing the two records, shows that without an NDK or Rust installed.
+
 ## Reusing an onboarding checklist for ordinary settings (#5233)
 
 Reusing the full phone-check list is not enough: an ordinary Notifications and background page must also suppress
@@ -614,6 +640,7 @@ memory; output isolation must not become a reason to compare against a file anot
 
 ## System capabilities
 
+- A `CancellationException` a callee throws on purpose is not this coroutine's cancellation (#28878). `WiredDeviceSettings` throws `CancellationException("Pairing changed")` when the route a preferences lookup started on was replaced, which happens at every reconnect. `HubService`'s delivery loop rethrew every non-timeout `CancellationException`, so one such lookup ended the collector without a log; `observing` stayed true, so nothing restarted it, and every later reminder was accepted by the socket and never posted. In a long-lived collector, call `currentCoroutineContext().ensureActive()` (only a real cancellation passes through), then handle the rest as one failed item: retry it within a bound, log it, and keep collecting (`deliverTo`, `NotificationReceipts`; `ReminderDeliveryTest`).
 - The notification tray has separate state and does not follow the pending list (#3401). If reconnect does not resume (`resumed=false`), missed `interaction_resolved` events are not replayed; full refresh fixes only the App list. Once `HubService` is online and the list has been stable for 1.5 seconds, compare question notifications carrying `persona.request` with the list and remove absent ones (`InteractionNotificationReconciler`). Do not infer from "list shorter than before"; leftovers from a prior process must also disappear on cold start. Skip unopened groups (disabled or IDs changed by merge), whose requests remain unanswered.
 - Hub pushes `fleet` only on change (`liveactivity.go` compares with the last broadcast), so a newly connected client gets nothing. Persistent notifications and widgets remain at 0 until an Agent changes state. Every connection must `GET /api/v1/fleet` once on connect (`FleetFeed`).
 - PendingIntent identity depends only on action, data, component, and categories, not extras or flags. If Allow on the persistent notification uses the same data URI as a Needs you notification, Android treats them as identical (one mutable with reply input, one immutable) and the later one overwrites the earlier. Persistent-notification buttons use their own `persona-notify://ongoing/…`.
