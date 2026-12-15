@@ -494,7 +494,7 @@ func agySessionRowSafeIdle(row proto.Session) bool {
 	if row.SessionID == "" || row.Archived || row.IsSubagent || row.Starting || row.StartError != "" {
 		return false
 	}
-	if row.Status != proto.StatusIdle && row.Status != proto.StatusDone || row.UncompactableTurnError() {
+	if row.Status != proto.StatusIdle && row.Status != proto.StatusDone {
 		return false
 	}
 	if row.State == proto.StateWorking || row.State == proto.StateNeedsYou {
