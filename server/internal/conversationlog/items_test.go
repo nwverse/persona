@@ -2,6 +2,7 @@ package conversationlog
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -75,5 +76,70 @@ func TestCoverageDoesNotHideMissingRanges(t *testing.T) {
 	}
 	if !Covers(MergeRanges(nil, Range{0, 0}), 0, 0) {
 		t.Fatal("successful empty history lost")
+	}
+}
+
+// These are the bytes stored in the payload column, before any projection.
+func TestHistoryPayloadGoldens(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		complete      bool
+	}{
+		{"legacy", `{"id":"line1#0","seq":1,"role":"user","kind":"text","text":"first"}`, true},
+		{"withdrawn", `{"id":"u","seq":2,"ts":"2026-01-02T03:04:05.123456789Z","role":"user","kind":"text","text":"draft","client_msg_id":"c","withdrawn":true}`, true},
+		{"injected", `{"id":"s","seq":3,"role":"user","kind":"text","injected":{"level":"info","kind":"system","state":"supervise","line":""},"source":{"kind":"supervision"}}`, true},
+		{"tool input", `{"id":"t","seq":4,"role":"assistant","kind":"tool_use","tool_use_id":"call","tool_name":"read","tool_input":{"v":"\u0000\u003c\u0026"}}`, true},
+		{"null input", `{"id":"n","seq":5,"role":"assistant","kind":"tool_use","tool_input":null}`, true},
+		{"tool result", `{"id":"r","seq":6,"role":"user","kind":"tool_result","tool_use_id":"call","is_error":true,"tool_views":[{"sections":[],"fallback":"failed"}]}`, true},
+		{"lazy image", `{"id":"i","seq":7,"role":"user","kind":"image","image":{"mime":"image/png","data":"","lazy":true}}`, false},
+		{"fold", `{"id":"f","seq":8,"role":"assistant","kind":"fold","fold":{"items":2,"tools":1,"thoughts":1,"errors":0,"tool_names":null,"until":"0001-01-01T00:00:00Z","through_seq":9,"through_id":"last","changes":[]}}`, false},
+		{"stored preview", `{"stored":{"complete":false,"source_bytes":80000,"machine_id":"m","session_id":"s","history":"h","item_id":"p"},"id":"p","seq":10,"role":"assistant","kind":"text","text":"part","full_size":79000}`, false},
+		{"visualization", `{"id":"v","seq":11,"role":"assistant","kind":"visualization","visualization":{"path":"chart.html"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var it proto.Item
+			if err := json.Unmarshal([]byte(tc.payload), &it); err != nil {
+				t.Fatal(err)
+			}
+			it.RawTextSHA256, it.RawTextTrimmedSHA256 = "private", "trimmed"
+			row, err := Bound(it)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := json.Marshal(row.Item)
+			if err != nil || string(got) != tc.payload || row.Complete != tc.complete || row.SourceBytes != len(tc.payload) {
+				t.Fatalf("payload %s, complete %v, bytes %d, err %v", got, row.Complete, row.SourceBytes, err)
+			}
+		})
+	}
+}
+
+func TestBoundPreviewGolden(t *testing.T) {
+	text := strings.Repeat("x", 4095)
+	it := proto.Item{ID: "a", Seq: 1, Role: "assistant", Kind: "text", Text: text + "界" + strings.Repeat("y", 65536-len(text)-len("界"))}
+	row, err := Bound(it)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"id":"a","seq":1,"role":"assistant","kind":"text","text":"` + text + `","full_size":65536}`
+	got, err := json.Marshal(row.Item)
+	if err != nil || row.Complete || row.SourceBytes != 65536+len(`{"id":"a","seq":1,"role":"assistant","kind":"text","text":""}`) || string(got) != want {
+		t.Fatalf("preview bytes %d, complete %v, source bytes %d, err %v", len(got), row.Complete, row.SourceBytes, err)
+	}
+}
+
+func TestBoundErrors(t *testing.T) {
+	for _, it := range []proto.Item{
+		{}, {ID: "a"}, {ID: strings.Repeat("x", 513), Seq: 1}, {ID: "a", Seq: 1, Role: strings.Repeat("x", 65)},
+		{ID: "a", Seq: 1, Kind: strings.Repeat("x", 65), ToolInput: json.RawMessage("{")},
+	} {
+		if row, err := Bound(it); err == nil || err.Error() != "invalid conversation item identity" || row.Item.ID != "" {
+			t.Fatalf("bad identity returned %+v, %v", row, err)
+		}
+	}
+	_, err := Bound(proto.Item{ID: "a", Seq: 1, ToolInput: json.RawMessage("{")})
+	var marshal *json.MarshalerError
+	if !errors.As(err, &marshal) || marshal.Err.Error() != "unexpected end of JSON input" {
+		t.Fatalf("invalid tool input returned %v", err)
 	}
 }

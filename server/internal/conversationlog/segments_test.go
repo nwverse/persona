@@ -59,7 +59,7 @@ func TestSegmentSpanPastTheSourceEndIsEmptyAtTheEnd(t *testing.T) {
 		t.Fatalf("cursor past a retired source's end: %d %d %v", from, through, err)
 	}
 	for _, span := range [][2]int{{-1, 4}, {4, -1}} {
-		if _, _, err := active.Span(span[0], span[1]); err == nil {
+		if _, _, err := active.Span(span[0], span[1]); err == nil || err.Error() != "invalid source span" {
 			t.Fatalf("negative span %v accepted", span)
 		}
 	}
@@ -116,7 +116,7 @@ func TestSegmentProjectionRejectsInt32Overflow(t *testing.T) {
 	if seq, err := s.Seq(1); err != nil || seq != MaxLogicalSeq {
 		t.Fatalf("last safe cursor %d %v", seq, err)
 	}
-	if _, err := s.Seq(2); !errors.Is(err, ErrSequenceOverflow) {
+	if _, err := s.Seq(2); !errors.Is(err, ErrSequenceOverflow) || err.Error() != "conversation sequence exceeds the supported range" {
 		t.Fatalf("overflow accepted: %v", err)
 	}
 	if _, err := s.Seq(-1); err == nil {
@@ -248,5 +248,47 @@ func TestSegmentProjectionRewritesTaskNoteToolUseID(t *testing.T) {
 	}
 	if gotFirst.Task == src.Task {
 		t.Fatal("ordinal-1 Project shared the Task pointer with the source item")
+	}
+}
+
+func TestHistoryRecordGoldens(t *testing.T) {
+	for _, tc := range []struct {
+		record any
+		raw    string
+	}{
+		{&Segment{}, `{"id":"one","ordinal":1,"machine_id":"m","session_id":"s","engine":"e","source_history":"","source_revision":0,"offset":0,"state":"active"}`},
+		{&Segment{}, `{"launcher":"l","model":"a","effort":"high","permission_mode":"ask","id":"two","ordinal":2,"machine_id":"m","session_id":"s","engine":"e","source_history":"h","source_revision":42,"offset":5,"frozen_end":0,"state":"retired","close_pending":true}`},
+		{&[]Range{}, `null`},
+		{&[]Range{}, `[]`},
+		{&[]Range{}, `[{"from":0,"through":0},{"from":2,"through":7}]`},
+	} {
+		if err := json.Unmarshal([]byte(tc.raw), tc.record); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := json.Marshal(tc.record); err != nil || string(got) != tc.raw {
+			t.Fatalf("re-encoded %s as %s (%v)", tc.raw, got, err)
+		}
+	}
+}
+
+func TestProjectedFoldGolden(t *testing.T) {
+	const raw = `{"id":"f","seq":1,"role":"assistant","kind":"fold","fold":{"items":2,"tools":1,"thoughts":1,"errors":0,"tool_names":[],"until":"0001-01-01T00:00:00Z","through_seq":2,"through_id":"r","latest_thinking":{"id":"hidden","seq":3,"role":"assistant","kind":"thinking"},"changes":null,"tool_views":[{"item_id":"r","tool_use_id":"t","tool":"read","view":{"sections":null,"fallback":"ok"}}]}}`
+	const want = `{"id":"segment:b:f","seq":11,"role":"assistant","kind":"fold","fold":{"items":2,"tools":1,"thoughts":1,"errors":0,"tool_names":[],"until":"0001-01-01T00:00:00Z","through_seq":12,"through_id":"segment:b:r","changes":null,"tool_views":[{"item_id":"segment:b:r","tool_use_id":"segment:b:t","tool":"read","view":{"sections":null,"fallback":"ok"}}]}}`
+	var it proto.Item
+	if err := json.Unmarshal([]byte(raw), &it); err != nil {
+		t.Fatal(err)
+	}
+	end := 2
+	s := Segment{ID: "b", Ordinal: 2, Offset: 10, FrozenEnd: &end}
+	out, ok, err := s.Project(it, "root", "chat", "h")
+	if !ok || err != nil {
+		t.Fatalf("project fold: %v %v", ok, err)
+	}
+	if got, err := json.Marshal(out); err != nil || string(got) != want {
+		t.Fatalf("projected %s, err %v", got, err)
+	}
+	out.Fold.ToolViews[0].View.Fallback = "changed"
+	if got, err := json.Marshal(it); err != nil || string(got) != raw {
+		t.Fatalf("changed original fold: %s, err %v", got, err)
 	}
 }
