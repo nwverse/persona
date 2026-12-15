@@ -124,9 +124,9 @@ func TestScopedGrantRevokedOnCancelAndDelete(t *testing.T) {
 			t.Fatal(err)
 		}
 		var doc struct {
-			Grants []map[string]string `json:"scoped_grants"`
+			Grants []struct{ ID string } `json:"scoped_grants"`
 		}
-		if ok, err := st.Setting(ctx, autonomy.AuditStorageKey, &doc); err != nil || !ok || len(doc.Grants) != 1 || doc.Grants[0]["id"] != "other" {
+		if ok, err := st.Setting(ctx, autonomy.AuditStorageKey, &doc); err != nil || !ok || len(doc.Grants) != 1 || doc.Grants[0].ID != "other" {
 			t.Fatalf("%s left grants %v: %v", action, doc.Grants, err)
 		}
 	}
