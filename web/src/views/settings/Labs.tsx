@@ -27,6 +27,7 @@ import { sessionInsightsLabsSource } from "../../lib/labs-session-insights";
 import { GRAPH_NARROW_ID, graphNarrowLabsSource } from "../../lib/labs-graph-narrow";
 import { readableWorkRowsLabsSource } from "../../lib/labs-readable-work-rows";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
+import { mainContextMenuLabsSource } from "../../lib/labs-main-context-menu";
 import { normalizeVisualAnswersDensity, visualAnswersLabsSource } from "../../lib/labs-visual-answers";
 import { healthStrengthAtlasLabsSource } from "../../lib/labs-health-strength-atlas";
 import { worktreeBuildCacheLabsSource } from "../../lib/labs-worktree-build-cache";
@@ -39,6 +40,8 @@ import { Icon } from "../../ui/icons";
 import { Dialog, Loading } from "../../ui/atoms";
 import { ConfigurationForm, ConfigurationFormView } from "./configuration/ConfigurationForm";
 import { VisualCardStylePreview, VisualDensityPreview } from "./VisualAnswerPreviews";
+import { HEALTH_DASHBOARD_ID, healthDashboardLabsSource } from "../../lib/labs-health-dashboard";
+import { HealthDashboardPreview } from "./HealthDashboardPreview";
 import { HealthWorkspaceLab } from "./HealthWorkspaceLab";
 import { GraphNarrowPreview } from "./GraphNarrowPreview";
 import { Group, Pill, SettingsHint } from "./SettingsParts";
@@ -231,6 +234,11 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
           <div key={`labs:assistant-worktree-build-cache:${manager}`} className="mb-6">
             <ConfigurationForm source={worktreeBuildCacheLabsSource(manager)} tocTitle={labTocTitle} />
           </div>
+          <div key={`labs:assistant-main-context-menu:${manager}`} data-settings-group="main-context-menu-lab" className="mb-6">
+            <ConfigurationForm source={mainContextMenuLabsSource(manager)} tocTitle={labTocTitle}
+              fieldBadge={newIds.includes("main_context_menu") ? { id: "main_context_menu", content: <Pill tone="accent">{t("settings-labs.new_badge")}</Pill> } : undefined}
+            />
+          </div>
           <div key={`labs:assistant-readable-work-rows:${manager}`} data-settings-group="readable-work-rows-lab" className="mb-6">
             <ConfigurationForm source={readableWorkRowsLabsSource(manager)} tocTitle={labTocTitle} />
           </div>
@@ -243,6 +251,15 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
       )}
       {card("todo_detail_layout", todoDetailLayoutLabsSource(manager), "layout", "todo-detail-layout-lab")}
       <div data-settings-group="health-workspace-lab" className="mb-6"><HealthWorkspaceLab /></div>
+      <div data-settings-group="health-dashboard-lab" className="mb-6 ml-3">
+        <ConfigurationForm
+          source={healthDashboardLabsSource}
+          tocTitle={() => t("settings-labs.health_dashboard_title")}
+          fieldExtra={(field, _ctl, state) => field.id === HEALTH_DASHBOARD_ID && (
+            <HealthDashboardPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />
+          )}
+        />
+      </div>
       {card(TERMINAL_LABS_ID, terminal, TERMINAL_LABS_FIELD)}
       {card(TERMINAL_LOCAL_OUTPUT_LABS_ID, terminalLocalOutput, TERMINAL_LOCAL_OUTPUT_FIELD)}
       {card("sidebar_keep_place", sidebarKeepPlaceLabsSource(manager), "keep_place")}

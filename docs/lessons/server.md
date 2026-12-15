@@ -271,10 +271,10 @@ has already closed the connection, so over TLS the write returns a bare `net.Err
 connection"). Retrying the whole operation on a new login sends the search again, and the server ends that connection
 too: two QQ accounts' `mail_search` failed on every try with `fetch: use of closed network connection`, and nothing
 was logged. What a try already got (the search's UIDs) has to survive into the retry, so the retry only does what
-failed (`listOne` in `server/internal/modules/mail/imap_list.go`). Tell a dead connection by `Client.State() ==
+failed (`listOne` in `server/extensions/mail/imap_list.go`). Tell a dead connection by `Client.State() ==
 ConnStateLogout`: the reader sets it before it fails the waiting commands, so a command that failed sees it already,
 and `Client.Close()` then returns the reader's own error, the reason to log. A proxy that closes after a chosen tagged
-answer reproduces it (`server/internal/modules/mail/closed_conn_test.go`).
+answer reproduces it (`server/extensions/mail/program/closed_conn_test.go`).
 
 ## Under a full-tunnel VPN the default route's address is the tunnel's (#11125)
 
@@ -1452,6 +1452,12 @@ Splitting a registry at its first colon reads `[::1]:5000` as `[`, selecting HTT
 
 - A successful open can allocate a page before its first snapshot reaches the client. Retrying that request after disconnect must reuse the same owner-bound allocation, not reserve another quota slot. Store only a request ID, a bounded-body digest and a completion channel on each live session; concurrent duplicates wait outside the session mutex. Changed payloads and live-connection theft remain rejected. A disconnected retry uses the existing authorized snapshot-first resume path. Independent page instances need independent open IDs; legacy HTTP checkpoints do not share this identity.
 - Recovery must distinguish an expired allocation from a transient inactive/busy request. Emit structured codes only from known manager-owned catalog errors, not localized text or guest messages. An `expired` lifecycle reply may remount; `inactive`, `invalid` or generic `rejected` must not blindly allocate a replacement. Display text remains localized and is never authorization.
+
+## Stream the live journal as well as exported traffic records (#32236)
+
+The Hub traffic report kept only hourly totals, but capturing and splitting the complete journal still made peak
+memory grow with every record. Feed the binary pipe to the same line reader as an export. Keep the deadline active
+during reads and check the producer's exit status before publishing totals, even when the last line looks complete.
 
 ## Database-move diagnostic timestamps (#6212)
 

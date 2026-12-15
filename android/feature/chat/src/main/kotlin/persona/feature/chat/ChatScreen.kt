@@ -1242,6 +1242,11 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         onOpenHomeTerminal = chrome.onOpenHomeTerminal,
         historyReadOnly = ctx.historyOnly,
     )
+    val allRequests = ctx.pageSources.allRequests.value
+    val taps = ctx.pageRequests.taps.value
+    val awaitingApprovalSteps = remember(allRequests, taps, ctx.projection.lines, ctx.key) {
+        persona.core.domain.lines.awaitingApprovalStepIds(taps.shown(allRequests), ctx.projection.lines, ctx.key)
+    }
     CompositionLocalProvider(
         LocalCodeTerminal provides codeTerminal,
         LocalChatMarkdownCache provides ctx.pageReader.markdownCache,
@@ -1254,6 +1259,10 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         LocalSubagentFolds provides pageSubagents.subagentFolds,
         LocalChatWorkflows provides pageSubagents.workflowCards,
         LocalChatTaskIndex provides ctx.projection.tasks,
+        // Resolve pending permission cards once per session from taps.shown(allRequests) (not homeKey-filtered
+        // pageRequests.requests) so task-dispatched child sessions and folded side sessions still surface waiting
+        // approval steps while preserving optimistic tap dismissal (#27830, #27844).
+        LocalChatAwaitingApprovalSteps provides awaitingApprovalSteps,
         // Pair running foreground subagent calls with the tool results in the displayed snapshot;
         // ChatContent reads this local for the working-count label and its announcement.
         LocalChatAnsweredCalls provides chatAnsweredCalls(ctx.viewSnapshot.items),
@@ -1541,6 +1550,13 @@ private fun ChatPageTopBar(
             },
         )
         else header()
+        AutoClassifierBannerHost(
+            session = session,
+            items = ctx.viewSnapshot.items,
+            controls = ctx.controls,
+            connection = ctx.connection,
+            readOnly = ctx.readOnly,
+        )
         ChatTasks(
             ctx.projection.tasks, ctx.lines, ctx.chatList,
             onFreeze = actions.onFreezeTimeline,
@@ -1566,9 +1582,49 @@ private fun ChatPageBottomBar(
     val session = ctx.session
     val renderStyle = inputs.renderStyle
     if (ctx.messageMenu.forwardPick.selected != null) {
+        val context = LocalContext.current
+        val resources = LocalResources.current
+        val personaName = LocalPersonaName.current
+        val canForward = LocalChatForwarding.current != null
         ForwardPickFooter(
-            ctx.messageMenu.forwardPick, ctx.viewSnapshot.items,
-            Modifier.onSizeChanged { flags.footerHeight.intValue = it.height },
+            pick = ctx.messageMenu.forwardPick,
+            timeline = ctx.viewSnapshot.items,
+            modifier = Modifier.onSizeChanged { flags.footerHeight.intValue = it.height },
+            textUpdates = inputs.textUpdates,
+            canonicalIds = ctx.viewSnapshot.canonicalItemIds,
+            canForward = canForward,
+            onCopy = { targets ->
+                ctx.scope.launch {
+                    try {
+                        val messages = resolveExportMessages(
+                            targets = targets,
+                            key = ctx.key,
+                            session = session,
+                            machine = ctx.pageRequests.machine,
+                            style = renderStyle,
+                            repository = inputs.repository,
+                            resources = resources,
+                            personaName = personaName,
+                        )
+                        val text = ExportText.copy(messages, resources)
+                        if (copyExportTextToClipboard(context, text)) {
+                            ctx.messageMenu.forwardPick.end()
+                            val notice = if (messages.size == 1) resources.getString(R.string.chat_export_copied_one)
+                            else resources.getString(R.string.chat_export_copied_other, messages.size)
+                            if (ctx.feedback?.notice(notice, FeedbackStyle.Success) != true) actions.onNotice(notice)
+                        } else {
+                            val err = resources.getString(R.string.chat_export_copy_failed)
+                            if (ctx.feedback?.notice(err, FeedbackStyle.Error) != true) actions.onNotice(err)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        val err = resources.getString(R.string.chat_export_copy_failed)
+                        if (ctx.feedback?.notice(err, FeedbackStyle.Error) != true) actions.onNotice(err)
+                    }
+                }
+            },
+            onExportImage = { ctx.messageMenu.forwardPick.openExport() },
         )
         return
     }
@@ -2158,6 +2214,12 @@ private fun ChatPageOverlaysHost(ctx: ChatPageContext) {
         viewingHistory = rewindEdit.branchView.viewingHistory,
         contextInspector = flags.contextInspector,
         onInspectContext = { openContextInspector(ctx) },
+        timeline = ctx.viewSnapshot.items,
+        turns = ctx.projection.turns,
+        textUpdates = inputs.textUpdates,
+        canonicalIds = ctx.viewSnapshot.canonicalItemIds,
+        lines = ctx.lines,
+        covered = chrome.covered,
     )
 }
 

@@ -84,6 +84,12 @@ internal fun ChatPageOverlays(
     viewingHistory: Boolean = false,
     contextInspector: MutableState<ContextInspection?>? = null,
     onInspectContext: (() -> Unit)? = null,
+    timeline: List<Item> = emptyList(),
+    turns: List<persona.core.domain.lines.ChatTurn> = emptyList(),
+    textUpdates: Map<String, ChatTextUpdate> = emptyMap(),
+    canonicalIds: Map<String, String> = emptyMap(),
+    lines: List<ChatLine> = emptyList(),
+    covered: Boolean = false,
 ) {
     pushedDetail?.let { open ->
         val host = taskHost ?: return@let
@@ -129,7 +135,7 @@ internal fun ChatPageOverlays(
     ChatMessageActions(key, session, machine, renderStyle, repository, readOnly, composer, messageMenu,
         quoteTarget = quoteTarget, onContext = onContext, onNotice = onNotice, onFork = onFork, rewindMenu = rewindMenu,
         onDelete = onDelete, onEditPending = onEditPending, imageLimits = imageLimits, eligibilityOf = eligibilityOf, onEditTarget = onEditTarget,
-        viewingHistory = viewingHistory)
+        viewingHistory = viewingHistory, timeline = timeline, turns = turns, textUpdates = textUpdates, canonicalIds = canonicalIds)
     val context = LocalContext.current
     val resources = LocalResources.current
     viewer.value?.let { request ->
@@ -142,6 +148,24 @@ internal fun ChatPageOverlays(
             photoLimitReached = !composerCanAddPhoto(composer.attachments, imageLimits, canSpill = canSpill),
             imageLimits = imageLimits)
     }
+    ChatScreenshotBannerHost(
+        key = key,
+        session = session,
+        machine = machine,
+        renderStyle = renderStyle,
+        repository = repository,
+        chatListState = chatListState,
+        lines = lines,
+        timeline = timeline,
+        textUpdates = textUpdates,
+        canonicalIds = canonicalIds,
+        blocked = covered ||
+            pushedDetail != null ||
+            search.visible ||
+            viewer.value != null ||
+            messageMenu.forwardPick.exportOpen ||
+            fullText.value != null,
+    )
 }
 
 @Composable

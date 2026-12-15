@@ -9,6 +9,7 @@ import { openTask } from "../../lib/handoff";
 import { hotSwapRole, readCollaborationRoles, type CollaborationRole } from "../../lib/role-pipeline";
 import { refreshTodos, useStore } from "../../lib/store";
 import { cx, Menu, toast, useMenu } from "../../ui/atoms";
+import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
 
 const ACTIVE: readonly string[] = ["running", "rework", "pending_review"];
@@ -59,11 +60,8 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
       <div className="flex min-w-0 items-center gap-2 px-4 py-1.5">
         <Icon name="workflow" size={13} className="shrink-0 text-ink-3" />
         <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink">{t("role-pipeline.direction_summary", { count: pipelines.length, reworks })}</span>
-        <button type="button" data-direction-pipeline-collapse aria-expanded={!collapsed} onClick={() => setCollapsed((c) => !c)}
-          className="touch-hit flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-submeta text-ink-2 hover:bg-hover">
-          <Icon name={collapsed ? "chevron" : "up"} size={11} />
-          {t(collapsed ? "role-pipeline.expand" : "role-pipeline.collapse")}
-        </button>
+        <DisclosureButton kind="details" open={!collapsed} onToggle={() => setCollapsed((c) => !c)}
+          data-direction-pipeline-collapse className="shrink-0" />
       </div>
       {!collapsed && (
         <div data-direction-pipeline-cards className="flex snap-x gap-2 overflow-x-auto px-4 pb-2">
@@ -75,7 +73,7 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
             const more = rp.stages.length - shown.length;
             return (
               <div key={todo.id} data-direction-pipeline-card={todo.id} data-direction-pipeline-state={rp.state}
-                className={cx("flex w-64 shrink-0 snap-start flex-col gap-1 rounded-[10px] border-l-2 p-2.5",
+                className={cx("flex w-64 shrink-0 snap-start flex-col gap-1 rounded-card border-l-2 p-2.5",
                   rework ? "border-orange bg-orange-tint/60" : "border-transparent bg-inset")}>
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", dot(rp.state))} />
@@ -83,11 +81,11 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                     {todo.title}
                   </button>
                   {rework ? (
-                    <span data-direction-pipeline-rework className="shrink-0 whitespace-nowrap rounded-full bg-orange-tint px-1.5 py-px text-[10px] font-medium text-orange">
+                    <span data-direction-pipeline-rework className="shrink-0 whitespace-nowrap rounded-full bg-orange-tint px-1.5 py-px text-xs font-medium text-orange">
                       {rp.max_rework_rounds > 0 ? t("role-pipeline.rework_count", { count: rp.rework_rounds, max: rp.max_rework_rounds }) : t("role-pipeline.state_rework")}
                     </span>
                   ) : (
-                    <span className="shrink-0 whitespace-nowrap text-[10px] text-ink-3">{t(`role-pipeline.state_${rp.state}`)}</span>
+                    <span className="shrink-0 whitespace-nowrap text-xs text-ink-3">{t(`role-pipeline.state_${rp.state}`)}</span>
                   )}
                   {active && (
                     <button type="button" data-direction-pipeline-swap disabled={busy} onClick={(e) => openSwap(e, todo.id)}
@@ -97,14 +95,14 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                     </button>
                   )}
                 </div>
-                <div className="flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-[10.5px]">
+                <div className="flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-xs">
                   {shown.map((stage, i) => {
                     const sentBack = rework && stage.sent_back;
                     const glyph = sentBack ? "!" : stage.done ? "✓" : stage.current ? "●" : "○";
                     const tone = sentBack ? "text-orange" : stage.done ? "text-green" : stage.current ? (rework ? "text-orange" : "text-accent-ink") : "text-ink-3";
                     return (
                       <span key={`${stage.id}-${i}`} className="flex shrink-0 items-center gap-1">
-                        <span className={`text-[9.5px] ${tone}`} aria-hidden>{glyph}</span>
+                        <span className={`text-xs ${tone}`} aria-hidden>{glyph}</span>
                         <span className={stage.current ? "font-medium text-ink-2" : "text-ink-3"}>{stage.role}</span>
                         {i < shown.length - 1 && <span className="text-ink-3" aria-hidden>›</span>}
                       </span>

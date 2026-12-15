@@ -125,7 +125,7 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 			t.DisabledAt = now.UTC()
 			t.Started(now)
 			t.ended(RunSkipped, reason, now)
-			skipped = append(skipped, ScheduleRun{Kind: t.Kind(), RefID: t.ID, Title: t.Label(), Due: t.Until.UTC(), At: now.UTC(),
+			skipped = append(skipped, ScheduleRun{Kind: t.Kind(), RefID: t.ID, Title: t.Label(), SpaceAtRun: new(t.Space), Due: t.Until.UTC(), At: now.UTC(),
 				Status: RunSkipped, Error: reason, Ended: true, Of: now.UTC()})
 			changed = true
 			continue
@@ -134,7 +134,12 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 			continue
 		} // deterministic config/auth backoff; manual Run-now bypasses
 		if capped, backoff := checks.backoff(*t); capped || backoff {
-			continue // repeated empty answers (#26235): backing off, or stopped until the owner acts; Run now bypasses
+			continue // repeated empty answers (#26235): backing off or cooling down; Run now bypasses
+		}
+		if t.EmptyAnswerFails >= schedulebackoff.EmptyAnswerCap {
+			// The cooldown expired (or the owner changed the input): admit a fresh streak, even if its cadence is not due yet.
+			t.resetEmpty()
+			changed = true
 		}
 		switch t.Repeat {
 		case RepeatDaily, RepeatCron:
@@ -183,7 +188,7 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 				due = append(due, dueTask{t: *t, due: next})
 			} else { // missed by a long hub outage: skip rather than send a stale briefing
 				t.ended(RunSkipped, i18n.T(checks.lang(), "assistant-schedule.missed"), now)
-				skipped = append(skipped, ScheduleRun{Kind: t.Kind(), RefID: t.ID, Title: t.Label(), Due: next.UTC(), At: now.UTC(),
+				skipped = append(skipped, ScheduleRun{Kind: t.Kind(), RefID: t.ID, Title: t.Label(), SpaceAtRun: new(t.Space), Due: next.UTC(), At: now.UTC(),
 					Status: RunSkipped, Error: t.LastError, Of: now.UTC()})
 			}
 		case RepeatOnce:

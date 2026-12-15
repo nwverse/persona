@@ -61,7 +61,7 @@ func TestHistoryDualPacerLocalHistoryWithCarefulAnchors(t *testing.T) {
 
 	ht := newHistoryTest(t, src)
 	ht.cfg.Sources[0].Profile = historyProfileCareful
-	ht.cfg.Sources[0].PageLimit = 0 // use track defaults: 100 local, 50 remote
+	ht.cfg.Sources[0].PageLimit = 0 // use track defaults: 200 local, 50 remote
 	noQuiet := history.KBRange{0, 0}
 	ht.cfg.Sources[0].QuietPeriodsPerDay = &noQuiet
 	ht.selection(func(s *testSelection) {
@@ -229,6 +229,7 @@ func TestHistorySourcePauseBlocksLocalAcrossRestart(t *testing.T) {
 		}
 		return history.HistoryPage{}, nil, false
 	}
+	src.pageCap = 10
 	ht := newHistoryTest(t, src)
 	ht.cfg.Sources[0].Profile = historyProfileCareful
 	ht.plan(true, nil)
@@ -395,6 +396,7 @@ func TestHistoryLocalPacerSafetyGates(t *testing.T) {
 			chats: []history.HistoryChat{{ID: "a", Kind: "dm"}},
 			convs: map[string][]history.SourceMessage{"a": historyConv("a", 60, recentStart(60, time.Hour), time.Hour)},
 		}
+		src.pageCap = 10
 		ht := newHistoryTest(t, src)
 		ht.cfg.Sources[0].Profile = historyProfileCareful
 		ht.plan(true, nil)
@@ -428,6 +430,7 @@ func TestHistoryLocalPacerSafetyGates(t *testing.T) {
 			chats: []history.HistoryChat{{ID: "a", Kind: "dm"}},
 			convs: map[string][]history.SourceMessage{"a": historyConv("a", 45, recentStart(45, time.Hour), time.Hour)},
 		}
+		src.pageCap = 10
 		ht := newHistoryTest(t, src)
 		ht.cfg.Sources[0].Profile = historyProfileCareful
 		ht.plan(true, nil)
@@ -490,6 +493,7 @@ func TestHistoryLocalPacerSafetyGates(t *testing.T) {
 			chats: []history.HistoryChat{{ID: "a", Kind: "dm"}},
 			convs: map[string][]history.SourceMessage{"a": historyConv("a", 120, recentStart(120, time.Hour), time.Hour)},
 		}
+		src.pageCap = 10
 		ht := newHistoryTest(t, src)
 		ht.cfg.Sources[0].Profile = historyProfileCareful
 		src.hook = func(n int, _ history.HistoryQuery) (history.HistoryPage, error, bool) {
@@ -576,6 +580,7 @@ func TestHistoryLocalPacerSafetyGates(t *testing.T) {
 			}
 			return history.HistoryAnchors{}, nil, true
 		}
+		src.pageCap = 10
 		ht := newHistoryTest(t, src)
 		ht.cfg.Sources[0].Profile = historyProfileCareful
 		noQuiet := history.KBRange{0, 0}
@@ -639,6 +644,7 @@ func TestHistoryLocalPacerSafetyGates(t *testing.T) {
 			}
 			return history.HistoryAnchors{}, nil, true
 		}
+		src.pageCap = 10
 		ht := newHistoryTest(t, src)
 		ht.cfg.Sources[0].Profile = historyProfileCareful
 		noQuiet := history.KBRange{0, 0}
@@ -971,5 +977,103 @@ func TestHistoryDualTrackShortRetryWaitDoesNotPanicOrReadEarly(t *testing.T) {
 				t.Fatalf("chat g state %+v, want done", st)
 			}
 		})
+	}
+}
+
+func TestHistoryLocalOnlyFastTrack(t *testing.T) {
+	ht, w, _ := proofFixture(t)
+	d := ht.d
+	d.info.HistoryFill = "ephemeral"
+	ht.cfg.Sources[0].PageLimit = 0
+	p := historyProfile("careful")
+	p.Interval, p.LongChance, p.QuietPerDay = historyRange(3, 3), 0, historyRange(0, 0)
+	r := newHistoryPacer(p, d.rng, time.UTC, d.now(), time.Time{})
+	l := newHistoryPacer(historyProfile("local"), d.rng, time.UTC, d.now(), time.Time{})
+	d.remotePacer, d.localPacer = r, l
+	r.nextLongRest = d.now()
+	rb, lb := r.batchLeft, l.batchLeft
+	var local bool
+	ht.src.hook = func(int, history.HistoryQuery) (history.HistoryPage, error, bool) {
+		return history.HistoryPage{LocalOnly: local}, nil, true
+	}
+	ht.src.took = 0
+	for i, hit := range []bool{true, true, false, true, false, true, true} {
+		local = hit
+		before := d.now()
+		_, c, err := d.page(context.Background(), w, history.HistoryQuery{})
+		if err != nil || c.err != nil {
+			t.Fatalf("page %d: %v %v", i, err, c.err)
+		}
+		gap := d.now().Sub(before)
+		switch i {
+		case 0, 3, 5:
+			if gap != 3*time.Second {
+				t.Fatalf("page %d: cooldown %s", i, gap)
+			}
+		default:
+			if gap < 80*time.Millisecond || gap > 220*time.Millisecond {
+				t.Fatalf("page %d: local wait %s", i, gap)
+			}
+		}
+		if hit {
+			lb--
+			if c.pacer != l || !r.nextCall.IsZero() || d.status(testSource).LastCall.Track != "local" {
+				t.Fatal("local hit consumed remote cooldown or logged on wrong track")
+			}
+		} else {
+			rb--
+			if c.pacer != r || !r.nextCall.Equal(d.now().Add(3*time.Second)) {
+				t.Fatal("missing post-remote cooldown")
+			}
+		}
+		if i == 1 {
+			if r.callsSinceLongRest != 0 || !r.lastCall.IsZero() || len(r.recent) != 0 {
+				t.Fatal("local cold start changed remote state")
+			}
+			r.nextLongRest = time.Time{}
+		}
+		if rb != r.batchLeft || lb != l.batchLeft {
+			t.Fatalf("page %d: batches %d/%d", i, r.batchLeft, l.batchLeft)
+		}
+	}
+	if len(r.samples["history"]) != 2 || len(r.recent) != 2 || r.callsSinceLongRest != 2 || len(l.samples["history"]) != 5 {
+		t.Fatalf("observations remote=%+v local=%+v", r.snapshot(), l.snapshot())
+	}
+	for _, hold := range []string{"resting", "paused", "quiet"} {
+		end := d.now().Add(time.Minute)
+		if hold == "quiet" {
+			r.quietDay = d.now().UTC().Format("2006-01-02")
+			r.quiet = [][2]time.Time{{d.now().Add(time.Millisecond), end}}
+		} else {
+			r.waiting, r.notBefore = hold, end
+		}
+		if _, _, err := d.page(context.Background(), w, history.HistoryQuery{}); err != nil || d.now().Before(end) {
+			t.Fatalf("%s bypass: %v", hold, err)
+		}
+	}
+}
+
+func TestHistoryPageLimitNegotiation(t *testing.T) {
+	ht, w, _ := proofFixture(t)
+	d := ht.d
+	src := &ht.cfg.Sources[0]
+	src.Profile = "careful"
+	d.remotePacer = newHistoryPacer(PaceFor(*src), d.rng, time.UTC, d.now(), time.Time{})
+	d.localPacer = newHistoryPacer(localPaceFor(*src), d.rng, time.UTC, d.now(), time.Time{})
+	for _, tc := range []struct {
+		hint, override, explicit int
+		fill, around             string
+		want                     int
+	}{
+		{-1, 0, 0, "", "", 50}, {90, 0, 0, "", "", 90}, {999, 0, 0, "", "", 200},
+		{90, 100, 0, "", "", 90}, {90, 20, 0, "", "", 20}, {90, 0, 0, "", "7", 50},
+		{90, 0, 1, "", "7", 1}, {90, 0, 999, "", "", 90}, {0, 50, 0, "local", "", 200},
+		{90, 50, 0, "local", "", 90}, {90, 0, 0, "local", "7", 90},
+	} {
+		d.info.HistoryFill, d.info.HistoryPageLimit, src.PageLimit = tc.fill, tc.hint, tc.override
+		_, _, err := d.page(context.Background(), w, history.HistoryQuery{Around: tc.around, Limit: tc.explicit})
+		if err != nil || ht.src.queries[len(ht.src.queries)-1].Limit != tc.want {
+			t.Fatalf("%+v: queries=%+v err=%v", tc, ht.src.queries, err)
+		}
 	}
 }

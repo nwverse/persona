@@ -215,10 +215,10 @@ type Task struct {
 	DeterministicFails  int       `json:"deterministic_fails,omitempty"`
 	FailureBackoffUntil time.Time `json:"failure_backoff_until,omitempty"`
 	// EmptyAnswerFails counts the task's consecutive runs that ended with an empty model answer, EmptyAnswerUntil is
-	// the backoff they armed and EmptyAnswerInput the input they ran (Task.emptyInput); kept by the hub across restarts
-	// and run generations, apart from the deterministic backoff above (schedulebackoff.FailEmpty, #26235). At
-	// schedulebackoff.EmptyAnswerCap the task stops dispatching automatically until a Run now, being switched back on,
-	// or a change of what it runs.
+	// the backoff or cooldown they armed and EmptyAnswerInput the input they ran (Task.emptyInput); kept by the hub across
+	// restarts and run generations, apart from the deterministic backoff above (schedulebackoff.FailEmpty, #26235). At
+	// schedulebackoff.EmptyAnswerCap automatic dispatch pauses for schedulebackoff.EmptyAnswerCooldown, then starts a fresh streak. A Run
+	// now, being switched back on, or a change of what it runs still releases the pause early.
 	EmptyAnswerFails int       `json:"empty_answer_fails,omitempty"`
 	EmptyAnswerUntil time.Time `json:"empty_answer_until,omitzero"`
 	EmptyAnswerInput string    `json:"empty_answer_input,omitempty"`
@@ -413,8 +413,9 @@ type ScheduleRun struct {
 	Execution             *TaskExecution                 `json:"execution,omitempty"`
 	CompatibilityFallback string                         `json:"compatibility_fallback,omitempty"`
 	ID                    string                         `json:"id"`
-	Kind                  string                         `json:"kind"`   // routine / followup (Task.kind)
-	RefID                 string                         `json:"ref_id"` // the task's id
+	Kind                  string                         `json:"kind"`                   // routine / followup (Task.kind)
+	RefID                 string                         `json:"ref_id"`                 // the task's id
+	SpaceAtRun            *string                        `json:"space_at_run,omitempty"` // nil: no historical space evidence; "": main
 	Title                 string                         `json:"title"`
 	Due                   time.Time                      `json:"due"` // when it was meant to run (the tap for "Run now")
 	At                    time.Time                      `json:"at"`  // when it ran
@@ -621,13 +622,17 @@ type taskDeletion struct {
 // The caller must hold sc.mu. Runs are appended when they end, so compare start times
 // across the whole history, using append order only to break equal-time ties.
 func (sc *Schedule) MissedRuns(since time.Time) []ScheduleRun {
+	return missedRuns(sc.Runs, since)
+}
+
+func missedRuns(runs []ScheduleRun, since time.Time) []ScheduleRun {
 	var missed []ScheduleRun
-	for i, r := range sc.Runs {
+	for i, r := range runs {
 		if r.Phase.Unresolved() || r.At.Before(since) || (r.Status != RunFailed && r.Status != RunSkipped) || r.Manual || r.ConditionSkipped || r.OwnerSkipped {
 			continue
 		}
 		recovered := false
-		for j, o := range sc.Runs {
+		for j, o := range runs {
 			if o.RefID == r.RefID && o.Status == RunOK && !o.Phase.Unresolved() &&
 				(o.At.After(r.At) || (o.At.Equal(r.At) && j > i)) {
 				recovered = true
@@ -1718,6 +1723,10 @@ func (sc *Schedule) noteDeletionLocked(id, sessionID string, now time.Time) {
 	sc.deletedBy[id] = taskDeletion{session: sessionID, at: now}
 }
 
+func (c *Component) scheduleSpaceVisible(ctx context.Context, caller string, scope spaceprofile.ListScope, task string) bool {
+	return c.host.ListScopeIncludes(scope, task) && !c.host.CrossSpaceDenied(ctx, caller, task)
+}
+
 func (c *Component) DescribeSchedule(ctx context.Context, space string) string {
 	return c.DescribeScheduleScope(ctx, space, spaceprofileadapt.DefaultScope(space))
 }
@@ -1734,7 +1743,7 @@ func (c *Component) DescribeScheduleScope(ctx context.Context, callerSpace strin
 	b.WriteString("Scheduled tasks (the user sees and edits them in Persona › 定时任务; permission mode is theirs to set; a launcher / model / effort is the task's own when it has one, Main chat's otherwise):\n")
 	n := 0
 	for _, t := range sc.Tasks {
-		if t.Done() || c.host.CrossSpaceDenied(ctx, callerSpace, t.Space) || !c.host.ListScopeIncludes(scope, t.Space) {
+		if t.Done() || !c.scheduleSpaceVisible(ctx, callerSpace, scope, t.Space) {
 			continue
 		}
 		n++
@@ -2770,9 +2779,9 @@ func (c *Component) UpdateRunResultMissing(r ScheduleRun, status, errText string
 			task.resetEmpty() // a real success ends the empty-answer streak
 		case phase == assistantwire.ScheduleFailed && r.emptyAnswer && !r.transientRetrying:
 			if task.failEmpty(time.Now(), c.emptyInputOf(context.Background(), *task)) {
-				// Automatic dispatch stops here: say so where the owner looks, once, instead of failing again.
+				// Automatic dispatch pauses for one bounded cooldown; include its resume time in the single notice.
 				errText = i18n.T(c.host.Lang(context.Background()), "assistant-schedule.empty_answer_paused",
-					i18n.Args{"n": task.EmptyAnswerFails})
+					i18n.Args{"n": task.EmptyAnswerFails, "resume": task.EmptyAnswerUntil.In(c.host.Location(context.Background())).Format("2006-01-02 15:04")})
 				sc.Runs[i].Error = errText
 			}
 		}
@@ -3446,7 +3455,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		return // never schedule a second prompt while in-conversation transient recovery is still pending
 	}
 	if emptyCapped {
-		c.host.Logf("task %s run %s: %d empty answers in a row; automatic runs stop until the owner acts", t.ID, run.ID,
+		c.host.Logf("task %s run %s: %d empty answers in a row; automatic runs pause for the empty-answer cooldown", t.ID, run.ID,
 			schedulebackoff.EmptyAnswerCap)
 		return
 	}

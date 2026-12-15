@@ -619,14 +619,17 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 		}
 		i = next
 		w := &work[i]
-		pages := 1
-		if search == nil {
-			pages = d.pagePacer().switchPages()
-		} else {
+		pages := d.pagePacer().switchPages()
+		if search != nil {
 			anchorTurn = true
 		}
 		gone := false
+		var remotePages, localPages int
+		const maxPagesDuringSearch, maxLocalPagesPerTurn = 3, 50
 		for n := 0; n < pages && !gone; n++ {
+			if search != nil && (remotePages >= maxPagesDuringSearch || localPages >= maxLocalPagesPerTurn) {
+				break
+			}
 			// What is read comes from the selection as it is now: the owner may change it while the import runs.
 			c, need, ok := d.chatNeed(ctx, w.chat.ID)
 			if !ok || !need.Read {
@@ -656,7 +659,13 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 			}
 			w.chat, w.need = c, need
 			wasLocal := d.useLocalHistoryPace()
+			d.lastStepLocal = false
 			done, err := d.step(ctx, w, anchors)
+			if d.lastStepLocal {
+				localPages++
+			} else {
+				remotePages++
+			}
 			if err != nil {
 				return err
 			}

@@ -32,6 +32,7 @@ import { hasPromptSlim, PromptSlimRows, type PromptSlimInfo } from "../settings/
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "../settings/WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "../settings/ParkWatchAutoApprove";
 import { WatchStallSettings } from "../settings/WatchStallSettings";
+import { ReworkEscalationCard } from "../settings/ReworkEscalationCard";
 import {
   SupervisionDigestRows,
   supportsSupervisionDigest,
@@ -1158,6 +1159,8 @@ function AutomationPageInner({
               unconfirmedKey: "settings-assistantsettings.prompt_slim_unconfirmed",
             })}
           />
+          {/* Opt-in per-tier rework escalation ladder: its own manager-scoped JSON document and save lifecycle (#31963). */}
+          <ReworkEscalationCard disabled={readOnly} requester={scopedApi} />
           {typeof info.claude_interactive === "boolean" && (
             <Row
               anchor="claude-interactive"

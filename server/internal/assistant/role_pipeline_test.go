@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -247,7 +249,7 @@ func TestRolePipelineRoutesGatedAndDurableAcrossRestart(t *testing.T) {
 		}
 		var got assistantwire.RolePipelineResponse
 		_ = json.Unmarshal(rec.Body.Bytes(), &got)
-		if got.Pipeline == nil || got.Pipeline.State != step.wantState {
+		if got.Pipeline == nil || got.Pipeline.State != assistantwire.RolePipelineState(step.wantState) {
 			t.Fatalf("receipt %s: state %+v", step.body, got.Pipeline)
 		}
 	}
@@ -290,7 +292,7 @@ func TestRolePipelineRestartAfterCancel(t *testing.T) {
 }
 
 func customRole(slug string, readonly bool, kind string) assistantwire.CollaborationRole {
-	return assistantwire.CollaborationRole{Role: slug, Name: slug, Purpose: "custom", Kind: kind, Capability: kind, DefaultKind: kind,
+	return assistantwire.CollaborationRole{Role: assistantwire.CollaborationRoleSlug(slug), Name: slug, Purpose: "custom", Kind: assistantwire.RolePipelineStageKind(kind), Capability: kind, DefaultKind: assistantwire.RolePipelineStageKind(kind),
 		Runtime: "claude", ReadOnly: readonly, DefaultContract: roleContractForKind(kind)}
 }
 
@@ -302,8 +304,8 @@ func TestCollaborationRoleCatalogResolvesConfiguredRoles(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.CollaborationRoles = &on
 		v.CollaborationRoleCatalog = []assistantwire.CollaborationRoleConfig{
-			{Role: "@architect", Name: "Architect", Purpose: "Shapes the design.", Capability: assistantwire.RoleStageDesign, ReadOnly: &readonly, Runtime: "claude"},
-			{Role: "@qa", Name: "QA", Purpose: "Verifies the exact commit.", Capability: assistantwire.RoleStageVerify, Worktree: &worktree, Runtime: "codex"},
+			{Role: "@architect", Name: "Architect", Purpose: "Shapes the design.", Capability: assistantwire.RoleStageDesign, ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "claude"},
+			{Role: "@qa", Name: "QA", Purpose: "Verifies the exact commit.", Capability: assistantwire.RoleStageVerify, Worktree: assistantwire.OptionalBoolPtr(worktree), Runtime: "codex"},
 		}
 	})
 	roles := s.collaborationRoles(t.Context())
@@ -541,7 +543,7 @@ func TestAutoStartedPlanSendsStageZeroOnce(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.CollaborationRoles = &on
 		v.CollaborationRoleCatalog = []assistantwire.CollaborationRoleConfig{
-			{Role: "@architect", Name: "Architect", Purpose: "Shapes the design.", Capability: assistantwire.RoleStageDesign, ReadOnly: &readonly, Runtime: "claude"},
+			{Role: "@architect", Name: "Architect", Purpose: "Shapes the design.", Capability: assistantwire.RoleStageDesign, ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "claude"},
 		}
 	})
 	args := planArgsWithOverrides(t, map[string]any{
@@ -559,7 +561,7 @@ func TestAutoStartedPlanSendsStageZeroOnce(t *testing.T) {
 	if err != nil || p == nil || len(p.StageSessions) != 1 {
 		t.Fatalf("stage session = %+v %v", p, err)
 	}
-	if p.StageSessions[0].StageIndex != 0 || p.StageSessions[0].SessionID != onlyTodo(s).Agents[0].SessionID {
+	if p.StageSessions[0].StageIndex != 0 || string(p.StageSessions[0].SessionID) != onlyTodo(s).Agents[0].SessionID {
 		t.Fatalf("stage session was not bound: %+v", p.StageSessions[0])
 	}
 	starts := startsOf(f)
@@ -588,7 +590,7 @@ func TestRoleStageHandoffStartsNewRuntimeAndReleasesPrevious(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.CollaborationRoles = &on
 		v.CollaborationRoleCatalog = []assistantwire.CollaborationRoleConfig{
-			{Role: "@codexdesign", Name: "Codex Design", Purpose: "Designs on codex.", Capability: assistantwire.RoleStageDesign, ReadOnly: &readonly, Runtime: "codex"},
+			{Role: "@codexdesign", Name: "Codex Design", Purpose: "Designs on codex.", Capability: assistantwire.RoleStageDesign, ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "codex"},
 		}
 	})
 	todo, err := s.createTodo(t.Context(), "Design it", "", "conv1", "")
@@ -620,7 +622,7 @@ func TestRoleStageHandoffStartsNewRuntimeAndReleasesPrevious(t *testing.T) {
 	if !ok || next.Agent != "codex" || next.SessionID == "" || next.SessionID == "s0" {
 		t.Fatalf("stage 1 session = %+v (found %v)", next, ok)
 	}
-	if agent, _ := rolePipelineAgent(cur); agent.SessionID != next.SessionID {
+	if agent, _ := rolePipelineAgent(cur); agent.SessionID != string(next.SessionID) {
 		t.Fatalf("the new stage agent is not the active one: %+v", cur.Agents)
 	}
 	for _, a := range cur.Agents {
@@ -652,7 +654,7 @@ func TestAgentStartRolePipelineStartsFirstStage(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.CollaborationRoles = &on
 		v.CollaborationRoleCatalog = []assistantwire.CollaborationRoleConfig{
-			{Role: "@architect", Name: "Architect", Purpose: "Shapes the design.", Capability: assistantwire.RoleStageDesign, ReadOnly: &readonly, Runtime: "claude"},
+			{Role: "@architect", Name: "Architect", Purpose: "Shapes the design.", Capability: assistantwire.RoleStageDesign, ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "claude"},
 		}
 	})
 	args, _ := json.Marshal(map[string]any{
@@ -689,7 +691,7 @@ func TestReadOnlyRolePipelinePlanAutoStarts(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.CollaborationRoles = &on
 		v.CollaborationRoleCatalog = []assistantwire.CollaborationRoleConfig{
-			{Role: "@architect", Name: "Architect", Purpose: "Shapes the design.", Capability: assistantwire.RoleStageDesign, ReadOnly: &readonly, Runtime: "claude"},
+			{Role: "@architect", Name: "Architect", Purpose: "Shapes the design.", Capability: assistantwire.RoleStageDesign, ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "claude"},
 		}
 	})
 	args := planArgsWithOverrides(t, map[string]any{
@@ -1072,7 +1074,7 @@ func TestRoleHotSwapStartsANewAgentWhenTheRuntimeChanges(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.CollaborationRoles = &on
 		v.CollaborationRoleCatalog = []assistantwire.CollaborationRoleConfig{
-			{Role: "@codexdesign", Name: "Codex Design", Purpose: "Designs on codex.", Capability: assistantwire.RoleStageDesign, ReadOnly: &readonly, Runtime: "codex"},
+			{Role: "@codexdesign", Name: "Codex Design", Purpose: "Designs on codex.", Capability: assistantwire.RoleStageDesign, ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "codex"},
 		}
 	})
 	todo, err := s.createTodo(t.Context(), "Investigate it", "", "conv1", "")
@@ -1099,7 +1101,7 @@ func TestRoleHotSwapStartsANewAgentWhenTheRuntimeChanges(t *testing.T) {
 	cur, _ := s.todoNow(todo.ID)
 	agent, _ := rolePipelineAgent(cur)
 	ss, ok := stageSessionFor(mustRolePipeline(t, s, todo.ID), 0)
-	if !ok || ss.SessionID != agent.SessionID || ss.Agent != "codex" || !ss.ReadOnly {
+	if !ok || string(ss.SessionID) != agent.SessionID || ss.Agent != "codex" || !ss.ReadOnly {
 		t.Fatalf("hot-swapped stage session = %+v (active %+v)", ss, agent)
 	}
 	for _, a := range cur.Agents {
@@ -1122,7 +1124,7 @@ func TestRoleStageAdvanceKeepsTheSameSessionWhenItFits(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.CollaborationRoles = &on
 		v.CollaborationRoleCatalog = []assistantwire.CollaborationRoleConfig{
-			{Role: "@architect", Name: "Architect", Purpose: "Shapes the design.", Capability: assistantwire.RoleStageDesign, ReadOnly: &readonly, Runtime: "claude"},
+			{Role: "@architect", Name: "Architect", Purpose: "Shapes the design.", Capability: assistantwire.RoleStageDesign, ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "claude"},
 		}
 	})
 	todo, err := s.createTodo(t.Context(), "Design it", "", "conv1", "")
@@ -1205,7 +1207,7 @@ func TestRolePipelineCrossRuntimeReworkReusesTheExistingWorktree(t *testing.T) {
 	readonly := true
 	roleTestSettings(t, s, assistantwire.CollaborationRoleConfig{
 		Role: "@codexreview", Name: "Codex Review", Purpose: "Reviews on codex.", Capability: assistantwire.RoleStageReview,
-		ReadOnly: &readonly, Runtime: "codex",
+		ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "codex",
 	})
 	todo := roleTestTodo(t, s, "Review the retry fix", "server", "s2", "codex", "/wt/app")
 	if _, err := s.createRolePipelineDocument(t.Context(), todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
@@ -1231,7 +1233,7 @@ func TestRolePipelineCrossRuntimeReworkReusesTheExistingWorktree(t *testing.T) {
 	s.dispatchRoleStage(t.Context(), cur, mustRolePipeline(t, s, todo.ID))
 	waitFor(t, "the rework's fresh writable Stage 1 Agent", func() bool {
 		active, linked := rolePipelineAgent(todoNow(s, todo.ID))
-		return linked && active.SessionID != "s2" && active.Agent == "claude"
+		return linked && active.SessionID != "s2" && active.Agent == "claude" && !slices.ContainsFunc(todoNow(s, todo.ID).Agents, func(a TodoAgent) bool { return a.SessionID == "s2" && a.ReleasedAt == nil })
 	})
 	if len(f.worktrees) != 0 {
 		t.Fatalf("rework created a nested worktree: %+v", f.worktrees)
@@ -1245,7 +1247,7 @@ func TestRolePipelineCrossRuntimeReworkReusesTheExistingWorktree(t *testing.T) {
 	}
 	next, ok := stageSessionFor(mustRolePipeline(t, s, todo.ID), 1)
 	active, _ := rolePipelineAgent(todoNow(s, todo.ID))
-	if !ok || next.SessionID != active.SessionID || !next.Worktree || next.Cwd != "/wt/app" {
+	if !ok || string(next.SessionID) != active.SessionID || !next.Worktree || next.Cwd != "/wt/app" {
 		t.Fatalf("rework Stage 1 session = %+v (active %+v)", next, active)
 	}
 	for _, a := range todoNow(s, todo.ID).Agents {
@@ -1267,7 +1269,7 @@ func TestRolePipelineCrossRuntimeReworkToStageZeroStartsTheAgent(t *testing.T) {
 	readonly := true
 	roleTestSettings(t, s, assistantwire.CollaborationRoleConfig{
 		Role: "@codexreview", Name: "Codex Review", Purpose: "Reviews on codex.", Capability: assistantwire.RoleStageReview,
-		ReadOnly: &readonly, Runtime: "codex",
+		ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "codex",
 	})
 	todo := roleTestTodo(t, s, "Implement the retry fix", "server", "s9", "codex", "/wt/app")
 	if _, err := s.createRolePipelineDocument(t.Context(), todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
@@ -1305,7 +1307,7 @@ func TestRolePipelineCrossRuntimeReworkToStageZeroStartsTheAgent(t *testing.T) {
 	}
 	next, ok := stageSessionFor(mustRolePipeline(t, s, todo.ID), 0)
 	active, _ := rolePipelineAgent(todoNow(s, todo.ID))
-	if !ok || next.SessionID != active.SessionID || next.Agent != "claude" {
+	if !ok || string(next.SessionID) != active.SessionID || next.Agent != "claude" {
 		t.Fatalf("Stage 0 session = %+v (active %+v)", next, active)
 	}
 }
@@ -1322,7 +1324,7 @@ func TestRoleHotSwapWithoutStageSessionsStartsTheNewRuntime(t *testing.T) {
 	worktree, readonly := true, false
 	roleTestSettings(t, s, assistantwire.CollaborationRoleConfig{
 		Role: "@codeximpl", Name: "Codex Implementer", Purpose: "Implements on codex.", Capability: assistantwire.RoleStageImplement,
-		Runtime: "codex", Worktree: &worktree, ReadOnly: &readonly,
+		Runtime: "codex", Worktree: assistantwire.OptionalBoolPtr(worktree), ReadOnly: assistantwire.OptionalBoolPtr(readonly),
 	})
 	todo := roleTestTodo(t, s, "Implement on codex", "server", "s0", "claude", "/code/app")
 	if _, err := s.createRolePipelineDocument(t.Context(), todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
@@ -1355,7 +1357,7 @@ func TestRolePipelineReportToolAdvancesASummaryOnlyStage(t *testing.T) {
 	readonly := false
 	roleTestSettings(t, s, assistantwire.CollaborationRoleConfig{
 		Role: "@summarizer", Name: "Summarizer", Purpose: "Writes the summary.", Capability: assistantwire.RoleStageCustom,
-		ReadOnly: &readonly, Runtime: "claude",
+		ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "claude",
 	})
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	if _, err := s.createRolePipelineDocument(t.Context(), todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
@@ -1385,7 +1387,7 @@ func TestRolePipelineReportToolRefusesMissingContractFields(t *testing.T) {
 	readonly := false
 	roleTestSettings(t, s, assistantwire.CollaborationRoleConfig{
 		Role: "@artifact", Name: "Artifact", Purpose: "Hands on an artifact.", Capability: assistantwire.RoleStageInvestigate,
-		ReadOnly: &readonly, Runtime: "claude",
+		ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "claude",
 	})
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	if _, err := s.createRolePipelineDocument(t.Context(), todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
@@ -1415,7 +1417,7 @@ func TestRolePipelineReportToolDoesNotInterceptWhileOff(t *testing.T) {
 	readonly := false
 	roleTestSettings(t, s, assistantwire.CollaborationRoleConfig{
 		Role: "@artifact", Name: "Artifact", Purpose: "Hands on an artifact.", Capability: assistantwire.RoleStageInvestigate,
-		ReadOnly: &readonly, Runtime: "claude",
+		ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "claude",
 	})
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	if _, err := s.createRolePipelineDocument(t.Context(), todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
@@ -1446,7 +1448,7 @@ func TestOwnerUserCheckPassCompletesThePipelineAndCompletedCannotBeCancelled(t *
 	readonly := false
 	roleTestSettings(t, s, assistantwire.CollaborationRoleConfig{
 		Role: "@summarizer", Name: "Summarizer", Purpose: "Writes the summary.", Capability: assistantwire.RoleStageCustom,
-		ReadOnly: &readonly, Runtime: "claude",
+		ReadOnly: assistantwire.OptionalBoolPtr(readonly), Runtime: "claude",
 	})
 	if _, err := s.createRolePipelineDocument(t.Context(), todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
 		{Role: "@summarizer", Prompt: "summarize it"},

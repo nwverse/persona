@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
-	"github.com/nwverse/persona/server/internal/extmgr/mailport"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -296,6 +295,18 @@ func (h *Manager) integrationConnectors(ctx context.Context, catalog bool) ([]as
 }
 
 func identifyIntegrationConnector(c connector.Connector, row *assistantwire.IntegrationConnectorRead) {
+	// Preserve the historical connector address for the compiled module
+	// only when the host admitted its own GitHub program into this slot.
+	if c.ID() == mailID && row.OwnerExtension == mailID {
+		row.Module, row.OwnerExtension, row.Builtin = mailID, "", true
+		return
+	}
+	if c.ID() == githubwire.ID && row.OwnerExtension == githubwire.ID {
+		if _, compiled := builtinext.LookupProgram(githubwire.ID); compiled {
+			row.Module, row.OwnerExtension, row.Builtin = githubwire.ID, "", true
+			return
+		}
+	}
 	if row.OwnerExtension == "" {
 		if registered, ok := c.(connector.IdentifiedConnector); ok {
 			if owner, found := registered.ExtensionIdentity(); found && owner.Extension != "" {
@@ -306,12 +317,7 @@ func identifyIntegrationConnector(c connector.Connector, row *assistantwire.Inte
 	if !row.Builtin || row.OwnerExtension != "" {
 		return
 	}
-	switch c.(type) {
-	case githubwire.Connector:
-		row.Module = "github"
-	case mailConnector:
-		row.Module = "mail"
-	case cliport.Connector:
+	if _, ok := c.(cliport.Connector); ok {
 		row.Module = "lark"
 	}
 }
@@ -372,7 +378,7 @@ func (h *Manager) IntegrationServiceRegistrations(ctx context.Context) []assista
 			return h.integrationMailAvailability(ctx), false
 		},
 	}
-	if mailport.Factory(h.modules()) == nil {
+	if !h.modules().On(mailID) || h.connectors == nil || h.connectors.Get(mailID) == nil {
 		mail.Availability.State, mail.Probe = assistantwire.IntegrationStateModuleOff, nil
 	}
 	services := []assistantwire.IntegrationServiceRegistration{bot, mail}

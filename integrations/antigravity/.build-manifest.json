@@ -6,13 +6,13 @@
   "typeDeclarations": {
     "src/types/queue-journal.d.ts": "1b6507941d5fc9e986c1a880d8630c76d5e0ef76b3acdac4d1ee8c0c69c74fb7",
     "src/types/runtime-sdk.d.ts": "060385527c318962793e4e1d2cc2e24001434390888a5c23d85f47db0c49b83b",
-    "src/types/turn-lifecycle-dependencies.d.ts": "81c1d2c1df0f595f9a5ec75d97b49fdc793081b88a577a8e5de270d2f69e0c04"
+    "src/types/turn-lifecycle-dependencies.d.ts": "3aadd0f1b6b3a56a2c5f775efe197b1ecfcb9e54524c6e877c61670ccfab0efa"
   },
   "files": {
     "src/acp.js": {
-      "srcSha256": "5519bf78f900396329c8f851006a6a8fb5d622e4710a3071291f1d84b28a6060",
+      "srcSha256": "b04057f1092f7130ddf87712fd2f0612749d628a31bc2c8174a030b9d24747b7",
       "out": "lib/acp.js",
-      "outSha256": "e9d86dc0a5a13b3fd06cd688051daf3e44ab74276e7e9e6bbad06245fe567a4b"
+      "outSha256": "6c36989b5c04c0d98c3d6ca5ac0f65e894605dfc7deb0e2bad1dfc3f1c06035e"
     },
     "src/background.js": {
       "srcSha256": "6eca0656e12b8af27af3f695ed350b9f6e44fd51fc7fd1286e85e43d9a9dd128",
@@ -38,6 +38,11 @@
       "srcSha256": "c4622d76aceccd9ef2b154d5fc6ba8d0dd9a561b5ca1337390c158af3d311aa4",
       "out": "lib/live-tps.js",
       "outSha256": "10a242b57a79b6c0a6979f85c02d79d20cb0affa239c2dc21d674dc06d8e29e1"
+    },
+    "src/media-guard.js": {
+      "srcSha256": "63f9dd0bb0ad4ade18eaa03b12f5ef0681991a4dae0b22608bec02bba60e1280",
+      "out": "lib/media-guard.js",
+      "outSha256": "6cb3a059bab04ef6f0d9feccab30a2e0936cd4a48ce302a511102901ad855018"
     },
     "src/media.ts": {
       "srcSha256": "9a126805e4c7595227baf140196ba1ac5c4002ca02e7398e4ecf16689f5f4597",
@@ -65,9 +70,9 @@
       "outSha256": "8c3cfc8a64cbe146595dd432535146754853526b80925e918ba82aaecec32390"
     },
     "src/queued-inputs.ts": {
-      "srcSha256": "d506517270c82dd4963e2e9e665394325e62866f8bb6ba8a0d48788aa8cfeb29",
+      "srcSha256": "f767c306538229d723a6cf9e2c8b2eb1f27102a606698eef5737be9c1e3d30db",
       "out": "lib/queued-inputs.js",
-      "outSha256": "dc216d5f480d892474f46954bae01f1eb50103d1b257a5a5f94db6a98f95bb15"
+      "outSha256": "85fa15d98dafdcba672043befe886d4d279b7e21f2e9f5f5c427cb01905098b7"
     },
     "src/remote-agent.ts": {
       "srcSha256": "c16dcc5704ff0d644d4df5e2d116923fdcdd71ff420337e06cbb8bf59ac6dcfa",
