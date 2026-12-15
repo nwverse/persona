@@ -114,3 +114,19 @@ func TestLarkGateLiteralQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitCLIArgs(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		unknown bool
+	}{
+		{[]string{"im", "--as", "user", "+messages-send"}, false},
+		{[]string{"--help", "im", "+messages-send", "--", "extra"}, false},
+		{[]string{"--unknown", "value", "im", "+messages-send"}, true},
+	} {
+		words, _, unknown := SplitCLIArgs(tc.args, map[string]bool{"--help": true}, map[string]bool{"--as": true})
+		if unknown != tc.unknown || len(words) != 2 || words[0] != "im" || words[1] != "+messages-send" {
+			t.Fatalf("%v: words=%v unknown=%v", tc.args, words, unknown)
+		}
+	}
+}

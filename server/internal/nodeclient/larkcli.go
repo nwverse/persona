@@ -12,8 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
+
+const LarkCLIReadonlyKind = "lark_cli.readonly_check"
 
 // RunLarkCLI asks the node before executing. Missing/denied approvals execute nothing.
 // This PATH shim does not isolate CLI credentials or prevent direct binary execution.
@@ -22,7 +25,11 @@ func RunLarkCLI(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		fmt.Fprintln(stderr, "lark-cli: Expected -- before arguments.")
 		return 2
 	}
-	base, err := url.Parse(os.Getenv("PERSONA_LARK_CLI_GATE"))
+	gate := os.Getenv("PERSONA_LARK_CLI_GATE")
+	if gate == "" {
+		return runLarkCLIReadonly(ctx, args[1:], stdin, stdout, stderr)
+	}
+	base, err := url.Parse(gate)
 	if err != nil || base.Scheme != "http" || (base.Hostname() != "127.0.0.1" && base.Hostname() != "::1") || base.Port() == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
 		fmt.Fprintln(stderr, "lark-cli: The Persona wrapper needs an active Persona-managed session."+
 			" In a standalone script or unmanaged terminal, run the original lark-cli binary directly.")
@@ -64,7 +71,34 @@ func RunLarkCLI(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		fmt.Fprintln(stderr, "lark-cli: Persona did not approve this command.", reason)
 		return 1
 	}
-	cmd := exec.CommandContext(ctx, approval.Bin, append(approval.Prefix, args[1:]...)...)
+	return execLarkCLI(ctx, approval, args[1:], stdin, stdout, stderr)
+}
+
+func runLarkCLIReadonly(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	lang := i18n.From(ctx).Or(i18n.En)
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintln(stderr, "lark-cli: Could not read the current directory.")
+		return 1
+	}
+	input, _ := json.Marshal(nodeproto.CLIInvocation{Args: args, Cwd: cwd})
+	check, cancel := context.WithTimeout(ctx, HookTimeout)
+	defer cancel()
+	raw, err := DialAt(check, SocketPath(), Request{Kind: LarkCLIReadonlyKind, Input: input, Locale: string(lang)})
+	var approval nodeproto.CLIApproval
+	if err != nil || json.Unmarshal(raw, &approval) != nil || (approval.Allow && !filepath.IsAbs(approval.Bin)) {
+		fmt.Fprintln(stderr, "lark-cli:", i18n.T(lang, "node-larkgate.readonly_offline"))
+		return 1
+	}
+	if !approval.Allow {
+		fmt.Fprintln(stderr, "lark-cli:", approval.Reason, i18n.T(lang, "node-larkgate.readonly_hint"))
+		return 1
+	}
+	return execLarkCLI(ctx, approval, args, stdin, stdout, stderr)
+}
+
+func execLarkCLI(ctx context.Context, approval nodeproto.CLIApproval, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	cmd := exec.CommandContext(ctx, approval.Bin, append(approval.Prefix, args...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(approval.Bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if err := cmd.Run(); err != nil {

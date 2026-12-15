@@ -97,59 +97,8 @@ func parseLarkCLIArgs(args []string, risk larkRisk, remote, actual bool) (c lark
 	return parseLarkCLIArgsWithOpts(args, risk, larkDownloadOpts{remote: remote}, actual)
 }
 
-// splitLarkCLIArgs separates lark-cli argv into positional command words and the flag tokens with their values. It
-// follows Cobra/pflag's interspersed parsing (mirroring cobra's stripFlags): flags may occur between command words,
-// a bare flag without "=" consumes the next token unless it is a known boolean flag, and an unknown bare flag is
-// assumed to take a value exactly as Cobra does (Lookup fails -> NoOptDefVal empty). "--" ends flag parsing; the rest
-// are positionals Cobra hands to the resolved command, so command-word recovery stops there. leadingUnknown reports an
-// unrecognized flag encountered before the first command word, where the command identity itself cannot be trusted;
-// callers fail closed instead of classifying a possibly wrong route.
-func splitLarkCLIArgs(args []string) (words, flags []string, leadingUnknown bool) {
-	seenWord := false
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case a == "--":
-			// Everything after "--" is a positional argument to the resolved command, not a command word; keep it in
-			// flags so the dynamic-expansion scan still sees a "$" there.
-			flags = append(flags, args[i:]...)
-			return words, flags, leadingUnknown
-		case a == "-" || !strings.HasPrefix(a, "-"):
-			words = append(words, a)
-			seenWord = true
-		case strings.HasPrefix(a, "--"):
-			flags = append(flags, a)
-			key, _, inline := strings.Cut(a, "=")
-			if inline {
-				continue
-			}
-			if !larkCLIKnownBoolFlags[key] && !larkCLIKnownValueFlags[key] && !seenWord {
-				leadingUnknown = true
-			}
-			if larkCLIKnownBoolFlags[key] {
-				continue
-			}
-			if i+1 < len(args) { // a value flag consumes the next token even when it starts with "-"
-				i++
-				flags = append(flags, args[i])
-			}
-		default: // short flag(s)
-			flags = append(flags, a)
-			if strings.Contains(a, "=") || len(a) > 2 || larkCLIKnownBoolFlags[a] {
-				continue // attached value (-ofile), a boolean cluster (-vh), or a known boolean short flag
-			}
-			if !larkCLIKnownBoolFlags[a] && !larkCLIKnownValueFlags[a] && !seenWord {
-				leadingUnknown = true
-			}
-			// A bare two-character short flag (-o, -q, or an unknown -x) consumes the next word: Cobra does the
-			// same when the flag has no NoOptDefVal, and an unknown short flag cannot be proven boolean here.
-			if i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
-			}
-		}
-	}
-	return words, flags, leadingUnknown
+func splitLarkCLIArgs(args []string) ([]string, []string, bool) {
+	return larkgateport.SplitCLIArgs(args, larkCLIKnownBoolFlags, larkCLIKnownValueFlags)
 }
 
 func parseLarkCLIWithOpts(args []string, risk larkRisk, opts larkDownloadOpts) (c larkCall, deny string, ok bool) {

@@ -1,9 +1,13 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -46,6 +50,33 @@ func larkCLIOnlyCommand(cfg proto.AssistantLark, v larkVerdict, command string) 
 		}
 	}
 	return true
+}
+
+// handleLarkCLIReadonlyCheck has no session authority and never asks for approval.
+func (n *Node) handleLarkCLIReadonlyCheck(ctx context.Context, c net.Conn, req sockRequest) nodeproto.CLIApproval {
+	refuse := func(key string) nodeproto.CLIApproval {
+		return nodeproto.CLIApproval{Reason: i18n.T(i18n.Resolve(req.Locale).Or(i18n.Default), key)}
+	}
+	var in nodeproto.CLIInvocation
+	if req.Guest || n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) ||
+		len(req.Input) > 1<<20 || json.Unmarshal(req.Input, &in) != nil || !filepath.IsAbs(in.Cwd) {
+		return refuse("node-larkgate.runtime_denied")
+	}
+	cfg := n.assistantLark(ctx)
+	if n.assistantLarkInvalid() || cfg.CLI == nil {
+		return refuse("node-larkgate.readonly_unavailable")
+	}
+	bin := n.larkCLIBin(cfg.CLI)
+	if _, err := exec.LookPath(bin); !filepath.IsAbs(bin) || err != nil {
+		return refuse("node-larkgate.readonly_unavailable")
+	}
+	if reason := proveLarkCLIReadOnlyArgs(in.Args, gatewayRequest{config: cfg, risk: n.larkCLIRisk(cfg)}, true); reason != "" {
+		return refuse(reason)
+	}
+	if ctx.Err() != nil {
+		return refuse("node-larkgate.readonly_unavailable")
+	}
+	return nodeproto.CLIApproval{Allow: true, Bin: bin, Prefix: larkCLIProfile(cfg.CLI)}
 }
 
 // serveLarkCLIApproval uses the lease's session and latched space/remote context.
