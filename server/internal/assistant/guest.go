@@ -143,7 +143,7 @@ func (s *Service) guestSetGroup(ctx context.Context, machine, id, group string, 
 }
 
 // guestSetLarkxDM registers a private-DM visitor before the node discovers its tools (reply + granted reads).
-func (s *Service) guestSetLarkxDM(ctx context.Context, machine, id, key string, tools []string) error {
+func guestSetLarkxDM(s *Service, ctx context.Context, machine, id, key string, tools []string) error {
 	if len(tools) == 0 {
 		tools = []string{larkxdm.ReplyTool}
 	}
@@ -468,7 +468,7 @@ func (s *Service) handoffOf(ctx context.Context, machine, session string) (strin
 }
 
 // larkxDMGuestOf returns the visitor key for this session.
-func (s *Service) larkxDMGuestOf(ctx context.Context, machine, session string) (string, bool, error) {
+func larkxDMGuestOf(s *Service, ctx context.Context, machine, session string) (string, bool, error) {
 	if session == "" {
 		return "", false, nil
 	}
@@ -485,24 +485,24 @@ func (s *Service) larkxDMGuestOf(ctx context.Context, machine, session string) (
 	return g.LarkxDM, true, nil
 }
 
-func (s *Service) larkxComponent() *larkxdm.Service {
+func larkxComponent(s *Service) *larkxdm.Service {
 	s.guests.dm.Bind(larkxDMHost{s: s})
 	return &s.guests.dm
 }
 
-// StartLarkxDMGuest accepts one manager-admitted private-DM request.
-func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error {
-	return s.larkxComponent().Start(ctx, turn)
+// startLarkxDMGuest accepts one manager-admitted private-DM request.
+func startLarkxDMGuest(s *Service, ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error {
+	return larkxComponent(s).Start(ctx, turn)
 }
 
-// LarkxDMReplyCall dispatches the guest's reply/workspace tool after the root resolved its session key.
-func (s *Service) LarkxDMReplyCall(ctx context.Context, key, session, name string, args json.RawMessage) proto.ToolResult {
-	return s.larkxComponent().ReplyCall(ctx, key, session, name, args)
+// larkxDMReplyCall dispatches the guest's reply/workspace tool after the root resolved its session key.
+func larkxDMReplyCall(s *Service, ctx context.Context, key, session, name string, args json.RawMessage) proto.ToolResult {
+	return larkxComponent(s).ReplyCall(ctx, key, session, name, args)
 }
 
-// LarkxDMDecisionDecided delivers or drops an approved draft.
-func (s *Service) LarkxDMDecisionDecided(ctx context.Context, ref, option string) {
-	s.larkxComponent().DecisionDecided(ctx, ref, option)
+// larkxDMDecisionDecided delivers or drops an approved draft.
+func larkxDMDecisionDecided(s *Service, ctx context.Context, ref, option string) {
+	larkxComponent(s).DecisionDecided(ctx, ref, option)
 }
 
 // groupGuestOf is the chat and thread machine's conversation session answers; false when it is none; an error when
@@ -545,26 +545,44 @@ func (h larkxDMHost) AppCall(ctx context.Context, app, method string, p, out any
 
 func (h larkxDMHost) MemoryContents(ctx context.Context, names []string) (map[string]string, error) {
 	var res struct {
-		Files []larkxdm.MemoryFile `json:"files"`
+		Files []struct {
+			Name    string `json:"name"`
+			Content string `json:"content"`
+		} `json:"files"`
 	}
 	if err := h.s.memory(ctx, map[string]any{"op": "list", "names": names}, &res); err != nil {
 		return nil, err
 	}
-	return larkxdm.MemoryContents(res.Files), nil
+	out := make(map[string]string, len(res.Files))
+	for _, f := range res.Files {
+		out[f.Name] = f.Content
+	}
+	return out, nil
 }
-func (h larkxDMHost) StartGuest(ctx context.Context, m, id, key, prompt string) error {
-	return h.startDMGuest(ctx, m, id, key, prompt, []string{larkxdm.ReplyTool}, "")
-}
-func (h larkxDMHost) StartResearchGuest(ctx context.Context, m, id, key, prompt string, tools []string, purpose string) error {
-	return h.startDMGuest(ctx, m, id, key, prompt, tools, purpose)
-}
-
-func (h larkxDMHost) startDMGuest(ctx context.Context, m, id, key, prompt string, tools []string, purpose string) error {
+func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string) error {
 	s := h.s
-	if err := s.guestSetLarkxDM(ctx, m, id, key, tools); err != nil {
+	if err := guestSetLarkxDM(s, ctx, machine, id, key, []string{larkxdm.ReplyTool}); err != nil {
 		return err
 	}
-	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: m, GuestTools: tools, GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Purpose: purpose})
+	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: []string{larkxdm.ReplyTool},
+		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx"})
+	if err != nil {
+		_ = s.guestDrop(context.WithoutCancel(ctx), id)
+		return err
+	}
+	if sess.SessionID != id {
+		return errors.New("guest session id changed")
+	}
+	return nil
+}
+
+func (h larkxDMHost) StartResearchGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string) error {
+	s := h.s
+	if err := guestSetLarkxDM(s, ctx, machine, id, key, tools); err != nil {
+		return err
+	}
+	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: tools,
+		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Purpose: purpose})
 	if err != nil {
 		_ = s.guestDrop(context.WithoutCancel(ctx), id)
 		return err
@@ -613,7 +631,10 @@ func (h larkxDMHost) WithdrawDecision(ctx context.Context, id string) error {
 }
 
 func (h larkxDMHost) ReviewModel(ctx context.Context, system, question, answer string) (string, string, error) {
-	var out larkxdm.ModelReview
+	var out struct {
+		Action string `json:"action"`
+		Reason string `json:"reason"`
+	}
 	user, _ := json.Marshal(map[string]string{"question": question, "answer": answer})
 	if err := h.s.models().PurposeModel("inbox.triage").JSONMaxNoThinking(ctx, system, string(user), 300, &out); err != nil {
 		return "", "", err

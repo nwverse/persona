@@ -1,38 +1,8 @@
 package larkxdm
 
 import (
-	"encoding/json"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
-
-// MemoryFile is one selected owner memory file returned by the root memory tool.
-type MemoryFile struct {
-	Name    string `json:"name"`
-	Content string `json:"content"`
-}
-
-// MemoryContents maps the memory tool's file list to name->content.
-func MemoryContents(files []MemoryFile) map[string]string {
-	out := make(map[string]string, len(files))
-	for _, f := range files {
-		out[f.Name] = f.Content
-	}
-	return out
-}
-
-// ModelReview is the hub model's review verdict payload.
-type ModelReview struct {
-	Action string `json:"action"`
-	Reason string `json:"reason"`
-}
-
-// ParseModelReview decodes the hub model's review verdict.
-func ParseModelReview(raw string) reviewDecision {
-	var out ModelReview
-	_ = json.Unmarshal([]byte(raw), &out)
-	return reviewDecision{Action: out.Action, Reason: out.Reason}
-}
 
 // SessionMatches reports whether a guest session belongs to the same DM key,
 // allowing either the pre-adoption placeholder id or the runtime session id.
