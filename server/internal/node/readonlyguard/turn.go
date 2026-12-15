@@ -19,12 +19,15 @@ func RefusalKey(tool string, verdict readonlycmd.Verdict, input json.RawMessage)
 	if tool == "Bash" {
 		name := verdict.Subject
 		if name == "Bash" {
+			name = ""
 			var line string
 			if raw, ok := shellread.InputCommand(input, false); ok && json.Unmarshal(raw, &line) == nil {
 				name = shellread.SingleCommandName(line)
 			}
 		}
-		key.command = sha256.Sum256([]byte(name))
+		if name != "" {
+			key.command = sha256.Sum256([]byte(name))
+		}
 	}
 	return key
 }
@@ -42,7 +45,7 @@ func (t *Turn) Refuse(agent, use string, key DenialKey) (stop, alert bool) {
 		return stopped, false
 	}
 	prior, seen := t.workers[agent]
-	stop = seen && prior == key
+	stop = seen && prior == key && (key.tool != "Bash" || key.command != [32]byte{})
 	if t.workers == nil {
 		t.workers = make(map[string]DenialKey)
 	}

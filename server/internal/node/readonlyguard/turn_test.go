@@ -46,3 +46,24 @@ func TestReadonlyTurnRefusals(t *testing.T) {
 	turn = Turn{}
 	check("child", "6", first, false, false)
 }
+
+func TestReadonlyTurnDoesNotStopForUnattributedCommands(t *testing.T) {
+	cwd := t.TempDir()
+	var turn Turn
+	for i, tc := range []struct{ id, command string }{
+		{"first", "git status > fixture && git --version"},
+		{"second", "rg --version && find . > fixture"},
+	} {
+		raw, err := json.Marshal(map[string]string{"command": tc.command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		verdict := Evaluate("Bash", raw, cwd, nil)
+		if verdict.Allowed || verdict.Code != "deny_shell_syntax" || verdict.Subject != "Bash" {
+			t.Fatalf("fixture %d: want an unattributed shell refusal, got %+v", i, verdict)
+		}
+		if stop, alert := turn.Refuse("child", tc.id, RefusalKey("Bash", verdict, raw)); stop || alert {
+			t.Fatalf("fixture %d: stop=%v alert=%v", i, stop, alert)
+		}
+	}
+}

@@ -16,12 +16,12 @@ import (
 const ReadonlyStopKey = "readonly-stop:"
 
 func ReadonlyStopText(lang i18n.Lang, input assistantwire.ReadonlyStopDetails) string {
-	details := assistantwire.NewReadonlyStopDetails(input.Tool, input.Reason)
-	tool := details.Tool
-	if tool == "" {
+	details := assistantwire.NewReadonlyStopDetails(string(input.Tool), string(input.Reason))
+	tool := string(details.Tool)
+	if details.Tool == assistantwire.ReadonlyStopToolUnknown {
 		tool = i18n.T(lang, "node-dispatch-readonly.unknown_tool")
 	}
-	reason := i18n.T(lang, "node-dispatch-readonly.category_"+details.Reason)
+	reason := i18n.T(lang, "node-dispatch-readonly.category_"+string(details.Reason))
 	return i18n.T(lang, "node-dispatch-readonly.supervisor_alert", i18n.Args{"tool": tool, "reason": reason})
 }
 

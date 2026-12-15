@@ -6,29 +6,6 @@ import "github.com/nwverse/persona/server/internal/wireids"
 // NodeGoalSync after a task's wait state changes; the query stays for rolling-upgrade nodes.
 const NodeGoalWait = "agent.goal_wait"
 
-// NodeReadonlyStop carries a node-generated read-only stop through the worker report outbox.
-const NodeReadonlyStop = "agent.readonly_stop"
-
-// ReadonlyStopDetails carries only controlled tool and reason codes.
-type ReadonlyStopDetails struct {
-	Tool   string `json:"readonly_tool,omitempty"`
-	Reason string `json:"readonly_reason,omitempty"`
-}
-
-func NewReadonlyStopDetails(tool, reason string) ReadonlyStopDetails {
-	switch tool {
-	case "Bash", "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit", "ExitPlanMode":
-	default:
-		tool = ""
-	}
-	switch reason {
-	case "write_denied", "deny_shell_syntax", "deny_command_unproven", "deny_protected_path", "deny_gate_not_readonly":
-	default:
-		reason = "unknown"
-	}
-	return ReadonlyStopDetails{Tool: tool, Reason: reason}
-}
-
 // NodeGoalSync is the manager-to-node reconciliation of one Agent's task wait. The node makes at most
 // one transition for a new generation and does not retry a failed generation on repeated syncs.
 const NodeGoalSync = "agent.goal_sync"
