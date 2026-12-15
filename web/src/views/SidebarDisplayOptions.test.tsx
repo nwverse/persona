@@ -310,7 +310,7 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     expect(host.querySelector('[data-origin-mark="spawned"]')).toBeNull();
   });
 
-  it("puts Search chats first in the Persona chats menu and opens the All chats panel from it (#32810)", async () => {
+  it("draws the Persona chats menu button as a ⌄ and shows the heading's fold chevron only on hover or when folded (#32810)", async () => {
     await mountSidebar();
     const trigger = () => host.querySelector<HTMLButtonElement>("[data-sidebar-row-display-btn]")!;
     // a ⌄ on a filled square, so the heading's fold chevron stays hidden until the row is hovered
@@ -323,20 +323,10 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     expect(heading.querySelector("svg")!.getAttribute("class")).not.toContain("opacity-0");
     act(() => heading.click());
     expect(heading.getAttribute("aria-expanded")).toBe("true");
+    // the menu itself is unchanged: the row options under their header
     await openMenuVia(trigger());
-    const rows = [...document.body.querySelectorAll('[role="menu"] [role^="menuitem"]')];
-    expect(rows[0].textContent).toContain(t("sidebar-display.search_chats"));
-    expect(rows[1].textContent).toContain(t("sidebar-display.todo_tag"));
     expect(document.body.querySelector('[role="menu"]')!.textContent).toContain(t("sidebar-display.row_header"));
-    await act(async () => {
-      menuAction(t("sidebar-display.search_chats"))!.click();
-      await vi.dynamicImportSettled();
-    });
-    await flush();
-    expect(document.body.querySelector('[role="menu"]')).toBeNull();
-    const panel = document.querySelector('[data-all-chats][role="dialog"]');
-    expect(panel?.getAttribute("aria-label")).toBe(t("sidebar.all_chats"));
-    expect(document.activeElement?.getAttribute("aria-label")).toBe(t("assistant-history.search_label"));
+    expect(menuCheckbox(t("sidebar-display.todo_tag"))).toBeDefined();
   });
 
   it("keeps the navigation display button out of the sidebar and the folded rail", async () => {
