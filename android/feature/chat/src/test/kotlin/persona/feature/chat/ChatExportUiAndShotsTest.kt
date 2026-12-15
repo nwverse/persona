@@ -60,6 +60,8 @@ import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.api.SessionsRepository
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
+import persona.core.moduleapi.LocalUIPlacementState
+import persona.core.moduleapi.SecondaryAction
 import java.io.File
 import java.time.Instant
 
@@ -174,6 +176,7 @@ class ChatExportUiAndShotsTest {
 
     private fun runSelectAndCopyFlow(style: AppStyle, dark: Boolean) {
         val label = "${style.name.lowercase()}-${if (dark) "dark" else "light"}"
+        val placements = MutableStateFlow(selectionLayout())
         rule.setContent {
             val cfg = Configuration(LocalConfiguration.current).apply {
                 uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
@@ -183,6 +186,7 @@ class ChatExportUiAndShotsTest {
                 LocalConfiguration provides cfg,
                 LocalRippleConfiguration provides null,
                 LocalChatForwarding provides forwarding,
+                LocalUIPlacementState provides placements,
             ) {
                 PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
                     Box(Modifier.testTag("export-host").fillMaxSize().background(PersonaTheme.palette.background)) {
@@ -200,9 +204,14 @@ class ChatExportUiAndShotsTest {
         // 1. Long-press the latest reply and verify "多选" sits at the bottom of the menu.
         rule.onNodeWithText("检查清单", substring = true, useUnmergedTree = true).performTouchInput { longClick() }
         rule.waitForIdle()
+        val selectLabel = context.getString(R.string.chat_export_select_messages)
+        rule.onNodeWithText(selectLabel).assertDoesNotExist()
+        rule.onNodeWithText(context.getString(R.string.chat_menu_forward)).assertExists()
+        rule.onNodeWithText(context.getString(R.string.chat_menu_copy)).assertExists()
+        captureWindow("default-menu-$label")
+        rule.runOnIdle { placements.value = selectionLayout(SecondaryAction.SelectMessages) }
         val menuTexts = rule.onAllNodes(hasAnyAncestor(isDialog()), useUnmergedTree = true).fetchSemanticsNodes()
             .flatMap { node -> node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } }
-        val selectLabel = context.getString(R.string.chat_export_select_messages)
         assertTrue("Expected $selectLabel in $menuTexts", selectLabel in menuTexts)
         assertEquals("Select messages must be the last item in the long-press menu", selectLabel, menuTexts.last())
         captureWindow("menu-$label")
@@ -214,13 +223,19 @@ class ChatExportUiAndShotsTest {
         rule.onNodeWithTag("pick-include-questions", useUnmergedTree = true).assertExists()
         rule.onNodeWithTag("forward-picked", useUnmergedTree = true).assertIsEnabled()
         rule.onNodeWithTag("pick-copy", useUnmergedTree = true).assertIsEnabled()
-        rule.onNodeWithTag("pick-export-image", useUnmergedTree = true).assertIsEnabled()
+        val export = rule.onNodeWithTag("pick-export-image", useUnmergedTree = true)
+        export.assertDoesNotExist()
+        captureTag("export-host", "copy-only-$label")
+        rule.runOnIdle { placements.value = selectionLayout(SecondaryAction.SelectMessages, SecondaryAction.ExportImage) }
+        export.assertIsEnabled()
 
         // Verify TalkBack stateDescription on the brought question m3.
         val m3State = rule.onNodeWithTag("forward-pick-m3", useUnmergedTree = true)
             .fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription)
         assertEquals(context.getString(R.string.chat_export_goes_with_answer), m3State)
         captureTag("export-host", "pick-$label")
+        rule.runOnIdle { placements.value = selectionLayout(SecondaryAction.SelectMessages) }
+        export.assertDoesNotExist()
 
         // 3. Tapping Copy copies both the brought question (m3) and picked reply (m4) in chat order!
         rule.onNodeWithTag("pick-copy", useUnmergedTree = true).performClick()

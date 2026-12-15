@@ -229,6 +229,8 @@ class ConversationPlacementSettingsTest {
         rule.onNodeWithText("Attach from this device").assertDoesNotExist()
         open("Message actions")
         row("Copy", "Show in toolbar").assertIsEnabled()
+        row("Select messages", "Hide").assertIsEnabled()
+        row("Export selected messages as images", "Hide").assertIsEnabled()
         open("Message actions")
         open("Composer tools")
         select("Attach from this device", "Show in toolbar")
@@ -461,7 +463,7 @@ class ConversationPlacementSettingsTest {
     ): UIPlacementSnapshot {
         val host = UIPlacementBinding(hosts = listOf("android"))
         val catalog = baseline + listOf(
-            UIPlacementBucket(UIPlacementScope("global"), MessageFooterAction.region.id, entries = MessageFooterAction.entries.map {
+            UIPlacementBucket(UIPlacementScope("global"), MessageFooterAction.region.id, entries = MessageFooterAction.actions.map {
                 UIPlacementEntry(it.id, host, it.defaultVisibility)
             }),
             UIPlacementBucket(UIPlacementScope("global"), ComposerTool.region.id, entries = ComposerTool.entries.map {

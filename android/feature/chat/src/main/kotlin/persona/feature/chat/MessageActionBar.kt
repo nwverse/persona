@@ -60,6 +60,8 @@ import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.rememberCopy
 import persona.core.designsystem.stableAlpha
 import persona.core.domain.rewind.Rewind
+import persona.core.moduleapi.PlacementAction
+import persona.core.moduleapi.SecondaryAction
 
 /** How long the Copy button holds its checkmark before returning to the copy glyph (#5411). */
 internal const val COPY_FEEDBACK_MILLIS = 1_500L
@@ -77,7 +79,7 @@ internal enum class QuickAction(val placement: MessageFooterAction?) {
 }
 
 private data class FooterButton(
-    val placement: MessageFooterAction?, val quick: QuickAction? = null,
+    val placement: PlacementAction?, val quick: QuickAction? = null,
     val promoted: JAction? = null, val usage: ReplyUsageView? = null,
 )
 
@@ -93,12 +95,13 @@ private fun ChatActionPlacement.footerButtons(
                 (action == QuickAction.Translate && choice(it) == UIPlacementVisibility.More)
         }?.let { FooterButton(it, quick = action) }
     }
-    val hasPromotions = MessageFooterAction.entries.any {
-        it.defaultVisibility == UIPlacementVisibility.More && choice(it) == UIPlacementVisibility.Pinned
-    }
+    fun isPromoted(slot: PlacementAction) =
+        (slot.defaultVisibility == UIPlacementVisibility.More || slot == SecondaryAction.SelectMessages) &&
+            choice(slot) == UIPlacementVisibility.Pinned
+    val hasPromotions = MessageFooterAction.actions.any(::isPromoted)
     val promoted = if (hasPromotions) menu.actionRows?.invoke(target).orEmpty().mapNotNull { (action, row) ->
         val slot = action.placement
-        if (slot.defaultVisibility == UIPlacementVisibility.More && choice(slot) == UIPlacementVisibility.Pinned) {
+        if (isPromoted(slot)) {
             FooterButton(slot, promoted = row)
         } else null
     } else emptyList()
