@@ -97,7 +97,8 @@ func TestDocumentCommentOwnerMentionRepliesInPlace(t *testing.T) {
 	if err := json.Unmarshal(w.a.got(assistantwire.MethodFeishuGuest)[0], &turn); err != nil {
 		t.Fatal(err)
 	}
-	if len(turn.Tools) != 0 || !strings.Contains(turn.Question, "Summarize these results.") ||
+	if len(turn.Tools) != 0 || strings.Contains(string(turn.ChatID), "doc_example") ||
+		!strings.Contains(turn.Question, "Summarize these results.") ||
 		!strings.Contains(turn.Question, "Early results") || !strings.Contains(turn.Question, "One out of two attempts succeeded.") ||
 		strings.Contains(turn.Question, "An older comment") {
 		t.Fatalf("wrong isolated turn: %+v", turn)

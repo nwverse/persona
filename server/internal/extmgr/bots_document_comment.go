@@ -2,6 +2,8 @@ package extmgr
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"time"
 
@@ -98,7 +100,8 @@ func (h *Manager) reserveDocumentComment(api botport.Client, appID string, targe
 		return botGuestSource{}, false
 	}
 	now := b.clock().UTC()
-	chat := "doc-comment:" + target.FileToken
+	fingerprint := sha256.Sum256([]byte(target.FileToken))
+	chat := "doc-comment:" + hex.EncodeToString(fingerprint[:16])
 	if replyID == "" {
 		replyID = target.CommentID
 	}
