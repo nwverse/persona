@@ -8,14 +8,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/larkcommentwire"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 )
 
 const documentCommentMaxAge = 10 * time.Minute
 
-func (h *Manager) queueDocumentComment(api botport.Client, appID, eventID string, at time.Time, ev botcard.DocumentCommentEvent) {
+func (h *Manager) queueDocumentComment(api botport.Client, appID, eventID string, at time.Time, ev larkcommentwire.Event) {
 	meta := ev.NoticeMeta
 	if appID == "" || eventID == "" || at.IsZero() || !ev.IsMentioned || meta.FileType != "docx" ||
 		!documentCommentID(meta.FileToken) || !documentCommentID(ev.CommentID) ||
@@ -31,7 +31,7 @@ func (h *Manager) queueDocumentComment(api botport.Client, appID, eventID string
 		meta.ToUserID.OpenID != "" && meta.ToUserID.OpenID != meta.FromUserID.OpenID &&
 		(b.info.OpenID == "" || b.info.OpenID == meta.ToUserID.OpenID) &&
 		now.Sub(at) <= documentCommentMaxAge && at.Sub(now) <= time.Minute &&
-		b.claimBotEventLocked(botcard.EventDocumentComment+":"+eventID)
+		b.claimBotEventLocked(larkcommentwire.EventType+":"+eventID)
 	b.mu.Unlock()
 	if allowed {
 		go h.handleDocumentComment(api, appID, ev)
@@ -45,13 +45,13 @@ func documentCommentID(id string) bool {
 	}) == -1
 }
 
-func (h *Manager) handleDocumentComment(api botport.Client, appID string, ev botcard.DocumentCommentEvent) {
+func (h *Manager) handleDocumentComment(api botport.Client, appID string, ev larkcommentwire.Event) {
 	meta := ev.NoticeMeta
 	sender, recipient := meta.FromUserID.OpenID, meta.ToUserID.OpenID
 	if botID := h.botOpenID(api); botID == "" || botID != recipient {
 		return
 	}
-	target := botcard.DocumentCommentTarget{FileToken: meta.FileToken, CommentID: ev.CommentID}
+	target := larkcommentwire.Target{FileToken: meta.FileToken, CommentID: ev.CommentID}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	comment, err := api.ReadDocumentComment(ctx, target, ev.ReplyID)
@@ -92,7 +92,7 @@ func (h *Manager) handleDocumentComment(api botport.Client, appID string, ev bot
 
 // reserveDocumentComment binds delivery to one thread and persists the claim before starting the
 // isolated turn. Replayed notifications for the same reply cannot start another turn after restart.
-func (h *Manager) reserveDocumentComment(api botport.Client, appID string, target botcard.DocumentCommentTarget, replyID, sender string) (botGuestSource, bool) {
+func (h *Manager) reserveDocumentComment(api botport.Client, appID string, target larkcommentwire.Target, replyID, sender string) (botGuestSource, bool) {
 	b := &h.bots
 	b.mu.Lock()
 	defer b.mu.Unlock()

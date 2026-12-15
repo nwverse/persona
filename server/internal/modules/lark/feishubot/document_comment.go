@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/larkcommentwire"
 )
 
 type documentCommentElement struct {
@@ -26,7 +26,7 @@ type documentCommentReply struct {
 	} `json:"content"`
 }
 
-func documentCommentPath(target botcard.DocumentCommentTarget) string {
+func documentCommentPath(target larkcommentwire.Target) string {
 	return "/open-apis/drive/v1/files/" + url.PathEscape(target.FileToken) + "/comments"
 }
 
@@ -42,7 +42,7 @@ func commentReplyText(reply documentCommentReply) string {
 
 // ReadDocumentComment reads only the triggering comment, then pages replies when the notification
 // points past the batch response's embedded replies. The event provides identity, not comment text.
-func (c *Client) ReadDocumentComment(ctx context.Context, target botcard.DocumentCommentTarget, replyID string) (botcard.DocumentComment, error) {
+func (c *Client) ReadDocumentComment(ctx context.Context, target larkcommentwire.Target, replyID string) (larkcommentwire.Comment, error) {
 	const query = "?file_type=docx&user_id_type=open_id"
 	base := documentCommentPath(target)
 	var batch struct {
@@ -56,7 +56,7 @@ func (c *Client) ReadDocumentComment(ctx context.Context, target botcard.Documen
 	}
 	body := map[string][]string{"comment_ids": {target.CommentID}}
 	if err := c.callRetry(ctx, "read document comment", http.MethodPost, base+"/batch_query"+query, body, &batch, true); err != nil {
-		return botcard.DocumentComment{}, err
+		return larkcommentwire.Comment{}, err
 	}
 	for _, item := range batch.Items {
 		if item.ID != target.CommentID {
@@ -64,7 +64,7 @@ func (c *Client) ReadDocumentComment(ctx context.Context, target botcard.Documen
 		}
 		for i, reply := range item.ReplyList.Replies {
 			if reply.ID == replyID || replyID == "" && i == 0 {
-				return botcard.DocumentComment{Author: reply.UserID, Text: commentReplyText(reply), Quote: item.Quote}, nil
+				return larkcommentwire.Comment{Author: reply.UserID, Text: commentReplyText(reply), Quote: item.Quote}, nil
 			}
 		}
 		path := base + "/" + url.PathEscape(target.CommentID) + "/replies" + query + "&page_size=50"
@@ -80,11 +80,11 @@ func (c *Client) ReadDocumentComment(ctx context.Context, target botcard.Documen
 				pagePath += "&page_token=" + url.QueryEscape(pageToken)
 			}
 			if err := c.call(ctx, "read document comment replies", http.MethodGet, pagePath, nil, &page); err != nil {
-				return botcard.DocumentComment{}, err
+				return larkcommentwire.Comment{}, err
 			}
 			for i, reply := range page.Items {
 				if reply.ID == replyID || replyID == "" && pageToken == "" && i == 0 {
-					return botcard.DocumentComment{Author: reply.UserID, Text: commentReplyText(reply), Quote: item.Quote}, nil
+					return larkcommentwire.Comment{Author: reply.UserID, Text: commentReplyText(reply), Quote: item.Quote}, nil
 				}
 			}
 			if !page.HasMore || page.PageToken == "" || page.PageToken == pageToken {
@@ -94,12 +94,12 @@ func (c *Client) ReadDocumentComment(ctx context.Context, target botcard.Documen
 		}
 		break
 	}
-	return botcard.DocumentComment{}, errors.New("feishu: the triggering document comment is unavailable")
+	return larkcommentwire.Comment{}, errors.New("feishu: the triggering document comment is unavailable")
 }
 
 // ReplyDocumentComment writes a plain-text reply to the original thread. Drive does not supply
 // a write idempotency key, so an ambiguous transport failure is never retried as another post.
-func (c *Client) ReplyDocumentComment(ctx context.Context, target botcard.DocumentCommentTarget, text string) (string, error) {
+func (c *Client) ReplyDocumentComment(ctx context.Context, target larkcommentwire.Target, text string) (string, error) {
 	var body documentCommentReply
 	element := documentCommentElement{Type: "text_run"}
 	element.TextRun.Text = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(text)

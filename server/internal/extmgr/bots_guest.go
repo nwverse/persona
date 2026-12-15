@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkcommentwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -20,17 +21,17 @@ import (
 // would evict them. Each source may get one reply, under its own message.
 
 type botGuestSource struct {
-	ID        string                         `json:"id"` // "bg_" + 16 hex (handoffHex(8))
-	ChatID    string                         `json:"chat_id"`
-	MessageID string                         `json:"message_id"` // the trigger: the reply's only parent
-	Conv      string                         `json:"conv"`       // thread_id, else root_id, else message_id
-	Document  *botcard.DocumentCommentTarget `json:"document,omitempty"`
-	InThread  bool                           `json:"in_thread,omitempty"`
-	Sender    string                         `json:"sender"` // open id; never a name, never the words
-	At        time.Time                      `json:"at"`
-	Replies   int                            `json:"replies,omitempty"`
-	Cot       bool                           `json:"cot,omitempty"`   // its one agent message was created
-	Ended     string                         `json:"ended,omitempty"` // posted | failed | no_reply | expired
+	ID        string                  `json:"id"` // "bg_" + 16 hex (handoffHex(8))
+	ChatID    string                  `json:"chat_id"`
+	MessageID string                  `json:"message_id"` // the trigger: the reply's only parent
+	Conv      string                  `json:"conv"`       // thread_id, else root_id, else message_id
+	Document  *larkcommentwire.Target `json:"document,omitempty"`
+	InThread  bool                    `json:"in_thread,omitempty"`
+	Sender    string                  `json:"sender"` // open id; never a name, never the words
+	At        time.Time               `json:"at"`
+	Replies   int                     `json:"replies,omitempty"`
+	Cot       bool                    `json:"cot,omitempty"`   // its one agent message was created
+	Ended     string                  `json:"ended,omitempty"` // posted | failed | no_reply | expired
 }
 
 const (

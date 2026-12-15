@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/larkcommentwire"
 )
 
 func TestDocumentCommentOwnerMentionRepliesInPlace(t *testing.T) {
@@ -71,7 +72,7 @@ func TestDocumentCommentOwnerMentionRepliesInPlace(t *testing.T) {
 		}
 		payload, err := json.Marshal(map[string]any{
 			"schema": "2.0", "header": map[string]string{
-				"app_id": "cli_test", "event_id": id, "event_type": botcard.EventDocumentComment,
+				"app_id": "cli_test", "event_id": id, "event_type": larkcommentwire.EventType,
 				"create_time": strconv.FormatInt(at.UnixMilli(), 10),
 			}, "event": event,
 		})
@@ -110,7 +111,7 @@ func TestDocumentCommentOwnerMentionRepliesInPlace(t *testing.T) {
 		t.Fatal("posted the same document reply twice")
 	}
 	api, _ := w.h.botAPI()
-	target := botcard.DocumentCommentTarget{FileToken: "doc_example", CommentID: "comment_example"}
+	target := larkcommentwire.Target{FileToken: "doc_example", CommentID: "comment_example"}
 	if _, ok := w.h.reserveDocumentComment(api, "cli_test", target, "reply_example", "ou_me"); ok {
 		t.Fatal("a duplicate reply with a different event ID could reserve a new turn")
 	}
