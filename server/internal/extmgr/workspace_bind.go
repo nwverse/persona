@@ -8,7 +8,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
-	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/guestworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,8 +18,8 @@ import (
 // counts legacy lark* root files, and the guest logic itself lives in extmgr/larkxdm.
 
 const (
-	workspaceProviderID   = larkxdm.WorkspaceProviderID
-	workspaceProviderTool = larkxdm.WorkspaceProviderTool
+	workspaceProviderID   = guestdm.WorkspaceProviderID
+	workspaceProviderTool = guestdm.WorkspaceProviderTool
 )
 
 // WorkspaceConfigRaw returns the private read-only adapter's saved config (holds the grants).
@@ -56,7 +56,7 @@ func (h larkxDMManagerHost) WorkspaceRevision(ctx context.Context) (string, bool
 	}
 	channelRevision := ""
 	if m.extensions != nil && m.extensions.reg != nil {
-		if p := m.extensions.reg.Get(larkxdm.Channel); p != nil {
+		if p := m.extensions.reg.Get(guestdm.Channel); p != nil {
 			if _, rev := m.extensions.reg.ConfigSnapshot(p); rev != "" {
 				channelRevision = rev
 			}
@@ -70,7 +70,7 @@ func (h larkxDMManagerHost) WorkspaceRevision(ctx context.Context) (string, bool
 func (h larkxDMManagerHost) InvokeWorkspaceRead(ctx context.Context, profile, tool string, q assistantwire.LarkxWorkspaceQuery) (string, error) {
 	provider, ok := h.h.workspaceProvider(ctx)
 	if !ok {
-		return "", larkxdm.ErrWorkspaceUnavailable
+		return "", guestdm.ErrWorkspaceUnavailable
 	}
 	args, err := json.Marshal(struct {
 		Profile string                            `json:"profile"`
@@ -90,7 +90,7 @@ func (h larkxDMManagerHost) InvokeWorkspaceRead(ctx context.Context, profile, to
 
 // SendWorkspaceAnswer delivers a reviewed draft through the larkx channel.
 func (h larkxDMManagerHost) SendWorkspaceAnswer(ctx context.Context, chatID, requestID, text string) error {
-	_, err := h.h.channelSendPiece(ctx, larkxdm.Channel, channel.SendParams{
+	_, err := h.h.channelSendPiece(ctx, guestdm.Channel, channel.SendParams{
 		Ref: "larkxdm:" + requestID, ReplyTo: requestID, Kind: "answer", Text: text,
 	}, proto.ToneCardRef{})
 	return err
@@ -103,7 +103,7 @@ func (h larkxDMManagerHost) NotifyWorkspaceRevoked(ctx context.Context) {
 	_ = h.h.callAssistant(cctx, assistantwire.MethodLarkxWorkspaceRevoked, assistantwire.LarkxWorkspaceRevoke{}, nil)
 }
 
-var _ larkxdm.WorkspaceHost = larkxDMManagerHost{}
+var _ guestdm.WorkspaceHost = larkxDMManagerHost{}
 
 // notifyLarkxWorkspaceRevoked is the fire-and-forget registry-change hook kept for extensions.go.
 func (h *Manager) notifyLarkxWorkspaceRevoked() {

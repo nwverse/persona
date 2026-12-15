@@ -35,7 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -101,7 +101,10 @@ type Options struct {
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
 	WorkspaceTurns func() WorkspaceTurns
-	ScopedReview   scopedReviewer
+	// GuestDM is the neutral one-to-one visitor-DM service. The composition root
+	// injects the concrete extmgr/larkxdm service; nil uses a fail-closed nop.
+	GuestDM      guestdm.Service
+	ScopedReview scopedReviewer
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
 	// which the hub relays here over a relay stream like the extensions' routes; nil: they are 404 (tests).
 	AssistantSocket http.HandlerFunc
@@ -271,10 +274,13 @@ type Manager struct {
 	// collab is multi-agent group collaboration, the Messages tab's "collab" source (collab_host.go).
 	collab collabHost
 	// collabLark is the Feishu liaison of group collaboration (collab_lark.go).
-	collabLark    collabLark
-	channels      channelsHub
-	chans         struct{ in inbound }
-	larkxDMLimits larkxdm.Service
+	collabLark collabLark
+	channels   channelsHub
+	chans      struct{ in inbound }
+	// guestDM is the domain-neutral visitor-DM port. The composition root
+	// injects the concrete extmgr/larkxdm service; the fail-closed nop keeps
+	// managers assembled without that component (tests, relayed managers) safe.
+	guestDM guestdm.Service
 	// clarificationProofs are one-time owner-question attestations issued after
 	// a fresh channel action, never reusable approval capabilities.
 	clarificationProofs clarificationProofBook
@@ -359,8 +365,12 @@ func New(opts Options) *Manager {
 	}
 	modules := opts.Modules
 	opts.Modules = moduleswitch.Set{}
+	guestDM := opts.GuestDM
+	if guestDM == nil {
+		guestDM = guestdm.NopService{}
+	}
 	h := &Manager{opts: opts, cfg: cfg, version: opts.Build.Version, build: opts.Build, store: opts.Store,
-		logger: log.New(logWriter(opts.Logf), "", 0)}
+		logger: log.New(logWriter(opts.Logf), "", 0), guestDM: guestDM}
 	if prepare := usageProvider.Load(); prepare != nil {
 		h.localUsage.prepare = *prepare
 	}

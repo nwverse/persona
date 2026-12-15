@@ -9,14 +9,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/guestworkspace"
 )
 
 const (
 	// WorkspaceProviderID is the private read-only adapter extension id.
-	WorkspaceProviderID = "guest-workspace"
+	WorkspaceProviderID = guestdm.WorkspaceProviderID
 	// WorkspaceProviderTool is the MCP tool the adapter exposes.
-	WorkspaceProviderTool = "guestworkspace_query"
+	WorkspaceProviderTool = guestdm.WorkspaceProviderTool
 )
 
 // workspaceGrant is one exact sender+chat authorization to a read-only profile.
@@ -54,24 +55,13 @@ func (g workspaceGrant) tools() []string {
 	return names
 }
 
-// WorkspaceHost is the manager surface the workspace read/send path needs. The root package implements it with
-// its registry, MCP caller and channel sender; larkxdm never imports extmgr root (no import cycle).
-type WorkspaceHost interface {
-	Host
-	// WorkspaceConfigRaw returns the private guest-workspace provider config that holds the grants.
-	WorkspaceConfigRaw() json.RawMessage
-	// WorkspaceRevision reports the full live binding revision (channel config + provider update) and whether
-	// the read-only provider is enabled.
-	WorkspaceRevision(ctx context.Context) (revision string, ok bool)
-	// InvokeWorkspaceRead forwards one validated read to the private adapter and returns projected evidence.
-	InvokeWorkspaceRead(ctx context.Context, profile, tool string, q assistantwire.LarkxWorkspaceQuery) (string, error)
-	// SendWorkspaceAnswer delivers the reviewed draft to the visitor chat.
-	SendWorkspaceAnswer(ctx context.Context, chatID, requestID, text string) error
-	// NotifyWorkspaceRevoked asks the assistant to stop a native guest whose revision no longer checks out.
-	NotifyWorkspaceRevoked(ctx context.Context)
-}
+// WorkspaceHost is the manager surface the workspace read/send path needs. It
+// aliases the neutral guestdm port; the root package implements it with its
+// registry, MCP caller and channel sender.
+type WorkspaceHost = guestdm.WorkspaceHost
 
-var ErrWorkspaceUnavailable = errors.New("workspace access is unavailable")
+// ErrWorkspaceUnavailable aliases the neutral port's sentinel.
+var ErrWorkspaceUnavailable = guestdm.ErrWorkspaceUnavailable
 
 // withWorkspaceContext registers an in-flight operation so a provider/grant change cancels it.
 func (s *Service) withWorkspaceContext(ctx context.Context) (context.Context, func()) {

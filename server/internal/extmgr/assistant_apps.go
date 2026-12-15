@@ -9,7 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/guestworkspace"
 )
 
@@ -77,7 +77,7 @@ func (h *Manager) assistantAppCall(ctx context.Context, p assistantwire.AppCall)
 		if err := json.Unmarshal(p.Params, &req); err != nil {
 			return nil, err
 		}
-		return h.larkxDMLimits.WorkspaceCall(ctx, larkxDMManagerHost{h: h}, req)
+		return h.guestDM.WorkspaceCall(ctx, larkxDMManagerHost{h: h}, req)
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsMCPServers:
 		return h.extensions.assistantMCPServers(), nil
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsSkillsNeed:
@@ -159,5 +159,5 @@ func (h *Manager) githubLogin(ctx context.Context) (login string, known bool) {
 }
 
 func (h *Manager) larkxDMAudit(a assistantwire.LarkxDMGuestAudit) {
-	larkxdm.Audit(larkxDMManagerHost{h: h}, a)
+	guestdm.Audit(larkxDMManagerHost{h: h}, a)
 }
