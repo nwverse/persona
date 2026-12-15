@@ -34,7 +34,7 @@ const report = (above: boolean) => act(() => {
 
 let scroller: HTMLDivElement;
 let root: Root;
-beforeAll(async () => { await turnCapsule.load(); });
+beforeAll(async () => { await turnCapsule.load(); await import("./work-head-watch"); });
 beforeEach(() => {
   forgetExpanded();
   observers = [];
@@ -49,6 +49,8 @@ afterEach(() => { act(() => root.unmount()); scroller.remove(); vi.unstubAllGlob
 const draw = (g: WorkGroupNode) => act(() => root.render(<WorkGroup g={g} p={props} />));
 const group = () => scroller.querySelector<HTMLElement>('[data-group-id="outer"]')!;
 const head = () => group().querySelector<HTMLButtonElement>(":scope > button")!;
+// what makes it stick loads with the first summary opened
+const open = async () => { act(() => head().click()); await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
 
 it("pins an opened outermost header only, and keeps it pinned while its fold runs", () => {
   vi.useFakeTimers();
@@ -71,9 +73,9 @@ it("pins an opened outermost header only, and keeps it pinned while its fold run
   expect(group().hasAttribute("data-pin")).toBe(false);
 });
 
-it("is stuck while the mark at its top is above the chat's view, and lets code heads inside stop under it", () => {
+it("is stuck while the mark at its top is above the chat's view, and lets code heads inside stop under it", async () => {
   draw(outer());
-  act(() => head().click());
+  await open();
   Object.defineProperty(head(), "offsetHeight", { configurable: true, value: 24 });
   report(true);
   expect(group().hasAttribute("data-stuck")).toBe(true);
@@ -87,9 +89,9 @@ it("is stuck while the mark at its top is above the chat's view, and lets code h
   expect(observers.every((o) => o.targets.length === 0)).toBe(true);
 });
 
-it("a click on Collapse at the end of the stuck header folds the summary", () => {
+it("a click on Collapse at the end of the stuck header folds the summary", async () => {
   draw(outer());
-  act(() => head().click());
+  await open();
   report(true);
   act(() => head().querySelector<HTMLElement>("[data-work-collapse]")!.click());
   expect(head().getAttribute("aria-expanded")).toBe("false");
