@@ -421,11 +421,10 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 
 // inboxrun wiring (#32702): the component owns parsing, execution and verdicts;
 // the root only adapts the inbox book and settings store.
-func (s *Service) inboxRunConfig(ctx context.Context) (inboxrun.Config, error) {
-	return inboxrun.LoadConfig(ctx, s.store())
-}
 func (s *Service) inboxRunLoop(ctx context.Context) {
-	inboxrun.NewRunner(inboxRunHost{s}).Loop(ctx, s.inboxRunConfig)
+	inboxrun.NewRunner(inboxRunHost{s}).Loop(ctx, func(c context.Context) (inboxrun.Config, error) {
+		return inboxrun.LoadConfig(c, s.store())
+	})
 }
 
 type inboxRunHost struct{ s *Service }
