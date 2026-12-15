@@ -39,13 +39,13 @@ type Layer interface {
 	Capture() Capture
 	// Hook builds the provider and callbacks for one writable knowledge base.
 	Hook(core recordingwire.Core, summaries recordingwire.WritersInCore, otherRecaps recordingwire.OtherDayRecaps) recordingwire.Hooks
-	// AttendResume picks the attended meetings up again from their live logs when e opens.
-	AttendResume(e *kb.Engine)
+	// AttendResume picks the attended meetings up again from their live logs when a writable knowledge base opens.
+	AttendResume(recordingwire.Provider)
 	// FinalPasses runs hub transcription's final passes until ctx ends.
 	FinalPasses(ctx context.Context)
 	// RoomsSweep and HubSweep end the rooms, audio sockets and jobs of transcripts cut and recordings gone.
-	RoomsSweep(ctx context.Context, e *kb.Engine)
-	HubSweep(e *kb.Engine)
+	RoomsSweep(ctx context.Context, p recordingwire.Provider)
+	HubSweep(recordingwire.RecordingLookup)
 	// Wait waits until the module's background work (hub transcription's sockets, runs and passes, the questions being
 	// answered) has ended, or ctx ends: the service stops (kbEnd) and tests drain.
 	Wait(ctx context.Context) error

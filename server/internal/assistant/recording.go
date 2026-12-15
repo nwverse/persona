@@ -146,8 +146,8 @@ func (s *Service) recordingHook(e *kb.Engine) {
 }
 
 func (s *Service) attendResume(e *kb.Engine) {
-	if s.rec != nil {
-		s.rec.AttendResume(e)
+	if s.rec != nil && e != nil && !e.Store.ReadOnly() {
+		s.rec.AttendResume(e.RecordingProvider())
 	}
 }
 
@@ -158,14 +158,14 @@ func (s *Service) finalPasses(ctx context.Context) {
 }
 
 func (s *Service) meetingRoomsSweep(ctx context.Context, e *kb.Engine) {
-	if s.rec != nil {
-		s.rec.RoomsSweep(ctx, e)
+	if s.rec != nil && e != nil && !e.Store.ReadOnly() {
+		s.rec.RoomsSweep(ctx, e.RecordingProvider())
 	}
 }
 
 func (s *Service) hubSweep(e *kb.Engine) {
 	if s.rec != nil {
-		s.rec.HubSweep(e)
+		s.rec.HubSweep(kb.RecordingCore(e))
 	}
 }
 
