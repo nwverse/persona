@@ -586,34 +586,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	}
 }
 
-type hookInput struct {
-	HookEventName        string          `json:"hook_event_name"`
-	Source               string          `json:"source"`
-	SessionID            string          `json:"session_id"`
-	TranscriptPath       string          `json:"transcript_path"`
-	Cwd                  string          `json:"cwd"`
-	PermissionMode       string          `json:"permission_mode"`
-	ToolName             string          `json:"tool_name"`
-	ToolInput            json.RawMessage `json:"tool_input"`
-	ToolUseID            string          `json:"tool_use_id"`
-	Message              string          `json:"message"`
-	LastAssistantMessage string          `json:"last_assistant_message"`
-	StopHookActive       bool            `json:"stop_hook_active"`
-	Prompt               string          `json:"prompt"`
-	PromptID             string          `json:"prompt_id"` // the turn's user line (its promptId in the transcript)
-	AgentID              string          `json:"agent_id"`
-	AgentType            string          `json:"agent_type"`
-	MCPServerName        string          `json:"mcp_server_name"`
-	MCPConfigSource      string          `json:"mcp_config_source"`
-	MCPServer            *struct {
-		Name   string `json:"name"`
-		Source string `json:"source"`
-	} `json:"mcp_server"`
-	Mode            string          `json:"mode"`
-	URL             string          `json:"url"`
-	ElicitationID   string          `json:"elicitation_id"`
-	RequestedSchema json.RawMessage `json:"requested_schema"`
-}
+type hookInput = nodeproto.HookInput
 
 // errNodeGone: the hub connection ended while a hook waited (the node is going away).
 var errNodeGone = errors.New("node going away")
