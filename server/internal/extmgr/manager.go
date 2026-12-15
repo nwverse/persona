@@ -215,23 +215,20 @@ type Manager struct {
 	//	providerReader.mu, kbPostsMu).
 	//
 	// addExtensionConnector and removeExtensionConnector hold connectorChange(imessage).mu and deliberately do not
-	// take imessageSettingsMu; removeExtensionConnector re-runs applyIMessage only after releasing that lock. The
+	// take imessageSettingsMu. The runtime reconciler publishes the reader after the old process stops. The
 	// preference reconciler (retryConnectorPreferences, listedConnectors) runs under ch.mu and never takes
 	// imessageSettingsMu, the runtime lock or ch.restart. AI paths never restart the extension, so they never take
 	// the runtime lock. Lock-free readers (the nodes.call content gate, imessageHeld, the connectors presentation,
 	// extension contributions) take no lock beyond connectorOnForProgram's registering.
 	imessageSettingsMu imessageContextLock
 	imessageArchive    imessageArchiveFence
+	imessageReads      sync.RWMutex // joins node calls before the next reader starts
+	imessageEpoch      atomic.Uint64
 	imessageAIPending  atomic.Bool
-	// imessageProvider is the host-side reader bridge for the approved official imessage package row (#16271,
-	// T16271-6): it asks the picked Mac directly with the scoped list/chats/older reads and serves the same
-	// /api/v1/imessage routes as the module Remote. The pointer is published through atomic.Pointer so the
-	// lock-free decision reads (imessageHeld, the nodes.call gate, the route surface) each load one snapshot even
-	// while applyIMessage replaces or stops the bridge under imessageSettingsMu; the providerReader's own status
-	// fields have their mutex.
+	// Owner routes and sharing gates observe the same selected Mac and revision.
 	imessageProvider atomic.Pointer[providerReader]
 	// imessageSwitch is the single derived switch record for id imessage (#16271, T16271-7): the connector
-	// regime (none/builtin/package/other/outgoing), the owner's stored generic choice G and whether it is known,
+	// regime (none/package/other/outgoing), the owner's stored generic choice G and whether it is known,
 	// the preferences-unread flag, bridge readiness, the effective registry switch E, hostOff (the last registry
 	// write was the package derivation and may differ from G), the published Inbox-visibility capability bit and
 	// the sampled V. It is written only under connectorChange(imessage).mu by imessageSwitchLocked; lock-free

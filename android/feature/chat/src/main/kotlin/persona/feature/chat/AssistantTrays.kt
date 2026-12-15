@@ -73,6 +73,7 @@ import persona.core.domain.tasks.trayNeedsYou
 import persona.core.domain.tasks.RunningEntry
 import persona.core.domain.tasks.TaskState
 import persona.core.domain.tasks.Interruption
+import persona.core.domain.tasks.isBlockedDecision
 import persona.core.domain.tasks.notDoneReason
 import persona.core.domain.tasks.orphanedLine
 import persona.core.domain.tasks.planTaskOf
@@ -543,7 +544,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                     val row = progressByTodo[todo.id]
                                     val gate = todo.hold?.takeIf { it.unblock == HoldUnblock.User }?.gate
                                     when {
-                                        todo.ask?.outcome == "decide" -> TaskDecisionCard(
+                                        todo.ask?.outcome == "decide" || todo.isBlockedDecision -> TaskDecisionCard(
                                             todo = todo,
                                             host = host,
                                             enabled = enabled,
@@ -903,13 +904,21 @@ private fun AssistantTrayEntries(
             val reveal = remember { BringIntoViewRequester() }
             val open = state.expanded == tray
             LaunchedEffect(open) { if (open) reveal.bringIntoView() }
-            AssistantTrayEntry(stringResource(tray.label), when (tray) {
+            val count = when (tray) {
                 AssistantTray.NeedsYou -> needsCount
                 AssistantTray.Running -> runningCount
                 AssistantTray.Parked -> parkedCount
                 AssistantTray.Finished -> finishedCount
                 AssistantTray.HeldPushes -> heldCount
-            }, when (tray) {
+            }
+            val hint = stringResource(when (tray) {
+                AssistantTray.NeedsYou -> if (count > 0) R.string.chat_tray_hint_needs else R.string.chat_tray_hint_needs_empty
+                AssistantTray.Running -> if (count > 0) R.string.chat_tray_hint_running else R.string.chat_tray_hint_running_empty
+                AssistantTray.Parked -> R.string.chat_tray_hint_parked
+                AssistantTray.Finished -> R.string.chat_tray_hint_finished
+                AssistantTray.HeldPushes -> R.string.chat_tray_hint_held
+            })
+            AssistantTrayEntry(stringResource(tray.label), count, when (tray) {
                 AssistantTray.NeedsYou -> AssistantTrayTone.Pending
                 AssistantTray.Running -> AssistantTrayTone.Progress
                 AssistantTray.Parked -> AssistantTrayTone.Parked
@@ -918,7 +927,7 @@ private fun AssistantTrayEntries(
             }, open,
                 stringResource(if (open) R.string.chat_tray_expanded else R.string.chat_tray_collapsed),
                 { state.toggle(tray) }, Modifier.testTag("assistant-entry-${tray.tag}").bringIntoViewRequester(reveal),
-                enabled = true)
+                enabled = true, hint = hint)
         }
     }
 }
