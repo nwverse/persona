@@ -441,46 +441,31 @@ func (h inboxRunHost) CollectThings(ctx context.Context, sourceID, name string, 
 		return nil, err
 	}
 	b := &h.s.inbox
+	idOf := func(t connector.InboxThing) string { return connectorInboxItemID(sourceID, t.Thread, t.Last) }
 	b.mu.Lock()
 	existed := make(map[string]bool, len(things))
 	for _, t := range things {
-		existed[connectorInboxItemID(sourceID, t.Thread, t.Last)] = b.items[connectorInboxItemID(sourceID, t.Thread, t.Last)] != nil
+		existed[idOf(t)] = b.items[idOf(t)] != nil
 	}
 	b.mu.Unlock()
 	round := assistantwire.InboxRound{Round: "inboxrun:" + name, Sources: []assistantwire.InboxSource{{ID: sourceID, Name: name, Things: things}}}
 	if err := h.s.InboxCollected(ctx, round); err != nil {
 		return nil, err
 	}
-	out := make([]inboxrun.CollectedItem, 0, len(things))
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, t := range things {
-		id := connectorInboxItemID(sourceID, t.Thread, t.Last)
-		it := b.items[id]
-		if it == nil {
-			continue
-		}
-		ci := inboxrun.CollectedItem{ID: id, Title: it.Title, Preview: it.Preview, Body: it.Context, New: !existed[id]}
-		if it.Connector != nil {
-			for _, tag := range it.Connector.Tags {
-				ci.Tags = append(ci.Tags, inboxrun.Tag{Key: tag.Key, Value: tag.Value, Name: tag.Name})
-			}
-		}
-		out = append(out, ci)
-	}
-	return out, nil
+	return inboxrun.CollectedFromThings(things, existed, func(_, thread, last string) string {
+		return connectorInboxItemID(sourceID, thread, last)
+	}), nil
 }
 
 func (h inboxRunHost) ApplyVerdict(ctx context.Context, id, action, note string) error {
-	switch action {
-	case inboxrun.VerdictDone:
+	if action == inboxrun.VerdictDone {
 		_, err := h.s.setInboxDone(ctx, id, true, false)
 		return err
-	case inboxrun.VerdictFYI:
-		return h.s.setInboxRunFYI(ctx, id, note)
-	default:
-		return nil
 	}
+	if action == inboxrun.VerdictFYI {
+		return h.s.setInboxRunFYI(ctx, id, note)
+	}
+	return nil
 }
 
 func (s *Service) setInboxRunFYI(ctx context.Context, id, note string) error {
@@ -520,7 +505,7 @@ func (s *Service) inboxRunSettings() []ownSetting {
 			if err != nil {
 				return nil, err
 			}
-			if err := c.Validate(); err != nil {
+			if err := inboxrun.ValidateConfig(c); err != nil {
 				return nil, err
 			}
 			return &ownChange{decisionClass: proto.DecisionInPerson,

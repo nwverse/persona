@@ -67,65 +67,11 @@ const (
 	VerdictEscalate = "escalate"
 )
 
-// Config is the whole automation registration. The feature is off unless the
-// owner enables the master switch and registers at least one enabled source and
-// script.
-type Config struct {
-	Enabled bool            `json:"enabled"`
-	Sources []CommandSource `json:"sources,omitempty"`
-	Scripts []Script        `json:"scripts,omitempty"`
-	Rules   []Rule          `json:"rules,omitempty"`
-}
-
-// CommandSource is one scheduled, owner-registered read-only command.
-type CommandSource struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Enabled         bool     `json:"enabled"`
-	Command         string   `json:"command"` // absolute executable path only
-	Args            []string `json:"args,omitempty"`
-	IntervalSeconds int      `json:"interval_seconds"`
-	TimeoutSeconds  int      `json:"timeout_seconds,omitempty"`
-	Format          string   `json:"format"` // jsonl | lines
-	// Tier is the deterministic tier the records get without the model:
-	// action (default), fyi or noise.
-	Tier string `json:"tier,omitempty"`
-	// Tags are fixed tags attached to every record (repo/chat/sender keys).
-	Tags []Tag `json:"tags,omitempty"`
-}
-
-// Script is an owner-registered executable the rule action may run.
-type Script struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	Enabled        bool     `json:"enabled"`
-	Path           string   `json:"path"` // absolute executable path only
-	Args           []string `json:"args,omitempty"`
-	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
-}
-
-// Rule matches an item by source and one of its tags and names a script.
-type Rule struct {
-	ID       string `json:"id"`
-	Name     string `json:"name,omitempty"`
-	Source   string `json:"source"` // usually SourceID
-	Tag      string `json:"tag"`    // repo | chat | sender
-	Value    string `json:"value"`
-	ScriptID string `json:"script_id"`
-}
-
-// Tag is one item tag (mirrors connectorwire.Tag but stays a local value).
-type Tag struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
-	Name  string `json:"name,omitempty"`
-}
-
 // ValidTagKeys are the tag keys mutes/policies understand.
 var ValidTagKeys = map[string]bool{"repo": true, "chat": true, "sender": true}
 
-// Normalize fills defaults and trims fields. It does not validate paths.
-func (c *Config) Normalize() {
+// NormalizeConfig fills defaults and trims fields. It does not validate paths.
+func NormalizeConfig(c *Config) {
 	if c == nil {
 		return
 	}
@@ -187,10 +133,10 @@ func cleanArgs(in []string) []string {
 	return out
 }
 
-// Validate checks the whole registration and returns the first problem. It is
+// ValidateConfig checks the whole registration and returns the first problem. It is
 // the server-side boundary: callers must persist only a valid config.
-func (c Config) Validate() error {
-	c.Normalize()
+func ValidateConfig(c Config) error {
+	NormalizeConfig(&c)
 	if len(c.Sources) > 32 || len(c.Scripts) > 32 || len(c.Rules) > 128 {
 		return fmt.Errorf("too many registrations (sources/scripts max 32, rules max 128)")
 	}
@@ -303,7 +249,7 @@ func DecodeConfig(raw json.RawMessage) (Config, error) {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return Config{}, fmt.Errorf("decode inbox automation config: %w", err)
 	}
-	c.Normalize()
+	NormalizeConfig(&c)
 	return c, nil
 }
 

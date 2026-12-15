@@ -14,11 +14,6 @@ type KV interface {
 	PutSetting(ctx context.Context, key string, v any) error
 }
 
-// AuditLog is the bounded ring of run records persisted under AuditKey.
-type AuditLog struct {
-	Entries []AuditEntry `json:"entries"`
-}
-
 // LoadConfig reads the automation registration; a missing key is the zero
 // (off) config. A corrupt document is returned as an error so callers fail
 // closed rather than running with an unknown registration.
@@ -39,8 +34,8 @@ func LoadConfig(ctx context.Context, kv KV) (Config, error) {
 
 // SaveConfig validates and persists the registration.
 func SaveConfig(ctx context.Context, kv KV, cfg Config) error {
-	cfg.Normalize()
-	if err := cfg.Validate(); err != nil {
+	NormalizeConfig(&cfg)
+	if err := ValidateConfig(cfg); err != nil {
 		return err
 	}
 	return kv.PutSetting(ctx, ConfigKey, cfg)

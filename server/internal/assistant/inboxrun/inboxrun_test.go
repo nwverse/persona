@@ -12,7 +12,7 @@ func TestConfigValidateBoundaries(t *testing.T) {
 		ID: "s1", Command: "/usr/bin/true", IntervalSeconds: 120, Format: FormatLines, Tier: TierAction,
 	}}, Scripts: []Script{{ID: "sc1", Path: "/bin/false", TimeoutSeconds: 10}},
 		Rules: []Rule{{ID: "r1", Source: SourceID, Tag: "repo", Value: "o/r", ScriptID: "sc1"}}}
-	if err := good.Validate(); err != nil {
+	if err := ValidateConfig(good); err != nil {
 		t.Fatalf("good config rejected: %v", err)
 	}
 	bad := []struct {
@@ -32,7 +32,7 @@ func TestConfigValidateBoundaries(t *testing.T) {
 	for _, tc := range bad {
 		c := good
 		tc.mut(&c)
-		if err := c.Validate(); err == nil {
+		if err := ValidateConfig(c); err == nil {
 			t.Errorf("%s: expected validation error", tc.name)
 		}
 	}

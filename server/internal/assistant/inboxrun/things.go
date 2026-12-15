@@ -78,3 +78,19 @@ func toWireTags(in []Tag) []connectorwire.Tag {
 	}
 	return out
 }
+
+// CollectedFromThings builds the Host result from the things just collected and
+// the pre-collection existence map (id -> already present). It avoids reading
+// the root book back from the adapter.
+func CollectedFromThings(things []connectorwire.InboxThing, existed map[string]bool, idOf func(string, string, string) string) []CollectedItem {
+	out := make([]CollectedItem, 0, len(things))
+	for _, t := range things {
+		id := idOf(SourceID, t.Thread, t.Last)
+		ci := CollectedItem{ID: id, Title: t.Title, Preview: t.Preview, Body: t.Context, New: !existed[id]}
+		for _, tg := range t.Tags {
+			ci.Tags = append(ci.Tags, Tag{Key: tg.Key, Value: tg.Value, Name: tg.Name})
+		}
+		out = append(out, ci)
+	}
+	return out
+}

@@ -8,17 +8,6 @@ import (
 	"strings"
 )
 
-// Record is one parsed command output line: a candidate Inbox item.
-type Record struct {
-	// Key is the stable per-source record key (line hash or a JSON id). It is
-	// combined with the source id for dedup; it must be stable across runs.
-	Key   string
-	Title string
-	Body  string
-	// Tags optionally carried by a JSON record.
-	Tags []Tag
-}
-
 // ParseOutput parses a bounded command capture into records. For jsonl every
 // non-empty line must be a JSON object; a malformed line is returned as an
 // error so the run is audited as failed rather than silently dropped. For lines

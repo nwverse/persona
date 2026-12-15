@@ -13,17 +13,6 @@ import (
 // ErrTimeout marks a command/script that exceeded its deadline.
 var ErrTimeout = errors.New("execution timed out")
 
-// Result is a bounded execution outcome. Outputs are already capped; Truncated
-// says the capture hit MaxOutputBytes.
-type Result struct {
-	Stdout    string
-	Stderr    string
-	ExitCode  int
-	TimedOut  bool
-	Truncated bool
-	Duration  time.Duration
-}
-
 // cappedBuffer keeps at most limit bytes but records whether more arrived. It
 // returns nil from Write once full so the producer keeps draining (the process
 // cannot block on a full pipe) without retaining unbounded output.

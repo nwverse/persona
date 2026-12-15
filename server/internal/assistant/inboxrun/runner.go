@@ -9,18 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
-// CollectedItem is one thing after the root applied it to the Inbox.
-type CollectedItem struct {
-	ID      string
-	Title   string
-	Preview string
-	Body    string
-	Tags    []Tag
-	// New is true when this run created the item or moved it to a new record,
-	// so the script action runs at most once per distinct record.
-	New bool
-}
-
 // Host is what the component needs from the root assistant package. The root
 // implements it with thin adapters over the inbox book and settings store.
 type Host interface {
@@ -56,7 +44,7 @@ func NewRunner(host Host) *Runner {
 // RunDue scans the config once and runs every enabled source whose interval is
 // due. It returns the number of source runs attempted.
 func (r *Runner) RunDue(ctx context.Context, cfg Config) int {
-	cfg.Normalize()
+	NormalizeConfig(&cfg)
 	if !cfg.Enabled {
 		return 0
 	}
