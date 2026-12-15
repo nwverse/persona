@@ -45,7 +45,7 @@ class SecondaryPlacementTest {
         "terminal.history-and-pane-actions" to "new settings | wrap",
         "files.preview-toolbar" to "| view-mode preview-reload",
         "files.browser-toolbar" to "| hidden-files download rename move copy-path delete",
-        "files.workspace-tabs" to "workspace-browser workspace-git git-refresh git-history",
+        "files.workspace-tabs" to "workspace-browser workspace-git git-refresh git-history || workspace-review git-branches git-stashes git-push git-stage-all",
         "web-and-document-preview.toolbar" to "| copy-link open-tab",
     )
 
@@ -109,8 +109,12 @@ class SecondaryPlacementTest {
         }
     }
 
-    @Test fun collaborationIsOptInForEachWindowEvenWithAnExistingWebLayout() {
-        val actions = listOf(SecondaryAction.InboxCollaboration, SecondaryAction.NewCollaboration, SecondaryAction.CollaborationMentions)
+    @Test fun newAndroidActionsAreOptInForEachWindowEvenWithAnExistingWebLayout() {
+        val actions = listOf(
+            SecondaryAction.InboxCollaboration, SecondaryAction.NewCollaboration, SecondaryAction.CollaborationMentions,
+            SecondaryAction.WorkspaceReview, SecondaryAction.GitBranches, SecondaryAction.GitStashes,
+            SecondaryAction.GitPush, SecondaryAction.GitStageAll,
+        )
         for (action in actions) {
             val region = action.surface.region
             val web = UIPlacementBucket(UIPlacementScope("global"), region.id, entries = listOf(
