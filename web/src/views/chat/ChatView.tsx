@@ -95,7 +95,7 @@ import { AGENT_COMMANDS, Composer, StopButton, type Outgoing } from "./Composer"
 import { CollapsibleComposer } from "./CollapsibleComposer";
 import { CollapsedComposerModel } from "./CollapsedComposerModel";
 import { agentCommands, canClearTerminalSession, canRequestTerminalClear, openPickerCommand } from "../../lib/composer-commands";
-import { CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, MEDIA_BUDGET_CODE, compactResendKind, inlineMediaBudgetError } from "../../lib/api-errors";
+import { CONTEXT_STALLED_CODE, MEDIA_BUDGET_CODE, compactResendKind, inlineMediaBudgetError } from "../../lib/api-errors";
 import { COMPACT_FEATURE, compactBody, compactPath } from "../../lib/compaction";
 import { ASSISTANT_SEGMENTS_FEATURE, startFreshSegmentRecovery } from "../../lib/conversation-switch";
 import { canResendFailedTurn, compactResendSupport, failedTurnHasCompletedWork, failedTurnToResend, isCompactResendError, resolveFailedTurnPayload, type OutgoingPayload } from "../../lib/compact-resend";
@@ -461,8 +461,9 @@ const pendingSent = (p: Pending): Sent => ({ id: p.id, text: p.msg.text, images:
 
 /** How many times a message held back for an ultracode change goes again before it is taken as not sent. */
 const ULTRACODE_SEND_TRIES = 4;
-/** How long after the hub took a stop the button stays blocked if the agent keeps working: it may have ignored it. */
-const STOP_SETTLE_MS = 15_000;
+/** How long after the hub took a stop the button stays blocked if the agent keeps working and sends no status: it may
+ *  have ignored it. A settled answer ends the block at once and a status change ends it sooner. */
+const STOP_SETTLE_MS = 5_000;
 /** Brief settle window after a working turn goes idle so a final assistant reply arriving shortly after the status push does not flash "No response returned". */
 const EMPTY_TURN_SETTLE_MS = 1000;
 /** Per chat: the messages whose turn this page saw open (`open`) or already showed as "No response returned"
@@ -2653,11 +2654,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const cancelledQueuedIds = pendingRef.current.filter((p) => p.queueAccepted).map((p) => p.id);
     for (const qid of cancelledQueuedIds) queuedRemoving(qid, true);
     try {
-      await interruptAgent(mid, sid);
+      const ack = await interruptAgent(mid, sid);
       if (cancelledQueuedIds.length) queuedRemoved(cancelledQueuedIds);
       toast(t("chat-chatview.interrupted"));
       if (waited) setStoppedInput({ chat: `${mid}/${sid}`, id: waited });
-      stopTimer.current = window.setTimeout(stopDone, STOP_SETTLE_MS);
+      // The hub confirmed the turn ended: unlock now, even before its status push draws the idle row.
+      if (ack?.settled === true) stopDone();
+      else stopTimer.current = window.setTimeout(stopDone, STOP_SETTLE_MS);
     } catch (e) {
       for (const qid of cancelledQueuedIds) queuedRemoving(qid, false);
       toast(t("chat-chatview.interrupt_failed", { error: errorText(e) }), "error");
@@ -2709,7 +2712,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     activityAt: session?.activity_at,
   }), [foregroundWorking, canStopForeground, offlineLine, interrupt, session?.activity_summary, session?.activity_at]);
 
-  // The turn can also settle on its own while a stop is in flight.
+  // The turn can also settle on its own while a stop is in flight: a status that already reads idle or unread ends
+  // the wait even before the row's foreground state catches up.
+  useEffect(() => {
+    if (stopping && (state === "idle" || state === "unread")) stopDone();
+  }, [state, stopping, stopDone]);
   useEffect(() => {
     if (!foregroundWorking && !canStopBackgroundRound) stopDone();
   }, [foregroundWorking, canStopBackgroundRound, stopDone]);
@@ -3718,7 +3725,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const canRetry =
     lastLine?.kind === "apiError" && state !== "working" && !outgoing && sessionCan(session, "send") &&
     session?.turn_error_code !== FALLBACK_UNAVAILABLE && session?.turn_error_code !== "compaction_sealed" &&
-    session?.turn_error_code !== MEDIA_BUDGET_CODE && session?.turn_error_code !== IMAGE_LIMIT_CODE && session?.turn_error_code !== CONTEXT_TOO_LONG_CODE &&
+    compactResendKind(undefined, session?.turn_error_code) === null &&
     session?.turn_error_kind !== "unrecoverable" && !gate.blocked;
   // An exhausted recovery chain (#7824): the last error card names the cause and reset time, and Retry stays offered
   // even for a safeguards-class error the parser calls non-transient. The marker is session-level, so only the last
@@ -4387,7 +4394,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [isBannerCompactResend, bannerError, lines],
   );
   const canOfferCompactResend = Boolean(
-    isBannerCompactResend && compactResend.supported && (bannerCompactKind === MEDIA_BUDGET_CODE || canResendFailedTurn(failedTurnCandidate)),
+    isBannerCompactResend && compactResend.supported && (compactResend.mode === "assistant-fresh-segment" || canResendFailedTurn(failedTurnCandidate)),
   );
   const compactAndResend = useCallback(async () => {
     if (!bannerError || !session || !compactResend.supported || !compactResend.mode || compactResendCtl.current) return;
@@ -4406,7 +4413,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // Capture/recover full original payload (raw text + contexts/files + image bytes) BEFORE compaction/rotation starts.
       // When the failed turn already completed tool calls, do NOT resend the prompt so completed actions are never repeated.
       let resendPayload: OutgoingPayload | null = null;
-      if (!hasCompletedWork && canResendFailedTurn(candidate)) {
+      // A timeout leaves delivery unknown even if no tool output was exported.
+      if (bannerCompactKind !== CONTEXT_STALLED_CODE && !hasCompletedWork && canResendFailedTurn(candidate)) {
         const resolved = await resolveFailedTurnPayload(candidate, mid, sid, undefined, ctl.signal);
         if (ctl.signal.aborted) return;
         if (!resolved.ok) {
@@ -4496,7 +4504,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- backToComposer reads stable refs and fine media state
-  }, [bannerError, session, compactResend.supported, compactResend.mode, hubSupportsAssistantSegments, tailKey, mid, sid, draftKey, deliver]);
+  }, [bannerError, bannerCompactKind, session, compactResend.supported, compactResend.mode, hubSupportsAssistantSegments, tailKey, mid, sid, draftKey, deliver]);
 
   const locateTarget = useMemo<SidebarLocateTarget | undefined>(() => {
     if (chrome) return undefined;

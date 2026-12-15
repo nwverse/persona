@@ -1,4 +1,4 @@
-Review criteria, findings and scope. See persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -63,7 +63,7 @@ Review criteria, findings and scope. See persona-work references/task-review.md.
     },
     "quality_defect": {
       "type": "boolean",
-      "description": "With substantive_new, true for an unmet existing criterion or a worker-introduced defect."
+      "description": "For substantive_new: unmet existing criterion or worker-caused defect."
     },
     "checks": {
       "type": "array",

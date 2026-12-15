@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "Review criteria, findings and scope. See persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
+  "description": "Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
   "input_schema": {
     "type": "object",
     "required": [
@@ -102,7 +102,7 @@
       },
       "quality_defect": {
         "type": "boolean",
-        "description": "With substantive_new, true for an unmet existing criterion or a worker-introduced defect."
+        "description": "For substantive_new: unmet existing criterion or worker-caused defect."
       },
       "checks": {
         "type": "array",
