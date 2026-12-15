@@ -44,12 +44,13 @@ func (s *testStore) PutSetting(_ context.Context, key string, value any) error {
 }
 
 type testHost struct {
-	store     *testStore
-	sends     []map[string]any
-	audits    []string
-	decisions int
-	withdrawn []string
-	starts    []string
+	store       *testStore
+	sends       []map[string]any
+	audits      []string
+	decisions   int
+	withdrawn   []string
+	starts      []string
+	backgrounds []string
 }
 
 func (h *testHost) Store() Store                     { return h.store }
@@ -67,6 +68,10 @@ func (h *testHost) StartGuest(_ context.Context, _, id, key, prompt string) erro
 	h.starts = append(h.starts, prompt)
 	return nil
 }
+func (h *testHost) StartResearchGuest(_ context.Context, _, id, key, prompt string, _ []string, _ string) error {
+	h.starts = append(h.starts, prompt)
+	return nil
+}
 func (h *testHost) SendOnce(_ context.Context, _, session, text, clientMessageID string) error {
 	h.starts = append(h.starts, text)
 	return nil
@@ -81,8 +86,9 @@ func (h *testHost) SendAnswer(_ context.Context, chatID, requestID, text string)
 	h.sends = append(h.sends, map[string]any{"chat_id": chatID, "reply_to": requestID, "text": text})
 	return nil
 }
-func (h *testHost) RaiseDecision(context.Context, assistantwire.OutsideDecisionRequest) (string, error) {
+func (h *testHost) RaiseDecision(_ context.Context, req assistantwire.OutsideDecisionRequest) (string, error) {
 	h.decisions++
+	h.backgrounds = append(h.backgrounds, req.Background)
 	return "decision_1", nil
 }
 func (h *testHost) WithdrawDecision(_ context.Context, id string) error {

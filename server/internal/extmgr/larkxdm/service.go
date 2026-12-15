@@ -4,6 +4,7 @@
 package larkxdm
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 )
 
 const (
+	// Channel is the visitor-DM channel id; the neutral port owns the literal.
 	Channel          = guestdm.Channel
 	guestVersion     = 1
 	modeOff          = "off"
@@ -27,22 +29,24 @@ const (
 )
 
 type config struct {
-	enabled       bool
-	mode          string
-	senders       map[string]bool
-	chats         map[string]bool
-	projects      []string
-	topics        []string
-	memory        []string
-	mainSummaries []string
-	ownerNote     string
-	review        string
-	reviewError   string
-	hourly        int
-	daily         int
-	questionMax   int
-	answerMax     int
-	idleHours     int
+	enabled          bool
+	mode             string
+	senders          map[string]bool
+	chats            map[string]bool
+	projects         []string
+	topics           []string
+	memory           []string
+	mainSummaries    []string
+	ownerNote        string
+	review           string
+	reviewError      string
+	hourly           int
+	daily            int
+	questionMax      int
+	answerMax        int
+	idleHours        int
+	workspaceEnabled bool
+	workspaceGrants  []workspaceGrant
 }
 
 type descriptor struct {
@@ -69,16 +73,19 @@ type message struct {
 	Files    []json.RawMessage `json:"files"`
 }
 
-// Host is the manager surface needed by admission and hand-over.
+// Host is the manager surface needed by admission and hand-over. It is the
+// neutral guestdm port, aliased so this component's call sites and tests keep
+// their package-local name.
 type Host = guestdm.Host
 
 // Service owns process-local duplicate, busy and rate-limit state.
 type Service struct {
-	mu      sync.Mutex
-	seen    map[string]time.Time
-	hours   map[string][]time.Time
-	days    map[string][]time.Time
-	running map[string]bool
+	mu        sync.Mutex
+	seen      map[string]time.Time
+	hours     map[string][]time.Time
+	days      map[string][]time.Time
+	running   map[string]bool
+	workspace map[context.Context]context.CancelFunc
 }
 
 // HasGuestMarker selects the separate path before ordinary owner receive can reject or accept it.

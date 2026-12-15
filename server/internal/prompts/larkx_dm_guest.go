@@ -15,11 +15,14 @@ type LarkxDMGuestTurn struct {
 	RequestID string
 	Question  string
 	// Empty is a request with no question: only the trigger or a mention of the owner.
-	Empty     bool
-	Projects  []LarkxDMGuestSource
-	Memories  []LarkxDMGuestSource
-	Published []LarkxDMGuestSource
-	OwnerNote string
+	Empty bool
+	// Workspace marks a scoped read-only research request: the guest receives the listed workspace_* tools.
+	Workspace      bool
+	WorkspaceTools []string
+	Projects       []LarkxDMGuestSource
+	Memories       []LarkxDMGuestSource
+	Published      []LarkxDMGuestSource
+	OwnerNote      string
 }
 
 // HasContext tells the template whether any owner-selected material exists.

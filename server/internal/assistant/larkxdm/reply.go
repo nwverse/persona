@@ -152,16 +152,21 @@ func (s *Service) holdDraft(ctx context.Context, k, draft, reason string) proto.
 		return proto.TextResult("the draft could not be saved for approval", true)
 	}
 	requestID, session, question := rec.RequestID, rec.SessionID, rec.Question
+	noLiveEvidence := rec.WorkspaceRevision != "" && rec.WorkspaceFailures > 0
 	b.mu.Unlock()
 
 	reversible := true
 	allowDefault := false
 	lang := h.Lang(ctx)
+	background := i18n.T(lang, "assistant-feishu.larkx_dm_decision_background", i18n.Args{
+		"question": clipRunes(question, 500), "draft": draft})
+	if noLiveEvidence {
+		background = i18n.T(lang, "assistant-feishu.larkx_dm_decision_no_live_evidence") + "\n\n" + background
+	}
 	decisionID, err := h.RaiseDecision(ctx, assistantwire.OutsideDecisionRequest{
 		Ref: "larkx_dm:" + requestID, Title: i18n.T(lang, "assistant-feishu.larkx_dm_decision_title"),
-		Background: i18n.T(lang, "assistant-feishu.larkx_dm_decision_background", i18n.Args{
-			"question": clipRunes(question, 500), "draft": draft}),
-		WhyOwner: i18n.T(lang, "assistant-feishu.larkx_dm_decision_why"),
+		Background: background,
+		WhyOwner:   i18n.T(lang, "assistant-feishu.larkx_dm_decision_why"),
 		Options: []assistantwire.OutsideDecisionOption{
 			{ID: "send", Label: i18n.T(lang, "assistant-feishu.larkx_dm_decision_send"), LeadsTo: i18n.T(lang, "assistant-feishu.larkx_dm_decision_send_leads")},
 			{ID: "drop", Label: i18n.T(lang, "assistant-feishu.larkx_dm_decision_drop"), LeadsTo: i18n.T(lang, "assistant-feishu.larkx_dm_decision_drop_leads")}},

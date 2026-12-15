@@ -39,6 +39,26 @@ func TestLarkxDMGuestTurnGolden(t *testing.T) {
 	}
 }
 
+// A workspace research turn names exactly the granted tools and the read-only budget; ordinary turns render no
+// research section (the golden covers that).
+func TestLarkxDMGuestTurnWorkspaceSection(t *testing.T) {
+	got := RenderLarkxDMGuestTurn(LarkxDMGuestTurn{Language: "English", Max: 3000, RequestID: "om_ws",
+		Question: "read the handler", Workspace: true, WorkspaceTools: []string{"workspace_code_read", "workspace_log_read"}})
+	for _, want := range []string{"Scoped read-only research tools", "workspace_code_read", "workspace_log_read", "up to 6 times", "om_ws",
+		"at most 15 minutes", "split it into several", "If no workspace read succeeds", "no live evidence"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("workspace prompt missing %q", want)
+		}
+	}
+	if strings.Contains(got, "workspace_rds_read") {
+		t.Error("ungranted tool leaked into the prompt")
+	}
+	plain := RenderLarkxDMGuestTurn(LarkxDMGuestTurn{Language: "English", Max: 3000, RequestID: "om", Question: "hi"})
+	if strings.Contains(plain, "Scoped read-only research tools") {
+		t.Error("research section rendered for a plain visitor turn")
+	}
+}
+
 // The visitor answer never promises the owner's follow-up, and an empty request asks for the question instead of
 // restating the reference material.
 func TestLarkxDMGuestTurnNoOwnerPromise(t *testing.T) {

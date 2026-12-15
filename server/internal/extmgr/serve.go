@@ -969,6 +969,9 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 	defer h.containPanic()
 	var extAgentTools, extAssistantTools []proto.Tool
 	for _, t := range h.offeredTools(ctx) {
+		if string(t.item.ID) == guestdm.WorkspaceProviderTool {
+			continue
+		}
 		def := h.toolDef(ctx, t)
 		if t.agents {
 			extAgentTools = append(extAgentTools, def)
@@ -1006,6 +1009,9 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 // CallTool runs a node's MCP call when it is one of these (handled false: none of them). A card it asks belongs to
 // machine's conversation session; ctx ending (the node's caller went away) withdraws it.
 func (h *Manager) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (result proto.ToolResult, handled bool) {
+	if name == guestdm.WorkspaceProviderTool {
+		return proto.TextResult("workspace provider requires a scoped visitor request", true), true
+	}
 	if !h.startedNow() {
 		return proto.ToolResult{}, false
 	}

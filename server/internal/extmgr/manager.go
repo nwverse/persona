@@ -102,7 +102,8 @@ type Options struct {
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
 	WorkspaceTurns func() WorkspaceTurns
-	// GuestDM is the neutral visitor-DM admission service; nil fails closed.
+	// GuestDM is the neutral one-to-one visitor-DM service. The composition root
+	// injects the concrete extmgr/larkxdm service; nil uses a fail-closed nop.
 	GuestDM      guestdm.Service
 	ScopedReview scopedReviewer
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
@@ -277,7 +278,10 @@ type Manager struct {
 	collabLark collabLark
 	channels   channelsHub
 	chans      struct{ in inbound }
-	guestDM    guestdm.Service
+	// guestDM is the domain-neutral visitor-DM port. The composition root
+	// injects the concrete extmgr/larkxdm service; the fail-closed nop keeps
+	// managers assembled without that component (tests, relayed managers) safe.
+	guestDM guestdm.Service
 	// clarificationProofs are one-time owner-question attestations issued after
 	// a fresh channel action, never reusable approval capabilities.
 	clarificationProofs clarificationProofBook
