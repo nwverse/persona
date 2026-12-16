@@ -63,3 +63,21 @@ func TestAskOnceWithoutHubKeepsResumableCardAlive(t *testing.T) {
 		})
 	}
 }
+
+func TestWithdrawalClearsActiveCardBeforeRPCReturns(t *testing.T) {
+	var asks ActiveAsks
+	ix := proto.Interaction{SessionID: "session", ToolUseID: "call", Kind: proto.IxQuestion}
+	plugin, cancel := context.WithCancel(t.Context())
+	first, done := asks.Enter(plugin, ix)
+	if !first || !asks.Active(ix.SessionID) || !asks.CoversAsk(ix.SessionID, ix.ToolUseID) {
+		t.Fatal("question not active")
+	}
+	cancel()
+	if asks.Active(ix.SessionID) || asks.CoversAsk(ix.SessionID, ix.ToolUseID) {
+		t.Fatal("withdrawn card still actionable")
+	}
+	first, finish := asks.Enter(t.Context(), ix)
+	if !first || done() || !asks.Active(ix.SessionID) || !finish() || finish() {
+		t.Fatal("late completion changed replacement card")
+	}
+}

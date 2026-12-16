@@ -376,6 +376,8 @@ func TestCCPluginClassicPassedOverDisablesPermissionBridge(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, nil)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	c := pluginSocket(t, n)
+	// Drain the pass-over publication before restoring the pane probe.
+	t.Cleanup(func() { <-n.notifySessionsSoon() })
 
 	poll := func(passedBy bool) (int, map[string]any) {
 		t.Helper()

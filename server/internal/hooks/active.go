@@ -1,88 +1,60 @@
 package hooks
 
 import (
+	"context"
+	"slices"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type activeAskKey struct {
-	session, toolUseID string
-}
-
-// ActiveAsks counts in-flight interaction.create RPCs per session (so fallback claudeSessions rows keep
-// Capabilities.Approve = true for any active hook card) and per AskUserQuestion call (so outsideAskCards suppresses
-// only a duplicate transcript card for that same question, never hiding an open question behind an unrelated tool
-// permission hook).
+// ActiveAsks tracks live approvals by session. Withdrawal takes effect when
+// the caller cancels, even while the interaction RPC is still unwinding.
 type ActiveAsks struct {
-	mu           sync.Mutex
-	bySession    map[string]int
-	askByCall    map[activeAskKey]int
-	askWithoutID map[string]int
+	mu      sync.Mutex
+	waiting map[string][]*activeAsk
 }
 
-func (a *ActiveAsks) Enter(ix proto.Interaction) (firstForSession bool, leave func() bool) {
-	sid := ix.SessionID
-	isAsk := ix.Kind == proto.IxQuestion || ix.ToolName == "AskUserQuestion"
+type activeAsk struct {
+	ctx       context.Context
+	question  bool
+	toolUseID string
+}
+
+func (a *ActiveAsks) Enter(ctx context.Context, ix proto.Interaction) (firstForSession bool, leave func() bool) {
+	id := ix.SessionID
+	w := &activeAsk{ctx, ix.Kind == proto.IxQuestion || ix.ToolName == "AskUserQuestion", ix.ToolUseID}
 	a.mu.Lock()
-	if a.bySession == nil {
-		a.bySession = map[string]int{}
-	}
-	a.bySession[sid]++
-	firstForSession = a.bySession[sid] == 1
-	if isAsk {
-		if ix.ToolUseID != "" {
-			if a.askByCall == nil {
-				a.askByCall = map[activeAskKey]int{}
-			}
-			a.askByCall[activeAskKey{session: sid, toolUseID: ix.ToolUseID}]++
-		} else {
-			if a.askWithoutID == nil {
-				a.askWithoutID = map[string]int{}
-			}
-			a.askWithoutID[sid]++
-		}
-	}
+	firstForSession = !a.active(id)
+	a.waiting = addHookWaiter(a.waiting, id, w)
 	a.mu.Unlock()
-	var once sync.Once
 	return firstForSession, func() bool {
-		lastForSession := false
-		once.Do(func() {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			if a.bySession[sid]--; a.bySession[sid] <= 0 {
-				delete(a.bySession, sid)
-				lastForSession = true
-			}
-			if isAsk {
-				if ix.ToolUseID != "" {
-					k := activeAskKey{session: sid, toolUseID: ix.ToolUseID}
-					if a.askByCall[k]--; a.askByCall[k] <= 0 {
-						delete(a.askByCall, k)
-					}
-				} else {
-					if a.askWithoutID[sid]--; a.askWithoutID[sid] <= 0 {
-						delete(a.askWithoutID, sid)
-					}
-				}
-			}
-		})
-		return lastForSession
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if !slices.Contains(a.waiting[id], w) {
+			return false
+		}
+		a.waiting = removeHookWaiter(a.waiting, id, w)
+		return len(a.waiting[id]) == 0
 	}
 }
 
-func (a *ActiveAsks) Active(session string) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.bySession[session] > 0
+func (a *ActiveAsks) active(id string) bool {
+	return slices.ContainsFunc(a.waiting[id], func(w *activeAsk) bool { return w.ctx.Err() == nil })
 }
 
-// CoversAsk reports whether an active AskUserQuestion hook interaction already covers (session, toolUseID).
-func (a *ActiveAsks) CoversAsk(session, toolUseID string) bool {
+func (a *ActiveAsks) Active(id string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.askWithoutID[session] > 0 {
-		return true
-	}
-	return toolUseID != "" && a.askByCall[activeAskKey{session: session, toolUseID: toolUseID}] > 0
+	return a.active(id)
+}
+
+// CoversAsk suppresses a transcript card only for the same live question.
+// An older hook with no tool ID cannot distinguish questions in its session.
+func (a *ActiveAsks) CoversAsk(id, toolUseID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.ContainsFunc(a.waiting[id], func(w *activeAsk) bool {
+		return w.question && (w.toolUseID == "" || w.toolUseID == toolUseID) && w.ctx.Err() == nil
+	})
 }
