@@ -87,24 +87,54 @@ type CompactStore interface {
 	PutSetting(ctx context.Context, key string, value any) error
 }
 
+// legacySettingsKey is the monolithic assistant profile blob the pre-sink builds stored these fields in.
+const legacySettingsKey = "assistant"
+
+// legacyCompactSettings reads the three compact fields from the old assistant profile blob (#32666). Pointer fields
+// distinguish an absent field from an explicit empty/zero value.
+type legacyCompactSettings struct {
+	Mode     *string `json:"compact_instructions_mode"`
+	Custom   *string `json:"compact_instructions_custom"`
+	MaxBytes *int    `json:"compact_summary_max_bytes"`
+}
+
+func readLegacyCompact(ctx context.Context, st CompactStore) legacyCompactSettings {
+	var legacy legacyCompactSettings
+	if st == nil {
+		return legacy
+	}
+	if ok, err := st.Setting(ctx, legacySettingsKey, &legacy); err != nil || !ok {
+		return legacyCompactSettings{}
+	}
+	return legacy
+}
+
 // ReadCompact loads the three independent keys into the prompts config (Language left unset), applying defaults.
-// A nil store yields defaults.
+// A nil store yields defaults. When an independent key is absent it falls back to the same field in the legacy
+// assistant profile blob, so a choice made before the sink keeps taking effect until the new key is written.
 func ReadCompact(ctx context.Context, st CompactStore) prompts.CompactInstructionsConfig {
 	v := prompts.CompactInstructionsConfig{Mode: CompactInstructionsModeDefault, MaxBytes: DefaultCompactSummaryMaxBytes}
 	if st == nil {
 		return v
 	}
+	legacy := readLegacyCompact(ctx, st)
 	var mode string
 	if ok, _ := st.Setting(ctx, CompactInstructionsModeKey, &mode); ok {
 		v.Mode = NormalizeCompactInstructionsMode(mode)
+	} else if legacy.Mode != nil {
+		v.Mode = NormalizeCompactInstructionsMode(*legacy.Mode)
 	}
 	var custom string
 	if ok, _ := st.Setting(ctx, CompactInstructionsCustomKey, &custom); ok {
 		v.Custom = custom
+	} else if legacy.Custom != nil {
+		v.Custom = *legacy.Custom
 	}
 	var maxBytes int
 	if ok, _ := st.Setting(ctx, CompactSummaryMaxBytesKey, &maxBytes); ok {
 		v.MaxBytes = NormalizeCompactSummaryMaxBytes(maxBytes, true)
+	} else if legacy.MaxBytes != nil {
+		v.MaxBytes = NormalizeCompactSummaryMaxBytes(*legacy.MaxBytes, true)
 	}
 	return v
 }

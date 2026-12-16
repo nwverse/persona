@@ -16,9 +16,23 @@ func (s *compactStore) Setting(_ context.Context, key string, out any) (bool, er
 	}
 	switch p := out.(type) {
 	case *string:
-		*p = v.(string)
+		if sv, ok := v.(string); ok {
+			*p = sv
+			return true, nil
+		}
 	case *int:
-		*p = v.(int)
+		if iv, ok := v.(int); ok {
+			*p = iv
+			return true, nil
+		}
+	}
+	// Mirror db.DB.Setting's JSON decode for blob-shaped targets.
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return false, err
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -85,6 +99,48 @@ func TestCompactPrepareAndPersist(t *testing.T) {
 	custom, err := PrepareCompactSet(ctx, st, CompactInstructionsCustomKey, json.RawMessage(`"  RULE  "`))
 	if err != nil || custom.After() != "RULE" {
 		t.Fatalf("custom trim: %+v err=%v", custom, err)
+	}
+}
+
+func TestCompactReadLegacyBlobFallback(t *testing.T) {
+	// Only the old monolithic assistant blob carries the choice: it must still read back as none.
+	st := &compactStore{values: map[string]any{
+		"assistant": map[string]any{"compact_instructions_mode": "none"},
+	}}
+	if got := ReadCompact(context.Background(), st); got.Mode != CompactInstructionsModeNone {
+		t.Fatalf("legacy-only mode = %q, want none (full %+v)", got.Mode, got)
+	}
+}
+
+func TestCompactReadNewKeyWinsOverLegacyBlob(t *testing.T) {
+	st := &compactStore{values: map[string]any{
+		CompactInstructionsModeKey: "custom",
+		"assistant":                map[string]any{"compact_instructions_mode": "none"},
+	}}
+	if got := ReadCompact(context.Background(), st); got.Mode != CompactInstructionsModeCustom {
+		t.Fatalf("new key mode = %q, want custom", got.Mode)
+	}
+}
+
+func TestCompactReadLegacyBlobAllFields(t *testing.T) {
+	st := &compactStore{values: map[string]any{
+		"assistant": map[string]any{
+			"compact_instructions_mode":   "custom",
+			"compact_instructions_custom": "use my rules",
+			"compact_summary_max_bytes":   8192,
+		},
+	}}
+	got := ReadCompact(context.Background(), st)
+	if got.Mode != "custom" || got.Custom != "use my rules" || got.MaxBytes != 8192 {
+		t.Fatalf("legacy fields not read: %+v", got)
+	}
+
+	// An explicit 0 ceiling in the legacy blob stays "no cap" rather than the 4096 default.
+	st0 := &compactStore{values: map[string]any{
+		"assistant": map[string]any{"compact_summary_max_bytes": 0},
+	}}
+	if got := ReadCompact(context.Background(), st0); got.MaxBytes != 0 {
+		t.Fatalf("legacy zero cap = %d, want 0", got.MaxBytes)
 	}
 }
 
