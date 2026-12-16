@@ -90,10 +90,12 @@ const maxBodylessIDs = 50
 func (c *searchCoverage) full() bool { return c != nil && c.total >= c.maxCount }
 
 func (c *searchCoverage) match(rel, raw string) {
-	if c == nil || c.full() {
+	if c == nil {
 		return
 	}
-	c.total++
+	if !c.full() {
+		c.total++
+	}
 	if len(c.ids) >= maxBodylessIDs {
 		return
 	}
@@ -101,7 +103,7 @@ func (c *searchCoverage) match(rel, raw string) {
 	if !ok || (kind != KindDoc && kind != KindMeeting && kind != KindEvent) || c.seen[rel] {
 		return
 	}
-	c.seen[rel] = true
+
 	// Use the same snapshot that matched. Reopening by ID could observe a
 	// later version, and would perform a second disk read for every hit.
 	var it Item
@@ -114,6 +116,7 @@ func (c *searchCoverage) match(rel, raw string) {
 		it.ID = id
 	}
 	if it.MetadataOnly() {
+		c.seen[rel] = true
 		c.ids = append(c.ids, it.ID)
 	}
 }

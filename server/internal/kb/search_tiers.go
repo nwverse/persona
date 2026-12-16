@@ -257,7 +257,7 @@ func (e *Engine) collectTiered(ws []string, fileKeeps func(string) bool, filter 
 		}
 		last := b.hits[limit-1]
 		at, err := time.Parse(time.DateOnly, strings.TrimSuffix(d.name, ".md"))
-		return err != nil || !at.Before(last.Recency) && searchDecay(now, at) >= last.Score
+		return err != nil || compareHits(tieredHit{Hit: Hit{Path: d.rel}, Recency: at, Score: searchDecay(now, at)}, last) < 0
 	}
 
 	type candidate struct {
@@ -266,7 +266,15 @@ func (e *Engine) collectTiered(ws []string, fileKeeps func(string) bool, filter 
 		score float64
 	}
 	workers := max(1, min(8, runtime.NumCPU()))
-	scanEnts := func(l []*dirEnt, days bool) {
+	scanEnts := func(l []*dirEnt, days bool, capacity int) {
+		if days && filter == nil {
+			for _, d := range l {
+				if d.kind == KindChat && dayCanRank(d) && (skipPath == nil || !skipPath(d.rel)) {
+					scanFile(d.path, d.rel)
+				}
+			}
+			return
+		}
 		for len(l) > 0 {
 			part := l[:min(1024, len(l))]
 			l = l[len(part):]
@@ -317,9 +325,9 @@ func (e *Engine) collectTiered(ws []string, fileKeeps func(string) bool, filter 
 				if c.score > 0 && (coverage == nil || coverage.full()) {
 					kind, _ := searchEntity(d.rel)
 					layer := searchLayerOf(d.rel)
-					if b := buckets[bucketKey{kind, layer}]; b != nil && len(b.hits) == limit {
+					if b := buckets[bucketKey{kind, layer}]; b != nil && len(b.hits) >= capacity {
 						best := tieredHit{Hit: Hit{Path: d.rel}, Score: c.score, Layer: layer, Recency: time.Unix(0, c.st.mod)}
-						if compareHits(best, b.hits[limit-1]) >= 0 {
+						if compareHits(best, b.hits[capacity-1]) >= 0 {
 							continue
 						}
 					}
@@ -334,7 +342,35 @@ func (e *Engine) collectTiered(ws []string, fileKeeps func(string) bool, filter 
 		}
 	}
 
-	scanEnts(o.files, false)
+	if messages && (kindFilter == "" || kindFilter == KindChat) {
+		scanEnts(o.days, true, limit)
+	}
+	var derived []*dirEnt
+	files := o.files
+	if strict && kindFilter == "" {
+		files = make([]*dirEnt, 0, len(o.files))
+		for _, d := range o.files {
+			if (d.kind == KindProject || d.kind == KindTopic) && (d.name == "summary.md" || d.name == "log.md") {
+				derived = append(derived, d)
+			} else {
+				files = append(files, d)
+			}
+		}
+	}
+	scanEnts(files, false, limit)
+	// If enough originals from non-curated kinds already match, derived
+	// pages cannot backfill. Keep a full pool when layers share entities.
+	n := 0
+	for k, b := range buckets {
+		if k.kind != KindProject && k.kind != KindTopic {
+			n += len(b.hits)
+		}
+	}
+	capacity := limit
+	if n >= limit && buckets[bucketKey{KindProject, layerOriginal}] == nil && buckets[bucketKey{KindTopic, layerOriginal}] == nil {
+		capacity = max(1, derivedQuota(limit, 1))
+	}
+	scanEnts(derived, false, capacity)
 	if kindFilter == "" {
 		for _, dir := range extraDirs {
 			_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
@@ -357,10 +393,7 @@ func (e *Engine) collectTiered(ws []string, fileKeeps func(string) bool, filter 
 				return nil
 			})
 		}
-		scanEnts(o.moments, false)
-	}
-	if messages && (kindFilter == "" || kindFilter == KindChat) {
-		scanEnts(o.days, true)
+		scanEnts(o.moments, false, limit)
 	}
 	var out []tieredHit
 	for _, b := range buckets {
