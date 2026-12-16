@@ -87,6 +87,12 @@ func TestTaskOutcomesWindowDeliveryPartitionCounterexamples(t *testing.T) {
 			st.sup = append(st.sup, *s.sup)
 		}
 	}
+	// Proven first dispatch for B and C at the link time; A/D have no routing
+	// evidence, so their duration must stay null even though done_at exists.
+	st.firstDispatches = map[string]time.Time{
+		"b_delivered_reworked": link,
+		"c_delivered_outside":  link,
+	}
 	d := newTaskTestDevices(st)
 	ans, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
 	if err != nil {

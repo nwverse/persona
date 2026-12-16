@@ -72,14 +72,21 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 		},
 		sup: []db.TodoSupervisionRow{{
 			TodoID: "t2", State: "accepted",
+			// Rework verdict 03:00 triggers the hand-off; accepted 03:20 is the
+			// first review inside the hand-off interval (escalation 03:05).
 			Reviews: json.RawMessage(`[{"at":"2026-12-16T03:00:00Z","verdict":"rework","quality_defect":true},{"at":"2026-12-16T03:20:00Z","verdict":"accepted"}]`),
 		}},
 		events: []db.WorkEvent{
-			{At: base.Add(20 * time.Minute), Kind: "todo_reopened", Detail: map[string]any{"todo": "t2"}},
-			{At: base.Add(25 * time.Minute), Kind: "rework_escalated", Detail: map[string]any{"todo": "t2"}},
-			{At: base.Add(30 * time.Minute), Kind: "handoff_taken", Detail: map[string]any{"todo": "t2"}},
-			{At: base.Add(35 * time.Minute), Kind: "task_reviewed", Detail: map[string]any{"todo": "t2", "verdict": "accepted"}},
+			{At: base.Add(20 * time.Minute), Kind: "todo_reopened", Detail: map[string]any{"todo": "t2", "done_by": "review"}},
+			{At: base.Add(65 * time.Minute), Kind: "rework_escalated", Detail: map[string]any{"todo": "t2", "round": 2, "action": "next", "to_model": "sol"}},
+			// Real handoff_taken shape: no todo correlation (message delivery
+			// latency), so it must never count as a quality hand-off for t2.
+			{At: base.Add(70 * time.Minute), Kind: "handoff_taken", Detail: map[string]any{"kind": "return", "handed_at": "2026-12-16T03:10:00Z"}},
+			{At: base.Add(80 * time.Minute), Kind: "task_reviewed", Detail: map[string]any{"todo": "t2", "verdict": "accepted"}},
 		},
+		// Authoritative dispatch evidence: t2's first active routing is the
+		// link time 01:30, so dispatch→accepted(03:20) stays 6600s.
+		firstDispatches: map[string]time.Time{"t2": link},
 	}
 	d := newTaskTestDevices(st)
 	ans, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
@@ -176,11 +183,17 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 	if o.QualityReworks != 1 || o.FirstPass || o.AcceptanceCount != 1 {
 		t.Fatalf("t2 acceptance/rework wrong: %+v", o)
 	}
-	if o.Retries != 1 || o.Upgrades != 1 || o.Handoffs != 1 {
-		t.Fatalf("t2 event counters wrong: retries=%d upgrades=%d handoffs=%d", o.Retries, o.Upgrades, o.Handoffs)
+	// Lifecycle reopen is not a proven same-route retry; the real
+	// handoff_taken carries no todo and is not a quality hand-off. Exactly one
+	// rework_escalated hand-off is matched to its first accepted re-review.
+	if o.Retries != 0 {
+		t.Fatalf("reopen must not count as same-route retry: %+v", o)
 	}
-	if o.UpgradeResolved == nil || !*o.UpgradeResolved {
-		t.Fatalf("t2 upgrade resolution must be true: %+v", o.UpgradeResolved)
+	if o.Upgrades != 1 || o.Handoffs != 1 {
+		t.Fatalf("quality hand-off counters wrong: upgrades=%d handoffs=%d", o.Upgrades, o.Handoffs)
+	}
+	if o.UpgradeConcluded != 1 || o.UpgradeFirstPassed != 1 || o.UpgradeUnresolved != 0 {
+		t.Fatalf("per-hand-off resolution wrong: %+v", o)
 	}
 
 	// AGY: attributed tokens present, served fields null, coverage exposes the
@@ -296,9 +309,17 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 			t.Fatalf("internal todo key leaked in event detail: %+v", ev)
 		}
 	}
-	for _, want := range []string{"retry", "upgrade", "handoff", "acceptance"} {
+	// Reopen -> retry, rework escalation -> upgrade, accepted review ->
+	// acceptance. The real todo-less handoff_taken is message delivery and must
+	// not surface as a task handoff event.
+	for _, want := range []string{"retry", "upgrade", "acceptance"} {
 		if !kinds[want] {
 			t.Fatalf("event kind %s missing from %+v", want, kinds)
+		}
+	}
+	for _, ev := range detailT2.Events {
+		if ev.Kind == "handoff" {
+			t.Fatalf("todo-less message handoff must not become a task handoff event: %+v", ev)
 		}
 	}
 }
