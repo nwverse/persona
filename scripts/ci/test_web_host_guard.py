@@ -129,6 +129,193 @@ class WebHostTests(unittest.TestCase):
             with self.subTest(edit=edit[:90]):
                 self.assertTrue(compare(before, source.replace(choice, edit)))
 
+    PROJECTION_HOST = "web/src/views/assistant/TaskOutcomesProbe.tsx"
+    PROJECTION_BINDING = "web/src/views/assistant/task-outcomes-placements.ts"
+    PROJECTION_ENTRY = "core/usage.task-outcomes.filters"
+
+    def _projection_files(self, host_button, binding_extra="", gate_field="filtersVisible",
+                          const="TASK_OUTCOMES_FILTERS", project="projectTaskOutcomes",
+                          binding_default="hidden"):
+        binding = f'''import type {{ PublicPlacements }} from "../../lib/ui-placements-client";
+import {{ projectUIPlacements, webUIPlacementScope }} from "../../lib/ui-placements-projection";
+export const TASK_OUTCOMES_REGION = "core/usage.task-outcomes";
+export const {const} = "{self.PROJECTION_ENTRY}";
+export const taskOutcomesPlacementBinding = {{
+  region: TASK_OUTCOMES_REGION,
+  entries: {{ [{const}]: {{ defaultVisibility: "{binding_default}" }} }},
+}} as const;
+export function {project}(placements: PublicPlacements | undefined) {{
+  const bucket = projectUIPlacements(placements?.layout, placements?.recommendation, webUIPlacementScope("regular"))
+    .find((item) => item.region_id === TASK_OUTCOMES_REGION);
+  const vis = new Map();
+  for (const entry of bucket?.entries ?? []) if (entry.visibility) vis.set(entry.id, entry.visibility);
+  return {{ {gate_field}: vis.get({const}) !== "hidden" }};
+}}
+{binding_extra}
+'''
+        host = f'''import {{ {project}, {const} }} from "./task-outcomes-placements";
+export function TaskOutcomesProbe({{ p, setFilter }}) {{
+  const projected = {project}(undefined);
+  return <section>{{ projected.{gate_field} && ({host_button}) }}</section>;
+}}
+'''
+        return {self.PROJECTION_HOST: host, self.PROJECTION_BINDING: binding}
+
+    def _projection_facts(self, host=None, hidden=True):
+        return {self.PROJECTION_ENTRY: {"hidden": hidden,
+                                        "hosts": frozenset({host or self.PROJECTION_HOST}),
+                                        "region": "core/usage.task-outcomes"}}
+
+    def test_registered_projection_control_is_credited_one_to_one(self):
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        button = ('<button type="button" data-ui-placement={TASK_OUTCOMES_FILTERS} '
+                  'onClick={() => setFilter("all")}>All</button>')
+        files = self._projection_files(button)
+        facts = self._projection_facts()
+        old, _ = guard.page_entries({}, self.parse, owners, catalog, projection_facts=facts)
+        new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+        self.assertEqual(guard.violations(old, new), [])
+
+    def test_projection_credit_rejects_each_failure_shape(self):
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        good = ('<button type="button" data-ui-placement={TASK_OUTCOMES_FILTERS} '
+                'onClick={() => setFilter("all")}>All</button>')
+        cases = {
+            # No binding attribute at all: bare control.
+            "bare": '<button type="button" onClick={() => setFilter("all")}>All</button>',
+            # Fabricated string id that the trusted facts do not know.
+            "fabricated": ('<button type="button" data-ui-placement="core/usage.task-outcomes.bogus" '
+                          'onClick={() => setFilter("all")}>All</button>'),
+            # Negated gate would show the control when the entry is hidden by default.
+            "negated-gate": good.replace("projected.filtersVisible &&", "!projected.filtersVisible &&"),
+            # Widened condition: an unrelated always-true sibling gate.
+            "widened-gate": good,
+        }
+        # Build each variant with the exact gate text the host uses.
+        variant_files = {}
+        for name, button in cases.items():
+            if name == "negated-gate":
+                files = self._projection_files(button)
+                files[self.PROJECTION_HOST] = files[self.PROJECTION_HOST].replace(
+                    "projected.filtersVisible &&", "!projected.filtersVisible &&")
+            elif name == "widened-gate":
+                files = self._projection_files(
+                    '<button type="button" data-ui-placement={TASK_OUTCOMES_FILTERS} '
+                    'onClick={() => setFilter("all")}>All</button>')
+                files[self.PROJECTION_HOST] = files[self.PROJECTION_HOST].replace(
+                    "projected.filtersVisible && (",
+                    "true && projected.filtersVisible && (")
+            else:
+                files = self._projection_files(button)
+            variant_files[name] = files
+        facts = self._projection_facts()
+        for name, files in variant_files.items():
+            with self.subTest(shape=name):
+                old, _ = guard.page_entries({}, self.parse, owners, catalog, projection_facts=facts)
+                new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+                self.assertTrue(guard.violations(old, new), name)
+
+    def test_projection_credit_rejects_duplicate_mount_and_wrong_host_or_default(self):
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        button = ('<button type="button" data-ui-placement={TASK_OUTCOMES_FILTERS} '
+                  'onClick={() => setFilter("all")}>All</button>')
+        facts = self._projection_facts()
+        # Two mount sites for one entry: the second occurrence must still fail.
+        files = self._projection_files("<>{" + button + "}{" + button + "}</>")
+        old, _ = guard.page_entries({}, self.parse, owners, catalog, projection_facts=facts)
+        new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+        self.assertTrue(guard.violations(old, new))
+        # A host outside the registered migratedHosts is not authorized.
+        other = "web/src/views/assistant/OtherPage.tsx"
+        files = self._projection_files(button)
+        old, _ = guard.page_entries({}, self.parse, owners, catalog, projection_facts=facts)
+        new, _ = guard.page_entries(files, self.parse, owners, catalog,
+                                    projection_facts=self._projection_facts(host=other))
+        self.assertTrue(guard.violations(old, new))
+        # Trusted default is not hidden (exposed by the owner or catalog drift): no credit.
+        old, _ = guard.page_entries({}, self.parse, owners, catalog,
+                                    projection_facts=self._projection_facts(hidden=False))
+        new, _ = guard.page_entries(files, self.parse, owners, catalog,
+                                    projection_facts=self._projection_facts(hidden=False))
+        self.assertTrue(guard.violations(old, new))
+        # Typed binding itself says pinned while the trusted facts say hidden: mismatch fails.
+        files = self._projection_files(button, binding_default="pinned")
+        old, _ = guard.page_entries({}, self.parse, owners, catalog, projection_facts=facts)
+        new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+        self.assertTrue(guard.violations(old, new))
+
+    def test_two_credentialed_entries_cannot_offset_eight_raw_controls(self):
+        # The spike's real shape: eight new raw controls plus two fully credentialed
+        # entries. The two registrations must offset only their own two controls; the
+        # eight raw controls must all still fail.
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        filters_entry = self.PROJECTION_ENTRY
+        detail_entry = "core/usage.task-outcomes.open-detail"
+        credited_filters = ('<button type="button" data-ui-placement={TASK_OUTCOMES_FILTERS} '
+                           'onClick={() => setFilter("all")}>All</button>')
+        credited_detail = ('<button type="button" data-ui-placement={TASK_OUTCOMES_OPEN_DETAIL} '
+                          'onClick={() => open(row)}>Open</button>')
+        raw_controls = "".join(
+            f'<button type="button" onClick={{() => run{i}()}}>Raw{i}</button>' for i in range(8))
+        binding = f'''export const TASK_OUTCOMES_REGION = "core/usage.task-outcomes";
+export const TASK_OUTCOMES_FILTERS = "{filters_entry}";
+export const TASK_OUTCOMES_OPEN_DETAIL = "{detail_entry}";
+export const taskOutcomesPlacementBinding = {{
+  region: TASK_OUTCOMES_REGION,
+  entries: {{
+    [TASK_OUTCOMES_FILTERS]: {{ defaultVisibility: "hidden" }},
+    [TASK_OUTCOMES_OPEN_DETAIL]: {{ defaultVisibility: "hidden" }},
+  }},
+}} as const;
+export function projectTaskOutcomes() {{
+  return {{
+    filtersVisible: vis.get(TASK_OUTCOMES_FILTERS) !== "hidden",
+    openDetailVisible: vis.get(TASK_OUTCOMES_OPEN_DETAIL) !== "hidden",
+  }};
+}}
+'''
+        host = (f'import {{ projectTaskOutcomes, TASK_OUTCOMES_FILTERS, TASK_OUTCOMES_OPEN_DETAIL }} '
+                f'from "./task-outcomes-placements";\n'
+                f'export function S({{ setFilter, open, run0, run1, run2, run3, run4, run5, run6, run7 }}) {{\n'
+                f'  const projected = projectTaskOutcomes();\n'
+                f'  return <section>'
+                f'{{projected.filtersVisible && ({credited_filters})}}'
+                f'{{projected.openDetailVisible && ({credited_detail})}}'
+                f'{raw_controls}</section>;\n'
+                f'}}')
+        files = {self.PROJECTION_HOST: host, self.PROJECTION_BINDING: binding}
+        facts = self._projection_facts()
+        facts[detail_entry] = {"hidden": True,
+                                "hosts": frozenset({self.PROJECTION_HOST}),
+                                "region": "core/usage.task-outcomes"}
+        new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+        failures = guard.violations([], new)
+        raw_failures = [f for f in failures if any(f"Raw{i}" in f or f"run{i}" in f for i in range(8))]
+        self.assertEqual(len(raw_failures), 8, failures)
+        self.assertFalse(any("projection control" in f for f in failures), failures)
+
+    def test_projection_facts_correlate_registry_with_go_defaults(self):
+        registry = '''export const WEB_UI_PLACEMENT_REGISTRY = {
+  "shell.usage": [
+    {
+      ...items("core/usage.task-outcomes",
+        "core/usage.task-outcomes.filters", "core/usage.task-outcomes.open-detail"),
+      migratedHosts: ["web/src/views/assistant/TokenUsagePage.tsx"],
+    },
+  ],
+} as const;'''
+        from ui_governance.parity import Default
+        go = {("core/usage.task-outcomes", "core/usage.task-outcomes.filters"): Default(True, "hidden"),
+              ("core/usage.task-outcomes", "core/usage.task-outcomes.open-detail"): Default(True, "hidden")}
+        facts = guard.projection_facts(registry, go)
+        self.assertEqual(facts["core/usage.task-outcomes.filters"]["hidden"], True)
+        self.assertIn("web/src/views/assistant/TokenUsagePage.tsx",
+                      facts["core/usage.task-outcomes.filters"]["hosts"])
+
     def test_declared_script_owners_have_live_actions(self):
         catalog = slots.local()
         owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))

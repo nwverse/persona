@@ -132,6 +132,160 @@ function scope(body, offers) {
   return { values, writes, returns, projected };
 }
 
+// Top-level string constants, e.g. `export const X = "core/x"`. Used to resolve
+// a `data-ui-placement={X}` reference to its stable wire ID without executing code.
+function stringConstants(source) {
+  const constants = Object.create(null);
+  for (const statement of source.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const item of statement.declarationList.declarations) {
+      const value = unwrap(item.initializer);
+      if (value && ts.isStringLiteralLike(value)) constants[item.name.text] = value.text;
+    }
+  }
+  return constants;
+}
+
+// Generic typed placement binding: `const XPlacementBinding = { region, entries: { [ID]: { defaultVisibility } } }`.
+// Returns the region/entry/default triples a trusted checker can correlate with the Go catalog.
+function placementBindings(source, constants) {
+  const out = [];
+  for (const statement of source.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const item of statement.declarationList.declarations) {
+      if (!/PlacementBinding$/.test(item.name.text)) continue;
+      const value = unwrap(item.initializer);
+      if (!value || !ts.isObjectLiteralExpression(value)) continue;
+      const fields = props(value);
+      const regionRef = fields.region;
+      const region = regionRef ? (ts.isStringLiteralLike(regionRef) ? regionRef.text : constants[ref(regionRef)] || "") : "";
+      const entriesField = fields.entries;
+      if (!entriesField || !ts.isObjectLiteralExpression(entriesField)) continue;
+      const entries = [];
+      for (const member of entriesField.properties) {
+        if (!ts.isPropertyAssignment(member)) continue;
+        const keyNode = member.name;
+        let entryId = "";
+        let entryConst = "";
+        if (ts.isStringLiteralLike(keyNode)) entryId = keyNode.text;
+        else if (ts.isIdentifier(keyNode) || ts.isComputedPropertyName(keyNode)) {
+          const name = ts.isComputedPropertyName(keyNode) ? ref(keyNode.expression) : keyNode.text;
+          entryConst = name;
+          entryId = constants[name] || "";
+        }
+        const body = unwrap(member.initializer);
+        let defaultVisibility = "";
+        if (body && ts.isObjectLiteralExpression(body)) {
+          const dv = props(body).defaultVisibility;
+          if (dv) defaultVisibility = ts.isStringLiteralLike(dv) ? dv.text : ref(dv);
+        }
+        if (entryId) entries.push({ entry: entryId, const: entryConst, defaultVisibility });
+      }
+      if (region && entries.length) out.push({ name: item.name.text, region, entries });
+    }
+  }
+  return out;
+}
+
+// Map each returned projection field to the entry constant whose visibility drives it.
+// Matches the conservative shape `{ field: vis.get(ENTRY_CONST) !== "hidden" }` and
+// direct boolean returns; anything less specific yields no claim (fail closed).
+// Also returns the set of project* builder names found in the module.
+function projectionGates(source) {
+  const gates = Object.create(null);
+  const builders = new Set();
+  function scan(fn, name) {
+    if (!fn || !fn.body) return;
+    if (name) builders.add(name);
+    for (const ret of fn.body.statements) {
+      if (!ts.isReturnStatement(ret) || !ret.expression || !ts.isObjectLiteralExpression(ret.expression)) continue;
+      for (const member of ret.expression.properties) {
+        if (!ts.isPropertyAssignment(member) || !member.name.text) continue;
+        const entryConst = visibilityEntryConst(unwrap(member.initializer));
+        if (entryConst) gates[member.name.text] = entryConst;
+      }
+    }
+  }
+  for (const statement of source.statements) {
+    if (ts.isFunctionDeclaration(statement) && /^project/.test(statement.name?.text || "")) {
+      scan(statement, statement.name.text);
+    } else if (ts.isVariableStatement(statement)) {
+      for (const item of statement.declarationList.declarations) {
+        if (!/^project/.test(item.name.text)) continue;
+        const init = unwrap(item.initializer);
+        if (init && functionNode(init)) scan(init, item.name.text);
+      }
+    }
+  }
+  return { gates, builders: [...builders] };
+}
+
+// `const p = projectXxx(...)` or `const p = useMemo(() => projectXxx(...), deps)` maps a
+// projection result variable to its builder function. The binding usually lives inside a
+// component body, so walk the whole tree. Only the direct, static shapes are accepted.
+function projectionVariables(source) {
+  const vars = Object.create(null);
+  function builderName(init) {
+    init = unwrap(init);
+    if (!init) return "";
+    if (ts.isCallExpression(init) && /^project/.test(ref(init.expression))) return ref(init.expression);
+    if (ts.isCallExpression(init) && /^(React\.)?useMemo$/.test(ref(init.expression))) {
+      const factory = unwrap(init.arguments[0]);
+      if (factory && functionNode(factory) && factory.body && ts.isBlock(factory.body)) {
+        const ret = factory.body.statements.find(s => ts.isReturnStatement(s));
+        if (ret && ret.expression) return builderName(ret.expression);
+      } else if (factory && functionNode(factory)) {
+        return builderName(factory.body);
+      }
+    }
+    return "";
+  }
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && node.initializer) {
+      const name = builderName(node.initializer);
+      if (name) vars[node.name.text] = name;
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  return vars;
+}
+
+// Extract the single projection gate from a JSX visibility condition. A credited
+// control may be gated only by its own projection field: any additional `&&` clause
+// (an unrelated boolean, a widened flag) means the condition was relaxed and the claim
+// is rejected. A leading `!` marks negation, which would show a hidden-by-default entry.
+function conditionProjectionField(condition, vars) {
+  const pieces = condition.split("&&").map(p => p.trim()).filter(Boolean);
+  if (pieces.length !== 1) return null;
+  const match = pieces[0].match(/^(!?)\s*([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\b$/);
+  if (!match || !vars[match[2]]) return null;
+  return { var: match[2], field: match[3], project: vars[match[2]], negated: match[1] === "!" };
+}
+
+function visibilityEntryConst(node) {
+  node = unwrap(node);
+  if (!node) return "";
+  // vis.get(ENTRY) !== "hidden" / === "pinned" etc.
+  if (ts.isBinaryExpression(node)) {
+    const left = unwrap(node.left);
+    if (ts.isCallExpression(left) && ts.isPropertyAccessExpression(left.expression) &&
+        left.expression.name.text === "get" && left.arguments.length === 1) {
+      const arg = left.arguments[0];
+      return ts.isIdentifier(arg) ? arg.text : "";
+    }
+    return visibilityEntryConst(node.left) || visibilityEntryConst(node.right);
+  }
+  if (ts.isCallExpression(node)) {
+    const callee = node.expression;
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === "get" && node.arguments.length === 1) {
+      const arg = node.arguments[0];
+      return ts.isIdentifier(arg) ? arg.text : "";
+    }
+  }
+  return "";
+}
+
 function placementBinding(source, binding, regionId) {
   const constants = new Map();
   for (const statement of source.statements) {
@@ -244,9 +398,10 @@ function rowMark(node, rows, condition, claimedPlacements) {
   }
 }
 
-function discover(source, imports, line, offers, rows) {
+function discover(source, imports, line, offers, rows, facts = {}) {
   const entries = [], filters = [];
   const claimedPlacements = new Set();
+  const projectionVars = facts.projectionVars || {};
   const lists = /(?:actions?|tools?|buttons?|filters?|options?|tabs?|shortcuts?|menus?|menuItems|commands?|categories|badges?|features?|toolbar|overflow)$/i;
   const component = /(?:Button|Toggle|Switch|Shortcut|MenuItem|Action|Link|Badge|FilterChip|Launcher)$/;
   function add(node, kind, fields = {}, value = "", local = "", supplier = "") {
@@ -259,8 +414,20 @@ function discover(source, imports, line, offers, rows) {
     const condition = [visibility(node), guard && guard + "=" + compact(fields[guard])].filter(Boolean).join(" && ");
     const mark = rows && jsx(node) && (kind === "mount" || kind.endsWith("Badge"))
       ? rowMark(node, rows, condition, claimedPlacements) : undefined;
-    entries.push({ kind, id: id || value, owner: supplier || ref(owner?.name), position, condition, mark,
-      target: operation(fields), local, line: line(node) });
+    const entry = { kind, id: id || value, owner: supplier || ref(owner?.name), position, condition, mark,
+      target: operation(fields), local, line: line(node) };
+    // Cross-file projection correspondence is closed in Python from the parsed
+    // binding module. Here we only record the raw references the checker can prove.
+    const attr = fields["data-ui-placement"] ?? fields.placementId;
+    if (attr) {
+      const claim = {};
+      if (ts.isIdentifier(attr)) claim.placementConst = attr.text;
+      else if (ts.isStringLiteralLike(attr)) claim.placementLiteral = attr.text;
+      const gate = conditionProjectionField(condition, projectionVars);
+      if (gate) claim.gate = gate;
+      if (Object.keys(claim).length) entry.projectionRef = claim;
+    }
+    entries.push(entry);
     if (kind === "button" && fields["data-ui-placement"]) entries.at(-1).preview = previewChoice(node, fields);
   }
   // The workbench renders a selectable sample of the registered entry.
@@ -552,8 +719,14 @@ function analyze(path, text, config, optional) {
     registered = placementBinding(source, "conversationHeaderPlacementBinding", "core/conversation.header");
   if (path === config.sidebarPlacements)
     registered = placementBinding(source, "sidebarConversationsPlacementBinding", "core/navigation.sidebar-conversations");
-  return { imports, exports, stars, components, slot, supplied, registered,
-    ...discover(source, imports, line, offers, config.rowHosts?.[path]) };
+  const constants = stringConstants(source);
+  const projectionBindings = placementBindings(source, constants);
+  const gateInfo = projectionGates(source);
+  const projectionVars = projectionVariables(source);
+  return { imports, exports, stars, components, slot, supplied, registered, constants,
+    projectionBindings, projectionGates: gateInfo.gates, projectionBuilders: gateInfo.builders,
+    projectionVars,
+    ...discover(source, imports, line, offers, config.rowHosts?.[path], { projectionVars }) };
 }
 
 for await (const line of createInterface({ input: process.stdin })) {
