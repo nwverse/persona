@@ -252,9 +252,12 @@ func (e readExtension) ReadOffers(context.Context) map[string]assistantwire.Read
 func (e readExtension) ToolAccess(name string) (bool, bool) {
 	return name == "extx_find", name == "extx_find"
 }
-func (e readExtension) CallTool(ctx context.Context, _, _, name string, _ json.RawMessage, assistant bool) (proto.ToolResult, bool) {
+func (e readExtension) CallTool(ctx context.Context, mid, sid, name string, _ json.RawMessage, assistant bool) (proto.ToolResult, bool) {
+	if name != "extx_find" {
+		return proto.ToolResult{}, false
+	}
 	source, _, _, ok := connector.DelegatedReadOf(ctx, name)
-	return proto.TextResult("worker read", !ok || source != "ext:example" || assistant || connector.OwnerCallerOf(ctx)), true
+	return proto.TextResult("worker read", !ok || !connector.VerifyDelegation(ctx, mid, sid, name) || source != "ext:example" || assistant || connector.OwnerCallerOf(ctx)), true
 }
 
 func TestFleetDelegatedReads(t *testing.T) {
@@ -264,13 +267,16 @@ func TestFleetDelegatedReads(t *testing.T) {
 	if _, err := s.runTool(ctx, "server", "conv1", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"Review the notes","read_scopes":{"tools":["extx_find"]}}`)); err != nil {
 		t.Fatal(err)
 	}
-	if !toolListed(s.sessionMCPTools(ctx, "box", "s1", false, false), "extx_find") {
-		t.Fatal("missing delegated read")
-	}
-	if got := s.mcpCall(ctx, "box", "s1", "extx_find", json.RawMessage(`{}`), false); got.IsError {
-		t.Fatal(got)
-	}
-	if got := s.mcpCall(ctx, "box", "other", "extx_find", json.RawMessage(`{}`), false); !got.IsError {
-		t.Fatal("grant crossed sessions")
+	checkWorkerRead(t, s, "box", "s1", true)
+	checkWorkerRead(t, s, "box", "other", false)
+}
+
+func checkWorkerRead(t *testing.T, s *Service, mid, sid string, want bool) {
+	t.Helper()
+	ctx := t.Context()
+	listed := toolListed(s.sessionMCPTools(ctx, mid, sid, false, false), "extx_find")
+	got := s.mcpCall(ctx, mid, sid, "extx_find", json.RawMessage(`{}`), false)
+	if listed != want || got.IsError == want || want && resultText(got) != "worker read" {
+		t.Fatalf("%s/%s: want read=%v, listed=%v, call=%+v", mid, sid, want, listed, got)
 	}
 }

@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -792,6 +793,7 @@ func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMe
 		}
 		if chat {
 			ctx = connectorwire.WithGroupRead(ctx)
+			args = bytes.TrimSpace(args)
 		}
 	}
 	if c == nil || !permittedWriter(ctx, c, name) {

@@ -526,7 +526,11 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				if folded {
 					out["folding"] = true
 					if !p.Assistant && !guest && session != "" {
-						out["read_hints"] = readAccess(s).Hints(ctx, machine, session, tools, visibility)
+						mid := s.canonical(machine)
+						task, _ := s.taskOf(ctx, mid, session)
+						if policy := s.todoPolicy(ctx, task); !policy.HideFromExtensions && !policy.DenyMainRead {
+							out["read_hints"] = readAccess(s).Hints(ctx, mid, session, tools, visibility)
+						}
 					}
 				}
 			} else {

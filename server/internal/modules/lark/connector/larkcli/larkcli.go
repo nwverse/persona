@@ -231,13 +231,13 @@ func (c *Connector) chats(ctx context.Context, args json.RawMessage) (string, er
 		// documented L2 fallback for both the old default and recent filter.
 		page, err := c.runner.ListChats(ctx, a.Limit)
 		if err == nil {
-			page = c.filterReplyChats(page)
+			page = c.filterReplyChats(ctx, page)
 		}
 		return marshal(page, err)
 	case "at_me":
 		page, err := c.runner.ListChatsAtMe(ctx, a.Limit)
 		if err == nil {
-			page = c.filterReplyChats(page)
+			page = c.filterReplyChats(ctx, page)
 		}
 		return marshal(page, err)
 	default:
@@ -295,11 +295,14 @@ func (c *Connector) search(ctx context.Context, args json.RawMessage) (string, e
 	if strings.TrimSpace(a.Query) == "" {
 		return "", fmt.Errorf("query is required")
 	}
+	if connectorwire.GroupRead(ctx) && a.Kind != "" && a.Kind != "messages" && a.Kind != "chats" {
+		return "", errReplyVisibilityDenied
+	}
 	raw, err := c.runner.Search(ctx, a.Kind, a.Query)
 	if err != nil {
 		return "", err
 	}
-	return c.filterReplySearch(a.Kind, raw)
+	return c.filterReplySearch(ctx, a.Kind, raw)
 }
 
 func marshal(value any, err error) (string, error) {

@@ -1,6 +1,7 @@
 package inboxvisibility
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
@@ -33,14 +34,18 @@ func (c *Component) readBoundary(ctx context.Context, name string, args json.Raw
 		return b, false
 	}
 	b = readBoundary{source: source, kind: kind, allowed: allowed, cfg: assistantwire.InboxVisibilityConfig{Sources: []string{source}, DirectChats: true}}
-	if cfg := fresh.Visibility; cfg.AppliesTo(source) {
+	if cfg := fresh.Visibility; cfg != nil && (len(cfg.Sources) == 0 || cfg.AppliesTo(source)) {
 		b.cfg.Chats = cfg.Chats
+	}
+	if len(bytes.TrimSpace(args)) == 0 {
+		args = json.RawMessage(`{}`)
 	}
 	var fields map[string]json.RawMessage
 	if jsonv2.Unmarshal(args, &fields) != nil || fields == nil {
 		return b, false
 	}
 	var target, search string
+	var seenKind bool
 	for key, raw := range fields {
 		var value string
 		switch strings.ToLower(key) {
@@ -52,9 +57,10 @@ func (c *Component) readBoundary(ctx context.Context, name string, args json.Raw
 			}
 			target = value
 		case "kind":
-			if json.Unmarshal(raw, &search) != nil {
+			if key != strings.ToLower(key) || seenKind || bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, &search) != nil || search != strings.TrimSpace(search) {
 				return b, false
 			}
+			seenKind = true
 		}
 	}
 	if target != "" {

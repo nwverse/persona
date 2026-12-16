@@ -283,13 +283,13 @@ func TestReplyVisibilityChatTotalLegacyAndFiltered(t *testing.T) {
 		{ChatID: "oc_example_group", ChatType: "group"},
 		{ChatID: "oc_example_dm", ChatType: "p2p"},
 	}}
-	got := c.filterReplyChats(page)
+	got := c.filterReplyChats(t.Context(), page)
 	if got.Total != 120 || len(got.Chats) != 2 {
 		t.Fatalf("empty visibility changed the legacy upstream total: %+v", got)
 	}
 
 	setReplyVisibility(t, c, `{"inbox_exclude_direct_chats":true}`)
-	got = c.filterReplyChats(page)
+	got = c.filterReplyChats(t.Context(), page)
 	if got.Total != 1 || len(got.Chats) != 1 || got.Chats[0].ChatID != "oc_example_group" {
 		t.Fatalf("enabled visibility did not report the visible rows: %+v", got)
 	}
@@ -343,5 +343,34 @@ func TestDelegatedGroupReadWithDefaultSettings(t *testing.T) {
 	}
 	if _, err := c.Call(ctx, "larkcli_messages", json.RawMessage(`{"chat_id":"oc_example_group"}`)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDelegatedListsAndSearchFilterAtProvider(t *testing.T) {
+	ctx := connectorwire.WithGroupRead(t.Context())
+	c := testConnector(t, "success")
+	for _, name := range []string{"larkcli_chats", "larkcli_search"} {
+		args := json.RawMessage(`{"query":"example"}`)
+		if name == "larkcli_chats" {
+			args = json.RawMessage(`{}`)
+		}
+		got, err := c.Call(ctx, name, args)
+		if err != nil || !strings.Contains(got, "oc_example_group") || strings.Contains(got, "oc_example_dm") {
+			t.Fatalf("%s group read: %s, %v", name, got, err)
+		}
+		if name == "larkcli_search" {
+			t.Setenv("LARKCLI_FAKE_SCENARIO", "inbox_p2p")
+		}
+		got, err = c.Call(ctx, name, args)
+		if err != nil || strings.Contains(got, "oc_example_dm") {
+			t.Fatalf("%s private read: %s, %v", name, got, err)
+		}
+		got, err = c.Call(t.Context(), name, args)
+		if err != nil || !strings.Contains(got, "oc_example_dm") {
+			t.Fatalf("%s changed unscoped results: %s, %v", name, got, err)
+		}
+	}
+	if _, err := c.Call(ctx, "larkcli_search", json.RawMessage(`{"query":"example","kind":"docs"}`)); err == nil {
+		t.Fatal("unexpected document search")
 	}
 }
