@@ -8,6 +8,9 @@ import (
 	"strings"
 	"time"
 
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
+	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -358,4 +361,85 @@ func ownerMessageText(it proto.Item) string {
 		return ""
 	}
 	return strings.TrimSpace(stripContext(it.Text))
+}
+
+func dispatchKind(p *TaskPlan, t *PlanTask) string {
+	if p == nil || p.State != planStarted || p.ID == "" || p.ID != t.planID || t.planIndex < 0 || t.planIndex >= len(p.Tasks) {
+		return "unknown"
+	}
+	saved := p.Tasks[t.planIndex]
+	if t.TodoID == "" || saved.TodoID != t.TodoID || saved.TaskType != t.TaskType {
+		return "unknown"
+	}
+	switch saved.TaskType {
+	case "architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose":
+		return saved.TaskType
+	}
+	return "unknown"
+}
+
+func (s *Service) dispatchSnapshot(ctx context.Context, t *PlanTask, c dc.Config) (dc.Snapshot, error) {
+	p, err := s.loadPlan(ctx, t.planID)
+	if err != nil {
+		return dc.Snapshot{}, err
+	}
+	kind := dispatchKind(p, t)
+	material, err := visual.ReadDecisionSnapshot(ctx, s.store(), t.TodoID)
+	if err != nil || material.Todo() == nil || material.Todo().DoneAt != nil || material.Revision() == "" || len(c.Projects) > 0 && !slices.Contains(c.Projects, material.Todo().Project) {
+		return dc.Snapshot{}, dc.ErrRejected
+	}
+	run, err := s.readTodoRun(ctx, t.TodoID)
+	if err != nil || run == nil || t.run == nil || *run != *t.run {
+		return dc.Snapshot{}, dc.ErrRejected
+	}
+	attempt := fmt.Sprintf("%d.%d", run.ReopenEpoch, run.RunEpoch)
+	lock := t.Model != "" || t.Launcher != "" || t.Effort != "" || t.Channel != "" || t.Runtime != "" || t.Pool != "" || t.RolePipeline != nil || kind == "unknown" || kind == "research"
+	return dc.WithActionKey(dc.Snapshot{Todo: t.TodoID, Revision: dc.Digest(t.planID, attempt, material.Revision(), kind), Requirements: material.Revision(), Attempt: attempt, Policy: "v1", Phase: "initial", Kind: kind, Routes: append([]string{}, c.Routes[kind]...), Signal: "none", Locked: lock}), nil
+}
+
+func (s *Service) initialDispatch(ctx context.Context, t *PlanTask, params map[string]any) func(string, string, string, string) {
+	if t.planID == "" || t.run == nil || s.ext == nil {
+		return nil
+	}
+	return dc.Start(ctx, s.ext, t.Tier, s.getDispatchMode, func(ctx context.Context, c dc.Config) (dc.Snapshot, error) {
+		q, err := s.dispatchSnapshot(ctx, t, c)
+		if err == nil {
+			t.dispatchActionKey = q.Key
+		}
+		return q, err
+	}, s.workEvent, nil)
+}
+
+// Record the binding only after the normal membership write succeeded.
+// Usage can be enabled independently of dispatch observation.
+func (s *Service) recordDispatchBinding(ctx context.Context, t PlanTask, mid, sid string) {
+	if t.run == nil {
+		return
+	}
+	cfg := s.settings(ctx)
+	if cfg.UsageTaskOutcomes == nil || !*cfg.UsageTaskOutcomes {
+		return
+	}
+	todo, ok := s.todoNow(t.TodoID)
+	if !ok {
+		return
+	}
+	attempt := fmt.Sprintf("%d.%d", t.run.ReopenEpoch, t.run.RunEpoch)
+	key := t.dispatchActionKey
+	if key == "" {
+		key = dc.Digest(t.TodoID, attempt, mid, sid)
+	}
+	want := dc.Receipt{Model: t.Model, Effort: t.Effort}
+	if t.Dispatch != nil {
+		want.Model, want.Effort = t.Dispatch.Model, t.Dispatch.Effort
+	}
+	for _, a := range todo.Agents {
+		if a.MachineID != mid || a.SessionID != sid || a.ReleasedAt != nil {
+			continue
+		}
+		if detail, ok := dc.Evidence(db.TodoAgentRow{MachineID: mid, SessionID: sid, LinkedAt: a.LinkedAt, StartError: a.StartError, DismissedAt: a.DismissedAt}, t.TodoID, attempt, key, a.LinkedAt, want, dc.Receipt{}, "none"); ok {
+			s.workEvent(mid, sid, "dispatch_binding", detail)
+			return
+		}
+	}
 }

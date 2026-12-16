@@ -1,8 +1,11 @@
 package dispatchcontrol
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -44,4 +47,47 @@ func Parse(raw json.RawMessage) (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+type SettingStore interface {
+	Setting(context.Context, string, any) (bool, error)
+	PutSetting(context.Context, string, any) error
+}
+
+func ReadMode(ctx context.Context, st SettingStore) (string, error) {
+	var raw json.RawMessage
+	if st != nil {
+		found, err := st.Setting(ctx, settings.DispatchModeKey, &raw)
+		if err != nil {
+			return "", err
+		}
+		if found {
+			return string(raw), nil
+		}
+	}
+	return `{"mode":"off"}`, nil
+}
+func PrepareMode(ctx context.Context, st SettingStore, raw json.RawMessage) (string, string, func(context.Context) (string, error), error) {
+	cfg, err := Parse(raw)
+	if err != nil || cfg.Mode == "live" {
+		return "", "", nil, ErrRejected
+	}
+	before, err := ReadMode(ctx, st)
+	if err != nil {
+		return "", "", nil, err
+	}
+	after, _ := json.Marshal(cfg)
+	if before == string(after) {
+		return before, before, nil, nil
+	}
+	return before, string(after), func(ctx context.Context) (string, error) {
+		now, err := ReadMode(ctx, st)
+		if err != nil || now != before || st == nil {
+			return "", errors.New("dispatch settings changed or unavailable")
+		}
+		if err := st.PutSetting(ctx, settings.DispatchModeKey, json.RawMessage(after)); err != nil {
+			return "", err
+		}
+		return "Dispatch settings saved for future decisions", nil
+	}, nil
 }

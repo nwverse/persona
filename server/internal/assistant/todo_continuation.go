@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -500,4 +501,31 @@ func checkHandoffBrief(task *PlanTask, snapshot TodoContextHandoff) error {
 		return continuationScopeChanged(task.Continues)
 	}
 	return nil
+}
+
+// The manager supplies the checked owner handoff path. Advice cannot select
+// a launcher or send text to a worker.
+func (s *Service) dispatchExecutor() *dc.Executor {
+	return dc.NewExecutor(s.ext, s.store(), s.readTodoRun, s.getDispatchMode, s.ReworkProfile, s.ReworkRouting,
+		func(id, machine, session string) ([]string, bool) {
+			todo, ok := s.todoNow(id)
+			if !ok || !machineHandoffOwnsAgent(todo, machine, session) {
+				return nil, false
+			}
+			if todo.Supervision == nil {
+				return nil, true
+			}
+			return todo.Supervision.DoneWhen, true
+		},
+		func(ctx context.Context, id, key string, next models.TierCandidate, brief string, check func(context.Context) error) (string, string, error) {
+			req := todoHandoffPostRequest{OperationID: "dispatch_" + key, Launcher: next.Launcher, Model: next.Model, Effort: next.Effort, Prompt: brief, DeferOnMissingSources: true, dispatchCheck: check}
+			h, _, _, err := s.executeOwnerTodoHandoff(ctx, id, req)
+			if err != nil {
+				return "", "", err
+			}
+			if h == nil || h.DeliveryStatus != handoffDeliveryAccepted || h.TargetSession == "" || h.TargetMachine == "" {
+				return "", "", dc.ErrRejected
+			}
+			return string(h.TargetMachine), string(h.TargetSession), nil
+		})
 }

@@ -24,7 +24,7 @@ func TestDispatchLiveGuards(t *testing.T) {
 		{"third", "quality", "handoff", "two", n(3), false, false},
 		{"extra", "quality", "keep", "", n(3), false, false},
 		{"unconfirmed", "stalled", "handoff", "two", nil, false, false},
-		{"confirmed", "stalled", "handoff", "two", nil, true, true},
+		{"confirmed", "stalled", "handoff", "two", nil, true, false},
 		{"wait", "external", "wait", "", nil, false, true},
 		{"ask", "decision", "ask", "", nil, false, true},
 		{"injection", "quality", "handoff", "shell", n(2), false, false},
@@ -32,7 +32,7 @@ func TestDispatchLiveGuards(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := q
 			s.Signal, s.Failures, s.Confirmed = tc.signal, tc.count, tc.confirmed
-			s = Seal(s)
+			s = WithActionKey(s)
 			raw, _ := json.Marshal(Proposal{1, s.Key, s.Revision, s.Policy, tc.action, tc.route, "reason"})
 			for _, mode := range []string{"off", "shadow", "live"} {
 				gate := g
@@ -61,7 +61,7 @@ func TestDispatchReceiptAndLease(t *testing.T) {
 		}
 	}
 	n := 2
-	s := Seal(Snapshot{Todo: "t", Revision: "r", Attempt: "a", Requirements: "q", Policy: "v1", Phase: "execution", Kind: "review", Routes: []string{"a", "b"}, Current: "a", Trigger: "x", Failure: "f", Signal: "quality", Failures: &n})
+	s := WithActionKey(Snapshot{Todo: "t", Revision: "r", Attempt: "a", Requirements: "q", Policy: "v1", Phase: "execution", Kind: "review", Routes: []string{"a", "b"}, Current: "a", Trigger: "x", Failure: "f", Signal: "quality", Failures: &n})
 	b, _ := json.Marshal(Proposal{1, s.Key, "r", "v1", "handoff", "b", "next"})
 	g := Gate{Mode: "live", Handoff: true, Escalation: true, Authorized: true, Budget: true, SafePoint: true, Lease: "epoch", RequirementsAck: "q"}
 	for _, change := range []func(*Gate){func(v *Gate) { v.RequirementsAck = "old" }, func(v *Gate) { v.SafePoint = false }, func(v *Gate) { v.Lease = "" }, func(v *Gate) { v.Handoff = false }, func(v *Gate) { v.Escalation = false }, func(v *Gate) { v.Authorized = false }, func(v *Gate) { v.Budget = false }} {
@@ -79,7 +79,7 @@ func TestDispatchReceiptAndLease(t *testing.T) {
 
 func TestDispatchExclusiveExecution(t *testing.T) {
 	n := 2
-	s := Seal(Snapshot{Todo: "t", Revision: "r", Attempt: "a", Requirements: "q", Policy: "v1", Phase: "execution", Kind: "complex_plan", Routes: []string{"first", "second"}, Current: "first", Trigger: "x", Failure: "f", Signal: "quality", Failures: &n})
+	s := WithActionKey(Snapshot{Todo: "t", Revision: "r", Attempt: "a", Requirements: "q", Policy: "v1", Phase: "execution", Kind: "complex_plan", Routes: []string{"first", "second"}, Current: "first", Trigger: "x", Failure: "f", Signal: "quality", Failures: &n})
 	raw := func(s Snapshot) []byte {
 		b, _ := json.Marshal(Proposal{1, s.Key, "r", "v1", "handoff", "second", "next"})
 		return b
@@ -109,9 +109,43 @@ func TestDispatchExclusiveExecution(t *testing.T) {
 			t.Fatal("new lease not fenced correctly")
 		}
 		s.Trigger = "same-failure"
-		if apply(Seal(s)) == nil || calls != 1 {
+		if apply(WithActionKey(s)) == nil || calls != 1 {
 			t.Fatal("duplicate transfer")
 		}
 		s.Trigger = "x"
+	}
+}
+
+func TestDispatchStallObservationNeverIntervenes(t *testing.T) {
+	for _, confirmed := range []bool{false, true} {
+		q := WithActionKey(Snapshot{Todo: "t", Attempt: "a", Requirements: "q", Revision: "r", Policy: "v1", Kind: "review", Phase: "execution", Trigger: "e", Failure: "f", Signal: "stalled", Confirmed: confirmed, Routes: []string{"base", "next"}, Current: "base"})
+		for _, action := range []string{"keep", "wait", "ask", "retry", "route", "handoff"} {
+			route := ""
+			if action == "handoff" {
+				route = "next"
+			}
+			if action == "route" {
+				route = "base"
+			}
+			raw, _ := json.Marshal(Proposal{1, q.Key, "r", "v1", action, route, "observation"})
+			for _, mode := range []string{"off", "shadow", "live"} {
+				g := Gate{Mode: mode, Lease: "owner", RequirementsAck: "q", SafePoint: true, Authorized: true, Budget: true, Handoff: true, Route: true, Wait: true, Escalation: true}
+				_, err := Apply(t.Context(), q, raw, g, func(context.Context, Snapshot, Proposal, Gate, string) error {
+					t.Fatal("stall changed execution")
+					return nil
+				})
+				if (err == nil) != (action == "keep") {
+					t.Fatalf("confirmed=%t mode=%s action=%s err=%v", confirmed, mode, action, err)
+				}
+			}
+		}
+	}
+}
+
+func TestDispatchRejectsAmbiguousJSON(t *testing.T) {
+	for _, s := range []string{`{"mode":"off","mode":"shadow"}`, `{"Mode":"off"}`, `{"mode":"shadow","provider":"other"}`, `{"mode":"off","command":"run"}`} {
+		if _, err := Parse(json.RawMessage(s)); err == nil {
+			t.Fatalf("accepted %s", s)
+		}
 	}
 }

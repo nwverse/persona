@@ -4,13 +4,11 @@
 package dispatchcontrol
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"regexp"
 	"slices"
 
@@ -27,7 +25,7 @@ func Digest(parts ...string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func Seal(s Snapshot) Snapshot {
+func WithActionKey(s Snapshot) Snapshot {
 	s.Schema = 1
 	s.Key = ""
 	b, _ := json.Marshal(s)
@@ -41,22 +39,21 @@ func decode(b []byte, out any) bool {
 	if len(b) > 4096 {
 		return false
 	}
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.DisallowUnknownFields()
-	return d.Decode(out) == nil && d.Decode(new(any)) == io.EOF
+	return StrictJSON(b, out) == nil
 }
 
 var ErrRejected = errors.New("dispatch proposal rejected")
 
 func Validate(s Snapshot, b []byte) (Proposal, error) {
 	var p Proposal
-	if !decode(b, &p) || s.Schema != 1 || s.Todo == "" || s.Requirements == "" || s.Revision == "" || s.Attempt == "" || s.Policy == "" || s.Key != Seal(s).Key || p.Schema != 1 || p.Key != s.Key || p.Revision != s.Revision || p.Policy != s.Policy || !identifier.MatchString(p.Reason) || s.Failures != nil && *s.Failures < 0 {
+	if !decode(b, &p) || s.Schema != 1 || s.Todo == "" || s.Requirements == "" || s.Revision == "" || s.Attempt == "" || s.Policy == "" || s.Key != WithActionKey(s).Key || p.Schema != 1 || p.Key != s.Key || p.Revision != s.Revision || p.Policy != s.Policy || !identifier.MatchString(p.Reason) || s.Failures != nil && *s.Failures < 0 {
 		return Proposal{}, ErrRejected
 	}
 	if p.Action == "keep" && p.Route == "" {
 		return p, nil
 	}
-	if s.Locked || s.Kind == "unknown" || s.Kind == "" {
+	// Stall observations never authorize corrective actions, even after the review window.
+	if s.Signal == "stalled" || s.Locked || s.Kind == "unknown" || s.Kind == "" {
 		return Proposal{}, ErrRejected
 	}
 	if s.Phase == "initial" && s.Signal == "none" && p.Action == "route" && len(s.Routes) > 0 && p.Route == s.Routes[0] && p.Route != "" {
@@ -76,7 +73,7 @@ func Validate(s Snapshot, b []byte) (Proposal, error) {
 		return p, nil
 	}
 	i := slices.Index(s.Routes, s.Current)
-	if (quality && *s.Failures == 2 || s.Signal == "stalled" && s.Confirmed) && p.Action == "handoff" && i >= 0 && i+1 < len(s.Routes) && p.Route == s.Routes[i+1] && p.Route != "" && p.Route != s.Current {
+	if quality && *s.Failures == 2 && p.Action == "handoff" && i >= 0 && i+1 < len(s.Routes) && p.Route == s.Routes[i+1] && p.Route != "" && p.Route != s.Current {
 		return p, nil
 	}
 	return Proposal{}, ErrRejected

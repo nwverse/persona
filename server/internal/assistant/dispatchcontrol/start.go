@@ -1,0 +1,124 @@
+package dispatchcontrol
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extmgr"
+)
+
+func Advice(ctx context.Context, ext any, c Config, q Snapshot) ([]byte, error) {
+	slot, ok := extmgr.BindInstallation(ctx, ext, c.Provider)
+	if !ok {
+		return nil, ErrRejected
+	}
+	raw, err := json.Marshal(q)
+	if err != nil {
+		return nil, err
+	}
+	result := slot.CallReadTool(ctx, "", "", "dispatchpolicy_decide", raw, true)
+	if ctx.Err() != nil || result.IsError || len(result.Content) != 1 || result.Content[0].Type != "text" || !slot.Current(ctx) {
+		return nil, ErrRejected
+	}
+	return []byte(result.Content[0].Text), nil
+}
+
+// Start observes in production. Only the isolated harness supplies a route writer.
+func Start(ctx context.Context, ext any, prior string, read func(context.Context) (string, error), snapshot func(context.Context, Config) (Snapshot, error), emit func(string, string, string, map[string]any), route func(context.Context, Snapshot, Proposal) error) func(string, string, string, string) {
+	ctx, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
+	defer cancel()
+	raw, err := read(ctx)
+	if err != nil {
+		return nil
+	}
+	cfg, err := Parse([]byte(raw))
+	if err != nil || cfg.Mode == "off" || cfg.Mode == "live" && route == nil {
+		return nil
+	}
+	q, err := snapshot(ctx, cfg)
+	if err != nil {
+		return nil
+	}
+
+	evaluate := func(ctx context.Context, commit Commit) (Proposal, error) {
+		b, err := Advice(ctx, ext, cfg, q)
+		if err != nil {
+			return Proposal{}, err
+		}
+		g := Gate{Mode: cfg.Mode, Route: cfg.Route, Lease: q.Attempt, Authorized: len(cfg.Projects) > 0, Budget: len(q.Routes) > 0}
+		return Apply(ctx, q, b, g, commit)
+	}
+	audit := func(mid, sid, model, effort string, p Proposal, err error) {
+		status := "proposed"
+		if err != nil {
+			status = "unavailable"
+		} else if cfg.Mode == "live" {
+			status = "validated"
+		}
+		emit(mid, sid, "dispatch_"+cfg.Mode, map[string]any{"todo_id": q.Todo, "attempt_id": q.Attempt, "action_key": q.Key, "task_type": q.Kind, "original_tier": prior, "requested_model": model, "requested_effort": effort, "action": p.Action, "route": p.Route, "reason": p.Reason, "status": status})
+	}
+	if cfg.Mode == "shadow" {
+		return func(mid, sid, model, effort string) {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				if now, err := read(ctx); err != nil || now != raw {
+					return
+				}
+				p, err := evaluate(ctx, nil)
+				audit(mid, sid, model, effort, p, err)
+			}()
+		}
+	}
+	if !cfg.Route || q.Locked || route == nil {
+		return nil
+	}
+	p, err := evaluate(ctx, func(ctx context.Context, q Snapshot, p Proposal, g Gate, key string) error {
+		now, err := read(ctx)
+		if err != nil || now != raw {
+			return ErrRejected
+		}
+		latest, err := snapshot(ctx, cfg)
+		if err != nil || latest.Key != key || ctx.Err() != nil {
+			return ErrRejected
+		}
+		return route(ctx, q, p)
+
+	})
+	return func(mid, sid, model, effort string) { audit(mid, sid, model, effort, p, err) }
+}
+
+// Never synthesize a role when the active profile lacks the requested preset.
+func Role(kind, configured string, tiers map[string]assistantwire.ModelTier) string {
+	var role string
+	switch kind {
+	case "architecture", "complex_plan":
+		role = "architecture"
+	case "plan", "research":
+		role = "core"
+	case "development", "frontend":
+		role = "dev"
+	case "review":
+		role = "review"
+	case "visual":
+		role = "design"
+	case "diagnose":
+		role = "diagnose"
+	default:
+		return ""
+	}
+	if configured != "" && configured != role {
+		return ""
+	}
+	tier, ok := tiers[role]
+	if !ok {
+		return ""
+	}
+	list := tier.List()
+	if len(list) == 0 || list[0].Launcher == "" || list[0].Model == "" {
+		return ""
+	}
+	return role
+}
