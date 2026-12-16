@@ -669,6 +669,27 @@ func CurrentTaskAgents(agents []proto.Session, gone map[[2]string]bool) []proto.
 	return out
 }
 
+// DistinctActiveAgentCount counts distinct active (non-released, non-dismissed) task agents
+// keyed by (machine, session). Callers pass canonical session IDs so alias duplicates count once.
+func DistinctActiveAgentCount(count int, agentAt func(i int) (machine, session string, active bool)) int {
+	seen := make(map[[2]string]struct{}, count)
+	for i := range count {
+		machine, session, active := agentAt(i)
+		if !active || session == "" {
+			continue
+		}
+		seen[[2]string{machine, session}] = struct{}{}
+	}
+	return len(seen)
+}
+
+// DistinctSessionCount counts distinct (MachineID, SessionID) pairs in sessions.
+func DistinctSessionCount(sessions []proto.Session) int {
+	return DistinctActiveAgentCount(len(sessions), func(i int) (string, string, bool) {
+		return sessions[i].MachineID, sessions[i].SessionID, true
+	})
+}
+
 // SessionBlocksResumedRecovery reports whether a settled-looking session still has live input,
 // pending interaction, rate-limit/usage-limit continuation, or a transient wake that must keep
 // recovery from judging its round.

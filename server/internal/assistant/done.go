@@ -112,6 +112,15 @@ func autoDoneSkip(t Todo, work time.Time, worked bool) string {
 // taskReplies are the last replies of t's active agents: the whole last answer read from the agent's transcript, or
 // the session list's clipped last_text when that cannot be read.
 func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply, sideTurnBlocked bool, unlinked []unlinkedPane) {
+	multiAgent := taskapp.DistinctActiveAgentCount(len(t.Agents), func(i int) (string, string, bool) {
+		if a := t.Agents[i]; a.ReleasedAt == nil && a.DismissedAt == nil {
+			if m, ok := s.device(ctx, a.MachineID); ok {
+				_, sid, _ := s.resolveTaskSession(ctx, m.ID, a.SessionID)
+				return m.ID, sid, true
+			}
+		}
+		return "", "", false
+	}) > 1
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
 			continue
@@ -122,7 +131,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 		}
 		resolved, sid, listed := s.resolveTaskSession(ctx, m.ID, a.SessionID)
 		earlier, items, read := s.lastTwoTurns(ctx, m.ID, sid)
-		if read && !taskapp.TurnEndInterrupted(items) && taskTurnAwaitingAnswer(items) {
+		if read && !(multiAgent && taskapp.TurnEndInterrupted(items)) && taskTurnAwaitingAnswer(items) {
 			return nil, false, nil // one unfinished agent invalidates the whole task's completion evidence
 		}
 		if listed && isUnlinkedAgyPane(resolved, items) {
@@ -147,7 +156,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 		if text == "" && listed {
 			text = strings.TrimSpace(resolved.LastText)
 		}
-		if read && taskapp.TurnEndInterrupted(items) && (taskTurnAwaitingAnswer(items) || listed && taskapp.NonRunnableStoppedChild(resolved)) {
+		if multiAgent && read && taskapp.TurnEndInterrupted(items) && (taskTurnAwaitingAnswer(items) || listed && taskapp.NonRunnableStoppedChild(resolved)) {
 			text = taskapp.AnnotateInterruptedReply(text, listed && taskapp.NonRunnableStoppedChild(resolved))
 		}
 		if text == "" {

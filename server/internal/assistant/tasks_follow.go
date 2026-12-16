@@ -975,10 +975,10 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			return settleLater // it went on since the sweep read it
 		}
 		_, stopped := s.stopFor(last.MachineID, last.SessionID, s.taskStretch(t))
-		if cut.SessionID == "" && !(len(agents) > 1 && taskapp.TurnEndInterrupted(items)) && taskTurnAwaitingAnswer(items) && quietTurnKind(items, stopped) == "" {
+		if cut.SessionID == "" && !(taskapp.DistinctSessionCount(agents) > 1 && taskapp.TurnEndInterrupted(items)) && taskTurnAwaitingAnswer(items) && quietTurnKind(items, stopped) == "" {
 			return settleHeld // stopped between its tools and its answer: held as below, with no start taken for it
 		}
-		if res := s.unheardPeersSettled(ctx, t, agents, provenStopped, last, cut.SessionID != ""); res != settleTaken {
+		if res := s.unheardPeersSettled(ctx, agents, provenStopped, last); res != settleTaken {
 			return res
 		}
 		if !heard && taskapp.TurnEndInterrupted(items) && (taskapp.IsLateNativeAbortAfterTurnEnd(items) || s.taskHasNoOpenRound(t.ID)) {
@@ -1354,7 +1354,7 @@ func (s *Service) taskHasNoOpenRound(id string) bool {
 }
 
 // unheardPeersSettled verifies every current non-proven-stopped native-end peer has a closed native turn end.
-func (s *Service) unheardPeersSettled(ctx context.Context, t Todo, agents []proto.Session, provenStopped map[[2]string]bool, last proto.Session, hasCut bool) turnSettle {
+func (s *Service) unheardPeersSettled(ctx context.Context, agents []proto.Session, provenStopped map[[2]string]bool, last proto.Session) turnSettle {
 	for _, c := range agents {
 		if c.MachineID == last.MachineID && c.SessionID == last.SessionID || provenStopped[[2]string{c.MachineID, c.SessionID}] {
 			continue
@@ -1363,23 +1363,12 @@ func (s *Service) unheardPeersSettled(ctx context.Context, t Todo, agents []prot
 			return settleLater
 		}
 		earlier, peerItems, peerRead := s.lastTwoTurns(ctx, c.MachineID, c.SessionID)
-		errText := strings.TrimSpace(c.TurnError)
-		if errText == "" {
-			errText, _ = turnError(c)
-		}
-		skipRow, closed := taskapp.UnheardPeerSettled(c, earlier, peerItems, peerRead, errText, time.Now())
-		if !closed {
+		errText, _ := turnError(c)
+		if _, closed := taskapp.UnheardPeerSettled(c, earlier, peerItems, peerRead, cmp.Or(strings.TrimSpace(c.TurnError), errText), time.Now()); !closed {
 			if peerRead {
 				s.noteOpenRowAt(c)
 			}
 			return settleLater
-		}
-		if skipRow {
-			continue
-		}
-		_, peerStopped := s.stopFor(c.MachineID, c.SessionID, s.taskStretch(t))
-		if !hasCut && !taskapp.TurnEndInterrupted(peerItems) && taskTurnAwaitingAnswer(peerItems) && quietTurnKind(peerItems, peerStopped) == "" {
-			return settleHeld
 		}
 	}
 	return settleTaken

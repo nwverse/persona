@@ -507,18 +507,23 @@ func TestShippedRuntimesClassifiedAndUnheardPeerSettled(t *testing.T) {
 			t.Fatalf("read integrations dir %s: %v", root, err)
 		}
 		for _, e := range entries {
-			if !e.IsDir() || notRuntimes[e.Name()] {
+			name := e.Name()
+			if strings.HasPrefix(name, ".") || name == "node_modules" || notRuntimes[name] {
 				continue
 			}
-			ids, ok := agentsOf[e.Name()]
+			info, err := os.Stat(filepath.Join(root, name))
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			ids, ok := agentsOf[name]
 			if !ok {
-				t.Errorf("integrations/%s is not mapped to agent IDs in runtime classification guard", e.Name())
+				t.Errorf("integrations/%s is not mapped to agent IDs in runtime classification guard", name)
 				continue
 			}
 			for _, id := range ids {
 				row := proto.Session{Agent: id}
 				if !WritesNativeTurnEnd(row) && !KnownNoNativeTurnEnd(row) {
-					t.Errorf("integrations/%s agent %q must be classified in WritesNativeTurnEnd or KnownNoNativeTurnEnd", e.Name(), id)
+					t.Errorf("integrations/%s agent %q must be classified in WritesNativeTurnEnd or KnownNoNativeTurnEnd", name, id)
 				}
 			}
 		}
@@ -583,5 +588,31 @@ func TestTurnEndInterruptedCancelledTool(t *testing.T) {
 	resumedTool := append(append([]proto.Item(nil), cancelled...), proto.Item{ID: "t2", Role: "assistant", Kind: proto.KindToolUse, Text: "run_command", TS: now})
 	if TurnEndInterrupted(resumedTool) || NativeTurnEndClosed(proto.Session{Agent: "agy"}, resumedTool) {
 		t.Fatal("new tool call after earlier InterruptedNotice must not report closed or interrupted")
+	}
+}
+
+func TestDistinctActiveAgentCount(t *testing.T) {
+	type link struct {
+		m, s   string
+		active bool
+	}
+	links := []link{
+		{m: "box", s: "s1", active: true},
+		{m: "box", s: "s1", active: true},
+		{m: "box", s: "s2", active: false},
+		{m: "box", s: "", active: true},
+	}
+	if got := DistinctActiveAgentCount(len(links), func(i int) (string, string, bool) {
+		return links[i].m, links[i].s, links[i].active
+	}); got != 1 {
+		t.Fatalf("DistinctActiveAgentCount(alias dup + inactive) = %d, want 1", got)
+	}
+	sessions := []proto.Session{
+		{MachineID: "box", SessionID: "s1"},
+		{MachineID: "box", SessionID: "s1"},
+		{MachineID: "mac", SessionID: "s1"},
+	}
+	if got := DistinctSessionCount(sessions); got != 2 {
+		t.Fatalf("DistinctSessionCount = %d, want 2", got)
 	}
 }
