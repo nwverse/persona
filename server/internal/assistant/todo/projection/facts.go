@@ -44,9 +44,9 @@ type Facts struct {
 	Origin       string     `json:"origin,omitempty"`
 	// DirectionID is the to-do's explicit direction membership (the row's direction_id); the card affordance offers
 	// ask_in_direction only when the manager's current-leader predicate accepts this or the supervisor/origin id.
-	DirectionID  string     `json:"direction_id,omitempty"`
-	PlanID       string     `json:"plan_id,omitempty"`
-	StartError   string     `json:"start_error,omitempty"`
+	DirectionID string `json:"direction_id,omitempty"`
+	PlanID      string `json:"plan_id,omitempty"`
+	StartError  string `json:"start_error,omitempty"`
 	// DoneBy as the list sends it: auto, review (also for a cancellation: the ledger's cancelled state tells them
 	// apart), reported, or "" when the owner closed it.
 	DoneBy                  string       `json:"done_by,omitempty"`
