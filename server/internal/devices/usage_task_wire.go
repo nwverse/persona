@@ -13,10 +13,14 @@ import (
 // taskWireFromFacts maps the core facts + per-task aggregate to the contract
 // v1.1 task element. Fields without evidence stay nil/zero rather than guessed.
 func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, b taskFactsBundle) devicewire.UsageTask {
-	t := b.todos[string(f.TodoID)]
-	status := "delivered"
-	if t.DoneAt == nil {
-		status = "open"
+	// Window grouping (contract §3): delivered iff a durable first delivery
+	// falls inside the request window. A task closed manually, returned for
+	// rework, or delivered outside the window but consumed inside it stays
+	// "open" in this window's partition; the lifecycle done_at alone is not a
+	// delivery.
+	status := "open"
+	if f.WindowDelivered {
+		status = "delivered"
 	}
 	tw := devicewire.UsageTask{
 		TodoID:          f.TodoID,
@@ -35,12 +39,15 @@ func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, 
 		FamilyTokens:      tokToWire(f.FamilyTokens),
 		Models:            []devicewire.UsageTaskModel{},
 		Outcome: devicewire.UsageTaskOutcome{
-			FirstPass:       f.FirstPassed,
-			QualityReworks:  f.QualityReworks,
-			Retries:         f.Retries,
-			Upgrades:        f.Upgrades,
-			Handoffs:        f.Handoffs,
-			AcceptanceState: acceptanceState(status, f.FirstAcceptanceExists, f.FirstPassed),
+			FirstPass:      f.FirstPassed,
+			QualityReworks: f.QualityReworks,
+			Retries:        f.Retries,
+			Upgrades:       f.Upgrades,
+			Handoffs:       f.Handoffs,
+			// Acceptance state is evidence about the task, independent of the
+			// window partition: a task delivered/accepted outside the window
+			// still reports "accepted" while sitting in open_tasks for this window.
+			AcceptanceState: acceptanceState(f.FirstAcceptanceExists, f.FirstPassed),
 			AcceptanceCount: f.AcceptanceCount,
 		},
 		MissingFields: devicewire.UsageTaskMissingFields{
@@ -83,8 +90,8 @@ func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, 
 	return tw
 }
 
-func acceptanceState(status string, exists, passed bool) string {
-	if status == "open" || !exists {
+func acceptanceState(exists, passed bool) string {
+	if !exists {
 		return "open"
 	}
 	if passed {
@@ -150,7 +157,7 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 		}
 		out.Requests = append(out.Requests, bucketToRequest(res))
 	}
-	f := buildTaskFacts(todoID, *agg, proj.factsBundle)
+	f := buildTaskFacts(todoID, *agg, proj.factsBundle, from, to)
 	f.FamilyTokens = proj.family[todoID]
 	out.Task = d.taskWireFromFacts(f, agg, proj.factsBundle)
 	for _, tw := range proj.taskWires {
@@ -262,17 +269,62 @@ func int64PtrOrNil(v int64) *int64 {
 	return &v
 }
 
+// eventDetailAllowlist is the only event detail keys serialized to clients.
+// Internal correlation keys (todo, done_by, judge, ...) and raw payloads are
+// never exposed; the wire kind is the contract's stable vocabulary, not the
+// storage event name.
+var eventDetailAllowlist = map[string]bool{
+	"verdict": true, "accepted": true, "reason": true, "reason_code": true,
+	"tier": true, "round": true, "action": true,
+	"from_model": true, "from_effort": true, "to_model": true, "to_effort": true,
+	"failure_id": true, "trigger_id": true,
+}
+
 func eventsForTask(todoID string, b taskFactsBundle) []devicewire.UsageTaskEvent {
 	out := []devicewire.UsageTaskEvent{}
 	for _, e := range b.events {
 		if eventTodo(e) != todoID {
 			continue
 		}
+		kind, ok := wireEventKind(e.Kind, e.Detail)
+		if !ok {
+			continue
+		}
+		detail := map[string]any{}
+		for k, v := range e.Detail {
+			if eventDetailAllowlist[k] {
+				detail[k] = v
+			}
+		}
+		if len(detail) == 0 {
+			detail = nil
+		}
 		out = append(out, devicewire.UsageTaskEvent{
-			At: usageattrib.RFC3339(e.At), Kind: e.Kind, Detail: e.Detail,
+			At: usageattrib.RFC3339(e.At), Kind: kind, Detail: detail,
 		})
 	}
 	return out
+}
+
+// wireEventKind maps storage work-event kinds to the contract's stable event
+// vocabulary (usage-contract.md §4). Unknown/internal kinds are omitted rather
+// than leaked under an unsupported name.
+func wireEventKind(kind string, detail map[string]any) (string, bool) {
+	switch kind {
+	case "todo_reopened":
+		return "retry", true
+	case "rework_escalated":
+		return "upgrade", true
+	case "handoff_taken", "handoff_dropped":
+		return "handoff", true
+	case "task_reviewed":
+		if v, _ := detail["verdict"].(string); v == "accepted" {
+			return "acceptance", true
+		}
+		return "quality_rework", true
+	default:
+		return "", false
+	}
 }
 
 // buildCoverageGaps reports evidence gaps. With the current stored source the

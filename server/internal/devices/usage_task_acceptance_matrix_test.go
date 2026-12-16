@@ -63,9 +63,11 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 			{TodoID: "t4", MachineID: "m2", SessionID: "s2", LinkedAt: link, ReleasedAt: &release},
 		},
 		todos: []db.TodoRow{
+			// p1/c1/t3 are owner manual closes (DoneBy=""): lifecycle done but
+			// no delivery evidence -> open partition in this window.
 			{ID: "p1", Title: "parent", CreatedAt: link, DoneAt: &release},
 			{ID: "c1", Title: "child", PartOf: "p1", CreatedAt: link, DoneAt: &release},
-			{ID: "t2", Title: "cross model", CreatedAt: link, DoneAt: &release},
+			{ID: "t2", Title: "cross model", CreatedAt: link, DoneAt: &release, DoneBy: db.DoneByReview},
 			{ID: "t3", Title: "agy", CreatedAt: link, DoneAt: &release},
 		},
 		sup: []db.TodoSupervisionRow{{
@@ -87,6 +89,17 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 	byID := map[string]devicewire.UsageTask{}
 	for _, tw := range ans.Tasks {
 		byID[string(tw.TodoID)] = tw
+	}
+	for _, tw := range ans.OpenTasks {
+		byID[string(tw.TodoID)] = tw
+	}
+	openID := map[string]bool{}
+	for _, tw := range ans.OpenTasks {
+		openID[string(tw.TodoID)] = true
+	}
+	deliveredID := map[string]bool{}
+	for _, tw := range ans.Tasks {
+		deliveredID[string(tw.TodoID)] = true
 	}
 
 	// Reconciliation closes for every token kind with zero diff.
@@ -111,11 +124,19 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 
 	parent, ok := byID["p1"]
 	if !ok {
-		t.Fatalf("parent p1 missing: %+v", ans.Tasks)
+		t.Fatalf("parent p1 missing: tasks=%+v open=%+v", ans.Tasks, ans.OpenTasks)
 	}
 	child, ok := byID["c1"]
 	if !ok {
 		t.Fatalf("child c1 missing")
+	}
+	// Owner manual closes with consumption in the window are the open
+	// partition under the contract's first-delivery grouping.
+	if !openID["p1"] || !openID["c1"] || !openID["t3"] {
+		t.Fatalf("manual-close/non-delivered tasks must be open: %+v", openID)
+	}
+	if !deliveredID["t2"] {
+		t.Fatalf("review-delivered t2 must be in delivered partition")
 	}
 	// Direct tokens are never duplicated into family: parent 100, child 50,
 	// parent family = 150 while child family = 50.
@@ -187,23 +208,25 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 		}
 	}
 
-	// DoneAt without a review is a lifecycle close, not delivery/acceptance:
-	// p1/c1/t3 must keep first_delivered_at and duration null despite DoneAt.
+	// DoneAt with DoneBy="" is an owner manual close, not a delivery:
+	// p1/c1/t3 keep first_delivered_at and duration null despite DoneAt.
 	for _, id := range []string{"p1", "c1", "t3"} {
 		tw := byID[id]
 		if tw.FirstDeliveredAt != nil || tw.DurationSeconds != nil {
-			t.Fatalf("%s must not infer delivery/duration from done_at: %+v", id, tw)
+			t.Fatalf("%s must not infer delivery/duration from manual done_at: %+v", id, tw)
 		}
 	}
-	// t2: created 01:30 (link), first review (rework) 03:00, accepted 03:20.
-	// Duration is dispatch→accepted = 6600s; first delivered = first review.
-	if t2.FirstDeliveredAt == nil || *t2.FirstDeliveredAt != "2026-12-16T03:00:00Z" {
-		t.Fatalf("t2 first_delivered_at=%v want 03:00Z", t2.FirstDeliveredAt)
+	// t2: created 01:30 (link), rework verdict 03:00 (a return, not delivery),
+	// accepted 03:20. First delivery and acceptance are the accepted review;
+	// duration is dispatch→accepted = 6600s.
+	if t2.FirstDeliveredAt == nil || *t2.FirstDeliveredAt != "2026-12-16T03:20:00Z" {
+		t.Fatalf("t2 first_delivered_at=%v want 03:20Z", t2.FirstDeliveredAt)
 	}
 	if t2.DurationSeconds == nil || *t2.DurationSeconds != 6600 {
 		t.Fatalf("t2 duration=%v want 6600", t2.DurationSeconds)
 	}
-	// Only t2 has a review-backed duration; the other three are excluded.
+	// Only t2 is window-delivered with a duration; the other three are excluded
+	// from outcome denominators while their tokens stay in reconciliation.
 	if ans.Rates.DurationSampleCount != 1 {
 		t.Fatalf("duration sample count=%d want 1", ans.Rates.DurationSampleCount)
 	}
@@ -230,16 +253,22 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 		t.Fatal("reconciliation must still cover the full source universe")
 	}
 
-	// Filtering the PARENT must keep the full family rollup: filtered p1 row,
-	// unfiltered p1 row and detail p1 row are identical on family tokens.
+	// Filtering the PARENT must keep the full family rollup: filtered p1 row
+	// (open partition because it is a manual close), unfiltered p1 row and
+	// detail p1 row are identical on family tokens.
 	filteredParent, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7, TaskID: "p1"}, from, to, time.UTC)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(filteredParent.Tasks) != 1 {
-		t.Fatalf("filtered parent tasks=%d want 1", len(filteredParent.Tasks))
+	var fp *devicewire.UsageTask
+	if len(filteredParent.Tasks) == 1 {
+		fp = &filteredParent.Tasks[0]
+	} else if len(filteredParent.OpenTasks) == 1 {
+		fp = &filteredParent.OpenTasks[0]
 	}
-	fp := filteredParent.Tasks[0]
+	if fp == nil {
+		t.Fatalf("filtered parent missing: tasks=%+v open=%+v", filteredParent.Tasks, filteredParent.OpenTasks)
+	}
 	if fp.FamilyTokens.Input != parent.FamilyTokens.Input || fp.FamilyTokens.CacheRead != parent.FamilyTokens.CacheRead {
 		t.Fatalf("filtered parent family %+v != unfiltered %+v", fp.FamilyTokens, parent.FamilyTokens)
 	}
@@ -252,6 +281,25 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 	}
 	if detailParent.Task.DurationSeconds != nil {
 		t.Fatal("detail parent without review must keep duration null")
+	}
+
+	// Durable internal event kinds map to the contract vocabulary and the
+	// internal correlation keys are stripped from detail.
+	detailT2, err := d.buildTaskDetail(context.Background(), "t2", usageTaskQuery{Days: 7}, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]bool{}
+	for _, ev := range detailT2.Events {
+		kinds[ev.Kind] = true
+		if _, leak := ev.Detail["todo"]; leak {
+			t.Fatalf("internal todo key leaked in event detail: %+v", ev)
+		}
+	}
+	for _, want := range []string{"retry", "upgrade", "handoff", "acceptance"} {
+		if !kinds[want] {
+			t.Fatalf("event kind %s missing from %+v", want, kinds)
+		}
 	}
 }
 

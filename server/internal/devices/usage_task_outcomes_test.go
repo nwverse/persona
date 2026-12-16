@@ -235,7 +235,7 @@ func TestSessionShardsAttributeDeterministically(t *testing.T) {
 				Input: 200, CacheRead: 600, Output: 20, Requests: 2},
 		},
 		agents: []db.TodoAgentRow{{TodoID: "t1", MachineID: "m1", SessionID: "s-task", LinkedAt: linked, ReleasedAt: &released}},
-		todos:  []db.TodoRow{{ID: "t1", Title: "task", CreatedAt: linked, DoneAt: ptrTaskTime(released)}},
+		todos:  []db.TodoRow{{ID: "t1", Title: "task", CreatedAt: linked, DoneAt: ptrTaskTime(released), DoneBy: db.DoneByReview}},
 	}
 	d := newTaskTestDevices(st)
 	ans, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
@@ -306,7 +306,7 @@ func TestReportedModelIsNotServedEvidence(t *testing.T) {
 				Input: 100, Output: 10, Requests: 1},
 		},
 		agents: []db.TodoAgentRow{{TodoID: "t1", MachineID: "m1", SessionID: "s1", LinkedAt: link, ReleasedAt: &release}},
-		todos:  []db.TodoRow{{ID: "t1", CreatedAt: link, DoneAt: &release}},
+		todos:  []db.TodoRow{{ID: "t1", CreatedAt: link, DoneAt: &release, DoneBy: db.DoneByReview}},
 	}
 	d := newTaskTestDevices(st)
 	ans, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)

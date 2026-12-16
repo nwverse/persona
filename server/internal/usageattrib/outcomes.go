@@ -14,11 +14,18 @@ func NewRate(num, den int) Rate {
 
 // SummarizeRates computes the layered rates from task facts.
 //
-// First-pass: tasks with a first acceptance conclusion.
-// Rework: tasks with ≥1 quality rework over tasks with a completed first
-// acceptance. Upgrade resolution: handoffs with a known re-verification result.
-// Cache hit: cache_read / (input + cache_write + cache_read), the same formula
-// the usage docs and page use, summed over attributed task tokens.
+// Window grouping (contract §3 / plan §5): task-outcome rates and duration
+// percentiles use only tasks whose durable FIRST delivery falls in the window
+// (WindowDelivered). Tasks with window consumption but no in-window delivery
+// stay in the open partition and never enter the rate denominators. Token and
+// cache rates are consumption measures over EVERY attributed task in the
+// window, so they reconcile to the full attributed token total and cost basis.
+//
+// First-pass: window-delivered tasks with a first acceptance conclusion.
+// Rework: tasks with ≥1 quality rework over window-delivered tasks with a
+// completed first acceptance. Upgrade resolution: handoffs with a known
+// re-verification result. Cache hit: cache_read / (input + cache_write +
+// cache_read), the same formula the usage docs and page use.
 func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 	var firstConcluded, firstPass, firstAcceptedTotal int
 	var reworked int
@@ -28,10 +35,18 @@ func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 	var durations []int64
 
 	for _, t := range tasks {
+		// Consumption/cost/cache denominator: every window-attributed task.
 		cacheRead += t.Tokens.CacheRead
 		cacheDenominator += t.Tokens.In + t.Tokens.CacheWrite + t.Tokens.CacheRead
-		// A zero duration means created/delivered timestamps were missing, not
-		// a measured zero-length task; exclude it from the percentile sample.
+		targeted += t.RouteTargeted
+		fulfilled += t.RouteFulfilled
+		unknown += t.RouteUnknown
+		// Outcome rates and duration are grouped by in-window first delivery.
+		if !t.WindowDelivered {
+			continue
+		}
+		// A zero duration means created/delivery timestamps were missing, not a
+		// measured zero-length task; exclude it from the percentile sample.
 		if t.DurationSeconds > 0 {
 			durations = append(durations, t.DurationSeconds)
 		}
@@ -51,9 +66,6 @@ func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 				upgradesResolved += t.Handoffs
 			}
 		}
-		targeted += t.RouteTargeted
-		fulfilled += t.RouteFulfilled
-		unknown += t.RouteUnknown
 	}
 
 	durationCount := len(durations)

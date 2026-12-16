@@ -518,14 +518,17 @@ and report the reconciliation. They are owner-only and are off by default behind
 - **Rates**: first-pass, rework, upgrade-resolution, route-fulfilment and cache-hit rates carry
   numerator/denominator and a null value at denominator zero. Cache hit uses the canonical
   `cache_read / (input + cache_write + cache_read)` formula over attributed tokens. `duration_p50_seconds` /
-  `duration_p95_seconds` are nearest-rank percentiles over positive created→review-cycle durations
-  (`duration_sample_count`; null percentiles with no sample); per-task `duration_seconds` is null without a
-  created time and a delivery/acceptance review, and `active_duration_seconds` stays null until wait-excluded
-  active time is sourced. `first_delivered_at` is the earliest supervision review time (a rework verdict also
-  proves a delivery was presented); it is never derived from `todos.done_at`, which may be an owner manual close
-  or the judge's automatic completion rather than acceptance. Review/rework counts come from the supervision
-  ledger and escalation/handoff/reopen from `session_work_events` (`task_reviewed`, `rework_escalated`,
-  `todo_reopened`, `handoff_taken`); events are retained 30 days, which covers the 1/3/7-day windows.
+  `duration_p95_seconds` are nearest-rank percentiles over positive created→delivery durations of
+  window-delivered tasks (`duration_sample_count`; null percentiles with no sample); per-task
+  `duration_seconds` is null without a created time and durable delivery evidence, and
+  `active_duration_seconds` stays null until wait-excluded active time is sourced. Tasks are grouped by their
+  durable first-delivery time inside the window: the earliest `accepted` supervision review, else a
+  `done_by=review`/`auto` completion. `done_by=""` owner manual closes, cancellations, reports and bare rework
+  verdicts are not deliveries; the agent's progress report is in-memory only. Window consumption without an
+  in-window delivery stays in `open_tasks` and out of outcome denominators, while token/cache/cost consumption
+  still covers every attributed window record. Review/rework counts come from the supervision ledger and
+  escalation/handoff/reopen from `session_work_events` (`task_reviewed`, `rework_escalated`, `todo_reopened`,
+  `handoff_taken`); events are retained 30 days, which covers the 1/3/7-day windows.
 - **Model evidence**: the Agent/transcript-reported model is exposed only as `reported_model` for model-dimension
   grouping. Minute buckets and session shards have no request identity, so they are not proof of the gateway-served
   model: `served_model`/`served_effort` stay null and `evidence` is `none` until a same-request receipt exists.

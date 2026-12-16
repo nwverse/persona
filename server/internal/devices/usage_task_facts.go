@@ -53,23 +53,19 @@ func (d *Devices) loadTaskFacts(ctx context.Context, st usageTaskStore, from, to
 	return b, nil
 }
 
-// reviewFacts derives acceptance/rework counts and review timestamps for one
-// todo from its durable supervision review ledger only. The task_reviewed work
-// event is the same review emitted as an event, so counting it too would double
-// count; events are used solely for counters the ledger does not own
+// reviewFacts derives acceptance/rework counts and the accepted-review time for
+// one todo from its durable supervision review ledger only. The task_reviewed
+// work event is the same review emitted as an event, so counting it too would
+// double count; events are used solely for counters the ledger does not own
 // (escalation, handoff, reopen). It is deliberately conservative: a verdict it
 // does not recognise contributes nothing rather than guessing.
 //
-// firstReviewAt is the earliest ledger review time (any verdict): a review
-// exists only because a delivery was presented, so it is evidence of first
-// delivery reaching acceptance review. firstAcceptedAt is the earliest accepted
-// review time and the only sound "accepted" timestamp. DoneAt is NOT used for
-// either: it may be an owner manual close (DoneBy="") or the judge's automatic
-// completion (DoneBy=auto), neither of which is an acceptance conclusion.
-func (b taskFactsBundle) reviewFacts(todoID string) (firstExists, firstPassed bool, qualityReworks int, acceptanceCount int, state string, firstReviewAt, firstAcceptedAt time.Time) {
+// firstAcceptedAt is the earliest accepted review time. A rework verdict is a
+// return, NOT a delivery and never a delivery timestamp.
+func (b taskFactsBundle) reviewFacts(todoID string) (firstExists, firstPassed bool, qualityReworks int, acceptanceCount int, state string, firstAcceptedAt time.Time) {
 	s, ok := b.supervision[todoID]
 	if !ok {
-		return false, false, 0, 0, "", time.Time{}, time.Time{}
+		return false, false, 0, 0, "", time.Time{}
 	}
 	state = s.State
 	var reviews []taskReviewLite
@@ -77,11 +73,6 @@ func (b taskFactsBundle) reviewFacts(todoID string) (firstExists, firstPassed bo
 		_ = json.Unmarshal(s.Reviews, &reviews)
 	}
 	for _, rv := range reviews {
-		if !rv.At.IsZero() {
-			if firstReviewAt.IsZero() || rv.At.Before(firstReviewAt) {
-				firstReviewAt = rv.At
-			}
-		}
 		switch rv.Verdict {
 		case "accepted":
 			acceptanceCount++
@@ -104,6 +95,35 @@ func (b taskFactsBundle) reviewFacts(todoID string) (firstExists, firstPassed bo
 		}
 	}
 	return
+}
+
+// deliveryTime returns the durable first-delivery timestamp, or zero when the
+// source does not prove a delivery. Persisted evidence is exactly:
+//
+//   - the earliest accepted supervision review (the acceptance write stamps
+//     todos.done_at with the same moment and DoneBy=review);
+//   - otherwise a DoneBy=review/auto completion (a review-ledger row missing or
+//     unparseable still leaves the acceptance provenance on the todo);
+//   - DoneBy=auto is the judge's delivered completion (AutoDoneTodo writes
+//     lifecycle=delivered);
+//   - DoneBy="" is an owner manual close, and cancelled/reported are not
+//     deliveries: none may be read as a delivery time.
+//
+// A bare rework review is deliberately excluded. The agent's latest progress
+// report is in-memory only and has no durable timestamp, so it is not a source.
+func deliveryTime(t db.TodoRow, firstAcceptedAt time.Time) time.Time {
+	if !firstAcceptedAt.IsZero() {
+		return firstAcceptedAt
+	}
+	if t.DoneAt == nil {
+		return time.Time{}
+	}
+	switch t.DoneBy {
+	case db.DoneByReview, db.DoneByAuto:
+		return *t.DoneAt
+	default:
+		return time.Time{}
+	}
 }
 
 // isQualityRework classifies one rework verdict. QualityDefect is the
@@ -162,11 +182,14 @@ func eventTodo(e db.WorkEvent) string {
 }
 
 // buildTaskFacts turns per-task aggregated attribution plus durable evidence
-// into the core TaskFacts used for rates.
-func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle) usageattrib.TaskFacts {
+// into the core TaskFacts used for rates. The window [from,to) decides grouping:
+// a task is "window delivered" only when its durable first-delivery time falls
+// in the window. Window consumption is still aggregated independently.
+func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle, from, to time.Time) usageattrib.TaskFacts {
 	t := b.todos[todoID]
-	firstExists, firstPassed, qr, acceptanceCount, _, firstReviewAt, firstAcceptedAt := b.reviewFacts(todoID)
+	firstExists, firstPassed, qr, acceptanceCount, _, firstAcceptedAt := b.reviewFacts(todoID)
 	retries, upgrades, handoffs, upKnown, upResolved := b.eventFacts(todoID)
+	deliveredAt := deliveryTime(t, firstAcceptedAt)
 
 	f := usageattrib.TaskFacts{
 		TodoID: usageattribwire.TodoID(todoID), Title: t.Title,
@@ -181,25 +204,18 @@ func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle) usageatt
 	if !t.CreatedAt.IsZero() {
 		f.DispatchedAt = t.CreatedAt.Unix()
 	}
-	// First delivery reaches the acceptance review: the earliest review time
-	// (accepted OR rework) is the durable evidence that a deliverable was
-	// presented. A later accepted review is the acceptance timestamp.
-	if !firstReviewAt.IsZero() {
-		f.FirstDeliveredAt = firstReviewAt.Unix()
+	if !deliveredAt.IsZero() {
+		f.FirstDeliveredAt = deliveredAt.Unix()
+		f.WindowDelivered = !deliveredAt.Before(from) && deliveredAt.Before(to)
 	}
 	if !firstAcceptedAt.IsZero() {
 		f.AcceptedAt = firstAcceptedAt.Unix()
 	}
-	// Cycle duration is dispatch→first accepted review when acceptance exists;
-	// otherwise dispatch→first delivery review. A manual/auto DoneAt without
-	// a review is NOT treated as delivery or acceptance: it only closes the
-	// task lifecycle and must not manufacture a measured outcome.
-	end := firstAcceptedAt
-	if end.IsZero() {
-		end = firstReviewAt
-	}
-	if !t.CreatedAt.IsZero() && !end.IsZero() && !end.Before(t.CreatedAt) {
-		f.DurationSeconds = int64(end.Sub(t.CreatedAt).Seconds())
+	// Cycle duration is dispatch→first durable delivery (accepted review or
+	// review/auto completion). Manual closes and bare rework verdicts do not
+	// produce one.
+	if !t.CreatedAt.IsZero() && !deliveredAt.IsZero() && !deliveredAt.Before(t.CreatedAt) {
+		f.DurationSeconds = int64(deliveredAt.Sub(t.CreatedAt).Seconds())
 	}
 	return f
 }

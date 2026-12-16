@@ -134,7 +134,7 @@ func (d *Devices) buildTaskProjection(ctx context.Context, q usageTaskQuery, fro
 		if n := len(attemptSet[todoID]); n > 0 {
 			agg.attempts = n
 		}
-		f := buildTaskFacts(todoID, *agg, factsBundle)
+		f := buildTaskFacts(todoID, *agg, factsBundle, from, to)
 		f.FamilyTokens = family[todoID]
 		proj.taskFacts = append(proj.taskFacts, f)
 		tw := d.taskWireFromFacts(f, agg, factsBundle)

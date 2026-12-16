@@ -194,10 +194,12 @@ func TestReconcileClosesExactly(t *testing.T) {
 
 func TestRatesZeroDenominatorAndLayers(t *testing.T) {
 	tasks := []TaskFacts{
-		{FirstAcceptanceExists: true, FirstPassed: true, Tokens: Tokens{In: 100, CacheWrite: 20, CacheRead: 880}},
-		{FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 1, Handoffs: 1, UpgradeResolutionKnown: true, UpgradeResolved: true},
-		{FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 2},
-		{FirstAcceptanceExists: false},
+		{WindowDelivered: true, FirstAcceptanceExists: true, FirstPassed: true, Tokens: Tokens{In: 100, CacheWrite: 20, CacheRead: 880}},
+		{WindowDelivered: true, FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 1, Handoffs: 1, UpgradeResolutionKnown: true, UpgradeResolved: true},
+		{WindowDelivered: true, FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 2},
+		// Window consumption without an in-window delivery stays out of the
+		// outcome denominators but still carries cache consumption.
+		{WindowDelivered: false, Tokens: Tokens{In: 50, CacheRead: 50}},
 	}
 	r := SummarizeRates(tasks)
 	if r.FirstPassRate.Numerator != 1 || r.FirstPassRate.Denominator != 3 {
@@ -215,21 +217,42 @@ func TestRatesZeroDenominatorAndLayers(t *testing.T) {
 	if r.RouteFulfillmentRate.Value != nil {
 		t.Fatal("zero targeted denominator must be null")
 	}
-	if r.CacheHitRate.Numerator != 880 || r.CacheHitRate.Denominator != 1000 {
+	// Cache is a consumption measure over every window-attributed task,
+	// including the not-yet-delivered fourth task: read 880+50, denominator
+	// (100+20+880)+(50+0+50).
+	if r.CacheHitRate.Numerator != 930 || r.CacheHitRate.Denominator != 1100 {
 		t.Fatalf("cache hit nums %+v", r.CacheHitRate)
 	}
-	if got := *r.CacheHitRate.Value; math.Abs(got-0.88) > 1e-9 {
+	if got := *r.CacheHitRate.Value; math.Abs(got-930.0/1100.0) > 1e-9 {
 		t.Fatalf("cache hit value %v", got)
+	}
+}
+
+func TestRatesWindowDeliveryPartition(t *testing.T) {
+	// Outcome denominators count only window-delivered tasks; consumption
+	// still includes a task delivered outside the window but consumed inside.
+	tasks := []TaskFacts{
+		{WindowDelivered: true, FirstAcceptanceExists: true, FirstPassed: true, Tokens: Tokens{In: 10}},
+		{WindowDelivered: false, FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 9, Tokens: Tokens{In: 90}},
+	}
+	r := SummarizeRates(tasks)
+	if r.FirstPassRate.Denominator != 1 || r.ReworkRate.Denominator != 1 {
+		t.Fatalf("outcome denominators must exclude non-window-delivered: %+v %+v", r.FirstPassRate, r.ReworkRate)
+	}
+	if r.CacheHitRate.Denominator != 100 {
+		t.Fatalf("consumption denominator must include all tasks: %+v", r.CacheHitRate)
 	}
 }
 
 func TestDurationPercentilesFromRealDurationsOnly(t *testing.T) {
 	tasks := make([]TaskFacts, 0, 10)
 	for i := 1; i <= 10; i++ {
-		tasks = append(tasks, TaskFacts{DurationSeconds: int64(i * 10)})
+		tasks = append(tasks, TaskFacts{WindowDelivered: true, DurationSeconds: int64(i * 10)})
 	}
-	// A missing-duration task (zero) must not enter the sample or read as 0.
+	// A missing-duration task (zero) must not enter the sample or read as 0;
+	// a consumed-but-not-window-delivered task is excluded from duration too.
 	tasks = append(tasks, TaskFacts{})
+	tasks = append(tasks, TaskFacts{WindowDelivered: false, DurationSeconds: 9999})
 	r := SummarizeRates(tasks)
 	if r.DurationCount != 10 {
 		t.Fatalf("duration count=%d want 10", r.DurationCount)

@@ -71,7 +71,9 @@ func buildScaleFixture(nTasks, minutesPerTask int, base time.Time) *fakeTaskStor
 		dir := fmt.Sprintf("~/work/scale/task-%05d", ti)
 		link := dayStart
 		release := dayStart.Add(time.Duration(minutesPerTask+2) * time.Minute)
-		st.todos = append(st.todos, db.TodoRow{ID: todo, Title: todo, CreatedAt: link, DoneAt: &release})
+		// Review-proven delivery inside the window: DoneBy=review is the
+		// acceptance write path (supervise_review stamps done_at at acceptedAt).
+		st.todos = append(st.todos, db.TodoRow{ID: todo, Title: todo, CreatedAt: link, DoneAt: &release, DoneBy: db.DoneByReview})
 		st.agents = append(st.agents, db.TodoAgentRow{
 			TodoID: todo, MachineID: "m-scale", SessionID: sess, LinkedAt: link, ReleasedAt: &release,
 		})

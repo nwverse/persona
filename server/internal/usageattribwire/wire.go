@@ -270,8 +270,13 @@ type TaskFacts struct {
 	ParentTodoID TodoID
 	ChildIDs     []TodoID
 
-	DispatchedAt           int64
-	FirstDeliveredAt       int64
+	DispatchedAt     int64
+	FirstDeliveredAt int64
+	// WindowDelivered reports whether the durable first-delivery time falls in
+	// the request window. Tasks with window consumption but no in-window
+	// delivery are grouped as open; the window's rate denominator is the
+	// in-window-delivered set.
+	WindowDelivered        bool
 	AcceptedAt             int64
 	DurationSeconds        int64
 	ActiveSeconds          int64
