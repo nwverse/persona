@@ -20,18 +20,7 @@ List knowledge-base entities of one kind ranked by importance (P0 first), releva
       "type": "array",
       "items": {
         "type": "string",
-        "enum": [
-          "",
-          "complete",
-          "pending_sync",
-          "truncated",
-          "denied_permission",
-          "restricted_l4",
-          "unsupported_type",
-          "no_minutes",
-          "not_found",
-          "too_large"
-        ]
+        "pattern": "^(complete|pending_sync|truncated|denied_permission|restricted_l4|unsupported_type|no_minutes|not_found|too_large)?$"
       },
       "description": "Match any listed state for docs, meetings or events. An empty string matches unspecified states."
     },

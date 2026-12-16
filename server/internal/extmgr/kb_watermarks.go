@@ -2,36 +2,79 @@ package extmgr
 
 import (
 	"context"
-	"regexp"
+	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
-var syncChannel = regexp.MustCompile("^[a-z0-9_-]{1,64}$")
+// Local health can require a database read. Share a snapshot across searches
+// for one connector polling interval, rechecking visibility on every read.
+type kbHealthCache struct {
+	mu    sync.Mutex
+	until time.Time
+	rows  []connectorwire.SyncIncident
+}
 
-// KBSyncIncidents combines durable incidents with the most recent connector.status
-// observations. Connector-reported watermarks never trigger notifications.
+func (h *Manager) localKBHealth(ctx context.Context) ([]connectorwire.SyncIncident, error) {
+	cache := &h.kbHealth
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	now := h.sourceHealthTime()
+	if now.Before(cache.until) {
+		return cache.rows, nil
+	}
+	rows, err := h.SourceSyncIncidents(ctx)
+	if err == nil {
+		cache.rows = rows
+		cache.until = now.Add(30 * time.Second)
+	}
+	return rows, err
+}
+
+// KBSyncIncidents combines durable health with connector.status snapshots.
+// Connector-reported watermarks never trigger notifications.
 func (h *Manager) KBSyncIncidents(ctx context.Context) ([]connectorwire.SyncIncident, error) {
-	out, err := h.SourceSyncIncidents(ctx)
-	if h.connectors == nil {
-		return out, err
+	if h.connectors == nil || h.kbOff() {
+		return nil, nil
+	}
+	rows, err := h.localKBHealth(ctx)
+	var out []connectorwire.SyncIncident
+	seen := map[[3]string]bool{}
+	add := func(i connectorwire.SyncIncident) {
+		if !h.sourceArchiveEnabled(i.Source) {
+			return
+		}
+		health, ok := i.Health.ForKnowledge()
+		if !ok {
+			return
+		}
+		key := [3]string{i.Source, health.Channel, string(health.Stage)}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		i.Health = health
+		out = append(out, i)
+	}
+	for _, i := range rows {
+		add(i)
 	}
 	for _, c := range h.connectors.All() {
-		if !h.connectors.Enabled(c.ID()) || !c.Manifest().Has(connector.CapStatus) {
+		if _, local := c.(localSourceSync); local {
+			continue
+		}
+		m := c.Manifest()
+		// Only program proxies guarantee a memory-only Status. Never poll a
+		// built-in connector from the interactive search path.
+		if !m.Proxy || !m.Has(connector.CapStatus) || !h.sourceArchiveEnabled(c.ID()) {
 			continue
 		}
 		for _, health := range connector.StatusOf(ctx, c).SyncHealth {
-			if !syncChannel.MatchString(health.Channel) {
-				continue
+			if health.Channel != "" {
+				add(connectorwire.SyncIncident{Source: c.ID(), Health: health})
 			}
-			if health.Pending != nil && *health.Pending < 0 {
-				health.Pending = nil
-			}
-			if health.Coverage14d != nil && (*health.Coverage14d < 0 || *health.Coverage14d > 1) {
-				health.Coverage14d = nil
-			}
-			out = append(out, connectorwire.SyncIncident{Source: c.ID(), Health: health})
 		}
 	}
 	return out, err

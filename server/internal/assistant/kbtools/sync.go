@@ -25,10 +25,13 @@ func (c *Component) warnings(ctx context.Context) []map[string]any {
 	}
 	incidents, err := c.syncSource.KBSyncIncidents(ctx)
 	if err != nil {
-		out = append(out, map[string]any{"source": "sync", "health": "unknown", "lag_minutes": nil, "pending": nil})
+		out = append(out, map[string]any{"source": "sync", "health": "unknown", "lag_minutes": nil, "pending": nil, "channel": "", "coverage_14d": nil, "livelock": nil})
 	}
 	for _, i := range incidents {
-		h := i.Health
+		h, valid := i.Health.ForKnowledge()
+		if !valid {
+			continue
+		}
 		if h.State == connectorwire.SyncDisabled || h.State == connectorwire.SyncHealthy && (h.Pending == nil || *h.Pending == 0) && (h.Livelock == nil || !*h.Livelock) && (h.Coverage14d == nil || *h.Coverage14d >= 1) {
 			continue
 		}

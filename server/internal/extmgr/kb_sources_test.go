@@ -195,6 +195,11 @@ func TestKBItemSourcesNeedReadyConnectors(t *testing.T) {
 
 type watermarkSource struct{ itemsOnlySource }
 
+func (w *watermarkSource) Manifest() connector.Manifest {
+	m := w.itemsOnlySource.Manifest()
+	m.Proxy = true
+	return m
+}
 func (*watermarkSource) Status(context.Context) connector.Status {
 	var st connector.Status
 	_ = json.Unmarshal([]byte(`{"state":"ok","sync_health":[{"channel":"docs","stage":"incremental","state":"degraded","coverage_14d":0,"pending":4,"livelock":true,"future":1}]}`), &st)
@@ -207,7 +212,22 @@ func TestKBConnectorWatermark(t *testing.T) {
 	if err := h.addConnector(&watermarkSource{}); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := h.KBSyncIncidents(context.Background())
+	ctx := context.Background()
+	if err := h.connectors.SetFeed("example", connector.FeedArchive, false); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := h.KBSyncIncidents(ctx); len(rows) != 0 {
+		t.Fatal(rows)
+	}
+	if err := h.connectors.SetFeed("example", connector.FeedArchive, true); err != nil {
+		t.Fatal(err)
+	}
+	h.hello.Store(&assistantwire.Hello{KB: &assistantwire.KBSettings{Off: true}})
+	if rows, _ := h.KBSyncIncidents(ctx); len(rows) != 0 {
+		t.Fatal(rows)
+	}
+	h.hello.Store(&assistantwire.Hello{KB: &assistantwire.KBSettings{}})
+	got, _ := h.KBSyncIncidents(ctx)
 	for _, i := range got {
 		if i.Source == "example" && i.Health.Channel == "docs" && i.Health.Pending != nil && *i.Health.Pending == 4 && i.Health.Coverage14d != nil && *i.Health.Coverage14d == 0 && i.Health.Livelock != nil && *i.Health.Livelock {
 			return

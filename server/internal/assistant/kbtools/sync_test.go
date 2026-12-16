@@ -37,3 +37,27 @@ func TestSearchCompleteness(t *testing.T) {
 		}
 	}
 }
+
+type failingSync struct{}
+
+func (failingSync) KBSyncIncidents(context.Context) ([]connectorwire.SyncIncident, error) {
+	return []connectorwire.SyncIncident{{Source: "example", Health: connectorwire.SyncHealth{State: "untrusted"}}}, context.Canceled
+}
+
+func TestSyncWarningFailureShape(t *testing.T) {
+	h := newHost(t)
+	c := NewWithSync(h, failingSync{})
+	rows := c.warnings(context.Background())
+	if len(rows) != 1 || rows[0]["health"] != "unknown" {
+		t.Fatal(rows)
+	}
+	for _, key := range []string{"source", "health", "lag_minutes", "pending", "channel", "coverage_14d", "livelock"} {
+		if _, ok := rows[0][key]; !ok {
+			t.Fatal(key, rows)
+		}
+	}
+	h.outward = true
+	if got := c.warnings(context.Background()); len(got) > 0 {
+		t.Fatal(got)
+	}
+}

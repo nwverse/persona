@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 // The tools on the knowledge base, which is the assistant's own (kb_*, internal/assistant/knowledge): kb_search,
@@ -57,7 +58,10 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 				out = i18n.T(l, "assistant-kb_tools.search_empty", i18n.Args{"query": a.Query})
 			}
 		}
-		header, _ := json.Marshal(map[string]any{"total_candidates": total, "matched_bodyless": ids, "truncated_by_limit": truncated, "index_ready": kb.SearchIndexed && e.Store.SearchIndexReady(), "sync_warnings": c.warnings(ctx)})
+		header, err := json.Marshal(map[string]any{"total_candidates": total, "matched_bodyless": ids, "truncated_by_limit": truncated, "index_ready": kb.SearchIndexed && e.Store.SearchIndexReady(), "sync_warnings": c.warnings(ctx)})
+		if err != nil {
+			return "", fmt.Errorf("encode search coverage: %w", err)
+		}
 		out = string(header) + "\n" + out
 		return out, nil
 	case "kb_list":
@@ -67,7 +71,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			IncludeUntitled bool     `json:"include_untitled,omitempty"`
 			Limit           int
 		}
-		_ = json.Unmarshal(args, &a)
+		if err := json.Unmarshal(args, &a); err != nil || !kbwire.ValidBodyFilter(a.BodyState) {
+			return "", fmt.Errorf("invalid kb_list parameters")
+		}
 		if a.Limit <= 0 {
 			a.Limit = 30
 		}
