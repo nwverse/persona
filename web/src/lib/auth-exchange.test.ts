@@ -97,7 +97,20 @@ describe.each(["jp_example", "synthetic-master-key"])("pairing exchange for %s",
 
 it("checks and saves a device token directly without exchanging it", async () => {
   storeCredentials("jd_previous", "device-previous");
+  fetcher.mockResolvedValueOnce(new Response(null, { status: 404 }));
   await pair("jd_browser");
-  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(fetcher).toHaveBeenCalledTimes(2);
   expect(storedCredentials()).toEqual({ token: "jd_browser", tokenId: "" });
+});
+
+it.each([
+  ["old", "web", true], ["old", "phone", false], ["current", "web", false], ["", "web", false],
+] as const)("resolves the pasted device and checks previous id %s and kind %s", async (id, kind, revoke) => {
+  storeCredentials("jd_previous", id);
+  fetcher.mockResolvedValueOnce(Response.json({ current: "current", tokens: [{ id: "current", kind: "web" }, { id, kind }] }));
+  fetcher.mockResolvedValueOnce(Response.json({ ok: true }));
+  await pair("jd_browser");
+  expect(storedCredentials()).toEqual({ token: "jd_browser", tokenId: "current" });
+  expect(fetcher).toHaveBeenCalledTimes(revoke ? 3 : 2);
+  if (revoke) expect(fetcher.mock.calls[2]).toMatchObject(["/api/v1/auth/tokens/old", { method: "DELETE" }]);
 });

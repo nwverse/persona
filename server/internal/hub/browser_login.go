@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -185,6 +184,7 @@ func (h *Hub) browserIssue(w http.ResponseWriter, r *http.Request, f *browserLog
 		return
 	}
 	if approver == nil || approver.Role != roleFull {
+		h.logBrowserRefusal(r, "approver_revoked")
 		writeErrCode(w, http.StatusForbidden, "approver_revoked", i18n.Err("hub-browser_login.approver_revoked"))
 		return
 	}
@@ -264,7 +264,7 @@ func checkBrowserLoginWrite(r *http.Request, checkOriginHost bool) (string, erro
 	if isHandshake && isBrowserExtensionOrigin(r.Header.Get("Origin")) {
 		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 		if !strings.HasPrefix(ct, "application/json") {
-			return "csrf", errors.New("writes must be application/json")
+			return "csrf", errWriteContentType
 		}
 		return "", nil
 	}
@@ -277,12 +277,44 @@ func checkBrowserLoginWrite(r *http.Request, checkOriginHost bool) (string, erro
 func adminForwardedWriteCheck(r *http.Request) (string, error) {
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if !strings.HasPrefix(ct, "application/json") {
-		return "csrf", errors.New("writes must be application/json")
+		return "csrf", errWriteContentType
 	}
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
-		return "csrf", errors.New("cross-site request")
+		return "csrf", errWriteFetchSite
 	}
 	return "", nil
+}
+
+func browserWriteReason(err error) string {
+	switch err {
+	case errWriteContentType:
+		return "content_type"
+	case errWriteFetchSite:
+		return "fetch_site"
+	case errWriteOrigin:
+		return "origin_mismatch"
+	default:
+		return "csrf"
+	}
+}
+
+// Headers are untrusted and can contain secrets. Emit only their relationship to Host.
+func (h *Hub) logBrowserRefusal(r *http.Request, reason string) {
+	relation := func(value string) string {
+		if value == "" {
+			return "absent"
+		}
+		if strings.EqualFold(value, r.Host) {
+			return "match"
+		}
+		return "different"
+	}
+	origin := r.Header.Get("Origin")
+	if _, authority, ok := strings.Cut(origin, "://"); ok {
+		origin = authority
+	}
+	h.logf("browser sign-in refused reason=%s host_present=%t origin=%s forwarded_host=%s",
+		reason, r.Host != "", relation(origin), relation(r.Header.Get("X-Forwarded-Host")))
 }
 
 func (h *Hub) browserLoginRoutes(mux *http.ServeMux) {
@@ -400,6 +432,7 @@ func (h *Hub) browserLoginHandler() http.Handler {
 	approval := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		who := principalOf(r.Context())
 		if !mayTrust(who) || who.ID == "" {
+			h.logBrowserRefusal(r, "device_required")
 			writeErrCode(w, http.StatusForbidden, "forbidden", i18n.Err("hub-browser_login.device_required"))
 			return
 		}
@@ -470,10 +503,12 @@ func (h *Hub) browserLoginHandler() http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if _, forwarded := forwardedOf(r); forwarded {
 			if code, err := browserLoginForwardedWriteCheck(r); err != nil {
+				h.logBrowserRefusal(r, browserWriteReason(err))
 				writeErrCode(w, http.StatusForbidden, code, err)
 				return
 			}
 		} else if code, err := browserLoginWriteCheck(r); err != nil {
+			h.logBrowserRefusal(r, browserWriteReason(err))
 			writeErrCode(w, http.StatusForbidden, code, err)
 			return
 		}
@@ -504,6 +539,7 @@ func (h *Hub) registerBrowserLoginRoutes(mux *http.ServeMux, handler http.Handle
 		if code, err := browserLoginWriteCheck(r); err != nil {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Referrer-Policy", "no-referrer")
+			h.logBrowserRefusal(r, browserWriteReason(err))
 			writeErrCode(w, http.StatusForbidden, code, err)
 			return
 		}

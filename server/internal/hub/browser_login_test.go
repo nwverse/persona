@@ -545,3 +545,34 @@ func TestBrowserLoginAllowsExtensionOriginsOnHandshakeOnly(t *testing.T) {
 		t.Fatalf("non-JSON extension request accepted: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestBrowserLoginOriginDiagnostics(t *testing.T) {
+	f := newBrowserFixture(t)
+	var logs bytes.Buffer
+	f.h.logger = log.New(&logs, "", 0)
+	for _, tc := range []struct {
+		origin, forwarded, site, reason string
+	}{
+		{"https://example.com", "", "same-origin", ""},
+		{"https://example.com", "example.com", "same-origin", ""},
+		{"https://other.example", "other.example", "same-origin", "origin_mismatch"},
+		{"https://example.com", "other.example", "cross-site", "fetch_site"},
+	} {
+		logs.Reset()
+		w := browserReq(f.mux, "start", "", `{"name":"Browser"}`, "127.0.0.1:1", true, map[string]string{
+			"Origin": tc.origin, "X-Forwarded-Host": tc.forwarded, "Sec-Fetch-Site": tc.site,
+			"Cookie": "private-marker", "Authorization": "Bearer private-marker",
+		})
+		if tc.reason == "" {
+			if w.Code != http.StatusOK {
+				t.Fatalf("same origin: status %d", w.Code)
+			}
+			continue
+		}
+		got := logs.String()
+		if w.Code != http.StatusForbidden || !strings.Contains(got, "reason="+tc.reason) ||
+			!strings.Contains(got, "forwarded_host=different") || strings.Contains(got, "example") || strings.Contains(got, "private-marker") {
+			t.Fatalf("unexpected refusal: status %d, log %q", w.Code, got)
+		}
+	}
+}

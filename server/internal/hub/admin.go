@@ -213,6 +213,12 @@ func adminPath(p string) bool {
 	return p == "/admin" || strings.HasPrefix(p, "/admin/")
 }
 
+var (
+	errWriteContentType = errors.New("writes must be application/json")
+	errWriteFetchSite   = errors.New("cross-site request")
+	errWriteOrigin      = errors.New("cross-origin request")
+)
+
 // adminWriteCheck refuses writes a browser would only send for another site: JSON only (a cross-site form cannot
 // send it without a preflight, which nothing here answers; a plugin upload is application/octet-stream, which needs
 // one too), same-origin fetch metadata, an Origin of this host.
@@ -221,10 +227,10 @@ func adminWriteCheck(r *http.Request) (string, error) {
 	p := path.Clean(r.URL.Path)
 	upload := r.Method == http.MethodPost && (p == adminUploadPath || p == legacyAdminUploadPath) && strings.HasPrefix(ct, "application/octet-stream")
 	if !strings.HasPrefix(ct, "application/json") && !upload {
-		return "csrf", errors.New("writes must be application/json")
+		return "csrf", errWriteContentType
 	}
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
-		return "csrf", errors.New("cross-site request")
+		return "csrf", errWriteFetchSite
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		host := origin
@@ -232,7 +238,7 @@ func adminWriteCheck(r *http.Request) (string, error) {
 			host = host[i+3:]
 		}
 		if !strings.EqualFold(host, r.Host) {
-			return "csrf", errors.New("cross-origin request")
+			return "csrf", errWriteOrigin
 		}
 	}
 	return "", nil

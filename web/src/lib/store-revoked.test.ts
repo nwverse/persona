@@ -33,7 +33,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 let answers: Record<string, () => Promise<Response>>;
 let fetcher: ReturnType<typeof vi.fn>;
 let signedOut: ReturnType<typeof vi.fn<() => void>>;
-let before: () => void;
+let before: ReturnType<typeof handleUnauthorized>;
 // the health probe and the credential's read (a socket closing before its hello also lets the direction tree be read)
 const paths = () => fetcher.mock.calls.map((c) => new URL(String(c[0]), "http://hub").pathname).filter((p) => p === "/api/v1/health" || p === "/api/v1/machines");
 const settle = async () => {

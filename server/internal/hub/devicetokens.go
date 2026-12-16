@@ -202,7 +202,7 @@ func (h *Hub) lookupToken(ctx context.Context, tok string) (principal, bool, err
 		return p, ok, nil
 	}
 	if h.store == nil {
-		return principal{}, false, nil
+		return principal{}, false, errors.New("token store unavailable")
 	}
 	if strings.HasPrefix(tok, "jx_") { // a code pairing another hub (peer_pair.go)
 		p, ok := h.peerPairPrincipal(ctx, tok)

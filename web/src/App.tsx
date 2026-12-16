@@ -44,7 +44,7 @@ import { currentRoster, managerOf, onRoster, watchRoster } from "./lib/managers"
 import { onManagerChoice, shownManager, useChosenManager } from "./lib/manager-choice";
 import { startOutboxRechecks } from "./lib/outbox";
 import { formatDate, t } from "./i18n";
-import { Button, Collapse, cx, EASE, IconButton, Loading, PageLoading, Spinner, Toasts } from "./ui/atoms";
+import { Button, Collapse, cx, EASE, IconButton, Loading, PageLoading, Spinner, toast, Toasts } from "./ui/atoms";
 import { focusables, trapTabIn } from "./ui/overlay";
 import { Empty } from "./ui/Empty";
 import { AgentsPage } from "./views/AgentsPage";
@@ -255,6 +255,7 @@ export function App() {
     } catch (err) {
       const msg = errorText(err);
       const invalid = (err instanceof ApiError && (err.status === 401 || err.status === 403)) || msg === "invalid token";
+      if (viewLink && invalid && getToken()) toast(t("app.view_link_expired"), "error");
       setLinkError(invalid ? t(viewLink ? "app.view_link_expired" : "app.link_token_invalid") : msg);
       setAuthed(Boolean(getToken())); // still signed in from before: stay in
     } finally {
@@ -284,9 +285,9 @@ export function App() {
   }, [joinToken]);
 
   useEffect(() => {
-    handleUnauthorized(() => {
+    handleUnauthorized((reason) => {
       const wasTemporary = isTemporaryViewSession();
-      setToken("");
+      setToken("", undefined, reason);
       reset();
       // and the notch island's agents (#7669), as signing out clears them: not left to the shell's unmount
       clearDesktopIsland();

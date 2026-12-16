@@ -635,3 +635,43 @@ func TestLinkDedupSkipsWhileLinkSwitchUnderWay(t *testing.T) {
 		t.Fatal("link3 should authenticate")
 	}
 }
+
+func TestTokenStoreNotReady(t *testing.T) {
+	h := newTestHub(t)
+	h.store = nil
+	w := securityRequest(h.routes(), "GET", "/api/v1/machines", "jd_saved", "", "127.0.0.1:1", true)
+	requireCode(t, w, http.StatusServiceUnavailable, codeTokenStoreUnavailable)
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("missing retry advice")
+	}
+}
+
+func TestWebPastedDeviceReplacement(t *testing.T) {
+	h := newTestHub(t)
+	h.store = newPairStore()
+	mux := h.routes()
+	const endpoint = "/api/v1/auth/tokens"
+	create := func() map[string]any {
+		t.Helper()
+		code, device := call(t, mux, "POST", endpoint, h.cfg.Token, `{"name":"Browser","kind":"web"}`)
+		if code != http.StatusOK {
+			t.Fatalf("issue device: %d", code)
+		}
+		return device
+	}
+	old, current := create(), create()
+	token := current["token"].(string)
+	code, list := call(t, mux, "GET", endpoint, token, "")
+	if code != http.StatusOK || list["current"] != current["id"] {
+		t.Fatal("missing caller metadata")
+	}
+	if code, _ := call(t, mux, "DELETE", endpoint+"/"+old["id"].(string), token, ""); code != http.StatusOK {
+		t.Fatalf("retire previous browser: %d", code)
+	}
+	if code, _ := call(t, mux, "GET", endpoint, old["token"].(string), ""); code != http.StatusUnauthorized {
+		t.Fatal("old device still active")
+	}
+	if code, _ := call(t, mux, "GET", endpoint, token, ""); code != http.StatusOK {
+		t.Fatal("pasted device no longer active")
+	}
+}
