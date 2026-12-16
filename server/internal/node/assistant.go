@@ -698,11 +698,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if err := n.checkLiveAssistantDir(runningProc); err != nil {
 		return "", err
 	}
-	if resume := turnresume.From(ctx); resume != nil {
-		if err := turnresume.Current(ctx, n, id, resume); err != nil {
-			return "", err
-		}
-	} else if err := n.answerAgainCurrent(ctx, id); err != nil {
+	if err := turnresume.SendGate(ctx, n, id); err != nil {
 		return "", err
 	}
 	if strings.HasPrefix(clientMsgIDFrom(ctx), "model-retry:") {
@@ -1705,9 +1701,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// unable to send while the conversation kept starting tasks (#1554).
 			p.mu.Lock()
 			launcher, execution = p.launcher, p.model
-			if turnresume.From(ctx) != nil {
-				execution.TurnResumeToolsDisabled = true
-			}
 			if p.needsRestartForLocked(mode) {
 				mode = "" // start-only: noted as applied, it would never get its new process
 			}

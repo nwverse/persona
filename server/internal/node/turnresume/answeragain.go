@@ -13,7 +13,7 @@ import (
 // guard needs.
 type AnswerAgainDeps interface {
 	StopCause(id string) proto.StopCause
-	AnswerAgainState(id string) (alive, busy bool)
+	ProcState(id string) (alive, toolsDisabled, busy bool)
 	Transcript(id string) (*transcript.File, error)
 	Refresh(id string, f *transcript.File) error
 	Refusal(code, reason string) error
@@ -43,7 +43,7 @@ func AnswerAgainCurrent(_ context.Context, d AnswerAgainDeps, id, after string) 
 	if len(items) == 0 || items[len(items)-1].ID != after {
 		return changed()
 	}
-	alive, busy := d.AnswerAgainState(id)
+	alive, _, busy := d.ProcState(id)
 	if !alive {
 		return errors.New("the conversation process is unavailable for a follow-up")
 	}

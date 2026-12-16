@@ -2860,28 +2860,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			sctx = context.WithValue(promptLanguageContext(sctx, params), taskInputKey{}, true)
 		}
 		if method == assistantwire.DeviceAssistantResumeTurn {
-			resume, err := turnresume.Decode(params, p.SessionID, p.NewSessionID)
-			if err != nil {
-				return nil, err
+			var rerr error
+			sctx, rerr = turnresume.HandleResumeRPC(sctx, n, params, p.SessionID, p.NewSessionID)
+			if rerr != nil {
+				return nil, rerr
 			}
-			if err := turnresume.Current(sctx, n, p.SessionID, resume); err != nil {
-				return nil, err
-			}
-			sctx = turnresume.With(sctx, resume)
 		}
 		if method == assistantwire.DeviceAssistantAnswerAgain {
-			var guard struct {
-				After       string `json:"answer_again_after"`
-				OnceID      string `json:"once_id"`
-				ClientMsgID string `json:"client_msg_id"`
+			guard, gerr := turnresume.DecodeAnswerAgain(params, p.SessionID, p.NewSessionID)
+			if gerr != nil {
+				return nil, gerr
 			}
-			if err := json.Unmarshal(params, &guard); err != nil {
-				return nil, err
-			}
-			if p.SessionID == "" || p.NewSessionID != "" || guard.After == "" || guard.OnceID == "" || guard.ClientMsgID != "" {
-				return nil, errors.New("assistant.answer_again needs a guarded send to an existing Assistant conversation")
-			}
-			sctx = context.WithValue(sctx, answerAgainAfterKey{}, guard.After)
+			sctx = turnresume.WithAnswerAgain(sctx, guard.After)
 		}
 		if p.NewSessionID != "" {
 			// A start under a given id (a meeting's room, its follow-up: made once, also across a restart). One the

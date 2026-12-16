@@ -12,10 +12,12 @@ import (
 )
 
 // Deps is the node-root surface the cold resume verification needs. The root
-// *Node satisfies it with compact adapters in the root package.
+// *Node satisfies it with compact adapters in the root package. ProcState is
+// the one locked read of the live process; alive/disabled/busy are the three
+// facts the resume and re-ask guards branch on.
 type Deps interface {
 	StopCause(id string) proto.StopCause
-	ProcessAlive(id string) bool
+	ProcState(id string) (alive, toolsDisabled, busy bool)
 	RunnerSlot(id string) (done <-chan struct{}, finished, present bool)
 	Transcript(id string) (*transcript.File, error)
 	Refresh(id string, f *transcript.File) error
@@ -34,7 +36,7 @@ func Current(ctx context.Context, d Deps, id string, req *Request) error {
 	if cause := d.StopCause(id); cause == proto.StopUser || cause == proto.StopExit {
 		return changed("the owner stopped the turn")
 	}
-	if d.ProcessAlive(id) {
+	if alive, _, _ := d.ProcState(id); alive {
 		return changed("the previous assistant process is still alive")
 	}
 	if done, finished, present := d.RunnerSlot(id); present {

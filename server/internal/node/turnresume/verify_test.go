@@ -15,6 +15,8 @@ import (
 type fakeDeps struct {
 	cause       proto.StopCause
 	alive       bool
+	disabled    bool
+	busy        bool
 	slot        bool
 	slotDone    chan struct{}
 	slotFin     bool
@@ -26,7 +28,9 @@ type fakeDeps struct {
 }
 
 func (f *fakeDeps) StopCause(string) proto.StopCause { return f.cause }
-func (f *fakeDeps) ProcessAlive(string) bool         { return f.alive }
+func (f *fakeDeps) ProcState(string) (bool, bool, bool) {
+	return f.alive, f.disabled, f.busy
+}
 func (f *fakeDeps) RunnerSlot(string) (<-chan struct{}, bool, bool) {
 	return f.slotDone, f.slotFin, f.slot
 }
