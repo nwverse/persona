@@ -8186,8 +8186,11 @@ stopping a wait, and telling the owner on the provider's own channel. The Feishu
 (`server/internal/modules/lark/meetingbot/meeting_provider.go`, through `botport.MeetingService.MeetingProvider`). A build
 without the lark module lists no provider and the routes answer `meetings_off`. Its join refusals and their words, its
 calendar authorization, the shape of its meeting numbers and links, and what a passcode may be stay inside the provider.
-The Feishu-only routes below ("Joining a Feishu meeting the owner picks") stay unchanged for older clients; both share
-the provider's joins and waits.
+The Feishu-only routes below ("Joining a Feishu meeting the owner picks") stay for older clients, their answers
+unchanged; both share the provider's joins and waits, and a join through them holds the assistant as a join now does.
+The Feishu provider cannot tell (binding and holds unknown) until the bot has read the waits it kept before a restart
+and listed the meetings it was in: a read that fails is made again, at once when a join waits for it, and is never
+taken for nothing kept.
 
 **Contract.** `schema/wire/meetings.schema.json` (samples in `spec/fixtures/meetings`), generated for Go
 (`meetingwire`), Swift and Kotlin. TypeScript and ArkTS are not generated yet: the change that adds a web or HarmonyOS
@@ -8265,8 +8268,9 @@ same layer (`meetings.Booking`).
   generation, kept by the provider, is what revokes, never a write here or a clock. Their waits are stopped, a provider
   that is off now is still asked to stop them, and turning joining on again revives none. A meeting the assistant is
   in goes on. A revocation not written yet stays pending: nothing of that provider is booked, handed over, joined now
-  or told until it is. A sweep tries it again after 30 seconds, so a store that cannot be written is not written to
-  over and over. Of two revocations of one provider at once, only the last one begun ends its pending. A provider
+  or told until it is, and what it revokes (the hold, the notices) only it drops. A sweep tries it again after 30
+  seconds and writes nothing else of that provider meanwhile, so a store that cannot be written is not written to over
+  and over. Of two revocations of one provider at once, only the last one begun ends its pending. A provider
   left out of the build keeps its bookings untouched until it returns.
 - **What is kept.** The manager's settings key `meetings.bookings` holds one list of records, each with its `kind`:
   - `meta`: the format and the bookings' order;
@@ -8359,7 +8363,11 @@ The extension manager answers the routes (`server/internal/extmgr/bots_meeting_j
 `server/internal/modules/lark/meetingbot/meeting_join.go`).
 
 This Feishu-only API stays for older clients. New clients use the provider-neutral routes ("Meetings: joining and
-booking ahead" above), whose first provider is this same meeting bot: both share its joins and waits.
+booking ahead" above), whose first provider is this same meeting bot: both share its joins and waits. The assistant
+is in one meeting at a time across both and the bookings: a join here holds it as a join now does (its wait too),
+until the bot lets that meeting go. While another meeting holds it, the join answers `failed`, reason `bot_busy`
+(`retryable`), and Feishu is not asked. A join asked while the bot still restores what it kept before a restart waits
+for that.
 
 **Contract.** The shapes are `schema/wire/lark-meeting-join.schema.json` (samples in `spec/fixtures/lark-meeting-join`),
 generated for Go (`larkmeetingwire`) and the web (`web/src/lib/lark-meeting-join-wire.ts`). Swift, Kotlin and ArkTS are
