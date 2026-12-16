@@ -741,7 +741,7 @@ func TestDirectionClearManagedProfileScenario(t *testing.T) {
 	lead := proto.Session{SessionID: "lead-chat", Assistant: true, Cwd: "/home/u/.persona/assistant", Agent: "claude", Launcher: "gw-key", Status: proto.StatusIdle}
 	devices.setSessions("server", []proto.Session{lead})
 	s.hub.(*fakeHub).launcherList = []proto.Launcher{{Name: "claude", Agent: "claude", Assistant: true}}
-	signedIn, refused := proto.ClaudeNotLoggedIn, 0
+	signedIn, refused, prepareErr := proto.ClaudeNotLoggedIn, 0, error(nil)
 	clearTestWrapNode(devices, func(previous func(string, json.RawMessage) (any, error), method string, raw json.RawMessage) (any, error) {
 		var p struct{ Launcher, ConfigDir string }
 		_ = json.Unmarshal(raw, &p)
@@ -752,6 +752,8 @@ func TestDirectionClearManagedProfileScenario(t *testing.T) {
 			return proto.ClaudeAuthStatus{State: signedIn}, nil
 		case method == "assistant.segment.prepare" && p.Launcher == "claude":
 			return nil, &rpc.Error{Code: proto.TurnErrorNotLoggedIn, Message: "not signed in", Data: json.RawMessage(`{"delivered":"none"}`)}
+		case method == "assistant.segment.prepare" && prepareErr != nil:
+			return nil, prepareErr
 		case method == "assistant.segment.prepare":
 			devices.mu.Lock()
 			defer devices.mu.Unlock()
@@ -813,8 +815,8 @@ func TestDirectionClearManagedProfileScenario(t *testing.T) {
 	if status, out := clear("rescue-clear"); status != http.StatusOK || active() != "gw-key" {
 		t.Fatalf("clear of the stuck conversation HTTP %d %v on %q", status, out, active())
 	}
-	if items, err := s.feedItems(ctx, "lead-chat", time.Time{}); err != nil || !strings.Contains(fmt.Sprint(items), "gw-key") {
-		t.Errorf("no notice of the connection Clear continued on: %v %v", items, err)
+	if code, feed := conversationSwitchTestCall(t, s, http.MethodGet, "/api/v1/assistant/conversations/lead-chat/feed", "", ""); code != http.StatusOK || !strings.Contains(string(feed), "clear-signed-out-rescue-clear") || !strings.Contains(string(feed), "gw-key") {
+		t.Errorf("the cleared feed does not show the connection Clear continued on: %d %s", code, feed)
 	}
 	// The in-place switch is now refused for a switch with a handoff, and the next send goes where the transcript is.
 	if r := putPick(t, s, "lead-chat", `{"launcher":"claude"}`); r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), `"reason":"explicit_switch_required"`) || active() != "gw-key" {
@@ -823,10 +825,92 @@ func TestDirectionClearManagedProfileScenario(t *testing.T) {
 	if !deliver("after-refused-switch") {
 		t.Error("send after the refused switch did not go")
 	}
+	// A message naming native claude itself is refused the same way before it reaches the node.
+	before := refused
+	_, err := send(t, s, "lead-chat", map[string]any{"launcher": "claude"})
+	direct := s.call(ctx, "server", DeviceAssistantSend, map[string]any{"session_id": "lead-chat", "text": "hi", "client_msg_id": "direct", "launcher": "claude"}, &json.RawMessage{})
+	for _, err := range []error{err, direct} {
+		if refusal := (*rpc.Error)(nil); !errors.As(err, &refusal) || !strings.Contains(string(refusal.Data), "explicit_switch_required") || refused != before {
+			t.Errorf("a message naming claude: %v (node refusals %d -> %d)", err, before, refused)
+		}
+	}
+	// A clear that does not commit leaves no notice of a connection it never moved to.
+	signedIn, prepareErr = proto.ClaudeNotLoggedIn, &rpc.Error{Code: "rate_limited", Data: json.RawMessage(`{"delivered":"none"}`)}
+	pick("claude")
+	if status, out := clear("failed-clear"); status != http.StatusConflict || out["code"] != "segment_clear_unavailable" {
+		t.Fatalf("clear refused by the fallback's preparation: HTTP %d %v", status, out)
+	}
+	if items, err := s.feedItems(ctx, "lead-chat", time.Time{}); err != nil || strings.Contains(fmt.Sprint(items), "clear-signed-out-failed-clear") {
+		t.Errorf("a failed clear left a notice: %v %v", items, err)
+	}
+	prepareErr = nil
 	// Without a fallback (sign-in unknown), Clear's refusal is the node's reason, naming the connection.
 	signedIn = proto.ClaudeAuthUnknown
 	pick("claude")
 	if status, out := clear("refused-clear"); status != http.StatusConflict || out["code"] != "segment_clear_not_logged_in" || out["launcher"] != "claude" || !strings.Contains(fmt.Sprint(out["message"]), "claude") {
 		t.Fatalf("clear refused for a signed-out profile: HTTP %d %v", status, out)
+	}
+}
+
+// A conversation that never switched segments keeps its picks in the pick book. On a managed connection's private
+// profile, an in-place pick of native claude is refused for a switch with a handoff, lead and side chat alike, and their
+// sends keep going. A pick the book kept before that check is refused before the node with the connection to pick
+// again, and picking it again recovers. A default that would leave the profile is not followed.
+func TestNeverSwitchedManagedProfilePick(t *testing.T) {
+	ctx := t.Context()
+	s, _, devices := clearTestFixture(t, proto.StatusIdle, true)
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-key", Agent: "claude", BaseURL: "https://gw.example", APIKey: "example-key"}})
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gw-key"})
+	row := proto.Session{Assistant: true, Cwd: "/home/u/.persona/assistant", Agent: "claude", Launcher: "gw-key", Status: proto.StatusIdle}
+	lead, side := row, row
+	lead.SessionID, side.SessionID = "lead-chat", "side-chat"
+	devices.setSessions("server", []proto.Session{lead, side})
+	s.hub.(*fakeHub).launcherList = []proto.Launcher{{Name: "claude", Agent: "claude", Assistant: true}}
+	sent := 0
+	s.hub.(*fakeHub).answerNode(DeviceAssistantSend, func(_ string, raw json.RawMessage) (any, error) {
+		var p struct{ Launcher string }
+		if _ = json.Unmarshal(raw, &p); p.Launcher != "gw-key" {
+			t.Errorf("a send out of gw-key's profile reached the node: %s", raw)
+		}
+		sent++
+		return map[string]any{"ok": true}, nil
+	})
+	deliver := func(sid, id string) error {
+		p, err := send(t, s, sid, map[string]any{"client_msg_id": id})
+		if err == nil {
+			p["session_id"] = sid
+			err = s.call(ctx, "server", DeviceAssistantSend, p, &json.RawMessage{})
+		}
+		return err
+	}
+	for _, sid := range []string{"lead-chat", "side-chat"} {
+		if r := putPick(t, s, sid, `{"launcher":"claude"}`); r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), `"reason":"explicit_switch_required"`) {
+			t.Fatalf("%s: in-place pick out of the managed profile: %d %s", sid, r.Code, r.Body.String())
+		}
+		if err := deliver(sid, sid+"-after-pick"); err != nil {
+			t.Fatalf("%s: send after the refused pick: %v", sid, err)
+		}
+	}
+	if err := s.models().SetModelPick(ctx, "side-chat", &models.ModelPick{MachineID: "server", Launcher: "claude"}); err != nil {
+		t.Fatal(err) // as a pick the book kept before the check
+	}
+	err := deliver("side-chat", "side-stale")
+	if refusal := (*rpc.Error)(nil); !errors.As(err, &refusal) || !strings.Contains(refusal.Message, "gw-key") || !strings.Contains(string(refusal.Data), `"delivered":"none"`) {
+		t.Fatalf("send on a stale pick: %v", err)
+	}
+	if r := putPick(t, s, "side-chat", `{"launcher":"gw-key"}`); r.Code != http.StatusOK {
+		t.Fatalf("picking the session's connection again: %d %s", r.Code, r.Body.String())
+	}
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude"})
+	if r := request(s, http.MethodDelete, "/api/v1/assistant/conversations/lead-chat/model", ""); r.Code != http.StatusOK {
+		t.Fatalf("DELETE lead pick: %d %s", r.Code, r.Body.String())
+	}
+	for _, c := range [][2]string{{"side-chat", "side-recovered"}, {"lead-chat", "lead-default"}} {
+		if err := deliver(c[0], c[1]); err != nil {
+			t.Fatalf("%s: %v", c[1], err)
+		}
+	}
+	if sent != 4 {
+		t.Fatalf("the node took %d sends, want 4", sent)
 	}
 }

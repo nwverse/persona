@@ -93,21 +93,6 @@ func (s *Service) checkLogicalTarget(ctx context.Context, machine, launcher, res
 // turnresume component that shares it.
 func sessionEngineAgent(row proto.Session) string { return turnresume.SessionEngineAgent(row) }
 
-// conversationExecutionNow is what a conversation runs on now: its logical conversation's active segment once it
-// switched, else what its row says (on machine when the row names none).
-func conversationExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) models.ConversationExecution {
-	if c != nil && c.Epoch > 1 {
-		if active, ok := c.Active(); ok {
-			route := c.Route(active.ID)
-			return models.ConversationExecution{Machine: active.MachineID, Runtime: route.Runtime, Channel: route.Channel, Launcher: active.Launcher, Model: active.Model, Effort: active.Effort, PermissionMode: active.PermissionMode}
-		}
-	}
-	model := row.Model
-	if row.RequestedModel != nil {
-		model = *row.RequestedModel
-	}
-	return models.ConversationExecution{Machine: cmp.Or(row.MachineID, machine), Launcher: cmp.Or(row.Launcher, sessionEngineAgent(row)), Model: model, Effort: row.Effort, PermissionMode: row.PermissionMode}
-}
 func (s *Service) segmentsEnabled(ctx context.Context) bool {
 	if s.store() == nil {
 		return false
@@ -242,7 +227,7 @@ func (l logicalSwitches) Inspect(ctx context.Context, k convswitch.OperationKey,
 	if err != nil {
 		return convswitch.SwitchSnapshot{}, err
 	}
-	return k.InspectPick(ctx, l.s.models(), row, c, conversationExecutionNow(m, row, c))
+	return k.InspectPick(ctx, l.s.models(), row, c, models.ExecutionNow(m, row, c))
 }
 
 func (l logicalSwitches) Apply(ctx context.Context, q convswitch.ConditionalSwitch) (convswitch.Receipt, error) {
@@ -371,7 +356,7 @@ func (s *Service) beginLogicalSwitchWithBinding(ctx context.Context, machine, id
 		if row, known = s.session(ctx, machine, id); !known && (c == nil || c.Epoch <= 1) {
 			return nil, logicalRefusal(ctx, "unavailable")
 		}
-		p.ApplyFreshSegmentExecution(conversationExecutionNow(machine, row, c))
+		p.ApplyFreshSegmentExecution(models.ExecutionNow(machine, row, c))
 	}
 	p, err := s.specSwitchRequest(ctx, p)
 	if err != nil {
@@ -1140,6 +1125,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 		s.logicalRebind(ctx, c)
 		if clear != nil && c != nil {
 			defer s.resumeDirectionClearDeliveries(c.MachineID, c.SessionID)
+			s.clearSignedOutNotice(ctx, c, op.OperationID, clear)
 		}
 		if c != nil && s.supervises(ctx, c.SessionID) {
 			s.syncAgyIdleCompactionToNodes(ctx)
@@ -1560,7 +1546,7 @@ func renderLogicalHandoff(language string, h mainHandoff, text string) string {
 }
 
 func logicalHandoffExecution(row proto.Session, c *db.LogicalConversation, items []proto.Item) (string, string) {
-	prev := conversationExecutionNow(c.MachineID, row, c)
+	prev := models.ExecutionNow(c.MachineID, row, c)
 	return strings.TrimSpace(prev.Launcher), cmp.Or(strings.TrimSpace(prev.Model), strings.TrimSpace(row.Model), segmentrotate.LastAssistantModel(items))
 }
 

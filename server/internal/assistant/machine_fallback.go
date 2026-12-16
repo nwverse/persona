@@ -285,7 +285,7 @@ func (s *Service) machineFallbackSweep(ctx context.Context, now time.Time) {
 				PermissionMode: cmp.Or(cfg.DefaultPermissionMode, "default"),
 			}
 		}
-		current := conversationExecutionNow(logicalMachine, row, c)
+		current := models.ExecutionNow(logicalMachine, row, c)
 		if s.machinePhysicallyOnline(sweepCtx, current.Machine) {
 			s.noteNodeOnline(current.Machine, now)
 			continue

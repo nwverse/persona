@@ -343,7 +343,7 @@ func (s *Service) limitFallbackStart(ctx context.Context, machine, sid string, n
 		s.logf("limit fallback %s/%s: %v", machine, short(sid), err)
 		return
 	}
-	current := conversationExecutionNow(machine, row, c)
+	current := models.ExecutionNow(machine, row, c)
 	launcher, passed := s.limitFallbackTarget(ctx, machine, sid, current, limitOfTurn(row).TurnErrorKind == proto.TurnErrorUsageLimit)
 	if launcher == "" {
 		s.logf("limit fallback %s/%s: no backup launcher can take it (%s)", machine, short(sid), cmp.Or(passed, "none listed but its own"))

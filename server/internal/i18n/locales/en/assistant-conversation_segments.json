@@ -23,6 +23,7 @@
   "unsupported_policy": "This engine cannot apply the conversation’s supervision instructions.",
   "in_doubt": "The result is being reconciled. Do not send it again.",
   "explicit_switch_required": "This connection can’t continue the conversation as it is. Confirm a connection switch in the conversation’s model panel to continue on it.",
+  "profile_pick_stale": "{launcher} can’t continue this conversation, which is saved with {previous}. Nothing was sent. Choose {previous} in the conversation’s model panel to continue here, or start a new conversation on {launcher}.",
   "internal_auto_fresh_segment": "Remove {field} from the request. Persona sets it when it starts a new section automatically.",
   "switch_expired_notice": "Switching “{title}” to {target} did not finish within {limit}, so it went back to {source} and takes messages again. Messages sent meanwhile are delivered there. You can try the switch again later.",
   "switch_expired_untitled": "a conversation",

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnresume"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -180,4 +182,20 @@ func SameConversationExecution(a, b ConversationExecution) bool {
 	// An item planned before specs names no runtime or channel: its launcher alone says what it ran.
 	sameSpec := a.Runtime == "" || b.Runtime == "" || a.Runtime == b.Runtime && a.Channel == b.Channel
 	return a.Machine == b.Machine && sameSpec && a.Launcher == b.Launcher && a.Model == b.Model && a.Effort == b.Effort && permission(a.PermissionMode) == permission(b.PermissionMode)
+}
+
+// ExecutionNow is what a conversation runs on now: its logical conversation's active segment once it switched, else
+// what its row says (on machine when the row names none).
+func ExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) ConversationExecution {
+	if c != nil && c.Epoch > 1 {
+		if active, ok := c.Active(); ok {
+			route := c.Route(active.ID)
+			return ConversationExecution{Machine: active.MachineID, Runtime: route.Runtime, Channel: route.Channel, Launcher: active.Launcher, Model: active.Model, Effort: active.Effort, PermissionMode: active.PermissionMode}
+		}
+	}
+	model := row.Model
+	if row.RequestedModel != nil {
+		model = *row.RequestedModel
+	}
+	return ConversationExecution{Machine: cmp.Or(row.MachineID, machine), Launcher: cmp.Or(row.Launcher, turnresume.SessionEngineAgent(row)), Model: model, Effort: row.Effort, PermissionMode: row.PermissionMode}
 }

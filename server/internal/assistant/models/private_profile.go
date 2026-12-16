@@ -3,16 +3,19 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// LeavesPrivateProfile reports whether saving to in place of from, a switched conversation's segment execution, leaves
-// the managed private profile its transcript lives in (ExecDecl.LeavesPrivateProfile). The root's logicalUpdatePick
-// refuses such a pick as a pick of another engine (explicit_switch_required), so the apps offer a switch with a
-// handoff instead. External adapters keep their own binding path.
+// LeavesPrivateProfile reports whether moving a conversation in place from from to to leaves the managed private profile
+// its transcript lives in (ExecDecl.LeavesPrivateProfile). Such a pick is refused as a pick of another engine is
+// (explicit_switch_required), on a switched conversation's segment and in the pick book alike. External adapters keep
+// their own binding path.
 func (c *Component) LeavesPrivateProfile(ctx context.Context, from, to ModelPick) bool {
 	if from.Launcher == to.Launcher && from.Runtime == to.Runtime && from.Channel == to.Channel ||
 		proto.IsExternalLauncher(from.Launcher) || proto.IsExternalLauncher(to.Launcher) {
@@ -22,6 +25,50 @@ func (c *Component) LeavesPrivateProfile(ctx context.Context, from, to ModelPick
 		return ConversationExecution{Launcher: p.Launcher, Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}
 	}
 	return c.ExecDecl(ctx).LeavesPrivateProfile(exec(from), exec(to))
+}
+
+// privateProfilePickRefusal refuses picking in for conversation sid on machine, one that never switched segments, when
+// it leaves the private profile of the launcher its session runs on: the pick book's counterpart of the check the
+// root's logicalUpdatePick makes on a switched conversation's segment.
+func (c *Component) privateProfilePickRefusal(ctx context.Context, machine, sid string, in proto.ModelPick) error {
+	if row, ok := c.unswitchedRow(ctx, machine, sid); ok && c.LeavesPrivateProfile(ctx, ModelPick{Launcher: row.Launcher}, ModelPick{Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel}) {
+		return c.host.LogicalRefusal(ctx, "explicit_switch_required")
+	}
+	return nil
+}
+
+// unswitchedRow is conversation sid's session row on machine while it never switched segments (its picks live in the
+// pick book) and names the launcher it runs on.
+func (c *Component) unswitchedRow(ctx context.Context, machine, sid string) (proto.Session, bool) {
+	if switched, err := c.host.LogicalPickConversation(ctx, machine, sid); err != nil || switched != nil {
+		return proto.Session{}, false
+	}
+	row, known := c.host.Session(ctx, machine, sid)
+	return row, known && row.Launcher != ""
+}
+
+// StalePickRefusal refuses a send of conversation sid on machine on pick when pick leaves the private profile its
+// session runs in: a pick the book kept before picks were checked, which the node would refuse on every send
+// (assistant_launcher_profile_switch). Nothing is sent, and the refusal names the connection to pick again.
+func (c *Component) StalePickRefusal(ctx context.Context, machine, sid string, pick ModelPick, lang i18n.Lang) error {
+	row, ok := c.unswitchedRow(ctx, machine, sid)
+	if !ok || !c.LeavesPrivateProfile(ctx, ModelPick{Launcher: row.Launcher}, pick) {
+		return nil
+	}
+	data, _ := json.Marshal(map[string]string{"delivered": "none", "launcher": pick.Launcher, "previous": row.Launcher})
+	return &rpc.Error{Code: assistantwire.CodeBadRequest, Data: data, Message: i18n.T(lang, "assistant-conversation_segments.profile_pick_stale",
+		i18n.Args{"launcher": pick.Launcher, "previous": row.Launcher})}
+}
+
+// DefaultLeavesProfile reports whether following purpose's default would move a conversation on machine running on
+// current out of current's managed private profile to another Claude Code connection. Such a conversation keeps
+// current, as ResetLogicalPick keeps a switched conversation's connection. A default of another kind hands off (the
+// root's followHandoff), and a runtime adapter's waits for an explicit switch (MainDefaultExecution).
+func (c *Component) DefaultLeavesProfile(ctx context.Context, machine, purpose, current string) bool {
+	b, err := c.ResolveModel(ctx, purpose)
+	def, ok := strings.CutPrefix(b.Provider, "launcher.")
+	return err == nil && ok && current != "" && def != current && AssistantKind(c.LauncherAgent(ctx, machine, def)) == "claude" &&
+		c.LauncherRuntimeSource(ctx, machine, def) == "" && c.LeavesPrivateProfile(ctx, ModelPick{Launcher: current}, ModelPick{Launcher: def})
 }
 
 // SwitchConfigDir is the Claude Code profile a new segment on engine starts in: requested when a switch names one,

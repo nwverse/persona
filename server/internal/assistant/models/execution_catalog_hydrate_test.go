@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"slices"
 	"testing"
 
@@ -10,7 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Moved from the root's execution_test.go: the execution catalog and validation are this component's routes.
+// Moved from the root's execution_test.go: the execution catalog, validation, projection and picks are this
+// component's.
 func TestCatalogHydratesNativeModelsAndAssistantPurpose(t *testing.T) {
 	s, f, _ := modelService(t)
 	ctx := context.Background()
@@ -159,5 +161,59 @@ func TestCatalogHydratesNativeModelsAndAssistantPurpose(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(body), &v); err != nil || v.Level != proto.CombinationAllowed {
 		t.Fatalf("connected agy assistant = %+v (%v)", v, err)
+	}
+}
+
+func TestClaudeTierPicksSaveAndRunTheCanonicalModel(t *testing.T) {
+	s, _ := pickFixtureM8(t)
+	ctx := t.Context()
+	launcher := proto.ManagedLauncher{
+		Name: "gw", OpusModel: "claude-opus-5-5", SonnetModel: "claude-sonnet-5-5",
+		HaikuModel: "claude-haiku-5-5", FableModel: "claude-fable-5-2",
+		Models: []proto.ProviderModel{
+			{ID: "claude-opus-5-5"}, {ID: "claude-sonnet-5-5"}, {ID: "claude-haiku-5-5"}, {ID: "claude-fable-5-2"},
+			{ID: "claude-opus-4-6"}, {ID: "claude-opus-5-5[1m]"}, {ID: "opusplan"}, {ID: "vendor/custom-model"},
+		},
+	}
+	putLaunchers(t, s, StoredLauncher{ManagedLauncher: launcher})
+	pickerNamesL1(t, s, "assistant")
+
+	for _, tc := range []struct{ input, want string }{
+		{"opus", "claude-opus-5-5"}, {"sonnet", "claude-sonnet-5-5"}, {"haiku", "claude-haiku-5-5"}, {"fable", "claude-fable-5-2"},
+		{"claude-opus-4-6", "claude-opus-4-6"}, {"default", ""}, {"opusplan", "opusplan"},
+		{"opus[1m]", "claude-opus-5-5[1m]"}, {"claude-opus-5-5[1m]", "claude-opus-5-5[1m]"}, {"vendor/custom-model", "vendor/custom-model"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			for _, pick := range []proto.ModelPick{
+				{Launcher: "gw", Model: tc.input, Effort: "high"},
+				{Runtime: "claude", Channel: "gw", Model: tc.input, Effort: "high"},
+			} {
+				body, err := json.Marshal(pick)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := appRequestM8(t, s, "PUT", "/api/v1/assistant/conversations/main/model", string(body), "en")
+				var got struct {
+					ModelPick proto.ModelPick `json:"model_pick"`
+				}
+				if r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &got) != nil {
+					t.Fatalf("PUT %s: %d %s", body, r.Code, r.Body.String())
+				}
+				want := proto.ModelPick{Launcher: "gw", Runtime: "claude", Channel: "gw", Model: tc.want, Effort: "high"}
+				p, ok := s.ModelPickOf(ctx, "server", "main")
+				if saved := p.ProtoPick(); !ok || got.ModelPick != want || saved == nil || *saved != want {
+					t.Fatalf("response %+v, saved %+v, want %+v", got.ModelPick, p, want)
+				}
+				if tc.want == "" {
+					continue // following the configured default sends no explicit model in the pick
+				}
+				params := map[string]any{}
+				err = s.ApplyPick(ctx, params, p)
+				turn, ok := params["exec"].(proto.ExecTurn)
+				if err != nil || !ok || params["model"] != tc.want || turn.Spec.Model != tc.want || turn.WireModel != tc.want {
+					t.Fatalf("turn for %+v: %+v, %v", p, params, err)
+				}
+			}
+		})
 	}
 }
