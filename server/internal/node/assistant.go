@@ -2987,7 +2987,6 @@ func (n *Node) Refresh(id string, f *transcript.File) error    { return n.refres
 func (n *Node) EchoTag(id string, items []proto.Item) []proto.Item {
 	return n.echoes.tag(id, echoInTranscript, items)
 }
-
 func (n *Node) RunnerSlot(id string) (<-chan struct{}, bool, bool) {
 	s := runnerSlots.owner(id)
 	if s == nil {
@@ -2995,8 +2994,7 @@ func (n *Node) RunnerSlot(id string) (<-chan struct{}, bool, bool) {
 	}
 	return s.done, s.childFinished(), true
 }
-
-func (n *Node) ProcState(id string) (alive, toolsDisabled, busy bool) {
+func (n *Node) ProcState(id string) (bool, bool, bool) {
 	n.mu.Lock()
 	p := n.procs[id]
 	n.mu.Unlock()
