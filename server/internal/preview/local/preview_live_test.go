@@ -1,4 +1,4 @@
-package node
+package local
 
 import (
 	"bufio"
@@ -48,22 +48,22 @@ func liveTab(t *testing.T, url string) (*bufio.Reader, net.Conn) {
 	was := previewProfileDir
 	previewProfileDir = func() (string, error) { return prof, nil }
 	t.Cleanup(func() { previewProfileDir = was })
-	h := &previewHost{logf: log.Printf}
-	t.Cleanup(h.close)
+	h := &Host{}
+	t.Cleanup(h.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	b, err := h.acquire(ctx)
+	b, err := h.acquire(ctx, log.Printf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tab, err := b.newTab(ctx, nil, previewViewport{w: 400, h: 400, dpr: 1}.clamp())
+	tab, err := b.newTab(ctx, previewViewport{w: 400, h: 400, dpr: 1}.clamp())
 	if err != nil {
 		t.Fatal(err)
 	}
 	mine, theirs := net.Pipe()
 	tab.conn = mine
 	go func() {
-		defer h.release()
+		defer h.release(log.Printf)
 		tab.run(url)
 	}()
 	t.Cleanup(func() { theirs.Close() })

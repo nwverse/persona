@@ -1,4 +1,4 @@
-package node
+package local
 
 // A Chrome DevTools Protocol connection over --remote-debugging-pipe (docs/web/preview.md "The browser"): messages are
 // JSON, each ended by a NUL byte, commands written to the browser's fd 3 and answers and events read from its fd 4.

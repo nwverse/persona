@@ -796,6 +796,7 @@ go server/internal/passwordpake core
 go server/internal/pgdocker core
 go server/internal/pinneddial core
 go server/internal/preview core
+go server/internal/preview/local core
 go server/internal/procinfo core
 go server/internal/procs core
 go server/internal/promptcontent core

@@ -1,4 +1,4 @@
-package node
+package local
 
 // The browser a preview runs in (docs/web/preview.md "The browser"): Chrome, Chromium, Edge or Brave on this computer,
 // headless, with a profile of its own. One browser per node, started for the first preview and ended a while after
@@ -156,25 +156,24 @@ type previewBrowser struct {
 	targets map[string]*previewTab // by target id
 }
 
-// previewHost is the node's browser and its tabs.
-type previewHost struct {
+// Host is the node's browser and its tabs.
+type Host struct {
 	mu       sync.Mutex
 	b        *previewBrowser
 	starting chan struct{} // closed when the start under way ends
 	tabs     int
 	idle     *time.Timer
-	logf     func(string, ...any)
-}
-
-func (n *Node) previewHost() *previewHost {
-	n.previewOnce.Do(func() { n.preview = &previewHost{logf: n.logger.Printf} })
-	return n.preview
+	closed   bool
 }
 
 // acquire is the running browser, started when there is none, for one more tab; release gives it back.
-func (h *previewHost) acquire(ctx context.Context) (*previewBrowser, error) {
+func (h *Host) acquire(ctx context.Context, logf func(string, ...any)) (*previewBrowser, error) {
 	for {
 		h.mu.Lock()
+		if h.closed {
+			h.mu.Unlock()
+			return nil, context.Canceled
+		}
 		if h.tabs >= previewTabsMax {
 			h.mu.Unlock()
 			return nil, fmt.Errorf("%d previews are open on this computer already", previewTabsMax)
@@ -213,13 +212,18 @@ func (h *previewHost) acquire(ctx context.Context) (*previewBrowser, error) {
 			h.mu.Unlock()
 			return nil, err
 		}
+		if h.closed {
+			h.mu.Unlock()
+			b.stop()
+			return nil, context.Canceled
+		}
 		h.b = b
 		h.mu.Unlock()
-		h.logf("preview: started %s", b.name)
+		logf("preview: started %s", b.name)
 	}
 }
 
-func (h *previewHost) release() {
+func (h *Host) release(logf func(string, ...any)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.tabs > 0 {
@@ -241,13 +245,14 @@ func (h *previewHost) release() {
 		h.b, h.idle = nil, nil
 		h.mu.Unlock()
 		b.stop()
-		h.logf("preview: browser closed after %s without previews", previewIdle)
+		logf("preview: browser closed after %s without previews", previewIdle)
 	})
 }
 
-// close ends the browser now (the node is stopping).
-func (h *previewHost) close() {
+// Close ends the browser now (the node is stopping).
+func (h *Host) Close() {
 	h.mu.Lock()
+	h.closed = true
 	b := h.b
 	h.b = nil
 	if h.idle != nil {

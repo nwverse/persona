@@ -1,4 +1,4 @@
-package node
+package local
 
 // A dev server preview (docs/web/preview.md): preview.open makes a tab of the headless browser (preview_browser.go) show
 // http://localhost:<port><path> and ties it to a stream (streams.Mux, like a forwarded port's) on which each message
@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/localport"
 	"github.com/nwverse/persona/server/internal/preview"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/streams"
 )
 
 // previewTitleBinding is the function the page's title is reported through (Runtime.addBinding): the browser does not
@@ -136,7 +137,6 @@ type tabItem struct {
 }
 
 type previewTab struct {
-	n       *Node
 	b       *previewBrowser
 	target  string
 	session string
@@ -235,8 +235,8 @@ func (t *previewTab) async(method string, params any, then func(json.RawMessage,
 	}()
 }
 
-// previewOpenRPC is preview.open: a tab showing a port of this computer, on the stream id.
-func (n *Node) previewOpenRPC(ctx context.Context, params json.RawMessage) (any, error) {
+// Open is preview.open: a tab showing a port of this computer, on the stream id.
+func (host *Host) Open(ctx context.Context, params json.RawMessage, mux *streams.Mux, logf func(string, ...any)) (any, error) {
 	var p struct {
 		ID     string  `json:"id"`
 		Port   int     `json:"port"`
@@ -263,8 +263,8 @@ func (n *Node) previewOpenRPC(ctx context.Context, params json.RawMessage) (any,
 		return nil, &rpc.Error{Code: "port_gone", Message: fmt.Sprintf("nothing is listening on port %d", p.Port)}
 	}
 	c.Close()
-	host := n.previewHost()
-	b, err := host.acquire(ctx)
+
+	b, err := host.acquire(ctx, logf)
 	if err != nil {
 		if errors.Is(err, errNoBrowser) {
 			return nil, &rpc.Error{Code: "no_browser", Message: err.Error()}
@@ -272,30 +272,32 @@ func (n *Node) previewOpenRPC(ctx context.Context, params json.RawMessage) (any,
 		return nil, &rpc.Error{Code: "browser_failed", Message: err.Error()}
 	}
 	vp := previewViewport{w: p.W, h: p.H, dpr: p.DPR, mobile: p.Mobile}.clamp()
-	t, err := b.newTab(ctx, n, vp)
+	t, err := b.newTab(ctx, vp)
 	if err != nil {
-		host.release()
+		host.release(logf)
 		return nil, &rpc.Error{Code: "browser_failed", Message: err.Error()}
 	}
 	mine, theirs := net.Pipe()
-	if err := n.streams.Open(p.ID); err != nil {
+	if err := mux.Open(p.ID); err != nil {
 		mine.Close()
 		theirs.Close()
 		t.close()
-		host.release()
+		host.release(logf)
 		return nil, err
 	}
-	n.streams.Start(p.ID, theirs)
+	mux.Start(p.ID, theirs)
 	t.conn = mine
 	go func() {
-		defer host.release()
+		defer host.release(logf)
 		t.run(start.String())
 	}()
-	return map[string]any{"browser": b.name}, nil
+	return struct {
+		Browser string `json:"browser"`
+	}{b.name}, nil
 }
 
 // newTab opens a page in the browser and sets it up; it shows nothing until run navigates it.
-func (b *previewBrowser) newTab(ctx context.Context, n *Node, vp previewViewport) (*previewTab, error) {
+func (b *previewBrowser) newTab(ctx context.Context, vp previewViewport) (*previewTab, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var created struct {
@@ -304,7 +306,7 @@ func (b *previewBrowser) newTab(ctx context.Context, n *Node, vp previewViewport
 	if err := b.cdp.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"}, &created); err != nil {
 		return nil, fmt.Errorf("could not open a tab: %w", err)
 	}
-	t := &previewTab{n: n, b: b, target: created.TargetID, wake: make(chan struct{}, 1), vp: vp}
+	t := &previewTab{b: b, target: created.TargetID, wake: make(chan struct{}, 1), vp: vp}
 	b.mu.Lock()
 	b.targets[t.target] = t
 	b.mu.Unlock()

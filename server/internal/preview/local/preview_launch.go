@@ -1,4 +1,4 @@
-package node
+package local
 
 // The dev servers a preview can show (docs/web/preview.md "Servers"): the entries of the project's .claude/launch.json, in
 // the shape Claude Desktop reads (configurations[]: name, runtimeExecutable, runtimeArgs, port, optional url, cwd and
@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localport"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -237,8 +236,8 @@ func loopbackHost(h string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// previewServersRPC is preview.servers: launch.json's entries for a session's folder, probed.
-func (n *Node) previewServersRPC(ctx context.Context, params json.RawMessage) (any, error) {
+// Servers is preview.servers: launch.json's entries for a session's folder, probed.
+func Servers(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		Cwd string `json:"cwd"`
 	}
@@ -284,10 +283,12 @@ func (n *Node) previewServersRPC(ctx context.Context, params json.RawMessage) (a
 	return res, nil
 }
 
-// previewStartRPC is preview.start: run a launch.json entry in a new terminal tab of the session's workspace, named
+// Start is preview.start: run a launch.json entry in a new terminal tab of the session's workspace, named
 // after it, so its output is there to read and Ctrl-C stops it. The panel showed the command and the user confirmed
 // it; the node runs the entry as the file says now, the program and its arguments each quoted (no shell string).
-func (n *Node) previewStartRPC(ctx context.Context, params json.RawMessage) (any, error) {
+func Start(ctx context.Context, params json.RawMessage, panePrefix string,
+	terminal func(context.Context, string, string, string, string) (host.Launcher, *host.Created, error),
+	refresh func(context.Context, host.Launcher)) (any, error) {
 	var p struct {
 		Cwd       string `json:"cwd"`
 		Name      string `json:"name"`
@@ -297,7 +298,7 @@ func (n *Node) previewStartRPC(ctx context.Context, params json.RawMessage) (any
 	if err := json.Unmarshal(params, &p); err != nil || p.Cwd == "" || p.Name == "" || p.Workspace == "" {
 		return nil, errors.New("preview.start: need cwd, name and workspace")
 	}
-	runtimeSpace := n.isRuntimeWorkspace(p.Workspace)
+
 	file := findLaunchFile(filepath.Clean(p.Cwd))
 	if file == "" {
 		return nil, fmt.Errorf("no %s for %s", launchFile, p.Cwd)
@@ -321,46 +322,10 @@ func (n *Node) previewStartRPC(ctx context.Context, params json.RawMessage) (any
 	case len(s.Command) == 0:
 		return nil, fmt.Errorf("entry %q only opens %s: start its server yourself", p.Name, s.URL)
 	}
-	if runtimeSpace {
-		// A runtime's workspace (a Paseo session's workspace_id) has no terminal: the server runs in the terminal
-		// engine's workspace that holds its folder, else in a new workspace there; never in one that only happens to be
-		// first.
-		if p.Kind, p.Workspace = n.launchSpaceHolding(ctx, s.Cwd); p.Workspace == "" {
-			launch, created, err := n.launchSpace(ctx, "", s.Cwd, s.Name)
-			switch {
-			case errors.Is(err, errNoLauncher):
-				return nil, refusal(codePreviewNoTerminal, i18n.T(i18n.Default, "rpc-errors."+codePreviewNoTerminal), nil)
-			case err != nil:
-				return nil, fmt.Errorf("could not open a terminal tab: %w", err)
-			}
-			return n.runPreview(ctx, launch, created, s)
-		}
-	}
-	var launch host.Launcher
-	for _, h := range n.hosts.All() {
-		if l, ok := h.(host.Launcher); ok && (p.Kind == "" || h.Kind() == p.Kind) {
-			if _, has := n.spaceOf(h.Kind(), p.Workspace); has {
-				launch = l
-				break
-			}
-		}
-	}
-	if launch == nil {
-		return nil, fmt.Errorf("workspace %s is not on a host that can open tabs", p.Workspace)
-	}
-	created, err := launch.CreateSlot(ctx, p.Workspace, s.Cwd, tabLabel(s.Name, n.tabLabels(ctx, launch, p.Workspace)))
+	launch, created, err := terminal(ctx, p.Kind, p.Workspace, s.Cwd, s.Name)
 	if err != nil {
-		return nil, fmt.Errorf("could not open a terminal tab: %w", err)
+		return nil, err
 	}
-	return n.runPreview(ctx, launch, created, s)
-}
-
-// codePreviewNoTerminal: a preview's server has nowhere to run, the machine enabling no terminal engine (its words
-// are the hub's, in the request's language: rpc-errors.preview_no_terminal).
-const codePreviewNoTerminal = "preview_no_terminal"
-
-// runPreview runs entry s in the new tab created and answers with its pane and port.
-func (n *Node) runPreview(ctx context.Context, launch host.Launcher, created *host.Created, s *previewServer) (any, error) {
 	if created == nil || created.Pane.ID == "" {
 		return nil, errors.New("could not open a terminal tab: the host returned no pane")
 	}
@@ -368,9 +333,13 @@ func (n *Node) runPreview(ctx context.Context, launch host.Launcher, created *ho
 	if err := launch.Run(ctx, created.Pane, launchCommand(s)); err != nil {
 		return nil, fmt.Errorf("could not run %s: %w", s.Command[0], err)
 	}
-	_ = n.refreshHosts(ctx, launch.(host.Host))
+	refresh(ctx, launch)
 	pane := created.Pane.String()
-	return map[string]any{"pane": pane, "terminal": panePrefix + pane, "port": s.Port}, nil
+	return struct {
+		Pane     string `json:"pane"`
+		Terminal string `json:"terminal"`
+		Port     int    `json:"port"`
+	}{pane, panePrefix + pane, s.Port}, nil
 }
 
 // launchCommand is the line typed to run an entry: `env VAR=val …` in front when it has variables (env, so every

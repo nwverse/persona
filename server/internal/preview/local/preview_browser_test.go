@@ -1,4 +1,4 @@
-package node
+package local
 
 import (
 	"context"
@@ -111,5 +111,37 @@ func TestPreviewBrowserRetriesWithoutSandboxPastTheDump(t *testing.T) {
 	}
 	if !noUsableSandbox(err) {
 		t.Errorf("noUsableSandbox(%v) = false", err)
+	}
+}
+
+// Connection teardown must reclaim an active browser even if its last tab
+// hasn't returned yet. The profile belongs to the user across connections.
+func TestCloseWhileTabIsInFlight(t *testing.T) {
+	cache, _ := cacheEnv(t, true)
+	profile, err := previewProfileDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := filepath.Join(profile, "Cookies")
+	if err := os.WriteFile(cookie, []byte("saved"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stopped := 0
+	h := Host{b: &previewBrowser{exited: make(chan struct{}), stop: func() { stopped++ }}}
+	if _, err := h.acquire(t.Context(), t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	h.Close()
+	h.release(t.Logf)
+	h.Close()
+	if stopped != 1 || h.tabs != 0 || h.idle != nil {
+		t.Fatalf("stops=%d tabs=%d idle=%v", stopped, h.tabs, h.idle)
+	}
+	if _, err := h.acquire(t.Context(), t.Logf); err != context.Canceled {
+		t.Fatalf("late open: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(cache, "persona", "preview-browser", "Cookies"))
+	if err != nil || string(data) != "saved" {
+		t.Fatalf("profile changed: %q %v", data, err)
 	}
 }
