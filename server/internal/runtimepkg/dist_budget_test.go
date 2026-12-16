@@ -646,7 +646,27 @@ func TestDistBudget(t *testing.T) {
 	// probing, cross-platform PID liveness, and ACP/server process lifecycle boundaries
 	// (`integrations/opencode/{index.js,lib/{acp,companion,db,map,opencode}.js}`, #33603) adds 3,820 B packed
 	// (503,718 B -> 507,538 B, exact measured size).
-	const budget = 507_718
+	// Re-checking head() after expiring an incompatible queue head in `integrations/antigravity/src/prompt-session.ts`
+	// (`lib/prompt-session.js`, #33670) adds 2 B packed (507,718 B -> 507,720 B, exact measured size with Go 1.27.4).
+	// Bounding foreground latency: waiting a bounded native-error window in Antigravity prepareTranscript and
+	// preempting lower-priority huge transcript reads for foreground reads (`integrations/antigravity/lib/{runtime,map}.js`)
+	// add 401 B packed (507,720 B -> 508,121 B, exact measured size with Go 1.27.4).
+	// Normalizing CORTEX_STEP_STATUS_* failure/cancelled statuses in `integrations/antigravity/src/{live-tps,prompt-session,queued-inputs}.ts`
+	// (`lib/{live-tps,prompt-session,queued-inputs}.js`, #33696) adds 58 B packed (508,121 B -> 508,179 B, exact measured size with Go 1.27.4).
+	// Scanning column-0 multi-line JSON objects in `integrations/antigravity/src/usage.ts` (`lib/usage.js`, #33722)
+	// adds 235 B packed (508,179 B -> 508,414 B, exact measured size with Go 1.27.4).
+	// Flag a warm Antigravity worker whose reconnect receipt never confirms the Persona tools so the existing idle
+	// worker replacement path recycles it once busy work is clear (#33248): acp.js stale marker/hook plus the
+	// runtime.js staleReason branch add 166 B packed on top of the latest main tree
+	// (508,414 B -> 508,580 B, exact measured size).
+	// Keeping listedIncStates and live.listedExportCache O(delta) with compact bgSteps folding and
+	// settledTurns reclamation, routing background transcript scans at low priority with foreground queueCheck
+	// promotion, removing sync >16 MiB reads from reaper/poll timers while carrying rollingTails across turn
+	// starts, and scoping summary-db invalidation and dormant listDays lookups
+	// (`integrations/antigravity/src/{summary-db,work-progress,queued-inputs,turn-lifecycle}.ts`,
+	// `integrations/antigravity/lib/{runtime,summary-db,work-progress,queued-inputs,turn-lifecycle}.js`) adds
+	// 8,088 B packed over origin/main (508,580 B -> 516,668 B, exact measured size).
+	const budget = 516_668
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

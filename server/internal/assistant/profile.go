@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
+	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -34,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/outboundcompose"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/settingshape"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -52,6 +55,7 @@ const settingsKey = settings.ProfileKey
 type profileSave func(context.Context, settings.ProfileEdit, storedSettings) error
 
 type profileEditOptions struct {
+	selectMain  bool
 	menu        *settings.MenuIntent // menu-only edit, in place of the general callback
 	notify      *bool                // let the HTTP writer combine pin and settings notifications
 	save        profileSave
@@ -118,6 +122,7 @@ type Settings struct {
 	OwnerAliases []string `json:"owner_aliases,omitempty"`
 	// Main is the main conversation (the Persona tab opens it): one long-running conversation, the others are side ones.
 	Main          string `json:"main,omitempty"`
+	MainSelection string `json:"main_selection,omitempty"`  // private generation, including reselection and clear
 	MainMachineID string `json:"main_machine_id,omitempty"` // confirmed routing device of Main
 	// MainRotatedFrom links the automatically archived predecessor of the current (or next) main chat.
 	MainRotatedFrom *SessionRef `json:"main_rotated_from,omitempty"`
@@ -328,16 +333,13 @@ type Settings struct {
 	// HealthStrengthAtlas enables the experimental exercise reference and muscle maps. Nil is off.
 	HealthStrengthAtlas *bool `json:"health_strength_atlas,omitempty"`
 	// SidebarDerivedNav enables the 3-tab Assistant sidebar and derived work navigation across clients (#25221). nil is off (the default).
-	SidebarDerivedNav *bool `json:"sidebar_derived_nav,omitempty"`
-	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
-	// standing channel carries when the extension states no budget, and the most it may state above 8192
-	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
-	// 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB). Read on every assembly, so a change applies from the next message.
+	SidebarDerivedNav     *bool `json:"sidebar_derived_nav,omitempty"`
+	VisualEvidenceAnyPath *bool `json:"visual_evidence_any_path,omitempty"` // owner-gated arbitrary host image paths; default off
+	// Preserve all four historical choices for peers that read this setting.
+	// The rendered section has an independent hard cap of 4096 bytes.
 	MemoryExtensionStandingBytes *int `json:"memory_extension_standing_bytes,omitempty"`
-	// MemoryEntityNonMain opens entity-mentioned memory sections (memory_entity.go) to the owner's conversations
-	// outside the main chat: direction leaders, space/track conversations and ordinary non-main chats. nil/false is
-	// the default and keeps the historical main-conversation-only behavior byte-for-byte; the same switch is the
-	// one-step rollback. Read on every assembly, so a change applies from the next message.
+	// MemoryEntityNonMain enables recall for ordinary side chats and direction leaders.
+	// Named spaces already recall relevant entries within their own boundaries.
 	MemoryEntityNonMain   *bool `json:"memory_entity_non_main,omitempty"`
 	MemoryApplicability   *bool `json:"memory_applicability,omitempty"`
 	MemoryHandoffStanding *bool `json:"memory_handoff_standing,omitempty"`
@@ -389,7 +391,8 @@ type Settings struct {
 	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
 	// OutboundVoiceGate selects the opt-in outbound voice gate mode (off, advisory, strict).
 	// nil falls back to manager.json's assistant.outbound_voice_gate (default off).
-	OutboundVoiceGate *proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
+	OutboundVoiceGate   *proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
+	OutboundComposeMode *string                      `json:"outbound_compose_mode,omitempty"`
 	// CloseEndedTerminals: when an Agent's session ends (its task is done or cancelled, it quit by itself or was told
 	// to), its terminal tab is closed too, through the "Archive and close" path (#10355, agent_terminal_close.go).
 	// nil is off (the default): the terminal stays, as since #4754.
@@ -712,6 +715,9 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		if err := fn(v, write); err != nil {
 			return err
 		}
+		if edit.selectMain || previous.Main != v.Main || previous.MainMachineID != v.MainMachineID {
+			v.MainSelection = rand.Text()
+		}
 		if edit.leaders != nil {
 			if err := edit.leaders(&v.Leaders, write); err != nil {
 				return err
@@ -766,8 +772,8 @@ var (
 	todosV2CanWaitSLAOptions       = []int{0, 24, 48, 72}
 	todosV2DigestWindowOptions     = []int{0, 30, 60, 120}
 	// memoryExtensionStandingOptions are the standing budgets the owner may choose, in bytes: 4 KB (the default),
-	// 8 KB, 16 KB and 32 KB (memoryExtensionStandingCeiling is the largest).
-	memoryExtensionStandingOptions = []int{memoryExtensionStandingDefault, 8192, 16384, memoryExtensionStandingCeiling}
+	// 8 KB, 16 KB and 32 KB remain valid settings for older hubs.
+	memoryExtensionStandingOptions = []int{memoryExtensionStandingDefault, 8192, 16384, 32768}
 )
 
 // memoryExtensionStandingBytes is the owner's choice of the memory extension's standing budget (Settings.
@@ -936,10 +942,7 @@ func (s *Service) effective(ctx context.Context, v Settings) Settings {
 // that list on an unrelated edit (including starting or rotating the main conversation).
 func (s *Service) profileDefaults(ctx context.Context, v Settings) Settings {
 	def := s.hello(ctx).Assistant
-	if v.MachineID == "" || !slices.Contains(def.Machines, v.MachineID) {
-		v.MachineID = def.MachineID
-	}
-	v.Launcher = cmp.Or(v.Launcher, def.Launcher, "claude")
+	v.MachineID, v.Launcher = settings.Placement(v.MachineID, v.Launcher, def)
 	if def.SupervisionBatchMinutes != nil {
 		v.SupervisionBatchMinutes = def.SupervisionBatchMinutes
 	}
@@ -1433,10 +1436,10 @@ type assistantView struct {
 	SidebarDerivedNav             bool     `json:"sidebar_derived_nav"`
 	LabsSeen                      []string `json:"labs_seen"`
 	AutoApproveReversibleSettings bool     `json:"auto_approve_reversible_settings"`
-	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
+	// MemoryExtensionStandingBytes is the saved preference: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
 	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
-	// owner's direction leaders, space/track and ordinary non-main conversations.
+	// owner's direction leaders and ordinary non-main conversations.
 	MemoryEntityNonMain bool `json:"memory_entity_non_main"`
 	// MemoryApplicability is in effect; MemoryHandoffStanding is the saved standing-rules switch (active only with applicability).
 	MemoryApplicability   bool `json:"memory_applicability"`
@@ -1483,7 +1486,8 @@ type assistantView struct {
 	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
 	MemoryDreaming bool `json:"memory_dreaming"`
 	// OutboundVoiceGate is in effect (saved setting, else manager.json's assistant.outbound_voice_gate; default off).
-	OutboundVoiceGate proto.OutboundVoiceGateMode `json:"outbound_voice_gate"`
+	OutboundVoiceGate   proto.OutboundVoiceGateMode `json:"outbound_voice_gate"`
+	OutboundComposeMode string                      `json:"outbound_compose_mode"`
 	// CloseEndedTerminals is in effect, like DoneNeedsDelivery.
 	CloseEndedTerminals bool `json:"close_ended_terminals"`
 	// AgentCardsToOwner is in effect (true when AgentCardSupervision is "off"), for clients that know only the switch.
@@ -1552,6 +1556,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	}
 	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
 	v.PinnedDirectionsMigrated = false
+	v.MainSelection = ""
 	sp := ""
 	if len(space) > 0 {
 		sp = space[0]
@@ -1666,6 +1671,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		HandoffRequiresStructure:       v.HandoffRequiresStructure != nil && *v.HandoffRequiresStructure,
 		MemoryDreaming:                 s.memoryDreamingOn(ctx, v),
 		OutboundVoiceGate:              outboundvoice.ResolveGateMode(v.OutboundVoiceGate, s.hello(ctx).Assistant.OutboundVoiceGate),
+		OutboundComposeMode:            outboundcompose.ResolveMode(v.OutboundComposeMode, s.hello(ctx).Assistant.OutboundComposeMode).String(),
 		CloseEndedTerminals:            v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,
 		AgentCardsToOwner:              agentCardsToOwnerOf(v),
 		AgentCardSupervision:           agentCardSupervisionOf(v),
@@ -1976,11 +1982,9 @@ func (s *Service) warm(launcher string) {
 	// started in the main chat's, on a carried pick too (startMain, startOn).
 	profiled := s.models().WithNewConversationProfile(ctx, machine, params)
 	ctx = context.WithValue(ctx, supervisionStartup{}, supervisionrole.RoleMain())
-	err = s.call(ctx, machine, DeviceAssistantWarm, params, nil)
-	if profiled && (nodeOutdated(err) || profileRefused(err)) { // as startOn: an old node, or another agent than Claude Code
-		delete(params, "config_dir")
-		err = s.call(ctx, machine, DeviceAssistantWarm, params, nil)
-	}
+	err = startops.Dispatch(ctx, params, profiled, func() error {
+		return s.call(ctx, machine, DeviceAssistantWarm, params, nil)
+	})
 	if err != nil {
 		s.logf("warm assistant: %v", err)
 	}

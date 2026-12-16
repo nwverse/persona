@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
 	"github.com/nwverse/persona/server/internal/node/claudediscovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
@@ -41,6 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/tailcatnode"
+	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -549,6 +551,7 @@ type Node struct {
 
 	// Execution authority is published as one snapshot. Transport changes only invalidate it.
 	policy               execpolicy.PolicyStore
+	actionBatches        actionbatchgate.Book
 	larkCfgTransport     uint64
 	larkCfgTransportLive bool
 	larkCfgTransportSeen bool
@@ -2772,7 +2775,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return directory, err
 	case "assistant.execution":
 		return n.assistantExecution(ctx, p.SessionID), nil
-	case "assistant.send", assistantwire.DeviceAssistantAnswerAgain:
+	case "assistant.send", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn:
 		if p.ResumeOnly {
 			if err := n.checkAssistantResumable(ctx, p.SessionID, p.Launcher); err != nil {
 				return nil, err
@@ -2782,19 +2785,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if p.TaskInput {
 			sctx = context.WithValue(promptLanguageContext(sctx, params), taskInputKey{}, true)
 		}
-		if method == assistantwire.DeviceAssistantAnswerAgain {
-			var guard struct {
-				After       string `json:"answer_again_after"`
-				OnceID      string `json:"once_id"`
-				ClientMsgID string `json:"client_msg_id"`
-			}
-			if err := json.Unmarshal(params, &guard); err != nil {
-				return nil, err
-			}
-			if p.SessionID == "" || p.NewSessionID != "" || guard.After == "" || guard.OnceID == "" || guard.ClientMsgID != "" {
-				return nil, errors.New("assistant.answer_again needs a guarded send to an existing Assistant conversation")
-			}
-			sctx = context.WithValue(sctx, answerAgainAfterKey{}, guard.After)
+		var rerr error
+		sctx, rerr = turnresume.HandleSendRPC(sctx, n, method, params, p.SessionID, p.NewSessionID)
+		if rerr != nil {
+			return nil, rerr
 		}
 		if p.NewSessionID != "" {
 			// A start under a given id (a meeting's room, its follow-up: made once, also across a restart). One the
@@ -3555,7 +3549,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				if p.UserInputs {
 					return proto.UserInputIndex{Inputs: []proto.UserInputPosition{}}, nil
 				}
-				return map[string]any{"items": []proto.Item{}, "has_more": false}, nil
+				page := map[string]any{"items": []proto.Item{}, "has_more": false}
+				if st, ok := n.state.get(p.SessionID); ok && st.AwaitingFirstMessage && st.Pane == "" {
+					// The reserved headless conversation has an empty history until its first transcript is written.
+					return withSpan(page, transcript.Span{History: "unwritten:" + p.SessionID}, true), nil
+				}
+				return page, nil
 			}
 			if session, _, _ := strings.Cut(p.SessionID, subagentSep); p.BeforeSeq > 0 && !p.UserInputs && !p.StrictRead && n.knownSession(session) {
 				// An older page of a session the node knows (or of its subagent): the end of its history, as before

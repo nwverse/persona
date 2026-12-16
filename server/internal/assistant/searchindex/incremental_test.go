@@ -21,22 +21,25 @@ import (
 // memIndexStore is the indexStore/searchStore in memory: live and staged generations, cursors with prefix hashes,
 // deletions, resets and the write/prune/swap journal the tests assert on.
 type memIndexStore struct {
-	mu          sync.Mutex
-	active      map[searchKey][]db.SearchItemRow
-	stage       map[searchKey][]db.SearchItemRow
-	activeCur   map[searchKey]db.SearchCursorRow
-	stageCur    map[searchKey]db.SearchCursorRow
-	reset       int64
-	rebuild     *db.SearchRebuildRow
-	fullResets  int
-	puts        []putRecord
-	prunes      []pruneRecord
-	swaps       int
-	resetCalls  int
-	failPut     error
-	putDelay    time.Duration
-	onPut       func(stage bool, machine, session string, afterSeq int, rows []db.SearchItemRow)
-	searchCalls int
+	mu                    sync.Mutex
+	active                map[searchKey][]db.SearchItemRow
+	stage                 map[searchKey][]db.SearchItemRow
+	activeCur             map[searchKey]db.SearchCursorRow
+	stageCur              map[searchKey]db.SearchCursorRow
+	reset                 int64
+	rebuild               *db.SearchRebuildRow
+	fullResets            int
+	puts                  []putRecord
+	prunes                []pruneRecord
+	swaps                 int
+	resetCalls            int
+	failPut               error
+	putDelay              time.Duration
+	onPut                 func(stage bool, machine, session string, afterSeq int, rows []db.SearchItemRow)
+	searchCalls           int
+	failAfterSwapCursors  int
+	failActiveCursors     int
+	cursorsAfterSwapCalls int
 }
 
 type putRecord struct {
@@ -111,15 +114,52 @@ func (m *memIndexStore) BeginSearchRebuild(_ context.Context, generation string,
 	return nil
 }
 
-func (m *memIndexStore) SwapSearchStage(context.Context) error {
+func (m *memIndexStore) SwapSearchStage(_ context.Context, generation string, targetReset int64, caughtUp []db.SearchConversationKey) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.rebuild == nil || m.rebuild.Generation != generation || m.rebuild.TargetReset != targetReset {
+		return db.ErrSearchRebuildStale
+	}
+	covered := map[searchKey]bool{}
+	for _, k := range caughtUp {
+		covered[searchKey{k.MachineID, k.SessionID}] = true
+	}
+	// A partial stage read of a conversation that did not catch up (or left the inventory) is discarded; a live
+	// conversation not covered is carried over whole from the live generation.
+	for k := range m.stage {
+		if !covered[k] {
+			delete(m.stage, k)
+			delete(m.stageCur, k)
+		}
+	}
+	for k := range m.stageCur {
+		if !covered[k] {
+			delete(m.stageCur, k)
+			delete(m.stage, k)
+		}
+	}
+	for k, rows := range m.active {
+		if covered[k] {
+			continue
+		}
+		m.stage[k] = slices.Clone(rows)
+	}
+	for k, cur := range m.activeCur {
+		if covered[k] {
+			continue
+		}
+		m.stageCur[k] = cur
+	}
 	m.active = cloneRows(m.stage)
 	m.activeCur = cloneCursors(m.stageCur)
 	m.stage = map[searchKey][]db.SearchItemRow{}
 	m.stageCur = map[searchKey]db.SearchCursorRow{}
 	m.rebuild = nil
 	m.swaps++
+	if m.failAfterSwapCursors > 0 {
+		m.failActiveCursors = m.failAfterSwapCursors
+		m.failAfterSwapCursors = 0
+	}
 	return nil
 }
 
@@ -140,6 +180,14 @@ func cloneCursors(in map[searchKey]db.SearchCursorRow) map[searchKey]db.SearchCu
 }
 
 func (m *memIndexStore) SearchCursors(context.Context) ([]db.SearchCursorRow, error) {
+	m.mu.Lock()
+	if m.failActiveCursors > 0 {
+		m.failActiveCursors--
+		m.cursorsAfterSwapCalls++
+		m.mu.Unlock()
+		return nil, errors.New("active cursor reload failed")
+	}
+	m.mu.Unlock()
 	return m.cursorsOf(true)
 }
 
@@ -869,8 +917,13 @@ func TestOnlineStagedRebuildServesLiveAndHonorsBoundaries(t *testing.T) {
 	if got := answerWords(t, c, "newliveword hidden"); len(got) != 0 {
 		t.Fatalf("denied conversation leaked after rebuild: %v", got)
 	}
-	if len(st.rows(true, "old")) != 0 || len(st.rows(true, "hidden")) != 0 {
-		t.Fatalf("deleted/denied conversation rows appeared after swap: old=%d hidden=%d", len(st.rows(true, "old")), len(st.rows(true, "hidden")))
+	if len(st.rows(true, "old")) != 0 {
+		t.Fatalf("deleted conversation rows appeared after swap: old=%d", len(st.rows(true, "old")))
+	}
+	// A conversation still present in the live generation but absent from the inventory (offline machine or denied
+	// space) is preserved across the swap, never returned by search while unlisted, and dropped on deletion.
+	if got := answerWords(t, c, "hidden"); len(got) != 0 {
+		t.Fatalf("unlisted conversation rows leaked into search after swap: %v", got)
 	}
 }
 
@@ -1159,4 +1212,211 @@ func fastPacingBench(c *Component) {
 	c.search.sweepBudgetOverride = time.Hour
 	c.search.readBudgetOverride = time.Hour
 	c.search.mu.Unlock()
+}
+
+// A live conversation temporarily absent from the inventory (an offline machine or a partial list) is carried over
+// by an online rebuild swap instead of being wiped by the staged generation.
+func TestStagedSwapPreservesUnreachableLiveChats(t *testing.T) {
+	c, h, feed, st := indexRig(t, "trip", "old", "offline")
+	feed.history["trip"] = "h1"
+	feed.history["old"] = "h1"
+	feed.history["offline"] = "h1"
+	feed.items["trip"] = []proto.Item{tmsg(1, "user", "oldtripword")}
+	feed.items["old"] = []proto.Item{tmsg(1, "user", "oldoldword")}
+	feed.items["offline"] = []proto.Item{tmsg(1, "user", "offlineword stays indexed")}
+	runSweeps(t, c, func() bool {
+		_, ok := st.cursor(true, "offline")
+		return ok
+	})
+	if got := len(st.rows(true, "offline")); got != 1 {
+		t.Fatalf("offline rows before rebuild %d", got)
+	}
+	// The inventory now omits the offline machine's conversation while the other two are rebuilt.
+	h.mu.Lock()
+	h.list = []proto.Session{
+		{SessionID: "trip", Title: "trip", Assistant: true, Rev: 2, UpdatedAt: time.Date(2026, 11, 13, 9, 0, 1, 0, time.UTC)},
+		{SessionID: "old", Title: "old", Assistant: true, Rev: 2, UpdatedAt: time.Date(2026, 11, 13, 9, 0, 2, 0, time.UTC)},
+	}
+	h.mu.Unlock()
+	feed.items["trip"] = []proto.Item{tmsg(1, "user", "newtripword")}
+	feed.items["old"] = []proto.Item{tmsg(1, "user", "newoldword")}
+	feed.history["trip"] = "h2"
+	feed.history["old"] = "h2"
+	st.RequestResetAt(time.Now())
+	runSweeps(t, c, func() bool { return st.swaps == 1 })
+	if rows := st.rows(true, "offline"); len(rows) != 1 || rows[0].Body != "offlineword stays indexed" {
+		t.Fatalf("offline live conversation wiped by staged swap: %+v", rows)
+	}
+	if cur, ok := st.cursor(true, "offline"); !ok || cur.AfterSeq != 1 {
+		t.Fatalf("offline live cursor lost by staged swap: %+v ok=%v", cur, ok)
+	}
+	if got := answerWords(t, c, "newtripword"); len(got) != 1 {
+		t.Fatalf("rebuilt conversation not searchable after swap: %v", got)
+	}
+	if got := answerWords(t, c, "offlineword"); len(got) != 0 {
+		t.Fatalf("conversation outside the inventory returned during rebuild: %v", got)
+	}
+	// Once the machine lists it again, the preserved live rows and cursor are still there and searchable.
+	h.mu.Lock()
+	h.list = append(h.list, proto.Session{SessionID: "offline", Title: "offline", Assistant: true, Rev: 2, UpdatedAt: time.Date(2026, 11, 13, 9, 0, 3, 0, time.UTC)})
+	h.mu.Unlock()
+	if got := answerWords(t, c, "offlineword"); len(got) != 1 {
+		t.Fatalf("preserved offline conversation not searchable once listed again: %v", got)
+	}
+}
+
+// A swap from a sweep that was working on an older rebuild generation is refused after a newer reset replaces the
+// generation, never publishing half-built rows or clearing the new generation's rebuild record.
+func TestStaleStagedSwapRejectedWhenNewerResetArrives(t *testing.T) {
+	c, _, feed, st := indexRig(t, "long")
+	feed.history["long"] = "h1"
+	feed.items["long"] = []proto.Item{tmsg(1, "user", "oldgenerationword")}
+	runSweeps(t, c, func() bool {
+		_, ok := st.cursor(true, "long")
+		return ok
+	})
+	st.RequestResetAt(time.Now()) // generation reset-1
+	if !c.searchLoad(t.Context(), st) {
+		t.Fatal("searchLoad failed")
+	}
+	if !c.staging() {
+		t.Fatal("rebuild request did not enter staging")
+	}
+	// A second search-reindex arrives before the old sweep swaps.
+	st.RequestResetAt(time.Now()) // generation reset-2, stage cleared
+	err := c.swapStaged(t.Context(), st, nil)
+	if !errors.Is(err, db.ErrSearchRebuildStale) {
+		t.Fatalf("stale swap error = %v, want ErrSearchRebuildStale", err)
+	}
+	if st.swaps != 0 {
+		t.Fatal("stale swap published rows")
+	}
+	rb, ok, _ := st.SearchRebuildState(t.Context())
+	if !ok || rb.Generation != "reset-2" || rb.TargetReset != 2 {
+		t.Fatalf("stale swap changed the newer rebuild record: %+v ok=%v", rb, ok)
+	}
+	if got := answerWords(t, c, "oldgenerationword"); len(got) != 1 {
+		t.Fatalf("stale swap disturbed the live generation: %v", got)
+	}
+	// The next sweep reloads the newer generation, rebuilds and swaps it.
+	feed.items["long"] = []proto.Item{tmsg(1, "user", "newgenerationword")}
+	feed.history["long"] = "h2"
+	runSweeps(t, c, func() bool { return st.swaps == 1 })
+	if st.rebuild != nil {
+		t.Fatalf("new generation rebuild record left behind: %+v", st.rebuild)
+	}
+	if got := answerWords(t, c, "newgenerationword"); len(got) != 1 {
+		t.Fatalf("new generation not searchable after swap: %v", got)
+	}
+	if got := answerWords(t, c, "oldgenerationword"); len(got) != 0 {
+		t.Fatalf("old generation still searchable after new swap: %v", got)
+	}
+}
+
+// A conversation that was only partially staged, then left the inventory, is not caught up: the swap discards its
+// partial stage and preserves its complete previous live generation instead of leaving a truncated index.
+func TestStagedSwapDiscardsPartialStageAndKeepsCompleteLiveIndex(t *testing.T) {
+	c, h, feed, st := indexRig(t, "trip", "offline")
+	feed.history["trip"] = "h1"
+	feed.history["offline"] = "h1"
+	feed.items["trip"] = []proto.Item{tmsg(1, "user", "oldtripword")}
+	feed.items["offline"] = []proto.Item{
+		tmsg(1, "user", "oldofflineword one"),
+		tmsg(2, "assistant", "oldofflineword two"),
+		tmsg(3, "user", "oldofflineword three"),
+	}
+	runSweeps(t, c, func() bool {
+		cur, ok := st.cursor(true, "offline")
+		return ok && cur.AfterSeq == 3
+	})
+	// The offline machine disappears from the inventory after earlier sweeps left a partial staged read of it.
+	h.mu.Lock()
+	h.list = []proto.Session{{SessionID: "trip", Title: "trip", Assistant: true, Rev: 2, UpdatedAt: time.Date(2026, 11, 13, 9, 0, 1, 0, time.UTC)}}
+	h.mu.Unlock()
+	feed.items["trip"] = []proto.Item{tmsg(1, "user", "newtripword")}
+	feed.history["trip"] = "h2"
+	st.RequestResetAt(time.Now())
+	if !c.searchLoad(t.Context(), st) {
+		t.Fatal("searchLoad failed")
+	}
+	// A partial staged page and cursor for offline exist in the stage, but offline is not caught up now.
+	partial := db.SearchItemRow{Seq: 1, ItemID: "o1#0", Role: "user", Body: "partialofflineword", Folded: "partialofflineword"}
+	partial.Checksum = db.SearchRowChecksum(partial.Seq, partial.ItemID, partial.Role, partial.Body, partial.Folded)
+	partial.PrefixHash = db.SearchPrefixHash("", partial.Checksum)
+	if err := st.PutSearchStagePage(t.Context(), "server", "offline", "h2", 1, partial.PrefixHash, []db.SearchItemRow{partial}); err != nil {
+		t.Fatal(err)
+	}
+	runSweeps(t, c, func() bool { return st.swaps == 1 })
+	if got := answerWords(t, c, "newtripword"); len(got) != 1 {
+		t.Fatalf("caught-up listed conversation not swapped: %v", got)
+	}
+	rows := st.rows(true, "offline")
+	if len(rows) != 3 {
+		t.Fatalf("offline live rows after swap %d, want complete 3-row live generation: %+v", len(rows), rows)
+	}
+	for i, r := range rows {
+		if r.Body != []string{"oldofflineword one", "oldofflineword two", "oldofflineword three"}[i] {
+			t.Fatalf("offline row %d = %q, partial stage or lost live row", i, r.Body)
+		}
+	}
+	if got := answerWords(t, c, "partialofflineword"); len(got) != 0 {
+		t.Fatalf("partial staged row survived swap: %v", got)
+	}
+	if cur, ok := st.cursor(true, "offline"); !ok || cur.History != "h1" || cur.AfterSeq != 3 {
+		t.Fatalf("offline live cursor after swap %+v ok=%v, want h1 through 3", cur, ok)
+	}
+	// The preserved conversation is searchable with its old live rows when it is listed again.
+	h.mu.Lock()
+	h.list = append(h.list, proto.Session{SessionID: "offline", Title: "offline", Assistant: true, Rev: 2, UpdatedAt: time.Date(2026, 11, 13, 9, 0, 2, 0, time.UTC)})
+	h.mu.Unlock()
+	if got := answerWords(t, c, "oldofflineword two"); len(got) != 1 {
+		t.Fatalf("preserved complete live conversation not searchable: %v", got)
+	}
+}
+
+// If reloading active cursors fails right after a successful swap, the component forces a reload on the next sweep so
+// live conversations preserved by the swap do not stay missing from memory until a restart.
+func TestSwapCursorReloadFailureRetriesAndRestoresMemoryCursors(t *testing.T) {
+	c, h, feed, st := indexRig(t, "trip", "offline")
+	feed.history["trip"] = "h1"
+	feed.history["offline"] = "h1"
+	feed.items["trip"] = []proto.Item{tmsg(1, "user", "beforetrip")}
+	feed.items["offline"] = []proto.Item{tmsg(1, "user", "offlineword preserved")}
+	runSweeps(t, c, func() bool {
+		_, ok := st.cursor(true, "offline")
+		return ok
+	})
+	h.mu.Lock()
+	h.list = []proto.Session{{SessionID: "trip", Title: "trip", Assistant: true, Rev: 2, UpdatedAt: time.Date(2026, 11, 13, 9, 0, 1, 0, time.UTC)}}
+	h.mu.Unlock()
+	feed.items["trip"] = []proto.Item{tmsg(1, "user", "aftertrip")}
+	feed.history["trip"] = "h2"
+	st.mu.Lock()
+	st.failAfterSwapCursors = 1
+	st.mu.Unlock()
+	st.RequestResetAt(time.Now())
+	runSweeps(t, c, func() bool { return st.swaps == 1 })
+	if st.cursorsAfterSwapCalls == 0 {
+		t.Fatal("reload failure was not exercised")
+	}
+	// The swap happened, but the cursor reload failed: the component must not think its cursors are loaded.
+	if c.search.loaded {
+		t.Fatal("component kept loaded=true after cursor reload failure")
+	}
+	if _, ok := c.IndexCursorOf("server", "offline"); ok {
+		t.Fatal("offline cursor unexpectedly present before reload")
+	}
+	// The next sweep reloads active cursors from the database despite the unchanged reset count.
+	if next := c.searchSweep(t.Context()); next < 0 {
+		t.Fatalf("sweep next %v", next)
+	}
+	if !c.search.loaded {
+		t.Fatal("component did not reload cursors on the next sweep")
+	}
+	if _, ok := c.IndexCursorOf("server", "offline"); !ok {
+		t.Fatal("preserved offline live cursor missing from memory after retry reload")
+	}
+	if rows := st.rows(true, "offline"); len(rows) != 1 || rows[0].Body != "offlineword preserved" {
+		t.Fatalf("preserved offline rows lost: %+v", rows)
+	}
 }
