@@ -2,13 +2,10 @@ package autocompact
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Cache prewarms source records only. Checkpoints, live receipts and
@@ -66,24 +63,4 @@ func (c *Cache) Preparing(key [2]string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.busy[key]
-}
-
-func Pins(ctx context.Context, machine, sid string, call func(context.Context, string, string, any, any) error, exclude func(string) bool) []prompts.RecoveryEntry {
-	var pins []prompts.RecoveryEntry
-	// Recent user inputs are pins, not inferred decisions. Exclude native senders as well as injected provenance.
-	var recent struct {
-		Items []proto.Item `json:"items"`
-	}
-	readCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	if call(readCtx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": sid, "turns": 4}, &recent) == nil {
-		for i := len(recent.Items) - 1; i >= 0 && len(pins) < 3; i-- {
-			it := recent.Items[i]
-			if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || it.FullSize > 0 || it.Stored != nil || prompts.ItemSource(it) != nil || exclude(it.Text) {
-				continue
-			}
-			pins = append(pins, prompts.RecoveryEntry{Source: fmt.Sprintf("session/%s/%s/item/%s seq=%d", machine, sid, it.ID, it.Seq), Text: it.Text})
-		}
-	}
-	return pins
 }

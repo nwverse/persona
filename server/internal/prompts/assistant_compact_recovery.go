@@ -132,3 +132,7 @@ type CompactRecovery struct {
 }
 
 func RenderCompactRecovery(d CompactRecovery) string { return render("assistant/compact_recovery", d) }
+
+func RenderDiscussion(language string) string {
+	return render("assistant/compact_discussion", language)
+}

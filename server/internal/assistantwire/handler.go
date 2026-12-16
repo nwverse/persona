@@ -251,6 +251,7 @@ const (
 // (ContextResult.ViewErrors) was delivered, and answers nothing.
 type ContextParams struct {
 	RecoveryID      string             `json:"recovery_id,omitempty"`
+	Checkpoint      string             `json:"checkpoint,omitempty"`
 	RecoveryOnly    bool               `json:"recovery_only,omitempty"`
 	PrepareRecovery bool               `json:"prepare_recovery,omitempty"`
 	SessionID       string             `json:"session_id"`

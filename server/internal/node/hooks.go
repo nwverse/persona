@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/compaction"
 	"io"
 	"net"
 	"os"
@@ -719,6 +720,16 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	}
 	if !req.ReportOnly {
 		switch in.HookEventName {
+		case "PreCompact":
+			if !req.Resume && in.AgentID == "" && validID(in.SessionID) && n.isAssistantSession(in.SessionID) {
+				st, ok := n.state.get(in.SessionID)
+				if guest, _, _, _, _ := n.guestSessionInfo(in.SessionID, in.Cwd); ok && !guest {
+					if !compaction.Capture(n.dir, in.SessionID, n.claudeTranscript(in.SessionID, true), compaction.From(st.CompactInstructions, st.IsMain || st.IsLeader)) {
+						n.logger.Printf("pre-compaction checkpoint unavailable")
+					}
+				}
+			}
+			return nil, nil
 		case "Stop", "SessionStart":
 			n.receipts.Boundary(in.HookEventName, in.SessionID, in.AgentID, req.Resume)
 		case "PostToolUse", "PostToolUseFailure":

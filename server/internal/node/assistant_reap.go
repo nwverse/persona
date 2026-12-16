@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/compaction"
 	"slices"
 	"time"
 
@@ -373,7 +374,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 	p.mu.Lock()
 	idle := !p.workingLocked() && !subagentActive && len(p.controls) == 0
 	p.mu.Unlock()
-	state, _ := n.state.get(p.id)
+	state, known := n.state.get(p.id)
 	if !same || !idle || state.SegmentRetired {
 		return
 	}
@@ -381,8 +382,14 @@ func (n *Node) compactIdle(p *assistantProc) {
 		n.recycleTrippedCacheWarm(p)
 		return
 	}
+	command := n.assistantCompactCommand(p.id)
+	if known && !state.IsMain && !state.IsLeader && state.TaskID == "" {
+		if compaction.From(command, false) != compaction.Discussion || !compaction.Capture(n.dir, p.id, n.claudeTranscript(p.id, true), compaction.Discussion) {
+			return
+		}
+	}
 	n.forgetCacheWarm(p.id)
-	line, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": n.assistantCompactCommand(p.id)}})
+	line, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": command}})
 	if n.reload.Preparing() {
 		return
 	}

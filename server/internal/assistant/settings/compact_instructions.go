@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/compaction"
 	"strconv"
 	"strings"
 
@@ -137,6 +138,19 @@ func ReadCompact(ctx context.Context, st CompactStore) prompts.CompactInstructio
 		v.MaxBytes = NormalizeCompactSummaryMaxBytes(*legacy.MaxBytes, true)
 	}
 	return v
+}
+
+// ForProfile keeps owner overrides for delivery and protects discussion evidence from legacy short templates.
+func ForProfile(ctx context.Context, st CompactStore, language string, p compaction.CompactionProfile) *string {
+	if p == compaction.Discussion {
+		return CompactStringPtr(prompts.RenderDiscussion(language))
+	}
+	c := ReadCompact(ctx, st)
+	c.Language = language
+	if c.MaxBytes == 0 || c.MaxBytes > p.Budget() {
+		c.MaxBytes = p.Budget()
+	}
+	return CompactStringPtr(prompts.RenderConfiguredCompactInstructions(c))
 }
 
 // RenderCompact renders the configured additional instruction for a language.

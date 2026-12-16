@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/compaction"
 	"io"
 	"os"
 	"slices"
@@ -174,7 +175,6 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			out.State = append(out.State, prompts.RecoveryEntry{Source: source, Text: state})
 		}
 	}
-	out.Pins = s.compactRecoveryPins(ctx, p)
 	if ctx.Err() != nil {
 		out.Unknown = "timeout"
 	}
@@ -234,8 +234,6 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 	}
 	if !cached {
 		data = s.compactRecoverySource(ctx, p)
-	} else if pins := s.compactRecoveryPins(ctx, p); len(pins) > 0 {
-		data.Pins = pins
 	}
 	if p.RecoveryOnly {
 		if entry, ok := s.topics().RecoveryEntry(ctx, p); ok {
@@ -248,13 +246,7 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 	if s.promiseCheckEligible(ctx, p.MachineID, p.SessionID) {
 		data.Promises = promisecheck.Recovery(ctx, s.store(), p.MachineID, p.SessionID, string(s.lang(ctx)))
 	}
-	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, s.promptContextDedupOn(ctx))}
-}
-
-func (s *Service) compactRecoveryPins(ctx context.Context, p ContextParams) []prompts.RecoveryEntry {
-	return autocompact.Pins(ctx, p.MachineID, p.SessionID, s.call, func(text string) bool {
-		return contextTagRe.MatchString(text) || slashCommandRe.MatchString(strings.TrimSpace(text))
-	})
+	return ContextResult{RecoveryID: p.RecoveryID, Recovery: compaction.Restore(p.Checkpoint, s.compactionProfile(ctx, p)) + truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, s.promptContextDedupOn(ctx))}
 }
 
 type waitHost struct {

@@ -73,6 +73,7 @@ func hookSettingsForOS(goos, bin, dir string, assistant bool) map[string]any {
 		"Notification":       []any{notify},
 		"Stop":               []any{notify},
 		"UserPromptSubmit":   []any{notify},
+		"PreCompact":         []any{notify},
 		"SessionStart":       []any{notify},
 	}}
 	if goos == "windows" {
