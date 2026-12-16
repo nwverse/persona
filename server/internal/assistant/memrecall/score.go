@@ -173,7 +173,7 @@ func ComputeMatchTier(matched, subjectHits, exactSubjectHits, termCount int, mat
 // single-letter tokens padded only with punctuation).
 func IsDiscriminativeTerm(term string) bool {
 	term = strings.ToLower(strings.TrimSpace(term))
-	if term == "" || (EntityStopwords[term] && intent(term) == Auto) || shortFunctionWords[term] {
+	if term == "" || (EntityStopwords[term] && intent(term) == routeAuto) || shortFunctionWords[term] {
 		return false
 	}
 	if isASCIIString(term) {
