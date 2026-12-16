@@ -185,13 +185,11 @@ func prepareStandingChangeWith(before, in StandingAuthorizations, now time.Time,
 			removed = append(removed, old)
 		}
 	}
-	addedDir := cardpolicy.RevokedScopePairs(standingRevokedInputs(added))
-	out.RevokedScopes = cardpolicy.UpdateRevokedScopesWithSnapshots(baseRevoked, standingRevokedInputs(removed), addedDir, read)
-	if len(addedDir) > 0 {
-		if err := cardpolicy.CheckRevokedScopeCapacityForReapproval(baseRevoked, out.RevokedScopes, cardpolicy.BuildActiveDirScopes(standingRevokedInputs(out.Authorizations), read), len(addedDir)); err != nil {
-			return StandingAuthorizations{}, nil, err
-		}
+	next, err := cardpolicy.ApplyStandingRevocations(baseRevoked, standingRevokedInputs(removed), standingRevokedInputs(added), standingRevokedInputs(out.Authorizations), read)
+	if err != nil {
+		return StandingAuthorizations{}, nil, err
 	}
+	out.RevokedScopes = next
 	return out, removedSelected, nil
 }
 

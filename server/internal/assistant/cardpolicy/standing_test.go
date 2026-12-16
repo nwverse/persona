@@ -3,6 +3,7 @@ package cardpolicy
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -314,16 +315,24 @@ func TestUnverifiedWorktreeKeyAndUnverifiedSkipBoundaries(t *testing.T) {
 		t.Fatalf("literal revoked directory = %v, want ScopeMatch", got)
 	}
 
-	// Documented behavior: confirmed ut_ path skips offline_both, overflowed, and machine_fallback while unreadable.
+	// Documented behavior: confirmed ut_ path skips offline_both and overflowed while unreadable; a
+	// machine_fallback marker also needs its own current key (the caller filters confirmed scopes out).
 	var legacy, overflowed, fallback RevokedScope
 	_ = json.Unmarshal([]byte(`{"machine_id":"box","directory":"/srv/offline"}`), &legacy)
 	_ = json.Unmarshal([]byte(`{"machine_id":"box","directory":"/srv/big","common_dir_hash":"x","is_repo":true,"has_identity":true,"overflowed":true}`), &overflowed)
 	_ = json.Unmarshal([]byte(`{"machine_id":"box","directory":"*","overflowed":true,"machine_fallback":true}`), &fallback)
 	confirmedTools := []string{UnverifiedTargetKey("box", "/code/tools")}
-	for name, sc := range map[string]RevokedScope{"offline_both": legacy, "overflowed": overflowed, "machine_fallback": fallback} {
+	for name, sc := range map[string]RevokedScope{"offline_both": legacy, "overflowed": overflowed} {
 		if got, _ := MatchedRevokedScopeKeysWith([]RevokedScope{sc}, confirmedTools, "box", []string{"/code/tools"}, unreadable); got != ScopeNoMatch {
 			t.Fatalf("confirmed ut_ vs %s while unreadable = %v, want ScopeNoMatch", name, got)
 		}
+	}
+	if got, keys := MatchedRevokedScopeKeysWith([]RevokedScope{fallback}, confirmedTools, "box", []string{"/code/tools"}, unreadable); got != ScopeUnknown || !slices.Contains(keys, fallback.Key()) {
+		t.Fatalf("confirmed ut_ vs unconfirmed machine_fallback = (%v, %v), want ScopeUnknown with the marker key", got, keys)
+	}
+	both := append(slices.Clone(confirmedTools), fallback.Key())
+	if got, _ := MatchedRevokedScopeKeysWith(FilterRevokedScopes([]RevokedScope{fallback}, both), both, "box", []string{"/code/tools"}, unreadable); got != ScopeNoMatch {
+		t.Fatalf("confirmed ut_ and marker key while unreadable = %v, want ScopeNoMatch", got)
 	}
 }
 
