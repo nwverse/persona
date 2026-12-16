@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/bgjobwire"
+	"strings"
 	"testing"
 	"time"
 
@@ -305,4 +307,46 @@ func TestParkWakeReviewNewRoundBypassesIdenticalAnswerDedup(t *testing.T) {
 			t.Fatalf("pass %d (%+v): out=%d kept=%d err=%v, want %d", i, tc, len(out), len(kept), err, tc.want)
 		}
 	}
+}
+
+type supervisedJobStore struct{ *memStore }
+
+func (*supervisedJobStore) SupervisedJobsWritable(context.Context) error { return nil }
+func (*supervisedJobStore) DueSupervisedJobs(context.Context, time.Time, string) ([]bgjobwire.Job, error) {
+	return nil, nil
+}
+func (*supervisedJobStore) SaveSupervisedJob(context.Context, bgjobwire.Job) error { return nil }
+func (*supervisedJobStore) SupervisedJob(_ context.Context, id bgjobwire.JobID) (bgjobwire.Job, error) {
+	at := time.Now().Add(-time.Hour)
+	return bgjobwire.Job{ID: id, Title: string(id), SupervisorID: "conv1", Enabled: true, AlertState: "failed", IncidentOpenedAt: &at, IncidentSeq: 1}, nil
+}
+
+func TestSupervisionJobsWithoutTodo(t *testing.T) {
+	t.Setenv("PERSONA_BGJOB_OFF", "")
+	s, f := newQuietServiceOn(t, &supervisedJobStore{&memStore{}})
+	wake := bgjobwire.Wake{Supervisor: "conv1", AlertState: "failed", IncidentSeq: 1}
+	for _, id := range []bgjobwire.JobID{"job_one", "job_two"} {
+		wake.JobID = id
+		if !s.JobSignal(sigBgJobAlert, "conv1", wake) {
+			t.Fatal("not queued", id)
+		}
+	}
+	notices := func() string { return strings.Join(f.notices(), "\n") }
+	waitFor(t, "both jobs delivered without a to-do", func() bool {
+		return strings.Contains(notices(), "job_one") && strings.Contains(notices(), "job_two")
+	})
+	settledDigests(t, s)
+	g := superviseSignal{Kind: sigBgJobAlert, Key: "bgjob:job_two", To: "conv1", BgJob: &wake}
+	e, ok, retry := s.digestEntryForCurrentSignal(t.Context(), g, "")
+	if !ok || retry || e.ID != "" || g.userLevel() || !g.immediate() {
+		t.Fatal("missing decision", e)
+	}
+	if got, _, _, err := s.reserveSupervision(t.Context(), []prompts.SuperviseEntry{e}, []superviseSignal{g}, time.Now().Add(time.Minute)); err != nil || len(got) != 0 {
+		t.Fatalf("duplicate delivery: %v %v", got, err)
+	}
+	wake.Reminder = 2
+	if !s.JobSignal(sigBgJobAlert, "conv1", wake) {
+		t.Fatal("reminder blocked")
+	}
+	waitFor(t, "numbered reminder", func() bool { return strings.Count(notices(), "job_id=job_two") == 2 })
 }

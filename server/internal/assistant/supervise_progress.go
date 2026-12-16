@@ -93,7 +93,7 @@ func (s *Service) observeProgress(c proto.Session, now time.Time) {
 	if c.SessionID == "" || c.Assistant {
 		return
 	}
-	b := &s.progress
+	b := &s.supervise.progress
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.watchLocked([2]string{c.MachineID, c.SessionID}, now)
@@ -107,7 +107,7 @@ func (s *Service) observeProgressForTask(t Todo, c proto.Session, now time.Time)
 	if c.SessionID == "" || c.Assistant {
 		return
 	}
-	b := &s.progress
+	b := &s.supervise.progress
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.watchLocked([2]string{c.MachineID, c.SessionID}, now)
@@ -166,7 +166,7 @@ func (s *Service) lastProgressAt(machine, session string) time.Time {
 	if session == "" {
 		return time.Time{}
 	}
-	b := &s.progress
+	b := &s.supervise.progress
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if w := b.m[[2]string{machine, session}]; w != nil {
@@ -180,7 +180,7 @@ func (s *Service) progressMade(machine, session string, now time.Time) {
 	if session == "" {
 		return
 	}
-	b := &s.progress
+	b := &s.supervise.progress
 	b.mu.Lock()
 	b.watchLocked([2]string{machine, session}, now).restart(now)
 	b.mu.Unlock()
@@ -191,7 +191,7 @@ func (s *Service) progressReported(machine, session string, evidence, step int, 
 	if session == "" {
 		return
 	}
-	b := &s.progress
+	b := &s.supervise.progress
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.watchLocked([2]string{machine, session}, now)
@@ -209,7 +209,7 @@ func (s *Service) progressSessions(d DeviceSessions, now time.Time) {
 	for _, c := range d.Sessions {
 		listed[c.SessionID] = true
 	}
-	b := &s.progress
+	b := &s.supervise.progress
 	b.mu.Lock()
 	for k, w := range b.m {
 		if k[0] == d.MachineID && !listed[k[1]] || now.Sub(w.seen) > superviseSpinIdle {
@@ -234,7 +234,7 @@ func (s *Service) noProgressSignal(t Todo, c proto.Session, now time.Time) (supe
 	if t.Supervision == nil || c.Assistant || c.State != proto.StateWorking {
 		return superviseSignal{}, false
 	}
-	b := &s.progress
+	b := &s.supervise.progress
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.watchLocked([2]string{c.MachineID, c.SessionID}, now)
@@ -284,7 +284,7 @@ func openDeliveryPR(t Todo) bool {
 
 // noProgressHolds: g's stretch is still the one its agent is in (no progress came while it waited to go out).
 func (s *Service) noProgressHolds(g superviseSignal) bool {
-	b := &s.progress
+	b := &s.supervise.progress
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.m[[2]string{g.Machine, g.Session}]

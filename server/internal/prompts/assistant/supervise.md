@@ -1,4 +1,4 @@
-{{if and .Entries (eq (index .Entries 0).Kind "bg_job_alert" "bg_job_escalated" "bg_job_completed")}}Supervision · {{len .Tasks}} items{{else}}📋 督办：你派出去的任务有 {{len .Tasks}} 个要你处理{{end}}
+📋 督办：你派出去的任务有 {{len .Tasks}} 个要你处理
 （这是 Persona 的督办消息，不是用户发的。{{if .Background}}仅收尾旧任务；新任务归主管或主对话。{{else if .Leader}}你督办自己派出和转交给你的任务；仅需用户决定时升级。{{else if .Side}}你督办自己派出的任务。{{end}}）
 {{if .Fresh}}这一轮通常从干净的上下文开始：之前几轮的对话不一定在你眼前，跨轮要记的都在任务台账里（简报、范围调整、已定的事、上次结论），需要时用 task_get 看。
 {{end}}{{if .Asked}}Question routing: timeout_minutes={{.AskMinutes}}, low_distraction={{.PushGrading}}.

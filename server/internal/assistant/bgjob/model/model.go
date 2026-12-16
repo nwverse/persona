@@ -84,7 +84,7 @@ type Alert struct{ alert string }
 
 func (a Alert) Wire() string { return a.alert }
 
-func (o Observation) Decide(w Window) Alert {
+func Decide(o Observation, w Window) Alert {
 	switch o.current.name {
 	case "waiting_confirmation", "paused", "failed", "probe_error", "completed":
 		return Alert{o.current.name}
@@ -149,7 +149,7 @@ func (r Route) Hidden() bool { return r.private.on && r.parent != r.owner }
 type Recipient struct{ recipient string }
 
 func (r Recipient) Wire() string { return r.recipient }
-func (r Route) Target() Recipient {
+func EscalationTarget(r Route) Recipient {
 	if !r.Escalates() {
 		return Recipient{}
 	}

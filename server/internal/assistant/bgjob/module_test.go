@@ -1,0 +1,255 @@
+package bgjob
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"strings"
+	"testing"
+	"time"
+
+	w "github.com/nwverse/persona/server/internal/bgjobwire"
+)
+
+type fixture struct {
+	caller                        w.Caller
+	j                             w.Job
+	muted, standby, lost, private bool
+	snapshots                     []w.JobSnapshot
+	targets, kinds                []string
+	wakes                         []w.Wake
+	reads                         int
+}
+
+func (f *fixture) JobCaller(context.Context) w.Caller { return f.caller }
+func (f *fixture) JobStore() Store                    { return f }
+func (f *fixture) JobReady(context.Context) bool      { return !f.standby }
+func (f *fixture) JobRoute(context.Context, string) (string, string, bool) {
+	return "main", "", f.private
+}
+func (f *fixture) JobSignal(kind, to string, wake w.Wake) bool {
+	f.targets = append(f.targets, to)
+	f.kinds = append(f.kinds, kind)
+	f.wakes = append(f.wakes, wake)
+	return true
+}
+func (f *fixture) JobLink(context.Context, string, string) string { return "link" }
+func (f *fixture) Logf(string, ...any)                            {}
+func (f *fixture) JobSnapshots(context.Context) []w.JobSnapshot   { f.reads++; return f.snapshots }
+func (f *fixture) JobWakes() <-chan string                        { return nil }
+func (f *fixture) SupervisedJobsWritable(context.Context) error {
+	if f.lost {
+		return errors.New("lost")
+	}
+	return nil
+}
+func (f *fixture) DueSupervisedJobs(context.Context, time.Time, string) ([]w.Job, error) {
+	return []w.Job{f.j}, nil
+}
+func (f *fixture) SupervisedJob(context.Context, w.JobID) (w.Job, error) { return f.j, nil }
+func (f *fixture) SaveSupervisedJob(_ context.Context, j w.Job) error {
+	if f.j.Revision != j.Revision {
+		return errors.New("conflict")
+	}
+	j.Revision++
+	f.j = j
+	return nil
+}
+func (f *fixture) Setting(_ context.Context, _ string, out any) (bool, error) {
+	*out.(*bool) = f.muted
+	return true, nil
+}
+
+func registered(t *testing.T) (Module, *fixture) {
+	t.Helper()
+	t.Setenv("PERSONA_BGJOB_OFF", "")
+	f := &fixture{caller: w.Caller{Session: "lead", Leader: true, Trusted: true}}
+	m := New(f, f)
+	if _, err := m.call(t.Context(), "bgjob_register", json.RawMessage(`{"title":"Archive","probe_kind":"builtin","probe_target":"kb_history","probe_spec":{"source":"logs"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	return m, f
+}
+func TestSupervisedJobsTools(t *testing.T) {
+	m, f := registered(t)
+	ctx := t.Context()
+	leader := f.caller
+	for _, name := range []string{"bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack"} {
+		for _, c := range []w.Caller{{Session: "ordinary", Trusted: true}, {Session: "background", Trusted: true}, {Session: "guest", Leader: true, Guest: true, Trusted: true}} {
+			f.caller = c
+			if _, err := m.call(ctx, name, nil); !errors.Is(err, errDenied) {
+				t.Fatalf("%s allowed %v", name, c)
+			}
+		}
+		if name != "bgjob_status" {
+			for _, c := range []w.Caller{{Session: "lead", Leader: true, Trusted: true, Tainted: true}, {Session: "lead", Leader: true}} {
+				f.caller = c
+				if _, err := m.call(ctx, name, nil); !errors.Is(err, errDenied) {
+					t.Fatal(name)
+				}
+			}
+		}
+	}
+	f.caller = leader
+	if _, err := m.call(ctx, "bgjob_register", json.RawMessage(`{"probe_kind":"extension_rpc"}`)); err == nil || !strings.Contains(err.Error(), "probe_unsupported") {
+		t.Fatal(err)
+	}
+	ref := `{"job_id":"` + string(f.j.ID) + `"`
+	call := func(name, tail string) {
+		t.Helper()
+		if _, err := m.call(ctx, "bgjob_"+name, json.RawMessage(ref+tail+"}")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call("status", "")
+	call("update", `,"shadow":true`)
+	now := time.Now()
+	f.snapshots = []w.JobSnapshot{{JobKey: "logs", State: w.StateWaitingConfirmation, ReasonCode: "plan_changed", Cursor: "a"}}
+	m.round(ctx, "logs", now, false)
+	if f.j.IncidentSeq != 1 || len(f.wakes) > 0 {
+		t.Fatal("shadow did not just observe")
+	}
+	call("update", `,"shadow":false`)
+	m.round(ctx, "logs", now, false)
+	if len(f.wakes) != 1 || f.wakes[0].Reminder != 0 {
+		t.Fatal(f.wakes)
+	}
+	call("ack", `,"incident_seq":1`)
+	m.round(ctx, "", now.Add(time.Hour), false)
+	if len(f.wakes) != 1 {
+		t.Fatal("acknowledged episode notified")
+	}
+	// No authorization path may ask the owner to approve internal monitoring.
+	for _, file := range []string{"tools.go", "module.go", "digest.go"} {
+		tree, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(tree, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				word := strings.ToLower(id.Name)
+				if strings.HasPrefix(word, "ask") || strings.Contains(word, "confirm") || word == "authorize" {
+					t.Error(id.Name)
+				}
+			}
+			return true
+		})
+	}
+}
+
+func TestSupervisedJobsIncidentDelivery(t *testing.T) {
+	m, f := registered(t)
+	now := time.Now()
+	tick := func(mins int) { m.round(t.Context(), "", now.Add(time.Duration(mins)*time.Minute), false) }
+	f.private = true
+	f.snapshots = []w.JobSnapshot{{JobKey: "logs", State: w.StatePaused, ReasonCode: "stop_file", Cursor: "a", Summary: "private detail", ActionHint: "token=example"}}
+	tick(0)
+	key := f.j.IncidentKey
+	f.snapshots[0].Cursor = "b"
+	tick(29)
+	if len(f.wakes) != 1 || f.j.IncidentKey != key || f.j.ActionHint != "[redacted]" {
+		t.Fatal(f.j)
+	}
+	tick(30)
+	if f.reads != 4 || len(f.wakes) != 3 || f.wakes[1].Reminder != 1 || f.targets[2] != "main" || f.kinds[2] != Escalated || f.wakes[2].ReasonCode != "" {
+		t.Fatal(f.wakes, f.targets, f.reads)
+	}
+	e, valid, _ := DigestEntry(t.Context(), f, f.wakes[2], Escalated, "main", "")
+	if !valid || e.Title == f.j.Title || e.Link != "" || strings.Contains(e.Detail, "private detail") {
+		t.Fatal(e)
+	}
+	tick(149)
+	if len(f.wakes) != 3 {
+		t.Fatal(f.wakes)
+	}
+	tick(150)
+	if len(f.wakes) != 4 || f.wakes[3].Reminder != 2 {
+		t.Fatal(f.wakes)
+	}
+	f.snapshots[0].State = w.StateRunning
+	tick(151)
+	if f.j.IncidentKey != "" || f.j.EscalatedAt != nil || f.j.NotifyCount != 0 {
+		t.Fatal("still escalating")
+	}
+	if _, ok, retry := DigestEntry(t.Context(), f, f.wakes[0], Alert, "lead", ""); ok || retry {
+		t.Fatal("stale delivery")
+	}
+	stamp := now.Add(166 * time.Minute)
+	f.snapshots[0].ProgressAt = &stamp
+	tick(166)
+	if f.j.AlertState != "stalled" {
+		t.Fatal("heartbeat reset stall")
+	}
+	f.snapshots[0].Cursor = "c"
+	tick(167)
+	if f.j.AlertState != "healthy" {
+		t.Fatal(f.j)
+	}
+	f.snapshots[0].State = w.StateCompleted
+	tick(168)
+	tick(169)
+	if f.j.CompletedNotifiedAt == nil || len(f.wakes) != 6 || f.kinds[5] != Completed {
+		t.Fatal(f.wakes)
+	}
+}
+
+func TestSupervisedJobsAvailability(t *testing.T) {
+	m, f := registered(t)
+	now := time.Now()
+	tick := func(grace bool) { m.round(t.Context(), "", now, grace); now = now.Add(time.Minute) }
+	f.lost = true
+	tick(false)
+	f.lost = false
+	f.standby = true
+	tick(false)
+	if f.reads != 0 {
+		t.Fatal("passive manager probed")
+	}
+	f.standby = false
+	tick(true)
+	tick(false)
+	tick(false)
+	if len(f.wakes) > 0 || f.j.ConsecutiveProbeErr != 2 {
+		t.Fatal(f.j)
+	}
+	tick(false)
+	if len(f.wakes) != 1 || f.j.AlertState != "probe_error" {
+		t.Fatal(f.j)
+	}
+	f.snapshots = []w.JobSnapshot{{State: w.StateUnavailable}}
+	tick(false)
+	if f.j.ConsecutiveProbeErr != 0 || f.j.AlertState != "healthy" {
+		t.Fatal(f.j)
+	}
+	f.snapshots = []w.JobSnapshot{{JobKey: "logs", State: w.StateUnknown, ReasonCode: "idle"}}
+	tick(false)
+	if f.j.AlertState != "healthy" {
+		t.Fatal("no grace")
+	}
+	f.muted = true
+	tick(false)
+	if f.j.AlertState != "paused" || len(f.wakes) != 1 {
+		t.Fatal(f.j)
+	}
+	f.muted = false
+	t.Setenv("PERSONA_BGJOB_OFF", "1")
+	tick(false)
+	if len(f.wakes) != 1 {
+		t.Fatal(f.wakes)
+	}
+	t.Setenv("PERSONA_BGJOB_OFF", "")
+	tick(false)
+	if len(f.wakes) != 2 {
+		t.Fatal(f.wakes)
+	}
+	approved := now
+	f.snapshots[0].ApprovedAt = &approved
+	now = now.Add(time.Hour)
+	tick(false)
+	if len(f.wakes) != 2 {
+		t.Fatal("approval ignored")
+	}
+}

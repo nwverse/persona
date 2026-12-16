@@ -318,12 +318,12 @@ func TestDriftCheckFailureLoopConvergeAndEscalate(t *testing.T) {
 			todo.Supervision.State = ""
 			putTodo(s, todo)
 			agent := todo.Agents[0]
-			s.progress.mu.Lock()
-			w := s.progress.watchLocked([2]string{agent.MachineID, agent.SessionID}, now)
+			s.supervise.progress.mu.Lock()
+			w := s.supervise.progress.watchLocked([2]string{agent.MachineID, agent.SessionID}, now)
 			w.since = since
 			w.calls = 6
 			w.waits = 6
-			s.progress.mu.Unlock()
+			s.supervise.progress.mu.Unlock()
 
 			s.signal(superviseSignal{Todo: todo.ID, Kind: sigNoProgress, Key: noProgressKey(agent.SessionID, since), Machine: agent.MachineID,
 				Session: agent.SessionID, Minutes: 35, Calls: 6, Waits: 6, At: now.Add(-time.Minute), Detail: "curl metrics endpoint returned 403"})

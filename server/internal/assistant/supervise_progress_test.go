@@ -204,9 +204,9 @@ func TestNoProgressPrePRGitHubResearchIsNeutral(t *testing.T) {
 			t.Fatalf("pre-PR research call %d raised no_progress: %+v", i, g)
 		}
 	}
-	s.progress.mu.Lock()
-	w := s.progress.m[[2]string{"box", "s1"}]
-	s.progress.mu.Unlock()
+	s.supervise.progress.mu.Lock()
+	w := s.supervise.progress.m[[2]string{"box", "s1"}]
+	s.supervise.progress.mu.Unlock()
 	if w == nil || w.calls != 0 {
 		t.Fatalf("pre-PR research entered the polling denominator: %+v", w)
 	}
@@ -351,9 +351,9 @@ func TestNoProgressTaskBindingPrecedesObservation(t *testing.T) {
 	if _, ok := s.noProgressSignal(withoutPR, spinning(base, 1, transcript.Activity("Bash", json.RawMessage(`{"command":"rg first-read"}`))), base.Add(time.Minute)); ok {
 		t.Fatal("the second task raised immediately")
 	}
-	s.progress.mu.Lock()
-	w := s.progress.m[[2]string{"box", "s1"}]
-	s.progress.mu.Unlock()
+	s.supervise.progress.mu.Lock()
+	w := s.supervise.progress.m[[2]string{"box", "s1"}]
+	s.supervise.progress.mu.Unlock()
 	if w == nil || w.calls != 1 || w.waits != 1 {
 		t.Fatalf("the second task inherited post-PR classification: %+v", w)
 	}
@@ -544,29 +544,29 @@ func TestNoProgressSuperviseWatchBindsSharedSessionByTask(t *testing.T) {
 	s.todos.todos[first.ID].DoneAt = &closed
 	s.todos.todos[second.ID].DoneAt = nil
 	s.todos.mu.Unlock()
-	s.progress.mu.Lock()
-	before := s.progress.m[[2]string{"box", "s1"}]
+	s.supervise.progress.mu.Lock()
+	before := s.supervise.progress.m[[2]string{"box", "s1"}]
 	if before == nil {
-		s.progress.mu.Unlock()
+		s.supervise.progress.mu.Unlock()
 		t.Fatal("the first supervision pass did not create the session watch")
 	}
 	beforeLastCall, beforeCalls := before.lastCall, before.calls
-	s.progress.mu.Unlock()
+	s.supervise.progress.mu.Unlock()
 
 	// This is a new ActivityAt for the second task. Its neutral read must not inherit the first task's post-PR state.
 	next := spinning(base, 1, transcript.Activity("Bash", json.RawMessage(`{"command":"rg first-read"}`)))
 	f.setSessions("box", next)
 	s.SessionsChanged(ctx, DeviceSessions{MachineID: "box", Sessions: []proto.Session{next}})
-	s.progress.mu.Lock()
-	afterEvent := s.progress.m[[2]string{"box", "s1"}]
-	s.progress.mu.Unlock()
+	s.supervise.progress.mu.Lock()
+	afterEvent := s.supervise.progress.m[[2]string{"box", "s1"}]
+	s.supervise.progress.mu.Unlock()
 	if afterEvent == nil || !afterEvent.lastCall.Equal(beforeLastCall) {
 		t.Fatalf("SessionsChanged advanced the task's ActivityAt before binding: before=%v after=%v", beforeLastCall, afterEvent.lastCall)
 	}
 	s.superviseWatch(ctx, base.Add(time.Minute))
-	s.progress.mu.Lock()
-	w := s.progress.m[[2]string{"box", "s1"}]
-	s.progress.mu.Unlock()
+	s.supervise.progress.mu.Lock()
+	w := s.supervise.progress.m[[2]string{"box", "s1"}]
+	s.supervise.progress.mu.Unlock()
 	if w == nil || w.calls != beforeCalls {
 		t.Fatalf("prepare pass classified the second task's neutral read under the first task: %+v", w)
 	}

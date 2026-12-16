@@ -67,7 +67,7 @@ func Observe(j w.Job, s w.JobSnapshot) w.Job {
 	}
 	observation := model.ParseObservation(string(s.State), j.AlertState, s.ResumeAt != nil, progress.Advanced())
 	window := model.ParseWindow(int64(now.Sub(*j.CursorChangedAt).Seconds()), until, j.StepTimeoutSec, j.MaxRestSec)
-	alert := observation.Decide(window).Wire()
+	alert := model.Decide(observation, window).Wire()
 	if s.State == w.StateResting && alert == "healthy" && until > 0 {
 		j.NextPollAt = now.Add(seconds(min(300, int(until))))
 	}
@@ -98,7 +98,7 @@ func Plan(j w.Job, main, parent string, private bool) Record {
 	snooze := j.AckUntil != nil && now.Before(*j.AckUntil)
 	ack := after(j.AckedAt, j.IncidentOpenedAt) && j.AckUntil == nil
 	handled := model.ParseResponse(ack, after(j.ApprovedAt, j.IncidentOpenedAt), j.IncidentOpenedAt == nil, snooze).Handled()
-	r := Record{Hidden: route.Hidden(), Target: route.Target().Wire(), Handled: handled}
+	r := Record{Hidden: route.Hidden(), Target: model.EscalationTarget(route).Wire(), Handled: handled}
 	if handled || j.Shadow || !j.Enabled {
 		return r
 	}

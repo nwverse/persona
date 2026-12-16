@@ -416,6 +416,10 @@ func TestSuperviseBackgroundJobsGolden(t *testing.T) {
 		entries = append(entries, SuperviseEntry{Title: "Import", Kind: kind, Detail: "Job status"})
 	}
 	got := RenderSupervise(Supervise{Entries: entries, PromptContextDedup: true})
+	if in := ParseInjected(got); in == nil || in.State != "supervise" {
+		t.Fatal("job digest was not recognized")
+	}
+	got = strings.TrimSpace(got) + "\n"
 	const path = "testdata/supervise_bgjob.golden"
 	if os.Getenv("UPDATE_GOLDEN") == "1" {
 		if err := os.WriteFile(path, []byte(got), 0600); err != nil {
