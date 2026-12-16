@@ -10,9 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
+
+func homeSpellingForTest(p, home string) string {
+	return nodekit.HomeSpelling(p, home, localpath.RealHome)
+}
 
 func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	home, real := linkedHome(t)
@@ -39,7 +44,7 @@ func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	if err := os.Chtimes(launcher, old, old); err != nil {
 		t.Fatal(err)
 	}
-	commandB, err := Command(home, visibleDir, nodekit.HomeSpelling(binB, home))
+	commandB, err := Command(home, visibleDir, homeSpellingForTest(binB, home))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +65,7 @@ func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := strings.TrimSpace(string(targetBody)), nodekit.HomeSpelling(binB, home); got != want {
+	if got, want := strings.TrimSpace(string(targetBody)), homeSpellingForTest(binB, home); got != want {
 		t.Fatalf("target = %q, want %q", got, want)
 	}
 }

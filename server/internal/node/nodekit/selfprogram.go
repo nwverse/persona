@@ -6,7 +6,8 @@ import (
 )
 
 // AgentProgram chooses the data-directory or visible-home spelling of exe when either names the same file.
-func AgentProgram(exe, home, dir string) string {
+// homeSpelling supplies the platform's link resolution; nodekit remains a leaf library.
+func AgentProgram(exe, home, dir string, homeSpelling func(string, string) string) string {
 	st, err := os.Stat(exe)
 	if err != nil {
 		return exe
@@ -15,7 +16,9 @@ func AgentProgram(exe, home, dir string) string {
 	if dir != "" {
 		candidates = append(candidates, filepath.Join(dir, "bin", filepath.Base(exe)))
 	}
-	candidates = append(candidates, HomeSpelling(exe, home))
+	if homeSpelling != nil {
+		candidates = append(candidates, homeSpelling(exe, home))
+	}
 	for _, c := range candidates {
 		if c == "" || c == exe {
 			continue

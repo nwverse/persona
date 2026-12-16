@@ -23,6 +23,26 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestWindowsJunctionHomeSpelling(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "data", "home", "user")
+	if err := os.MkdirAll(filepath.Join(real, ".persona", "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "home-user")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, real).CombinedOutput(); err != nil {
+		t.Skipf("no junctions here: %v: %s", err, out)
+	}
+	t.Cleanup(func() { _ = os.Remove(link) })
+	bin := filepath.Join(real, ".persona", "bin", "personad.exe")
+	if err := os.WriteFile(bin, []byte("binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := homeSpellingForTest(bin, link); got != filepath.Join(link, ".persona", "bin", "personad.exe") {
+		t.Fatalf("junction home spelling = %q", got)
+	}
+}
+
 func TestWindowsLauncherForwardsArgumentsWithNonASCIIHome(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "用户 数据")
 	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o700); err != nil {

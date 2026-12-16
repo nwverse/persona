@@ -137,7 +137,7 @@ func visiblePath(path, home string) string {
 	if path == home || strings.HasPrefix(path, home+string(filepath.Separator)) {
 		return path
 	}
-	if visible := nodekit.HomeSpelling(path, home); visible != "" {
+	if visible := nodekit.HomeSpelling(path, home, localpath.RealHome); visible != "" {
 		return visible
 	}
 	return path

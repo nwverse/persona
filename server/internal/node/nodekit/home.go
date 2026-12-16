@@ -7,16 +7,13 @@ import (
 )
 
 // HomeSpelling is p with the home's real path written as home itself when home is a link and p lies under its target.
-func HomeSpelling(p, home string) string {
-	if home == "" || !filepath.IsAbs(home) || !filepath.IsAbs(p) {
+// realHome supplies the platform-specific link resolution, including Windows junctions.
+func HomeSpelling(p, home string, realHome func(string) string) string {
+	if home == "" || !filepath.IsAbs(home) || !filepath.IsAbs(p) || realHome == nil {
 		return ""
 	}
-	resolved, err := filepath.EvalSymlinks(home)
-	if err != nil || resolved == filepath.Clean(home) {
-		return ""
-	}
-	real := resolved
-	if real == "" || !filepath.IsAbs(p) {
+	real := realHome(home)
+	if real == "" {
 		return ""
 	}
 	p = filepath.Clean(p)
@@ -30,8 +27,8 @@ func HomeSpelling(p, home string) string {
 }
 
 // VisiblePath is the home-spelled path when it names the same file or directory as p, else p unchanged.
-func VisiblePath(p, home string) string {
-	h := HomeSpelling(p, home)
+func VisiblePath(p, home string, realHome func(string) string) string {
+	h := HomeSpelling(p, home, realHome)
 	if h == "" {
 		return p
 	}
