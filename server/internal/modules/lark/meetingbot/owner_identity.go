@@ -313,8 +313,8 @@ func (sess *session) askOwnerOnce(recordingID string) {
 // sendOwnerGrantCard sends the owner the card whose button authorizes Persona to hear the meeting as them.
 func (sess *session) sendOwnerGrantCard(ctx context.Context, recordingID, link string) {
 	_, ownerOpenID, _, _, ok := sess.svc.host.BotClient()
-	if !ok || ownerOpenID == "" {
-		return
+	if !ok || ownerOpenID == "" || !sess.isFor(ownerOpenID) {
+		return // nobody to ask, or another owner than the one the bot joined this meeting for
 	}
 	lang := sess.svc.host.UserLang()
 	sess.mu.Lock()

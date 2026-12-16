@@ -58,6 +58,12 @@ func (f *fakeMeetingService) JoinByNumber(ctx context.Context, req larkmeetingwi
 	return larkmeetingwire.LarkMeetingJoin{}, larkmeetingwire.ErrJoinOff
 }
 
+func (f *fakeMeetingService) JoinByNumberFor(ctx context.Context, req larkmeetingwire.LarkMeetingJoinRequest, _ meetingwire.JoinOrder) (larkmeetingwire.LarkMeetingJoin, error) {
+	return f.JoinByNumber(ctx, req)
+}
+
+func (f *fakeMeetingService) WaitRestored(context.Context) bool { return true }
+
 func (f *fakeMeetingService) JoinStatus(ctx context.Context, id larkmeetingwire.LarkJoinRecordingID) (larkmeetingwire.LarkMeetingJoin, bool) {
 	if f.joinStatus != nil {
 		return f.joinStatus(ctx, id)

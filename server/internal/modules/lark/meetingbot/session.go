@@ -50,8 +50,13 @@ type session struct {
 	pageToken     string
 	cardMessageID string
 	cardChatID    string
-	attendees     []string
-	attendeeSet   map[string]struct{}
+	// owner is whom the session's cards go to (cardTo): the owner paired when the bot joined, or resumed, the meeting.
+	owner string
+	// admit is the keep of the pick that joined the meeting (joinsFor) until join let the bot in for good (letIn); nil
+	// for an invite or a recovery. While it says false no new card is posted (mayPost).
+	admit       func() bool
+	attendees   []string
+	attendeeSet map[string]struct{}
 	// participants is who the platform says joined (MeetingCapture.Participants), rooms the names of the meeting
 	// rooms in it: never attendees or participants (#28751).
 	participants []string
@@ -142,6 +147,35 @@ func newSession(svc *Service, client meetingClient, capPort recordingwire.Captur
 		cardNotifyCh:          make(chan struct{}, 1),
 		endCh:                 make(chan string, 1),
 	}
+}
+
+// cardOwner is whom the session's cards go to, and the keep of the pick that joined it while it is let in (nil after).
+func (sess *session) cardOwner() (string, func() bool) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.owner, sess.admit
+}
+
+// forOwner says whom the session is for: owner (cardTo), and the keep of the pick that joined it (nil none).
+func (sess *session) forOwner(owner string, admit func() bool) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.owner, sess.admit = owner, admit
+}
+
+// isFor reports whether the owner paired now (their open id) is the one the session is for: what the bot hears or is
+// shown in the meeting goes to nobody else.
+func (sess *session) isFor(ownerOpenID string) bool {
+	owner, _ := sess.cardOwner()
+	return owner == "" || owner == cardTo(ownerOpenID, "")
+}
+
+// letIn ends the pick's say over the session's cards once join let the bot in for good: a meeting the bot is in stays
+// until it ends, joining switched off since or not.
+func (sess *session) letIn() {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.admit = nil
 }
 
 func (sess *session) seedFromActiveLocked(ac recordingwire.ActiveCapture, botOpenID, defaultTranscription, defaultAttendance string) {

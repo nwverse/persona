@@ -265,24 +265,22 @@ func (s *Service) live(id meetingwire.MeetingProviderID) (bound, bool) {
 }
 
 // gate is the one check every action of the meetings layer on a provider passes, at the moment it acts (askJoin,
-// tellOwner, stopHeld): provider id's binding, read then, covers what the action is for (account, under generation
-// gen), and no revocation of that provider is waiting to be kept. Otherwise nothing is done: meetingwire.ErrOff
-// (joining there is off), ErrAccountChanged (another account or generation: it is revoked), ErrNotReady (the provider
-// cannot tell yet, or its revocation is pending), ErrNotFound (not in the build).
+// tellOwner, stopHeld): no revocation of that provider is waiting to be kept, and provider id's binding, read then,
+// covers what the action is for (account, under generation gen). Otherwise nothing is done: ErrNotReady (its
+// revocation is pending, whatever the action is for: what it revokes, the revocation drops when it is kept, nothing
+// else does meanwhile; or the provider cannot tell yet), meetingwire.ErrOff (joining there is off), ErrAccountChanged
+// (another account or generation: it is revoked), ErrNotFound (not in the build).
 func (s *Service) gate(id meetingwire.MeetingProviderID, account string, gen uint64) (bound, error) {
 	bd, ok := s.live(id)
 	switch {
 	case !ok:
 		return bound{}, meetingwire.ErrNotFound
-	case bd.b.State == meetingwire.BindingUnknown:
+	case bd.b.State == meetingwire.BindingUnknown, s.revoking(id):
 		return bound{}, meetingwire.ErrNotReady
 	case bd.b.State != meetingwire.BindingReady || bd.b.Account == "":
 		return bound{}, meetingwire.ErrOff
 	case bd.b.Account != account || bd.b.Gen != gen:
 		return bound{}, meetingwire.ErrAccountChanged
-	}
-	if s.revoking(id) {
-		return bound{}, meetingwire.ErrNotReady
 	}
 	return bd, nil
 }
@@ -301,15 +299,18 @@ func (s *Service) asked(key string) bool {
 	return s.asking[key]
 }
 
-// askJoin asks provider to join order, through gate at that moment (the provider looks at order's account and
-// generation again itself).
-func (s *Service) askJoin(ctx context.Context, provider meetingwire.MeetingProviderID, order meetingwire.JoinOrder) (meetingwire.MeetingJoin, error) {
+// askJoin asks provider to join order (its Join, or ask: the provider's own route's join, JoinThrough), through gate at
+// that moment (the provider looks at order's account and generation again itself).
+func (s *Service) askJoin(ctx context.Context, provider meetingwire.MeetingProviderID, order meetingwire.JoinOrder, ask JoinAsker) (meetingwire.MeetingJoin, error) {
 	bd, err := s.gate(provider, order.Account, order.Gen)
 	if err != nil {
 		return meetingwire.MeetingJoin{}, err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
+	if ask != nil {
+		return ask(callCtx, order) // the provider's own route's join, in its words
+	}
 	return bd.p.Join(callCtx, order)
 }
 
@@ -597,6 +598,60 @@ func (s *Service) Join(ctx context.Context, req meetingwire.MeetingJoinRequest) 
 	if err != nil {
 		return meetingwire.MeetingJoin{}, err
 	}
+	j, held, err := s.joinNow(ctx, b, order, nil)
+	switch {
+	case err != nil:
+		return meetingwire.MeetingJoin{}, err
+	case held == heldBusy:
+		lang := i18n.From(ctx).Or(s.host.UserLang())
+		return meetingwire.MeetingJoin{Provider: b.p.ID(), State: meetingwire.MeetingJoinStateFailed, Reason: "busy",
+			Message: i18n.T(lang, "hub-meetings.join_busy", nil), Action: meetingwire.MeetingJoinActionNone}, nil
+	case held == heldFreed:
+		return s.Join(ctx, req) // the hold had let go: asked again, now free
+	}
+	return j, nil
+}
+
+// JoinAsker asks a provider's own join for order (its account, generation and the join id the join takes) in that
+// provider's words: JoinThrough.
+type JoinAsker func(ctx context.Context, order meetingwire.JoinOrder) (meetingwire.MeetingJoin, error)
+
+// JoinThrough is Join for a join a provider's own route asks in its own words (Feishu's, kept for the apps that know
+// only it), so the assistant is in one meeting at a time across both: what is the meeting (its number, and its event
+// when one was picked). busy: another meeting holds the assistant, and nothing is asked. Else ask is asked through the
+// gate, for the provider's account and generation now and with the join id the join takes, and its answer is kept as
+// Join's (the hold follows the join until the provider says it let go). An error before ask is asked: the provider is
+// not in the build (meetingwire.ErrNotFound), joining there is off (ErrOff), it cannot tell yet or its revocation is
+// pending (ErrNotReady), or it moved on meanwhile (ErrAccountChanged).
+func (s *Service) JoinThrough(ctx context.Context, provider meetingwire.MeetingProviderID, what meetingwire.JoinOrder,
+	ask JoinAsker) (busy bool, err error) {
+	for {
+		b, err := s.readyProvider(provider)
+		if err != nil {
+			return false, err
+		}
+		order := meetingwire.JoinOrder{Account: b.b.Account, Gen: b.b.Gen, Meeting: what.Meeting, Event: what.Event,
+			GiveUp: what.GiveUp}
+		_, held, err := s.joinNow(ctx, b, order, ask)
+		if err != nil || held != heldFreed {
+			return held == heldBusy, err
+		}
+	}
+}
+
+// held is how joinNow found the assistant: free (the join was asked), busy (another meeting holds it: nothing asked),
+// or freed (the hold in the way let go meanwhile: nothing asked, ask again).
+type held int
+
+const (
+	heldFree held = iota
+	heldBusy
+	heldFreed
+)
+
+// joinNow holds the assistant for order at b's provider and asks for the join (ask, or the provider's Join) through
+// the gate, keeping its answer (settle).
+func (s *Service) joinNow(ctx context.Context, b bound, order meetingwire.JoinOrder, ask JoinAsker) (meetingwire.MeetingJoin, held, error) {
 	now := s.clock()
 	order.JoinID = meetingwire.MeetingJoinID(newID())
 	key := "now/" + string(order.JoinID)
@@ -611,7 +666,7 @@ func (s *Service) Join(ctx context.Context, req meetingwire.MeetingJoinRequest) 
 		s.mu.Unlock()
 	}()
 	busy := false
-	err = s.commit(ctx, func(next *state) error {
+	err := s.commit(ctx, func(next *state) error {
 		if s.revoking(b.p.ID()) {
 			return meetingwire.ErrNotReady // a revocation of that provider is not kept yet: nothing of it joins
 		}
@@ -628,24 +683,25 @@ func (s *Service) Join(ctx context.Context, req meetingwire.MeetingJoinRequest) 
 		return nil
 	})
 	if err != nil {
-		return meetingwire.MeetingJoin{}, err
+		return meetingwire.MeetingJoin{}, heldFree, err
 	}
 	if busy && !s.releaseIfFree(ctx) {
-		lang := i18n.From(ctx).Or(s.host.UserLang())
-		return meetingwire.MeetingJoin{Provider: b.p.ID(), State: meetingwire.MeetingJoinStateFailed, Reason: "busy",
-			Message: i18n.T(lang, "hub-meetings.join_busy", nil), Action: meetingwire.MeetingJoinActionNone}, nil
+		return meetingwire.MeetingJoin{}, heldBusy, nil
 	} else if busy {
-		return s.Join(ctx, req) // the hold had let go: asked again, now free
+		return meetingwire.MeetingJoin{}, heldFreed, nil
 	}
-	j, jerr := s.askJoin(ctx, b.p.ID(), order)
+	j, jerr := s.askJoin(ctx, b.p.ID(), order, ask)
 	if err := s.settle(ctx, key, b.p.ID(), b.b.Account, j, jerr); err != nil {
 		s.logf("keeping the answer of a join now: %v (the sweep asks the provider where it is)", err)
 	}
+	s.mu.Lock()
+	delete(s.asking, key) // answered: the sweep woken now may decide on it (the defer covers a panic)
+	s.mu.Unlock()
 	s.Kick() // the sweep decides on the hold as it is now (a failed one: asked where its join is, at once)
 	if jerr != nil {
-		return meetingwire.MeetingJoin{}, jerr
+		return meetingwire.MeetingJoin{}, heldFree, jerr
 	}
-	return j, nil
+	return j, heldFree, nil
 }
 
 // releaseIfFree lets the hold go when its provider says it holds nothing, or when joining there is off, for another

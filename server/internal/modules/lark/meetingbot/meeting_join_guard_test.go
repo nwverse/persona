@@ -192,14 +192,22 @@ func TestEveryJoinActionIsChecked(t *testing.T) {
 	}
 }
 
-// remote are the calls that reach Feishu or the recordings (and so take time): keep is asked after them.
+// remote are the calls that reach Feishu, the recordings or the host (and so take time): keep is asked after them.
 var remote = map[string]bool{"MeetingGet": true, "uploadState": true, "syncLiveCard": true, "openFeed": true, "Artifacts": true,
 	"LiveSnapshot": true, "ActiveCaptures": true, "resolveBotOpenID": true, "ownerName": true, "BotJoin": true,
-	"BotJoinByNumber": true, "BotMessage": true, "SendUser": true, "launchSession": true}
+	"BotJoinByNumber": true, "BotMessage": true, "SendUser": true, "launchSession": true, "decorateCard": true,
+	"DecorateOwnerCard": true, "buildLiveCardData": true, "UpdateCard": true, "Send": true}
 
 // checkKeptRightBefore fails unless fn asks keep before action, after every call of fn before action that reaches
 // Feishu or the recordings (remote, or any call on a client or a capture).
 func checkKeptRightBefore(t *testing.T, fset *token.FileSet, fn *ast.FuncDecl, action *ast.CallExpr) {
+	t.Helper()
+	checkRightBefore(t, fset, fn, action, "keep")
+}
+
+// checkRightBefore fails unless fn calls check before action, after every call of fn before action that reaches
+// Feishu or the recordings; the calls named alternatives are other branches of the same action, not calls before it.
+func checkRightBefore(t *testing.T, fset *token.FileSet, fn *ast.FuncDecl, action *ast.CallExpr, check string, alternatives ...string) {
 	t.Helper()
 	var lastKeep, lastRemote token.Pos
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -211,23 +219,64 @@ func checkKeptRightBefore(t *testing.T, fset *token.FileSet, fn *ast.FuncDecl, a
 		switch f := c.Fun.(type) {
 		case *ast.SelectorExpr:
 			name = f.Sel.Name
-			if x := receiverName(f.X); x == "client" || x == "capture" || x == "capPort" || x == "nc" || x == "mc" {
+			if x := receiverName(f.X); !slices.Contains(alternatives, name) &&
+				(x == "client" || x == "capture" || x == "capPort" || x == "nc" || x == "mc") {
 				lastRemote = max(lastRemote, c.Pos())
 			}
 		case *ast.Ident:
 			name = f.Name
 		}
 		switch {
-		case name == "keep":
+		case name == check:
 			lastKeep = max(lastKeep, c.Pos())
+		case slices.Contains(alternatives, name):
 		case remote[name]:
 			lastRemote = max(lastRemote, c.Pos())
 		}
 		return true
 	})
 	if lastKeep == 0 || lastKeep < lastRemote {
-		t.Errorf("%s: %s is not asked keep right before it (after its last call to Feishu or the recordings)",
-			fset.Position(action.Pos()), fn.Name.Name)
+		t.Errorf("%s: %s does not ask %s right before it (after its last call to Feishu or the recordings)",
+			fset.Position(action.Pos()), fn.Name.Name, check)
+	}
+}
+
+// A meeting's card goes only to the owner the bot joined it for, and a new one only while the pick that joined it
+// holds: every card the bot sends or updates, in any file, is sent by deliverCardLocked, which asks mayPost right
+// before each send (after the snapshot and the decoration took their time). What else the bot tells the owner of a
+// meeting it is in asks the session whom it is for (isFor).
+func TestEveryCardGoesOnlyToItsOwner(t *testing.T) {
+	fset, funcs := joinFuncs(t)
+	deliver := funcs["card.go:deliverCardLocked"].decl
+	if deliver == nil {
+		t.Fatal("no deliverCardLocked: the check looks at nothing")
+	}
+	sends := 0
+	for key, f := range funcs {
+		for _, name := range []string{"SendUser", "UpdateCard", "Send"} {
+			for _, c := range callsNamed(f.decl.Body, name) {
+				sel, ok := c.Fun.(*ast.SelectorExpr)
+				if !ok || receiverName(sel.X) != "client" {
+					continue // not a call to Feishu's client (a channel send, the bot's own chat)
+				}
+				switch key {
+				case "card.go:deliverCardLocked":
+					sends++
+					checkRightBefore(t, fset, deliver, c, "mayPost", "SendUser", "UpdateCard", "Send")
+				case "meeting_join.go:tellOwnerJoinFailed", "meeting_provider.go:TellOwner":
+					// A pick's or a wait's word to the owner: TestEveryJoinActionIsChecked.
+				case "captions_ask.go:askCaption", "owner_identity.go:sendOwnerGrantCard":
+					if !before(f.decl, "isFor", c.Pos()) {
+						t.Errorf("%s: %s tells the owner without asking whom the meeting is for", fset.Position(c.Pos()), f.decl.Name.Name)
+					}
+				default:
+					t.Errorf("%s: %s sends to the owner; only deliverCardLocked sends a meeting's card", fset.Position(c.Pos()), f.decl.Name.Name)
+				}
+			}
+		}
+	}
+	if sends < 3 {
+		t.Errorf("deliverCardLocked sends %d ways; it sends a new card to the owner or their chat, or updates one", sends)
 	}
 }
 

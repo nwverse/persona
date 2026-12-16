@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
+	"github.com/nwverse/persona/server/internal/meetingwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -304,6 +305,17 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 // the recording id a meeting that has not started will have, or failed with why. larkmeetingwire.ErrJoinOff: the bot
 // cannot join meetings here; larkmeetingwire.ErrBadMeetingNo / ErrBadPassword: the request is not one.
 func (s *Service) JoinByNumber(ctx context.Context, req larkmeetingwire.LarkMeetingJoinRequest) (larkmeetingwire.LarkMeetingJoin, error) {
+	return s.joinByNumber(ctx, req, nil)
+}
+
+// JoinByNumberFor is JoinByNumber under order, the meetings layer's (its JoinThrough holds the assistant for this join,
+// so it is in one meeting at a time across this route and the meetings layer's): asked for order's account under its
+// joining generation (another by now: failed, nobody told), the join takes order's join id as its recording id.
+func (s *Service) JoinByNumberFor(ctx context.Context, req larkmeetingwire.LarkMeetingJoinRequest, order meetingwire.JoinOrder) (larkmeetingwire.LarkMeetingJoin, error) {
+	return s.joinByNumber(ctx, req, &order)
+}
+
+func (s *Service) joinByNumber(ctx context.Context, req larkmeetingwire.LarkMeetingJoinRequest, order *meetingwire.JoinOrder) (larkmeetingwire.LarkMeetingJoin, error) {
 	if !s.joinsOn() {
 		return larkmeetingwire.LarkMeetingJoin{}, larkmeetingwire.ErrJoinOff
 	}
@@ -321,6 +333,11 @@ func (s *Service) JoinByNumber(ctx context.Context, req larkmeetingwire.LarkMeet
 	}
 	s.loadWaiting(ctx)
 	gen := s.joinGen()
+	recording := larkmeetingwire.LarkJoinRecordingID("")
+	if order != nil {
+		// The account and generation the meetings layer held the assistant under: joinPicked refuses another.
+		owner, gen, recording = order.Account, order.Gen, larkmeetingwire.LarkJoinRecordingID(order.JoinID)
+	}
 	lang := s.lang(ctx)
 	now := s.clock().UTC()
 
@@ -339,7 +356,7 @@ func (s *Service) JoinByNumber(ctx context.Context, req larkmeetingwire.LarkMeet
 	}
 
 	ans, err := s.joinPicked(ctx, owner, gen, lang, pickSpec{meetingNo: meetingNo, password: password, event: event, title: title,
-		organizer: organizer, private: private, giveUp: giveUp})
+		organizer: organizer, private: private, giveUp: giveUp, recording: recording})
 	if errors.Is(err, errOwnerChanged) {
 		return failedAnswer(lang, "", larkmeetingwire.LarkMeetingJoinReasonJoinFailed, organizer), nil // the page's answer, nobody told
 	}
@@ -627,21 +644,22 @@ func reasonMessage(lang i18n.Lang, reason larkmeetingwire.LarkMeetingJoinReason,
 // give-up passed long ago is dropped quietly), a joined one keeps its password for a restart's join, and one of another
 // owner, or a wait of another generation (joining was switched off since), is dropped. One read at a time, and every
 // caller waits for one under way (loadMu): they are taken for read only once a read succeeded and what it read is
-// merged, so a save never writes over joins not read yet (saveKept); a read that fails is made again next time.
-func (s *Service) loadWaiting(ctx context.Context) {
+// merged, so a save never writes over joins not read yet (saveKept); a read that fails is made again next time. It
+// answers whether the kept joins are read (false: the read failed).
+func (s *Service) loadWaiting(ctx context.Context) bool {
 	s.joins.loadMu.Lock()
 	defer s.joins.loadMu.Unlock()
 	s.joins.mu.Lock()
 	if s.joins.loaded {
 		s.joins.mu.Unlock()
-		return
+		return true
 	}
 	madeMeanwhile := len(s.joins.waiting)+len(s.joins.joined) > 0 // while the kept ones could not be read
 	s.joins.mu.Unlock()
 	store, ok := s.host.(joinStoreHost)
 	if !ok {
 		s.readKept()
-		return
+		return true
 	}
 	var kept []keptJoin
 	readCtx, cancel := context.WithTimeout(ctx, meetingCallTimeout)
@@ -649,13 +667,13 @@ func (s *Service) loadWaiting(ctx context.Context) {
 	cancel()
 	if err != nil {
 		s.logf("meetingbot: reading the joins the owner picked: %v (read again next time)", err)
-		return
+		return false
 	}
 	if !found || len(kept) == 0 {
 		if s.readKept() || madeMeanwhile {
 			s.saveKept(ctx)
 		}
-		return
+		return true
 	}
 	// The joining as it is after they were read: a join kept for a newer generation was kept after that one began.
 	gen, owner, on := s.joinGen(), s.currentOwner(), s.joinsOn()
@@ -680,8 +698,12 @@ func (s *Service) loadWaiting(ctx context.Context) {
 		}
 		if k.Joined {
 			if s.joinGen() != gen {
-				s.readKept()
-				return // the owner or the feature changed meanwhile: what that change dropped stays dropped
+				// The owner or the feature changed meanwhile: what that change dropped stays dropped. A save skipped
+				// while they could not be read (a password meeting joined meanwhile) is made now.
+				if s.readKept() {
+					s.saveKept(ctx)
+				}
+				return true
 			}
 			s.joins.mu.Lock()
 			if s.joins.joined == nil {
@@ -696,8 +718,10 @@ func (s *Service) loadWaiting(ctx context.Context) {
 	for _, w := range waits {
 		s.logf("meetingbot: waiting again for meeting_no=%s to start", larkmeetingwire.MeetingNoTail(w.MeetingNo))
 		if s.startWaiting(w) == nil {
-			s.readKept()
-			return // the generation moved meanwhile
+			if s.readKept() { // the generation moved meanwhile; a save skipped before is made now
+				s.saveKept(ctx)
+			}
+			return true
 		}
 	}
 	if dropped > 0 {
@@ -706,6 +730,7 @@ func (s *Service) loadWaiting(ctx context.Context) {
 	if s.readKept() || dropped > 0 || madeMeanwhile {
 		s.saveKept(ctx)
 	}
+	return true
 }
 
 // readKept takes the kept joins for read (loadWaiting, loadMu held, once they are merged); whether a save was skipped
@@ -717,6 +742,14 @@ func (s *Service) readKept() bool {
 	skipped := s.joins.unsaved
 	s.joins.unsaved = false
 	return skipped
+}
+
+// joinsLoaded reports whether the kept joins were read (or dropped at a start with joining off): until then a wait
+// that is not in memory may still be kept.
+func (s *Service) joinsLoaded() bool {
+	s.joins.mu.Lock()
+	defer s.joins.mu.Unlock()
+	return s.joins.loaded
 }
 
 // revokedJoin reports whether kept join k is one the joining (on, owner, gen: read after k was seen) revokes: another

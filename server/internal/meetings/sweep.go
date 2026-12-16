@@ -241,6 +241,11 @@ func (sw *sweep) holdState() {
 	case b.b.State == meetingwire.BindingUnknown:
 		sw.blocked = true
 		return
+	case revoked(b, true, h.Account, h.Gen) && s.revoking(h.Provider):
+		// Its revocation could not be kept: it lets the hold go when it is (revocations, paced), never written here
+		// meanwhile. The hold stays until then.
+		sw.blocked = true
+		return
 	case revoked(b, true, h.Account, h.Gen):
 		sw.wrote(s.letHoldGo(sw.ctx, *h)) // joining there is off, for another account or another generation
 		return
@@ -310,7 +315,7 @@ func (sw *sweep) holdState() {
 		}
 		// Asked before and never answered (cut off by a restart, or the provider did not answer): the same id again.
 		s.logf("booking %s's hand-over was not answered; asking the %s join again", h.Booking, h.Provider)
-		j, err := s.askJoin(i18n.With(sw.ctx, s.host.UserLang()), h.Provider, orderOf(*h, bk))
+		j, err := s.askJoin(i18n.With(sw.ctx, s.host.UserLang()), h.Provider, orderOf(*h, bk), nil)
 		if !sw.wrote(s.settle(sw.ctx, h.Key, h.Provider, h.Account, j, err)) {
 			return
 		}
@@ -1291,7 +1296,7 @@ func (sw *sweep) handOver(c *booking) bool {
 		return false
 	}
 	s.logf("booking %s's meeting starts soon; handing it to the %s join", c.ID, c.Provider)
-	j, jerr := s.askJoin(i18n.With(sw.ctx, s.host.UserLang()), c.Provider, orderOf(h, &bk))
+	j, jerr := s.askJoin(i18n.With(sw.ctx, s.host.UserLang()), c.Provider, orderOf(h, &bk), nil)
 	if jerr != nil {
 		s.logf("booking %s: %v", c.ID, jerr)
 	}

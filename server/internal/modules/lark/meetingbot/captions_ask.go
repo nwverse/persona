@@ -283,8 +283,8 @@ func (sess *session) askCaption(ctx context.Context, asker captionAsker, recordi
 		return
 	}
 	_, ownerOpenID, _, _, ok := sess.svc.host.BotClient()
-	if !ok || ownerOpenID == "" {
-		return
+	if !ok || ownerOpenID == "" || !sess.isFor(ownerOpenID) {
+		return // nobody to ask, or another owner than the one the bot joined this meeting for
 	}
 	lang := sess.svc.host.UserLang()
 	sess.mu.Lock()

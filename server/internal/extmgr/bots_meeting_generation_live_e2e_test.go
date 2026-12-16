@@ -34,9 +34,12 @@ func (s *botWriteFailStore) PutSetting(ctx context.Context, key string, v any) e
 
 // restartOver is a manager over store on the world's database, as the first run (newJoinE2EHub) left it: paired, with
 // joining meetings on.
-func restartOver(t *testing.T, world *joinE2EWorld, store Store) *joinE2EHub {
+func restartOver(t *testing.T, world *joinE2EWorld, store Store, opts ...func(*Manager)) *joinE2EHub {
 	t.Helper()
 	h := newTestManager(t)
+	for _, o := range opts {
+		o(h)
+	}
 	h.cfg.dir, h.opts.Dir = world.dir, world.dir
 	h.secret = secretkey.NewWithFallback(filepath.Join(world.dir, "secret.key"))
 	h.store = store

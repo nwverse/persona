@@ -124,7 +124,10 @@ type Service struct {
 	// restored: Start has restored the waits and the meetings the bot was in before a restart (the meetings layer
 	// decides nothing about them until then: feishuProvider.Binding, Holds).
 	restored atomic.Bool
-	wg       sync.WaitGroup
+	// restoredCh closes once restored is set; readAgain asks a restore waiting to read again to read now (WaitRestored).
+	restoredCh chan struct{}
+	readAgain  chan struct{}
+	wg         sync.WaitGroup
 }
 
 // NewService constructs a meeting session service bound to host. A nil host is safe and behaves as a no-op.
@@ -147,6 +150,8 @@ func NewService(host Host) *Service {
 		realtimeRefused:    defaultRealtimeRefusedDelays,
 		voiceOutdated:      defaultVoiceOutdatedDelays,
 		now:                time.Now,
+		restoredCh:         make(chan struct{}),
+		readAgain:          make(chan struct{}, 1),
 	}
 	if host != nil {
 		s.ensureMinutesHandler(host.Capture())
@@ -443,18 +448,19 @@ func (s *Service) Start(ctx context.Context) {
 		s.runCtx = ctx
 		s.mu.Unlock()
 		s.ensureMinutesHandler(s.host.Capture())
+		var steps restoreSteps
 		if !s.settingsKnown() {
 			// The bot's settings cannot be read yet: whether joining is on is not known, so what was kept is neither
 			// revived nor dropped until they can be.
 			s.logf("meetingbot: the bot's settings cannot be read yet; the kept joins are restored once they can")
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
-				s.restoreWhenKnown(ctx)
-			}()
+		} else if s.restore(ctx, &steps) {
 			return
 		}
-		s.restore(ctx)
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.restoreLater(ctx, &steps)
+		}()
 	})
 }
 
@@ -464,40 +470,93 @@ func (s *Service) settingsKnown() bool {
 	return !ok || k.MeetingsSettingsKnown()
 }
 
-// settingsPoll is how often Start asks again whether the bot's settings can be read.
-const settingsPoll = time.Second
+const (
+	// settingsPoll is how often Start asks again whether the bot's settings can be read.
+	settingsPoll = time.Second
+	// restoreRetryMax is the longest Start waits before reading again what a restore could not read; the wait starts
+	// at settingsPoll and doubles.
+	restoreRetryMax = 30 * time.Second
+)
 
-// restoreWhenKnown restores once the bot's settings can be read, asking again every settingsPoll.
-func (s *Service) restoreWhenKnown(ctx context.Context) {
-	tick := time.NewTicker(settingsPoll)
-	defer tick.Stop()
+// restoreLater restores once the bot's settings can be read (asking again every settingsPoll) and what was kept can be
+// read (asking again, after a read failed, at a wait that doubles up to restoreRetryMax). Until then the provider
+// cannot tell (restored), so the meetings layer neither lets a booking go nor hands one over.
+func (s *Service) restoreLater(ctx context.Context, steps *restoreSteps) {
+	wait := settingsPoll
 	for {
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
-		case <-tick.C:
+		case <-t.C:
+		case <-s.readAgain: // a join is waiting for it (WaitRestored)
+			t.Stop()
 		}
-		if s.settingsKnown() {
-			s.restore(ctx)
+		if !s.settingsKnown() {
+			continue
+		}
+		if s.restore(ctx, steps) {
 			return
 		}
+		wait = min(2*wait, restoreRetryMax)
 	}
+}
+
+// restoreSteps is what a restore has read so far: one that failed reads only what it could not, again.
+type restoreSteps struct {
+	kept     bool // the kept joins were read (or, joining off, dropped)
+	captures bool // the captures that were going on were listed (and resumed)
 }
 
 // restore brings back what was kept before a restart, by whether the bot may join meetings now: the joins that waited
 // wait again (or, off, are dropped for good), the captures that were going on resume, then the meetings layer may ask.
-func (s *Service) restore(ctx context.Context) {
+// It answers whether all of it was read; until then the meetings layer is told nothing is known (restored), never that
+// a wait is gone because its record could not be read.
+func (s *Service) restore(ctx context.Context, steps *restoreSteps) bool {
 	on := s.joinsOn()
-	if on {
-		s.loadWaiting(ctx) // the joins that waited for their meeting before a restart wait again
-	} else {
-		s.dropKept(ctx) // the feature is off (or no owner): kept joins are not revived later
+	if !steps.kept {
+		if on {
+			steps.kept = s.loadWaiting(ctx) // the joins that waited for their meeting before a restart wait again
+		} else {
+			s.dropKept(ctx) // the feature is off (or no owner): kept joins are not revived later
+			steps.kept = true
+		}
 	}
-	s.recoverActive(ctx)
+	if !steps.captures {
+		steps.captures = s.recoverActive(ctx)
+	}
+	if !steps.kept || !steps.captures {
+		return false
+	}
 	if on {
 		s.pruneJoined(ctx, s.host.Capture()) // passwords kept for meetings whose recording has ended
 	}
-	s.restored.Store(true)
+	if s.restored.CompareAndSwap(false, true) {
+		close(s.restoredCh)
+	}
+	return true
+}
+
+// WaitRestored waits until Start has restored what was kept before a restart (from then on the provider can tell), or
+// ctx ends; whether it has. A restore waiting to read again what it could not read is asked to read now.
+func (s *Service) WaitRestored(ctx context.Context) bool {
+	if s == nil || s.host == nil {
+		return false
+	}
+	if s.restored.Load() {
+		return true
+	}
+	select {
+	case s.readAgain <- struct{}{}:
+	default:
+	}
+	select {
+	case <-s.restoredCh:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // OnInvite joins an accepted owner meeting invitation and runs its capture session until the meeting ends.
@@ -547,7 +606,7 @@ var (
 // runs; with errJoinedAlready, the recording of the session already in that meeting; else the join's error (a
 // *botcard.APIError from bots/join, whose code the caller reads as its call site means it).
 func (s *Service) join(ctx context.Context, spec joinSpec) (string, error) {
-	client, ownerOpenID, _, hostBotOpenID, ok := s.host.BotClient()
+	client, ownerOpenID, ownerChatID, hostBotOpenID, ok := s.host.BotClient()
 	if !ok || client == nil {
 		return "", errJoinUnavailable
 	}
@@ -574,6 +633,7 @@ func (s *Service) join(ctx context.Context, spec joinSpec) (string, error) {
 		placeholder.recordingID = spec.recordingID
 		placeholder.keepRecordingID = true
 	}
+	placeholder.forOwner(cardTo(ownerOpenID, ownerChatID), spec.keep) // its cards go to this owner only
 	if !s.reserveSlot(placeholder) {
 		return s.activeRecordingID(strings.TrimSpace(string(inv.MeetingID)), meetingNo), errJoinedAlready
 	}
@@ -602,9 +662,10 @@ func (s *Service) join(ctx context.Context, spec joinSpec) (string, error) {
 	if spec.keep != nil && !spec.keep() {
 		// Whoever it joined for no longer wants it there (joining was switched off, or on again, or the owner changed
 		// while Feishu was asked): it leaves before its recording begins or any card is posted. Asked again before each
-		// of those (launchSession) and the line in the meeting, as the calls between take time.
-		s.releaseSlot(placeholder)
+		// of those (launchSession) and the line in the meeting, as the calls between take time. The slot goes once
+		// it left (as leaveRevoked): until then the bot still holds that meeting.
 		s.leaveBestEffort(runCtx, client, liveMeetingID)
+		s.releaseSlot(placeholder)
 		return "", errOwnerChanged
 	}
 
@@ -632,10 +693,12 @@ func (s *Service) join(ctx context.Context, spec joinSpec) (string, error) {
 	}
 	if spec.byOwner {
 		if spec.keep != nil && !spec.keep() {
-			// Revoked once its recording began: it ends as it is (its card says so), nothing is said in the meeting.
+			// Revoked once its recording began: it ends as it is (a card posted says so; none is posted now), nothing
+			// is said in the meeting.
 			placeholder.requestEnd("owner_stop")
 			return "", errOwnerChanged
 		}
+		placeholder.letIn()
 		// Nobody invited the bot from inside: it says in the meeting chat whose assistant it is (meeting_join.go).
 		s.wg.Add(1)
 		go func() {
@@ -1028,30 +1091,32 @@ func (s *Service) joiningByRecordingID(recordingID string) bool {
 	return false
 }
 
-// recoverActive resumes or wraps up any unfinished Lark meeting captures persisted before a restart.
-func (s *Service) recoverActive(ctx context.Context) {
+// recoverActive resumes or wraps up any unfinished Lark meeting captures persisted before a restart. It answers false
+// when they could not be listed (Start lists them again), true when they were or there is nothing to resume.
+func (s *Service) recoverActive(ctx context.Context) bool {
 	if !s.host.MeetingsEnabled() || s.host.IsMember() {
-		return
+		return true
 	}
 	capPort := s.host.Capture()
 	if capPort == nil {
-		return
+		return true
 	}
 	client, _, _, hostBotOpenID, ok := s.host.BotClient()
 	if !ok || client == nil {
-		return
+		return true
 	}
 	actives, err := capPort.ActiveCaptures(ctx, recordingwire.CaptureKindLark)
 	if err != nil {
-		s.logf("meetingbot: list active captures for recovery failed: %v", err)
-		return
+		s.logf("meetingbot: list active captures for recovery failed: %v (listed again shortly)", err)
+		return false
 	}
 	for _, ac := range actives {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		s.recoverOne(ctx, client, capPort, hostBotOpenID, ac)
 	}
+	return true
 }
 
 func (s *Service) recoverOne(
@@ -1108,6 +1173,8 @@ func (s *Service) recoverOne(
 
 	sess := newSession(s, client, capPort, meetingNo, meetingID, topic)
 	sess.recordingID = string(ac.ID)
+	_, ownerOpenID, ownerChatID, _, _ := s.host.BotClient()
+	sess.forOwner(cardTo(ownerOpenID, ownerChatID), nil) // its cards go to the owner paired as it resumes only
 	if !s.reserveSlot(sess) {
 		return
 	}

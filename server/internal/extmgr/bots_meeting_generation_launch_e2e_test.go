@@ -270,14 +270,16 @@ func (s *joinsReadOnceFails) Setting(ctx context.Context, key string, out any) (
 	return found, err
 }
 
-// A pick made while the start still reads the kept joins (and that read fails) waits for it, and reads them itself:
+// A pick made while the start still reads the kept joins (and that read fails) waits for it, and has them read again:
 // what it keeps is kept beside the waits from before, never over them. (Without the wait it would go to Feishu with
-// the read held, and keep its wait over the one before.)
+// the read held, and keep its wait over the one before.) The wait from before was kept by a version that kept no hold
+// for it in the meetings layer, so the pick is not told the assistant is busy.
 func TestAPickDuringTheFirstReadOfTheKeptJoinsWaitsForIt(t *testing.T) {
 	world := newJoinE2EWorld(t)
 	first := newJoinE2EHub(t, world.database, world.dir, world.api, world.layer, true)
-	if code, out := first.do(t, "POST", "/api/v1/meetings/lark/join", `{"meeting_no":"111 111 111"}`); code != http.StatusOK || out["state"] != "waiting" {
-		t.Fatalf("the first wait: %d %v", code, out)
+	if out, err := first.w.h.larkMeeting().JoinByNumber(t.Context(), larkmeetingwire.LarkMeetingJoinRequest{MeetingNo: "111 111 111"}); err != nil ||
+		out.State != larkmeetingwire.LarkMeetingJoinStateWaiting {
+		t.Fatalf("the first wait: %+v %v", out, err)
 	}
 	first.stop()
 
@@ -356,14 +358,18 @@ func TestAPickDuringTheFirstReadOfTheKeptJoinsWaitsForIt(t *testing.T) {
 	}
 }
 
-// pickWaitsForTheRead reports whether a pick (JoinByNumber) waits on the lock of the kept joins' read (loadWaiting),
-// as the goroutines' stacks say: a lock is not a point a test can be told it reached.
+// pickWaitsForTheRead reports whether a pick waits for the kept joins' read, as the goroutines' stacks say (a lock is
+// not a point a test can be told it reached): JoinByNumber on the lock of the read (loadWaiting), or the route for the
+// start to restore what it kept (WaitRestored).
 func pickWaitsForTheRead() bool {
 	buf := make([]byte, 8<<20)
 	n := runtime.Stack(buf, true)
 	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
 		if strings.Contains(g, "[sync.Mutex.Lock") && strings.Contains(g, ").loadWaiting(") && strings.Contains(g, ").JoinByNumber(") {
 			return true
+		}
+		if strings.Contains(g, ").WaitRestored(") && strings.Contains(g, ").joinLarkMeeting(") {
+			return true // the route waits for the start to restore what it kept, the read included
 		}
 	}
 	return false

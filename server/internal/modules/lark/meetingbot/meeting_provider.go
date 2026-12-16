@@ -22,8 +22,9 @@ import (
 //
 //   - Every call names the account (the paired owner's open id) it expects: another owner by then answers
 //     meetingwire.ErrAccountChanged, and nothing is read, joined or told.
-//   - Until Start has restored the waits and the meetings the bot was in before a restart, and while the bot's settings
-//     cannot be read, the provider cannot tell (Binding unknown, Holds unknown): the meetings layer decides nothing.
+//   - Until Start has restored the waits and the meetings the bot was in before a restart (a read that fails there is
+//     made again, never taken as nothing kept), and while the bot's settings cannot be read, the provider cannot tell
+//     (Binding unknown, Holds unknown): the meetings layer decides nothing.
 //   - A join the meetings layer hands over carries its id (the recording id): asked again with it, the same join answers.
 //   - The binding's generation is the joining generation (joinGen): an order of another one is refused, and the wait it
 //     makes carries it, so nothing booked or asked before joining was switched off, or the owner changed, ever joins.
@@ -69,6 +70,9 @@ func (p feishuProvider) Binding() meetingwire.Binding {
 	gen := s.joinGen()
 	if !s.joinsOn() {
 		return meetingwire.Binding{State: meetingwire.BindingOff, Gen: gen}
+	}
+	if !s.joinsLoaded() {
+		return meetingwire.Binding{State: meetingwire.BindingUnknown} // the waits kept are not read yet
 	}
 	owner := s.currentOwner()
 	if owner == "" {
@@ -416,9 +420,10 @@ func (p feishuProvider) StopJoin(ctx context.Context, id meetingwire.MeetingJoin
 }
 
 // Holds says whether the bot still waits for (or is being let into), or is in, the meeting of join id; unknown until
-// Start restored the waits and the meetings the bot was in before a restart.
+// Start restored the waits and the meetings the bot was in before a restart, and while joining is on and the waits
+// kept are not read: a wait whose record could not be read is never said to be gone.
 func (p feishuProvider) Holds(_ context.Context, id meetingwire.MeetingJoinID) meetingwire.HoldState {
-	if !p.s.restored.Load() {
+	if !p.s.restored.Load() || (p.s.joinsOn() && !p.s.joinsLoaded()) {
 		return meetingwire.HoldUnknown
 	}
 	if id == "" {

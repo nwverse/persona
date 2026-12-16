@@ -2,6 +2,7 @@ package meetingbot
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,9 @@ type cardRecord struct {
 	finalVersion       int
 	targetFinalVersion int
 	gone               bool
+	// owner is whom the recording's cards go to (cardTo): the owner its meeting was joined for, from its session.
+	// None is ever posted to or updated for another owner paired since ("" unknown: a recording of before a restart).
+	owner string
 }
 
 func (s *Service) cardRec(recordingID string) *cardRecord {
@@ -153,8 +157,39 @@ func (s *Service) ownerClient() (meetingClient, string, string, bool) {
 	return client, ownerOpenID, ownerChatID, true
 }
 
-// deliverCardLocked sends a new card (when rec.messageID == "") or updates the existing card in place.
-// Caller must hold rec.mu.
+// cardTo is whom the owner's cards go to: the owner's open id, else their chat ("" none).
+func cardTo(ownerOpenID, ownerChatID string) string {
+	if o := strings.TrimSpace(ownerOpenID); o != "" {
+		return o
+	}
+	if c := strings.TrimSpace(ownerChatID); c != "" {
+		return "chat:" + c
+	}
+	return ""
+}
+
+// errCardWithheld: the card may not go to the owner paired now (mayPost); nothing was sent.
+var errCardWithheld = errors.New("the card is not for the owner paired now")
+
+// mayPost reports whether rec's card may be posted or updated for to, the owner paired now, read right before it is
+// sent: never for another owner than the one its meeting was joined for (rec.owner, taken from sess), and never a new
+// one while the pick that joined the meeting is revoked and not let in for good (sess's admit: joinsFor). Caller holds
+// rec.mu.
+func (s *Service) mayPost(rec *cardRecord, sess *session, to string) bool {
+	if sess != nil {
+		owner, admit := sess.cardOwner()
+		if rec.owner == "" {
+			rec.owner = owner
+		}
+		if rec.messageID == "" && admit != nil && !admit() {
+			return false
+		}
+	}
+	return rec.owner == "" || rec.owner == to
+}
+
+// deliverCardLocked sends a new card (when rec.messageID == "") or updates the existing card in place, while it may
+// (mayPost: asked right before each send). Caller must hold rec.mu.
 func (s *Service) deliverCardLocked(
 	ctx context.Context,
 	rec *cardRecord,
@@ -166,8 +201,7 @@ func (s *Service) deliverCardLocked(
 	if rec.gone {
 		return false, false, nil
 	}
-	client, ownerOpenID, ownerChatID, ok := s.ownerClient()
-	if !ok {
+	if _, _, _, ok := s.ownerClient(); !ok {
 		return false, false, nil
 	}
 
@@ -182,6 +216,11 @@ func (s *Service) deliverCardLocked(
 	defer cancel()
 
 	sendOrUpdate := func(payload string) (string, string, error) {
+		// The owner as it is now, after the snapshot and the decoration took their time: their card or none.
+		client, ownerOpenID, ownerChatID, ok := s.ownerClient()
+		if !ok || !s.mayPost(rec, sess, cardTo(ownerOpenID, ownerChatID)) {
+			return "", "", errCardWithheld
+		}
 		if rec.messageID != "" {
 			return rec.messageID, rec.chatID, client.UpdateCard(callCtx, rec.messageID, payload)
 		}
@@ -212,6 +251,9 @@ func (s *Service) deliverCardLocked(
 		}
 	}
 
+	if errors.Is(derr, errCardWithheld) {
+		return false, false, nil
+	}
 	if derr != nil {
 		if botcard.MessageGone(derr) {
 			rec.gone = true
