@@ -2024,12 +2024,15 @@ func (s *Service) matterReviewActive(t Todo, now time.Time) bool {
 	if v == nil {
 		return false
 	}
-	if w := v.Waits; w != nil && w.InteractionID != "" && w.CardlessToldAt == nil {
+	if v.AutoReviewRunning {
+		return true
+	}
+	if w := v.Waits; w != nil && w.CardlessToldAt == nil && (w.InteractionID != "" || now.Sub(w.At) < cardlessSettle) {
 		return true
 	}
 	switch v.state(t) {
 	case reviewPending:
-		return v.AutoReviewRunning || now.Sub(cardlessSince(t)) < cardlessSettle
+		return now.Sub(cardlessSince(t)) < cardlessSettle
 	case reviewRework:
 		return now.Sub(v.UpdatedAt) < superviseAllStoppedAfter
 	case reviewParked:

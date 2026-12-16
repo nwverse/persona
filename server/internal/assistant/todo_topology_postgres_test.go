@@ -723,9 +723,8 @@ func TestMatterWatchPostgres(t *testing.T) {
 	s.supervise.stopped = true // inspect the durable queue before the timer can drain it
 	s.supervise.mu.Unlock()
 	root := createRequestAndPiece(t, s, "lead", "Work", "", "", nil)
-	if _, _, err := s.updateSupervision(ctx, root.ID, func(v *Supervision) bool { v.Supervisor = "lead"; return true }); err != nil {
-		t.Fatal(err)
-	}
+	_, _, err := s.updateSupervision(ctx, root.ID, func(v *Supervision) bool { v.Supervisor = "lead"; return true })
+	mustDo(t, err)
 	check := func(at time.Time, want string, lists machineSessions) {
 		t.Helper()
 		putTodo(s, root)
@@ -735,14 +734,17 @@ func TestMatterWatchPostgres(t *testing.T) {
 		}
 	}
 	old := now.Add(-time.Hour)
-	root.Supervision = &Supervision{Supervisor: "lead", State: reviewPending, PendingSince: &now}
-	check(now, "ok", nil)
-	root.Supervision = &Supervision{Supervisor: "lead", State: reviewPending, PendingSince: &old, AutoReview: &AutoReview{State: autoRunning}}
-	check(now, "ok", nil)
-	root.Supervision = &Supervision{Supervisor: "lead", State: reviewRework, UpdatedAt: now}
-	check(now, "ok", nil)
-	root.Supervision = &Supervision{Supervisor: "lead", Waits: &OwnerWait{InteractionID: "ask", At: now}}
-	check(now, "ok", nil)
+	for _, v := range []*Supervision{
+		{State: reviewPending, PendingSince: &now},
+		{State: "", AutoReview: &AutoReview{State: autoRunning}},
+		{State: reviewRework, UpdatedAt: old, AutoReview: &AutoReview{State: autoRunning}},
+		{State: reviewRework, UpdatedAt: now},
+		{Waits: &OwnerWait{At: now}},
+		{Waits: &OwnerWait{InteractionID: "ask", At: old}},
+	} {
+		v.Supervisor, root.Supervision = "lead", v
+		check(now, "ok", nil)
+	}
 	root.Supervision = &Supervision{Supervisor: "lead", State: reviewParked, Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkCoveredBy}}}
 	cover := Todo{ID: "cover", Agents: []TodoAgent{{MachineID: "server", SessionID: "new"}}}
 	root.CoveredBy = cover.ID
@@ -750,9 +752,7 @@ func TestMatterWatchPostgres(t *testing.T) {
 	check(now, "ok", nil)
 	cover.DoneAt = &now
 	putTodo(s, cover)
-	if s.matterReviewActive(root, now) {
-		t.Fatal("closed coverage")
-	}
+	failSupervisionIf(t, s.matterReviewActive(root, now), "closed coverage")
 	root.Supervision = &Supervision{Supervisor: "lead", State: reviewRework, UpdatedAt: old}
 	root.Agents = cover.Agents
 	check(now, "ok", machineSessions{"server": {list: []proto.Session{{MachineID: "server", SessionID: "new", Starting: true}}}})
@@ -763,9 +763,7 @@ func TestMatterWatchPostgres(t *testing.T) {
 	root.Agents = []TodoAgent{{MachineID: "box", SessionID: "new"}}
 	cache := machineSessions{}
 	check(now, "ok", cache)
-	if len(cache) != 0 {
-		t.Fatal("short read leaked into shared cache")
-	}
+	failSupervisionIf(t, len(cache) != 0, "short read leaked into shared cache")
 	root.Agents = nil
 	check(now, "violation", nil)
 	pending := func(to string) superviseSignal {
@@ -811,6 +809,8 @@ func TestMatterWatchPostgres(t *testing.T) {
 	if _, ok := s.digestEntry(ctx, main, ""); ok {
 		t.Fatal("recovered escalation still deliverable")
 	}
+	root.Supervision = &Supervision{Supervisor: "lead", Waits: &OwnerWait{At: old}}
+	check(now.Add(34*time.Minute), "violation", nil)
 }
 
 func TestMatterAcceptancePostgres(t *testing.T) {
