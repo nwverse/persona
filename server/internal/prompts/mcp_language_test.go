@@ -432,3 +432,31 @@ func TestSuperviseBackgroundJobsGolden(t *testing.T) {
 		t.Fatalf("supervision golden: %q", got)
 	}
 }
+
+func TestListScopeSchemaAndBudget(t *testing.T) {
+	for name, limit := range map[string]int{"conversations_list": 902, "list_followups": 245} {
+		tool := Tool(name, "")
+		var schema struct {
+			Properties map[string]struct {
+				Type string
+				Enum []string
+			}
+			Required []string
+		}
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		scope := schema.Properties["scope"]
+		if scope.Type != "string" || !slices.Equal(scope.Enum, []string{"own", "space", "main", "all"}) || schema.Properties["space"].Type != "string" || slices.Contains(schema.Required, "scope") || slices.Contains(schema.Required, "space") {
+			t.Errorf("%s: invalid optional filters: %s", name, tool.InputSchema)
+		}
+		raw, err := json.Marshal(map[string]any{"name": name, "description": tool.Description, "input_schema": tool.InputSchema})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s: %d bytes", name, len(raw))
+		if len(raw) > limit {
+			t.Errorf("%s exceeds %d bytes", name, limit)
+		}
+	}
+}

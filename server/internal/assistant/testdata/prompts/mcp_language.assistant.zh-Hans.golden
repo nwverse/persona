@@ -652,10 +652,23 @@
   },
   {
     "name": "list_followups",
-    "description": "List every scheduled task (with ids): follow-ups that have not run yet, repeating ones, daily routines. A repeating task with an end time shows that time.",
+    "description": "List follow-ups and routines by ID.",
     "input_schema": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": [
+            "own",
+            "space",
+            "main",
+            "all"
+          ]
+        },
+        "space": {
+          "type": "string"
+        }
+      }
     }
   },
   {
@@ -3040,7 +3053,7 @@
   },
   {
     "name": "conversations_list",
-    "description": "List your Persona conversations, newest activity first: id, title, tags, last activity, main/running state and last-message gist. Archived ones need `include_archived`; this conversation is marked. Use it to identify the user's conversation before reading, renaming, archiving, tagging or messaging it.",
+    "description": "Find Persona chats by title, last message or tag. Newest first with IDs, status and previews. Current chat marked. Set scope=space with a space slug.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -3063,6 +3076,18 @@
         "limit": {
           "type": "integer",
           "description": "default 30, max 100"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "own",
+            "space",
+            "main",
+            "all"
+          ]
+        },
+        "space": {
+          "type": "string"
         }
       }
     },
