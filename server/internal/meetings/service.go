@@ -598,15 +598,15 @@ func (s *Service) Join(ctx context.Context, req meetingwire.MeetingJoinRequest) 
 	if err != nil {
 		return meetingwire.MeetingJoin{}, err
 	}
-	j, held, err := s.joinNow(ctx, b, order, nil)
+	j, busy, freed, err := s.joinNow(ctx, b, order, nil)
 	switch {
 	case err != nil:
 		return meetingwire.MeetingJoin{}, err
-	case held == heldBusy:
+	case busy:
 		lang := i18n.From(ctx).Or(s.host.UserLang())
 		return meetingwire.MeetingJoin{Provider: b.p.ID(), State: meetingwire.MeetingJoinStateFailed, Reason: "busy",
 			Message: i18n.T(lang, "hub-meetings.join_busy", nil), Action: meetingwire.MeetingJoinActionNone}, nil
-	case held == heldFreed:
+	case freed:
 		return s.Join(ctx, req) // the hold had let go: asked again, now free
 	}
 	return j, nil
@@ -632,26 +632,17 @@ func (s *Service) JoinThrough(ctx context.Context, provider meetingwire.MeetingP
 		}
 		order := meetingwire.JoinOrder{Account: b.b.Account, Gen: b.b.Gen, Meeting: what.Meeting, Event: what.Event,
 			GiveUp: what.GiveUp}
-		_, held, err := s.joinNow(ctx, b, order, ask)
-		if err != nil || held != heldFreed {
-			return held == heldBusy, err
+		_, busy, freed, err := s.joinNow(ctx, b, order, ask)
+		if err != nil || !freed {
+			return busy, err
 		}
 	}
 }
 
-// held is how joinNow found the assistant: free (the join was asked), busy (another meeting holds it: nothing asked),
-// or freed (the hold in the way let go meanwhile: nothing asked, ask again).
-type held int
-
-const (
-	heldFree held = iota
-	heldBusy
-	heldFreed
-)
-
 // joinNow holds the assistant for order at b's provider and asks for the join (ask, or the provider's Join) through
-// the gate, keeping its answer (settle).
-func (s *Service) joinNow(ctx context.Context, b bound, order meetingwire.JoinOrder, ask JoinAsker) (meetingwire.MeetingJoin, held, error) {
+// the gate, keeping its answer (settle). busy: another meeting holds the assistant, nothing was asked; freed: the hold
+// in the way let go meanwhile, nothing was asked (ask again).
+func (s *Service) joinNow(ctx context.Context, b bound, order meetingwire.JoinOrder, ask JoinAsker) (j meetingwire.MeetingJoin, busy, freed bool, err error) {
 	now := s.clock()
 	order.JoinID = meetingwire.MeetingJoinID(newID())
 	key := "now/" + string(order.JoinID)
@@ -665,8 +656,7 @@ func (s *Service) joinNow(ctx context.Context, b bound, order meetingwire.JoinOr
 		delete(s.asking, key)
 		s.mu.Unlock()
 	}()
-	busy := false
-	err := s.commit(ctx, func(next *state) error {
+	err = s.commit(ctx, func(next *state) error {
 		if s.revoking(b.p.ID()) {
 			return meetingwire.ErrNotReady // a revocation of that provider is not kept yet: nothing of it joins
 		}
@@ -683,12 +673,11 @@ func (s *Service) joinNow(ctx context.Context, b bound, order meetingwire.JoinOr
 		return nil
 	})
 	if err != nil {
-		return meetingwire.MeetingJoin{}, heldFree, err
+		return meetingwire.MeetingJoin{}, false, false, err
 	}
-	if busy && !s.releaseIfFree(ctx) {
-		return meetingwire.MeetingJoin{}, heldBusy, nil
-	} else if busy {
-		return meetingwire.MeetingJoin{}, heldFreed, nil
+	if busy {
+		freed = s.releaseIfFree(ctx)
+		return meetingwire.MeetingJoin{}, !freed, freed, nil
 	}
 	j, jerr := s.askJoin(ctx, b.p.ID(), order, ask)
 	if err := s.settle(ctx, key, b.p.ID(), b.b.Account, j, jerr); err != nil {
@@ -699,9 +688,9 @@ func (s *Service) joinNow(ctx context.Context, b bound, order meetingwire.JoinOr
 	s.mu.Unlock()
 	s.Kick() // the sweep decides on the hold as it is now (a failed one: asked where its join is, at once)
 	if jerr != nil {
-		return meetingwire.MeetingJoin{}, heldFree, jerr
+		return meetingwire.MeetingJoin{}, false, false, jerr
 	}
-	return j, heldFree, nil
+	return j, false, false, nil
 }
 
 // releaseIfFree lets the hold go when its provider says it holds nothing, or when joining there is off, for another
