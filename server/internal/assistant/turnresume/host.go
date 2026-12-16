@@ -41,11 +41,11 @@ type Host interface {
 	platform.Base
 	ReadOnlyPhysical(ctx context.Context, machine, method string, params any) (json.RawMessage, error)
 	SameMachine(a, b string) bool
-	PhysicalLogicalConversation(ctx context.Context, st LogicalStore, machine, session string) (*db.LogicalConversation, error)
+	PhysicalLogicalConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error)
 	HistorySession(ctx context.Context, machine, sid string) (proto.Session, bool)
 	IsAssistantRow(row proto.Session) bool
 	SessionEngineAgent(row proto.Session) string
-	AdoptOrdinary(ctx context.Context, st LogicalStore, machine, id string, row proto.Session) (*db.LogicalConversation, error)
+	AdoptOrdinary(ctx context.Context, machine, id string, row proto.Session) (*db.LogicalConversation, error)
 	LogicalChanged()
 	MainRoute(ctx context.Context) (mainChat, machine string)
 	DefaultLauncher(ctx context.Context) string

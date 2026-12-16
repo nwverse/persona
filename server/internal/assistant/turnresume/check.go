@@ -19,11 +19,10 @@ func CheckAllowed(ctx context.Context, h Host, machine string, raw json.RawMessa
 		return false
 	}
 	ledger, _ := h.Store().(Ledger)
-	st, _ := h.Store().(LogicalStore)
-	if ledger == nil || st == nil {
+	if ledger == nil {
 		return false
 	}
-	logical, err := h.PhysicalLogicalConversation(ctx, st, machine, req.SessionID)
+	logical, err := h.PhysicalLogicalConversation(ctx, machine, req.SessionID)
 	if err != nil || logical == nil || logical.Deleted {
 		return false
 	}

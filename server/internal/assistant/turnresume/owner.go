@@ -19,7 +19,7 @@ func (c *Component) RecordOwner(ctx context.Context, machine, physicalSession, i
 	if ledger == nil || st == nil || input == "" {
 		return
 	}
-	conv, err := c.host.PhysicalLogicalConversation(ctx, st, machine, physicalSession)
+	conv, err := c.host.PhysicalLogicalConversation(ctx, machine, physicalSession)
 	if err != nil {
 		c.host.Logf("turn recovery %s: resolve logical conversation: %v", shortID(physicalSession), err)
 		return
@@ -41,7 +41,7 @@ func (c *Component) RecordOwner(ctx context.Context, machine, physicalSession, i
 			proto.AssistantExecutionIdentity(c.host.SessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher) != "claude" {
 			return
 		}
-		conv, err = c.host.AdoptOrdinary(ctx, st, machine, physicalSession, row)
+		conv, err = c.host.AdoptOrdinary(ctx, machine, physicalSession, row)
 		if err != nil {
 			c.host.Logf("turn recovery %s: adopt ordinary conversation: %v", shortID(physicalSession), err)
 			return

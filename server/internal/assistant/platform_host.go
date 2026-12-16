@@ -238,8 +238,8 @@ func (h turnResumeHost) ReadOnlyPhysical(ctx context.Context, m, method string, 
 	return h.s.logicalPhysical(readOnlyPhysical(ctx), m, method, p)
 }
 func (h turnResumeHost) SameMachine(a, b string) bool { return h.s.physicalSameMachine(a, b) }
-func (h turnResumeHost) PhysicalLogicalConversation(ctx context.Context, st turnresume.LogicalStore, m, sid string) (*db.LogicalConversation, error) {
-	ls, ok := st.(logicalConversationStore)
+func (h turnResumeHost) PhysicalLogicalConversation(ctx context.Context, m, sid string) (*db.LogicalConversation, error) {
+	ls, ok := h.s.store().(logicalConversationStore)
 	if !ok {
 		return nil, nil
 	}
@@ -250,8 +250,8 @@ func (h turnResumeHost) HistorySession(ctx context.Context, m, sid string) (prot
 }
 func (h turnResumeHost) IsAssistantRow(row proto.Session) bool       { return h.s.isAssistantRow(row) }
 func (h turnResumeHost) SessionEngineAgent(row proto.Session) string { return sessionEngineAgent(row) }
-func (h turnResumeHost) AdoptOrdinary(ctx context.Context, st turnresume.LogicalStore, m, id string, row proto.Session) (*db.LogicalConversation, error) {
-	ls, ok := st.(logicalConversationStore)
+func (h turnResumeHost) AdoptOrdinary(ctx context.Context, m, id string, row proto.Session) (*db.LogicalConversation, error) {
+	ls, ok := h.s.store().(logicalConversationStore)
 	if !ok {
 		return nil, nil
 	}
