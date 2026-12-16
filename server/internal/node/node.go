@@ -2863,19 +2863,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if p.TaskInput {
 			sctx = context.WithValue(promptLanguageContext(sctx, params), taskInputKey{}, true)
 		}
-		if method == assistantwire.DeviceAssistantResumeTurn {
-			var rerr error
-			sctx, rerr = turnresume.HandleResumeRPC(sctx, n, params, p.SessionID, p.NewSessionID)
-			if rerr != nil {
-				return nil, rerr
-			}
-		}
-		if method == assistantwire.DeviceAssistantAnswerAgain {
-			var aerr error
-			sctx, aerr = turnresume.HandleAnswerAgainRPC(sctx, params, p.SessionID, p.NewSessionID)
-			if aerr != nil {
-				return nil, aerr
-			}
+		var rerr error
+		sctx, rerr = turnresume.HandleSendRPC(sctx, n, method, params, p.SessionID, p.NewSessionID)
+		if rerr != nil {
+			return nil, rerr
 		}
 		if p.NewSessionID != "" {
 			// A start under a given id (a meeting's room, its follow-up: made once, also across a restart). One the

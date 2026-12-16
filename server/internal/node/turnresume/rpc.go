@@ -3,26 +3,31 @@ package turnresume
 import (
 	"context"
 	"encoding/json"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// HandleResumeRPC decodes, verifies and arms one manager resume RPC, returning
-// the context carrying the fenced request.
-func HandleResumeRPC(ctx context.Context, d Deps, raw json.RawMessage, sessionID, newSessionID string) (context.Context, error) {
-	req, err := Decode(raw, sessionID, newSessionID)
-	if err != nil {
-		return ctx, err
+// HandleSendRPC arms the guarded re-entry for a manager send: a fenced
+// automatic resume or the ordinary settled answer_again. It returns ctx
+// unchanged for any other method.
+func HandleSendRPC(ctx context.Context, d Deps, method string, raw json.RawMessage, sessionID, newSessionID string) (context.Context, error) {
+	switch method {
+	case assistantwire.DeviceAssistantResumeTurn:
+		req, err := Decode(raw, sessionID, newSessionID)
+		if err != nil {
+			return ctx, err
+		}
+		if err := Current(ctx, d, sessionID, req); err != nil {
+			return ctx, err
+		}
+		return With(ctx, req), nil
+	case assistantwire.DeviceAssistantAnswerAgain:
+		after, err := DecodeAnswerAgain(raw, sessionID, newSessionID)
+		if err != nil {
+			return ctx, err
+		}
+		return WithAnswerAgain(ctx, after), nil
+	default:
+		return ctx, nil
 	}
-	if err := Current(ctx, d, sessionID, req); err != nil {
-		return ctx, err
-	}
-	return With(ctx, req), nil
-}
-
-// HandleAnswerAgainRPC validates and arms an ordinary empty-turn re-ask RPC.
-func HandleAnswerAgainRPC(ctx context.Context, raw json.RawMessage, sessionID, newSessionID string) (context.Context, error) {
-	after, err := DecodeAnswerAgain(raw, sessionID, newSessionID)
-	if err != nil {
-		return ctx, err
-	}
-	return WithAnswerAgain(ctx, after), nil
 }
