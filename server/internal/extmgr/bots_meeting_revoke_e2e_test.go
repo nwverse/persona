@@ -30,6 +30,8 @@ type joinE2EWorld struct {
 	api      *fakeOpenAPI
 	meetings *joinE2EMeetings
 	dir      string
+	// recordings are the recording module's routes (POST /api/v1/recordings/{id}/stop).
+	recordings *http.ServeMux
 }
 
 func newJoinE2EWorld(t *testing.T) *joinE2EWorld {
@@ -54,7 +56,8 @@ func newJoinE2EWorld(t *testing.T) *joinE2EWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recHost := &joinE2ERecordingHost{t: t, runCtx: runCtx, mux: http.NewServeMux()}
+	recordings := http.NewServeMux()
+	recHost := &joinE2ERecordingHost{t: t, runCtx: runCtx, mux: recordings}
 	layer, ok := recordinghost.New(moduleswitch.Set{}, recHost)
 	if !ok {
 		t.Skip("the recording module is not in this build")
@@ -74,7 +77,7 @@ func newJoinE2EWorld(t *testing.T) *joinE2EWorld {
 	api.mu.Lock()
 	api.extra = meetings.handle
 	api.mu.Unlock()
-	return &joinE2EWorld{database: database, layer: layer, api: api, meetings: meetings, dir: shortTempDir(t)}
+	return &joinE2EWorld{database: database, layer: layer, api: api, meetings: meetings, dir: shortTempDir(t), recordings: recordings}
 }
 
 // Turning Join online meetings off while the bot waits for a meeting stops that wait at once and for good: turned on
