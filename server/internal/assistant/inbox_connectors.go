@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -141,12 +142,8 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			continue
 		}
 		open, done := index.openFor(t.Thread)
-		// A scoped recovery names exact moves. Only an ordinary read can
-		// change a row whose cursor was not in that selection. A survivor can
-		// keep a member's timestamp after Undo or another merge.
-		if !scoped && open != nil && len(open.MergedFrom) == 0 && len(open.VisibilityContentRefs) == 0 &&
-			t.Done == "" && t.LegacyLast != "" && open.Last == t.LegacyLast &&
-			t.Last != "" && !open.holdsLast(t.Last) && !t.At.IsZero() && !t.At.After(open.UpdatedAt) {
+		if open != nil && inboxreconcile.CanAliasLast(t, open.Last, open.LastAlias, open.UpdatedAt, scoped,
+			len(open.MergedFrom) != 0 || len(open.VisibilityContentRefs) != 0) {
 			b.roundWrite(open)
 			open.LastAlias = t.Last
 			if r := b.batch; r != nil {
@@ -331,7 +328,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 
 // holdsLast matches a connector's cursor against the current activity.
 func (it *InboxItem) holdsLast(last string) bool {
-	return it.Last == last || last != "" && it.LastAlias == last
+	return inboxreconcile.HoldsLast(it.Last, it.LastAlias, last)
 }
 
 func (b *inboxBook) applyConnectorTerminalEntityLocked(id string, open, done *InboxItem, t connector.InboxThing, now time.Time, changed []*InboxItem) []*InboxItem {

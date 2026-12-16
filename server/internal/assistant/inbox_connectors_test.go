@@ -25,6 +25,16 @@ func githubHandoffLast(at time.Time, ids ...string) string {
 	return "gh-message:" + string(head)
 }
 
+func collectGitHubInbox(t *testing.T, s *Service, things ...connector.InboxThing) {
+	t.Helper()
+	round := assistantwire.InboxRound{Round: assistantwire.RoundPoll, Sources: []assistantwire.InboxSource{{
+		ID: "github", Name: "GitHub", Things: things,
+	}}}
+	if err := s.InboxCollected(t.Context(), round); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestInboxGitHubLegacyLastAliasesWithoutActivity(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := t.Context()
@@ -36,12 +46,7 @@ func TestInboxGitHubLegacyLastAliasesWithoutActivity(t *testing.T) {
 		legacy[i].Thread = fmt.Sprintf("example-org/example-repo#%d", i+2)
 		legacy[i].URL = fmt.Sprintf("https://github.com/example-org/example-repo/pull/%d", i+2)
 	}
-	round := assistantwire.InboxRound{Round: assistantwire.RoundPoll, Sources: []assistantwire.InboxSource{{
-		ID: "github", Name: "GitHub", Things: legacy,
-	}}}
-	if err := h.Service.InboxCollected(ctx, round); err != nil {
-		t.Fatal(err)
-	}
+	collectGitHubInbox(t, h.Service, legacy...)
 
 	cfg := replyPolicyTestConfig()
 	cfg.Sources = []string{"github"}
@@ -124,20 +129,15 @@ func TestInboxGitHubLegacyLastAliasesWithoutActivity(t *testing.T) {
 		}
 	}
 
-	round.Sources[0].Things = builtin
 	pushes := h.in.pushes()
-	if err := h.Service.InboxCollected(ctx, round); err != nil {
-		t.Fatal(err)
-	}
+	collectGitHubInbox(t, h.Service, builtin...)
 	check(h.Service)
 	s := wakeSlotsStateTestReload(t, h)
 	check(s)
 	for i := range builtin {
 		builtin[i].LegacyLast = ""
 	}
-	if err := s.InboxCollected(ctx, round); err != nil {
-		t.Fatal(err)
-	}
+	collectGitHubInbox(t, s, builtin...)
 	check(s)
 	if got := h.in.pushes(); got != pushes {
 		t.Fatalf("the two reads pushed %d Inbox changes", got-pushes)
@@ -145,10 +145,7 @@ func TestInboxGitHubLegacyLastAliasesWithoutActivity(t *testing.T) {
 
 	metadata := builtin[2]
 	metadata.Avatar = "https://example.com/avatar.png"
-	round.Sources[0].Things = []connector.InboxThing{metadata}
-	if err := s.InboxCollected(ctx, round); err != nil {
-		t.Fatal(err)
-	}
+	collectGitHubInbox(t, s, metadata)
 	member := wakeSlotsStateTestItem(t, s, original[2].ID)
 	if member.Connector.Avatar != metadata.Avatar || member.Count != 1 || !member.Read {
 		t.Fatalf("aliased member did not apply its avatar as metadata: %+v", member)
@@ -162,10 +159,7 @@ func TestInboxGitHubLegacyLastAliasesWithoutActivity(t *testing.T) {
 	later := builtin[0]
 	later.At = at.Add(time.Second)
 	later.Last = githubHandoffLast(later.At, "comment:203")
-	round.Sources[0].Things = []connector.InboxThing{later}
-	if err := s.InboxCollected(ctx, round); err != nil {
-		t.Fatal(err)
-	}
+	collectGitHubInbox(t, s, later)
 	s = wakeSlotsStateTestReload(t, h)
 	it := wakeSlotsStateTestItem(t, s, original[0].ID)
 	if it.Read || it.Count != 2 || it.Last != later.Last || it.LastAlias != "" ||
@@ -176,36 +170,20 @@ func TestInboxGitHubLegacyLastAliasesWithoutActivity(t *testing.T) {
 
 func TestInboxGitHubLegacyLastPreservesOrdinaryMoves(t *testing.T) {
 	now := time.Now().UTC()
-	earlier := now.Add(-time.Minute)
 	for _, tc := range []struct {
-		name     string
-		legacy   string
-		offset   time.Duration
-		ids      []string
-		survivor bool
+		name   string
+		legacy string
+		offset time.Duration
+		ids    []string
 	}{
 		{name: "absent", ids: []string{"review-comment:202"}},
 		{name: "new comment", legacy: githubHandoffLast(now, "comment:203", "review:201"), ids: []string{"comment:203", "review-comment:202", "review:201"}},
 		{name: "later activity", legacy: githubHandoffLast(now, "review:201"), offset: time.Second, ids: []string{"review-comment:202"}},
-		{name: "survivor with member timestamp", legacy: githubHandoffLast(earlier, "review:201"), ids: []string{"review-comment:202"}, survivor: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &newInboxHub(t).Service.inbox
+			b := newInbox()
 			initial := thing(githubHandoffLast(now, "review:201"), now)
-			if tc.survivor {
-				initial.At, initial.Last = earlier, tc.legacy
-			}
-			b.mu.Lock()
-			defer b.mu.Unlock()
 			it := b.applyConnector("github", "GitHub", []connector.InboxThing{initial}, now)[0]
-			if tc.survivor {
-				member := &InboxItem{ID: "member", MergedInto: it.ID, UpdatedAt: now}
-				it.MergedFrom = []InboxMergeRef{{ID: member.ID}}
-				b.followMerged([]*InboxItem{member}, now)
-				if !it.UpdatedAt.Equal(now) || it.Last != tc.legacy {
-					t.Fatal("fixture did not advance the survivor's timestamp past its own cursor")
-				}
-			}
 			it.Read = true
 			count := it.Count
 			move := initial
@@ -219,7 +197,7 @@ func TestInboxGitHubLegacyLastPreservesOrdinaryMoves(t *testing.T) {
 	}
 }
 
-func TestInboxGitHubLegacyLastPreservesFormerSurvivorMoves(t *testing.T) {
+func TestInboxGitHubLegacyLastPreservesSurvivorMoves(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	prAt := now.Add(-10 * time.Minute)
 	old := thing(githubHandoffLast(prAt, "review:201"), prAt)
@@ -227,94 +205,56 @@ func TestInboxGitHubLegacyLastPreservesFormerSurvivorMoves(t *testing.T) {
 	// The notification time matches the member's activity, but the reply came earlier.
 	move.At, move.LegacyLast = now, old.Last
 	move.Last = githubHandoffLast(prAt.Add(5*time.Minute), "review-comment:202")
-	for _, tc := range []struct {
-		name    string
-		remerge bool
-	}{
-		{name: "undo"},
-		{name: "remerge", remerge: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := &newInboxHub(t).Service.inbox
-			b.mu.Lock()
-			defer b.mu.Unlock()
+	for _, action := range []string{"keep merged", "undo", "remerge"} {
+		t.Run(action, func(t *testing.T) {
+			b := newInbox()
 			it := b.applyConnector("github", "GitHub", []connector.InboxThing{old}, now)[0]
 			memberAt := prAt.Add(-time.Minute)
 			member := &InboxItem{ID: "member", StartedAt: memberAt, UpdatedAt: memberAt, Count: 1}
 			b.items[member.ID] = member
 			b.merge([]*InboxItem{it, member}, prAt)
+			it.VisibilityContentRefs = nil // Old merges predate these durable references.
 			member.UpdatedAt = now
 			b.followMerged([]*InboxItem{member}, now)
-			if tc.remerge {
+			switch action {
+			case "remerge":
 				later := now.Add(time.Second)
 				newSurvivor := &InboxItem{ID: "new-survivor", StartedAt: later, UpdatedAt: later, Count: 1}
 				b.items[newSurvivor.ID] = newSurvivor
 				b.merge([]*InboxItem{it, newSurvivor}, later)
-			} else {
+			case "undo":
 				b.unmerge(it, now)
 			}
-			if len(it.MergedFrom) != 0 || len(it.VisibilityContentRefs) == 0 || !it.UpdatedAt.Equal(now) || it.Last != old.Last {
-				t.Fatalf("expected a former survivor with its member's timestamp: %+v", it)
+			if action != "keep merged" && (len(it.MergedFrom) != 0 || len(it.VisibilityContentRefs) == 0) {
+				t.Fatalf("expected the former survivor to retain its content references: %+v", it)
+			}
+			if !it.UpdatedAt.Equal(now) || it.Last != old.Last {
+				t.Fatalf("expected an inherited timestamp and the original cursor: %+v", it)
 			}
 			it.Read = true
 			count := it.Count
 			changed := b.applyConnector("github", "GitHub", []connector.InboxThing{move}, now)
 			if len(changed) != 1 || changed[0] != it || it.Read || it.Count != count+1 || it.Last != move.Last || it.LastAlias != "" {
-				t.Fatalf("reply did not advance the former survivor: %+v", it)
+				t.Fatalf("reply did not advance the survivor: %+v", it)
 			}
 		})
 	}
 }
 
-func TestInboxGitHubLegacyLastMuteRollback(t *testing.T) {
+// seedGitHubAliasRollback sets up an alias and a separate unmuted thread to trigger the routing check.
+func seedGitHubAliasRollback(t *testing.T, tags ...connector.Tag) (*inboxHub, *InboxItem, connector.InboxThing, connector.InboxThing) {
+	t.Helper()
 	h := newInboxHub(t)
-	ctx := t.Context()
 	at := time.Now().UTC().Truncate(time.Second)
 	old := thing(githubHandoffLast(at, "review:201"), at)
-	old.Tags = []connector.Tag{{Key: connector.TagRepo, Value: "example-org/example-repo"}}
-	round := assistantwire.InboxRound{Round: assistantwire.RoundPoll, Sources: []assistantwire.InboxSource{{
-		ID: "github", Name: "GitHub", Things: []connector.InboxThing{old},
-	}}}
-	if err := h.Service.InboxCollected(ctx, round); err != nil {
-		t.Fatal(err)
-	}
-	b := &h.Service.inbox
-	id := connectorInboxItemID("github", old.Thread, old.Last)
-	b.mu.Lock()
-	it := b.items[id]
-	arrived := it.ArrivedAt
-	b.mutes = []InboxMute{{Source: "github", Tag: connector.TagRepo, Value: "example-org/example-repo"}}
-	b.mu.Unlock()
+	old.Tags = tags
+	collectGitHubInbox(t, h.Service, old)
+	it := wakeSlotsStateTestItem(t, h.Service, connectorInboxItemID("github", old.Thread, old.Last))
 	move := old
 	move.LegacyLast, move.Last = old.Last, githubHandoffLast(at, "review-comment:202", "review:201")
-	// A separate, unmuted thread triggers the routing check after the mute pass.
 	other := thing("other review", at)
 	other.Thread, other.URL = "example-org/example-repo#13", "https://github.com/example-org/example-repo/pull/13"
-	round.Sources[0].Things = []connector.InboxThing{move, other}
-	checked := false
-	store := &legacyAliasCaptureStore{inboxMemStore: h.st, fakeExternalWatchInboxStore: newFakeExternalWatchInboxStore(),
-		duringCapture: func(context.Context) {
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			w := b.batch.writes[id]
-			if it.DoneAt == nil || it.LastAlias != move.Last || w == nil || w.applied != nil {
-				t.Fatal("the aliased row filed by the mute must still have an open round write during routing")
-			}
-			checked = true
-		}}
-	h.Service.setStore(func() Store { return store })
-	inboxWriteFails(h.st, true)
-	if err := h.Service.InboxCollected(ctx, round); err != nil {
-		t.Fatal(err)
-	}
-	if !checked {
-		t.Fatal("the collection did not reach external routing")
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !it.open() || it.LastAlias != "" || it.Last != old.Last || it.TriagedAt != old.Last || it.ArrivedOf != old.Last || !it.ArrivedAt.Equal(arrived) {
-		t.Fatalf("failed save did not undo both the mute and the cursor alias: %+v", it)
-	}
+	return h, it, move, other
 }
 
 type legacyAliasCaptureStore struct {
@@ -328,49 +268,63 @@ func (s *legacyAliasCaptureStore) ExternalInboxCaptureRefs(ctx context.Context, 
 	return nil, nil, nil
 }
 
-func TestInboxGitHubLegacyLastRollbackKeepsConcurrentReply(t *testing.T) {
-	h := newInboxHub(t)
-	ctx := t.Context()
-	at := time.Now().UTC().Truncate(time.Second)
-	old := thing(githubHandoffLast(at, "review:201"), at)
-	round := assistantwire.InboxRound{Round: assistantwire.RoundPoll, Sources: []assistantwire.InboxSource{{
-		ID: "github", Name: "GitHub", Things: []connector.InboxThing{old},
-	}}}
-	if err := h.Service.InboxCollected(ctx, round); err != nil {
-		t.Fatal(err)
-	}
-	b := &h.Service.inbox
-	id := connectorInboxItemID("github", old.Thread, old.Last)
-	it := wakeSlotsStateTestItem(t, h.Service, id)
-	replySaved := false
+func collectGitHubDuringRouting(t *testing.T, h *inboxHub, capture func(context.Context), things ...connector.InboxThing) {
+	t.Helper()
+	checked := false
 	store := &legacyAliasCaptureStore{inboxMemStore: h.st, fakeExternalWatchInboxStore: newFakeExternalWatchInboxStore(),
 		duringCapture: func(ctx context.Context) {
-			// A reply completes while the collection is reading routing configuration.
-			b.mu.Lock()
-			w := beginWrite(it)
-			b.noteSent(it, at.Add(time.Second))
-			it.done(at.Add(time.Second), "replied")
-			b.settle(w)
-			b.mu.Unlock()
-			if failed := h.Service.saveWrites(ctx, []*inboxWrite{w}, "its reply"); len(failed) != 0 {
-				t.Fatalf("saving the reply: %v", failed)
-			}
-			replySaved = true
-			inboxWriteFails(h.st, true)
+			capture(ctx)
+			checked = true
 		}}
 	h.Service.setStore(func() Store { return store })
-	move := old
-	move.Last, move.LegacyLast = githubHandoffLast(at, "review-comment:202", "review:201"), old.Last
-	// A different thread gives the collection an external event to check.
-	other := thing("other review", at)
-	other.Thread, other.URL = "example-org/example-repo#13", "https://github.com/example-org/example-repo/pull/13"
-	round.Sources[0].Things = []connector.InboxThing{move, other}
-	if err := h.Service.InboxCollected(ctx, round); err != nil {
-		t.Fatal(err)
-	}
-	if !replySaved {
+	collectGitHubInbox(t, h.Service, things...)
+	if !checked {
 		t.Fatal("the collection did not reach external routing")
 	}
+}
+
+func TestInboxGitHubLegacyLastMuteRollback(t *testing.T) {
+	tag := connector.Tag{Key: connector.TagRepo, Value: "example-org/example-repo"}
+	h, it, move, other := seedGitHubAliasRollback(t, tag)
+	b := &h.Service.inbox
+	b.mu.Lock()
+	arrived := it.ArrivedAt
+	b.mutes = []InboxMute{{Source: "github", Tag: tag.Key, Value: tag.Value}}
+	b.mu.Unlock()
+	inboxWriteFails(h.st, true)
+	collectGitHubDuringRouting(t, h, func(context.Context) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		w := b.batch.writes[it.ID]
+		if it.DoneAt == nil || it.LastAlias != move.Last || w == nil || w.applied != nil {
+			t.Fatal("the aliased row filed by the mute must still have an open round write during routing")
+		}
+	}, move, other)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	oldLast := move.LegacyLast
+	if !it.open() || it.LastAlias != "" || it.Last != oldLast || it.TriagedAt != oldLast || it.ArrivedOf != oldLast || !it.ArrivedAt.Equal(arrived) {
+		t.Fatalf("failed save did not undo both the mute and the cursor alias: %+v", it)
+	}
+}
+
+func TestInboxGitHubLegacyLastRollbackKeepsConcurrentReply(t *testing.T) {
+	h, it, move, other := seedGitHubAliasRollback(t)
+	b := &h.Service.inbox
+	collectGitHubDuringRouting(t, h, func(ctx context.Context) {
+		// A reply completes while the collection is reading routing configuration.
+		at := move.At.Add(time.Second)
+		b.mu.Lock()
+		w := beginWrite(it)
+		b.noteSent(it, at)
+		it.done(at, "replied")
+		b.settle(w)
+		b.mu.Unlock()
+		if failed := h.Service.saveWrites(ctx, []*inboxWrite{w}, "its reply"); len(failed) != 0 {
+			t.Fatalf("saving the reply: %v", failed)
+		}
+		inboxWriteFails(h.st, true)
+	}, move, other)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if it.DoneAt == nil || it.DoneBy != "replied" || it.LastAlias != move.Last || !slices.Contains(chainKinds(it), ChainSent) {

@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_inbox
-
-package assistant
+package inboxview
 
 import (
 	"bytes"
@@ -9,23 +7,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
-// blocksDiffer answers as comparing the blocks' JSON did, for each field of each block changed alone (each a few
+// Differs answers as comparing the blocks' JSON did, for each field of each block changed alone (each a few
 // ways, invalid UTF-8, a time on another zone and one JSON cannot write among them), nil and empty lists, a block
 // of another kind and extras that do not decode. A field added to a block and left out of sameDoc & co. fails here.
 func TestBlocksDifferAsJSON(t *testing.T) {
-	enc := func(it *InboxItem) []byte {
+	enc := func(it *SourceBlocks) []byte {
 		b, _ := json.Marshal([]any{it.Lark, it.Doc, it.Moment})
 		return b
 	}
-	jsonDiffer := func(it *InboxItem, x *connector.ThingExtra) bool { // blocksDiffer as it was
-		c := *it
-		setBlocks(&c, x)
+	jsonDiffer := func(it *SourceBlocks, x *connector.ThingExtra) bool { // Compare the encoded blocks directly.
+		c := it.Decode(x)
 		return !bytes.Equal(enc(it), enc(&c))
 	}
-	extraOf := func(it *InboxItem) *connector.ThingExtra {
+	extraOf := func(it *SourceBlocks) *connector.ThingExtra {
 		x := &connector.ThingExtra{}
 		for _, b := range []struct {
 			to  *json.RawMessage
@@ -38,14 +36,14 @@ func TestBlocksDifferAsJSON(t *testing.T) {
 		}
 		return x
 	}
-	var items, bases []*InboxItem
+	var items, bases []*SourceBlocks
 	for _, field := range []string{"Lark", "Doc", "Moment"} {
-		typ := reflect.TypeFor[InboxItem]()
+		typ := reflect.TypeFor[SourceBlocks]()
 		f, _ := typ.FieldByName(field)
 		for at := -1; ; at++ { // -1: the base, every field set
 			fill := blockFill{at: at}
 			for fill.edit = range 4 {
-				it := &InboxItem{}
+				it := &SourceBlocks{}
 				fill.n = 0
 				fill.value(reflect.ValueOf(it).Elem().FieldByIndex(f.Index))
 				items = append(items, it)
@@ -67,13 +65,13 @@ func TestBlocksDifferAsJSON(t *testing.T) {
 	}
 	for _, it := range items {
 		for _, x := range append(extras, extraOf(it)) {
-			if got, want := blocksDiffer(it, x), jsonDiffer(it, x); got != want {
-				t.Fatalf("blocksDiffer = %v, JSON says %v\nitem  %s\nthing %s %s %s", got, want, enc(it), x.Lark, x.Doc, x.Moment)
+			if got, want := it.Differs(x), jsonDiffer(it, x); got != want {
+				t.Fatalf("Differs = %v, JSON says %v\nitem  %s\nthing %s %s %s", got, want, enc(it), x.Lark, x.Doc, x.Moment)
 			}
 		}
 		for _, base := range bases {
-			if got, want := blocksDiffer(base, extraOf(it)), jsonDiffer(base, extraOf(it)); got != want {
-				t.Fatalf("blocksDiffer = %v, JSON says %v\nitem  %s\nthing %s", got, want, enc(base), enc(it))
+			if got, want := base.Differs(extraOf(it)), jsonDiffer(base, extraOf(it)); got != want {
+				t.Fatalf("Differs = %v, JSON says %v\nitem  %s\nthing %s", got, want, enc(base), enc(it))
 			}
 		}
 	}
@@ -87,25 +85,26 @@ func TestBlocksDifferAsJSON(t *testing.T) {
 	}
 }
 
-// migratedThread and migratedKey are built without fmt; the threads are the ones the plugin keys its things by.
+// The migrated thread keys are the ones the connector names in the things it sends.
 func TestMigratedThreadKeys(t *testing.T) {
 	for _, c := range []struct {
-		it   InboxItem
-		want string
+		source string
+		blocks SourceBlocks
+		want   string
 	}{
-		{InboxItem{Source: "lark", Lark: &InboxLark{FeedID: "f"}}, "chat:f"},
-		{InboxItem{Source: "lark", Lark: &InboxLark{AccountID: 1, FeedID: "f"}}, "chat:f"},
-		{InboxItem{Source: "lark", Lark: &InboxLark{AccountID: 12, FeedID: "f"}}, "chat:12:f"},
-		{InboxItem{Source: "lark", Lark: &InboxLark{AccountID: 2}, Doc: &InboxDoc{NoticeID: "n"}}, "chat:2:"},
-		{InboxItem{Source: "feishu", Doc: &InboxDoc{NoticeID: "n"}}, "doc:n"},
-		{InboxItem{Source: "lark", Moment: &InboxMoment{PostID: "p"}}, "moment:p"},
-		{InboxItem{Source: "mail"}, ""},
+		{"lark", SourceBlocks{Lark: &assistantwire.InboxLark{FeedID: "f"}}, "chat:f"},
+		{"lark", SourceBlocks{Lark: &assistantwire.InboxLark{AccountID: 1, FeedID: "f"}}, "chat:f"},
+		{"lark", SourceBlocks{Lark: &assistantwire.InboxLark{AccountID: 12, FeedID: "f"}}, "chat:12:f"},
+		{"lark", SourceBlocks{Lark: &assistantwire.InboxLark{AccountID: 2}, Doc: &assistantwire.InboxDoc{NoticeID: "n"}}, "chat:2:"},
+		{"feishu", SourceBlocks{Doc: &assistantwire.InboxDoc{NoticeID: "n"}}, "doc:n"},
+		{"lark", SourceBlocks{Moment: &assistantwire.InboxMoment{PostID: "p"}}, "moment:p"},
+		{"mail", SourceBlocks{}, ""},
 	} {
-		if got := migratedThread(&c.it); got != c.want {
-			t.Errorf("migratedThread = %q, want %q", got, c.want)
+		if got := string(c.blocks.AppendThread(nil, "")); got != c.want {
+			t.Errorf("AppendThread = %q, want %q", got, c.want)
 		}
-		if got, want := migratedKey(&c.it), c.it.Source+"\x00"+c.want; got != want {
-			t.Errorf("migratedKey = %q, want %q", got, want)
+		if got, want := string(c.blocks.AppendKey(nil, c.source, "")), c.source+"\x00"+c.want; got != want {
+			t.Errorf("AppendKey = %q, want %q", got, want)
 		}
 	}
 }
