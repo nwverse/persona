@@ -452,10 +452,6 @@ func findingHandoffBound(parent, target Todo, next string) bool {
 	return followUpFact(parent, target).HandoffBound(next)
 }
 
-func (s *Service) findingFollowUpCovered(parent Todo, target Todo, next string) bool {
-	return followUpFact(parent, target).OpenCovered(parent.DoneAt != nil, next)
-}
-
 func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding) bool {
 	ids := f.Disposition.followUpIDs()
 	if len(ids) == 0 {
@@ -463,7 +459,8 @@ func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f
 	}
 	for _, id := range ids {
 		target, ok := s.todoNow(id)
-		if !ok || (!s.findingFollowUpCovered(parent, target, f.Next) && !s.ownerAbandonedFollowUp(ctx, target, f)) {
+		if !ok || (!followUpFact(parent, target).OpenCovered(parent.DoneAt != nil, f.Next) &&
+			!s.ownerAbandonedFollowUp(ctx, target, f)) {
 			return false
 		}
 	}
@@ -477,7 +474,7 @@ func (s *Service) investigationFollowUpDone(parent Todo, f recordedFinding) bool
 	}
 	for _, id := range ids {
 		target, ok := s.todoNow(id)
-		if !ok || !completedFollowUpActionMet(parent, target, f.Next) {
+		if !ok || !followUpFact(parent, target).CompletedMet(f.Next) {
 			return false
 		}
 	}
@@ -494,8 +491,8 @@ func (s *Service) investigationFollowUpResolved(ctx context.Context, parent Todo
 		if !ok || target.DoneAt == nil {
 			return false
 		}
-		if !completedFollowUpActionMet(parent, target, f.Next) &&
-			!(target.Cancelled() && s.ownerAbandonedFollowUp(ctx, target, f)) {
+		fu := followUpFact(parent, target)
+		if !fu.CompletedMet(f.Next) && !(target.Cancelled() && s.ownerAbandonedFollowUp(ctx, target, f)) {
 			return false
 		}
 	}
