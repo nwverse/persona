@@ -416,9 +416,7 @@ enum LinkText {
     var liveStatus: LinkStatus? { running ? status : nil }
 
     /// The hub address to open in the browser, or nil when no safe URL is known.
-    var browserURL: URL? {
-        Self.browserURL(status: liveStatus, paired: paired, endpoints: endpoints, passive: passive)
-    }
+    private(set) var browserURL: URL?
 
     /// Default SSH tunnel target (`127.0.0.1:<TLS port>`) from saved endpoints, or the hub's usual TLS port.
     var defaultSSHTarget: String {
@@ -549,6 +547,7 @@ enum LinkText {
         self.configMode = mode ?? status?.mode
         self.passivePairing = passive
         self.nodeService = node
+        updateBrowserURL()
     }
 
     /// What the files say now: read off the main thread (docs/apple/performance.md P1).
@@ -604,6 +603,12 @@ enum LinkText {
         if pairedMachine != machine { pairedMachine = machine }
         if configMode != c?.mode { configMode = c?.mode }
         if passivePairing != c?.passive { passivePairing = c?.passive }
+        updateBrowserURL()
+    }
+
+    private func updateBrowserURL() {
+        let next = Self.browserURL(status: liveStatus, paired: paired, endpoints: endpoints, passive: passive)
+        if browserURL != next { browserURL = next }
     }
 
     private func signal(_ sig: Int32) {
