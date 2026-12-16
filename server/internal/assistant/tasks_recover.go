@@ -48,24 +48,12 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 		plans[t.PlanID] = p
 	}
 	for conversation := range conversations {
-		if st := s.store(); st != nil {
-			rows, err := st.TaskPlans(ctx, conversation)
-			if err != nil {
-				return err
-			}
-			for _, row := range rows {
-				plans[row.ID] = planFromRow(row)
-			}
-		} else {
-			s.tasks.mu.Lock()
-			for id, p := range s.tasks.plans {
-				if p.Conversation == conversation {
-					cp := *p
-					cp.Tasks = append([]PlanTask(nil), p.Tasks...)
-					plans[id] = &cp
-				}
-			}
-			s.tasks.mu.Unlock()
+		group, err := s.conversationPlans(ctx, conversation)
+		if err != nil {
+			return err
+		}
+		for _, p := range group {
+			plans[p.ID] = p
 		}
 	}
 	queuePlans, queueErr := s.readQueueCandidatePlans(ctx)
@@ -88,32 +76,21 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartOnWay(pt.TodoID) {
 				continue
 			}
-			// A personal stage deliberately has no terminal link. Once a terminal is
-			// requested, keep the normal interrupted-start checks below.
-			if pt.startAttempt == nil && startsWithPersonalAgent(pt) {
-				if !s.rolePipelineOn(ctx) {
-					continue
-				}
-				pipeline, err := s.loadRolePipeline(ctx, pt.TodoID)
-				if err != nil {
-					failures = append(failures, err)
-					continue
-				}
-				if pipeline != nil && pipeline.Current >= 0 && pipeline.Current < len(pipeline.Stages) &&
-					pipeline.Stages[pipeline.Current].PersonalAgent != nil {
-					// Even an empty turn is durable: it waits for the owner. An active stage
-					// with no turn stopped before ClaimTurn and has nothing to poll.
-					if pipeline.PersonalTurn != nil || !rolepipeline.PersonalStage(pipeline) {
-						continue
-					}
-				}
-			}
 			if pt.startAttempt != nil {
 				if todo, ok := s.todoNow(pt.TodoID); !ok || !todoWaitsForStart(todo, pt.startAttempt.Since) {
 					continue
 				}
 				pt.planID, pt.planIndex = p.ID, i
 				if pt.canWaitForReconnect() && s.parkReconnectStart(ctx, pt, false) {
+					continue
+				}
+			} else if startsWithPersonalAgent(pt) {
+				keep, err := rolepipeline.PreservePersonalStart(ctx, personalHost{s, Todo{ID: pt.TodoID}})
+				if err != nil {
+					failures = append(failures, err)
+					continue
+				}
+				if keep {
 					continue
 				}
 			}
