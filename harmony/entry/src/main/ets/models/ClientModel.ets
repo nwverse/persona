@@ -162,6 +162,8 @@ import { OwnSendsBook, filterWithdrawnItems, restorableTextForOwnSend, withdrawn
 import type { WithdrawnPendingRef } from '../core/WithdrawnMessages';
 import { RosterMembershipRead } from './ConversationMembership';
 import { Wire, ResourceRow, ChatMessage, Decision, HubProfile, HeldAgentMessage, ImageLimits } from './Wire';
+import type { HeldBlockerMeta, UndeliveredBackgroundTask } from '../core/HeldMessagePresentation';
+export type { HeldBlockerMeta, UndeliveredBackgroundTask };
 import { tr, Strings } from '../design/Strings';
 import { withSourceContext, messageDisplay } from './Compatibility';
 import { MutationRecord, MutationStore } from './MutationStore';
@@ -289,17 +291,6 @@ import type { ConfidentialVaultStatus } from '../platform/ConfidentialVault';
 import type { LocalRagAnswer, LocalRagCitation, VisualSearchHit } from '../core/LocalRagEngine';
 import { nativePushKit } from '../platform/NativePushKit';
 import type { PushKitDiagnosticsSnapshot } from '../core/PushKitDiagnostics';
-
-export interface UndeliveredBackgroundTask {
-  readonly description: string;
-  readonly startedAtMs: number | null;
-}
-
-export interface HeldBlockerMeta {
-  readonly blocker: string;
-  readonly tasks: readonly UndeliveredBackgroundTask[];
-  readonly totalCount: number;
-}
 
 export interface ActiveBackgroundBlockedHeld {
   readonly message: ChatMessage;
@@ -5421,47 +5412,37 @@ export class ClientModel {
     const data = this.sessionRow(row).data();
     return ImageLimits.forAgent(this.publishedImageLimits, Wire.text(data, 'agent') || Wire.text(data, 'launcher'));
   }
+  private heldSourceRow(row: ResourceRow = this.selected): ResourceRow {
+    const session = this.sessionRow(row);
+    if (row.kind === 'conversation') {
+      const conv = this.revisionConversationRow(row) || row;
+      if (Wire.rows(conv.data(), 'undelivered').length > 0 || Wire.rows(session.data(), 'undelivered').length === 0) {
+        return conv;
+      }
+    }
+    return session;
+  }
   private heldMessages(row: ResourceRow = this.selected): HeldAgentMessage[] {
     if (row.kind !== 'session' && row.kind !== 'conversation') return [];
-    const data = this.sessionRow(row).data();
+    const data = this.heldSourceRow(row).data();
     const seen = new Set<string>(), held: HeldAgentMessage[] = [];
     for (const raw of Wire.rows(data, 'undelivered')) {
       const message = HeldAgentMessage.from(raw);
       if (message && !seen.has(message.id)) {
         seen.add(message.id);
         held.push(message);
-        const blocker = this.parseHeldBlockerMeta(raw);
-        if (blocker) this.heldBlockerCache.set(message.id, blocker);
-        else this.heldBlockerCache.delete(message.id);
+        if (message.blocker === 'background_tasks') {
+          this.heldBlockerCache.set(message.id, {
+            blocker: message.blocker,
+            tasks: message.backgroundTasks,
+            totalCount: message.backgroundTasksCount
+          });
+        } else {
+          this.heldBlockerCache.delete(message.id);
+        }
       }
     }
     return held;
-  }
-  private parseHeldBlockerMeta(raw: Record<string, Object>): HeldBlockerMeta | undefined {
-    const blocker = Wire.text(raw, 'blocker');
-    if (blocker !== 'background_tasks') return undefined;
-    const tasks: UndeliveredBackgroundTask[] = [];
-    const rawTasks = raw['background_tasks'];
-    if (Array.isArray(rawTasks)) {
-      for (const entry of rawTasks as Object[]) {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-        const rec = entry as Record<string, Object>;
-        const desc = Wire.text(rec, 'description') || Wire.text(rec, 'command') || Wire.text(rec, 'title');
-        if (!desc) continue;
-        const startedRaw = rec['started_at'];
-        let startedAtMs: number | null = null;
-        if (typeof startedRaw === 'number' && Number.isFinite(startedRaw) && startedRaw > 0) {
-          startedAtMs = startedRaw > 1e12 ? startedRaw : startedRaw * 1000;
-        } else if (typeof startedRaw === 'string' && startedRaw.trim()) {
-          const parsed = Date.parse(startedRaw.trim());
-          if (Number.isFinite(parsed) && parsed > 0) startedAtMs = parsed;
-        }
-        tasks.push({ description: desc, startedAtMs });
-      }
-    }
-    const rawCount = Wire.number(raw, 'background_tasks_count', 0);
-    const totalCount = Math.max(rawCount > 0 ? Math.floor(rawCount) : 0, tasks.length);
-    return { blocker, tasks, totalCount };
   }
   private applyOutboxUserTags(message: ChatMessage, rawText: string, localOps: boolean = false): void {
     const side = extractSideRequest(rawText || '');
@@ -6414,7 +6395,7 @@ export class ClientModel {
           if (!paired()) { this.activeMessages.delete(entry.id); return true; }
           this.heldOwner().heldChanged(scope);
           if (entry.state !== 'done' && this.owns(generation, scope) && this.repository === repo) {
-            const source = this.sessionRow(row), data = source.data(), list = Wire.rows(data, 'undelivered');
+            const source = this.heldSourceRow(row), data = source.data(), list = Wire.rows(data, 'undelivered');
             if (!list.some((item: Record<string, Object>) => Wire.text(item, 'id') === entry.id)) {
               data['undelivered'] = list.concat([raw]); source.raw = JSON.stringify(data);
             }
@@ -7350,12 +7331,12 @@ export class ClientModel {
     const expected = message.held;
     if (!expected || message.ownerTarget !== this.target() || !this.connected || this.demo || !this.profile.id ||
       this.echoedMessages.has(expected.id)) return false;
-    const row = this.sessionRow(), data = row.data(), capabilities = this.capabilities();
-    if (row.kind === 'conversation') {
-      if (!(row.session || row.id) || (row.group && row.group !== this.profile.id) ||
-        (row.manager && row.manager !== this.profile.manager)) return false;
+    const selected = this.selected, row = this.heldSourceRow(selected), data = row.data(), capabilities = this.capabilities();
+    if (selected.kind === 'conversation') {
+      if (!(selected.session || selected.id) || (selected.group && selected.group !== this.profile.id) ||
+        (selected.manager && selected.manager !== this.profile.manager)) return false;
       if (!this.canCompose() && Wire.bool(data, 'deleted')) return false;
-      const held = this.matchingHeldInstruction(expected, row);
+      const held = this.matchingHeldInstruction(expected, selected);
       return !!held && (!retry || (held.state === 'failed' && !held.deleteOnly));
     }
     if (!this.features.includes('agent_message_hold')) return false;
@@ -7373,7 +7354,7 @@ export class ClientModel {
   // An accepted Retry follows the manager's instruction even if the displayed message changes.
   private matchingHeldInstruction(expected: HeldAgentMessage, row: ResourceRow): HeldAgentMessage | undefined {
     return this.heldMessages(row).find((item: HeldAgentMessage) => item.id === expected.id && item.state === expected.state &&
-      item.line === expected.line && item.deleteOnly === expected.deleteOnly);
+      item.line === expected.line && item.deleteOnly === expected.deleteOnly && item.blocker === expected.blocker);
   }
   private removeHeldMessage(row: ResourceRow, id: string): boolean {
     const data = row.data(), previous = Wire.rows(data, 'undelivered');
@@ -7420,7 +7401,12 @@ export class ClientModel {
         const owner = this.heldOwner(); owner.heldChanged(scope);
         const receipt: HeldActionReceipt = { scope: scope, pairing: pairing, target: message.ownerTarget, expected: expected, deleted: !retry };
         owner.heldReceipts = owner.heldReceipts.filter((old: HeldActionReceipt) => old.target !== receipt.target || old.expected.id !== id).concat([receipt]);
-        if (inScope && !retry) { this.removeHeldMessage(this.sessionRow(row), id); this.publishMessages(); }
+        if (inScope && !retry) {
+          const primary = this.heldSourceRow(row), secondary = this.sessionRow(row);
+          this.removeHeldMessage(primary, id);
+          if (secondary !== primary) this.removeHeldMessage(secondary, id);
+          this.publishMessages();
+        }
         try { await new ChatDraftStore(this.local).cacheHeldMessage(scope, message.ownerTarget, row, id, undefined, paired, this.cachedHeldAction(receipt)); }
         catch (_) { if (this.owns(generation, scope)) this.error = 'cache_unavailable'; }
       }
@@ -8788,6 +8774,13 @@ export class ClientModel {
 
   heldBlockerFor(message: ChatMessage): HeldBlockerMeta | undefined {
     if (!message.held) return undefined;
+    if (message.held.blocker === 'background_tasks') {
+      return {
+        blocker: message.held.blocker,
+        tasks: message.held.backgroundTasks,
+        totalCount: message.held.backgroundTasksCount
+      };
+    }
     return this.heldBlockerCache.get(message.held.id);
   }
 
@@ -8840,8 +8833,9 @@ export class ClientModel {
     try {
       await repo.call(path, 'POST', {}, '', (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo);
       if (!this.owns(generation, scope) || this.target() !== target || this.repository !== repo) return false;
-      const source = this.sessionRow(row), data = source.data(), list = Wire.rows(data, 'undelivered');
-      if (list.length > 0) {
+      const clearSource = (source: ResourceRow): boolean => {
+        const data = source.data(), list = Wire.rows(data, 'undelivered');
+        if (list.length === 0) return false;
         const updated = list.map((entry: Record<string, Object>) => {
           const eid = Wire.text(entry, 'id');
           if (eid !== heldId && Wire.text(entry, 'blocker') !== 'background_tasks') return entry;
@@ -8857,6 +8851,12 @@ export class ClientModel {
         });
         data['undelivered'] = updated;
         source.raw = JSON.stringify(data);
+        return true;
+      };
+      const primary = this.heldSourceRow(row), secondary = this.sessionRow(row);
+      const changedPrimary = clearSource(primary);
+      const changedSecondary = secondary !== primary ? clearSource(secondary) : false;
+      if (changedPrimary || changedSecondary) {
         this.heldBlockerCache.delete(heldId);
         this.publishMessages();
       }
