@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
 import merge_verify as mv  # noqa: E402
 import go_failure_compare as gfc  # noqa: E402
+import check_fast_map  # noqa: E402
 sys.path.insert(0, str(ROOT / "scripts/test"))
 import fake_exe  # noqa: E402
 sys.path.insert(0, str(ROOT / "scripts/operations"))
@@ -339,7 +340,7 @@ class MergeVerifyRepoTests(unittest.TestCase):
         head_bad = self.commit("Break hub_test.go compilation")
         res_bad = self.run_verify(base, head_bad)
         self.assertEqual(res_bad.returncode, 1, res_bad.stdout + res_bad.stderr)
-        self.assertIn("go test (compile check) failed in server", res_bad.stderr)
+        self.assertIn("undefinedSymbol", res_bad.stderr)
         self.assertIn("full log:", res_bad.stderr)
         self.assert_cleaned_up()
 
@@ -403,7 +404,7 @@ class MergeVerifyRepoTests(unittest.TestCase):
         head = self.commit("Rename base.T.X to Y")
         res = self.run_verify(base, head)
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertIn("go test (compile check) failed in server", res.stderr)
+        self.assertIn("top_test.go", res.stderr)
         self.assert_cleaned_up()
 
     @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
@@ -436,7 +437,7 @@ class MergeVerifyRepoTests(unittest.TestCase):
         head = self.commit("Point app/go.mod to incompatible libv2")
         res = self.run_verify(base, head)
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertIn("go test (compile check) failed in app", res.stderr)
+        self.assertIn("app_test.go", res.stderr)
         self.assert_cleaned_up()
 
     @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
@@ -492,7 +493,7 @@ class MergeVerifyRepoTests(unittest.TestCase):
         head = self.commit("Delete helper package")
         result = self.run_verify(base, head)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("go list -test ./... failed in server", result.stderr)
+        self.assertIn("helper_use_test.go", result.stderr)
         self.assert_cleaned_up()
 
     @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
@@ -761,7 +762,7 @@ class MergeVerifyRepoTests(unittest.TestCase):
                 "if args[:1] == ['env']:\n"
                 "    print('{}')\n"
                 "    raise SystemExit(0)\n"
-                "if args[:1] == ['build']:\n"
+                "if args[:1] == ['build'] or args[:1] == ['vet']:\n"
                 "    raise SystemExit(0)\n"
                 "if args[:1] == ['list']:\n"
                 "    print('example.com/demo/server/pkg/api\\t' + str(pathlib.Path('pkg/api').resolve()) + '\\t\\t\\t')\n"
@@ -781,6 +782,363 @@ class MergeVerifyRepoTests(unittest.TestCase):
         self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
         self.assertIn("internal -timeout panic", res.stderr)
         self.assert_cleaned_up()
+
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_mf1_unattributed_failures_and_unconditional_skip_rerun_n1_n2_n2b(self):
+        """MF-1 (N1, N2, N2b): log.Fatal/os.Exit, goroutine panic, and TestMain non-zero are never swallowed
+        when another test/package is already red on base."""
+        self.git("checkout", "-q", "main")
+        self.write_files({
+            "server/pkg/redbase/red.go": "package redbase\n\nfunc V() int { return 1 }\n",
+            "server/pkg/redbase/a_red_test.go": (
+                "package redbase\n\nimport \"testing\"\n\n"
+                "func TestRed(t *testing.T) { t.Fatal(\"pre-existing base failure\") }\n"
+                "func TestGreen(t *testing.T) {}\n"
+            ),
+            "server/pkg/clean/clean.go": "package clean\n\nfunc W() int { return 1 }\n",
+            "server/pkg/clean/clean_test.go": "package clean\n\nimport \"testing\"\n\nfunc TestClean(t *testing.T) {}\n",
+        })
+        base = self.commit("Add redbase and clean packages on main")
+
+        # N1: PR adds TestZZFatal (alphabetically after a_red_test.go so TestRed emits --- FAIL before log.Fatal exits)
+        # -> must exit 1 via unconditional -skip rerun!
+        self.git("checkout", "-q", "-b", "pr-n1", base)
+        self.write_files({
+            "server/pkg/redbase/z_fatal_test.go": (
+                "package redbase\n\nimport (\n\t\"log\"\n\t\"testing\"\n)\n\n"
+                "func TestZZFatal(t *testing.T) { log.Fatal(\"PR fatal exit\") }\n"
+            ),
+        })
+        head_n1 = self.commit("N1: log.Fatal in base-red package")
+        res_n1 = self.run_verify(base, head_n1)
+        self.assertEqual(res_n1.returncode, 1, res_n1.stdout + res_n1.stderr)
+        self.assertIn("after skipping base-existing failures", res_n1.stderr)
+        self.assert_cleaned_up()
+
+        # N2: PR touches redbase (noop) AND adds a goroutine panic in pkg/clean -> must exit 1 (unattributed FAIL pkg).
+        self.git("checkout", "-q", "-b", "pr-n2", base)
+        self.write_files({
+            "server/pkg/redbase/red.go": "// noop\npackage redbase\n\nfunc V() int { return 1 }\n",
+            "server/pkg/clean/panic_test.go": (
+                "package clean\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\n"
+                "func TestGoroutinePanic(t *testing.T) {\n"
+                "\tgo func() { panic(\"PR goroutine crash\") }()\n"
+                "\ttime.Sleep(200 * time.Millisecond)\n"
+                "}\n"
+            ),
+        })
+        head_n2 = self.commit("N2: goroutine panic alongside base-red package")
+        res_n2 = self.run_verify(base, head_n2)
+        self.assertEqual(res_n2.returncode, 1, res_n2.stdout + res_n2.stderr)
+        self.assertIn("PR goroutine crash", res_n2.stderr)
+        self.assert_cleaned_up()
+
+        # N2b: PR touches redbase (noop) AND adds TestMain returning os.Exit(1) in pkg/clean -> must exit 1.
+        self.git("checkout", "-q", "-b", "pr-n2b", base)
+        self.write_files({
+            "server/pkg/redbase/red.go": "// noop2\npackage redbase\n\nfunc V() int { return 1 }\n",
+            "server/pkg/clean/main_test.go": (
+                "package clean\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n"
+                "func TestMain(m *testing.M) {\n\t_ = m.Run()\n\tos.Exit(1)\n}\n"
+            ),
+        })
+        head_n2b = self.commit("N2b: TestMain os.Exit(1) alongside base-red package")
+        res_n2b = self.run_verify(base, head_n2b)
+        self.assertEqual(res_n2b.returncode, 1, res_n2b.stdout + res_n2b.stderr)
+        self.assert_cleaned_up()
+
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_mf2_go_vet_refuses_heavy_printf_and_light_lostcancel_c6_c7(self):
+        """MF-2 (C6, C7): full-module `go vet ./...` refuses printf in heavy packages and lostcancel in light packages."""
+        self.git("checkout", "-q", "main")
+        self.write_files({
+            "scripts/test/go_partitions.py": 'PACKAGES = {"./internal/node": 2}\n',
+            "server/internal/node/node.go": "package node\n\nfunc N() int { return 1 }\n",
+            "server/internal/node/node_test.go": "package node\n\nimport \"testing\"\n\nfunc TestNode(t *testing.T) {}\n",
+        })
+        base = self.commit("Add heavy node package")
+
+        # C6: printf mismatch in heavy package ./internal/node (compile-only for tests, but vetted by go vet ./...).
+        self.git("checkout", "-q", "-b", "pr-c6", base)
+        self.write_files({
+            "server/internal/node/node.go": (
+                "package node\n\nimport \"fmt\"\n\n"
+                "func N() int { fmt.Printf(\"%d\", \"not-an-int\"); return 1 }\n"
+            ),
+        })
+        head_c6 = self.commit("C6: printf vet error in heavy package")
+        res_c6 = self.run_verify(base, head_c6)
+        self.assertEqual(res_c6.returncode, 1, res_c6.stdout + res_c6.stderr)
+        self.assertIn("go vet ./... failed in server", res_c6.stderr)
+        self.assert_cleaned_up()
+
+        # C7: lostcancel in light package (not in go test's default vet subset, caught by full go vet ./...).
+        self.git("checkout", "-q", "-b", "pr-c7", base)
+        self.write_files({
+            "server/pkg/api/cancel.go": (
+                "package api\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n"
+                "func LeakCancel() context.Context {\n"
+                "\tctx, _ := context.WithTimeout(context.Background(), time.Second)\n"
+                "\treturn ctx\n"
+                "}\n"
+            ),
+        })
+        head_c7 = self.commit("C7: lostcancel vet error in light package")
+        res_c7 = self.run_verify(base, head_c7)
+        self.assertEqual(res_c7.returncode, 1, res_c7.stdout + res_c7.stderr)
+        self.assertIn("go vet ./... failed in server", res_c7.stderr)
+        self.assertIn("cancel", res_c7.stderr)
+        self.assert_cleaned_up()
+
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_s1_flaky_merged_rerun_and_base_cache_2of2_and_nit2_split_n3_n4(self):
+        """S-1 (N3, N4) & nit 2: single-run merged flake passes on rerun; 1/2 base flake is never cached;
+        deterministic new failure alongside base-red failure prints separated sections."""
+        counter_n3 = self.root_tmp / "n3-counter.txt"
+        counter_n4 = self.root_tmp / "n4-counter.txt"
+        self.git("checkout", "-q", "main")
+        self.write_files({
+            "server/pkg/flaky/flaky.go": "package flaky\n\nfunc F() int { return 1 }\n",
+            "server/pkg/flaky/flaky_test.go": (
+                "package flaky\n\nimport (\n\t\"os\"\n\t\"strconv\"\n\t\"strings\"\n\t\"testing\"\n)\n\n"
+                "func bump(path string) int {\n"
+                "\tb, _ := os.ReadFile(path)\n"
+                "\tn, _ := strconv.Atoi(strings.TrimSpace(string(b)))\n"
+                "\tn++\n"
+                "\t_ = os.WriteFile(path, []byte(strconv.Itoa(n)), 0o600)\n"
+                "\treturn n\n"
+                "}\n\n"
+                "func TestN3Flaky(t *testing.T) {\n"
+                f"\tif bump({json.dumps(str(counter_n3))}) == 1 {{\n"
+                "\t\tt.Fatal(\"transient merged flake\")\n"
+                "\t}\n"
+                "}\n\n"
+                "func TestN4Flaky(t *testing.T) {\n"
+                "\tif F() != 1 {\n"
+                "\t\tt.Fatal(\"F() broken\")\n"
+                "\t}\n"
+                f"\tif bump({json.dumps(str(counter_n4))}) <= 2 {{\n"
+                "\t\tt.Fatal(\"transient base+merged flake\")\n"
+                "\t}\n"
+                "}\n"
+            ),
+            "server/pkg/redsplit/rs.go": "package redsplit\n\nfunc R() int { return 1 }\n",
+            "server/pkg/redsplit/rs_test.go": (
+                "package redsplit\n\nimport \"testing\"\n\n"
+                "func TestBaseRed(t *testing.T) { t.Fatal(\"pre-existing\") }\n"
+                "func TestPRCheck(t *testing.T) { if R() != 1 { t.Fatal(\"PR broke R\") } }\n"
+            ),
+        })
+        base = self.commit("Add flaky and redsplit packages")
+
+        # N3: counter_n3 fails on call 1 (merged), passes on call 2 (base), passes on call 3 (merged rerun) -> exit 0.
+        counter_n3.write_text("0", encoding="utf-8")
+        counter_n4.write_text("99", encoding="utf-8")
+        self.git("checkout", "-q", "-b", "pr-n3", base)
+        self.write_files({"server/pkg/flaky/flaky.go": "// n3\npackage flaky\n\nfunc F() int { return 1 }\n"})
+        head_n3 = self.commit("N3 noop")
+        res_n3 = self.run_verify(base, head_n3)
+        self.assertEqual(res_n3.returncode, 0, res_n3.stdout + res_n3.stderr)
+        self.assertIn("FLAKY TEST(S) PASSED ON RERUN", res_n3.stdout)
+        self.assert_cleaned_up()
+
+        # N4: PR1 fails once on merged (call 1) and once on base (call 2), then passes base 2/2 (call 3) and merged rerun (call 4).
+        # Must NOT be cached, so PR2 breaking F() is refused!
+        counter_n3.write_text("99", encoding="utf-8")
+        counter_n4.write_text("0", encoding="utf-8")
+        self.git("checkout", "-q", "-b", "pr-n4-1", base)
+        self.write_files({"server/pkg/flaky/flaky.go": "// n4-1\npackage flaky\n\nfunc F() int { return 1 }\n"})
+        head_n4_1 = self.commit("N4 PR1 noop")
+        res_n4_1 = self.run_verify(base, head_n4_1)
+        self.assertEqual(res_n4_1.returncode, 0, res_n4_1.stdout + res_n4_1.stderr)
+        cache_path = self.repo / ".git/persona-merge-verify/base-failures" / f"{base}.json"
+        if cache_path.is_file():
+            self.assertNotIn("TestN4Flaky", cache_path.read_text(encoding="utf-8"))
+
+        self.git("checkout", "-q", "-b", "pr-n4-2", base)
+        self.write_files({"server/pkg/flaky/flaky.go": "package flaky\n\nfunc F() int { return 2 }\n"})
+        head_n4_2 = self.commit("N4 PR2 really breaks F()")
+        res_n4_2 = self.run_verify(base, head_n4_2)
+        self.assertEqual(res_n4_2.returncode, 1, res_n4_2.stdout + res_n4_2.stderr)
+        self.assertIn("F() broken", res_n4_2.stderr)
+        self.assert_cleaned_up()
+
+        # nit 2: Refusal separates new failures (TestPRCheck) from base-existing failures (TestBaseRed).
+        self.git("checkout", "-q", "-b", "pr-nit2", base)
+        self.write_files({"server/pkg/redsplit/rs.go": "package redsplit\n\nfunc R() int { return 2 }\n"})
+        head_nit2 = self.commit("Break R in base-red package")
+        res_nit2 = self.run_verify(base, head_nit2)
+        self.assertEqual(res_nit2.returncode, 1, res_nit2.stdout + res_nit2.stderr)
+        self.assertIn("new failures (attributed to PR): ./pkg/redsplit: TestPRCheck", res_nit2.stderr)
+        self.assertIn("base-existing failures", res_nit2.stderr)
+        self.assertIn("TestBaseRed", res_nit2.stderr)
+        self.assert_cleaned_up()
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "requires POSIX non-root chmod 0500")
+    def test_s4_uncaught_exception_exits_2_x1(self):
+        """S-4 (X1): unexpected runtime/environment errors (e.g. PermissionError on mkdtemp) exit 2, never 1."""
+        ro_dir = self.root_tmp / "readonly-tmp"
+        ro_dir.mkdir()
+        os.chmod(ro_dir, 0o500)
+        self.addCleanup(lambda: os.chmod(ro_dir, 0o700))
+
+        self.git("checkout", "-q", "-b", "pr-x1", self.base)
+        self.write_files({"server/pkg/api/x1.go": "package api\n\nfunc X1() int { return 1 }\n"})
+        head = self.commit("X1 Go change")
+        res = self.run_verify(self.base, head, extra_env={"PERSONA_MERGE_VERIFY_TMPDIR": str(ro_dir)})
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("PermissionError", res.stderr)
+
+    def test_s5_web_cache_key_includes_package_json_deps_w3(self):
+        """S-5 (W3): adding a dependency to web/package.json without updating package-lock.json misses cache
+        and triggers npm ci refusal (exit 1)."""
+        self.git("checkout", "-q", "main")
+        self.write_files({
+            "web/package.json": json.dumps({
+                "name": "demo-web-w3",
+                "dependencies": {"leftpad": "1.0.0"},
+                "scripts": {"typecheck": "node -e ''", "build": "node -e ''"},
+            }) + "\n",
+            "web/package-lock.json": json.dumps({
+                "lockfileVersion": 3,
+                "packages": {"": {"dependencies": {"leftpad": "1.0.0"}}},
+            }) + "\n",
+            "web/src/app.ts": "export const w = 1;\n",
+        })
+        base = self.commit("Add web package for W3")
+
+        fake_npm = fake_exe.write(
+            self.bin_dir / "npm",
+            fake_exe.PYTHON + (
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:1] == ['ci']:\n"
+                "    pkg = json.loads(pathlib.Path('package.json').read_text(encoding='utf-8'))\n"
+                "    lock = json.loads(pathlib.Path('package-lock.json').read_text(encoding='utf-8'))\n"
+                "    if pkg.get('dependencies') != lock.get('packages', {}).get('', {}).get('dependencies'):\n"
+                "        print('npm error code EUSAGE\\nnpm error Missing: leftpad2@1.0.0 from lock file')\n"
+                "        raise SystemExit(1)\n"
+                "    nm = pathlib.Path('node_modules/leftpad')\n"
+                "    nm.mkdir(parents=True, exist_ok=True)\n"
+                "    (nm / 'index.js').write_text('module.exports = 1;\\n', encoding='utf-8')\n"
+                "    raise SystemExit(0)\n"
+            ),
+        )
+        fake_node = fake_exe.write(self.bin_dir / "node", fake_exe.PYTHON + "raise SystemExit(0)\n")
+        self.addCleanup(lambda: fake_npm.unlink(missing_ok=True))
+        self.addCleanup(lambda: fake_node.unlink(missing_ok=True))
+        extra_env = {"PATH": str(self.bin_dir) + os.pathsep + self.env["PATH"]}
+
+        # Warm the cache with synced package.json + package-lock.json.
+        self.git("checkout", "-q", "-b", "pr-w3-warm", base)
+        self.write_files({"web/src/app.ts": "export const w = 2;\n"})
+        head_warm = self.commit("Warm web cache")
+        res_warm = self.run_verify(base, head_warm, extra_env=extra_env)
+        self.assertEqual(res_warm.returncode, 0, res_warm.stdout + res_warm.stderr)
+
+        # W3: PR adds leftpad2 to package.json without updating package-lock.json -> MUST miss cache and exit 1!
+        self.git("checkout", "-q", "-b", "pr-w3-unsynced", base)
+        self.write_files({
+            "web/package.json": json.dumps({
+                "name": "demo-web-w3",
+                "dependencies": {"leftpad": "1.0.0", "leftpad2": "1.0.0"},
+                "scripts": {"typecheck": "node -e ''", "build": "node -e ''"},
+            }) + "\n",
+        })
+        head_w3 = self.commit("W3: add dep to package.json without updating lockfile")
+        res_w3 = self.run_verify(base, head_w3, extra_env=extra_env)
+        self.assertEqual(res_w3.returncode, 1, res_w3.stdout + res_w3.stderr)
+        self.assertIn("Missing: leftpad2@1.0.0 from lock file", res_w3.stderr)
+        self.assert_cleaned_up()
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_s7_s8_startup_sweep_respects_live_owner_and_kills_dead_owner_pgids_k3(self):
+        """S-7 (K3) & S-8: startup sweep keeps worktrees with a live owner PID, and kills recorded child_pgids
+        of a dead owner before removing its stale worktree."""
+        # 1. K3: Live owner process -> sweep must NOT delete its worktree.
+        live_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        live_parent = self.work_tmp / "merge-verify-livek3"
+        live_tree = live_parent / "tree"
+        self.addCleanup(lambda: (live_proc.kill(), live_proc.wait()))
+        try:
+            live_parent.mkdir(parents=True, exist_ok=True)
+            (live_parent / ".owner.json").write_text(
+                json.dumps({"root": str(self.repo.resolve()), "pid": live_proc.pid, "child_pgids": []}) + "\n",
+                encoding="utf-8",
+            )
+            self.git("worktree", "add", "-q", "--detach", str(live_tree), self.base)
+
+            # 2. S-8: Dead owner process with a live orphan child process group -> sweep MUST SIGKILL the group and delete worktree.
+            orphan = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                      start_new_session=True, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            dead_parent = self.work_tmp / "merge-verify-deads8"
+            dead_tree = dead_parent / "tree"
+            dead_parent.mkdir(parents=True, exist_ok=True)
+            # Use a guaranteed-dead PID by spawning and waiting for a short-lived Python process.
+            short_p = subprocess.Popen([sys.executable, "-c", "pass"])
+            short_p.wait()
+            dead_pid = short_p.pid
+            (dead_parent / ".owner.json").write_text(
+                json.dumps({"root": str(self.repo.resolve()), "pid": dead_pid, "child_pgids": [orphan.pid]}) + "\n",
+                encoding="utf-8",
+            )
+            self.git("worktree", "add", "-q", "--detach", str(dead_tree), self.base)
+
+            mv.sweep_stale_worktrees(self.repo, str(self.work_tmp))
+
+            # Live worktree MUST still exist; dead worktree and orphan process group MUST be gone.
+            self.assertTrue(live_tree.is_dir(), "K3: live owner worktree was wrongly deleted by sweep")
+            self.assertFalse(dead_parent.exists(), "S-8: dead owner temp dir was not swept")
+            orphan.wait(timeout=5)
+            self.assertIsNotNone(orphan.poll(), "S-8: orphan child_pgid survived dead-owner sweep")
+        finally:
+            self.git("worktree", "remove", "--force", str(live_tree))
+            mv.rmtree_force(live_parent)
+            if orphan.poll() is None:
+                orphan.kill()
+                orphan.wait()
+
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_nit1_cross_goos_negated_build_constraint_a3c(self):
+        """nit 1 (A3c): `//go:build !linux` file with compile error is caught via cross-GOOS go vet."""
+        host = mv._host_goos()
+        negated = f"!{host}"
+        self.git("checkout", "-q", "-b", "pr-a3c", self.base)
+        self.write_files({
+            "server/pkg/api/nonhost.go": (
+                f"//go:build {negated}\n\n"
+                "package api\n\n"
+                "func NonHostBroken() int { return undefinedNonHostSymbol }\n"
+            ),
+        })
+        head = self.commit("A3c: broken negated build constraint file")
+        res = self.run_verify(self.base, head)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("go vet failed", res.stderr)
+        self.assert_cleaned_up()
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink test")
+    def test_nit4_symlinked_tmpdir_override_is_resolved(self):
+        """nit 4: PERSONA_MERGE_VERIFY_TMPDIR symlinks are resolved so /proc path comparisons match TMPDIR."""
+        real_dir = self.root_tmp / "real-tmpdir"
+        real_dir.mkdir()
+        link_dir = self.root_tmp / "link-tmpdir"
+        link_dir.symlink_to(real_dir)
+        resolved = mv._temp_parent_dir({"PERSONA_MERGE_VERIFY_TMPDIR": str(link_dir)})
+        self.assertEqual(resolved, str(real_dir.resolve()))
+
+    def test_nit5_check_fast_map_triggers_merge_verify_and_pr_watch_suites(self):
+        """nit 5: check_fast_map maps merge_verify.py and go_failure_compare.py without being shadowed."""
+        mv_checks = check_fast_map.checks("scripts/ci/merge_verify.py")
+        self.assertIn("suite:scripts/ci/test_merge_verify.py", mv_checks)
+        self.assertIn("suite:scripts/test/test_merge_pr_sh.py", mv_checks)
+
+        gfc_checks = check_fast_map.checks("scripts/ci/go_failure_compare.py")
+        self.assertIn("suite:scripts/ci/test_merge_verify.py", gfc_checks)
+        self.assertIn("suite:scripts/test/test_merge_pr_sh.py", gfc_checks)
+        self.assertIn("suite:scripts/operations/test_pr_watch.py", gfc_checks)
 
 
 if __name__ == "__main__":

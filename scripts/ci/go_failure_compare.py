@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Shared Go test failure parsing and base-comparison helpers for pr_watch_repair and merge_verify."""
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -17,7 +18,11 @@ TOOLCHAIN_MISMATCH_RE = re.compile(
 FAIL_TEST_RE = re.compile(r"^\s*--- FAIL:\s+([A-Za-z0-9_./-]+)", re.M)
 PARTITIONED_FAIL_RE = re.compile(r"^--- FAIL:\s+([^\s]+)\s+\(([^,]+),")
 FAIL_PKG_RE = re.compile(r"^FAIL\t(\S+)")
-PANIC_LINE_RE = re.compile(r"^panic:\s+")
+PANIC_LINE_RE = re.compile(r"^panic:\s+", re.M)
+TEMP_WORKTREE_RE = re.compile(r"merge-verify-[A-Za-z0-9_-]+/(?:base-tree|tree|tmp|home)")
+TEST_DURATION_RE = re.compile(r"\s+\(\d+(?:\.\d+)?s\)\s*$")
+
+BASE_CACHE_VERSION = 2
 
 
 def failed_test_names(text):
@@ -108,8 +113,69 @@ def failed_go_tests(worktree, text, mod_dir="server", import_to_rel=None):
     return result
 
 
+def failed_go_packages(text, mod_dir="server", import_to_rel=None):
+    """Return sorted package keys for EVERY `FAIL\\t<pkg>` line in `go test` output.
+
+    Unmapped import paths are kept verbatim so unattributed package failures (e.g., goroutine panics,
+    TestMain os.Exit(1), or crashes with no `--- FAIL:` line) are never silently dropped.
+    """
+    marker = f"/{mod_dir}/" if mod_dir != "." else "/"
+    pkgs = set()
+    for line in (text or "").splitlines():
+        fm = FAIL_PKG_RE.match(line)
+        if not fm:
+            continue
+        imp = fm.group(1)
+        if import_to_rel is not None and imp in import_to_rel:
+            pkgs.add(import_to_rel[imp])
+        elif marker in ("/" + imp):
+            tail = ("/" + imp).split(marker, 1)[1]
+            pkgs.add(("./" + tail) if import_to_rel is not None else tail)
+        else:
+            pkgs.add(imp)
+    return sorted(pkgs)
+
+
+def _normalize_diagnostic_line(line):
+    text = TEMP_WORKTREE_RE.sub("<worktree>", line.strip())
+    text = TEST_DURATION_RE.sub("", text)
+    return text
+
+
+def extract_test_failure_signatures(text):
+    """Extract normalized per-top-level-test failure signatures from standard `go test` output.
+
+    Maps each failed top-level test name to a compact digest of its failure diagnostic lines so
+    base-failure cache hits verify the failure mode matches rather than trusting test name alone.
+    """
+    blocks = {}
+    current_test = None
+    for line in (text or "").splitlines():
+        tm = FAIL_TEST_RE.match(line)
+        if tm:
+            current_test = tm.group(1).split("/")[0]
+            blocks.setdefault(current_test, []).append(_normalize_diagnostic_line(line))
+            continue
+        if current_test is not None:
+            if line.startswith(("    ", "\t")):
+                norm = _normalize_diagnostic_line(line)
+                if norm:
+                    blocks[current_test].append(norm)
+                continue
+            current_test = None
+
+    signatures = {}
+    for test_name, lines in blocks.items():
+        # Drop the leading `--- FAIL: TestName` header if concrete diagnostic lines exist so
+        # two distinct assertion failures in the same test produce distinct signatures.
+        body = [ln for ln in lines if not ln.startswith("--- FAIL:")]
+        payload = "\n".join((body or lines)[:16])
+        signatures[test_name] = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    return signatures
+
+
 def load_base_failures_cache(cache_dir, base_sha):
-    """Load validated base-failure cache for base_sha stored outside any worktree."""
+    """Load validated v2 base-failure cache ({cache_key: {test: sig}}) stored outside any worktree."""
     path = Path(cache_dir) / f"{base_sha}.json"
     if not path.is_file():
         return {}
@@ -117,21 +183,27 @@ def load_base_failures_cache(cache_dir, base_sha):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    if not isinstance(data, dict) or data.get("base_sha") != base_sha:
+    if not isinstance(data, dict) or data.get("base_sha") != base_sha or data.get("version") != BASE_CACHE_VERSION:
         return {}
     entries = data.get("failures")
     if not isinstance(entries, dict):
         return {}
-    return entries
+    validated = {}
+    for key, val in entries.items():
+        if isinstance(key, str) and isinstance(val, dict):
+            cleaned = {k: v for k, v in val.items() if isinstance(k, str) and isinstance(v, str)}
+            if cleaned:
+                validated[key] = cleaned
+    return validated
 
 
 def save_base_failures_cache(cache_dir, base_sha, failures_map):
-    """Atomically save base-failure cache keyed by base_sha outside any worktree."""
+    """Atomically save v2 base-failure cache keyed by base_sha outside any worktree."""
     cache_path = Path(cache_dir)
     cache_path.mkdir(parents=True, exist_ok=True)
     target = cache_path / f"{base_sha}.json"
-    tmp = cache_path / f".{base_sha}.tmp"
-    payload = {"base_sha": base_sha, "failures": failures_map}
+    tmp = cache_path / f".{base_sha}.{hashlib.sha256(str(target).encode('utf-8')).hexdigest()[:8]}.tmp"
+    payload = {"base_sha": base_sha, "version": BASE_CACHE_VERSION, "failures": failures_map}
     try:
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.replace(target)

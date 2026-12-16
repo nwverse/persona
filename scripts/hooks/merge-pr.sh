@@ -214,6 +214,18 @@ else
     echo "merge-pr: #$pr not merged: pre-merge build/test verification could not complete (exit $verify_rc, above). Fix the environment/timeout or set PERSONA_MERGE_SKIP_VERIFY=1 for an emergency bypass." >&2
     exit "$verify_rc"
   fi
+  # Re-check the remote base tip after verification completes: if an out-of-lock merge moved the base branch while
+  # verification ran, exit 2 so callers retry against the new base rather than merging unverified.
+  live_base_line="$(git -C "$root" ls-remote origin "refs/heads/$base" 2>/dev/null || true)"
+  live_base_sha="${live_base_line%%[[:space:]]*}"
+  if [ -z "$live_base_sha" ]; then
+    echo "merge-pr: #$pr not merged: could not re-read origin/$base after pre-merge verification; retry." >&2
+    exit 2
+  fi
+  if [ "$live_base_sha" != "$base_sha" ]; then
+    echo "merge-pr: #$pr not merged: $base moved during pre-merge verification (${base_sha:0:10} -> ${live_base_sha:0:10}); retry against the new base." >&2
+    exit 2
+  fi
 fi
 # From outside the repository, by name: gh then only merges on GitHub. (--delete-branch inside a worktree also checks
 # out the base branch locally and fails when another worktree holds it; and it fails when GitHub already deleted the

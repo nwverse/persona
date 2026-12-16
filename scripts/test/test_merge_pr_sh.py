@@ -731,6 +731,55 @@ class MergePrTests(unittest.TestCase):
         worktrees = [ln for ln in self.git("worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]
         self.assertEqual(len(worktrees), 1, worktrees)
 
+    def test_merge_verify_base_move_during_verification_exits_2_without_merging(self):
+        """S-6 (X2): if origin/main advances while merge_verify.py runs, merge-pr.sh exits 2 and does not merge."""
+        self._init_go_module_on_main()
+        head = self.open_pr(files={
+            "server/pkg/api/extra.go": "package api\n\nfunc Extra() int { return 1 }\n",
+        })
+        mover = self.home / "mover"
+        self.git("clone", "-q", "-b", "main", str(self.origin), str(mover))
+        subprocess.run(["git", "-C", str(mover), "config", "commit.gpgSign", "false"], check=True, env=self.env)
+        (mover / "out_of_lock.txt").write_text("moved\n", encoding="utf-8", newline="\n")
+        subprocess.run(["git", "-C", str(mover), "add", "out_of_lock.txt"], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(mover), "commit", "-q", "-m", "Out-of-lock merge"], check=True, env=self.env)
+
+        work_tmp = self.home / "verify-basemove-tmp"
+        work_tmp.mkdir()
+        move_bin = self.home / "move-bin"
+        move_bin.mkdir()
+        moved_flag = self.home / "base-moved.flag"
+        fake_exe.write(
+            move_bin / "go",
+            fake_exe.PYTHON + (
+                "import pathlib, subprocess, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:1] == ['env']:\n"
+                "    print('{}')\n"
+                "    raise SystemExit(0)\n"
+                f"flag = pathlib.Path({str(moved_flag)!r})\n"
+                "if args[:1] == ['build'] and not flag.exists():\n"
+                "    flag.write_text('1', encoding='utf-8')\n"
+                f"    subprocess.run(['git', '-C', {str(mover)!r}, 'push', '-q', 'origin', 'main'], check=True)\n"
+                "    raise SystemExit(0)\n"
+                "if args[:1] == ['list']:\n"
+                "    print('example.com/mergepr/server/pkg/api\\t' + str(pathlib.Path('pkg/api').resolve()) + '\\t\\t\\t')\n"
+                "    raise SystemExit(0)\n"
+                "raise SystemExit(0)\n"
+            ),
+        )
+        res, calls = self._run_merge_with_env(
+            self.view(head),
+            {
+                "PATH": str(move_bin) + os.pathsep + self.env["PATH"],
+                "PERSONA_MERGE_VERIFY_TMPDIR": str(work_tmp),
+            },
+        )
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertEqual(self.merges(calls), [], "must not merge when base moved during verification")
+        self.assertIn("moved during pre-merge verification", res.stderr)
+        self.assertEqual(list(work_tmp.glob("merge-verify-*")), [])
+
 
 
 

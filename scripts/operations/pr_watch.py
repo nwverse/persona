@@ -43,11 +43,16 @@ INFRASTRUCTURE_ATTEMPT_LIMIT = 3
 # `gh pr list` returns the newest PRs first and pages through `--limit` itself,
 # so the bound must exceed the open PRs or the oldest are never polled (#14864).
 DISCOVERY_LIMIT = 2000
+MERGE_VERIFY_INFRA_EXIT = 2
 MERGE_VERIFY_REFUSAL_EXIT = 3
 
 
 class MergeVerifyRefusalError(WatchError):
     """Pre-merge build/test/typecheck verification refused the PR on this exact head+base."""
+
+
+class MergeVerifyInfraError(WatchError):
+    """Pre-merge verification or merge-pr.sh hit a timeout or infrastructure error (exit 2)."""
 
 
 def blocking_findings(findings):
@@ -594,13 +599,13 @@ class Watcher:
                           "updated_at": int(time.time())})
             atomic_json(self.state.path, self.state.data)
 
-    def record_merge_verify_publication(self, repo, number, head):
-        """Record once-per-head publication of a pre-merge verification refusal notice."""
+    def record_merge_verify_publication(self, repo, number, head, field="merge_verify_notice_posted"):
+        """Record once-per-head publication of a pre-merge verification refusal or infra-exhaustion notice."""
         key = repo + "#" + str(number)
         with self.state.lock:
             item = self.state.data.setdefault("finding_publications", {}).setdefault(key, {})
             entry = item.setdefault(head, {})
-            entry["merge_verify_notice_posted"] = True
+            entry[field] = True
             entry["updated_at"] = int(time.time())
             atomic_json(self.state.path, self.state.data)
 
@@ -734,6 +739,8 @@ class Watcher:
                          stop_grace=60, wait_for_group=True)
             if result.returncode == MERGE_VERIFY_REFUSAL_EXIT:
                 raise MergeVerifyRefusalError("pre-merge verification refused: " + bounded(result.stderr or result.stdout, 2000))
+            if result.returncode == MERGE_VERIFY_INFRA_EXIT:
+                raise MergeVerifyInfraError("pre-merge verification infrastructure/timeout error: " + bounded(result.stderr or result.stdout, 2000))
             if result.returncode:
                 raise WatchError("exact-head merge failed: " + bounded(result.stderr or result.stdout, 2000))
         else:
@@ -1873,19 +1880,38 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
             merged = self.merge(config, pr)
             outcome = "merged" if merged else "passed"
             self.state.put(repo, number, head, evidence_key=current.get("evidence_key"),
-                           outcome=outcome, merged=merged, failure=None)
+                           base=pr["baseRefOid"], outcome=outcome, merged=merged,
+                           blocking=False, merge_verify_blocked=False,
+                           merge_infra_attempts=0, failure=None)
             if not self.dry_run:
                 self.notify(config, number, head, outcome)
         except WatchError as error:
             is_verify_refusal = isinstance(error, MergeVerifyRefusalError)
-            blocking = (is_verify_refusal or "not mergeable" in str(error)
-                        or "conflict" in str(error) or "issue" in str(error))
-            retry = 0 if blocking else time.time() + min(900, 60 * (2 ** min(int(current.get("merge_attempts", 0)), 4)))
+            is_verify_infra = isinstance(error, MergeVerifyInfraError)
+            same_head_base = (
+                current.get("head") == head
+                and current.get("base") == pr["baseRefOid"]
+            )
+            prev_merge_attempts = int(current.get("merge_attempts", 0)) if same_head_base else 0
+            prev_infra_attempts = int(current.get("merge_infra_attempts", 0)) if same_head_base else 0
+            infra_attempts = (prev_infra_attempts + 1) if is_verify_infra else 0
+            infra_exhausted = is_verify_infra and infra_attempts >= INFRASTRUCTURE_ATTEMPT_LIMIT
+            if is_verify_refusal or infra_exhausted:
+                blocking = True
+            elif is_verify_infra:
+                # Exit 2 never goes through substring keyword matching (e.g. a package path containing "conflict").
+                blocking = False
+            else:
+                blocking = ("not mergeable" in str(error)
+                            or "conflict" in str(error) or "issue" in str(error))
+            merge_verify_blocked = is_verify_refusal or infra_exhausted
+            retry = 0 if blocking else time.time() + min(900, 60 * (2 ** min(prev_merge_attempts, 4)))
             self.state.put(repo, number, head, evidence_key=current.get("evidence_key"),
                            base=pr["baseRefOid"],
                            outcome="merge_failed", blocking=blocking,
-                           merge_verify_blocked=is_verify_refusal,
-                           merge_attempts=int(current.get("merge_attempts", 0)) + 1,
+                           merge_verify_blocked=merge_verify_blocked,
+                           merge_attempts=prev_merge_attempts + 1,
+                           merge_infra_attempts=infra_attempts,
                            retry_after=retry, failure=str(error))
             self.log("%s#%s merge blocked: %s" % (repo, number, bounded(error, 700)))
             if is_verify_refusal and not self.dry_run:
@@ -1897,6 +1923,16 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
                         ),
                     )
                     self.record_merge_verify_publication(repo, number, head)
+            elif infra_exhausted and not self.dry_run:
+                if not self.head_publication(repo, number, head).get("merge_verify_infra_notice_posted"):
+                    self.comment(
+                        repo, number,
+                        "Pre-merge verification at `%s` failed to complete after %d consecutive infrastructure/timeout "
+                        "attempts and is paused until the head or base changes. Last error:\n\n```text\n%s\n```" % (
+                            head[:9], infra_attempts, bounded(error, 6000),
+                        ),
+                    )
+                    self.record_merge_verify_publication(repo, number, head, field="merge_verify_infra_notice_posted")
             if isinstance(error, LocalGateError) and current.get("local_gate_notice") != str(error) and not self.dry_run:
                 self.comment(repo, number, str(error))
                 self.state.put(repo, number, head, local_gate_notice=str(error))
