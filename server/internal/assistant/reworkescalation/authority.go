@@ -98,44 +98,41 @@ func DeriveFailureID(parts ...string) string {
 // StallEvidence is the hub's trusted confirmation input for one stall stretch. It
 // maps the existing detectors and supervision windows to the contract's
 // stall_confirmed bit. The hub owns reading the durable handled-stretch map and the
-// schedule streak; this type only applies the rule.
+// schedule streak; this type only applies the rule. Fields stay unexported so the
+// library adds no exported-field record; use NewStallEvidence.
 type StallEvidence struct {
-	// Windows is the number of consecutive supervision windows that observed the
-	// same stretch with unchanged evidence. The original stall policy requires two
-	// rounds before escalation review.
-	Windows int
-	// ObservationHealthy is false when the observation source failed/unreadable; an
-	// observation fault is evidence-missing, never a confirmed stall.
-	ObservationHealthy bool
-	// ActiveWait is true when the task is genuinely waiting on an external/owner
-	// condition; waiting freezes stall accounting.
-	ActiveWait bool
-	// ProgressObserved is true when real progress (artifacts, findings, fixes) was
-	// seen in the stretch; progress clears the stall.
-	ProgressObserved bool
-	// SameStretch is false when the key changed (a new stretch), so the streak resets.
-	SameStretch bool
+	windows            int
+	observationHealthy bool
+	activeWait         bool
+	progressObserved   bool
+	sameStretch        bool
+}
+
+// NewStallEvidence builds the confirmation input.
+func NewStallEvidence(windows int, observationHealthy, activeWait, progressObserved, sameStretch bool) StallEvidence {
+	return StallEvidence{windows: windows, observationHealthy: observationHealthy,
+		activeWait: activeWait, progressObserved: progressObserved, sameStretch: sameStretch}
 }
 
 // Confirmed reports whether the stall may be marked confirmed. During the trial the
 // evaluation still only observes; this bit is what the hub sends as
 // stall_confirmed and what the sampling record carries.
 func (e StallEvidence) Confirmed() bool {
-	return e.SameStretch && e.ObservationHealthy && !e.ActiveWait && !e.ProgressObserved && e.Windows >= 2
+	return e.sameStretch && e.observationHealthy && !e.activeWait && !e.progressObserved && e.windows >= 2
 }
 
 // StallConfirmationReason explains a false confirmation for the sampling record.
 func (e StallEvidence) ConfirmationReason() string {
 	switch {
-	case !e.SameStretch:
+	case !e.sameStretch:
 		return "stretch_changed_reset"
-	case !e.ObservationHealthy:
+	case !e.observationHealthy:
 		return "observation_fault_unknown"
-	case e.ActiveWait:
+	case e.activeWait:
 		return "active_wait_frozen"
-	case e.ProgressObserved:
+	case e.progressObserved:
 		return "real_progress_cleared"
-	case e.Windows < 2:
+	case e.windows < 2:
 		return "single_window_unconfirmed"
 	default:
 		return "confirmed"
