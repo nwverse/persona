@@ -104,3 +104,26 @@ func TestPersonalAgentCannotJoinParallelVerification(t *testing.T) {
 		t.Fatalf("personal Agent joined a parallel group: %v", err)
 	}
 }
+
+func TestPersonalTurnGuardAndHotSwap(t *testing.T) {
+	p := testPipeline(t, 2)
+	p.Stages[2].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b"}
+	p.Current = 2
+	p.PersonalTurn = &assistantwire.RolePersonalTurn{ID: "turn", SessionKey: "chat"}
+	if CheckTurn(p, "") == nil || CheckTurn(p, "other") == nil || CheckTurn(p, "turn") != nil {
+		t.Fatal("a receipt outside the live turn was admitted")
+	}
+	if !errors.Is(HotSwapPersonal(p, 2, "@review", assistantwire.RolePipelineHotSwapRequest{Role: "@codeinsight", Model: "x"}, time.Now()), ErrInvalid) {
+		t.Fatal("a runtime override reached a personal stage")
+	}
+	if err := HotSwapPersonal(p, 2, "@review", assistantwire.RolePipelineHotSwapRequest{Role: "@codeinsight"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if p.PersonalTurn.ID != "" || p.Stages[2].PersonalAgent.SessionKey != "chat" || len(p.HotSwaps) != 1 {
+		t.Fatalf("swap kept the old turn or lost the conversation: %+v", p)
+	}
+	p.Current = 0
+	if CheckTurn(p, "") != nil || CheckTurn(p, "turn") == nil {
+		t.Fatal("terminal stage guard")
+	}
+}
