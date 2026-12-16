@@ -385,14 +385,20 @@ func TestWritesNativeTurnEndAndNativeTurnEndClosed(t *testing.T) {
 	if !WritesNativeTurnEnd(proto.Session{Agent: "agy"}) {
 		t.Fatal("expected agy agent to write native turn end")
 	}
-	if !WritesNativeTurnEnd(proto.Session{Launcher: "agy"}) {
-		t.Fatal("expected agy launcher to write native turn end")
+	if !WritesNativeTurnEnd(proto.Session{Agent: "antigravity"}) {
+		t.Fatal("expected antigravity agent to write native turn end")
+	}
+	if !WritesNativeTurnEnd(proto.Session{Launcher: "agy"}) || !WritesNativeTurnEnd(proto.Session{Launcher: "agy-remote-cli"}) {
+		t.Fatal("expected agy and agy-remote-cli launchers to write native turn end")
 	}
 	if !WritesNativeTurnEnd(proto.Session{Agent: "claude"}) || !WritesNativeTurnEnd(proto.Session{Agent: "codex"}) {
 		t.Fatal("expected claude and codex to write native turn end")
 	}
-	if WritesNativeTurnEnd(proto.Session{Agent: "pi"}) {
-		t.Fatal("pi should not be in WritesNativeTurnEnd")
+	if WritesNativeTurnEnd(proto.Session{Agent: "pi"}) || !KnownNoNativeTurnEnd(proto.Session{Agent: "pi"}) {
+		t.Fatal("pi should be classified as KnownNoNativeTurnEnd, not WritesNativeTurnEnd")
+	}
+	if KnownNoNativeTurnEnd(proto.Session{Agent: "custom_unknown"}) {
+		t.Fatal("unknown runtime must not be classified as KnownNoNativeTurnEnd")
 	}
 	if RequiresNativeTurnEnd(proto.Session{Agent: "agy"}) {
 		t.Fatal("RequiresNativeTurnEnd must keep existing claude/codex scope")
@@ -406,6 +412,32 @@ func TestWritesNativeTurnEndAndNativeTurnEndClosed(t *testing.T) {
 	}
 	if NativeTurnEndClosed(agyRow, openWithReply) {
 		t.Fatal("agy open turn with assistant text but no agy_turn_end must not be treated as closed")
+	}
+	if AgyErrorTurnClosed(agyRow, openWithReply, "", now) {
+		t.Fatal("agy open turn without TurnError must not pass AgyErrorTurnClosed")
+	}
+	apiErr := `API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}`
+	errItems := []proto.Item{
+		{ID: "s0#0", Role: "user", Kind: proto.KindText, Text: "Run suite", TS: now.Add(-5 * time.Second)},
+		{ID: "s1#0", Role: "assistant", Kind: proto.KindText, Text: "Working", TS: now.Add(-4 * time.Second)},
+		{ID: "s1#1", Role: "assistant", Kind: proto.KindToolUse, Text: "run_command", TS: now.Add(-4 * time.Second)},
+		{ID: "s2#0", Role: "assistant", Kind: proto.KindText, Text: apiErr, TS: now.Add(-3 * time.Second)},
+	}
+	errRow := proto.Session{Agent: "agy", Status: proto.StatusDone, State: proto.StateIdle, TurnError: apiErr}
+	if !AgyErrorTurnClosed(errRow, errItems, apiErr, now) {
+		t.Fatal("agy turn ending in matching model error text must pass AgyErrorTurnClosed")
+	}
+	errRowWorking := errRow
+	errRowWorking.Status = proto.StatusWorking
+	if AgyErrorTurnClosed(errRowWorking, errItems, apiErr, now) {
+		t.Fatal("working agy row must fail AgyErrorTurnClosed")
+	}
+	if AgyErrorTurnClosed(proto.Session{Agent: "claude", Status: proto.StatusDone, TurnError: apiErr}, errItems, apiErr, now) {
+		t.Fatal("claude row must not use AgyErrorTurnClosed fallback")
+	}
+	errThenTool := append(append([]proto.Item(nil), errItems...), proto.Item{ID: "s3#0", Role: "assistant", Kind: proto.KindToolUse, Text: "run_command", TS: now})
+	if AgyErrorTurnClosed(errRow, errThenTool, apiErr, now) {
+		t.Fatal("agy row with tool call after error must fail AgyErrorTurnClosed")
 	}
 	if HasTurnDurationItem(openWithReply) {
 		t.Fatal("openWithReply should not report HasTurnDurationItem")

@@ -1362,20 +1362,20 @@ func (s *Service) unheardPeersSettled(ctx context.Context, t Todo, agents []prot
 		if !s.machineFresh(c.MachineID) {
 			return settleLater
 		}
-		native := taskapp.WritesNativeTurnEnd(c)
 		earlier, peerItems, peerRead := s.lastTwoTurns(ctx, c.MachineID, c.SessionID)
-		if !peerRead {
-			if native {
-				return settleLater
+		errText := strings.TrimSpace(c.TurnError)
+		if errText == "" {
+			errText, _ = turnError(c)
+		}
+		skipRow, closed := taskapp.UnheardPeerSettled(c, earlier, peerItems, peerRead, errText, time.Now())
+		if !closed {
+			if peerRead {
+				s.noteOpenRowAt(c)
 			}
-			continue
-		}
-		if len(peerItems) == 0 || !native && !taskapp.HasTurnDurationItem(earlier) && !taskapp.HasTurnDurationItem(peerItems) {
-			continue
-		}
-		if !taskapp.NativeTurnEndClosed(c, peerItems) {
-			s.noteOpenRowAt(c)
 			return settleLater
+		}
+		if skipRow {
+			continue
 		}
 		_, peerStopped := s.stopFor(c.MachineID, c.SessionID, s.taskStretch(t))
 		if !hasCut && taskTurnAwaitingAnswer(peerItems) && quietTurnKind(peerItems, peerStopped) == "" {

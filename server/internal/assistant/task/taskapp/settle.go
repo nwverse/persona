@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -74,7 +75,24 @@ func RequiresNativeTurnEnd(c proto.Session) bool {
 // WritesNativeTurnEnd reports whether c's runtime emits native turn_duration turn-end records
 // (Claude Code, Codex, and Antigravity / agy).
 func WritesNativeTurnEnd(c proto.Session) bool {
-	return RequiresNativeTurnEnd(c) || c.Agent == "agy" || c.Launcher == "agy"
+	return RequiresNativeTurnEnd(c) ||
+		assistantwire.EngineForCLIName(c.Agent) == assistantwire.CLIAgy ||
+		assistantwire.EngineForCLIName(c.Launcher) == assistantwire.CLIAgy
+}
+
+// KnownNoNativeTurnEnd reports whether c belongs to a known runtime that never emits native
+// turn_duration markers and therefore settles by row status during sweep recovery.
+func KnownNoNativeTurnEnd(c proto.Session) bool {
+	if WritesNativeTurnEnd(c) {
+		return false
+	}
+	for _, name := range []string{c.Agent, c.Launcher} {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "pi", "omp", "opencode", "cursor", "cursor-cli", "kiro", "grok", "hermes", "traex", "paseo", "gemini", "aider":
+			return true
+		}
+	}
+	return false
 }
 
 // HasTurnDurationItem reports whether items contains at least one native turn_duration record,
@@ -103,6 +121,55 @@ func NativeTurnEndClosed(row proto.Session, items []proto.Item) bool {
 		return false
 	}
 	return true
+}
+
+// UnheardPeerSettled evaluates a reachable non-proven-stopped peer on the unheard settle path.
+// Returns (skipRow=true, closed=true) when row status alone suffices (known non-native runtime without
+// turn_duration or empty transcript), (false, true) when transcript proves the turn closed (native end or
+// agy error end), and (false, false) when the peer is still open or unreadable.
+func UnheardPeerSettled(c proto.Session, earlier, peerItems []proto.Item, peerRead bool, rowTurnError string, now time.Time) (skipRow, closed bool) {
+	rowFallback := KnownNoNativeTurnEnd(c) || c.Agent == "" && c.Launcher == ""
+	if !peerRead {
+		return rowFallback, rowFallback
+	}
+	if len(peerItems) == 0 || rowFallback && !HasTurnDurationItem(earlier) && !HasTurnDurationItem(peerItems) {
+		return true, true
+	}
+	return false, NativeTurnEndClosed(c, peerItems) || AgyErrorTurnClosed(c, peerItems, rowTurnError, now)
+}
+
+// AgyErrorTurnClosed reports whether an Antigravity (agy) peer row whose transcript omitted agy_turn_end
+// on an error ending has cleanly terminated on rowTurnError: WritesNativeTurnEnd && !RequiresNativeTurnEnd,
+// row not working, not compacting, no settle/pending-work veto, non-empty rowTurnError, and the trailing
+// non-notice transcript item is an assistant text item matching rowTurnError outside compaction.
+func AgyErrorTurnClosed(row proto.Session, items []proto.Item, rowTurnError string, now time.Time) bool {
+	if !WritesNativeTurnEnd(row) || RequiresNativeTurnEnd(row) {
+		return false
+	}
+	errText := strings.TrimSpace(rowTurnError)
+	if errText == "" || row.Status == proto.StatusWorking || row.State == proto.StateWorking ||
+		row.Compaction.Running() || SessionSettleVeto(row, now) || SessionPendingWorkVeto(row) {
+		return false
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if it.Kind == proto.KindNotice && it.Text != transcript.InterruptedNotice && !it.Wake && it.Task == nil && it.Injected == nil {
+			continue
+		}
+		if it.Role != "assistant" || it.Kind != proto.KindText {
+			return false
+		}
+		got := strings.TrimSpace(it.Text)
+		if got == "" {
+			return false
+		}
+		if c := row.Compaction; c != nil && c.FinishedAt != nil && !c.StartedAt.IsZero() &&
+			!it.TS.Before(c.StartedAt) && !it.TS.After(*c.FinishedAt) {
+			return false
+		}
+		return got == errText || strings.Contains(got, errText) || strings.Contains(errText, got)
+	}
+	return false
 }
 
 // TurnEndInterrupted reports whether the latest turn boundary in items is a native interruption
