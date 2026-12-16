@@ -96,6 +96,35 @@ func waitForStart(t *testing.T, hub *guidedPgHub, want int) {
 	}
 }
 
+// waitForStartedAgentsLinked waits until every launched session recorded on hub has finished linking
+// to its to-do in PostgreSQL (and at least want agents are linked), replacing fixed post-start sleeps.
+func waitForStartedAgentsLinked(t *testing.T, database *db.DB, hub *guidedPgHub, want int) {
+	t.Helper()
+	waitForStart(t, hub, want)
+	if !pollGuidedUntil(5*time.Second, func() bool {
+		starts := hub.starts()
+		if len(starts) < want {
+			return false
+		}
+		agents, err := database.ListAllTodoAgents(t.Context())
+		if err != nil {
+			return false
+		}
+		linked := make(map[[2]string]bool, len(agents))
+		for _, a := range agents {
+			linked[[2]string{a.MachineID, a.SessionID}] = true
+		}
+		for _, st := range starts {
+			if !linked[[2]string{st.Machine, st.Session}] {
+				return false
+			}
+		}
+		return true
+	}) {
+		t.Fatalf("timed out waiting for %d started agent(s) to link in Postgres (starts=%+v)", want, hub.starts())
+	}
+}
+
 // Item A: An inline retry after a definite refusal (e.g. CodeStartGoalUnsupported) is a new launch
 // attempt: it must recheck standing revocations, rebuild the prompt from the checked snapshot, and
 // hold with a durable owner Start card rather than starting on a just-revoked target with stale grant text.
@@ -2437,8 +2466,7 @@ func TestGuidedLateAdmissionRevocationPersistsConfirmedKeysPostgres(t *testing.T
 					go func() { defer wg.Done(); _ = startPlanHTTP(t, svc, lateCard.ID) }()
 				}
 				wg.Wait()
-				waitForStart(t, hub, 1)
-				time.Sleep(250 * time.Millisecond)
+				waitForStartedAgentsLinked(t, database, hub, 1)
 				if len(hub.starts()) != 1 {
 					t.Fatalf("concurrent Starts launched %d times, want 1", len(hub.starts()))
 				}
@@ -2453,8 +2481,7 @@ func TestGuidedLateAdmissionRevocationPersistsConfirmedKeysPostgres(t *testing.T
 			if rec := startPlanHTTP(t, svc, lateCard.ID); rec.Code != http.StatusOK {
 				t.Fatalf("%s: owner Start = %d %s", mode, rec.Code, rec.Body)
 			}
-			waitForStart(t, hub, len(tasks))
-			time.Sleep(250 * time.Millisecond)
+			waitForStartedAgentsLinked(t, database, hub, len(tasks))
 			if len(hub.starts()) != len(tasks) {
 				t.Fatalf("%s: expected %d start(s) on first owner Start, got %+v", mode, len(tasks), hub.starts())
 			}
@@ -2560,8 +2587,7 @@ func TestGuidedUnreadableWorktreeUniquePathStartsOncePostgres(t *testing.T) {
 				}
 				return
 			}
-			waitForStart(t, hub, 1)
-			time.Sleep(250 * time.Millisecond)
+			waitForStartedAgentsLinked(t, database, hub, 1)
 			if got := hub.starts(); len(got) != 1 || got[0].Cwd != "/worktrees/tools-2" {
 				t.Fatalf("%s: expected 1 start on /worktrees/tools-2 after single owner Start, got %+v", mode, got)
 			}
@@ -2684,8 +2710,7 @@ func TestGuidedReusedWaitingCardLateAdmissionPersistsConfirmedKeysPostgres(t *te
 	if rec := startPlanHTTP(t, svc, plans2[0].ID); rec.Code != http.StatusOK {
 		t.Fatalf("owner Start on reused card = %d %s", rec.Code, rec.Body)
 	}
-	waitForStart(t, hub, 1)
-	time.Sleep(250 * time.Millisecond)
+	waitForStartedAgentsLinked(t, database, hub, 1)
 	if len(hub.starts()) != 1 {
 		t.Fatalf("expected 1 start on first owner Start, got %+v", hub.starts())
 	}
