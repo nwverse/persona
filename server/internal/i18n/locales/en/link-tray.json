@@ -62,6 +62,7 @@
   "link_not_running_hint": "The background service restarts it within seconds. If this stays, click Restart background service.",
   "task_state": "Background service: {state}",
   "action_reconnect": "Reconnect now",
+  "action_browser": "Open Persona in Browser",
   "action_pair_paste": "Paste pairing link…",
   "action_pair_change": "Pair or change connection…",
   "action_restart": "Restart background service",

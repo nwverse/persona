@@ -1795,6 +1795,29 @@
         }
       }
     },
+    "Open Persona in Browser" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Persona in Browser"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ブラウザで Persona を開く"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在浏览器中打开 Persona"
+          }
+        }
+      }
+    },
     "Pair" : {
       "extractionState" : "manual",
       "localizations" : {

@@ -62,6 +62,7 @@
   "link_not_running_hint": "数秒以内にバックグラウンドサービスが再起動します。このままなら「バックグラウンドサービスを再起動」をクリックしてください",
   "task_state": "バックグラウンドサービス：{state}",
   "action_reconnect": "今すぐ再接続",
+  "action_browser": "ブラウザで Persona を開く",
   "action_pair_paste": "ペアリングリンクを貼り付け…",
   "action_pair_change": "ペアリング・接続の変更…",
   "action_restart": "バックグラウンドサービスを再起動",

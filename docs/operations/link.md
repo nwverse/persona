@@ -29,14 +29,14 @@ The connector always reads `PERSONA_HOME` in its service environment, otherwise 
 
 ### Tray and menu bar App
 
-The Mac menu bar App (`apple/PersonaLink/App`) and the Windows tray (`server/internal/linktray`, [windows.md](windows.md), "Tray") are the same thing on two systems, item for item. They only pair the computer and keep its connection:
+The Mac menu bar App (`apple/PersonaLink/App`) and the Windows tray (`server/internal/linktray`, [windows.md](windows.md), "Tray") are the same thing on two systems, item for item. They pair the computer, keep its connection and can open the Persona server in the browser:
 no notifications, no "Needs you" list, no presence, and nothing that opens or drives a session; those belong to the Persona apps and the web app.
 
 - **They read, never host**: the service runs the connector. The App and the tray read `link.json` and `link.status.json` (and whether the pid in it is a live persona-link), and every action runs the same CLI a person would (`persona-link reconnect`, `pair`, `mode`, `address`, `name`, `ssh`, `install`), so the result is the same either way.
 - **Icon**: the Persona helper, the same art as the app icon (`scripts/assets/make_icon.py link`): a template image in the Mac menu bar, in color in the Windows notification area. It is faded while the link is not up (connecting, offline, not paired),
   and a dot in its corner marks the states that need you (waiting for your OK on the phone, background service not running, offline).
 - **Status**: mode (active or passive), the address in use and for how long, or why it is down; the hub's name and linked group; whether this computer's node is online; the name the hub gives this computer.
-- **Actions**: **Reconnect now** (active mode), **Pair / Change connection…** (the pairing window, active and passive, with the SSH tunnel), **Rename this computer…** (connected and confirmed), installing or restarting the background service when it is missing or stopped,
+- **Actions**: **Reconnect now** (active mode), **Open Persona in Browser** when the Persona server's web address is known (the live hub URL, the connected address, or the highest-ranked saved active-mode endpoint), **Pair / Change connection…** (the pairing window, active and passive, with the SSH tunnel), **Rename this computer…** (connected and confirmed), installing or restarting the background service when it is missing or stopped,
   **Launch at login** for the App or tray itself (the service starts at login either way), opening the log folder, and **Quit**.
 - **Pairing links**: `persona://link?…` opens the pairing window with the link filled in; it never pairs on its own. Pairing runs only after **Pair**, once the window has shown which hub and which name.
 

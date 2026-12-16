@@ -124,6 +124,7 @@ func MenuLabels(l i18n.Lang) map[string]string {
 	return map[string]string{
 		ActPanel:     i18n.T(l, "link-tray.action_panel"),
 		ActReconnect: i18n.T(l, "link-tray.action_reconnect"),
+		ActBrowser:   i18n.T(l, "link-tray.action_browser"),
 		ActPair:      i18n.T(l, "link-tray.action_pair_change"),
 		ActRename:    i18n.T(l, "link-tray.action_rename"),
 		ActAutostart: i18n.T(l, "link-tray.action_autostart"),

@@ -31,6 +31,7 @@ import SwiftUI
             ("connected", status("connected") {
                 $0.address = endpoints[0].url; $0.kind = "lan"; $0.since = now.addingTimeInterval(-7_380); $0.node = "online"
                 $0.hubName = "Home"; $0.meshHubs = 3
+                $0.attention = LinkAttention(webURL: "https://hub.example.com/persona/")
             }, nil),
             ("connected-one-hub", status("connected") {
                 $0.address = endpoints[0].url; $0.kind = "lan"; $0.since = now.addingTimeInterval(-7_380); $0.node = "online"
@@ -59,6 +60,7 @@ import SwiftUI
             // Passive mode: the hub dials this Mac.
             ("passive-connected", passive("connected") {
                 $0.address = "192.0.2.10"; $0.since = now.addingTimeInterval(-7_380); $0.node = "online"
+                $0.attention = LinkAttention(webURL: "https://hub.example.com/persona/")
             }, nil),
             ("passive-listening", passive("listening") {
                 $0.lastSeen = now.addingTimeInterval(-180); $0.from = "192.0.2.10"; $0.node = "online"
@@ -76,7 +78,7 @@ import SwiftUI
             // Last, so the indexes above stay: a hub behind an HTTPS reverse proxy, checked with the system's CAs.
             ("connected-proxy", LinkStatus(state: "connected", machine: "macbook", address: proxied[0].url, kind: "name",
                                            since: now.addingTimeInterval(-600), node: "online", endpoints: proxied, hubName: "Home",
-                                           meshHubs: 1, trust: "system"), nil),
+                                           meshHubs: 1, trust: "system", attention: LinkAttention(webURL: "https://hub.example.com/prefix/")), nil),
             // Paired from a link the phone made: the hub waits for 「是我的电脑」 (pending).
             ("awaiting-confirm", status("connected") {
                 $0.address = endpoints[0].url; $0.kind = "lan"; $0.since = now.addingTimeInterval(-40); $0.node = "online"

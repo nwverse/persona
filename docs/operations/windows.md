@@ -180,7 +180,7 @@ Windows nodes use the same `persona.handover/v2` state machine (`server/internal
 ## Tray
 
 The tray icon is the Windows counterpart of the Mac menu bar App ([link.md](link.md), "Tray and menu bar App"): it shows the link's state and does what the App's menu does, item for item.
-Persona Link only pairs the computer and keeps its connection: the tray posts no notifications, shows no "Needs you" list and does not open or drive sessions.
+Persona Link pairs the computer, keeps its connection and can open the Persona server in the default browser without changing the link: the tray posts no notifications, shows no "Needs you" list and does not open or drive sessions.
 It is part of persona-link (`internal/linktray`, `persona-link tray`), not a separate program, so it is always the same version as the connector it manages. Pure Go, no cgo: Win32 for the icon, the menu and the windows, WebView2 (`wailsapp/go-webview2`) for the panel and the pairing window.
 
 - **What runs**: `install` writes "Persona Link" under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `"%USERPROFILE%\.persona\bin\persona-link-service.exe" tray` (the GUI-subsystem copy, so no console window) and starts it right away.
