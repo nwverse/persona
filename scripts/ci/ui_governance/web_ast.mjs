@@ -441,8 +441,41 @@ function discover(source, imports, line, offers, rows, facts = {}) {
     // control. A bare index key or a static duplicate is not credited by the checker.
     const instance = mapInstance(node, fields);
     if (instance) entry.dataInstance = instance;
+    // An <option> without its own operation inside a placement-credentialed <select>
+    // is enumeration datum of that one selector control.
+    if (local === "option" && !operation(fields)) entry.enumerationOf = selectContainerPlacement(node);
     entries.push(entry);
     if (kind === "button" && fields["data-ui-placement"]) entries.at(-1).preview = previewChoice(node, fields);
+  }
+  // Find the nearest <select data-ui-placement=…> container of an <option>. Options
+  // carry no independent operation here; they are enumeration data of the selector.
+  // Returns the placement reference shape (const/literal) or null when unverifiable.
+  function selectContainerPlacement(node) {
+    for (let p = node.parent; p; p = p.parent) {
+      if (jsx(p)) {
+        const tag = ref(opening(p).tagName);
+        if (tag === "select") {
+          const sf = props(p);
+          const attr = sf["data-ui-placement"] ?? sf.placementId;
+          if (!attr) return null;
+          const claim = {};
+          if (ts.isIdentifier(attr)) claim.placementConst = attr.text;
+          else if (ts.isStringLiteralLike(attr)) claim.placementLiteral = attr.text;
+          else return null;
+          const gate = conditionProjectionField(visibility(p), projectionVars);
+          if (gate) claim.gate = gate;
+          return claim;
+        }
+      }
+      // A .map() callback is data repetition inside the same selector, so cross it.
+      // Any other function/component boundary ends the search.
+      if (functionNode(p)) {
+        const call = p.parent;
+        if (call && ts.isCallExpression(call) && /\.map$/.test(ref(call.expression))) continue;
+        return null;
+      }
+    }
+    return null;
   }
   // Classify a JSX node as a data-driven instance inside a `.map((item) => …)`
   // callback. Only a stable key (member access or string literal on the mapped item)
@@ -492,6 +525,17 @@ function discover(source, imports, line, offers, rows, facts = {}) {
     const region = unwrap(values.get(ref(entry.arguments[0])));
     if (region && ts.isCallExpression(region) && ref(region.expression) === "regionsById.get" &&
         ref(region.arguments[0]) === click.arguments[0].text) return [click.arguments[0].text, id.text];
+  }
+  // True when an array literal is the dependency-array argument of a React hook
+  // call (useMemo/useEffect/useCallback/…), as opposed to a list the hook returns.
+  function isHookDependencyArray(node) {
+    const parent = node.parent;
+    if (!parent || !ts.isCallExpression(parent)) return false;
+    const args = parent.arguments;
+    if (args[args.length - 1] !== node) return false;
+    const callee = ref(parent.expression);
+    return /^(React\.)?(useMemo|useEffect|useCallback|useLayoutEffect|useImperativeHandle|useTransition|useDeferredValue)$/.test(callee)
+      || /^(useMemo|useEffect|useCallback|useLayoutEffect)$/.test(callee);
   }
   function collection(node) {
     for (let p = node.parent; p; p = p.parent) {

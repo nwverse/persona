@@ -606,6 +606,15 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
             if (kind.startswith("control ") and instance and instance.get("stable")
                     and local in credited_owners.get(path, set())):
                 continue
+            # Options of a fully credentialed <select> are enumeration data of that
+            # one registered selector. <select> itself is not an extracted control, so
+            # verify the container placement + projection chain directly from the
+            # claim the AST attached to the option. An option with its own handler
+            # has a non-empty target above and stays an independent control.
+            enum_of = item.get("enumerationOf")
+            if local == "option" and not target and enum_of and projection_credit(
+                    {"projectionRef": enum_of}, path, module, summaries, parse, locate, read, projection_facts):
+                continue
             registered = kind == "opt-in preference"
             if path == CHAT_PREVIEW and item.get("preview"):
                 kind = "preview choice"

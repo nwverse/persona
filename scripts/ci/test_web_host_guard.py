@@ -401,6 +401,41 @@ export function DetailDialog({ taskId }) {
         new, _ = guard.page_entries({path: source_action}, self.parse, owners, catalog)
         self.assertTrue(guard.violations(old, new))
 
+    def test_options_of_credentialed_select_are_enumeration_data(self):
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        binding = '''export const TASK_OUTCOMES_REGION = "core/usage.task-outcomes";
+export const TASK_OUTCOMES_TYPE_FILTER = "core/usage.task-outcomes.type-filter";
+export const taskOutcomesPlacementBinding = {
+  region: TASK_OUTCOMES_REGION,
+  entries: { [TASK_OUTCOMES_TYPE_FILTER]: { defaultVisibility: "hidden" } },
+} as const;
+export function projectTaskOutcomes() {
+  return { typeFilterVisible: visById.get(TASK_OUTCOMES_TYPE_FILTER) !== "hidden" };
+}
+'''
+        host = '''import { projectTaskOutcomes, TASK_OUTCOMES_TYPE_FILTER } from "./task-outcomes-placements";
+export function TypeSelect({ types, value, onChange }) {
+  const projected = projectTaskOutcomes();
+  return projected.typeFilterVisible ? (
+    <select value={value} data-ui-placement={TASK_OUTCOMES_TYPE_FILTER} onChange={(e) => onChange(e.target.value)}>
+      <option value="all">All</option>
+      {types.map((ty) => <option key={ty} value={ty}>{ty}</option>)}
+    </select>
+  ) : null;
+}
+'''
+        files = {self.PROJECTION_HOST: host, self.PROJECTION_BINDING: binding}
+        facts = self._projection_facts(entry="core/usage.task-outcomes.type-filter")
+        new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+        self.assertEqual(guard.violations([], new), [])
+        # An option carrying its own handler is an independent control, not enumeration data.
+        hostile = host.replace('<option value="all">All</option>',
+                               '<option value="all" onClick={() => publish()}>All</option>')
+        files = {self.PROJECTION_HOST: hostile, self.PROJECTION_BINDING: binding}
+        new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+        self.assertTrue(guard.violations([], new))
+
     def test_projection_facts_correlate_registry_with_go_defaults(self):
         registry = '''export const WEB_UI_PLACEMENT_REGISTRY = {
   "shell.usage": [
