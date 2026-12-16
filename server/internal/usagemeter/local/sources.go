@@ -25,7 +25,7 @@ func Sources(home string, scoped bool, projects, codexHomes func() []string, tra
 	return []UsageSource{
 		Claude{projects},
 		Codex{homes: codexHomes, recent: recent},
-		Codex{true, func() []string { return []string{traexHome} }, recent},
+		Codex{traex: true, homes: func() []string { return []string{traexHome} }, recent: recent},
 		piUsageFiles{tokenuse.Pi, home, scoped},
 		piUsageFiles{tokenuse.Omp, home, scoped},
 		Agy{agyRoots, scoped},
@@ -266,8 +266,8 @@ func (a Agy) Paths(_ time.Time) []string {
 	return out
 }
 
-// AgyUsageConvDir returns the conversation directory (<root>/brain/<id>) for a transcript path.
-func AgyUsageConvDir(path string) string {
+// agyUsageConvDir returns the conversation directory (<root>/brain/<id>) for a transcript path.
+func agyUsageConvDir(path string) string {
 	logs := filepath.Dir(path)
 	if filepath.Base(logs) != "logs" {
 		return ""
@@ -285,7 +285,7 @@ func AgyUsageConvDir(path string) string {
 
 // session returns the Persona session id ("agy-<conversation>") so launcher and start-dir state lookups match.
 func (Agy) Session(path string) string {
-	convDir := AgyUsageConvDir(path)
+	convDir := agyUsageConvDir(path)
 	if convDir == "" {
 		return ""
 	}
@@ -294,7 +294,7 @@ func (Agy) Session(path string) string {
 
 // StartDir reads the conversation's .persona-session.json cwd when present.
 func (Agy) StartDir(path string, headCwd func(string) string) string {
-	convDir := AgyUsageConvDir(path)
+	convDir := agyUsageConvDir(path)
 	if convDir == "" {
 		return ""
 	}

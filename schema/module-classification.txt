@@ -759,7 +759,6 @@ go server/internal/node/toolpath core
 go server/internal/node/transcripttail core
 go server/internal/node/tuisubmit core
 go server/internal/node/usagezst core
-go server/internal/node/usagezst/usageintegration core
 go server/internal/node/usagezst/zsttest core
 go server/internal/node/vizguard core
 go server/internal/nodeclient core

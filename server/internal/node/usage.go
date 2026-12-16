@@ -32,8 +32,8 @@ import (
 const (
 	usageWindow  = 26 * time.Hour // "today" in any time zone, and the hour before
 	usageEvery   = 10 * time.Second
-	usageMaxRead = 64 << 20 // per file and scan; a backlog continues on the next scan
-	usageMaxLine = 16 << 20 // longer lines (pictures) are skipped: usage lines are small
+	usageMaxRead = 64 << 20                // per file and scan; a backlog continues on the next scan
+	usageMaxLine = usagemeterlocal.MaxLine // longer lines (pictures) are skipped: usage lines are small
 )
 
 var usageOpen = os.Open // replaceable in tests to assert zero re-opens

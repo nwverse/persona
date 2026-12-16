@@ -8,7 +8,8 @@ import (
 
 // The live meter uses the node's scoped discovery, registered homes and cached rollouts.
 func (n *Node) usageAdapters() []usagemeterlocal.UsageSource {
-	return usagemeterlocal.Sources(n.home, n.sessionScope != nil, n.projectTranscripts, n.meteredCodexHomes, n.traexHome(), recentUsageRollouts, n.agyUsageRoots)
+	return usagemeterlocal.Sources(n.home, n.sessionScope != nil, n.projectTranscripts,
+		n.meteredCodexHomes, n.traexHome(), recentUsageRollouts, n.agyUsageRoots)
 }
 
 func recentUsageRollouts(home string) []string {

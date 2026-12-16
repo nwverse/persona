@@ -298,9 +298,7 @@ func scanRolloutsSnapshot(home string, pass *codexListPass, indexRun *codexHomeR
 	defer c.refresh.Store(nil)
 	var files []rolloutFile
 	recent := map[string]bool{}
-	for d := 0; d <= int(codexWindow/(24*time.Hour)); d++ {
-		day := now.AddDate(0, 0, -d)
-		dir := filepath.Join(home, "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
+	for _, dir := range usagemeterlocal.RecentRolloutDirs(home, now) {
 		recent[dir] = true
 		paths, _ := filepath.Glob(filepath.Join(dir, "rollout-*.jsonl*"))
 		for _, p := range paths {
@@ -364,10 +362,7 @@ func scanRolloutsSnapshot(home string, pass *codexListPass, indexRun *codexHomeR
 		out = append(out, codexRollout{id: id, path: f.path, mtime: st.ModTime(), rolloutMeta: meta})
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].mtime.Equal(out[j].mtime) {
-			return out[i].path > out[j].path
-		}
-		return out[i].mtime.After(out[j].mtime)
+		return usagemeterlocal.RolloutBefore(out[i].path, out[i].mtime, out[j].path, out[j].mtime)
 	})
 	// A continuation is another physical rollout for the same logical thread. As with resumed
 	// transcript copies, follow its newest file; do not advertise each segment as a new session.
@@ -436,7 +431,7 @@ func (c *rolloutCache) keepMeta(path string, m rolloutMeta) {
 	c.metaMu.Unlock()
 }
 
-const codexHeaderLineMax = 8 << 20
+const codexHeaderLineMax = usagemeterlocal.CodexHeaderLineMax
 
 var codexLineReaders = sync.Pool{
 	New: func() any { return bufio.NewReaderSize(nil, 32<<10) },
@@ -465,25 +460,13 @@ func readRolloutMeta(path string) (m rolloutMeta, whole bool) {
 	r.Reset(nil)
 	codexLineReaders.Put(r)
 	whole = err == nil
-	var l struct {
-		Type    string `json:"type"`
-		Payload struct {
-			ID           string          `json:"id"`
-			Cwd          string          `json:"cwd"`
-			SessionID    string          `json:"session_id"`
-			ParentThread string          `json:"parent_thread_id"`
-			ForkedFrom   string          `json:"forked_from_id"`
-			ThreadSource string          `json:"thread_source"`
-			Source       json.RawMessage `json:"source"`
-		} `json:"payload"`
-	}
-	if json.Unmarshal(line, &l) != nil || l.Type != "session_meta" {
+	p, ok := usagemeterlocal.ParseRolloutHeader(line)
+	if !ok {
 		return rolloutMeta{}, whole
 	}
 	if err == io.EOF {
 		whole = true // complete JSON session_meta at EOF without trailing newline (consistent with readCodexOriginIn)
 	}
-	p := l.Payload
 	m = rolloutMeta{cwd: stripWinExtendedPath(p.Cwd), valid: whole}
 	if rolloutUUID(p.ID) {
 		m.threadID = p.ID
