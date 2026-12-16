@@ -134,12 +134,8 @@ func CheckGitLogShowDiff(sub string, args []string, pathspecAllowed, operandAllo
 				if sub != "diff-tree" || inline {
 					return false
 				}
-			case "--dual-color", "--no-dual-color":
+			case "--dual-color", "--no-dual-color", "--remerge-diff":
 				if sub != "range-diff" || inline {
-					return false
-				}
-			case "--remerge-diff":
-				if (sub != "log" && sub != "show" && sub != "diff-tree" && sub != "range-diff") || inline {
 					return false
 				}
 			case "--creation-factor":
@@ -169,6 +165,14 @@ func CheckGitLogShowDiff(sub string, args []string, pathspecAllowed, operandAllo
 				}
 				if val == "" {
 					return false
+				}
+				if sub != "range-diff" {
+					// Reject remerge/r (which re-runs merges and can invoke configured external merge drivers).
+					switch val {
+					case "off", "none", "on", "first-parent", "1", "separate", "m", "combined", "c", "dense-combined", "cc":
+					default:
+						return false
+					}
 				}
 			case "--color-moved-ws":
 				if sub == "shortlog" {

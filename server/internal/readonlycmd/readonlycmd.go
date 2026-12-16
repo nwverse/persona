@@ -412,12 +412,23 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 							}
 							j++
 						}
+					case "--remerge-diff":
+						if sub == "diff-tree" {
+							return false
+						}
 					case "--diff-merges":
-						if sub == "diff-tree" && !hasVal {
-							if j+1 >= len(rest) {
+						if sub == "diff-tree" {
+							val := strings.TrimPrefix(a, flag+"=")
+							if !hasVal {
+								if j+1 >= len(rest) {
+									return false
+								}
+								j++
+								val = rest[j]
+							}
+							if val == "remerge" || val == "r" {
 								return false
 							}
-							j++
 						}
 					}
 				case "range-diff":
@@ -440,7 +451,25 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 							}
 							j++
 						}
-					case "--committer", "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--diff-merges", "--exclude":
+					case "--remerge-diff":
+						if sub != "shortlog" {
+							return false
+						}
+					case "--diff-merges":
+						if sub != "shortlog" {
+							val := strings.TrimPrefix(a, flag+"=")
+							if !hasVal {
+								if j+1 >= len(rest) {
+									return false
+								}
+								j++
+								val = rest[j]
+							}
+							if val == "remerge" || val == "r" {
+								return false
+							}
+						}
+					case "--committer", "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--exclude":
 						if sub != "shortlog" && !hasVal {
 							if j+1 >= len(rest) {
 								return false

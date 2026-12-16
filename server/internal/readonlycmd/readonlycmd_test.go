@@ -1542,6 +1542,13 @@ func TestReadonlyCmdGitValueFlagFalsePositives(t *testing.T) {
 		`git blame -L`,
 		`git blame -L '/^func main$/,+10' .env`,
 		`git blame -L '/^func main$/,+10' -- ../.env`,
+		`git log --remerge-diff HEAD`,
+		`git show --remerge-diff HEAD`,
+		`git diff-tree --remerge-diff HEAD`,
+		`git log --diff-merges=remerge HEAD`,
+		`git log --diff-merges remerge HEAD`,
+		`git show --diff-merges=r HEAD`,
+		`git diff-tree --diff-merges r HEAD`,
 	} {
 		raw, _ := json.Marshal(map[string]string{"command": cmd})
 		if Safe(raw, cwd) {
