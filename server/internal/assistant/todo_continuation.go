@@ -260,7 +260,13 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 			status: http.StatusConflict, code: continuationBlockerCode(err, "workspace_not_quiescent"), err: err,
 		})
 	}
-	return s.finishOwnerHandoff(ctx, saved, s.launchOwnerContinuation(ctx, task, todo, stopped, plan.targetAgent))
+	h, status, code, err := s.finishOwnerHandoff(ctx, saved, s.launchOwnerContinuation(ctx, task, todo, stopped, plan.targetAgent))
+	if err == nil && req.qualityNext {
+		if writeErr := dc.RecordReplacement(ctx, s.store(), todoID, task.HandoffOperationID, h, task.dispatchTarget); writeErr != nil {
+			s.logf("dispatch handoff evidence unavailable: %T", writeErr)
+		}
+	}
+	return h, status, code, err
 }
 
 func replayOwnerHandoff(saved TodoContextHandoff, rerun bool) (*TodoContextHandoff, int, string, error) {

@@ -68,13 +68,13 @@ func counterOnly(line string) bool {
 
 // Quality is reconstructed from committed review rounds. A delivery retry
 // reuses the same round, independent of callback time and session changes.
-func Quality(ctx context.Context, store any, id, project string, n int, read func(int) (string, string, int, time.Time, []assistantwire.ReviewCheck)) (bool, error) {
+func Quality(ctx context.Context, store any, id, project string, n int, read func(int) (string, string, int, time.Time, []assistantwire.ReviewCheck)) (context.Context, bool, error) {
 	if n < 1 {
-		return false, nil
+		return ctx, false, nil
 	}
 	verdict, kind, round, stamp, _ := read(n - 1)
 	if verdict != "rework" || kind != "quality_defect" || round <= 0 || stamp.IsZero() {
-		return false, nil
+		return ctx, false, nil
 	}
 	var reviews []r.QualityReview
 	cycle := "initial"
@@ -82,14 +82,14 @@ func Quality(ctx context.Context, store any, id, project string, n int, read fun
 		v, k, num, at, checks := read(i)
 		if v == "accepted" {
 			if at.IsZero() {
-				return false, ErrRejected
+				return ctx, false, ErrRejected
 			}
 			cycle = at.UTC().Format(time.RFC3339Nano)
 			break
 		}
 		if v == "rework" && k == "quality_defect" {
 			if num <= 0 || num > round {
-				return false, ErrRejected
+				return ctx, false, ErrRejected
 			}
 			var refs []string
 			for _, check := range checks {
@@ -108,16 +108,31 @@ func Quality(ctx context.Context, store any, id, project string, n int, read fun
 	// The current review is first. No round-only identity may justify promotion.
 	total, ids, complete := r.CountQualityFailures(reviews)
 	if !complete || total == 0 || len(ids) == 0 {
-		return false, ErrRejected
+		return ctx, false, ErrRejected
 	}
 	failure := Digest(id, cycle, "quality", ids[0])
 	trigger := Digest(failure, stamp.UTC().Format(time.RFC3339Nano))
 	ev := r.Evaluate(ctx, r.NewObservation().WithTodo(id).WithTrigger(trigger).WithFailure(failure).WithSignal(r.SignalQuality).WithQualityFailures(total))
 	count, ok := ev.QualityFailures()
 	if !ok {
-		return false, ErrRejected
+		return ctx, false, ErrRejected
 	}
-	return publish(ctx, store, id, project, sample{Trigger: trigger, Failure: failure, Signal: ev.Signal(), Pattern: kind, Count: &count, Evidence: []string{trigger}, Proposal: ev.Action()})
+	var won bool
+	var err error
+	if store != nil {
+		won, err = publish(ctx, store, id, project, sample{Trigger: trigger, Failure: failure, Signal: ev.Signal(), Pattern: kind, Count: &count, Evidence: []string{trigger}, Proposal: ev.Action()})
+	}
+	if count == 2 && ev.Action() == r.ActionHandoff {
+		ctx = context.WithValue(ctx, secondQuality{}, id)
+	}
+	return ctx, won, err
+}
+
+type secondQuality struct{}
+
+// QualityNext requires both committed, distinct defects and the actual ladder decision.
+func QualityNext(ctx context.Context, todo, action string, index, count int) bool {
+	return todo != "" && ctx.Value(secondQuality{}) == todo && action == r.ActionNext && index >= 0 && count == 2
 }
 
 // Samples is an owner-only manager read. Only validated rows from this

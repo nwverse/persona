@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcontrol/plancheck"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -802,46 +803,11 @@ func TestTodoContextHandoffPostgresPersistence(t *testing.T) {
 	e, todo, _ := setupHandoffFixture(t, database, "claude", "claude", "default", proto.Session{
 		SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle,
 	})
-	w := todoHandoffHTTPReq(t, e.s, "POST", "/api/v1/todos/"+todo.ID+"/handoff",
-		`{"operation_id":"op_pg_1","launcher":"codex","prompt":"Continue with Postgres persistence."}`, "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("handoff = %d %s", w.Code, w.Body.String())
-	}
-	got := decodeTodoHandoffResponse(t, w)
-	// Reload in a brand new Service backed by the same database: handoff survives restarts
-	// and preserves idempotency for op_pg_1.
-	restarted := newServiceOn(t, e.f, database)
-	listW := todoHandoffHTTPReq(t, restarted, "GET", "/api/v1/todos/"+todo.ID+"/handoffs", "", "")
-	if listW.Code != http.StatusOK {
-		t.Fatalf("restarted GET handoffs = %d %s", listW.Code, listW.Body.String())
-	}
-	var listed struct {
-		Handoffs []TodoContextHandoff `json:"handoffs"`
-	}
-	if err := json.Unmarshal(listW.Body.Bytes(), &listed); err != nil || len(listed.Handoffs) != 1 {
-		t.Fatalf("restarted handoffs mismatch: %+v err=%v", listed, err)
-	}
-	if listed.Handoffs[0].ID != got.Handoff.ID || listed.Handoffs[0].DeliveryStatus != handoffDeliveryAccepted ||
-		listed.Handoffs[0].Summary != got.Handoff.Summary {
-		t.Fatalf("restarted handoff did not preserve exact fields: %+v", listed.Handoffs[0])
-	}
-	if !strings.Contains(listed.Handoffs[0].Summary, "Single-flight per token key") {
-		t.Fatalf("persisted handoff summary missing recorded decision:\n%s", listed.Handoffs[0].Summary)
-	}
-	// Retrying op_pg_1 after restart stays strictly idempotent via the Postgres unique index.
-	startsBefore := len(e.f.starts)
-	retryW := todoHandoffHTTPReq(t, restarted, "POST", "/api/v1/todos/"+todo.ID+"/handoff",
-		`{"operation_id":"op_pg_1","launcher":"codex","prompt":"Continue with Postgres persistence."}`, "")
-	if retryW.Code != http.StatusOK {
-		t.Fatalf("restarted idempotent retry = %d %s", retryW.Code, retryW.Body.String())
-	}
-	retried := decodeTodoHandoffResponse(t, retryW)
-	if retried.Handoff.ID != got.Handoff.ID {
-		t.Fatalf("restarted retry created new handoff: %+v", retried)
-	}
-	if len(e.f.starts) != startsBefore {
-		t.Fatalf("restarted retry started another worker: before=%d after=%d", startsBefore, len(e.f.starts))
-	}
+	setSettings(t, e.s, func(v *Settings) { on := true; v.UsageTaskOutcomes = &on })
+	service := e.s
+	plancheck.OwnerReplay(t, database, todo.ID, func(method, path, body string) *httptest.ResponseRecorder {
+		return todoHandoffHTTPReq(t, service, method, path, body, "")
+	}, func() { service = newServiceOn(t, e.f, database) }, func() int { return len(e.f.starts) })
 }
 
 func TestTodoContextHandoffPostgresWriteFailureKeepsPredecessor(t *testing.T) {
@@ -1747,4 +1713,14 @@ func TestTodoContextHandoffAuthorizedLauncherSwitches(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestDispatchQualityBindingPostgres(t *testing.T) {
+	database := taskRecoveryDatabase(t)
+	e, todo, _ := setupHandoffFixture(t, database, "claude", "claude", "default", proto.Session{SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle})
+	setCollaborationRoles(t, e.s, true)
+	plancheck.QualityBinding(t, database, todo.ID, func(on bool) { setSettings(t, e.s, func(v *Settings) { v.UsageTaskOutcomes = &on }) }, func(ctx context.Context) (*TodoContextHandoff, error) {
+		err := e.s.ReworkHandoff(ctx, todo.ID, "", "codex", "gpt-5", "", "", "continue", "next", 1, 2)
+		return e.s.latestTodoContextHandoff(ctx, todo.ID), err
+	})
 }

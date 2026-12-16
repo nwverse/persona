@@ -94,7 +94,7 @@ func TestDispatchReviewCyclePublication(t *testing.T) {
 			return "rework", "quality_defect", 3 + (i-4)/2, at, []assistantwire.ReviewCheck{{Criterion: "criterion", Evidence: "defect"}}
 		}
 		for _, want := range []bool{true, false} {
-			if ok, err := Quality(t.Context(), st, "id", "p", 4+n*2, read); ok != want || err != nil {
+			if _, ok, err := Quality(t.Context(), st, "id", "p", 4+n*2, read); ok != want || err != nil {
 				t.Fatal(ok, err)
 			}
 		}
@@ -123,7 +123,7 @@ func TestDispatchReportMetricsAreNotConclusions(t *testing.T) {
 
 func TestDispatchReviewMissingIdentityNoUpgrade(t *testing.T) {
 	st := &sampleMemory{mode: `{"mode":"shadow","provider":"dispatch-policy"}`}
-	ok, err := Quality(t.Context(), st, "t", "p", 2, func(i int) (string, string, int, time.Time, []assistantwire.ReviewCheck) {
+	_, ok, err := Quality(t.Context(), st, "t", "p", 2, func(i int) (string, string, int, time.Time, []assistantwire.ReviewCheck) {
 		return "rework", "quality_defect", i + 1, time.Now(), nil
 	})
 	if ok || err != ErrRejected || st.rev != 0 {

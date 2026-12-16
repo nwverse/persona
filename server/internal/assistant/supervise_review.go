@@ -1464,15 +1464,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	text := prompts.RenderSuperviseRework(prompts.SuperviseRework{Round: v.Round, Max: displayMax, Checks: taskapp.ReworkChecks(checks), Note: note})
 	// The task's origin still owns delivery. Attribute an owner-only refusal to the supervisor who tried this rework.
 	deliveryCtx := context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self))
-	if _, err := dc.Quality(ctx, s.store(), t.ID, t.Project, len(v.Reviews), func(i int) (string, string, int, time.Time, []ReviewCheck) {
-		r := v.Reviews[i]
-		if t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
-			return reviewAccepted, "", 0, *t.ReopenedAt, nil
-		}
-		return r.Verdict, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect), r.Round, r.At, r.Checks
-	}); err != nil {
-		s.logf("dispatch review observation unavailable: %T", err)
-	}
 	if s.reworkEscalate(deliveryCtx, t, v, reworkescalation.LadderKind(a.ReworkKind, a.QualityDefect), text) {
 		stalled := v.stalledReworkRounds()
 		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, "started on the next model candidate", a.ReworkKind, stalled, modelLed), nil
@@ -1487,6 +1478,21 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 
 // reworkEscalate reports whether the opt-in ladder handled delivery or an owner handoff.
 func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) bool {
+	// Only the original supervisor review path publishes shadow samples.
+	var samples any
+	if _, ok := ctx.Value(reworkReviewerKey{}).(resumeReview); ok {
+		samples = s.store()
+	}
+	ctx, _, observeErr := dc.Quality(ctx, samples, t.ID, t.Project, len(v.Reviews), func(i int) (string, string, int, time.Time, []ReviewCheck) {
+		r := v.Reviews[i]
+		if t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
+			return reviewAccepted, "", 0, *t.ReopenedAt, nil
+		}
+		return r.Verdict, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect), r.Round, r.At, r.Checks
+	})
+	if observeErr != nil {
+		s.logf("dispatch review observation unavailable: %T", observeErr)
+	}
 	cfg, err := reworkescalation.Load(ctx, s.store())
 	if err != nil || !cfg.Enabled() {
 		return false
@@ -1514,8 +1520,8 @@ func (s *Service) ReworkProfile(ctx context.Context) (*models.ModelProfile, erro
 	return s.models().ActiveTiers(ctx)
 }
 
-func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, effort, tier, prompt, _ string, nextIndex, _ int) error {
-	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt}
+func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, effort, tier, prompt, action string, nextIndex, count int) error {
+	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt, qualityNext: dc.QualityNext(ctx, id, action, nextIndex, count)}
 	var pick *models.TierPick
 	var err error
 	if nextIndex >= 0 && !s.collaborationRolesEnabled(ctx) {

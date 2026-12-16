@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -1895,7 +1896,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 				if pt.TodoID == t.TodoID {
 					pt.Dispatch = t.Dispatch
 					pt.WorkspaceError = nil
-					pt.StartOpID, pt.startAttempt = "", nil
+					pt.StartOpID, pt.startAttempt, pt.dispatchActionKey = "", nil, ""
 					pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 				}
 			}); saveErr != nil {
@@ -1932,7 +1933,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		if !linkedDone {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
-			s.recordDispatchBinding(rctx, t, mid, sid)
+			if err := dc.RecordStart(rctx, s.store(), t.TodoID, mid, sid, t.StartOpID, t.dispatchActionKey, t.run, t.dispatchTarget); err != nil {
+				s.logf("dispatch start evidence unavailable: %T", err)
+			}
 			if recErr := s.RecordSupervisedTaskActive(rctx, t.TodoID, mid, sid, s.runtimeBootEpoch()); recErr != nil {
 				s.logf("task %s: record active recovery checkpoint: %v", t.TodoID, recErr)
 			}
@@ -2028,7 +2031,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	if perr := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
 		pt.Error = err.Error()
 		if !keepAttempt && t.startAttempt != nil && pt.startAttempt != nil && pt.startAttempt.Key == t.startAttempt.Key {
-			pt.StartOpID, pt.startAttempt = "", nil
+			pt.StartOpID, pt.startAttempt, pt.dispatchActionKey = "", nil, ""
 		}
 		var problem *taskworkspace.Problem
 		if errors.As(err, &problem) {
@@ -2408,7 +2411,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			return view, false, nil
 		}
 		if t.startAttempt != nil {
-			t.StartOpID, t.startAttempt = "", nil
+			t.StartOpID, t.startAttempt, t.dispatchActionKey = "", nil, ""
 		}
 	} else if moved || t.Model != model || with.launcher != "" {
 		return nil, false, retryRefused{i18n.Err("assistant-tasks.start_outcome_unknown")}
@@ -2416,7 +2419,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	if moved || t.Model != model {
 		// Previous StartOpID was already reconciled as not pending/started; switching
 		// launcher or model must obtain a fresh op_id rather than reusing the old one.
-		t.StartOpID = ""
+		t.StartOpID, t.dispatchActionKey = "", ""
 	}
 	reopened, run, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
 	if err != nil {
@@ -2516,7 +2519,7 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 			if pt.TodoID != cur.ID {
 				return
 			}
-			pt.StartOpID, pt.startAttempt = "", nil
+			pt.StartOpID, pt.startAttempt, pt.dispatchActionKey = "", nil, ""
 			pt.WorkspaceError = nil
 			pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 			if pt.Placement == nil || pt.Placement.Status == placementStatusChosen {

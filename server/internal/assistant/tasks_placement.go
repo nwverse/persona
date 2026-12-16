@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -312,7 +313,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	ctx = context.WithValue(ctx, placementKey{}, p)
 	defer func() { s.finishPlanPlacement(ctx, p, t, mid, sid, err) }()
 	t.startedAgent = ""
-	t.deferredStart = nil
+	t.deferredStart, t.dispatchTarget = nil, nil
 	if err := s.checkClaimedGatewayStart(ctx, *t); err != nil {
 		return "", "", err
 	}
@@ -870,6 +871,18 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		Instead *proto.StartInstead `json:"instead"`
 	}
 	picked, _ := params["launcher"].(string)
+	var target *dc.Receipt
+	if t.run != nil || t.HandoffID != "" {
+		target = dc.RequestTarget(ctx, s.store(), params)
+		if target != nil && t.StartOpID != "" {
+			// A replay can return the old session after defaults changed. The
+			// freshly resolved arguments do not prove the original target.
+			target = &dc.Receipt{}
+		}
+	}
+	if target == nil {
+		t.dispatchActionKey = ""
+	}
 	if t.canWaitForReconnect() && (t.startAttempt != nil || t.StartOpID == "" && s.supportsStartIdempotency(m)) {
 		if err := s.ensureStartAttempt(ctx, t, m.ID); err != nil {
 			return "", "", err
@@ -904,7 +917,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 				if saveErr := s.patchPlanTask(pctx, t.planID, t.planIndex, func(pt *PlanTask) {
 					if pt.TodoID == t.TodoID && pt.StartOpID == "" {
-						pt.StartOpID = t.StartOpID
+						pt.StartOpID, pt.dispatchActionKey = t.StartOpID, t.dispatchActionKey
 					}
 				}); saveErr != nil {
 					s.logf("task %s: save start_op_id: %v", t.TodoID, saveErr)
@@ -1194,6 +1207,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		t.noteWhy(i18n.T(s.lang(ctx), "assistant-tasks.ultracode_skipped", i18n.Args{"reason": skipped}))
 	}
+	t.dispatchTarget = target
 	t.startedAgent = cmp.Or(res.Session.Agent, fit.Snapshot)
 	noteDeferredStart(res.Session)
 	s.nameAgentTabLater(agentTabNameStart(m.ID, res.Session, params["tab_name"].(string), t.Title))
