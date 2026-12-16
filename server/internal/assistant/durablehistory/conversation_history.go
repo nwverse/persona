@@ -445,8 +445,8 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 				if ctx.Err() != nil {
 					return nil, true, ctx.Err()
 				}
-				s.Wake()
-				return nil, true, res.err
+				// The bounded delta read failed while the caller still has time: use the ordinary full source
+				// read below with the caller's remaining deadline, as before this delta path existed.
 			case deltaPersistError:
 				// Database failure while storing the delta: keep the runtime read path below.
 			case deltaFallback:

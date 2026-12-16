@@ -7,9 +7,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const (
@@ -180,8 +182,24 @@ func (c *Component) persistHistoryDelta(ctx context.Context, st PageStore, machi
 			return nil, deltaFallback, errors.New("source item has no stable identity")
 		}
 	}
+	release, ok := c.history.persisting.TryAcquire(searchKey{machine, sid})
+	if !ok {
+		return nil, deltaFallback, nil
+	}
+	defer release(c.Wake)
 	from, through := *page.FromSeq, *page.ToSeq
-	err := st.PutConversationPage(persistCtx, db.ConversationPage{
+	latest, err := st.ConversationHistory(persistCtx, machine, sid)
+	if err != nil {
+		c.host.Logf("assistant: read durable history before delta: %v", err)
+		return nil, deltaFallback, err
+	}
+	if latest == nil || latest.History != h.History {
+		return nil, deltaFallback, nil
+	}
+	if latest.TailSeq != nil && *latest.TailSeq > through {
+		return nil, deltaFallback, nil // a concurrent writer already moved further; never lower the stored tail
+	}
+	err = st.PutConversationPage(persistCtx, db.ConversationPage{
 		MachineID: machine, SessionID: sid, History: h.History, ExpectedHistory: h.History,
 		Revision: revision, FromSeq: from, ThroughSeq: through, Tail: true, Items: items,
 	})
@@ -200,7 +218,51 @@ func (c *Component) persistHistoryDelta(ctx context.Context, st PageStore, machi
 	if updated == nil || updated.History != h.History || updated.TailSeq == nil || updated.Revision != revision {
 		return nil, deltaFallback, nil
 	}
+	if err := c.refreshDeltaSummary(persistCtx, st, machine, sid, page); err != nil {
+		return nil, deltaFallback, err
+	}
 	return updated, deltaPersisted, nil
+}
+
+// refreshDeltaSummary rebuilds the handoff summary when this delta invalidated it with a compaction boundary, as the
+// full page sync does. Without it a compact delta clears summary_known, then the cleared dirty/probe state lets the
+// next Sync take its complete-history early exit and leave handoffs on the live source until a later probe.
+func (c *Component) refreshDeltaSummary(ctx context.Context, st PageStore, machine, sid string, page Page) error {
+	compact := false
+	for _, it := range page.Items {
+		if it.Compact != nil {
+			compact = true
+			break
+		}
+	}
+	if !compact {
+		return nil
+	}
+	fresh, err := st.ConversationHistory(ctx, machine, sid)
+	if err != nil || fresh == nil {
+		return err
+	}
+	if fresh.SummaryKnown {
+		return nil
+	}
+	var handoff historyHandoffAnswer
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err = c.Source(cctx, machine, assistantwire.DeviceAssistantHandoff, map[string]any{"session_id": sid}, &handoff)
+	cancel()
+	if err != nil {
+		return err
+	}
+	// The summary is read separately; fence a rewrite between the page and summary reads.
+	cctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+	generation, verifyErr := c.Generation(cctx, machine, sid, intValue(fresh.TailSeq))
+	cancel()
+	if verifyErr != nil {
+		return verifyErr
+	}
+	if generation != fresh.History {
+		return db.ErrConversationHistoryChanged
+	}
+	return st.PutConversationSummary(ctx, machine, sid, fresh.History, fresh.Revision, textfmt.ClipHandoffSummaryBytes(handoff.Summary, textfmt.HandoffSummaryMaxBytes))
 }
 
 // noteDeltaSynced clears the dirty changes observed by a successful delta without erasing changes that arrived while
@@ -378,12 +440,7 @@ func (c *Component) syncActiveConversationDelta(k searchKey) {
 	if c.history.pressure.Holding(c.historyNow()) {
 		return
 	}
-	release, ok := c.history.persisting.TryAcquire(k)
-	if !ok {
-		return
-	}
 	res := c.catchUpHistoryDelta(ctx, st, k.machine, k.session, h)
-	release(c.Wake)
 	switch res.kind {
 	case deltaPersisted:
 		if res.updated == nil {
