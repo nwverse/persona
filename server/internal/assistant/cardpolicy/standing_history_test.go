@@ -192,20 +192,21 @@ func TestBaseTwoSlotHistoryMergesBeforeFallback(t *testing.T) {
 func TestRetargetedGrantsAtCapacityRevokeWithoutFallback(t *testing.T) {
 	for _, pad := range []int{600, 11} {
 		t.Run(fmt.Sprintf("moved_pad_%d", pad), func(t *testing.T) {
-			retargetAllAtCapacity(t, func(dir string) string { return "/moved/" + strings.Repeat("m", pad) + dir })
+			retargetAllAtCapacity(t, "/code/%02d", func(dir string) string { return "/moved/" + strings.Repeat("m", pad) + dir })
 		})
 	}
 	// A 20-byte path whose "<" each take 6 bytes as JSON still gets compacted.
 	t.Run("moved_json_escaped_short", func(t *testing.T) {
-		retargetAllAtCapacity(t, func(dir string) string { return "/a/" + strings.TrimPrefix(dir, "/code/") + strings.Repeat("<", 15) })
+		retargetAllAtCapacity(t, "/code/%02d-xxxxxxxxxxxxxxxxx", func(dir string) string { return "/a/" + dir[len("/code/"):len("/code/00")] + strings.Repeat("<", 15) })
 	})
 }
 
-func retargetAllAtCapacity(t *testing.T, movedPath func(dir string) string) {
+func retargetAllAtCapacity(t *testing.T, dirFormat string, movedPath func(dir string) string) {
+	dirOf := func(i int) string { return fmt.Sprintf(dirFormat, i) }
 	var active []RevokedScope
 	initial := map[string]proto.RepositoryIdentity{}
 	for i := 0; ; i++ {
-		dir := fmt.Sprintf("/code/%02d", i)
+		dir := dirOf(i)
 		id := historyNonRepo(dir)
 		if i%3 == 0 {
 			id = historyRepo(dir, dir, dir+"/.git")
@@ -222,7 +223,7 @@ func retargetAllAtCapacity(t *testing.T, movedPath func(dir string) string) {
 	t.Logf("capacity check admitted %d short grants", len(active))
 	moved := func(dir string) proto.RepositoryIdentity {
 		p := movedPath(dir)
-		if strings.HasSuffix(dir, "1") {
+		if strings.HasSuffix(dir[:len("/code/00")], "1") {
 			return historyRepo(p, p, p+"/.git")
 		}
 		return historyNonRepo(p)
@@ -237,16 +238,17 @@ func retargetAllAtCapacity(t *testing.T, movedPath func(dir string) string) {
 	if strings.Contains(raw, "machine_fallback") || len(revoked) != len(active) || len(raw) > MaxRevokedScopesBytes {
 		t.Fatalf("%d retargeted revocations: count=%d bytes=%d fallback=%v", len(active), len(revoked), len(raw), strings.Contains(raw, "machine_fallback"))
 	}
-	ids := map[string]proto.RepositoryIdentity{"/code/unrelated": historyNonRepo("/code/unrelated"), "/code/03/x": historyNonRepo("/code/03/x")}
-	for _, d := range []string{"/code/04", "/code/21"} {
+	floor := dirOf(3) + "/x"
+	ids := map[string]proto.RepositoryIdentity{"/code/unrelated": historyNonRepo("/code/unrelated"), floor: historyNonRepo(floor)}
+	for _, d := range []string{dirOf(4), dirOf(21)} {
 		p := moved(d).Cwd + "/inside"
 		ids[p] = historyNonRepo(p)
 		if got := MatchRevokedScopes(revoked, "box", []string{p}, historyRead(ids)); got != ScopeMatch {
 			t.Fatalf("path inside the retargeted target of %s = %v, want ScopeMatch", d, got)
 		}
 	}
-	if got := MatchRevokedScopes(revoked, "box", []string{"/code/03/x"}, historyRead(ids)); got != ScopeMatch {
-		t.Fatalf("saved floor of /code/03 = %v, want ScopeMatch", got)
+	if got := MatchRevokedScopes(revoked, "box", []string{floor}, historyRead(ids)); got != ScopeMatch {
+		t.Fatalf("saved floor %s = %v, want ScopeMatch", floor, got)
 	}
 	if got := MatchRevokedScopes(revoked, "box", []string{"/code/unrelated"}, historyRead(ids)); got != ScopeNoMatch {
 		t.Fatalf("unrelated directory = %v, want ScopeNoMatch", got)
