@@ -320,13 +320,13 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 		"  tab to queue message · 92% context left",
 	}, "\n")
 
-	setup := func(t *testing.T) (*Node, *orcarttest.Fake, string) {
+	setup := func(t *testing.T, state string) (*Node, *orcarttest.Fake, string) {
 		t.Helper()
 		n, _, o, procs, home := orcaNode(t)
 		rollout := writeOrcaCodexRollout(t, home, orcaCwd, cxAsyncCall, cxAsyncOut)
 		o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 		o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
-			orcarttest.Agent("tab1:leaf1", "codex", "working")))
+			orcarttest.Agent("tab1:leaf1", "codex", state)))
 		procs.set("tab1:leaf1", orcaProc{pid: 5153, agent: "codex"})
 		n.mu.Lock()
 		n.panes["orca:tab1:leaf1"] = cxID
@@ -339,8 +339,68 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 		return n, o, rollout
 	}
 
+	// Orca omits blank rows. Once a paste hides the shortcuts hint, the status
+	// row directly follows the wrapped answer and ReadCodex keeps both (#33588).
+	for _, tc := range []struct {
+		name        string
+		queued      bool
+		wrongAnswer bool
+	}{
+		{name: "idle_direct"},
+		{name: "idle_queued", queued: true},
+		{name: "idle_different_reply", queued: true, wrongAnswer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, o, rollout := setup(t, "done")
+			const status = "  GPT-6 high · ~/work/project · Banner"
+			const empty = "› Ask Codex to do anything\n" + status + "\n  ← for agents · ? for shortcuts"
+			o.SetScreen("term_1", empty)
+			card := onlyCard(t, n)
+			if tc.queued && !card.ix.CanQueueAnswer {
+				t.Fatal("expected a queueable question")
+			}
+			answer := proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Blue with a pale gradient"}}
+			msg, err := codexReplyText(&card, answer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			o.Handle("terminal.send", func(p map[string]any) any {
+				text := str(p["text"])
+				switch text {
+				case pasteStart + msg + pasteEnd:
+					if tc.wrongAnswer {
+						o.SetScreen("term_1", "› "+strings.Replace(msg, "Blue", "Red", 1))
+					} else {
+						wrapped := strings.Replace(msg, "pale gradient", "pale\n  gradient", 1)
+						o.SetScreen("term_1", "› "+wrapped+"\n"+status)
+					}
+				case "\r":
+					appendLine(t, rollout, cxUserLine(msg))
+					o.SetScreen("term_1", empty)
+				}
+				return map[string]any{"send": map[string]any{"handle": "term_1", "accepted": true, "bytesWritten": len(text)}}
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			err = n.codexAnswerAtDelivery(ctx, cxID, card.ix.ID, card.ix.CreatedAt, answer, tc.queued, tc.queued)
+			w := orcaWritten(o)
+			if tc.wrongAnswer {
+				if !maybeDelivered(err) || len(w) != 1 || w[0] != pasteStart+msg+pasteEnd {
+					t.Fatalf("expected an unconfirmed paste without Enter, got %q, %v", w, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(w) != 2 || w[0] != pasteStart+msg+pasteEnd || w[1] != "\r" {
+				t.Fatalf("expected one paste and one Enter, got %q", w)
+			}
+		})
+	}
+
 	t.Run("active_turn_footer_and_numbered_paste_chip", func(t *testing.T) {
-		n, o, rollout := setup(t)
+		n, o, rollout := setup(t, "working")
 		card := onlyCard(t, n)
 
 		var mu sync.Mutex
@@ -393,7 +453,7 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 	})
 
 	t.Run("orca_genuine_draft_is_protected", func(t *testing.T) {
-		n, o, _ := setup(t)
+		n, o, _ := setup(t, "working")
 		card := onlyCard(t, n)
 		o.SetBoxScreen("term_1", activeTail, "half typed answer")
 
