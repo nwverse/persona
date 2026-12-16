@@ -66,6 +66,8 @@ export function directUserWaiting(items: NeedsYouItem[], deferred: Record<string
     // still needs its owner's explicit Send authorization.
     if (item.kind === "plan") { out.push(item); continue; }
     if (item.kind === "message") { out.push(item); continue; }
+    // A sessionless owner card homed to the main conversation is already an owner decision (D20).
+    if (item.kind === "card") { out.push(item); continue; }
     // a to-do the hub sent a view of is the owner's exactly when the hub counts it in needs_you (assistant-entries
     // already left out a step its parent carries): the tray, the To-dos badge and the hub say one number
     // A closed task is never an open request, even if its cached hub view or cards still say Needs you. A failed start
