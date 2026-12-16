@@ -253,13 +253,6 @@ function QuietAttributionRow({ reason, tokens }: { reason: string; tokens: { in?
   );
 }
 
-const FILTERS: { v: TaskFilter; labelKey: string }[] = [
-  { v: "all", labelKey: "dispatch.filter.all" },
-  { v: "upgraded", labelKey: "dispatch.filter.upgraded" },
-  { v: "unknown", labelKey: "dispatch.filter.unknown" },
-  { v: "open", labelKey: "dispatch.filter.open" },
-];
-
 export function TaskOutcomesSection({ range }: { range: number }) {
   const enabled = useStore((s) => s.assistant?.usage_task_outcomes === true);
   const phone = useMedia(SHEET_QUERY);
