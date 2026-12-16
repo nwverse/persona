@@ -537,9 +537,6 @@ func (c *Component) PickModelWithSource(ctx context.Context, sid, machine string
 		}
 		return ModelPick{}, RefusePick(http.StatusBadRequest, err)
 	}
-	if err := c.privateProfilePickRefusal(ctx, machine, sid, in); err != nil {
-		return ModelPick{}, err // the logical refusal's non-delivery receipt: the apps offer a switch with a handoff
-	}
 	if in.Model != "" && !external {
 		model := in.Model // the launcher lists the upstream's ids: a spec's canonical model is checked as it goes out
 		if out, ok := c.ExecDecl(WithLauncherPurpose(ctx, "assistant")).ExecTurnOn(proto.ExecutionSpec{Runtime: in.Runtime, Channel: in.Channel, Model: in.Model, Effort: in.Effort}, launcherMachine); ok && out.Turn.WireModel != "" {

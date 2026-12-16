@@ -9,10 +9,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// LeavesPrivateProfile reports whether saving to in place of from, a conversation's execution, leaves the managed
-// private profile its transcript lives in (ExecDecl.LeavesPrivateProfile). Such a pick is refused as a pick of another
-// engine is (explicit_switch_required), so the apps offer a switch with a handoff instead. External adapters keep
-// their own binding path.
+// LeavesPrivateProfile reports whether saving to in place of from, a switched conversation's segment execution, leaves
+// the managed private profile its transcript lives in (ExecDecl.LeavesPrivateProfile). The root's logicalUpdatePick
+// refuses such a pick as a pick of another engine (explicit_switch_required), so the apps offer a switch with a
+// handoff instead. External adapters keep their own binding path.
 func (c *Component) LeavesPrivateProfile(ctx context.Context, from, to ModelPick) bool {
 	if from.Launcher == to.Launcher && from.Runtime == to.Runtime && from.Channel == to.Channel ||
 		proto.IsExternalLauncher(from.Launcher) || proto.IsExternalLauncher(to.Launcher) {
@@ -22,20 +22,6 @@ func (c *Component) LeavesPrivateProfile(ctx context.Context, from, to ModelPick
 		return ConversationExecution{Launcher: p.Launcher, Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}
 	}
 	return c.ExecDecl(ctx).LeavesPrivateProfile(exec(from), exec(to))
-}
-
-// privateProfilePickRefusal refuses picking launcher (in) for conversation sid on machine, one that has not switched
-// segments, when it leaves the private profile of the launcher its session runs on. A switched conversation's pick is
-// checked where its segment is written (the root's logicalUpdatePick).
-func (c *Component) privateProfilePickRefusal(ctx context.Context, machine, sid string, in proto.ModelPick) error {
-	if switched, err := c.host.LogicalPickConversation(ctx, machine, sid); err != nil || switched != nil {
-		return err
-	}
-	row, known := c.host.Session(ctx, machine, sid)
-	if known && row.Launcher != "" && c.LeavesPrivateProfile(ctx, ModelPick{Launcher: row.Launcher}, ModelPick{Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel}) {
-		return c.host.LogicalRefusal(ctx, "explicit_switch_required")
-	}
-	return nil
 }
 
 // SwitchConfigDir is the Claude Code profile a new segment on engine starts in: requested when a switch names one,

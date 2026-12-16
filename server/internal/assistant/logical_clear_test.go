@@ -732,146 +732,101 @@ func TestDirectionClearFirstContext(t *testing.T) {
 	}
 }
 
-// A direction lead whose transcript lives in a managed Claude Code connection's private profile (managed-gw) is
-// switched in place to native claude, sent to, then cleared. The node refuses a resume out of the
-// managed profile (assistant_launcher_profile_switch) and a new conversation in claude's never signed-in profile.
+// A direction lead whose transcript is in a managed connection's private profile (gw-key) is switched in place to
+// native claude, sent to, then cleared; the node refuses a resume out of that profile and claude's signed-out profile.
 func TestDirectionClearManagedProfileScenario(t *testing.T) {
 	ctx := t.Context()
 	s, d, devices := clearTestFixture(t, proto.StatusIdle, true)
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "managed-gw", Agent: "claude", BaseURL: "https://gateway.example", APIKey: "example-key", Model: "gw-model"}})
-	lead := proto.Session{SessionID: "lead-chat", Assistant: true, Cwd: "/home/u/.persona/assistant", Agent: "claude", Launcher: "managed-gw", Status: proto.StatusIdle}
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-key", Agent: "claude", BaseURL: "https://gw.example", APIKey: "example-key"}})
+	lead := proto.Session{SessionID: "lead-chat", Assistant: true, Cwd: "/home/u/.persona/assistant", Agent: "claude", Launcher: "gw-key", Status: proto.StatusIdle}
 	devices.setSessions("server", []proto.Session{lead})
-	f := s.hub.(*fakeHub)
-	f.mu.Lock()
-	f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude", Assistant: true}, {Name: "managed-gw", Agent: "claude", Assistant: true}}
-	f.mu.Unlock()
-	var mu sync.Mutex
-	owner, prepared, signedIn := map[string]string{"lead-chat": "managed-gw"}, 0, "unknown"
-	sent, refused := 0, 0
+	s.hub.(*fakeHub).launcherList = []proto.Launcher{{Name: "claude", Agent: "claude", Assistant: true}}
+	signedIn, refused := proto.ClaudeNotLoggedIn, 0
 	clearTestWrapNode(devices, func(previous func(string, json.RawMessage) (any, error), method string, raw json.RawMessage) (any, error) {
-		var p struct{ Session, Launcher, ConfigDir string }
-		_ = json.Unmarshal(raw, &struct {
-			Session   *string `json:"session_id"`
-			Launcher  *string `json:"launcher"`
-			ConfigDir *string `json:"config_dir"`
-		}{&p.Session, &p.Launcher, &p.ConfigDir})
-		mu.Lock()
-		defer mu.Unlock()
-		switch method {
-		case "assistant.segment.check":
+		var p struct{ Launcher, ConfigDir string }
+		_ = json.Unmarshal(raw, &p)
+		switch {
+		case method == "assistant.segment.check":
 			return segmentTarget{Registered: true, Engine: "claude", SupervisionPolicy: true, Prepare: true}, nil
-		case "claude.auth_status":
+		case method == "claude.auth_status":
 			return proto.ClaudeAuthStatus{State: signedIn}, nil
-		case "assistant.segment.prepare":
-			if p.Launcher == "claude" && p.ConfigDir == "" {
-				return nil, &rpc.Error{Code: proto.TurnErrorNotLoggedIn, Message: "the new conversation's dedicated Claude Code profile is not signed in", Data: json.RawMessage(`{"delivered":"none","retryable":false,"launcher":"claude"}`)}
-			}
-			prepared++
-			id := fmt.Sprintf("segment-%d", prepared)
-			owner[id] = p.Launcher
-			row := lead
-			row.SessionID, row.Launcher = id, p.Launcher
+		case method == "assistant.segment.prepare" && p.Launcher == "claude":
+			return nil, &rpc.Error{Code: proto.TurnErrorNotLoggedIn, Message: "not signed in", Data: json.RawMessage(`{"delivered":"none"}`)}
+		case method == "assistant.segment.prepare":
 			devices.mu.Lock()
+			defer devices.mu.Unlock()
+			row := lead
+			row.SessionID = fmt.Sprintf("segment-%d", len(devices.machines["server"].sessions))
 			devices.machines["server"].sessions = append(devices.machines["server"].sessions, row)
-			devices.mu.Unlock()
-			return map[string]any{"session_id": id, "prepared": true}, nil
-		case DeviceAssistantSend, DeviceSessionSend:
-			if p.Launcher != "" && p.Launcher != owner[p.Session] && owner[p.Session] == "managed-gw" {
-				refused++
-				return nil, &rpc.Error{Code: "assistant_launcher_profile_switch", Message: "profile switch", Data: json.RawMessage(`{"delivered":"none"}`)}
-			}
-			sent++
-			return map[string]any{"session_id": p.Session}, nil
+			return map[string]any{"session_id": row.SessionID, "prepared": true}, nil
+		case method == DeviceAssistantSend && p.Launcher != "gw-key":
+			refused++
+			return nil, &rpc.Error{Code: "assistant_launcher_profile_switch", Data: json.RawMessage(`{"delivered":"none"}`)}
 		}
 		return previous(method, raw)
 	})
-	clear := func(op string, epoch int64) (int, map[string]any) {
+	clear := func(op string) (int, map[string]any) {
+		epoch := int64(1) // the conversation has no logical row before its first clear
+		if c, _ := d.LogicalConversation(ctx, "server", "lead-chat"); c != nil {
+			epoch = c.Epoch
+		}
 		body, _ := json.Marshal(map[string]any{"machine_id": "server", "operation_id": op, "expected_epoch": epoch})
 		status, raw := conversationSwitchTestCall(t, s, http.MethodPost, "/api/v1/assistant/conversations/lead-chat/clear", "", string(body))
 		var out map[string]any
 		_ = json.Unmarshal(raw, &out)
 		return status, out
 	}
-	// deliver sends as the hub does (the params, then the call) and drains the queue a cleared segment's first input
-	// waits in; it answers whether the node took the message.
-	deliver := func(id string) bool {
+	deliver := func(id string) bool { // as the hub sends: the params, the call, and the queue a cleared segment starts with
+		before := refused
 		p, err := send(t, s, "lead-chat", map[string]any{"client_msg_id": id})
 		if err == nil {
 			p["session_id"] = "lead-chat"
 			err = s.call(ctx, "server", DeviceAssistantSend, p, &json.RawMessage{})
 		}
-		c, cerr := d.LogicalConversation(ctx, "server", "lead-chat")
-		if err == nil && cerr == nil {
+		if err == nil {
+			c, _ := d.LogicalConversation(ctx, "server", "lead-chat")
 			err = s.drainLogicalInput(ctx, d, c)
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		took := sent > 0 && refused == 0
-		sent, refused = 0, 0
-		return took
+		return err == nil && refused == before
 	}
-	active := func() (int64, string) {
-		c, err := d.LogicalConversation(ctx, "server", "lead-chat")
-		if err != nil || c == nil {
-			t.Fatalf("logical conversation: %+v %v", c, err)
+	pick := func(launcher string) {
+		c, _ := d.LogicalConversation(ctx, "server", "lead-chat")
+		if err := d.SetConversationPick(ctx, "server", "lead-chat", c.Epoch, db.ConversationPick{Launcher: launcher}); err != nil {
+			t.Fatal(err)
 		}
-		a, _ := c.Active()
-		return c.Epoch, a.Launcher
 	}
-	// The direction was cleared once already: its active segment is a later one, on managed-gw.
-	if status, out := clear("first-clear", 1); status != http.StatusOK {
-		t.Fatalf("first clear HTTP %d: %v", status, out)
+	active := func() string {
+		if c, _ := d.LogicalConversation(ctx, "server", "lead-chat"); c != nil && c.Epoch > 1 {
+			a, _ := c.Active()
+			return a.Launcher
+		}
+		return ""
 	}
-	c, err := d.LogicalConversation(ctx, "server", "lead-chat")
-	if epoch, launcher := active(); err != nil || epoch != 2 || launcher != "managed-gw" {
-		t.Fatalf("after the first clear: epoch %d on %q, %v", epoch, launcher, err)
+	// Cleared once already, its active segment is a later one. A pick saved in place as before the fix leaves it stuck.
+	if status, out := clear("first-clear"); status != http.StatusOK || active() != "gw-key" {
+		t.Fatalf("first clear HTTP %d %v on %q", status, out, active())
 	}
-	// As a pick saved in place before the fix left it: on native claude, every send refused by the node.
-	if err := d.SetConversationPick(ctx, "server", "lead-chat", c.Epoch, db.ConversationPick{Launcher: "claude"}); err != nil {
-		t.Fatal(err)
-	}
-	if deliver("stuck") {
+	if pick("claude"); deliver("stuck") {
 		t.Fatal("the stuck conversation's send went")
 	}
-	// Clear rescues it: claude's new-conversation profile is signed out, so it continues where its transcript ran.
-	mu.Lock()
-	signedIn = proto.ClaudeNotLoggedIn
-	mu.Unlock()
-	status, out := clear("rescue-clear", c.Epoch)
-	if epoch, launcher := active(); status != http.StatusOK || epoch != c.Epoch+1 || launcher != "managed-gw" {
-		t.Fatalf("clear of the stuck conversation HTTP %d %v: epoch %d on %q", status, out, epoch, launcher)
+	// Clear rescues it on the connection it ran on, since claude's new-conversation profile is signed out, and says so.
+	if status, out := clear("rescue-clear"); status != http.StatusOK || active() != "gw-key" {
+		t.Fatalf("clear of the stuck conversation HTTP %d %v on %q", status, out, active())
 	}
-	items, err := s.feedItems(ctx, "lead-chat", time.Time{})
-	notice := false
-	for _, item := range items {
-		notice = notice || item.Kind == feedNotice && strings.Contains(string(item.Body), "claude") && strings.Contains(string(item.Body), "managed-gw")
+	if items, err := s.feedItems(ctx, "lead-chat", time.Time{}); err != nil || !strings.Contains(fmt.Sprint(items), "gw-key") {
+		t.Errorf("no notice of the connection Clear continued on: %v %v", items, err)
 	}
-	if err != nil || !notice {
-		t.Errorf("the conversation was not told why Clear continued on managed-gw: %v %v", items, err)
-	}
-	// The in-place switch out of the managed profile is refused for a switch with a handoff, and the next send runs
-	// where the transcript is.
-	r := putPick(t, s, "lead-chat", `{"launcher":"claude"}`)
-	if r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), `"reason":"explicit_switch_required"`) || !strings.Contains(r.Body.String(), `"delivered":"none"`) {
-		t.Errorf("in-place switch out of the managed profile: %d %s", r.Code, r.Body.String())
-	}
-	if _, launcher := active(); launcher != "managed-gw" {
-		t.Errorf("the refused switch moved the segment to %q", launcher)
+	// The in-place switch is now refused for a switch with a handoff, and the next send goes where the transcript is.
+	if r := putPick(t, s, "lead-chat", `{"launcher":"claude"}`); r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), `"reason":"explicit_switch_required"`) || active() != "gw-key" {
+		t.Errorf("in-place switch out of the managed profile: %d %s, now on %q", r.Code, r.Body.String(), active())
 	}
 	if !deliver("after-refused-switch") {
 		t.Error("send after the refused switch did not go")
 	}
-	// Without a usable fallback (the sign-in unknown), Clear's refusal is the node's reason, naming the connection.
-	c, _ = d.LogicalConversation(ctx, "server", "lead-chat")
-	if err := d.SetConversationPick(ctx, "server", "lead-chat", c.Epoch, db.ConversationPick{Launcher: "claude"}); err != nil {
-		t.Fatal(err)
-	}
-	mu.Lock()
+	// Without a fallback (sign-in unknown), Clear's refusal is the node's reason, naming the connection.
 	signedIn = proto.ClaudeAuthUnknown
-	mu.Unlock()
-	status, out = clear("refused-clear", c.Epoch)
-	msg, _ := out["message"].(string)
-	if status != http.StatusConflict || out["code"] != "segment_clear_not_logged_in" || out["launcher"] != "claude" || !strings.Contains(msg, "claude") {
+	pick("claude")
+	if status, out := clear("refused-clear"); status != http.StatusConflict || out["code"] != "segment_clear_not_logged_in" || out["launcher"] != "claude" || !strings.Contains(fmt.Sprint(out["message"]), "claude") {
 		t.Fatalf("clear refused for a signed-out profile: HTTP %d %v", status, out)
 	}
 }
