@@ -2169,7 +2169,8 @@ def _compare_light_failures_on_base(
             if nameless:
                 result.unattributed_pkgs.append(rel_pkg)
             if pkg_new or nameless:
-                log_path = save_failure_log(root, head_sha, f"go-test-recheck-{mod_dir}-{rel_pkg}", recheck_text)
+                pkg_slug = rel_pkg[2:] if rel_pkg.startswith("./") else rel_pkg
+                log_path = save_failure_log(root, head_sha, f"go-test-recheck-{mod_dir}-{pkg_slug}", recheck_text)
                 result.details.extend(details)
                 if log_path:
                     result.details.append(f"  recheck log ({rel_pkg}): {log_path}")
