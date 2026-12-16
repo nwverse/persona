@@ -154,6 +154,15 @@ const (
 // EscalateMinutes is the effective escalation window in whole minutes.
 func EscalateMinutes(c Settings) int { return int(EscalateDuration(c) / time.Minute) }
 
+// EscalateAfter resolves the per-incident window: a positive persisted override wins, otherwise the
+// caller's generic default (the existing stuck escalation cadence) applies.
+func EscalateAfter(overrideSeconds int, fallback time.Duration) time.Duration {
+	if overrideSeconds > 0 {
+		return time.Duration(overrideSeconds) * time.Second
+	}
+	return fallback
+}
+
 // IntNames are the three bounded integer setting short names in registration order.
 var IntNames = []string{"watch_max_wait_minutes", "watch_stall_after_minutes", "watch_stall_escalate_minutes"}
 

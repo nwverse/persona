@@ -685,11 +685,9 @@ func (s *Service) allOwnSettings() []ownSetting {
 	return append(settings, communicationSetting)
 }
 
-// watchStallSettings wires the watchstall keys to the root profile fields; bounds/defaults/i18n
-// suffixes live in watchstall.
 func (s *Service) watchStallSettings(a []string) []ownSetting {
 	c := func(ctx context.Context) watchstall.Settings { return s.settings(ctx).Settings }
-	g := ownSetting{Setting: settings.ManagerEntry(watchstall.CatalogKey(watchstall.GuardName), a),
+	guard := ownSetting{Setting: settings.ManagerEntry(watchstall.CatalogKey(watchstall.GuardName), a),
 		get: func(ctx context.Context) (string, error) { return fmt.Sprint(watchstall.GuardOn(c(ctx))), nil },
 		set: func(ctx context.Context, r json.RawMessage) (*ownChange, error) {
 			return s.setBoolSetting(ctx, r, func(ctx context.Context) bool { return watchstall.GuardOn(c(ctx)) }, watchstall.GuardUnchanged,
@@ -698,21 +696,15 @@ func (s *Service) watchStallSettings(a []string) []ownSetting {
 				},
 				func(v *Settings) **bool { return &v.WatchStallGuard }, watchstall.GuardApplied)
 		}}
-	fields := map[string]func(*Settings) **int{
-		"watch_max_wait_minutes":       func(v *Settings) **int { return &v.WatchMaxWaitMinutes },
-		"watch_stall_after_minutes":    func(v *Settings) **int { return &v.WatchStallAfterMinutes },
-		"watch_stall_escalate_minutes": func(v *Settings) **int { return &v.WatchStallEscalateMinutes },
-	}
-	out := []ownSetting{g}
+	fields := map[string]func(*Settings) **int{"watch_max_wait_minutes": func(v *Settings) **int { return &v.WatchMaxWaitMinutes }, "watch_stall_after_minutes": func(v *Settings) **int { return &v.WatchStallAfterMinutes }, "watch_stall_escalate_minutes": func(v *Settings) **int { return &v.WatchStallEscalateMinutes }}
+	out := []ownSetting{guard}
 	for _, name := range watchstall.IntNames {
-		name := name
 		lo, hi := watchstall.IntRange(name)
-		f := fields[name]
 		bad, same, ch, sv := watchstall.IntKeys(name)
 		out = append(out, ownSetting{Setting: settings.ManagerEntry(watchstall.CatalogKey(name), a),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(watchstall.IntValue(c(ctx), name)), nil },
 			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-				return s.setIntSetting(ctx, raw, func(n int) bool { return n >= lo && n <= hi }, bad, watchstall.IntValue(c(ctx), name), true, same, ch, false, f, sv)
+				return s.setIntSetting(ctx, raw, func(n int) bool { return n >= lo && n <= hi }, bad, watchstall.IntValue(c(ctx), name), true, same, ch, false, fields[name], sv)
 			}})
 	}
 	return out

@@ -214,20 +214,16 @@ type stuckCase struct {
 	minutes            int
 }
 
-// watchStallCase adapts watchstall's evaluation to the root ledger case.
 func (s *Service) watchStallCase(ctx context.Context, t Todo, now time.Time) (stuckCase, bool) {
-	if t.Supervision == nil || t.DoneAt != nil {
-		return stuckCase{}, false
-	}
-	p := t.Supervision.parking()
-	if p == nil || p.Evidence == nil {
+	p := t.Supervision.parking() // nil-safe receiver
+	if t.DoneAt != nil || p == nil || p.Evidence == nil {
 		return stuckCase{}, false
 	}
 	c, ok := watchstall.EvaluateWatch(s.settings(ctx).Settings, p.WatchStopped, p.Evidence.Kind, p.Evidence.Watch, p.WatchObservation, p.At, p.Until, now)
 	if !ok {
 		return stuckCase{}, false
 	}
-	return stuckCase{cause: c.Cause, since: c.Since, key: c.Key, minutes: int(c.Elapsed.Minutes()), detail: c.Detail}, true
+	return stuckCase{cause: c.Cause, key: c.Key, detail: c.Detail, since: c.Since, minutes: int(c.Elapsed.Minutes())}, true
 }
 
 // stuckHandledAt is the latest time its supervisor did something with the task: a review of any verdict (rework,
@@ -476,7 +472,6 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 			cases = append(cases, found{t: t, c: c, sup: s.effectiveSupervisor(ctx, cfg, t)})
 			continue
 		}
-		// Future-Until watch parks are exempt from stuckOf; the stall guard fills that gap only when generic found nothing.
 		if wc, wok := s.watchStallCase(ctx, t, now); wok {
 			cases = append(cases, found{t: t, c: wc, sup: s.effectiveSupervisor(ctx, cfg, t)})
 		}
@@ -502,10 +497,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 					continue // the next pass takes it
 				}
 				woke++
-				detail := c.detail
-				if detail == "" {
-					detail = stuckDetail(t, c, retries[t.ID])
-				}
+				detail := cmp.Or(c.detail, stuckDetail(t, c, retries[t.ID]))
 				inc = &stuckIncident{Key: c.key, Cause: c.cause, Supervisor: f.sup, WokeAt: now.UTC(), Detail: detail}
 				if watchstall.IsCause(c.cause) {
 					inc.EscalateAfterSeconds = int(watchstall.EscalateDuration(s.settings(ctx).Settings) / time.Second)
@@ -525,11 +517,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 				inc.HandledAt, changed = now.UTC(), true // its supervisor took it up, or it went to another one
 				continue
 			}
-			escalateAfter := stuckEscalateAfter
-			if inc.EscalateAfterSeconds > 0 {
-				escalateAfter = time.Duration(inc.EscalateAfterSeconds) * time.Second
-			}
-			if now.Sub(inc.WokeAt) < escalateAfter || cfg.Main == "" {
+			if now.Sub(inc.WokeAt) < watchstall.EscalateAfter(inc.EscalateAfterSeconds, stuckEscalateAfter) || cfg.Main == "" {
 				continue
 			}
 			inc.EscalatedAt, changed = now.UTC(), true
@@ -594,25 +582,18 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 	if !ok || t.Supervision == nil || t.Cancelled() || t.Supervision.state(t) == reviewUserCheck {
 		return false
 	}
-	// Watch-stall signals are validated against the live watch round below; the generic start/queue
-	// gates do not apply to a parked command watch.
-	watchCause := false
-	s.readStuckLedger(ctx, func(doc *stuckLedger) {
-		if inc := doc.Incidents[g.Todo]; inc != nil && watchstall.IsCause(inc.Cause) {
-			watchCause = true
-		}
-	})
-	if !watchCause {
-		if t.DoneAt != nil && !t.failedStart() || t.Supervision.Waits != nil || s.stuckStartQueued(ctx, t) {
-			return false
-		}
-	}
-	holds := false
+	holds, watchCause := false, false
 	var cause string
 	var wokeAt time.Time
 	s.readStuckLedger(ctx, func(doc *stuckLedger) {
 		inc := doc.Incidents[g.Todo]
-		if inc == nil || !inc.HandledAt.IsZero() || stuckHandledAt(t.Supervision).After(inc.WokeAt) ||
+		if inc == nil {
+			return
+		}
+		if watchstall.IsCause(inc.Cause) {
+			watchCause = true
+		}
+		if !inc.HandledAt.IsZero() || stuckHandledAt(t.Supervision).After(inc.WokeAt) ||
 			t.ReopenedAt != nil && t.ReopenedAt.After(inc.WokeAt) {
 			return
 		}
@@ -632,12 +613,13 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 		}
 		cause, wokeAt = inc.Cause, inc.WokeAt
 	})
+	if !watchCause && (t.DoneAt != nil && !t.failedStart() || t.Supervision.Waits != nil || s.stuckStartQueued(ctx, t)) {
+		return false
+	}
 	if !holds {
 		return false
 	}
 	if watchstall.IsCause(cause) {
-		// Re-validate against the live watch round: a hit, a stop, a newer park or a reading that
-		// moved must suppress the queued reminder even if the ledger has not been pruned yet.
 		_, still := s.watchStallCase(ctx, t, time.Now())
 		return still
 	}
