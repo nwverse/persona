@@ -24,7 +24,7 @@ const compactRecoveryBytes = 6 * 1024
 type compactRecoveryData = prompts.CompactRecovery
 
 func recoveryTodoInScope(t Todo, session string, main bool) bool {
-	return main || t.Origin == session || t.Supervision != nil && t.Supervision.Supervisor == session
+	return main || truth.InScope(session, "", t.Origin, t.DirectionID, t.ConversationID) || t.Supervision != nil && t.Supervision.Supervisor == session
 }
 
 // compactRecoverySource reads only records in this managed conversation's scope. Agent outcomes are deliberately
@@ -44,6 +44,10 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 		return out
 	}
 	todos, hidden := s.recoveryTodos(ctx, p.SessionID, main, worker, isWorker)
+	if hidden == nil {
+		out.Unknown = "visibility"
+		return out
+	}
 	slices.SortFunc(todos, func(a, b Todo) int {
 		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
 			return c

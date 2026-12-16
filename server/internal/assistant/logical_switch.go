@@ -593,16 +593,9 @@ func (s *Service) logicalSweep(ctx context.Context) {
 // nobody told. A variable so tests can shorten it.
 var logicalSwitchPrepareLimit = 5 * time.Minute
 
-// logicalSwitchErrorLimit caps the error kept on a switch, which a batch item may show as its reason.
-const logicalSwitchErrorLimit = 512
+const logicalSwitchErrorLimit = segmentrotate.SwitchErrorLimit
 
-func logicalSwitchErrorText(err error) string {
-	text := err.Error()
-	if len(text) > logicalSwitchErrorLimit {
-		text = strings.ToValidUTF8(text[:logicalSwitchErrorLimit], "")
-	}
-	return text
-}
+func logicalSwitchErrorText(err error) string { return segmentrotate.SwitchErrorText(err) }
 
 // logicalSwitchExpiredReason says what a switch that ran out of time was still waiting for, with its latest error.
 func logicalSwitchExpiredReason(op *db.ConversationSwitch) string {
@@ -1556,10 +1549,6 @@ func logicalHandoffExecution(row proto.Session, c *db.LogicalConversation, items
 	return strings.TrimSpace(prev.Launcher), cmp.Or(strings.TrimSpace(prev.Model), strings.TrimSpace(row.Model), segmentrotate.LastAssistantModel(items))
 }
 
-func logicalHandoffTurn(item proto.Item) (prompts.HandoffTurn, bool, bool) {
-	return segmentrotate.HandoffTurnFromItem(item)
-}
-
 // appendTrailingToolTurns appends bounded text-only completed tool outputs from the tail of items
 // so a fresh segment preserves finished work without repeating completed actions.
 func appendTrailingToolTurns(h *mainHandoff, items []proto.Item) {
@@ -1590,6 +1579,9 @@ func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string
 	}
 	var todos []Todo
 	hidden := s.privateSeats(ctx, sid)
+	if hidden == nil {
+		return receipts
+	}
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
 		sup := ""
@@ -1744,19 +1736,19 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 	if err != nil {
 		return h, err
 	}
-	h, fallback, err := summarizeLogicalHandoff(ctx, h, previousSummary, func(ctx context.Context) (assistantwire.ModelCompleteResult, error) {
+	draft := prompts.SegmentHandoff{Partial: h.Partial}
+	source, fallback, err := segmentrotate.Summarize(ctx, &draft, logicalSummaryTimeout, previousSummary, func(ctx context.Context) (assistantwire.ModelCompleteResult, error) {
 		return s.models().RunModelCall(ctx, "kb", "conversation handoff", "conversation handoff", call)
 	})
 	if err != nil {
 		return h, err
 	}
+	h.Summary, h.SummarySource, h.SummaryFallback, h.Partial = draft.Summary, source, fallback, draft.Partial
 	if fallback != "" {
 		s.logf("assistant: conversation handoff for %s/%s continues without a new summary: %s", c.MachineID, short(c.SessionID), fallback)
 	}
 	return boundLogicalHandoff(h), nil
 }
-
-const logicalHandoffSummaryMaxBytes = segmentrotate.SummaryMaxBytes
 
 func boundLogicalHandoff(h mainHandoff) mainHandoff {
 	turns := make([]prompts.HandoffTurn, 0, len(h.Recent))
@@ -1785,57 +1777,6 @@ func boundLogicalHandoff(h mainHandoff) mainHandoff {
 // switch never waits on the knowledge-processing model past it, while giving large histories enough room to finish.
 // A variable so tests can shorten it.
 var logicalSummaryTimeout = 60 * time.Second
-
-// summarizeLogicalHandoff asks run once, within logicalSummaryTimeout, for the handoff's summary. The switch never
-// depends on that model: when it is paused, not set up, fails, answers nothing or does not answer in time, the
-// switch goes ahead at once with the recent turns already in h, the earlier summary if there was one, and Partial
-// set so the new session is told some history is missing. Waiting out a pause or retrying a failure used to leave
-// the switch preparing for hours while the model stayed paused, and its conversation refused every message.
-// fallback names why it went ahead without a new summary ("" when it has one); only the end of ctx itself is
-// returned as an error.
-func summarizeLogicalHandoff(ctx context.Context, h mainHandoff, previousSummary string, run func(context.Context) (assistantwire.ModelCompleteResult, error)) (mainHandoff, string, error) {
-	result, err := segmentrotate.WaitSummary(ctx, logicalSummaryTimeout, run)
-	if err == nil {
-		if clean := segmentrotate.SanitizeText(result.Text); clean != "" {
-			h.Summary = clean
-			h.SummarySource = proto.HandoffSummaryModel
-			h.SummaryFallback = ""
-			h = boundLogicalHandoff(h)
-			return h, "", nil
-		}
-	}
-	if ctx.Err() != nil {
-		return h, "", ctx.Err()
-	}
-	fallback := logicalSummaryFallback(err)
-	cleanPrev := segmentrotate.SanitizeText(previousSummary)
-	h.Summary = cleanPrev
-	if cleanPrev != "" {
-		h.SummarySource = proto.HandoffSummaryPrevious
-	} else {
-		h.SummarySource = proto.HandoffSummaryNone
-	}
-	h.SummaryFallback = fallback
-	h.Partial = true
-	return boundLogicalHandoff(h), fallback, nil
-}
-
-// logicalSummaryFallback says, for the log, why a handoff went without a new summary.
-func logicalSummaryFallback(err error) string {
-	var re *rpc.Error
-	switch {
-	case err == nil:
-		return "the model returned no summary"
-	case errors.Is(err, context.DeadlineExceeded):
-		return "the model did not answer within " + logicalSummaryTimeout.String()
-	case errors.As(err, &re) && re.Code == assistantwire.CodeModelPaused:
-		return "the knowledge-processing model is paused"
-	case errors.As(err, &re) && re.Code == assistantwire.CodeModelUnavailable:
-		return "the knowledge-processing model is unavailable"
-	default:
-		return "the summary call failed: " + logicalSwitchErrorText(err)
-	}
-}
 
 // Node receipts are scoped by logical identity as well as the public operation ID.
 func logicalNodeOperation(c *db.LogicalConversation, operation string) string {

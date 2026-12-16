@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,6 +26,8 @@ func Recovery(ctx context.Context, store any, machine, session, lang string) str
 	if !ok || machine == "" || session == "" {
 		return ""
 	}
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
 	total, ids, labels, err := st.PromiseReceipts(ctx, digest(machine+"/"+session))
 	if err != nil || total == 0 {
 		return ""

@@ -91,3 +91,25 @@ func TestTakeAuditDistinguishesFailureAndReplay(t *testing.T) {
 		t.Fatal("replay")
 	}
 }
+
+func TestNativeContextDropRequestsOneProbe(t *testing.T) {
+	b, now, advance := newTestBook()
+	ref := NewRef("box", "main")
+	before := *now
+	row := proto.Session{SessionID: "main", ContextTokens: 100000, Status: proto.StatusDone, UpdatedAt: before}
+	b.ObserveSessions(ref, []proto.Session{row})
+	if _, ready := b.TakeAudit(ref); ready {
+		t.Fatal("initial observation")
+	}
+	advance(time.Minute)
+	row.ContextTokens = 20000
+	row.UpdatedAt = *now
+	b.ObserveSessions(ref, []proto.Session{row})
+	if since, ready := b.TakeAudit(ref); !ready || !since.Equal(before) {
+		t.Fatal(since, ready)
+	}
+	b.ObserveSessions(ref, []proto.Session{row})
+	if _, ready := b.TakeAudit(ref); ready {
+		t.Fatal("replayed sample")
+	}
+}
