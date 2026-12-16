@@ -11,10 +11,10 @@ import (
 	"github.com/nwverse/persona/sdk/go/history"
 )
 
-func configureMentions(t *testing.T, ht *historyTest, ignore bool) {
+func configureMentions(t *testing.T, ht *historyTest, ignore bool, mentionSpan int) {
 	t.Helper()
 	ht.selection(func(s *testSelection) {
-		mr := historyMessages(t, intPtr(0), intPtr(0), false)
+		mr := historyMessages(t, intPtr(0), intPtr(mentionSpan), false)
 		r := mr.Rules["mentions"]
 		r.IgnoreBotSenders = boolPtr(ignore)
 		r.IncludeAll = boolPtr(false)
@@ -48,7 +48,7 @@ func TestUnreadableCompleteCachedAnchors(t *testing.T) {
 		return history.HistoryAnchors{}, nil, false
 	}
 	ht := newHistoryTest(t, src)
-	configureMentions(t, ht, true)
+	configureMentions(t, ht, true, 0)
 	ht.plan(true, nil)
 	ht.run()
 	st := ht.state("g")
@@ -58,28 +58,36 @@ func TestUnreadableCompleteCachedAnchors(t *testing.T) {
 }
 
 func TestUnreadableCachePermission(t *testing.T) {
+	const allowed = `{"unreadable":true,"cached_anchors_allowed":true}`
 	for _, tc := range []struct {
-		name, raw string
-		prior     int
-		state     string
-		refresh   int
+		name, raw  string
+		prior      int
+		incomplete bool
+		callErr    error
+		pace       *history.Pace
+		state      string
+		refresh    int
 	}{
-		{"legacy", `{"unreadable":true,"local_only":true,"fill":"local"}`, 0, history.HistoryUnreadable, 1},
-		{"restricted", `{"unreadable":true,"cached_anchors_allowed":false}`, 0, history.HistoryUnreadable, 1},
-		{"prior_deferral", `{"unreadable":true,"cached_anchors_allowed":true}`, 1, history.HistoryUnreadable, 0},
-		{"excluded", `{"unreadable":true,"cached_anchors_allowed":true,"deferred":true,"deferred_reason":"visibility_excluded"}`, 0, history.HistoryDeferred, 0},
+		{name: "legacy", raw: `{"unreadable":true,"local_only":true,"fill":"local"}`, state: history.HistoryUnreadable, refresh: 1},
+		{name: "restricted", raw: `{"unreadable":true,"cached_anchors_allowed":false}`, state: history.HistoryUnreadable, refresh: 1},
+		{name: "incomplete", raw: allowed, incomplete: true, state: history.HistoryUnreadable, refresh: 1},
+		{name: "call_error", raw: allowed, callErr: &testWireError{Code: "gone"}, state: history.HistoryUnreadable},
+		{name: "paced", raw: allowed, pace: &history.Pace{RetryAfterMS: 60000}, state: history.HistoryPaused},
+		{name: "prior_deferral", raw: allowed, prior: 1, state: history.HistoryUnreadable},
+		{name: "excluded", raw: `{"unreadable":true,"cached_anchors_allowed":true,"deferred":true,"deferred_reason":"visibility_excluded"}`, state: history.HistoryDeferred},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ht, w, st := proofFixture(t)
 			st.Deferred = tc.prior
 			m := ht.src.convs["g"][100]
 			hit := history.HistoryAnchor{Chat: "g", Position: "100", At: m.At, Mine: true, Message: &m}
-			w.cache = &historyAnchorsCache{Done: true, Anchors: []history.HistoryAnchor{hit}}
+			w.cache = &historyAnchorsCache{Done: !tc.incomplete, Anchors: []history.HistoryAnchor{hit}}
 			var page history.HistoryPage
 			if err := json.Unmarshal([]byte(tc.raw), &page); err != nil {
 				t.Fatal(err)
 			}
-			ht.src.hook = func(_ int, _ history.HistoryQuery) (history.HistoryPage, error, bool) { return page, nil, true }
+			page.Pace = tc.pace
+			ht.src.hook = func(_ int, _ history.HistoryQuery) (history.HistoryPage, error, bool) { return page, tc.callErr, true }
 			refresh := 0
 			ht.src.anchorHook = func(q history.HistoryAnchorsQuery) (history.HistoryAnchors, error, bool) {
 				if q.Chat != "g" {
@@ -199,7 +207,7 @@ func TestBotMentionWindowSelection(t *testing.T) {
 			src.anchors[m.At.Year()] = append(src.anchors[m.At.Year()], history.HistoryAnchor{Chat: "g", Position: m.Position, At: m.At, Mention: true})
 			ht := newHistoryTest(t, src)
 			ht.cfg.Sources[0].PageLimit = 0
-			configureMentions(t, ht, tc.ignore)
+			configureMentions(t, ht, tc.ignore, 0)
 			ht.plan(true, nil)
 			ht.run()
 			if got := ht.kept("g"); !slices.Equal(got, tc.want) || len(src.queries) != len(tc.want) {
@@ -224,6 +232,12 @@ func TestAnchorQueryThreshold(t *testing.T) {
 	if got := d.windowQuery(st.Positions, 74, 125); got.Before != "126" {
 		t.Fatalf("52 positions need a directional read: %+v", got)
 	}
+	d.info.HistoryFill = "local"
+	d.localPacer = newHistoryPacer(localPaceFor(ht.cfg.Sources[0]), d.rng, time.UTC, d.now(), time.Time{})
+	if got := d.windowQuery(st.Positions, 50, 150); got.Around != "100" {
+		t.Fatalf("local history should use around: %+v", got)
+	}
+	d.info.HistoryFill = ""
 	d.info.HistoryPageLimit = 50
 	if got := d.windowQuery(st.Positions, 50, 150); got.Around != "100" {
 		t.Fatalf("small connector page: %+v", got)
@@ -238,5 +252,162 @@ func TestBotMentionCheckpointKeepsMine(t *testing.T) {
 	changed, _ := cache.syncPositions(ht.e, w, st, nil)
 	if !changed || len(st.Positions.Anchors) != 1 || !st.Positions.Anchors[0].Mine {
 		t.Fatalf("restored anchors %+v", st.Positions.Anchors)
+	}
+}
+
+func TestUnreadableCachedAnchorGuards(t *testing.T) {
+	ht, w, st := proofFixture(t)
+	w.chat.Bot, w.need.IgnoreBotSenders = true, true
+	m := ht.src.convs["g"][100]
+	m.Mine = false
+	w.cache = &historyAnchorsCache{Done: true, Anchors: []history.HistoryAnchor{
+		{Chat: "g", Position: m.Position, At: m.At, Mention: true, Message: &m},
+	}}
+	st.Positions.Anchors[0].Mine = false
+	for _, ps := range []*history.PositionState{st.Positions, {}, nil} {
+		st.Positions = ps
+		page := history.HistoryPage{Unreadable: true, CachedAnchorsAllowed: true}
+		if err := ht.d.unreadableHits(context.Background(), ht.e, w, st, page); err != nil {
+			t.Fatal(err)
+		}
+		if got := ht.kept("g"); len(got) != 0 || st.Written != 0 || len(ht.src.calls) != 0 {
+			t.Fatalf("kept %v, written %d, calls %v", got, st.Written, ht.src.calls)
+		}
+	}
+}
+
+// Resume a completed search so the first window is planned before any call refreshes the page limit.
+func resumeAnchorSearch(t *testing.T, ht *historyTest, hits ...history.HistoryAnchor) {
+	t.Helper()
+	ht.plan(true, nil)
+	cut := ht.e.CutoffFor(30)
+	cache := &historyAnchorsCache{Source: testSource, Since: cut, Done: true, Anchors: hits, Years: historyYears(ht.clock.Now(), cut, time.UTC)}
+	for i := range cache.Years {
+		y := &cache.Years[i]
+		y.Done, y.Hits, y.Periods = true, 1, nil
+	}
+	saveAnchorJournalTestCache(t, ht.data, cache, 0)
+	ht.run()
+}
+
+func TestFirstWindowUsesCurrentSourceLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		previous, current, limit int
+		before, around           string
+	}{
+		{"explicit_limit", 0, 30, 30, "", "100"},
+		{"reset_previous_source", 30, 0, 90, "151", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs := historyConv("g", 201, recentStart(201, time.Minute), time.Minute, 100)
+			src := positionalSource("g", msgs)
+			src.info.HistoryPageLimit = 90
+			ht := newHistoryTest(t, src)
+			ht.selection(func(s *testSelection) {
+				s.History[testSource] = testHistorySelection{BackDays: intPtr(30)}
+			})
+			ht.d.pageOverride = tc.previous
+			ht.cfg.Sources[0].PageLimit = tc.current
+			resumeAnchorSearch(t, ht, history.HistoryAnchor{Chat: "g", Position: "100", At: msgs[100].At, Mine: true})
+			if len(src.queries) == 0 || src.count("anchors") != 0 {
+				t.Fatalf("expected a window first, calls %v", src.calls)
+			}
+			if q := src.queries[0]; q.Limit != tc.limit || q.Before != tc.before || q.Around != tc.around {
+				t.Fatalf("first window %+v", q)
+			}
+		})
+	}
+}
+
+func TestWideMentionRequiresValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		context, pageSize int
+		bot, all          bool
+	}{
+		{"short_bot", 50, 30, true, false},
+		{"short_all", 50, 30, false, true},
+		{"full_bot", 100, 90, true, false},
+		{"full_all", 100, 90, false, true},
+		{"direct_mention", 100, 90, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs := historyConv("g", 201, recentStart(201, time.Minute), time.Minute)
+			msgs[100].Mentioned, msgs[100].MentionedAll = !tc.all, tc.all
+			if tc.bot {
+				msgs[100].SenderType = "bot"
+			}
+			src := positionalSource("g", msgs)
+			src.info.HistoryPageLimit = 90
+			src.hook = func(n int, q history.HistoryQuery) (history.HistoryPage, error, bool) {
+				if n > 5 {
+					t.Fatalf("window did not converge: %+v", src.queries)
+				}
+				if q.Around == "100" {
+					side := min(q.Limit, tc.pageSize) / 2
+					return history.HistoryPage{Messages: msgs[100-side : 101+side]}, nil, true
+				}
+				end, err := strconv.Atoi(q.Before)
+				if err != nil || q.Limit != 90 {
+					t.Fatalf("unexpected query %+v", q)
+				}
+				lo := max(0, end-tc.pageSize)
+				return history.HistoryPage{Messages: msgs[lo:end], Older: strconv.Itoa(lo), More: lo > 0}, nil, true
+			}
+			ht := newHistoryTest(t, src)
+			ht.cfg.Sources[0].PageLimit = 0
+			configureMentions(t, ht, true, tc.context)
+			resumeAnchorSearch(t, ht, history.HistoryAnchor{Chat: "g", Position: "100", At: msgs[100].At, Mention: true})
+			st, got := ht.state("g"), ht.kept("g")
+			if tc.bot || tc.all {
+				if len(got) != 0 || st.Written != 0 || src.pages != 1 || st.Positions == nil || !slices.Equal(st.Positions.Dropped, []int64{100}) {
+					t.Fatalf("excluded mention kept %v, written %d, queries %+v", got, st.Written, src.queries)
+				}
+			} else if !slices.Equal(got, span(0, 200)) || st.Written != 201 || src.pages != 3 ||
+				src.queries[1].Before != "201" || src.queries[2].Before != "75" {
+				t.Fatalf("kept %v, written %d, queries %+v", got, st.Written, src.queries)
+			}
+			if q := src.queries[0]; q.Around != "100" || q.Limit != 50 || st.State != history.HistoryDone {
+				t.Fatalf("initial query %+v, state %s", q, st.State)
+			}
+		})
+	}
+}
+
+func TestWideMentionOverlapsOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		all  bool
+		want []int
+	}{
+		{"excluded", true, []int{140}},
+		{"accepted", false, span(0, 200)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs := historyConv("g", 201, recentStart(201, time.Minute), time.Minute, 140)
+			msgs[100].MentionedAll, msgs[100].Mentioned = tc.all, !tc.all
+			src := positionalSource("g", msgs)
+			src.info.HistoryPageLimit = 90
+			ht := newHistoryTest(t, src)
+			ht.cfg.Sources[0].PageLimit = 0
+			configureMentions(t, ht, true, 100)
+			src.hook = func(n int, q history.HistoryQuery) (history.HistoryPage, error, bool) {
+				// The owner page splits the mention window without reaching its center.
+				if n == 2 && src.queries[0].Around == "140" {
+					if got := ht.kept("g"); !slices.Equal(got, []int{140}) || q.Around != "100" {
+						t.Fatalf("before validation kept %v, next query %+v", got, q)
+					}
+				}
+				return history.HistoryPage{}, nil, false
+			}
+			resumeAnchorSearch(t, ht,
+				history.HistoryAnchor{Chat: "g", Position: "100", At: msgs[100].At, Mention: true},
+				history.HistoryAnchor{Chat: "g", Position: "140", At: msgs[140].At, Mine: true})
+			st := ht.state("g")
+			if got := ht.kept("g"); !slices.Equal(got, tc.want) || st.Written != len(tc.want) || st.State != history.HistoryDone {
+				t.Fatalf("kept %v, written %d, state %s, queries %+v", got, st.Written, st.State, src.queries)
+			}
+		})
 	}
 }

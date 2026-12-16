@@ -296,6 +296,7 @@ type historyWork struct {
 func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySource, info history.ArchiveSource) error {
 	d.source, d.info, d.halted, d.pausedSince, d.lastOK = src.Name, info, nil, time.Time{}, false
 	d.sourceCfg = src
+	d.pageOverride = src.PageLimit // The first window can be planned before the first gate.
 	name := src.Name
 	d.running.Store(&name)
 	status := d.status(src.Name)
