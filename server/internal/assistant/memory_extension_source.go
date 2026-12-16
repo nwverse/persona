@@ -346,7 +346,7 @@ func (s *Service) nonLeaderProjectContext(ctx context.Context, machine, session,
 
 // recallExtensionMemory recalls extension memory entries for session with an optional explicit project slug.
 func (s *Service) recallExtensionMemory(ctx context.Context, session, tag, project string) []recalledMemory {
-	return s.recallExtensionMemoryFor(ctx, session, memrecall.Query{Tag:tag}, project, "")
+	return s.recallExtensionMemoryFor(ctx, session, memrecall.Query{Tag: tag}, project, "")
 }
 
 // recallExtensionMemoryFor recalls extension memory entries for session (scene 2), applying visibility checks, unchanged memoryRecallMax byte budget, and thin delegation to memrecall (legacy linear scoring by default, or tiered SNR/quota selection when PERSONA_MEMRECALL_SNR is enabled).
@@ -356,7 +356,8 @@ func (s *Service) recallExtensionMemoryFor(ctx context.Context, session string, 
 		return nil
 	}
 	// Enforce visibility and category checks before scoring so hidden or sensitive entries never leak.
-	a := s.assembleExtension(ctx, s.assembleForConversation(ctx, session, assembleRecall), b)
+	f := s.assembleForConversation(ctx, session, assembleRecall)
+	a := s.assembleExtension(ctx, f, b)
 	if len(a.Entries) == 0 {
 		return nil
 	}
@@ -371,9 +372,8 @@ func (s *Service) recallExtensionMemoryFor(ctx context.Context, session string, 
 			string(e.ID), orig.ID, e.Text, orig.Facet, orig.Tags, orig.Categories, e.MemoryExtension, orig.Rank, idx,
 		).WithMatchText(orig.Text).WithOrigin(orig.OriginSpace))
 	}
-	picked := q.Select(
-		memrecall.RecallSNREnabled(os.Getenv),
-		candidates, projectSlug, projectName,
+	picked := q.InSpace(f.Space, f.SpaceKnown, candidates).Select(
+		memrecall.RecallSNREnabled(os.Getenv), candidates, projectSlug, projectName,
 		&s.live.turnRecall, session, memoryRecallMax, normalizeMemoryLine,
 	)
 	var out []recalledMemory

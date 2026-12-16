@@ -173,7 +173,7 @@ func ComputeMatchTier(matched, subjectHits, exactSubjectHits, termCount int, mat
 // single-letter tokens padded only with punctuation).
 func IsDiscriminativeTerm(term string) bool {
 	term = strings.ToLower(strings.TrimSpace(term))
-	if term == "" || (EntityStopwords[term] && (term == "profile" || intent(term) == Auto)) || shortFunctionWords[term] {
+	if term == "" || (EntityStopwords[term] && intent(term) == Auto) || shortFunctionWords[term] {
 		return false
 	}
 	if isASCIIString(term) {
@@ -210,7 +210,9 @@ func IsDiscriminativeTerm(term string) bool {
 }
 
 func matchedDiscriminativeTerm(term string, inText, inStructured bool, textLower string) bool {
-	if !IsDiscriminativeTerm(term) {
+	// A generic scene name in body text alone is still weak evidence on
+	// the project scorer. Explicit channel selection handles those requests.
+	if !IsDiscriminativeTerm(term) || (!inStructured && EntityStopwords[term] && isASCIIString(term)) {
 		return false
 	}
 	if isASCIIString(term) {

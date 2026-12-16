@@ -52,7 +52,7 @@ func TestExactSpaceAndRenderedBudget(t *testing.T) {
 }
 
 func TestExplicitPersonalTerms(t *testing.T) {
-	for _, term := range []string{"个人", "生活", "用户侧写", "personal", "life", "user profile", "個人", "プロフィール"} { // i18n-ignore
+	for _, term := range []string{"个人", "生活", "用户侧写", "personal", "life", "user profile", "profile", "個人", "プロフィール"} { // i18n-ignore
 		if !IsDiscriminativeTerm(term) {
 			t.Error(term)
 		}
@@ -60,4 +60,20 @@ func TestExplicitPersonalTerms(t *testing.T) {
 	if !EntityStopwords["个人"] {
 		t.Fatal("automatic stopword lost")
 	} // i18n-ignore
+}
+
+func TestSpaceIntentUsesVisibleExactTracks(t *testing.T) {
+	entries := []RecallEntry{makeRecallEntry("fact", "fact", "world", []string{"space:demo", "track:life"}, 620, 0)}
+	if (Query{}).InSpace("demo", true, entries).route("", "") != Life {
+		t.Fatal("missing life context")
+	}
+	if (Query{}).InSpace("dem", true, entries).route("", "") != Auto {
+		t.Fatal("prefix selected a channel")
+	}
+	if (Query{}).InSpace("demo", true, entries).route("project", "") != Work {
+		t.Fatal("project did not win")
+	}
+	if (Query{Channel: All}).InSpace("demo", true, entries).route("", "") != All {
+		t.Fatal("explicit channel lost")
+	}
 }

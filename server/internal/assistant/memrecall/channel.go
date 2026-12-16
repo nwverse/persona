@@ -72,6 +72,32 @@ func (e RecallEntry) matchesSpace(term string) bool {
 	return spaceSelector.MatchString(term) && (e.origin == strings.TrimPrefix(term, "space:") || slices.Contains(e.tags, term))
 }
 
+// InSpace infers a default only from visible, exactly scoped evidence.
+// Mixed spaces retain ordinary ranking. Explicit queries and bindings win.
+func (q Query) InSpace(space string, known bool, entries []RecallEntry) Query {
+	if !known || space == "" || q.route("", "") != Auto {
+		return q
+	}
+	inferred := Auto
+	for _, e := range entries {
+		if !e.matchesSpace("space:" + space) {
+			continue
+		}
+		if slices.Contains(e.tags, "track:work") {
+			return q
+		}
+		if slices.Contains(e.tags, "track:life") {
+			inferred = Life
+		} else if inferred == Auto && slices.Contains(e.tags, "track:portrait") {
+			inferred = Portrait
+		}
+	}
+	q.Channel = inferred
+	return q
+}
+
+const renderedCardMax = 768
+
 // Select keeps ordinary searches on the existing scorer and reserves the personal
 // budget only after project resolution. Text already includes provenance.
 func (q Query) Select(snr bool, entries []RecallEntry, slug, name string, ledger *TurnRecallLedger, session string, budget int, norm func(string) string) []SelectedEntry {
@@ -83,6 +109,9 @@ func (q Query) Select(snr bool, entries []RecallEntry, slug, name string, ledger
 		} else {
 			terms = append(terms, term)
 		}
+	}
+	if c == Auto {
+		c = intent(strings.Join(terms, " "))
 	}
 	personal := c == Portrait || c == Life || c == People
 	if personal && intent(strings.Join(terms, " ")) != Auto {
@@ -96,6 +125,9 @@ func (q Query) Select(snr bool, entries []RecallEntry, slug, name string, ledger
 		portrait := strings.HasPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(e.rawID)), memoryExtensionIDPrefix), "portrait:") || slices.Contains(e.tags, "track:portrait")
 		life := slices.Contains(e.tags, "track:life")
 		work := slices.Contains(e.tags, "track:work")
+		if (personal || c == All || portrait || life) && len(e.text) > renderedCardMax {
+			continue
+		}
 		if c == Work && (portrait || life && !work) {
 			continue
 		}
@@ -105,9 +137,6 @@ func (q Query) Select(snr bool, entries []RecallEntry, slug, name string, ledger
 			}
 		}
 		if personal || c == All {
-			if len(e.text) > 768 {
-				continue
-			}
 			hits, _, _ := ScoreEntry(e.MatchText(), e.facet, e.tags, e.categories, terms)
 			if len(terms) > 0 && hits == 0 {
 				continue

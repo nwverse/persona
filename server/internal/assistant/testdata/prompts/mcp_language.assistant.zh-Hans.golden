@@ -5608,7 +5608,7 @@
   },
   {
     "name": "decisions_query",
-    "description": "记忆 channel auto|work|portrait|life|people|all。tag 或 space:<slug>。scope.personal 优先画像",
+    "description": "记忆 channel auto|work|portrait|life|people|all。tag=space:slug。scope.personal 优先画像",
     "input_schema": {
       "type": "object",
       "properties": {

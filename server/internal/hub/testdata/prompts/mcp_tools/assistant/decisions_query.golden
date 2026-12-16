@@ -1,6 +1,6 @@
 {
   "name": "decisions_query",
-  "description": "memory[] channel auto|work|portrait|life|people|all; tag or space:<slug>; scope.personal favors portraits",
+  "description": "memory[] channel auto|work|portrait|life|people|all; tag=space:slug; scope.personal favors portraits",
   "input_schema": {
     "type": "object",
     "properties": {

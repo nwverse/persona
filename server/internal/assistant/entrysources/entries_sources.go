@@ -214,7 +214,14 @@ func (c *Component) Tool(ctx context.Context, machine, session, name string, arg
 			if p.By != "" || p.Trust != "" || (p.Status != "" && p.Status != "active") {
 				memoryOmitted = "ledger_filters"
 			} else {
-				recalled = c.host.RecallExtensionMemory(ctx, machine, session, p.Project, RecallQuery{Tag: p.Tag, Channel: p.Channel, Personal: p.Scope != nil && p.Scope.Personal != nil && *p.Scope.Personal})
+				q := RecallQuery{Tag: p.Tag, Channel: p.Channel}
+				if p.Scope != nil {
+					q.Personal = p.Scope.Personal != nil && *p.Scope.Personal
+					if len(p.Scope.Project) > 0 {
+						q.Channel = memrecall.Work
+					}
+				}
+				recalled = c.host.RecallExtensionMemory(ctx, machine, session, p.Project, q)
 			}
 			if len(recalled) > 0 {
 				delivered := make([]proto.AssistantEntry, 0, len(recalled))
