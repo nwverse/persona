@@ -35,10 +35,8 @@ func TestMainWriteBoundaryClaudeHooks(t *testing.T) {
 	n, fh, cwd, repo := newMainWriteBoundaryNode(t, proto.AssistantWriteEnforce)
 	handle := func(tool, actualCwd string, input any) string {
 		t.Helper()
-		raw, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse", "session_id": testThread, "cwd": actualCwd,
-			"tool_name": tool, "tool_use_id": "call_write", "tool_input": input, "permission_mode": proto.ModeBypass,
-		})
+		raw, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: testThread, Cwd: actualCwd, ToolName: tool, ToolUseID: "call_write",
+			ToolInput: hookFixturePayload(input), PermissionMode: proto.ModeBypass})
 		res, err := n.handleHook(context.Background(), sockRequest{Input: raw})
 		if err != nil {
 			t.Fatal(err)

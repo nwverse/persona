@@ -1,10 +1,12 @@
 package execpolicy
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
 func TestSnapshotIsDetachedAndInvalidationFencesLateFetch(t *testing.T) {
@@ -43,5 +45,35 @@ func TestSnapshotIsDetachedAndInvalidationFencesLateFetch(t *testing.T) {
 	}
 	if b := store.Launch("session"); !b.OSSandbox || len(b.WritableRoots) != 0 {
 		t.Fatalf("unverified launch: %+v", b)
+	}
+}
+
+func TestUnknownPolicyProtectsFilesAndCommandsUntilVerifiedOff(t *testing.T) {
+	var store PolicyStore
+	home := t.TempDir()
+	write := func(b writeboundary.Boundary) writeboundary.Decision {
+		return b.CheckPaths(home, []string{filepath.Join(home, "notes")})
+	}
+	command := func(b writeboundary.Boundary) writeboundary.Decision { return b.CheckCommand(home, "touch notes") }
+	read := func(b writeboundary.Boundary) writeboundary.Decision { return b.CheckCommand(home, "ls") }
+	check := func(s Snapshot, op func(writeboundary.Boundary) writeboundary.Decision) writeboundary.Decision {
+		return s.Check(true, false, home, func(proto.AssistantWriteBoundary) []string {
+			t.Fatal("read writable roots without verified protection")
+			return nil
+		}, "unknown", op)
+	}
+	unknown := store.Snapshot()
+	for _, op := range []func(writeboundary.Boundary) writeboundary.Decision{write, command} {
+		d := check(unknown, op)
+		if d.Action() != writeboundary.Deny || d.Reason() != "unknown" {
+			t.Fatalf("unverified write: %v", d)
+		}
+	}
+	if d := check(unknown, read); d.Action() == writeboundary.Deny || d.Action() == writeboundary.Confirm {
+		t.Fatal("read blocked")
+	}
+	off, _, _ := store.Publish(unknown, proto.AssistantLark{}, time.Now())
+	if d := check(off, write); d.Action() == writeboundary.Deny {
+		t.Fatal("verified off treated as unknown")
 	}
 }

@@ -29,8 +29,7 @@ func TestWriteBoundaryWithoutAPolicy(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "notes.txt")
 	cwd := t.TempDir()
 	hook := func(tool string, input map[string]any) json.RawMessage {
-		b, _ := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input,
-			"session_id": "wb-no-policy", "cwd": cwd})
+		b, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", ToolName: tool, ToolInput: hookFixturePayload(input), SessionID: "wb-no-policy", Cwd: cwd})
 		return b
 	}
 	decision := func(t *testing.T, input json.RawMessage, protected bool) string {

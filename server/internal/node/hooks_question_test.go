@@ -35,11 +35,9 @@ func TestClaudeQuestionPreToolUseDoesNotWaitForPhone(t *testing.T) {
 	fakeAgent(t)
 	n := codexTestNode(t)
 	withCancelHub(t, n)
-	done := runHookAsync(t, n, map[string]any{
-		"hook_event_name": "PreToolUse", "session_id": decidedSession, "tool_name": "AskUserQuestion",
-		"tool_input": map[string]any{"questions": []any{map[string]any{"question": "Which?", "header": "Pick",
-			"options": []any{map[string]any{"label": "A"}, map[string]any{"label": "B"}}}}},
-	})
+	done := runHookAsync(t, n, hookInput{HookEventName: "PreToolUse", SessionID: decidedSession, ToolName: "AskUserQuestion",
+		ToolInput: hookFixturePayload(map[string]any{"questions": []any{map[string]any{"question": "Which?", "header": "Pick",
+			"options": []any{map[string]any{"label": "A"}, map[string]any{"label": "B"}}}}})})
 	select {
 	case out := <-done:
 		if out != nil {
@@ -85,10 +83,8 @@ func TestClaudeQuestionTerminalAnswerWithdrawsPhoneCard(t *testing.T) {
 	if _, err := n.handleHook(context.Background(), sockRequest{Input: pre}); err != nil {
 		t.Fatal(err)
 	}
-	done := runHookAsync(t, n, map[string]any{
-		"hook_event_name": "PermissionRequest", "session_id": decidedSession, "tool_name": "AskUserQuestion",
-		"tool_input": map[string]any{"questions": questions},
-	})
+	done := runHookAsync(t, n, hookInput{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "AskUserQuestion",
+		ToolInput: hookFixturePayload(map[string]any{"questions": questions})})
 	waitFor(t, "the phone card", func() bool { asked, _ := h.counts(); return asked == 1 })
 	postInput, _ := json.Marshal(map[string]any{
 		"questions": questions, "answers": map[string]string{"Which?": "A"},
@@ -414,10 +410,8 @@ func TestClaudeQuestionLateReceiptDoesNotCancelNextIdenticalQuestion(t *testing.
 			}
 		}
 	}
-	done := runHookAsync(t, n, map[string]any{
-		"hook_event_name": "PermissionRequest", "session_id": "s1", "tool_name": "AskUserQuestion",
-		"tool_input": map[string]any{"questions": questions},
-	})
+	done := runHookAsync(t, n, hookInput{HookEventName: "PermissionRequest", SessionID: "s1", ToolName: "AskUserQuestion",
+		ToolInput: hookFixturePayload(map[string]any{"questions": questions})})
 	waitFor(t, "the second card", func() bool { return len(fh.interactions()) == 2 })
 	postInput, _ := json.Marshal(map[string]any{"questions": questions, "answers": map[string]string{"Which?": "A"}})
 	post, _ := json.Marshal(hookInput{HookEventName: "PostToolUse", SessionID: "s1", ToolName: "AskUserQuestion",

@@ -187,8 +187,8 @@ func TestWriteBoundarySeed(t *testing.T) {
 			if tc.after.IsZero() {
 				return
 			}
-			raw, _ := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "tool_name": "Edit", "session_id": "fresh-conversation",
-				"cwd": t.TempDir(), "tool_input": map[string]any{"file_path": filepath.Join(t.TempDir(), "notes.txt"), "old_string": "a", "new_string": "b"}})
+			raw, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", ToolName: "Edit", SessionID: "fresh-conversation", Cwd: t.TempDir(),
+				ToolInput: hookFixturePayload(map[string]any{"file_path": filepath.Join(t.TempDir(), "notes.txt"), "old_string": "a", "new_string": "b"})})
 			resp, err := n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: raw, WriteBoundary: true})
 			if err != nil {
 				t.Fatal(err)

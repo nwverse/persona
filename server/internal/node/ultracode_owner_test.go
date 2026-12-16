@@ -59,13 +59,12 @@ func TestReportOnlyAfterSessionStartWithSourceKeepsReporting(t *testing.T) {
 			rec := hookHub(t, n)
 			puts := recordPuts(n.state)
 			report := func(event, reply string) {
-				in := map[string]any{"hook_event_name": event, "session_id": reportSession, "cwd": "/work/project",
-					"transcript_path": "/work/t.jsonl"}
+				in := hookInput{HookEventName: event, SessionID: reportSession, Cwd: "/work/project", TranscriptPath: "/work/t.jsonl"}
 				if event == "SessionStart" {
-					in["source"] = source
+					in.Source = source
 				}
 				if reply != "" {
-					in["last_assistant_message"] = reply
+					in.LastAssistantMessage = reply
 				}
 				b, _ := json.Marshal(in)
 				if out, _ := n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: b}); out != nil {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -434,8 +435,7 @@ func hookHub(t *testing.T, n *Node) *hookEvents {
 }
 
 func reportInput(event, sid, tool string) json.RawMessage {
-	b, _ := json.Marshal(map[string]any{"hook_event_name": event, "session_id": sid, "tool_name": tool, "cwd": "/work/project",
-		"transcript_path": "/work/t.jsonl", "message": "m"})
+	b, _ := json.Marshal(hookInput{HookEventName: event, SessionID: hookwire.SessionID(sid), ToolName: tool, Cwd: "/work/project", TranscriptPath: "/work/t.jsonl", Message: "m"})
 	return b
 }
 
@@ -520,7 +520,7 @@ func TestReportOnlyDrivesTheTurnCounters(t *testing.T) {
 	n.hooks = newHookTurns()
 	rec := hookHub(t, n)
 	report := func(sid, event, reply string) {
-		b, _ := json.Marshal(map[string]any{"hook_event_name": event, "session_id": sid, "last_assistant_message": reply})
+		b, _ := json.Marshal(hookInput{HookEventName: event, SessionID: hookwire.SessionID(sid), LastAssistantMessage: reply})
 		_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: b})
 	}
 
