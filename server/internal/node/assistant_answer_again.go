@@ -1,16 +1,10 @@
 package node
 
 import (
-	"context"
-
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-func (n *Node) answerAgainCurrent(ctx context.Context, id string) error {
-	return turnresume.AnswerAgainCurrent(ctx, n, id, turnresume.AnswerAgainFrom(ctx))
-}
 
 func (n *Node) StopCause(id string) proto.StopCause            { return n.stopCause(id) }
 func (n *Node) Refusal(code, reason string) error              { return refusal(code, reason, nil) }
