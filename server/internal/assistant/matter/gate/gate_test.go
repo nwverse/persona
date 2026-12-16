@@ -92,3 +92,19 @@ func TestMatterDateScope(t *testing.T) {
 		}
 	}
 }
+
+func TestMatterParkRefusalOnlyShowsCurrentStreak(t *testing.T) {
+	prior := []string{"unrelated", "first", "second"}
+	next := "third"
+	err := gate.StreakExceeded(3, &next, len(prior), func(i int) (time.Time, *string) {
+		return time.Unix(int64(i), 0), &prior[i]
+	})
+	if err == nil || !json.Valid([]byte(err.Error())) || strings.Contains(err.Error(), "unrelated") {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"park_streak_exceeded", "first", "second", "third", "needs_user"} {
+		if !strings.Contains(err.Error(), part) {
+			t.Fatalf("missing %q in %v", part, err)
+		}
+	}
+}
