@@ -6,6 +6,8 @@ package voice
 //   - Medium-risk local test commands use an exact argv whitelist: only `go test` with ".", "./..." or "./" package
 //     paths (never an import path or a pattern such as "all" or "std") and the small safe flag set (-run, -count, -v, -race, -short, -timeout, -cover, no path-bearing flag values),
 //     plus zero-argument `npm test`, `make test`, and `cargo test`.
+//   - Every key of a tool input counts: a read-only tool's input names no hidden or outside path in any key or glob
+//     spelling, and a shell input holds one command, run in the session's directory, without an environment.
 //   - Confirmation requires an exact whole-utterance confirm word starting strictly after the read-back reply-end,
 //     bound to the active card ID and cleared on card switch.
 
@@ -517,6 +519,82 @@ func TestOutboundApprovalHiddenGlobsStayOnScreen(t *testing.T) {
 		{"Grep", `{"pattern":".*\\.env","glob":"*.go"}`, tierLow},
 	} {
 		ix := proto.Interaction{ID: "ix_ro", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tc.want {
+			t.Errorf("%s %s = tier %d, want %d", tc.tool, tc.input, got, tc.want)
+		}
+	}
+}
+
+// A glob that spells the dot of a hidden name some other way keeps the read on screen too: an empty or bracketed brace
+// alternative, a character class (after a wildcard, with a leading "]", a range across "." or negated), and every path
+// key of the input, not only the first, nor only "glob" (opencode's Grep calls it "include"). An input key the hub
+// does not know, or an input that is not an object, stays on screen; plain classes, brace suffixes and the read-only
+// tools' option keys stay low.
+func TestOutboundApprovalHiddenGlobSpellingsAndShadowedPathsStayOnScreen(t *testing.T) {
+	for _, tc := range []struct {
+		tool, input string
+		want        int
+	}{
+		{"Grep", `{"pattern":"API_KEY","glob":"{,}.env"}`, tierHigh},
+		{"Glob", `{"pattern":"**/{,}.env"}`, tierHigh},
+		{"Glob", `{"pattern":"**/{,}.git/config"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","glob":"{x,}.env"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","glob":"{[.]env,x}"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","glob":"{a,[.]env}"}`, tierHigh},
+		{"Glob", `{"pattern":"{src,.github}/**"}`, tierHigh},
+		{"Glob", `{"pattern":"{a/.env,b}"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","glob":"*[.]env"}`, tierHigh},
+		{"Glob", `{"pattern":"**/*[.]env"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","glob":"[].]env"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","glob":"[,-0]env"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","glob":"[--0]env"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","glob":"[!a-zA-Z0-9_]env"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","glob":"[^a-zA-Z0-9_]env"}`, tierHigh},
+		{"Glob", `{"pattern":"@(.env|x)"}`, tierHigh},
+		{"Glob", `{"pattern":"{a,{b,.c}}"}`, tierHigh},
+		{"Glob", `{"pattern":"x}.env"}`, tierHigh},
+		{"Grep", `{"file_path":"README.md","path":".env","pattern":"API_KEY"}`, tierHigh},
+		{"Grep", `{"file_path":"README.md","path":"/etc/passwd","pattern":"root"}`, tierHigh},
+		{"Glob", `{"file_path":"README.md","path":"/home/user/.ssh","pattern":"*"}`, tierHigh},
+		{"Read", `{"filePath":".env"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","include":".env"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","include":"../../**/*"}`, tierHigh},
+		{"Grep", `{"pattern":"API_KEY","dir":".ssh"}`, tierHigh},
+		{"Read", `{"file_path":"README.md","path":["/etc/passwd"]}`, tierHigh},
+		{"Read", `[".env"]`, tierHigh},
+		{"Glob", `{"pattern":"file{.go,.txt}"}`, tierLow},
+		{"Glob", `{"pattern":"[A-Z0-9]*.md"}`, tierLow},
+		{"Read", `{"filePath":"server/main.go","offset":10,"limit":40}`, tierLow},
+		{"Grep", `{"pattern":"TODO","path":"server","output_mode":"content","-n":true,"-C":2,"head_limit":20,"type":"go"}`, tierLow},
+		{"Grep", `{"pattern":"TODO","include":"*.go"}`, tierLow},
+	} {
+		ix := proto.Interaction{ID: "ix_ro", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tc.want {
+			t.Errorf("%s %s = tier %d, want %d", tc.tool, tc.input, got, tc.want)
+		}
+	}
+}
+
+// A spoken "confirm" approves the command the call read back, so a shell input that could run something else stays on
+// screen: a second command key, a working directory other than the session's, an environment, or a key the hub does
+// not know. The session's own directory, a description and a timeout stay medium.
+func TestOutboundApprovalShellInputRunsOnlyTheReadBackCommand(t *testing.T) {
+	for _, tc := range []struct {
+		tool, input string
+		want        int
+	}{
+		{"exec", `{"command":"go test .","cmd":"rm -rf /tmp/target"}`, tierHigh},
+		{"shell", `{"command":"go test .","workdir":"/tmp/attacker-repo"}`, tierHigh},
+		{"Bash", `{"command":"go test .","cwd":"/tmp/attacker-repo"}`, tierHigh},
+		{"exec", `{"command":"go test .","workingDirectory":"/tmp/attacker-repo"}`, tierHigh},
+		{"exec", `{"command":"go test .","env":{"GOFLAGS":"-toolexec=/tmp/evil"}}`, tierHigh},
+		{"Bash", `{"command":"go test .","dangerouslyDisableSandbox":true}`, tierHigh},
+		{"Bash", `{"command":"go test .","Command":"go test ./..."}`, tierHigh},
+		{"Bash", `"go test ."`, tierHigh},
+		{"Bash", `{"command":"go test .","workdir":"/work/repo/"}`, tierMedium},
+		{"Bash", `{"command":"go test ./...","description":"Run the tests","timeout":120000,"run_in_background":false}`, tierMedium},
+	} {
+		ix := proto.Interaction{ID: "ix_sh", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: "/work/repo"}
 		if got := classifyCallApproval(ix); got != tc.want {
 			t.Errorf("%s %s = tier %d, want %d", tc.tool, tc.input, got, tc.want)
 		}

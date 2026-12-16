@@ -1,6 +1,7 @@
 package urgentcall
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -386,15 +388,18 @@ func (c *Component) SettingEntries(register func(
 				return "", "", "", nil, nil, errors.New("no matching auto-tightening entry (get lists them)")
 			}
 			rec := set.AutoTightenings[idx]
-			ruleText := rec.Rule // the card names a rule it turns back on by its words, its id only when it is gone
+			rule, ruleFound := Rule{}, false
 			if i := slices.IndexFunc(set.Rules, func(r Rule) bool { return r.ID == rec.Rule }); i >= 0 {
-				if text := RuleText(set.Rules[i], c.Language(ctx)); text != "" {
-					ruleText = text
-				}
+				rule, ruleFound = set.Rules[i], true
 			}
 			beforeVal, afterVal := undoTightenPreview(rec)
 			return "", beforeVal, afterVal,
 				func(l i18n.Lang) string {
+					// The card names a rule it turns back on by its words in the card's language, its id only when it is gone.
+					ruleText := rec.Rule
+					if ruleFound {
+						ruleText = cmp.Or(RuleText(rule, answerlang.Of(string(l))), rec.Rule)
+					}
 					return i18n.T(l, "assistant-settings_tool.change_urgent_call_auto_tightenings_undo", i18n.Args{
 						"effect": undoTightenEffectText(l, rec, ruleText),
 					})

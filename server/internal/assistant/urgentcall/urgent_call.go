@@ -2,6 +2,7 @@ package urgentcall
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -259,7 +260,9 @@ func (q *Quiet) InQuiet(at time.Time) bool {
 	return now >= start || now < end
 }
 
-// Settings is the stored setting, or the default (off) before the owner changed it.
+// Settings is the stored setting, or the default (off) before the owner changed it. A stored document that does not
+// decode or pass Check reads as the default too, so calls stay off while Settings still opens and the owner's PUT
+// replaces it (replaceSettings); only a store that cannot be read is an error.
 func (c *Component) Settings(ctx context.Context) (CallSettings, error) {
 	set := defaultSettings()
 	st := c.host.Store()
@@ -268,6 +271,10 @@ func (c *Component) Settings(ctx context.Context) (CallSettings, error) {
 	}
 	var stored CallSettings
 	found, err := st.Setting(ctx, SettingsKey, &stored)
+	if undecodable(found, err) {
+		c.host.Logf("assistant: %s does not decode: urgent calls stay off", SettingsKey)
+		return set, nil
+	}
 	if err != nil || !found {
 		return set, err
 	}
@@ -276,6 +283,15 @@ func (c *Component) Settings(ctx context.Context) (CallSettings, error) {
 		return set, nil
 	}
 	return stored, nil
+}
+
+// undecodable: the store found the stored document and could not decode it as CallSettings. db.DB's Setting and
+// SettingWithRevision report found with the JSON error then, and a failed query as not found; the error type is
+// checked as well, so a store that reports found with a read error is still an error.
+func undecodable(found bool, err error) bool {
+	var typeErr *json.UnmarshalTypeError
+	var syntaxErr *json.SyntaxError
+	return found && (errors.As(err, &typeErr) || errors.As(err, &syntaxErr))
 }
 
 // On: the owner turned urgent calls on (a store that cannot be read counts as off).
@@ -353,8 +369,8 @@ func (c *Component) writeSettings(ctx context.Context, replace bool, edit func(*
 		} else {
 			found, err = st.Setting(ctx, SettingsKey, &stored)
 		}
-		// A store that found the row and still failed could not decode it, which a replace treats as invalid.
-		if err != nil && (!replace || !found) {
+		// A document that does not decode is invalid like one that fails Check; any other error is the store's.
+		if err != nil && !undecodable(found, err) {
 			return CallSettings{}, err
 		}
 		set, invalid := defaultSettings(), false

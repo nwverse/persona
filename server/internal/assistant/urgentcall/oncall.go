@@ -250,7 +250,7 @@ func (s *Component) redactOncallNotice(ctx context.Context, conv, title, body st
 // enqueueObserveRetries keeps fresh qualifying oncall items in a bounded in-memory retry queue
 // when ObserveOncallInbox hits a transient settings or runtime read error (MF-2).
 // Once maxObserveRetries is reached, it sends a generic body-free P0 fallback push and logs only the reason; so does an
-// item the full queue pushes out, rather than vanishing.
+// item the full queue pushes out, rather than vanishing (observeFallback: not one the owner handled meanwhile).
 func (s *Component) enqueueObserveRetries(ctx context.Context, items []assistantwire.UrgentCallOncallInput, now time.Time, reason string) {
 	var exhausted, evicted []assistantwire.UrgentCallOncallInput
 	scheduled := 0
@@ -300,19 +300,24 @@ func (s *Component) enqueueObserveRetries(ctx context.Context, items []assistant
 		s.wakeUrgent()
 	}
 	if len(evicted) > 0 {
-		s.host.Logf("assistant: urgent_call oncall observe retry queue full: %d item(s) sent the fallback push (reason=%s)", len(evicted), reason)
+		s.host.Logf("assistant: urgent_call oncall observe retry queue full: %d item(s) left the queue for the fallback push (reason=%s)", len(evicted), reason)
 	}
 	for _, in := range exhausted {
-		s.observeFallback(ctx, in, reason)
+		s.observeFallback(ctx, in, reason, now)
 	}
 	for _, in := range evicted {
-		s.observeFallback(ctx, in, "retry_queue_full")
+		s.observeFallback(ctx, in, "retry_queue_full", now)
 	}
 }
 
 // observeFallback ends an observation retry that will not run again with a body-free P0 push: settings or the exit
-// policy could not be read, so it never carries card text or names.
-func (s *Component) observeFallback(ctx context.Context, in assistantwire.UrgentCallOncallInput, reason string) {
+// policy could not be read, so it never carries card text or names. A queued item holds the inbox state from when the
+// read failed, so it is looked up again first: one the owner handled while it waited gets no push.
+func (s *Component) observeFallback(ctx context.Context, in assistantwire.UrgentCallOncallInput, reason string, now time.Time) {
+	if s.host.Presence(ctx, now, in.ItemKey).ItemHandled {
+		s.host.Logf("assistant: urgent_call oncall observe fallback skipped (severity=%s reason=%s)", in.Severity, SkipAlreadyHandled)
+		return
+	}
 	machine, conv := string(in.Machine), string(in.Conversation)
 	if machine == "" || conv == "" {
 		m, mainConv := s.host.MainConversation(ctx)
@@ -328,7 +333,7 @@ func (s *Component) observeFallback(ctx context.Context, in assistantwire.Urgent
 		"reason": reason,
 		"rule":   string(assistantwire.UrgentTriggerOncall),
 	})
-	s.host.Logf("assistant: urgent_call oncall observe exhausted (severity=%s reason=%s)", in.Severity, reason)
+	s.host.Logf("assistant: urgent_call oncall observe fallback (severity=%s reason=%s)", in.Severity, reason)
 	// Body-free generic P0 fallback push: we could not read settings/exit-policy, so never leak card text or names.
 	title := textfmt.Cut(i18n.T(s.host.Lang(ctx), "assistant-urgent_call.oncall_title", i18n.Args{
 		"severity": string(in.Severity),
@@ -383,7 +388,8 @@ func (s *Component) drainDueObserveRetries(now time.Time) ([]assistantwire.Urgen
 }
 
 // dropHandledObserveRetries takes the items the owner handled while they waited out of due and the queue: a queued
-// item holds the inbox state from when the read failed, so the item is looked up again before a retry pushes it.
+// item holds the inbox state from when the read failed, so the item is looked up again before a retry pushes it, after
+// the retry has read the settings (that read can be slow, and the owner may handle the card during it).
 func (s *Component) dropHandledObserveRetries(ctx context.Context, due []assistantwire.UrgentCallOncallInput, now time.Time) []assistantwire.UrgentCallOncallInput {
 	var handled []assistantwire.UrgentCallOncallInput
 	due = slices.DeleteFunc(due, func(in assistantwire.UrgentCallOncallInput) bool {
@@ -415,6 +421,12 @@ func (s *Component) nextObserveRetryAt() time.Time {
 // (default 3 min). Handled items cancel any pending escalation. Stale or undated cards push only without scheduling a call.
 // Transient settings or runtime read failures keep fresh items in a bounded retry queue instead of dropping them (MF-2).
 func (s *Component) ObserveOncallInbox(ctx context.Context, items []assistantwire.UrgentCallOncallInput, now time.Time) {
+	s.observeOncall(ctx, items, now, false)
+}
+
+// observeOncall is ObserveOncallInbox; retry: items are due observation retries, whose Handled is from when the read
+// failed (dropHandledObserveRetries).
+func (s *Component) observeOncall(ctx context.Context, items []assistantwire.UrgentCallOncallInput, now time.Time, retry bool) {
 	if len(items) == 0 {
 		return
 	}
@@ -422,6 +434,11 @@ func (s *Component) ObserveOncallInbox(ctx context.Context, items []assistantwir
 	if err != nil {
 		s.enqueueObserveRetries(ctx, items, now, "settings_read_failed")
 		return
+	}
+	if retry {
+		if items = s.dropHandledObserveRetries(ctx, items, now); len(items) == 0 {
+			return
+		}
 	}
 	trig := set.OncallTrigger()
 	var recent []db.UrgentCall
@@ -669,9 +686,8 @@ func (s *Component) deferOrFallbackDue(ctx context.Context, p pendingOncallEscal
 // entry with backoff and fall back to a P0 push after maxEscalationAttempts (R3, MF-2).
 func (s *Component) processPendingEscalations(ctx context.Context, now time.Time) time.Time {
 	dueObserve, obsNext := s.drainDueObserveRetries(now)
-	dueObserve = s.dropHandledObserveRetries(ctx, dueObserve, now)
 	if len(dueObserve) > 0 {
-		s.ObserveOncallInbox(ctx, dueObserve, now)
+		s.observeOncall(ctx, dueObserve, now, true)
 		obsNext = s.nextObserveRetryAt()
 	}
 	rt, err := s.loadRuntime(ctx)

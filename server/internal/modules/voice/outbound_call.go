@@ -162,9 +162,11 @@ var readOnlyToolRe = lazyre.New(`(?i)^(?:read|grep|glob|ls)$`)
 //   - tierHigh: any hub DecisionClass, Private, OwnerProposal, ApprovalBatchID, OutwardWrite, MessagePreview,
 //     Secret, form fields, requiresScreenConfirm, all plans (IxPlan), all file-write tools (hub cannot verify
 //     node-side symlink realpaths), or any command outside the exact local-test argv whitelist.
-//   - tierLow: voiceAnswerable questions, manager-verified ReadOnlyCommand, or workspace-scoped Read/Grep/Glob/LS.
+//   - tierLow: voiceAnswerable questions, manager-verified ReadOnlyCommand, or workspace-scoped Read/Grep/Glob/LS whose
+//     every input key is known and checked (isSafeReadOnlyToolInput).
 //   - tierMedium: raw-character-checked exact local test commands (`go test` with safe flags + "./" package paths,
-//     or zero-argument `npm test` / `make test` / `cargo test`).
+//     or zero-argument `npm test` / `make test` / `cargo test`), the input's only command, run in the session's
+//     directory without an environment of its own (shellToolCommand).
 func classifyCallApproval(ix proto.Interaction) int {
 	if requiresScreenConfirm(ix) || ix.OutwardWrite || ix.MessagePreview != nil || ix.Secret || len(ix.Fields) > 0 ||
 		ix.DecisionClass.Valid() || ix.Private || ix.OwnerProposal || ix.ApprovalBatchID != "" {
@@ -195,8 +197,7 @@ func classifyCallApproval(ix proto.Interaction) int {
 			// and spoken read-back only names the path without the file contents.
 			return tierHigh
 		case "bash", "shell", "exec", "command":
-			cmd := extractToolCommand(ix.ToolInput)
-			if isSafeLocalTestOrBuildCommand(cmd) {
+			if cmd, ok := shellToolCommand(ix.Cwd, ix.ToolInput); ok && isSafeLocalTestOrBuildCommand(cmd) {
 				return tierMedium
 			}
 			return tierHigh
@@ -291,47 +292,6 @@ func isSafeWorkspaceWritePath(cwd, target string) bool {
 		return false
 	}
 	return true
-}
-
-// isSafeReadOnlyToolInput ensures read-only tools (Read, Grep, Glob, LS) stay inside cwd,
-// never traverse outside via glob/pattern (L-6), and never auto-read hidden dot-files such as .env or .git/config,
-// whether a path, a Grep glob or a Glob pattern names them. tool is the lower-case tool name: Grep's pattern is a
-// regular expression, not a path, so only the outside-the-workspace checks see it.
-func isSafeReadOnlyToolInput(cwd, tool string, raw json.RawMessage) bool {
-	if p := extractToolPath(raw); p != "" {
-		if !pathWithinWorkspace(cwd, p) || hasDotSegment(cwd, p) {
-			return false
-		}
-	}
-	for _, key := range []string{"pattern", "glob"} {
-		pat := extractToolInputField(raw, key)
-		if pat == "" {
-			continue
-		}
-		if strings.HasPrefix(pat, "/") || strings.HasPrefix(pat, "~") || filepath.IsAbs(pat) ||
-			pat == ".." || strings.Contains(pat, "..") || strings.ContainsRune(pat, '\x00') {
-			return false
-		}
-		if (key == "glob" || tool == "glob") && globNamesHidden(pat) {
-			return false
-		}
-	}
-	return true
-}
-
-// globNamesHidden reports whether a glob spells out a hidden (dot-prefixed) name in one of its path segments: ".env",
-// "**/.env*", ".git/**", "\.env", "{.env,x}", "{x,.env}" or "[.]env"; any brace alternative that starts with a dot
-// counts. A "." segment is the current directory ("./src/**/*.go"), and ".." is refused before this. Wildcards do not
-// count: "*" and "?" match ordinary names too.
-func globNamesHidden(pattern string) bool {
-	for _, seg := range strings.FieldsFunc(pattern, func(r rune) bool { return r == '/' || r == '\\' }) {
-		class, _, _ := strings.Cut(seg, "]")
-		if seg != "." && (strings.HasPrefix(seg, ".") || strings.Contains(seg, "{.") || strings.Contains(seg, ",.") ||
-			(strings.HasPrefix(seg, "[") && strings.Contains(class, "."))) {
-			return true
-		}
-	}
-	return false
 }
 
 func hasDotSegment(cwd, target string) bool {

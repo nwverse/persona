@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -242,11 +243,15 @@ type pgFlakyStore struct {
 	failRuntimeNext  int
 	failSettingsNext int
 	failCallsNext    int
+	// onSettingsRead runs once, during the first urgent-call settings read that does not fail, as the owner acting
+	// while the read is under way.
+	onSettingsRead func()
 }
 
 func (f *pgFlakyStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	f.mu.Lock()
 	fail := false
+	var during func()
 	switch key {
 	case runtimeSettingsKey:
 		if f.failRuntimeNext > 0 {
@@ -257,11 +262,16 @@ func (f *pgFlakyStore) Setting(ctx context.Context, key string, out any) (bool, 
 		if f.failSettingsNext > 0 {
 			f.failSettingsNext--
 			fail = true
+		} else {
+			during, f.onSettingsRead = f.onSettingsRead, nil
 		}
 	}
 	f.mu.Unlock()
 	if fail {
 		return false, context.DeadlineExceeded
+	}
+	if during != nil {
+		during()
 	}
 	return f.DB.Setting(ctx, key, out)
 }
@@ -865,10 +875,11 @@ func TestPGOwnerPutReplacesInvalidStoredSettings(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
 		what   string
-		stored map[string]any
+		stored any
 	}{
 		{"a daily cap out of range", map[string]any{"enabled": true, "daily_cap": urgentCapMax + 5, "retry_minutes": RetryDefault}},
 		{"a field that does not decode", map[string]any{"enabled": "yes", "daily_cap": 3}},
+		{"an array, not an object", []any{"not", "an", "object"}},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			database := openUrgentPG(t)
@@ -1010,6 +1021,165 @@ func TestPGUndoCardNamesTheRuleItTurnsBackOn(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		if text := card(lang); !strings.Contains(text, "Example production outage") || strings.Contains(text, "r_example") {
 			t.Errorf("lang=%s undo card = %q, want the rule's words and not its id", lang, text)
+		}
+	}
+}
+
+// A stored document that does not decode (one a newer version wrote before a rollback, say) reads as the defaults with
+// calls off, like one that fails Check, and not as a store error: GET answers so Settings can open and the owner can
+// replace it, persona_settings can list the rules, and a card that arrives meanwhile is not taken for a failed read,
+// retried and ended with a fallback push.
+func TestPGUndecodableStoredSettingsReadAsOff(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		what   string
+		stored any
+	}{
+		{"a field of the wrong type", map[string]any{"enabled": "yes", "daily_cap": 3}},
+		{"an array, not an object", []any{"not", "an", "object"}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			database := openUrgentPG(t)
+			if err := database.PutSetting(ctx, SettingsKey, tc.stored); err != nil {
+				t.Fatal(err)
+			}
+			c, h := bootPGUrgent(t, database, time.UTC)
+			if set, err := c.Settings(ctx); err != nil || set.Enabled {
+				t.Fatalf("Settings = enabled %v, error %v; want the defaults, off, and no error", set.Enabled, err)
+			}
+			w := httptest.NewRecorder()
+			c.getUrgentSettings(w, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/urgent-call", nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET = %d %s, want 200 so Settings opens", w.Code, strings.TrimSpace(w.Body.String()))
+			}
+			if summary, err := c.FormatRulesSummary(ctx); err != nil || !strings.Contains(summary, "Urgent calls are off") {
+				t.Fatalf("FormatRulesSummary = %q, %v", summary, err)
+			}
+			t0 := time.Date(2026, 12, 17, 1, 0, 0, 0, time.UTC)
+			untrusted := freshOncallInput("lark:undecodable-settings", connectorwire.OncallSeverityP0, t0.Add(-time.Minute))
+			untrusted.SenderApp = "cli_untrusted_bot"
+			c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{untrusted}, t0)
+			for i := 1; i <= maxObserveRetries; i++ {
+				c.processPendingEscalations(ctx, t0.Add(time.Duration(i)*observeRetryBackoff))
+			}
+			if len(c.observeRetry) != 0 || len(h.pushes) != 0 {
+				t.Fatalf("a card arriving while the stored settings do not decode: queue=%d pushes=%d, want neither", len(c.observeRetry), len(h.pushes))
+			}
+		})
+	}
+}
+
+// Only a found row's JSON decoding error makes the stored settings undecodable (read as off, replaced by the owner's
+// PUT); a store that reports the row found with any other error has failed to read it.
+func TestUndecodableIsOnlyAFoundRowsDecodingError(t *testing.T) {
+	syntaxErr := json.Unmarshal([]byte("{"), &CallSettings{})
+	for _, tc := range []struct {
+		found bool
+		err   error
+		want  bool
+	}{
+		{true, &json.UnmarshalTypeError{Value: "string"}, true},
+		{true, fmt.Errorf("decode: %w", &json.UnmarshalTypeError{Value: "array"}), true},
+		{true, syntaxErr, true},
+		{false, &json.UnmarshalTypeError{Value: "string"}, false},
+		{true, context.DeadlineExceeded, false},
+		{true, nil, false},
+	} {
+		if got := undecodable(tc.found, tc.err); got != tc.want {
+			t.Errorf("undecodable(%v, %v) = %v, want %v", tc.found, tc.err, got, tc.want)
+		}
+	}
+}
+
+// The owner handles a card while its observation retry is reading the settings. The retry looks the card up again after
+// that read, so it neither pushes the card nor schedules its call.
+func TestPGObserveRetrySkipsCardHandledDuringItsSettingsRead(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, nil)
+	c, h := bootPGFlaky(t, database)
+	t0 := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
+	h.store.mu.Lock()
+	h.store.failSettingsNext = 1
+	h.store.onSettingsRead = func() { h.presence = assistantwire.UrgentCallPresence{ItemHandled: true} }
+	h.store.mu.Unlock()
+	c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{freshOncallInput("lark:handled-during-read", connectorwire.OncallSeverityP0, t0.Add(-time.Minute))}, t0)
+	if len(c.observeRetry) != 1 {
+		t.Fatalf("setup: queue=%d, want the card queued", len(c.observeRetry))
+	}
+	c.processPendingEscalations(ctx, t0.Add(observeRetryBackoff))
+	if len(h.pushes) != 0 || len(c.observeRetry) != 0 || len(pendingKeys(t, c)) != 0 {
+		t.Fatalf("a card handled during its retry's settings read: pushes=%d queue=%d pending=%v, want nothing", len(h.pushes), len(c.observeRetry), pendingKeys(t, c))
+	}
+}
+
+// A card the owner handled while it waited in the retry queue gets no fallback push when a burst pushes it out of the
+// full queue: the fallback looks the card up again first, as a retry does.
+func TestPGObserveRetryHandledCardPushedOutOfFullQueueGetsNoFallback(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, nil)
+	c, h := bootPGFlaky(t, database)
+	t0 := time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC)
+	h.store.mu.Lock()
+	h.store.failSettingsNext = 1000
+	h.store.mu.Unlock()
+	c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{freshOncallInput("lark:handled-then-pushed-out", connectorwire.OncallSeverityP0, t0.Add(-time.Minute))}, t0)
+	h.presence = assistantwire.UrgentCallPresence{ItemHandled: true}
+	var burst []assistantwire.UrgentCallOncallInput
+	for i := range maxObserveRetryQueue {
+		burst = append(burst, freshOncallInput(fmt.Sprintf("lark:burst-after-handled-%02d", i), connectorwire.OncallSeverityP0, t0.Add(-time.Minute)))
+	}
+	c.ObserveOncallInbox(ctx, burst, t0.Add(10*time.Second))
+	if slices.ContainsFunc(c.observeRetry, func(r pendingObserveRetry) bool { return r.input.ItemKey == "lark:handled-then-pushed-out" }) {
+		t.Fatal("setup: the burst did not push the handled card out of the queue")
+	}
+	if len(h.pushes) != 0 {
+		t.Fatalf("a handled card pushed out of the full queue got a fallback push: %+v", h.pushes)
+	}
+}
+
+// The undo card names a built-in rule it turns back on in the card's language, which need not be the owner's.
+func TestPGUndoCardNamesBuiltinRuleInTheCardsLanguage(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, nil)
+	now := time.Date(2026, 12, 17, 6, 0, 0, 0, time.UTC)
+	for _, id := range []string{"call_b1", "call_b2"} {
+		if err := database.InsertUrgentCall(ctx, db.UrgentCall{
+			ID: id, MachineID: "hub-box", Conversation: "main_conv",
+			Matter: "m:" + id, Title: "t", Why: WhyRule, RuleID: urgentMoneyLoss, State: CallEnded, Attempt: 1, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, _ := bootPGUrgent(t, database, time.UTC)
+	_, _ = c.RecordCallFeedback(ctx, "call_b1", assistantwire.CallFeedbackPushEnough, now)
+	r, err := c.RecordCallFeedback(ctx, "call_b2", assistantwire.CallFeedbackPushEnough, now)
+	if err != nil || r.AutoTightened == nil || r.AutoTightened.Action != assistantwire.UrgentTightenRuleDisabled {
+		t.Fatalf("setup: want the built-in rule turned off, got %+v %v", r, err)
+	}
+	set, err := c.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(set.Rules, func(r Rule) bool { return r.ID == urgentMoneyLoss })
+	if i < 0 || !set.Rules[i].Builtin || set.Rules[i].Text != "" {
+		t.Fatalf("setup: want the built-in rule with its own words, got %+v", set.Rules)
+	}
+	_, _, _, card, _, err := pgCollectSettingEntries(c)[settings.UrgentCallAutoTighteningsKey].prepare(ctx, "remove", json.RawMessage(`{"rule_id":"money_loss"}`))
+	if err != nil || card == nil {
+		t.Fatalf("remove prepare: %v", err)
+	}
+	seen := map[string]i18n.Lang{}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		words := RuleText(set.Rules[i], answerlang.Of(string(lang)))
+		if other, dup := seen[words]; dup {
+			t.Fatalf("setup: the rule says the same in %s and %s: %q", other, lang, words)
+		}
+		seen[words] = lang
+		if text := card(lang); !strings.Contains(text, words) || strings.Contains(text, urgentMoneyLoss) {
+			t.Errorf("lang=%s undo card = %q, want the rule's words in that language %q and not its id", lang, text, words)
 		}
 	}
 }
