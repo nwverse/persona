@@ -1,6 +1,9 @@
 package shellread
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestStaticDispatch(t *testing.T) {
 	for _, s := range []string{"./tool --help", "/tmp/x --help", "~/bin/run --version", "tool --help > out", "tool --help $(touch x)", "tool $FLAGS", "cat x &", "(ls)", "while true;do ls;done", "LANG=x bash -c 'echo hi' > out", "PATH=x cat x", "f(){ ls; }", "tool <input"} {
@@ -15,7 +18,19 @@ func TestStaticDispatch(t *testing.T) {
 	}
 }
 func TestMetadataShapes(t *testing.T) {
-	for want, lines := range map[bool][]string{true: {"tool --version", "gh -V", "gh a b c --help", "docker ps -h", "kubectl help get pods", "python3 --help"}, false: {"tool -V", "tool help", "tool help a b", "tool a -h", "tool a --help", "shutdown -h", "halt -h", "reboot --version", "kill -h", "sudo --help", "sh -c id", "env --help", "python3 help run", "node -h", "op --help", "git help checkout", "tool help a b c", "tool --help extra", "ls -h", "sort -h", "df -h"}} {
+	for want, lines := range map[bool][]string{
+		true: {
+			"tool --version", "gh -V", "gh a b c --help", "docker ps -h", "kubectl help get pods", "python3 --help",
+			"go version", "helm version", "terraform version", "gh version", "cargo version", "gcloud version",
+		},
+		false: {
+			"tool -V", "tool help", "tool help a b", "tool a -h", "tool a --help", "shutdown -h", "halt -h", "reboot --version",
+			"kill -h", "sudo --help", "sh -c id", "env --help", "python3 help run", "node -h", "op --help", "git help checkout",
+			"tool help a b c", "tool --help extra", "ls -h", "sort -h", "df -h",
+			"go version /bin/ls", "go version -m /bin/ls", "helm version --kubeconfig /tmp/prod",
+			"npm version", "npm version patch", "tool version", "aws version", "brew version",
+		},
+	} {
 		for _, line := range lines {
 			w, ok := SplitStatic(line)
 			if !ok || MetadataQuery(w[0]) != want {
@@ -47,6 +62,8 @@ func TestContainerAndKubeOptions(t *testing.T) {
 			"docker stats --no-stream", "docker logs --since 10m --tail=20 app", "docker logs --since=2025-01-01T12:00:00Z app",
 			"docker ps --format '{{.ID}} | {{.Names}}'", "docker inspect --format '{{.State.Status}}' app", "docker inspect --format='{{.Name}}' app",
 			"kubectl get pods -n demo -o wide", "kubectl logs app --since=5m --tail 10", "kubectl get pods,services -A",
+			"kubectl -n demo get pods", "kubectl -n=demo get pods -o wide",
+			"kubectl --namespace prod logs app --tail 20", "kubectl --namespace=kube-system describe pod coredns",
 		},
 		false: {
 			"docker stats", "docker stats --no-stream=false", "docker logs --since", "docker logs --since bad app", "docker logs --tail app", "docker logs --tail -1 app",
@@ -54,6 +71,10 @@ func TestContainerAndKubeOptions(t *testing.T) {
 			"docker inspect --format '{{.Mounts}}' app", "docker inspect --format '{{json .}}' app", "docker inspect --format '{{.Name}}' --format '{{.Env}}' app",
 			"kubectl get externalsecrets -o yaml", "kubectl get sealedsecrets -A", "kubectl get vaultsecrets", "kubectl get pods,SealedSecrets", "kubectl get sec/x",
 			"kubectl logs app --tail bad", "kubectl logs app --since", "kubectl get pods -n", "kubectl get pods -o", "kubectl get pods -o --raw", "kubectl get pods -o GoTemplateFile=x",
+			"kubectl -n demo get secrets", "kubectl -n secret get pods", "kubectl -n sec get pods", "kubectl -n ../etc get pods",
+			"kubectl -n demo delete pod x", "kubectl -n -A get pods", "kubectl -A get pods",
+			"kubectl --kubeconfig /tmp/prod get pods", "kubectl -n demo", "kubectl -n get pods", "kubectl -- get pods",
+			"kubectl --namespace= get pods",
 		},
 	} {
 		for _, line := range lines {
@@ -160,6 +181,12 @@ func TestStreamFilterAndTreeReadsReadOnlyForms(t *testing.T) {
 		{"tree", "-L", "2", "-I", "node_modules", "--dirsfirst"},
 		{"tree", "-L2", "-P", "*.go", "--noreport", "--gitignore", "--prune", "--si", "--du"},
 		{"tree", "--", "src"},
+		{"tree", "-dL", "2"},
+		{"tree", "-aL", "2", "src"},
+		{"tree", "-adL", "3", "src"},
+		{"tree", "-aI", "node_modules", "src"},
+		{"tree", "-dP", "*.go", "src"},
+		{"tree", "-aL", "2", "-dI", "node_modules|.git", "src"},
 	}
 	for _, w := range allowedTree {
 		if !TreeReads(w) {
@@ -173,6 +200,16 @@ func TestStreamFilterAndTreeReadsReadOnlyForms(t *testing.T) {
 		{"tree", "-l"},
 		{"tree", "-I"},
 		{"tree", "-P"},
+		{"tree", "-dL"},
+		{"tree", "-dL", "abc"},
+		{"tree", "-aI"},
+		{"tree", "-aI", "-o", "out.txt"},
+		{"tree", "-Ifoo"},
+		{"tree", "-Pfoo"},
+		{"tree", "-dLo", "out.txt"},
+		{"tree", "-lL", "2"},
+		{"tree", "-RL", "2"},
+		{"tree", "-oL", "2"},
 	}
 	for _, w := range refusedTree {
 		if TreeReads(w) {
@@ -369,5 +406,161 @@ func TestProcessAndContainerQueryFalsePositives(t *testing.T) {
 		if !Command(cmd) {
 			t.Errorf("Command(%q) = false, want true", cmd)
 		}
+	}
+}
+
+func TestStreamFilterRipgrepAndGrepFlagsFalsePositives(t *testing.T) {
+	allowed := [][]string{
+		{"rg", "-S", "needle"},
+		{"rg", "--smart-case", "needle"},
+		{"rg", "-N", "needle"},
+		{"rg", "--no-line-number", "needle"},
+		{"rg", "-I", "-H", "needle"},
+		{"rg", "-P", "foo(?=bar)"},
+		{"rg", "--pcre2", "foo(?=bar)"},
+		{"rg", "-a", "needle"},
+		{"rg", "--text", "needle"},
+		{"rg", "-U", "foo\\nbar"},
+		{"rg", "--multiline", "foo\\nbar"},
+		{"rg", "--no-heading", "--trim", "--column", "needle"},
+		{"rg", "--json", "--count-matches", "needle"},
+		{"rg", "--color", "never", "needle"},
+		{"rg", "--color", "ansi", "needle"},
+		{"rg", "--color=always", "needle"},
+		{"rg", "-SN", "-C", "2", "needle"},
+		{"grep", "-a", "needle"},
+		{"grep", "--text", "needle"},
+		{"grep", "-P", "foo(?=bar)"},
+		{"grep", "--perl-regexp", "foo(?=bar)"},
+		{"grep", "-H", "needle"},
+		{"grep", "--color=always", "needle"},
+	}
+	for _, w := range allowed {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+	}
+
+	refused := [][]string{
+		{"rg", "-E", "utf-8", "needle"},
+		{"rg", "-h", "needle"},
+		{"rg", "-L", "needle"},
+		{"rg", "-f", "pats.txt"},
+		{"rg", "--pre=sh", "needle"},
+		{"rg", "--color", "invalid", "needle"},
+		{"rg", "--color", "never", "needle", "file.txt"},
+		{"rg", "--color"},
+		{"grep", "--color", "never", "needle"},
+		{"grep", "-S", "needle"},
+		{"grep", "-N", "needle"},
+		{"grep", "-a", "needle", "file.txt"},
+	}
+	for _, w := range refused {
+		if StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = true, want false", w)
+		}
+	}
+}
+
+func TestReadOnlyCommandLookup(t *testing.T) {
+	for want, commands := range map[bool][]string{
+		true: {
+			`command -V ol`,
+			`command -p -v ol`,
+			`command -pv ol`,
+			`command -pV ol`,
+			`command -vp ol`,
+			`command -v -p ol`,
+			`command -v -- ol`,
+			`command -pv op`,
+			`command -p -v op`,
+			`command -pv lark-cli`,
+		},
+		false: {
+			`command -p op read op://vault/item/field`,
+			`command -x -v op`,
+			`command -p ol POST /messages '{"text":"hi"}'`,
+			`command -p ol --help`,
+			`command -- -v ol`,
+		},
+	} {
+		for _, cmd := range commands {
+			if got := CommandLookup(strings.Fields(cmd)); got != want {
+				t.Errorf("%q: lookup = %v, want %v", cmd, got, want)
+			}
+		}
+	}
+}
+
+func TestDockerAndGitMetadataReadOnlyFalsePositives(t *testing.T) {
+	for want, lines := range map[bool][]string{
+		true: {
+			"docker logs --until 5m app",
+			"docker logs --until=2025-01-01T12:00:00Z app",
+			"docker logs --since 10m --until 5m --tail 20 app",
+			"docker ps -l",
+			"docker ps --latest",
+			"docker ps -s",
+			"docker ps --size",
+			"docker ps -n 5",
+			"docker ps -n=5",
+			"docker ps -n5",
+			"docker ps --last 5",
+			"docker ps --last=5",
+			"docker ps -f status=running",
+			"docker ps -f=status=running",
+			"docker ps --filter name=web",
+			"docker ps --filter=label=app=web",
+			"docker ps -f status=running --format '{{.ID}} | {{.Names}}'",
+			"docker images -f dangling=true",
+			"docker images --filter=reference=alpine:3.19",
+			"docker inspect -f '{{.State.Status}}' app",
+			"docker inspect -f='{{.Name}}' app",
+		},
+		false: {
+			"docker logs -f app",
+			"docker logs -f=true app",
+			"docker logs --filter status=running app",
+			"docker logs --until bad app",
+			"docker logs --until -5m app",
+			"docker logs --last 5 app",
+			"docker logs -l app",
+			"docker logs -s app",
+			"docker ps --tail 5",
+			"docker ps -n bad",
+			"docker ps -nbad",
+			"docker ps -n -1",
+			"docker ps --last bad",
+			"docker ps --filter bad",
+			"docker ps --filter =running",
+			"docker ps --filter status=",
+			"docker ps -f --format '{{.Names}}'",
+			"docker ps --until 5m",
+			"docker images -l",
+			"docker images -s",
+			"docker images -n 5",
+			"docker inspect -f '{{.Config.Env}}' app",
+			"docker inspect -f '{{.Name}}' --format '{{.Image}}' app",
+			"docker inspect --format '{{.Name}}' -f '{{.Image}}' app",
+			"docker inspect --filter status=running --format '{{.Name}}' app",
+			"docker stats --no-stream -f status=running",
+		},
+	} {
+		for _, line := range lines {
+			w, ok := SplitStatic(line)
+			if !ok {
+				t.Fatalf("SplitStatic(%q) = false", line)
+			}
+			if got := ContainerQuery(w[0]); got != want {
+				t.Errorf("ContainerQuery(%q) = %t, want %t", line, got, want)
+			}
+		}
+	}
+
+	if !GitMetadata([]string{"-v"}) {
+		t.Error("GitMetadata([-v]) = false, want true")
+	}
+	if GitMetadata([]string{"-v", "extra"}) {
+		t.Error("GitMetadata([-v extra]) = true, want false")
 	}
 }
