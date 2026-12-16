@@ -85,7 +85,7 @@ func runLarkEditHookForToolUse(t *testing.T, r *spaceRig, cwd, command, toolUseI
 		input[key] = value
 	}
 	raw, err := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: testThread, ToolName: "Bash",
-		ToolUseID: hookwire.ToolUseID(toolUseID), Cwd: cwd, ToolInput: mustRaw(input)})
+		ToolUseID: hookwire.ToolUseID(toolUseID), Cwd: cwd, ToolInput: hookwire.Payload(mustRaw(input))})
 	if err != nil {
 		t.Fatal(err)
 	}

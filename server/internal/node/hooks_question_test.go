@@ -12,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/hooks/hookwire"
-
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -131,7 +130,7 @@ func TestClaudeQuestionTerminalCompletionBeforePermissionRequest(t *testing.T) {
 	}
 	postInput := json.RawMessage(`{"answers":{"Which?":"A"},"annotations":{},"metadata":{"source":"terminal"}}`)
 	post, _ := json.Marshal(hookInput{HookEventName: "PostToolUse", SessionID: "s1", ToolName: "AskUserQuestion",
-		ToolUseID: "toolu_early", ToolInput: postInput})
+		ToolUseID: "toolu_early", ToolInput: hookwire.Payload(postInput)})
 	if _, err := n.handleHook(context.Background(), sockRequest{Input: post}); err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +230,7 @@ func TestClaudeQuestionOutOfOrderPermissionRequestsKeepTheirIDs(t *testing.T) {
 	input, _ := json.Marshal(map[string]any{"questions": questions})
 	hook := func(event, id string, raw json.RawMessage) {
 		t.Helper()
-		in, _ := json.Marshal(hookInput{HookEventName: event, SessionID: "s1", ToolName: "AskUserQuestion", ToolUseID: hookwire.ToolUseID(id), ToolInput: raw})
+		in, _ := json.Marshal(hookInput{HookEventName: event, SessionID: "s1", ToolName: "AskUserQuestion", ToolUseID: hookwire.ToolUseID(id), ToolInput: hookwire.Payload(raw)})
 		if _, err := n.handleHook(context.Background(), sockRequest{Input: in}); err != nil {
 			t.Fatal(err)
 		}

@@ -2,7 +2,6 @@ package hooks
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -13,7 +12,7 @@ func TestQuestionCompletionUsesScopedToolUseID(t *testing.T) {
 	q := &Questions{}
 	now := time.Now()
 	request := hookwire.Input{HookEventName: "PermissionRequest", SessionID: "session-one", AgentID: "agent-one",
-		ToolName: "AskUserQuestion", ToolInput: json.RawMessage(`{"questions":[{"question":"Which?"}]}`)}
+		ToolName: "AskUserQuestion", ToolInput: hookwire.Payload(`{"questions":[{"question":"Which?"}]}`)}
 	const toolUseID = "toolu_shared"
 	watch := func(in hookwire.Input) (context.Context, func() bool) {
 		pre := in
@@ -41,7 +40,7 @@ func TestQuestionCompletionUsesScopedToolUseID(t *testing.T) {
 	}
 	post := request
 	post.HookEventName, post.ToolUseID = "PostToolUse", toolUseID
-	post.ToolInput = json.RawMessage(`{"annotations":{},"metadata":{"source":"terminal"}}`)
+	post.ToolInput = hookwire.Payload(`{"annotations":{},"metadata":{"source":"terminal"}}`)
 	q.Complete(post, now)
 	if !answered() || ctx.Err() != context.Canceled {
 		t.Fatalf("receipt with different input did not cancel its waiter: answered=%v err=%v", answered(), ctx.Err())

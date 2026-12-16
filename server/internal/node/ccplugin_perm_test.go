@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1066,7 +1067,7 @@ func TestCCPluginInteractionIDIncludesProcessScope(t *testing.T) {
 		HookEventName: "PermissionRequest",
 		SessionID:     sidA,
 		ToolName:      "Bash",
-		ToolInput:     json.RawMessage(`{"command":"ls"}`),
+		ToolInput:     hookwire.Payload(`{"command":"ls"}`),
 	}
 	id1 := hooks.InteractionID(in, ccPluginPermAttempt(1001, "p_1000_1"))
 	id1Renew := hooks.InteractionID(in, ccPluginPermAttempt(1001, "p_1000_1"))

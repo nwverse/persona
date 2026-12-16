@@ -58,6 +58,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		return nil, nil
 	}
 	sid := string(in.SessionID)
+	toolInput := json.RawMessage(in.ToolInput)
 	ctx = hooks.WithCall(ctx, req)
 	defer n.hookFlights.enter(sid)() // its process waits on this call: not idle (model_restore.go)
 	if sess := n.paneHerdrSession(req.Pane); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.keptSessions()[sid] {
@@ -141,7 +142,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	// looked up (a re-read of the transcript's tail) and its claude is watched (#2474). Never take this fast path
 	// before hub state finishes loading or for any guest/revoked-guest session.
 	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(sid, in.Cwd)
-	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(in.ToolInput) && !bashNamesOp(in.ToolInput) && n.recordsLoaded() && !isGuestEarly && !n.isAssistantSession(sid) && !req.WriteBoundary {
+	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isAssistantSession(sid) && !req.WriteBoundary {
 		return nil, nil // not a conversation started with the write boundary either: that one is checked below
 	}
 
@@ -151,9 +152,9 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	}
 	ix := proto.Interaction{
 		ID: hooks.InteractionID(in, req.Attempt), SessionID: sid, Cwd: in.Cwd, CreatedAt: createdAt,
-		ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC(), ToolName: in.ToolName, ToolUseID: string(in.ToolUseID), ToolInput: in.ToolInput,
+		ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC(), ToolName: in.ToolName, ToolUseID: string(in.ToolUseID), ToolInput: toolInput,
 		Resumable: req.Attempt != "", CanAttachReceipt: req.ResultContext && in.HookEventName == "PermissionRequest",
-		AgentID: string(in.AgentID), AgentType: in.AgentType, MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource,
+		AgentID: string(in.AgentID), AgentType: string(in.AgentType), MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource,
 		ContextText: approvalContextText(in.LastAssistantMessage),
 	}
 	if in.MCPServer != nil {
@@ -204,7 +205,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 
 	case in.HookEventName == "PreToolUse" && cuaToolOf(in.ToolName) != "":
 		// An Agent's own Cua Driver: never System Settings or a permission prompt (cua_gate.go, #4349).
-		if why := cuaVerdict(ctx, cuaToolOf(in.ToolName), in.ToolInput); why != "" {
+		if why := cuaVerdict(ctx, cuaToolOf(in.ToolName), toolInput); why != "" {
 			n.logf("refused %s for %s: protected app, or the screen not checked", in.ToolName, in.SessionID)
 			return preToolDecision("deny", why), nil
 		}
@@ -217,7 +218,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		if req.WriteBoundary {
 			_ = n.awaitStateLoaded(ctx)
 		}
-		decision := n.fileBoundaryDecision(ctx, sid, in.Cwd, in.ToolName, in.ToolInput, nil)
+		decision := n.fileBoundaryDecision(ctx, sid, in.Cwd, in.ToolName, toolInput, nil)
 		if res, handled, _ := n.resolveWriteBoundary(ctx, ix, decision); handled {
 			if res.Allow != nil && *res.Allow && in.PermissionMode != proto.ModePlan {
 				return preToolDecision("allow", ""), nil
@@ -376,10 +377,10 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		// the user sees the actual action; the hook's allow decision still returns the
 		// outer envelope as updatedInput because personad mcp owns the meta contract.
 		foldMeta := compat.IsFoldMetaTool(in.ToolName)
-		foldInner, foldArgs, foldOK := compat.FoldInnerCall(in.ToolName, in.ToolInput)
-		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, in.ToolInput)
+		foldInner, foldArgs, foldOK := compat.FoldInnerCall(in.ToolName, toolInput)
+		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, toolInput)
 		if foldOK {
-			ix.ToolName = compat.FoldCanonicalName(in.ToolName, in.ToolInput)
+			ix.ToolName = compat.FoldCanonicalName(in.ToolName, toolInput)
 			ix.ToolInput = foldArgs
 			ix.Summary = toolSummary(foldInner, foldArgs)
 		}
@@ -391,7 +392,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		assistant := n.isAssistantSession(sid)
 		if assistant && n.assistantOrigin(sid) == originInbox {
 			_, originCwd := n.assistantOriginCwd(sid)
-			if n.isInboxSharedMemoryWrite(in.ToolName, in.ToolInput, firstNonEmpty(in.Cwd, originCwd), originCwd) {
+			if n.isInboxSharedMemoryWrite(in.ToolName, toolInput, firstNonEmpty(in.Cwd, originCwd), originCwd) {
 				n.logf("assistant %s: %s to shared auto-memory denied in Inbox conversation", short(sid), in.ToolName)
 				return permissionDecision(map[string]any{"behavior": "deny", "message": inboxMemoryWriteRefusal}), nil
 			}
@@ -415,7 +416,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		// Guests never receive hub-remembered Always allow grants.
 		if assistant && !isGuest && !(in.ToolName == "Bash" && n.assistantOrigin(sid) == originInbox) {
 			alwaysKey := "tool:" + in.ToolName
-			if scope := fileRuleScope(in.ToolName, in.ToolInput); scope != "" {
+			if scope := fileRuleScope(in.ToolName, toolInput); scope != "" {
 				// Claude Code matches path rules on Read and Edit only; Edit(path) covers every file-editing tool,
 				// a Write(path) rule is never matched.
 				tool := "Edit"
@@ -547,7 +548,7 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any,
 		risk := n.larkCLIRiskIn(ctx, cfg, true)
 		return true, proveLarkCLIReadOnlyArgs(cfg, args, risk, remote, false) == ""
 	}
-	v := readonlyguard.Evaluate(in.ToolName, in.ToolInput, cmp.Or(in.Cwd, st.Cwd), classify, n.dir, identity.DataDir(n.home))
+	v := readonlyguard.Evaluate(in.ToolName, json.RawMessage(in.ToolInput), cmp.Or(in.Cwd, st.Cwd), classify, n.dir, identity.DataDir(n.home))
 	if v.Allowed {
 		return nil, false
 	}

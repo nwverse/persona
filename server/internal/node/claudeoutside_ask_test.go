@@ -570,7 +570,7 @@ func TestFallbackHookSessionKeepsApproveWhileHookActive(t *testing.T) {
 		Cwd:           home,
 		ToolName:      "Bash",
 		ToolUseID:     "toolu_hook_bash",
-		ToolInput:     json.RawMessage(`{"command":"go test ./..."}`),
+		ToolInput:     hookwire.Payload(`{"command":"go test ./..."}`),
 	})
 	go func() {
 		_, err := n.handleHook(context.Background(), sockRequest{Kind: "hook", SessionID: sidA, Input: rawIn})
@@ -689,7 +689,7 @@ func TestHookSessionFallingBackMidHookKeepsApproveUntilAllAsksFinish(t *testing.
 			Cwd:           home,
 			ToolName:      "Bash",
 			ToolUseID:     hookwire.ToolUseID(toolID),
-			ToolInput:     json.RawMessage(`{"command":"echo hi"}`),
+			ToolInput:     hookwire.Payload(`{"command":"echo hi"}`),
 		})
 		go func(input json.RawMessage) {
 			_, err := n.handleHook(context.Background(), sockRequest{Kind: "hook", SessionID: sidA, Input: input})

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,7 +53,7 @@ func TestAnotherHookAnswersFirst(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		// The same input, written with other spacing: the key compacts it.
 		other := in
-		other.ToolInput = json.RawMessage(`{ "command": "cd view && rm -f sub/*", "description": "remove the views" }`)
+		other.ToolInput = hookwire.Payload(`{ "command": "cd view && rm -f sub/*", "description": "remove the views" }`)
 		n.decided.Decide(other, time.Now())
 	}()
 	out, took := runPermissionHook(t, n, in)

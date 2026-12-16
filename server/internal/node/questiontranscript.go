@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -53,7 +54,7 @@ func (n *Node) questionFromTranscript(in hookInput) transcriptQuestion {
 			continue
 		}
 		candidate := in
-		candidate.ToolInput = it.ToolInput
+		candidate.ToolInput = hookwire.Payload(it.ToolInput)
 		if hooks.PermissionKey(candidate) == key {
 			calls = append(calls, it)
 		}

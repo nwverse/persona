@@ -68,7 +68,7 @@ func (n *Node) ownWorkspaceCall(in hookInput) bool {
 	if in.PermissionMode == "plan" {
 		return false
 	}
-	path := workspaceToolPath(in.ToolName, in.ToolInput)
+	path := workspaceToolPath(in.ToolName, json.RawMessage(in.ToolInput))
 	isGuest, _, _, _, _ := n.guestSessionInfo(string(in.SessionID), in.Cwd)
 	if path == "" || isGuest {
 		return false

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
+
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -72,7 +74,7 @@ func TestElicitationHook(t *testing.T) {
 				go hub.Serve(ctx, n2hR)
 				go n.peer.Serve(ctx, h2nR)
 				in := hookInput{HookEventName: "Elicitation", SessionID: "test-session", MCPServerName: "example-mcp",
-					Message: "请选择", Mode: mode, RequestedSchema: json.RawMessage(`{"type":"object","properties":{"choice":{"type":"string"}}}`),
+					Message: "请选择", Mode: mode, RequestedSchema: hookwire.Payload(`{"type":"object","properties":{"choice":{"type":"string"}}}`),
 					URL: "https://example.com/confirm", ElicitationID: "request-example", AgentID: "agent-example", AgentType: "worker"}
 				raw, _ := json.Marshal(in)
 				callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)

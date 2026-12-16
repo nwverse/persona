@@ -16,7 +16,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/hooks/hookwire"
-
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -395,7 +394,7 @@ func (n *Node) ccPluginPermission(ctx context.Context, pid int, claude claudePro
 	in := req.hookInput
 	in.HookEventName, in.Cwd = event, cwd
 	if len(in.ToolInput) == 0 {
-		in.ToolInput = json.RawMessage("{}")
+		in.ToolInput = hookwire.Payload("{}")
 	}
 	var permKey string
 	if event == "PermissionRequest" {
@@ -524,10 +523,10 @@ func (n *Node) runCCPluginPermission(entry *ccPluginPerm, claude claudeProc, in 
 		ExpiresAt:       time.Now().Add(ccPluginPermTTL).UTC(),
 		ToolName:        in.ToolName,
 		ToolUseID:       string(in.ToolUseID),
-		ToolInput:       in.ToolInput,
+		ToolInput:       json.RawMessage(in.ToolInput),
 		Resumable:       true,
 		AgentID:         string(in.AgentID),
-		AgentType:       in.AgentType,
+		AgentType:       string(in.AgentType),
 		MCPServerName:   in.MCPServerName,
 		MCPConfigSource: in.MCPConfigSource,
 		ContextText:     approvalContextText(in.LastAssistantMessage),
@@ -671,7 +670,7 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 		return map[string]any{"behavior": "allow", "updatedInput": input}, false
 
 	default:
-		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, in.ToolInput)
+		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, json.RawMessage(in.ToolInput))
 		ctx, answered, stop := n.decided.Watch(ctx, in)
 		defer stop()
 		if n.decided.Grace(ctx, answered) {
@@ -806,7 +805,7 @@ func (r *ccPluginRegistry) completePerm(req ccPluginPermDoneRequest, pid int) []
 			SessionID: hookwire.SessionID(req.SessionID),
 			AgentID:   hookwire.AgentID(req.AgentID),
 			ToolName:  req.ToolName,
-			ToolInput: req.ToolInput,
+			ToolInput: hookwire.Payload(req.ToolInput),
 		})
 		var unpaired []*ccPluginPerm
 		for _, p := range r.perms {

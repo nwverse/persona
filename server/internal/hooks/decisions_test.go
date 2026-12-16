@@ -55,3 +55,22 @@ func TestSocketAndPluginShareWithdrawal(t *testing.T) {
 		t.Fatal("withdrawal crossed occurrences")
 	}
 }
+
+func TestCanceledPluginHandsOffToSocketBeforeCleanup(t *testing.T) {
+	var a Authorizer
+	in := decidedInput("same")
+	in.ToolUseID = "tool"
+	plugin, closed := context.WithCancel(t.Context())
+	_, old, release := a.Watch(plugin, in)
+	defer release()
+	closed()
+	socket, answered, stop := a.Watch(t.Context(), in)
+	defer stop()
+	if answered() || socket.Err() != nil {
+		t.Fatal("canceled plugin suppressed socket")
+	}
+	a.Decide(in, time.Now())
+	if old() || !answered() || socket.Err() == nil {
+		t.Fatal("withdrawal failed to reach the live socket")
+	}
+}

@@ -47,7 +47,6 @@ func Identify(c net.Conn, req *nodeclient.Request, peerPID func(net.Conn) (int, 
 		peer, _ := peerPID(c)
 		req.AgentPID, req.AgentStart = translate(peer, req.AgentPID, req.AgentStart)
 	}
-
 }
 
 type reply struct {

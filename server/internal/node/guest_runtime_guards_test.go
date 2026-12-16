@@ -826,10 +826,10 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	// P1-1: Claude hook isolation & mode guards for corrupted guests (st.Guest == nil in guestDir).
 	corruptGuestID := "33333333-4444-5555-6666-777777777777"
 	n.state.put(corruptGuestID, sessionState{Launcher: "claude", Cwd: guestDir})
-	if n.ownWorkspaceCall(hookInput{SessionID: hookwire.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"` + filepath.Join(guestDir, "a.txt") + `"}`)}) {
+	if n.ownWorkspaceCall(hookInput{SessionID: hookwire.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"` + filepath.Join(guestDir, "a.txt") + `"}`)}) {
 		t.Fatal("ownWorkspaceCall returned true for corrupted guest")
 	}
-	if n.readOutsideCall(hookInput{SessionID: hookwire.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"/tmp/x.txt"}`)}) {
+	if n.readOutsideCall(hookInput{SessionID: hookwire.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"/tmp/x.txt"}`)}) {
 		t.Fatal("readOutsideCall returned true for corrupted guest")
 	}
 	if out := n.compactRecoveryStart(context.Background(), sockRequest{}, hookInput{HookEventName: "SessionStart", Source: "compact", SessionID: hookwire.SessionID(corruptGuestID), Cwd: guestDir}); out != nil {

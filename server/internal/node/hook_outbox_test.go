@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/netshape"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -86,7 +87,7 @@ func frameHookNode(t *testing.T, n *Node, up netshape.Config) *orderHub {
 func askingHook(n *Node) chan struct{} {
 	done := make(chan struct{})
 	in := hookInput{HookEventName: "Elicitation", SessionID: "test-session", MCPServerName: "example-mcp", Message: "ok?",
-		Mode: "form", RequestedSchema: json.RawMessage(`{"type":"object","properties":{"choice":{"type":"string"}}}`),
+		Mode: "form", RequestedSchema: hookwire.Payload(`{"type":"object","properties":{"choice":{"type":"string"}}}`),
 		ElicitationID: "request-example"}
 	raw, _ := json.Marshal(in)
 	go func() {

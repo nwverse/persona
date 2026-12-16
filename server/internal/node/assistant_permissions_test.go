@@ -34,7 +34,7 @@ func TestAssistantAlwaysRechecksHub(t *testing.T) {
 		allowed = i == 0
 		fh.mu.Unlock()
 		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: session,
-			ToolName: "Bash", ToolUseID: hookwire.ToolUseID(command), ToolInput: json.RawMessage(`{"command":"` + command + `"}`)})
+			ToolName: "Bash", ToolUseID: hookwire.ToolUseID(command), ToolInput: hookwire.Payload(`{"command":"` + command + `"}`)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
 		cancel()
@@ -217,7 +217,7 @@ func TestInboxBashOmitsAlwaysKeys(t *testing.T) {
 		fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &yes, Always: true} }
 
 		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: session, Cwd: cwd,
-			ToolName: "Bash", ToolUseID: "bash-1", ToolInput: json.RawMessage(`{"command":"ls /tmp"}`)})
+			ToolName: "Bash", ToolUseID: "bash-1", ToolInput: hookwire.Payload(`{"command":"ls /tmp"}`)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if _, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"}); err != nil {
@@ -239,7 +239,7 @@ func TestInboxBashOmitsAlwaysKeys(t *testing.T) {
 		fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &yes} }
 
 		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: session, Cwd: cwd,
-			ToolName: "Bash", ToolUseID: "bash-2", ToolInput: json.RawMessage(`{"command":"grep foo /tmp/a"}`)})
+			ToolName: "Bash", ToolUseID: "bash-2", ToolInput: hookwire.Payload(`{"command":"grep foo /tmp/a"}`)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if _, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a2"}); err != nil {
@@ -287,7 +287,7 @@ func TestInboxBashOmitsAlwaysKeys(t *testing.T) {
 		fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &yes} }
 
 		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: session, Cwd: cwd,
-			ToolName: "Bash", ToolUseID: "bash-3", ToolInput: json.RawMessage(`{"command":"ls /tmp"}`)})
+			ToolName: "Bash", ToolUseID: "bash-3", ToolInput: hookwire.Payload(`{"command":"ls /tmp"}`)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if _, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a4"}); err != nil {
@@ -343,7 +343,7 @@ func TestInboxBashOmitsAlwaysKeys(t *testing.T) {
 		go func() { _ = hub.Serve(ctx, n2hR) }()
 
 		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: session,
-			ToolName: "Bash", ToolUseID: "u-origin", ToolInput: json.RawMessage(`{"command":"ls /tmp"}`)})
+			ToolName: "Bash", ToolUseID: "u-origin", ToolInput: hookwire.Payload(`{"command":"ls /tmp"}`)})
 		callCtx, callCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer callCancel()
 		if _, err := n.handleHook(callCtx, sockRequest{Input: raw, Attempt: "a1"}); err != nil {

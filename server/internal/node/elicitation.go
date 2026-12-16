@@ -32,7 +32,7 @@ func elicitationInteraction(in hookInput, ix *proto.Interaction) bool {
 	ix.Kind, ix.Summary = proto.IxElicitation, in.Message
 	ix.Elicitation = &proto.Elicitation{Mode: mode, Message: in.Message, ID: string(in.ElicitationID)}
 	if mode == "form" {
-		ix.Elicitation.RequestedSchema = in.RequestedSchema
+		ix.Elicitation.RequestedSchema = json.RawMessage(in.RequestedSchema)
 	} else {
 		ix.Elicitation.URL = in.URL
 	}

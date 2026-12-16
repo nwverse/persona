@@ -26,7 +26,7 @@ func foldHookInput(t *testing.T, session, toolName string, toolInput json.RawMes
 	t.Helper()
 	raw, err := json.Marshal(hookInput{
 		HookEventName: "PermissionRequest", SessionID: hookwire.SessionID(session), ToolName: toolName,
-		ToolUseID: hookwire.ToolUseID("toolu_" + session[:4] + attempt), ToolInput: toolInput,
+		ToolUseID: hookwire.ToolUseID("toolu_" + session[:4] + attempt), ToolInput: hookwire.Payload(toolInput),
 	})
 	if err != nil {
 		t.Fatal(err)

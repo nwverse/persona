@@ -2,7 +2,6 @@ package hooks
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -10,7 +9,7 @@ import (
 )
 
 func handBackInput() hookwire.Input {
-	input := json.RawMessage(`{"questions":[{"question":"Which?"}]}`)
+	input := hookwire.Payload(`{"questions":[{"question":"Which?"}]}`)
 	return hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "AskUserQuestion", ToolInput: input}
 }
 

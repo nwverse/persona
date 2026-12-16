@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"sync"
 	"time"
@@ -35,14 +36,15 @@ type Authorizer struct {
 }
 
 type decisionReceipt struct {
-	call string
+	call hookwire.ToolUseID
 	at   time.Time
 }
 
 type decisionWaiter struct {
+	ctx      context.Context
 	cancel   context.CancelFunc
 	answered bool
-	call     string
+	call     hookwire.ToolUseID
 }
 
 func PermissionScope(in hookwire.Input) string {
@@ -52,10 +54,10 @@ func PermissionScope(in hookwire.Input) string {
 // PermissionKey groups tool calls by scope and canonical input. For AskUserQuestion, only the questions identify
 // the original input. Claude can add answers, annotations and other fields when it reports the result.
 func PermissionKey(in hookwire.Input) string {
-	return PermissionScope(in) + hookreceipt.Input(in.ToolInput, in.ToolName == "AskUserQuestion")
+	return PermissionScope(in) + hookreceipt.Input(json.RawMessage(in.ToolInput), in.ToolName == "AskUserQuestion")
 }
 
-// decide records that another hook answered one call in: the earliest card waiting for it is withdrawn, or, with
+// Decide records that another hook answered one call in: the earliest card waiting for it is withdrawn, or, with
 // none waiting, the answer is kept for the next card that asks.
 func (d *Authorizer) Decide(in hookwire.Input, now time.Time) {
 	key := PermissionKey(in)
@@ -63,7 +65,7 @@ func (d *Authorizer) Decide(in hookwire.Input, now time.Time) {
 	defer d.mu.Unlock()
 	d.seen = true
 	for _, w := range d.waiting[key] {
-		if !w.answered && (string(in.ToolUseID) == "" || w.call == "" || string(in.ToolUseID) == w.call) {
+		if !w.answered && w.ctx.Err() == nil && (in.ToolUseID == "" || w.call == "" || in.ToolUseID == w.call) {
 			w.answered = true
 			w.cancel()
 			return
@@ -73,7 +75,7 @@ func (d *Authorizer) Decide(in hookwire.Input, now time.Time) {
 	if d.unused == nil {
 		d.unused = map[string][]decisionReceipt{}
 	}
-	d.unused[key] = append(d.unused[key], decisionReceipt{string(in.ToolUseID), now})
+	d.unused[key] = append(d.unused[key], decisionReceipt{in.ToolUseID, now})
 }
 
 // forget drops answers kept longer than decidedKeep. d.mu is held.
@@ -91,18 +93,18 @@ func (d *Authorizer) forget(now time.Time) {
 	}
 }
 
-// watch returns a context that ends when another hook answers this call (or ctx ends), a function saying whether it
+// Watch returns a context that ends when another hook answers this call (or ctx ends), a function saying whether it
 // did, and the function that stops watching. An answer kept for key is taken now.
 func (d *Authorizer) Watch(ctx context.Context, in hookwire.Input) (context.Context, func() bool, func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	key := PermissionKey(in)
-	w := &decisionWaiter{cancel: cancel, call: string(in.ToolUseID)}
+	w := &decisionWaiter{ctx: ctx, cancel: cancel, call: in.ToolUseID}
 	d.mu.Lock()
 	// Socket and plugin can overlap during handover. Only a tool-use
 	// identity proves these are the same call. Identical inputs alone
 	// continue to take separate FIFO slots.
 	for _, live := range d.waiting[key] {
-		if w.call != "" && live.call == w.call {
+		if w.call != "" && live.call == w.call && (live.answered || live.ctx.Err() == nil) {
 			d.mu.Unlock()
 			cancel()
 			return ctx, func() bool { return true }, func() {}
@@ -138,7 +140,7 @@ func (d *Authorizer) Watch(ctx context.Context, in hookwire.Input) (context.Cont
 		}
 }
 
-// grace waits PermissionGrace on a machine where hooks say hook.decided, and says whether the call was answered by
+// Grace waits PermissionGrace on a machine where hooks say hook.decided, and says whether the call was answered by
 // then (ctx and answered are a watch's).
 func (d *Authorizer) Grace(ctx context.Context, answered func() bool) bool {
 	d.mu.Lock()

@@ -32,7 +32,7 @@ func TestPermissionHookAlwaysKeys(t *testing.T) {
 	hook := func(session string) any {
 		t.Helper()
 		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: hookwire.SessionID(session), ToolName: "mcp__computer__click",
-			ToolUseID: hookwire.ToolUseID("toolu_" + session[:4]), ToolInput: json.RawMessage(`{"x":1}`)})
+			ToolUseID: hookwire.ToolUseID("toolu_" + session[:4]), ToolInput: hookwire.Payload(`{"x":1}`)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
@@ -165,7 +165,7 @@ func TestPermissionHookAlwaysFileScope(t *testing.T) {
 	call := func(session, tool string) string {
 		t.Helper()
 		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: hookwire.SessionID(session), ToolName: tool,
-			ToolUseID: hookwire.ToolUseID("toolu_" + session[:4] + tool), ToolInput: json.RawMessage(`{"file_path":"/home/me/work/report.md"}`)})
+			ToolUseID: hookwire.ToolUseID("toolu_" + session[:4] + tool), ToolInput: hookwire.Payload(`{"file_path":"/home/me/work/report.md"}`)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})

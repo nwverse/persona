@@ -148,7 +148,7 @@ func TestSpoolWritesInBatches(t *testing.T) {
 
 func TestReplayOnlyObservesEachPermissionOnce(t *testing.T) {
 	sp := OpenSpool(filepath.Join(t.TempDir(), SpoolFile))
-	in := hookwire.Input{SessionID: decidedSession, HookEventName: "PermissionRequest", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"private"}`)}
+	in := hookwire.Input{SessionID: decidedSession, HookEventName: "PermissionRequest", ToolName: "Bash", ToolInput: hookwire.Payload(`{"command":"private"}`)}
 	raw, _ := json.Marshal(in)
 	entry := NewEntry("once", time.Now(), "hook", nodeclient.Request{Kind: "hook", Input: raw, Attempt: "live", WriteBoundary: true})
 	for range 2 {
