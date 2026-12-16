@@ -164,8 +164,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			return "", err
 		}
 		// A conversation that writes to other people may be steered by what they wrote, and a visitor's is not the owner's
-		// at all: neither can ask for a rewrite now, and their merges wait for the rewrite cooldown (kb.UserUpdate.NotOwner).
-		a.NotOwner = c.host.OutwardReader(ctx) || c.host.Visitor(ctx)
+		// at all (WithNotOwner): neither can ask for a rewrite now, and their merges wait for the rewrite cooldown
+		// (kb.UserUpdate.NotOwner).
+		a.NotOwner = c.host.OutwardReader(ctx) || notOwner(ctx)
 		ignored := kb.UserUnsupported(a.Kind, a.UserUpdate)
 		var undo *kb.UserUpdate
 		if a.Kind == kb.KindProject {

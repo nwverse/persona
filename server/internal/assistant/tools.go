@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -357,6 +358,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			return nil
 		})
+		// A Lark private-DM visitor's full session runs as the owner's own conversation does, but is not the owner's.
+		if name == "kb_update" && larkxComponent(s).HasFullSession(ctx, self) {
+			ctx = kbtools.WithNotOwner(ctx)
+		}
 		return s.toolKB(ctx, name, args)
 	case "interaction_answer":
 		return s.toolInteractionAnswer(ctx, self, args)

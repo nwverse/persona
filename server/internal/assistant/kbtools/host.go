@@ -32,9 +32,6 @@ type Host interface {
 	// OutwardReader is whether ctx is that of a tool call from a conversation that writes to other people, which reads
 	// no sensitive document and no private part of a profile.
 	OutwardReader(ctx context.Context) bool
-	// Visitor is whether ctx is that of a tool call from a conversation someone else holds though it runs as the owner's
-	// own (a Lark private-DM visitor's full session): kb_update takes it for one that is not the owner's.
-	Visitor(ctx context.Context) bool
 	// CheckWrite is the conversation's check of the words kb_update args write; nil when they may be written, or when
 	// the conversation has no check.
 	CheckWrite(ctx context.Context, args json.RawMessage) error
@@ -44,6 +41,20 @@ type Host interface {
 	RecapActionLines(ctx context.Context, id string, rc *kb.DayRecap) string
 	// ListRank is how kb_list shows an entry's importance and relevance, between brackets.
 	ListRank(importance string, relevance int) string
+}
+
+// notOwnerKey marks the context of a tool call from a conversation that is not the owner's (WithNotOwner).
+type notOwnerKey struct{}
+
+// WithNotOwner marks ctx as that of a tool call from a conversation someone else holds though it runs as the owner's
+// own does (a Lark private-DM visitor's full session): kb_update takes it for one that is not the owner's.
+func WithNotOwner(ctx context.Context) context.Context {
+	return context.WithValue(ctx, notOwnerKey{}, true)
+}
+
+func notOwner(ctx context.Context) bool {
+	v, _ := ctx.Value(notOwnerKey{}).(bool)
+	return v
 }
 
 // Component is the kb tools on a Host. It holds no state.

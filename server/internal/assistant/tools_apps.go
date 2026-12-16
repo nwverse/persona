@@ -55,13 +55,6 @@ func (h kbToolsHost) Knowledge(ctx context.Context) (*kb.Engine, error) {
 
 func (h kbToolsHost) OutwardReader(ctx context.Context) bool { return isOutwardReader(ctx) }
 
-// Visitor: the calling conversation is a Lark private-DM visitor's full session (guest.go StartGuest), which runs as
-// the owner's own does, so outwardReader passes it; the hub's own calls name no conversation.
-func (h kbToolsHost) Visitor(ctx context.Context) bool {
-	c, _ := ctx.Value(toolCallerKey{}).(toolCaller)
-	return larkxComponent(h.s).HasFullSession(ctx, c.conversation)
-}
-
 // CheckWrite runs the check withKBWriteCheck gave ctx (tools.go) on the words kb_update args write.
 func (h kbToolsHost) CheckWrite(ctx context.Context, args json.RawMessage) error {
 	if check := kbWriteCheckOf(ctx); check != nil {

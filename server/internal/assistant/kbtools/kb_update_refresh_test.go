@@ -35,30 +35,31 @@ func TestKBUpdateRefreshIsTheOwnersConversations(t *testing.T) {
 		}
 	})
 	for _, tc := range []struct {
-		name string
-		set  func(*fakeHost)
+		name    string
+		outward bool
+		ctx     context.Context
 	}{
-		{"Outward", func(h *fakeHost) { h.outward = true }},
-		{"Visitor", func(h *fakeHost) { h.visitor = true }}, // reads as the owner's own (not outward), but is not
+		{"Outward", true, context.Background()},
+		{"Visitor", false, WithNotOwner(context.Background())}, // not outward: it runs as the owner's own conversation does
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHost(t)
-			tc.set(h)
+			h.outward = tc.outward
 			put(t, h, "beta", "beta-tmp")
-			_, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(`{"kind":"projects","id":"beta","refresh":true}`))
+			_, err := New(h).Tool(tc.ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"beta","refresh":true}`))
 			if !errors.Is(err, kb.ErrNotOwner) {
 				t.Fatalf("the refresh: err=%v, want kb.ErrNotOwner", err)
 			}
 			if p, _ := h.e.Store.Project("beta"); p.Dirty || p.RefreshAsked {
 				t.Fatalf("a refused refresh marked the project: dirty=%v refresh_asked=%v", p.Dirty, p.RefreshAsked)
 			}
-			if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(`{"kind":"projects","id":"beta-tmp","merge_into":"beta"}`)); err != nil {
+			if _, err := New(h).Tool(tc.ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"beta-tmp","merge_into":"beta"}`)); err != nil {
 				t.Fatal(err)
 			}
 			if p, _ := h.e.Store.Project("beta"); !p.Dirty || p.RefreshAsked {
 				t.Fatalf("the merge: dirty=%v refresh_asked=%v, want true and false", p.Dirty, p.RefreshAsked)
 			}
-			if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(`{"kind":"projects","id":"beta-tmp","unmerge":true}`)); err != nil {
+			if _, err := New(h).Tool(tc.ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"beta-tmp","unmerge":true}`)); err != nil {
 				t.Fatal(err)
 			}
 			for _, slug := range []string{"beta", "beta-tmp"} {
