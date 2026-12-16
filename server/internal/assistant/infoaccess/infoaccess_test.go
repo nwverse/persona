@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -19,8 +21,9 @@ import (
 )
 
 // fakeHost is the component's Host for its tests. It records every call it gets, and every call of the stores it hands
-// out, in one ordered list, each with all of its arguments (a context as what the code reads of it: Publish's whether
-// it is cancelled, ExtensionHides' reader).
+// out, in one ordered list, each with all of its arguments. Values are recorded as they are. Arguments a test cannot
+// print are recorded as what they lost of the caller's: each context (lost), SpacesWriter's writer and request
+// (theRequest). Handle's handler is recorded by its function's name.
 type fakeHost struct {
 	store  platform.Store
 	calls  []string
@@ -29,17 +32,69 @@ type fakeHost struct {
 	hides  map[string]bool     // the spaces the read gate hides from the reader in ctx
 	writer bool                // SpacesWriter's answer; it answers 403 itself when false
 	mux    *http.ServeMux
+	w      http.ResponseWriter // the writer and the request serve is serving
+	r      *http.Request
 }
 
-// readerKey is the reader the root's gate puts into a request's context; ExtensionHides records it.
+// readerKey is the reader the root's gate puts into a request's context. Every caller's context in these tests carries
+// the reader "rd" (serve's requests, callerCtx), so a call whose context lacks it was given some other context.
 type readerKey struct{}
+
+// callerCtx is a caller's context as the fake knows one: it carries the reader "rd", and the test's end cancels it.
+func callerCtx(t *testing.T) context.Context {
+	return context.WithValue(t.Context(), readerKey{}, "rd")
+}
+
+// lost is what a call's context lost of its caller's, for the record. Every caller's context carries the reader "rd"
+// and can be cancelled, so a context that does both adds nothing; otherwise the record gets " ctx(no reader)",
+// " ctx(not cancellable)" or both. detached is for Publish, whose context the caller's end must not cancel: for it,
+// " ctx(cancellable)" is the loss.
+func lost(ctx context.Context, detached bool) string {
+	var gone []string
+	if ctx.Value(readerKey{}) != "rd" {
+		gone = append(gone, "no reader")
+	}
+	switch cancellable := ctx.Done() != nil; {
+	case cancellable && detached:
+		gone = append(gone, "cancellable")
+	case !cancellable && !detached:
+		gone = append(gone, "not cancellable")
+	}
+	if len(gone) == 0 {
+		return ""
+	}
+	return " ctx(" + strings.Join(gone, ", ") + ")"
+}
+
+// theRequest is what SpacesWriter's arguments lost of the request serve is serving, for the record: nothing when they
+// are its writer and its request, else " (another writer)", " (another request)" or both.
+func (h *fakeHost) theRequest(w http.ResponseWriter, r *http.Request) string {
+	var gone []string
+	if w != h.w {
+		gone = append(gone, "another writer")
+	}
+	if r != h.r {
+		gone = append(gone, "another request")
+	}
+	if len(gone) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(gone, ", ") + ")"
+}
+
+// funcName is fn's function's name past its package's path, such as infoaccess.(*Component).extensionTrustList-fm for a
+// method value.
+func funcName(fn any) string {
+	name := runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name()
+	return name[strings.LastIndex(name, "/")+1:]
+}
 
 func (h *fakeHost) record(format string, args ...any) {
 	h.calls = append(h.calls, fmt.Sprintf(format, args...))
 }
 
 func (h *fakeHost) Handle(pattern string, fn http.HandlerFunc) {
-	h.record("Handle(%q)", pattern)
+	h.record("Handle(%q, %s)", pattern, funcName(fn))
 	h.mux.HandleFunc(pattern, fn)
 }
 
@@ -52,16 +107,18 @@ func (h *fakeHost) Logf(format string, args ...any) {
 	h.record("Logf(%q)", fmt.Sprintf(format, args...))
 }
 
-func (h *fakeHost) Publish(ctx context.Context) { h.record("Publish(err=%v)", ctx.Err()) }
+func (h *fakeHost) Publish(ctx context.Context) {
+	h.record("Publish(err=%v)%s", ctx.Err(), lost(ctx, true))
+}
 
-func (h *fakeHost) ConversationSpace(_ context.Context, id string) (string, bool) {
-	h.record("ConversationSpace(%q)", id)
+func (h *fakeHost) ConversationSpace(ctx context.Context, id string) (string, bool) {
+	h.record("ConversationSpace(%q)%s", id, lost(ctx, false))
 	space, ok := h.spaces[id]
 	return space, ok
 }
 
-func (h *fakeHost) TrackFloor(_ context.Context, space string) ([]string, bool) {
-	h.record("TrackFloor(%q)", space)
+func (h *fakeHost) TrackFloor(ctx context.Context, space string) ([]string, bool) {
+	h.record("TrackFloor(%q)%s", space, lost(ctx, false))
 	floor, ok := h.floors[space]
 	return slices.Clone(floor), ok || space == ""
 }
@@ -75,12 +132,12 @@ func (h *fakeHost) NormalCategories(cats []string) ([]string, bool) {
 }
 
 func (h *fakeHost) ExtensionHides(ctx context.Context, space string) bool {
-	h.record("ExtensionHides(%q, reader=%v)", space, ctx.Value(readerKey{}))
+	h.record("ExtensionHides(%q)%s", space, lost(ctx, false))
 	return h.hides[space]
 }
 
-func (h *fakeHost) SpacesWriter(w http.ResponseWriter, _ *http.Request) bool {
-	h.record("SpacesWriter()")
+func (h *fakeHost) SpacesWriter(w http.ResponseWriter, r *http.Request) bool {
+	h.record("SpacesWriter()%s", h.theRequest(w, r))
 	if !h.writer {
 		apierr.Write(w, http.StatusForbidden, errors.New("spaces writers only"))
 	}
@@ -98,13 +155,13 @@ type trustStore struct {
 	onTrusts func()
 }
 
-func (st *trustStore) ExtensionTrustOf(_ context.Context, extension string) (string, error) {
-	st.h.record("ExtensionTrustOf(%q)", extension)
+func (st *trustStore) ExtensionTrustOf(ctx context.Context, extension string) (string, error) {
+	st.h.record("ExtensionTrustOf(%q)%s", extension, lost(ctx, false))
 	return st.trusts[extension].Trust, st.trustErr
 }
 
-func (st *trustStore) ExtensionTrusts(context.Context) (map[string]db.ExtensionTrust, error) {
-	st.h.record("ExtensionTrusts()")
+func (st *trustStore) ExtensionTrusts(ctx context.Context) (map[string]db.ExtensionTrust, error) {
+	st.h.record("ExtensionTrusts()%s", lost(ctx, false))
 	if st.onTrusts != nil {
 		st.onTrusts()
 	}
@@ -118,22 +175,22 @@ func (st *trustStore) ExtensionTrusts(context.Context) (map[string]db.ExtensionT
 	return out, nil
 }
 
-func (st *trustStore) ReplaceExtensionTrust(_ context.Context, extension, trust string, cats []string, by string, expected *string) (db.ExtensionTrust, error) {
+func (st *trustStore) ReplaceExtensionTrust(ctx context.Context, extension, trust string, cats []string, by string, expected *string) (db.ExtensionTrust, error) {
 	exp := "<nil>"
 	if expected != nil {
 		exp = fmt.Sprintf("%q", *expected)
 	}
-	st.h.record("ReplaceExtensionTrust(%q, %q, %q, %q, %s)", extension, trust, cats, by, exp)
+	st.h.record("ReplaceExtensionTrust(%q, %q, %q, %q, %s)%s", extension, trust, cats, by, exp, lost(ctx, false))
 	return st.current, st.writeErr
 }
 
-func (st *trustStore) SetExtensionGrant(_ context.Context, extension, category string, granted bool, by string) (db.ExtensionTrust, error) {
-	st.h.record("SetExtensionGrant(%q, %q, %v, %q)", extension, category, granted, by)
+func (st *trustStore) SetExtensionGrant(ctx context.Context, extension, category string, granted bool, by string) (db.ExtensionTrust, error) {
+	st.h.record("SetExtensionGrant(%q, %q, %v, %q)%s", extension, category, granted, by, lost(ctx, false))
 	return st.current, st.writeErr
 }
 
-func (st *trustStore) ForgetExtensionTrust(_ context.Context, extension string) error {
-	st.h.record("ForgetExtensionTrust(%q)", extension)
+func (st *trustStore) ForgetExtensionTrust(ctx context.Context, extension string) error {
+	st.h.record("ForgetExtensionTrust(%q)%s", extension, lost(ctx, false))
 	return st.writeErr
 }
 
@@ -144,18 +201,18 @@ type catStore struct {
 	readErr, addErr, rmErr error
 }
 
-func (st *catStore) AddInfoCategories(_ context.Context, kind, ref string, cats []string, by, model string) error {
-	st.h.record("AddInfoCategories(%q, %q, %q, %q, %q)", kind, ref, cats, by, model)
+func (st *catStore) AddInfoCategories(ctx context.Context, kind, ref string, cats []string, by, model string) error {
+	st.h.record("AddInfoCategories(%q, %q, %q, %q, %q)%s", kind, ref, cats, by, model, lost(ctx, false))
 	return st.addErr
 }
 
-func (st *catStore) RemoveInfoCategories(_ context.Context, kind, ref string, cats []string) error {
-	st.h.record("RemoveInfoCategories(%q, %q, %q)", kind, ref, cats)
+func (st *catStore) RemoveInfoCategories(ctx context.Context, kind, ref string, cats []string) error {
+	st.h.record("RemoveInfoCategories(%q, %q, %q)%s", kind, ref, cats, lost(ctx, false))
 	return st.rmErr
 }
 
-func (st *catStore) InfoCategories(_ context.Context, kind string, refs []string) (map[string][]db.InfoCategory, error) {
-	st.h.record("InfoCategories(%q, %q)", kind, refs)
+func (st *catStore) InfoCategories(ctx context.Context, kind string, refs []string) (map[string][]db.InfoCategory, error) {
+	st.h.record("InfoCategories(%q, %q)%s", kind, refs, lost(ctx, false))
 	if st.readErr != nil {
 		return nil, st.readErr
 	}
@@ -166,8 +223,8 @@ func (st *catStore) InfoCategories(_ context.Context, kind string, refs []string
 	return out, nil
 }
 
-// The stores a test hands the Host: the trusts only, the categories only, both, or neither (a store that keeps no
-// trust and no category).
+// The stores a test hands the Host: the trusts only, the categories only, or neither (a store that keeps no trust and
+// no category).
 type (
 	onlyTrust struct {
 		platform.Store
@@ -175,11 +232,6 @@ type (
 	}
 	onlyCats struct {
 		platform.Store
-		*catStore
-	}
-	bothStores struct {
-		platform.Store
-		*trustStore
 		*catStore
 	}
 	neitherStore struct{ platform.Store }
@@ -196,10 +248,13 @@ func newTest(t *testing.T) (*Component, *fakeHost) {
 }
 
 // serve sends one request to the bound routes as role (none: the user's own full-access client; "extension" an
-// extension's token, which names the extension), its context carrying the reader "rd" for the gate. The roles are
-// the role header's own words, not the package's constants, so a constant that drifted from the header fails here.
+// extension's token, which names the extension), its context made from ctx: it carries the reader "rd" for the gate,
+// and the request's end cancels it. The roles are the role header's own words, not the package's constants, so a
+// constant that drifted from the header fails here.
 func (h *fakeHost) serve(ctx context.Context, role, method, path, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(context.WithValue(ctx, readerKey{}, "rd"))
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, readerKey{}, "rd"))
+	defer cancel()
+	r := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
 	if role != "" {
 		r.Header.Set(assistantwire.RoleHeader, role)
 	}
@@ -207,6 +262,7 @@ func (h *fakeHost) serve(ctx context.Context, role, method, path, body string) *
 		r.Header.Set(assistantwire.ExtensionHeader, "qa-ext")
 	}
 	w := httptest.NewRecorder()
+	h.w, h.r = w, r
 	h.mux.ServeHTTP(w, r)
 	return w
 }
@@ -247,11 +303,11 @@ func TestRoutesBindTheTrustAndTheCategories(t *testing.T) {
 	h := &fakeHost{mux: http.NewServeMux()}
 	New(h, &OwnerCache{}).Routes()
 	wantCalls(t, "routes", h.take(),
-		`Handle("GET /api/v1/assistant/extension-trust")`,
-		`Handle("PUT /api/v1/assistant/extension-trust/{id}")`,
-		`Handle("PATCH /api/v1/assistant/extension-trust/{id}")`,
-		`Handle("GET /api/v1/assistant/conversations/{id}/categories")`,
-		`Handle("PUT /api/v1/assistant/conversations/{id}/categories")`)
+		`Handle("GET /api/v1/assistant/extension-trust", infoaccess.(*Component).extensionTrustList-fm)`,
+		`Handle("PUT /api/v1/assistant/extension-trust/{id}", infoaccess.(*Component).extensionTrustSet-fm)`,
+		`Handle("PATCH /api/v1/assistant/extension-trust/{id}", infoaccess.(*Component).extensionTrustSet-fm)`,
+		`Handle("GET /api/v1/assistant/conversations/{id}/categories", infoaccess.(*Component).conversationCategoriesGet-fm)`,
+		`Handle("PUT /api/v1/assistant/conversations/{id}/categories", infoaccess.(*Component).conversationCategoriesSet-fm)`)
 }
 
 // Only the user's own full-access client lists or changes who reads what (#13246): an extension's token, a scoped
@@ -318,7 +374,7 @@ func TestTrustChangesTheRoutesRefuse(t *testing.T) {
 	c, h := newTest(t)
 	st := &trustStore{h: h, trusts: map[string]db.ExtensionTrust{"qa": {Trust: assistantwire.ExtensionTrustOwner}}}
 	h.store = onlyTrust{trustStore: st}
-	if got := c.ExtensionOwners(context.Background()); !slices.Equal(got, []string{"qa"}) {
+	if got := c.ExtensionOwners(callerCtx(t)); !slices.Equal(got, []string{"qa"}) {
 		t.Fatalf("owners: %v", got)
 	}
 	h.take()
@@ -361,7 +417,7 @@ func TestTrustChangesTheRoutesRefuse(t *testing.T) {
 	wantAnswer(t, "an empty id", w, http.StatusBadRequest, `{"error":"invalid extension id"}`)
 	wantCalls(t, "an empty id", h.take())
 	// The owners were kept through all of it.
-	if got := c.ExtensionOwners(context.Background()); !slices.Equal(got, []string{"qa"}) {
+	if got := c.ExtensionOwners(callerCtx(t)); !slices.Equal(got, []string{"qa"}) {
 		t.Fatalf("owners after the refusals: %v", got)
 	}
 	wantCalls(t, "owners after the refusals", h.take(), "Store()")
@@ -395,7 +451,7 @@ func TestTrustChangesAreWrittenAndPublished(t *testing.T) {
 	} {
 		// Load the owners, so the change has something to empty.
 		st.trusts = map[string]db.ExtensionTrust{"qa-old": {Trust: assistantwire.ExtensionTrustOwner}}
-		c.ExtensionOwners(context.Background())
+		c.ExtensionOwners(callerCtx(t))
 		st.trusts = map[string]db.ExtensionTrust{"qa": {Trust: assistantwire.ExtensionTrustOwner}}
 		h.take()
 		step := tc.method + " " + tc.body
@@ -410,7 +466,7 @@ func TestTrustChangesAreWrittenAndPublished(t *testing.T) {
 			norm = fmt.Sprintf("NormalCategories(%q)", []string{in.Category})
 		}
 		wantCalls(t, step, h.take(), "Store()", norm, tc.write, "Publish(err=<nil>)", `NormalCategories(["health" "passwords"])`)
-		if got := c.ExtensionOwners(context.Background()); !slices.Equal(got, []string{"qa"}) {
+		if got := c.ExtensionOwners(callerCtx(t)); !slices.Equal(got, []string{"qa"}) {
 			t.Fatalf("%s: the owners were not read again: %v", step, got)
 		}
 		wantCalls(t, step+": owners", h.take(), "Store()", "ExtensionTrusts()")
@@ -424,7 +480,7 @@ func TestStaleTrustRevisionIsAConflictWithTheCurrentOne(t *testing.T) {
 	st := &trustStore{h: h, trusts: map[string]db.ExtensionTrust{"qa": {Trust: assistantwire.ExtensionTrustOwner}},
 		current: db.ExtensionTrust{Extension: "qa", Trust: "", Categories: []string{"finance"}, Revision: "r9"}, writeErr: db.ErrExtensionTrustMoved}
 	h.store = onlyTrust{trustStore: st}
-	c.ExtensionOwners(context.Background())
+	c.ExtensionOwners(callerCtx(t))
 	h.take()
 	w := h.serve(context.Background(), "", http.MethodPut, "/api/v1/assistant/extension-trust/qa", `{"trust":"owner","categories":[],"expected_revision":"r1"}`)
 	wantAnswer(t, "stale", w, http.StatusConflict,
@@ -438,7 +494,7 @@ func TestStaleTrustRevisionIsAConflictWithTheCurrentOne(t *testing.T) {
 	}
 	wantCalls(t, "stale grant", h.take(), "Store()", `NormalCategories(["health"])`, `SetExtensionGrant("qa", "health", true, "user")`,
 		`NormalCategories(["finance"])`)
-	if got := c.ExtensionOwners(context.Background()); !slices.Equal(got, []string{"qa"}) {
+	if got := c.ExtensionOwners(callerCtx(t)); !slices.Equal(got, []string{"qa"}) {
 		t.Fatalf("owners: %v", got)
 	}
 	wantCalls(t, "owners kept", h.take(), "Store()")
@@ -453,7 +509,7 @@ func TestAFailedTrustWriteEmptiesTheOwnersAndIsNotPublished(t *testing.T) {
 		c, h := newTest(t)
 		st := &trustStore{h: h, trusts: map[string]db.ExtensionTrust{"qa": {Trust: assistantwire.ExtensionTrustOwner}}, writeErr: errors.New("disk full")}
 		h.store = onlyTrust{trustStore: st}
-		c.ExtensionOwners(context.Background())
+		c.ExtensionOwners(callerCtx(t))
 		h.take()
 		wantAnswer(t, tc.method, h.serve(context.Background(), "", tc.method, "/api/v1/assistant/extension-trust/qa", tc.body),
 			http.StatusInternalServerError, `{"error":"disk full"}`)
@@ -467,7 +523,7 @@ func TestAFailedTrustWriteEmptiesTheOwnersAndIsNotPublished(t *testing.T) {
 			norm = fmt.Sprintf("NormalCategories(%q)", []string{in.Category})
 		}
 		wantCalls(t, tc.method, h.take(), "Store()", norm, tc.write)
-		c.ExtensionOwners(context.Background())
+		c.ExtensionOwners(callerCtx(t))
 		wantCalls(t, tc.method+": owners read again", h.take(), "Store()", "ExtensionTrusts()")
 	}
 }
@@ -475,7 +531,7 @@ func TestAFailedTrustWriteEmptiesTheOwnersAndIsNotPublished(t *testing.T) {
 // The owners are the extensions marked as the user's own, sorted, read once and kept: a failed read is not kept, nor a
 // read that a change raced, and no store that keeps trusts is none.
 func TestExtensionOwnersAreKeptUntilAChange(t *testing.T) {
-	ctx := context.Background()
+	ctx := callerCtx(t)
 	c, h := newTest(t)
 	st := &trustStore{h: h, trusts: map[string]db.ExtensionTrust{
 		"qa-z": {Trust: assistantwire.ExtensionTrustOwner},
@@ -490,6 +546,16 @@ func TestExtensionOwnersAreKeptUntilAChange(t *testing.T) {
 		t.Fatalf("owners: %v", got)
 	}
 	wantCalls(t, "first read", h.take(), "Store()", "ExtensionTrusts()")
+	// The store's map has no order, so one read can come out sorted by chance: the owners are sorted on each of 32 more
+	// reads, each of a fresh cache.
+	var reads []string
+	for range 32 {
+		if got := New(h, &OwnerCache{}).ExtensionOwners(ctx); !slices.Equal(got, []string{"qa-a", "qa-z"}) {
+			t.Fatalf("a fresh cache's owners: %v", got)
+		}
+		reads = append(reads, "Store()", "ExtensionTrusts()")
+	}
+	wantCalls(t, "fresh caches", h.take(), reads...)
 	got[0] = "changed by the caller"
 	st.trusts["qa-c"] = db.ExtensionTrust{Trust: assistantwire.ExtensionTrustOwner}
 	kept := c.ExtensionOwners(ctx)
@@ -553,7 +619,7 @@ func TestExtensionOwnersAreKeptUntilAChange(t *testing.T) {
 // An extension the extension manager authenticated is the user's own only when its trust row says owner: a failed
 // read or no trust store is not.
 func TestExtensionIsOwnerOnlyByItsRow(t *testing.T) {
-	ctx := context.Background()
+	ctx := callerCtx(t)
 	c, h := newTest(t)
 	st := &trustStore{h: h, trusts: map[string]db.ExtensionTrust{
 		"qa-own":   {Trust: assistantwire.ExtensionTrustOwner},
@@ -583,13 +649,13 @@ func TestExtensionIsOwnerOnlyByItsRow(t *testing.T) {
 // or not the store managed it, and the change is published, on a context the call's ending does not cancel, only
 // when it did.
 func TestForgetExtensionTrust(t *testing.T) {
-	ended, cancel := context.WithCancel(context.Background())
+	ended, cancel := context.WithCancel(callerCtx(t))
 	cancel()
 	c, h := newTest(t)
 	st := &trustStore{h: h, trusts: map[string]db.ExtensionTrust{"qa": {Trust: assistantwire.ExtensionTrustOwner}}}
 	h.store = onlyTrust{trustStore: st}
 	load := func() {
-		c.ExtensionOwners(context.Background())
+		c.ExtensionOwners(callerCtx(t))
 		h.take()
 	}
 	load()
@@ -597,7 +663,7 @@ func TestForgetExtensionTrust(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantCalls(t, "forget", h.take(), "Store()", `ForgetExtensionTrust("qa")`, "Publish(err=<nil>)")
-	c.ExtensionOwners(context.Background())
+	c.ExtensionOwners(callerCtx(t))
 	wantCalls(t, "owners after forget", h.take(), "Store()", "ExtensionTrusts()")
 
 	st.writeErr = errors.New("disk full")
@@ -605,7 +671,7 @@ func TestForgetExtensionTrust(t *testing.T) {
 		t.Fatalf("a failed forget: %v", err)
 	}
 	wantCalls(t, "a failed forget", h.take(), "Store()", `ForgetExtensionTrust("qa")`)
-	c.ExtensionOwners(context.Background())
+	c.ExtensionOwners(callerCtx(t))
 	wantCalls(t, "owners after a failed forget", h.take(), "Store()", "ExtensionTrusts()")
 
 	if err := c.ForgetExtensionTrust(ended, ""); err != nil {
@@ -618,7 +684,7 @@ func TestForgetExtensionTrust(t *testing.T) {
 	}
 	wantCalls(t, "no trust store", h.take(), "Store()")
 	h.store = onlyTrust{trustStore: st}
-	c.ExtensionOwners(context.Background())
+	c.ExtensionOwners(callerCtx(t))
 	wantCalls(t, "owners kept through the no-ops", h.take(), "Store()")
 }
 
@@ -646,9 +712,9 @@ func TestConversationCategoriesAreBehindTheGate(t *testing.T) {
 		h.writer = true
 
 		wantAnswer(t, method+" hidden", h.serve(context.Background(), "extension", method, path("slee-1"), body), http.StatusNotFound, notFound)
-		wantCalls(t, method+" hidden", h.take(), "SpacesWriter()", `ConversationSpace("slee-1")`, `ExtensionHides("health", reader=rd)`)
+		wantCalls(t, method+" hidden", h.take(), "SpacesWriter()", `ConversationSpace("slee-1")`, `ExtensionHides("health")`)
 		wantAnswer(t, method+" hidden, bad id", h.serve(context.Background(), "extension", method, path("bad%20id%21"), body), http.StatusNotFound, notFound)
-		wantCalls(t, method+" hidden, bad id", h.take(), "SpacesWriter()", `ConversationSpace("bad id!")`, `ExtensionHides("health", reader=rd)`)
+		wantCalls(t, method+" hidden, bad id", h.take(), "SpacesWriter()", `ConversationSpace("bad id!")`, `ExtensionHides("health")`)
 
 		// The user is not asked about: the gate is the reading extension's.
 		if w := h.serve(context.Background(), "", method, path("slee-1"), body); w.Code != http.StatusOK {
@@ -681,7 +747,7 @@ func TestConversationCategoriesAreBehindTheGate(t *testing.T) {
 	h.hides = map[string]bool{}
 	wantAnswer(t, "not hidden", h.serve(context.Background(), "extension", http.MethodGet, path("slee-1"), ""),
 		http.StatusOK, `{"categories":["health"],"floor":["health"],"removed":[]}`)
-	wantCalls(t, "not hidden", h.take(), "SpacesWriter()", `ConversationSpace("slee-1")`, `ExtensionHides("health", reader=rd)`,
+	wantCalls(t, "not hidden", h.take(), "SpacesWriter()", `ConversationSpace("slee-1")`, `ExtensionHides("health")`,
 		`ConversationSpace("slee-1")`, `TrackFloor("health")`, "Store()", `InfoCategories("conversation", ["slee-1"])`,
 		`NormalCategories(["health"])`, `NormalCategories([])`)
 }
