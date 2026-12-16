@@ -669,9 +669,9 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 
 		setPolicy := func(p proto.CommandGatePolicy) {
 			n.mu.Lock()
-			n.larkCfg = proto.AssistantLark{Policy: p}
-			n.larkCfgAt = time.Now().Add(time.Hour)
-			n.larkCfgInvalid = false
+			n.setPolicy(proto.AssistantLark{Policy: p}, n.policy.Snapshot().FetchedAt())
+			n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
+
 			n.mu.Unlock()
 		}
 		setPolicy(rulesPolicy)
@@ -755,7 +755,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 		n.procs[testThread] = p
 		cfg := olCfg()
 		cfg.Policy = rulesPolicy
-		n.larkCfg, n.larkCfgAt = cfg, time.Now().Add(time.Hour)
+		n.setPolicy(cfg, time.Now().Add(time.Hour))
 		n.noteModes(testThread, proto.ModeBypass, "")
 		fh.answer = func(proto.Interaction) proto.Resolution {
 			yes := true
@@ -805,7 +805,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 		cfgAllow := olCfg()
 		cfgAllow.Policy = allowOnlyPolicy
 		n.mu.Lock()
-		n.larkCfg = cfgAllow
+		n.setPolicy(cfgAllow, n.policy.Snapshot().FetchedAt())
 		n.mu.Unlock()
 		fh.answer = func(proto.Interaction) proto.Resolution {
 			no := false

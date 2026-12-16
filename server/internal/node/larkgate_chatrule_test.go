@@ -61,7 +61,7 @@ func TestServedChatRuleIsReadByTheNodesGate(t *testing.T) {
 		fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 		fh.mu.Unlock()
 		n.mu.Lock()
-		n.larkCfg, n.larkCfgAt = olCfg(c.rules...), time.Now().Add(time.Hour)
+		n.setPolicy(olCfg(c.rules...), time.Now().Add(time.Hour))
 		n.mu.Unlock()
 		cwd := c.cwd
 		if cwd == "" {

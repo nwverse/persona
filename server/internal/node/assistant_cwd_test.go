@@ -400,7 +400,7 @@ func TestCodexApprovalCardIsPlacedInTheConversationsDirectory(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = olCfg(proto.LarkRule{Method: "POST", Path: "/conversations/7123/messages", Action: "allow"}), time.Now().Add(time.Hour)
+	n.setPolicy(olCfg(proto.LarkRule{Method: "POST", Path: "/conversations/7123/messages", Action: "allow"}), time.Now().Add(time.Hour))
 	n.mu.Unlock()
 	assistant, health := identity.AssistantDir(n.home), identity.HealthDir(n.home)
 	skill := filepath.Join(assistant, ".claude", "skills", "x")

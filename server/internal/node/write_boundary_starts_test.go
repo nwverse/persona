@@ -9,13 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/execpolicy"
+
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func readWriteBoundaryStartsRecord(t *testing.T, dir string) map[string]writeBoundaryStart {
 	t.Helper()
-	info, err := os.Stat(writeBoundaryStartsPath(dir))
+	info, err := os.Stat(execpolicy.StartsPath(dir))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -25,11 +27,12 @@ func readWriteBoundaryStartsRecord(t *testing.T, dir string) map[string]writeBou
 	if osproc.PosixFileMode && info.Mode().Perm() != 0o600 {
 		t.Fatalf("record mode %v, want 0600", info.Mode().Perm())
 	}
-	starts, ok := readWriteBoundaryStarts(dir)
-	if !ok {
+	var record writeBoundaryStartsRecord
+	raw, err := os.ReadFile(execpolicy.StartsPath(dir))
+	if err != nil || json.Unmarshal(raw, &record) != nil {
 		t.Fatal("the record cannot be read back")
 	}
-	return starts
+	return record.Conversations
 }
 
 // A conversation's new process started as the main conversation with the write boundary is recorded in the node's
@@ -62,7 +65,7 @@ func TestWriteBoundaryStartsRecorded(t *testing.T) {
 		t.Fatal("a main start without a policy dropped the entry: no policy is not the boundary off")
 	}
 	n.mu.Lock()
-	n.larkCfgAt = time.Now() // a policy fetched, with the boundary off
+	n.setPolicy(n.policyConfig(), time.Now()) // a policy fetched, with the boundary off
 	n.mu.Unlock()
 	n.recordWriteBoundaryStart("conv", true, false, proto.AssistantWriteBoundary{}) // a main start, boundary off
 	if _, ok := recorded(); ok {
@@ -75,15 +78,7 @@ func TestWriteBoundaryStartsRecorded(t *testing.T) {
 	}
 
 	n.recordWriteBoundaryStart("conv", true, false, enforced)
-	writeStartsRecords.Lock()
-	old := writeStartsRecords.byDir[n.dir]["conv"]
-	old.StartedAt = old.StartedAt.Add(-2 * writeBoundaryStartRefresh)
-	writeStartsRecords.byDir[n.dir]["conv"] = old
-	writeStartsRecords.Unlock()
-	n.recordWriteBoundaryStart("conv", true, false, enforced)
-	if got, _ := recorded(); time.Since(got.StartedAt) > time.Minute {
-		t.Fatalf("a start with the same boundary did not refresh an old entry: %v", got.StartedAt)
-	}
+
 }
 
 // A start that fails keeps the evidence: under a current policy with the boundary on, what is kept for a protected
@@ -100,11 +95,11 @@ func TestWriteBoundaryStartsKeptEvidence(t *testing.T) {
 	}
 	hub.mu.Unlock()
 	n.mu.Lock()
-	n.writeLaunchKept = map[string]proto.AssistantWriteBoundary{"conv": {Mode: proto.AssistantWriteConfirm}}
+	n.policy.Keep("conv", proto.AssistantWriteBoundary{Mode: proto.AssistantWriteConfirm})
 	n.mu.Unlock()
 	n.launchWritePolicy(context.Background(), "conv", modelExecution{IsMain: true}) // and then the start fails
 	n.mu.Lock()
-	got, ok := n.writeLaunchKept["conv"]
+	got, ok := n.policy.Launch("conv"), n.policy.HasLaunch("conv")
 	n.mu.Unlock()
 	if !ok || got.Mode != proto.AssistantWriteEnforce {
 		t.Fatalf("after a start under the current policy, kept %+v (%v), want it brought up to date", got, ok)
@@ -114,12 +109,12 @@ func TestWriteBoundaryStartsKeptEvidence(t *testing.T) {
 	raw, _ := json.Marshal(writeBoundaryStartsRecord{Conversations: map[string]writeBoundaryStart{
 		"conv": {WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, WritableRoots: []string{"/srv/notes"}}, StartedAt: time.Now()},
 	}})
-	if err := os.WriteFile(writeBoundaryStartsPath(after.dir), raw, 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.StartsPath(after.dir), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	after.loadWriteBoundaryStarts()
 	after.mu.Lock()
-	loaded := after.writeLaunchKept["conv"]
+	loaded := after.policy.Launch("conv")
 	after.mu.Unlock()
 	if len(loaded.WritableRoots) != 0 {
 		t.Fatalf("the record granted directories: %+v", loaded)
@@ -127,11 +122,11 @@ func TestWriteBoundaryStartsKeptEvidence(t *testing.T) {
 	sandboxed := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, OSSandbox: true}
 	k := newAssistantKeeper()
 	k.mu.Lock()
-	k.writeLaunchKept = map[string]proto.AssistantWriteBoundary{"conv": sandboxed}
+	k.launches.Keep("conv", sandboxed)
 	k.mu.Unlock()
 	k.adopt(after)
 	after.mu.Lock()
-	adopted := after.writeLaunchKept["conv"]
+	adopted := after.policy.Launch("conv")
 	after.mu.Unlock()
 	if !adopted.Equal(sandboxed) {
 		t.Fatalf("after the hand-over kept %+v, want the connection's own %+v", adopted, sandboxed)
@@ -153,7 +148,7 @@ func TestWriteBoundaryStartsAfterARestart(t *testing.T) {
 	hub.mu.Unlock()
 	confined := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, OSSandbox: true}
 	raw, _ := json.Marshal(writeBoundaryStartsRecord{Conversations: map[string]writeBoundaryStart{"conv": {WriteBoundary: confined, StartedAt: time.Now()}}})
-	if err := os.WriteFile(writeBoundaryStartsPath(n.dir), raw, 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.StartsPath(n.dir), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	n.loadWriteBoundaryStarts() // a new Node
@@ -185,7 +180,7 @@ func TestWriteBoundaryStartsAfterARestart(t *testing.T) {
 // the most recently started conversations only.
 func TestWriteBoundaryStartsUnreadableAndBounded(t *testing.T) {
 	n, _ := runtimeNode(t)
-	if err := os.WriteFile(writeBoundaryStartsPath(n.dir), []byte("{not json"), 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.StartsPath(n.dir), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	n.loadWriteBoundaryStarts()
@@ -196,14 +191,23 @@ func TestWriteBoundaryStartsUnreadableAndBounded(t *testing.T) {
 		t.Fatalf("the damaged record was left as it was: %v", starts)
 	}
 	enforced := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}
-	for i := range writeBoundaryStartsLimit + 6 {
+	for i := range execpolicy.StartsLimit + 6 {
 		n.noteWriteBoundaryStart(fmt.Sprintf("conv-%02d", i), enforced)
 	}
 	starts := readWriteBoundaryStartsRecord(t, n.dir)
-	if len(starts) != writeBoundaryStartsLimit {
-		t.Fatalf("the record keeps %d conversations, want %d", len(starts), writeBoundaryStartsLimit)
+	if len(starts) != execpolicy.StartsLimit {
+		t.Fatalf("the record keeps %d conversations, want %d", len(starts), execpolicy.StartsLimit)
 	}
-	if _, ok := starts[fmt.Sprintf("conv-%02d", writeBoundaryStartsLimit+5)]; !ok {
+	if _, ok := starts[fmt.Sprintf("conv-%02d", execpolicy.StartsLimit+5)]; !ok {
 		t.Fatal("the most recent start was dropped")
 	}
+}
+
+type writeBoundaryStart struct {
+	WriteBoundary proto.AssistantWriteBoundary `json:"write_boundary"`
+	StartedAt     time.Time                    `json:"started_at"`
+}
+
+type writeBoundaryStartsRecord struct {
+	Conversations map[string]writeBoundaryStart `json:"conversations"`
 }

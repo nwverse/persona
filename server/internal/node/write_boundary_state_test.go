@@ -18,8 +18,8 @@ import (
 func TestWriteBoundaryAppliesToAProtectedConversationWithoutItsState(t *testing.T) {
 	n, _ := runtimeNode(t)
 	n.mu.Lock()
-	n.larkCfg = proto.AssistantLark{WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}}
-	n.larkCfgAt = time.Now()
+	n.setPolicy(proto.AssistantLark{WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}}, n.policy.Snapshot().FetchedAt())
+	n.setPolicy(n.policyConfig(), time.Now())
 	n.mu.Unlock()
 	assistantDir := n.assistantDirOf(".persona/assistant")
 	cwd := t.TempDir()

@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/execpolicy"
+
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -902,78 +904,59 @@ func (n *Node) assistantLark(ctx context.Context) proto.AssistantLark {
 // current: false for the empty one of a node that has fetched none yet and for one invalidated since. Both come from
 // the same read of the cache, so a check made on them holds for the configuration it uses.
 func (n *Node) assistantLarkKnown(ctx context.Context) (proto.AssistantLark, bool) {
+	snap := n.policySnapshot(ctx)
+	return snap.Config(), snap.Verified()
+}
+
+func (n *Node) policySnapshot(ctx context.Context) execpolicy.Snapshot {
 	n.observeAssistantLarkTransport()
-	n.mu.Lock()
-	cached, at := n.larkCfg, n.larkCfgAt
-	n.mu.Unlock()
-	if time.Since(at) < time.Minute || n.peer == nil {
-		return cached, !at.IsZero()
+	snap := n.policy.Snapshot()
+	if time.Since(snap.FetchedAt()) < time.Minute || n.peer == nil {
+		return snap
 	}
-	return n.pullAssistantLarkKnown(ctx)
+	return n.pullPolicy(ctx)
 }
 
 // pullAssistantLark commits a response only at the generation at which its call started. An invalidation during the
 // call permits one controlled retry; a later generation change or a failed retry returns the current deny-only cache.
 // Both attempts share one ten-second budget, so the retry cannot double the request latency bound.
 func (n *Node) pullAssistantLark(ctx context.Context) proto.AssistantLark {
-	cfg, _ := n.pullAssistantLarkKnown(ctx)
-	return cfg
+	return n.pullPolicy(ctx).Config()
 }
 
-// pullAssistantLarkKnown is pullAssistantLark and whether what it returns is a fetched, current configuration
-// (assistantLarkKnown).
-func (n *Node) pullAssistantLarkKnown(ctx context.Context) (proto.AssistantLark, bool) {
+func (n *Node) pullPolicy(ctx context.Context) execpolicy.Snapshot {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	for attempt := 0; attempt < 2; attempt++ {
-		n.mu.Lock()
-		cached, gen, known := n.larkCfg, n.larkCfgGen, !n.larkCfgAt.IsZero()
-		n.mu.Unlock()
+		before := n.policy.Snapshot()
 		if n.peer == nil {
-			return cached, known
+			return before
 		}
 		var cfg proto.AssistantLark
-		err := n.peer.Call(ctx, "assistant.lark", map[string]any{}, &cfg)
+		err := n.peer.Call(ctx, "assistant.lark", struct{}{}, &cfg)
 		n.observeAssistantLarkTransport()
-		if err == nil {
-			relayGates(&cfg)
+		if err != nil {
+			current := n.policy.Snapshot()
+			if attempt == 0 && current.Generation() != before.Generation() {
+				continue
+			}
+			n.logf("assistant: Feishu gate config from hub: %v", err)
+			return current
 		}
-		n.mu.Lock()
-		if n.larkCfgGen != gen {
-			cached, known = n.larkCfg, !n.larkCfgAt.IsZero()
-			n.mu.Unlock()
+		relayGates(&cfg)
+		snap, changed, ok := n.policy.Publish(before, cfg, time.Now())
+		if !ok {
 			if attempt == 0 {
 				continue
 			}
-			return cached, known
+			return snap
 		}
-		if err != nil {
-			cached, known = n.larkCfg, !n.larkCfgAt.IsZero()
-			n.mu.Unlock()
-			n.logger.Printf("assistant: Feishu gate config from hub: %v", err) // never the config itself
-			return cached, known
-		}
-		previous := n.larkCfg.WriteBoundary
-		// A boundary taken from the record (seedWriteBoundaryPolicy) is replaced as a change, even by an equal one:
-		// what was started under it is refreshed to the verified policy.
-		changed := !previous.Equal(cfg.WriteBoundary) || n.larkCfgInvalid && !cfg.WriteBoundary.IsZero() || n.writeSeed.active
-		n.writeSeed = writeSeedState{}
-		now := time.Now()
-		if changed || n.larkWriteGeneration == 0 {
-			n.larkWriteGeneration = max(n.larkWriteGeneration+1, now.UnixMilli())
-		}
-		writeGeneration := n.larkWriteGeneration
-		n.writeRecordSeq = writeRecordSequence.Add(1)
-		n.larkCfgFetched = true
-		recordSeq := n.writeRecordSeq
-		n.larkCfg, n.larkCfgAt = cfg, now
-		n.larkCfgInvalid = false
-		n.mu.Unlock()
-		n.recordWriteBoundary(cfg.WriteBoundary, recordSeq) // for a node started afresh before it can fetch one
+		policy, generation, _ := snap.Boundary()
+		n.recordWriteBoundary(policy, snap.Sequence())
 		if changed {
-			go n.refreshRuntimeWriteProfiles(cfg.WriteBoundary, writeGeneration)
+			go n.refreshRuntimeWriteProfiles(policy, generation)
 		}
-		return cfg, true
+		return snap
 	}
 	panic("unreachable")
 }
@@ -999,14 +982,9 @@ func (n *Node) assistantLarkForGate(ctx context.Context, command string) proto.A
 		return cfg
 	}
 	// Both the last success and the last attempt throttle it, so an outage does not call the hub on every gate request.
-	n.mu.Lock()
-	at, tried := n.larkCfgAt, n.larkCfgTryAt
-	if time.Since(tried) < gateRefreshInterval || time.Since(at) < gateRefreshInterval {
-		n.mu.Unlock()
+	if !n.policy.BeginRefresh(time.Now(), gateRefreshInterval) {
 		return cfg
 	}
-	n.larkCfgTryAt = time.Now()
-	n.mu.Unlock()
 	return n.pullAssistantLark(ctx)
 }
 

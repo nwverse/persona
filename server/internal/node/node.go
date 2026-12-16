@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/execpolicy"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/hooks"
@@ -559,29 +561,8 @@ type Node struct {
 	fileUse map[string]uint64
 	useTick uint64
 
-	// The Feishu gate for the assistant (larkgate.go): the hub's config, cached, and the writes "Always allow in this session" lets through.
-	larkCfg      proto.AssistantLark
-	larkCfgAt    time.Time
-	larkCfgTryAt time.Time // the last attempt to refresh it, kept even when that failed
-
-	// writeLaunchKept: the write boundary a conversation's process was started with, kept for its replacement while
-	// the node has no policy to go by (keptWriteLaunchPolicy, launchWritePolicy).
-	writeLaunchKept map[string]proto.AssistantWriteBoundary
-
-	// writeSeed is the recorded boundary this Node took at start, until a fetch replaces it (write_boundary_seed.go).
-	writeSeed writeSeedState
-
-	// writeRecordSeq is writeRecordSequence's number for this Node's last committed fetch (recordWriteBoundary).
-	writeRecordSeq int64
-
-	// larkCfgFetched says what larkCfg holds came from a fetch, this connection's or one handed over to it: only then
-	// is there anything for an invalidation to make unusable.
-	larkCfgFetched bool
-
-	// Explicit invalidation and transport replacement discard old allow rules. A pull commits only at the generation it started at.
-	larkCfgGen           uint64
-	larkWriteGeneration  int64
-	larkCfgInvalid       bool
+	// Execution authority is published as one snapshot. Transport changes only invalidate it.
+	policy               execpolicy.PolicyStore
 	larkCfgTransport     uint64
 	larkCfgTransportLive bool
 	larkCfgTransportSeen bool

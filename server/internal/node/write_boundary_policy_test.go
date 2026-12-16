@@ -77,7 +77,7 @@ func TestWriteBoundaryWithoutAPolicy(t *testing.T) {
 
 	t.Run("a policy fetched with the boundary off", func(t *testing.T) {
 		n.mu.Lock()
-		n.larkCfg, n.larkCfgAt = proto.AssistantLark{}, time.Now()
+		n.setPolicy(proto.AssistantLark{}, time.Now())
 		n.mu.Unlock()
 		if got := decision(t, edit, true); got == "deny" {
 			t.Fatal("a protected Edit was refused under a fetched policy with the boundary off")
@@ -126,13 +126,13 @@ func TestWriteLaunchPolicyWithoutAPolicy(t *testing.T) {
 		t.Fatalf("replacement of a crashed protected process starts with %+v, want %+v", got, enforced)
 	}
 	n.mu.Lock()
-	n.larkCfgAt = time.Now() // a policy fetched, with the boundary off
+	n.setPolicy(n.policyConfig(), time.Now()) // a policy fetched, with the boundary off
 	n.mu.Unlock()
 	if got := n.launchWritePolicy(ctx, "conv", main); !got.IsZero() {
 		t.Fatalf("a known policy with the boundary off started with %+v", got)
 	}
 	n.mu.Lock()
-	n.larkCfgAt = time.Time{} // unknown again: what was kept is gone
+	n.setPolicy(n.policyConfig(), time.Time{}) // unknown again: what was kept is gone
 	n.mu.Unlock()
 	if got := n.launchWritePolicy(ctx, "conv", main); !got.IsZero() {
 		t.Fatalf("a start after a known policy still used the kept boundary %+v", got)
@@ -149,7 +149,7 @@ func TestWriteLaunchPolicyKeptAcrossConnections(t *testing.T) {
 	stopped := &assistantProc{id: "stopped", agent: "claude", writeLaunchPolicy: enforced, exited: make(chan struct{})}
 	stopped.reaped.Store(true) // a process that cannot be kept is stopped at the hand-over
 	before.mu.Lock()
-	before.writeLaunchKept = map[string]proto.AssistantWriteBoundary{"ended-before": enforced}
+	before.policy.Keep("ended-before", enforced)
 	stop := k.keep(before, map[string]*assistantProc{"stopped": stopped})
 	before.mu.Unlock()
 	if len(stop) != 1 {
@@ -181,7 +181,7 @@ func TestWriteLaunchPolicyKeptAcrossConnections(t *testing.T) {
 func TestCompactStartsMainWithoutTheStoredMark(t *testing.T) {
 	n, _ := testNode(t)
 	n.mu.Lock()
-	n.writeLaunchKept = map[string]proto.AssistantWriteBoundary{"kept": {Mode: proto.AssistantWriteEnforce}}
+	n.policy.Keep("kept", proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce})
 	n.mu.Unlock()
 	for _, tc := range []struct {
 		name     string

@@ -63,7 +63,7 @@ func newLarkEditRig(t *testing.T, answer func(proto.Interaction) proto.Resolutio
 	n := hub.n
 	n.mu.Lock()
 	n.dir = t.TempDir()
-	n.larkCfg, n.larkCfgAt = proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, user...)}}, time.Now()
+	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, user...)}}, time.Now())
 	n.mu.Unlock()
 	t.Cleanup(func() { n.gates().close() })
 	return &spaceRig{t: t, n: n, api: api, hub: hub, state: filepath.Join(t.TempDir(), ".persona")}
@@ -167,7 +167,7 @@ func TestLarkEditHookRetiresOriginalAndGrantsOnlyEditedCallOnce(t *testing.T) {
 	}
 	updatedCommand, _ := updated["command"].(string)
 	innerCommand := unwrapEditedHookCommand(t, updatedCommand, edited)
-	v := classifyLark(innerCommand, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+	v := classifyLark(innerCommand, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 	if len(v.calls) != 1 || v.other || v.unparsed || v.unknown || v.unsure || v.deny != "" {
 		t.Fatalf("updated command is not the same one standalone call: %q\n%+v", innerCommand, v)
 	}
@@ -284,7 +284,7 @@ func TestLarkEditAcceptsStaticShellQuoting(t *testing.T) {
 			updated, _ := spec["updatedInput"].(map[string]any)
 			command, _ := updated["command"].(string)
 			inner := unwrapEditedHookCommand(t, command, "changed")
-			v := classifyLark(inner, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+			v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 			if len(v.calls) != 1 {
 				t.Fatalf("updated command %q parsed as %+v", inner, v)
 			}
@@ -339,7 +339,7 @@ func TestLarkEditHookRetiresDetachedContinuationGrantByApprovalID(t *testing.T) 
 	updated, _ := spec["updatedInput"].(map[string]any)
 	command, _ := updated["command"].(string)
 	inner := unwrapEditedHookCommand(t, command, "edited after detach")
-	v := classifyLark(inner, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+	v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 	if len(v.calls) != 1 {
 		t.Fatalf("updated command = %q (%+v)", inner, v)
 	}
@@ -428,14 +428,14 @@ func TestLarkEditEligibilityIsOnlyStaticAuthenticatedSendOrReply(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, _, got := r.n.editableLarkCall(r.n.larkCfg, tc.command, cwd)
+			_, _, _, got := r.n.editableLarkCall(r.n.policyConfig(), tc.command, cwd)
 			if got != tc.editable {
 				t.Errorf("editableLarkCall(%q) = %v, want %v", tc.command, got, tc.editable)
 			}
 		})
 	}
-	r.n.larkCfg.Gates[0] = exampleGate(r.api.URL)
-	if _, _, _, got := r.n.editableLarkCall(r.n.larkCfg, `ex POST /conversations/F1/messages '{"text":"hello"}'`, cwd); got {
+	r.n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0] = exampleGate(r.api.URL) })
+	if _, _, _, got := r.n.editableLarkCall(r.n.policyConfig(), `ex POST /conversations/F1/messages '{"text":"hello"}'`, cwd); got {
 		t.Error("a direct command whose credentials are not held by the proxy became editable")
 	}
 }
@@ -499,7 +499,7 @@ func TestLarkEditShellPayloadsStayInsideTheTextField(t *testing.T) {
 			updated, _ := spec["updatedInput"].(map[string]any)
 			command, _ := updated["command"].(string)
 			inner := unwrapEditedHookCommand(t, command, edited)
-			v := classifyLark(inner, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+			v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 			if len(v.calls) != 1 || v.other || v.unparsed || v.unknown || v.unsure || v.deny != "" {
 				t.Fatalf("text escaped into shell syntax: %q\n%+v", inner, v)
 			}
@@ -551,9 +551,11 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 		r = newLarkEditRig(t, func(ix proto.Interaction) proto.Resolution {
 			// Simulate a config refresh adding a deny rule while the card waits on the phone.
 			r.n.mu.Lock()
-			r.n.larkCfg.Gates[0].Rules = append([]proto.LarkRule{
-				{Method: http.MethodPost, Path: "/conversations/*/messages", Body: map[string]any{"text": "hot-blocked"}, Action: "deny"},
-			}, r.n.larkCfg.Gates[0].Rules...)
+			r.n.editPolicy(func(c *proto.AssistantLark) {
+				c.Gates[0].Rules = append([]proto.LarkRule{
+					{Method: http.MethodPost, Path: "/conversations/*/messages", Body: map[string]any{"text": "hot-blocked"}, Action: "deny"},
+				}, c.Gates[0].Rules...)
+			})
 			r.n.mu.Unlock()
 			return editedAllow(ix, "hot-blocked")
 		})
@@ -585,7 +587,7 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 			other := proxiedGate(r.api.URL)
 			other.Command = "othercmd"
 			r.n.mu.Lock()
-			r.n.larkCfg.Gates = []proto.CommandGate{other, r.n.larkCfg.Gates[0]}
+			r.n.editPolicy(func(c *proto.AssistantLark) { c.Gates = []proto.CommandGate{other, c.Gates[0]} })
 			r.n.mu.Unlock()
 			return editedAllow(ix, "reordered ok")
 		})
@@ -598,7 +600,7 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 		updated, _ := spec["updatedInput"].(map[string]any)
 		cmd, _ := updated["command"].(string)
 		inner := unwrapEditedHookCommand(t, cmd, "reordered ok")
-		v := classifyLark(inner, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+		v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 		if len(v.calls) != 1 || v.calls[0].Gate != 1 {
 			t.Fatalf("reordered updated command = %q (%+v)", inner, v)
 		}
@@ -740,7 +742,7 @@ func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
 			`echo "foo\`,
 			`lark-c\li\`,
 		} {
-			v := classifyLark(cmd, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+			v := classifyLark(cmd, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 			if !v.unparsed || !v.other {
 				t.Errorf("classifyLark(%q) = %+v, want unparsed=true other=true", cmd, v)
 			}
@@ -752,7 +754,7 @@ func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
 			`ex POST /conversations/F1/messages hi\`,
 			`ex POST /conversations/F1/messages "foo\`,
 		} {
-			if _, _, _, ok := r.n.editableLarkCall(r.n.larkCfg, cmd, cwd); ok {
+			if _, _, _, ok := r.n.editableLarkCall(r.n.policyConfig(), cmd, cwd); ok {
 				t.Errorf("editableLarkCall(%q) = true, want false", cmd)
 			}
 		}

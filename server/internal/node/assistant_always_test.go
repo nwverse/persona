@@ -62,7 +62,7 @@ func TestLarkGateAlwaysKeys(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = olCfg(), time.Now().Add(time.Hour)
+	n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 	n.mu.Unlock()
 	fh.mu.Lock()
 	fh.answer = func(proto.Interaction) proto.Resolution {
@@ -91,7 +91,7 @@ func TestLarkGateOwnerSendNeverAlwaysKeys(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = olCfg(), time.Now().Add(time.Hour)
+	n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 	n.mu.Unlock()
 	fh.mu.Lock()
 	fh.answer = func(proto.Interaction) proto.Resolution {
@@ -120,7 +120,7 @@ func TestLarkGateHealthAsksEachTime(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = olCfg(proto.LarkRule{Method: "POST", Path: "/conversations/*/messages", Action: "allow"}), time.Now().Add(time.Hour)
+	n.setPolicy(olCfg(proto.LarkRule{Method: "POST", Path: "/conversations/*/messages", Action: "allow"}), time.Now().Add(time.Hour))
 	n.mu.Unlock()
 	fh.mu.Lock()
 	fh.answer = func(proto.Interaction) proto.Resolution {

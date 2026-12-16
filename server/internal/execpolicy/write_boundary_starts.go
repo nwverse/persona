@@ -1,4 +1,4 @@
-package node
+package execpolicy
 
 import (
 	"encoding/json"
@@ -32,8 +32,8 @@ import (
 const writeBoundaryStartsFile = "write-boundary-starts.json"
 
 const (
-	writeBoundaryStartsMax   = 256 << 10 // bytes read
-	writeBoundaryStartsLimit = 64        // conversations kept, the most recent first
+	writeBoundaryStartsMax = 256 << 10 // bytes read
+	StartsLimit            = 64        // conversations kept, the most recent first
 )
 
 type writeBoundaryStart struct {
@@ -45,7 +45,7 @@ type writeBoundaryStartsRecord struct {
 	Conversations map[string]writeBoundaryStart `json:"conversations"`
 }
 
-func writeBoundaryStartsPath(dir string) string {
+func StartsPath(dir string) string {
 	return filepath.Join(dir, writeBoundaryStartsFile)
 }
 
@@ -54,7 +54,7 @@ func readWriteBoundaryStarts(dir string) (map[string]writeBoundaryStart, bool) {
 	if dir == "" || !filepath.IsAbs(dir) {
 		return nil, true
 	}
-	raw, found, ok := readNodeRecord(writeBoundaryStartsPath(dir), writeBoundaryStartsMax)
+	raw, found, ok := readNodeRecord(StartsPath(dir), writeBoundaryStartsMax)
 	if !found {
 		return nil, true
 	}
@@ -75,7 +75,7 @@ func readWriteBoundaryStarts(dir string) (map[string]writeBoundaryStart, bool) {
 
 // loadWriteBoundaryStarts puts the conversations this node started protected into writeLaunchKept, behind any kept
 // in memory (New, before the connection is served).
-func (n *Node) loadWriteBoundaryStarts() {
+func (n Records) LoadStarts(store *PolicyStore) {
 	writeStartsRecords.Lock()
 	starts, ok := readWriteBoundaryStarts(n.dir)
 	if !ok {
@@ -91,7 +91,7 @@ func (n *Node) loadWriteBoundaryStarts() {
 			starts = map[string]writeBoundaryStart{}
 		}
 		raw, _ := json.MarshalIndent(writeBoundaryStartsRecord{Conversations: starts}, "", "  ")
-		replaced = writeFileSynced(writeBoundaryStartsPath(n.dir), raw)
+		replaced = writeFileSynced(StartsPath(n.dir), raw)
 	}
 	if n.dir != "" && (ok || replaced == nil) {
 		writeStartsRecords.byDir[n.dir] = maps.Clone(starts) // what this process writes next starts from it
@@ -115,38 +115,30 @@ func (n *Node) loadWriteBoundaryStarts() {
 	for id, start := range starts {
 		kept[id] = start.WriteBoundary
 	}
-	n.mu.Lock()
-	n.writeLaunchKept = mergeWriteLaunchKept(n.writeLaunchKept, kept)
-	n.mu.Unlock()
+	store.mu.Lock()
+	store.kept = mergeLaunches(store.kept, kept)
+	store.mu.Unlock()
 }
 
 // recordWriteBoundaryStart notes conversation id's new process once it is that conversation's (not a spare's): a
 // main start that is not an Inbox turn records its launch boundary, or forgets the conversation when it has none under
 // a fetched policy (the boundary off). Another start leaves the record as it is: only the manager's own answer in a
 // start it may not decide for (startsAsMain) says a conversation is no longer the main one. Never called with n.mu held.
-func (n *Node) recordWriteBoundaryStart(id string, main, inbox bool, launch proto.AssistantWriteBoundary) {
-	if id != "" && main && !inbox && (!launch.IsZero() || n.writePolicyFetched()) { // no boundary without a policy is not "off"
-		n.noteWriteBoundaryStart(id, launch)
+func (n Records) RecordStart(p Snapshot, id string, main, inbox bool, launch proto.AssistantWriteBoundary) {
+	if id != "" && main && !inbox && (!launch.IsZero() || p.Verified()) { // no boundary without a policy is not "off"
+		n.Note(id, launch)
 	}
 }
 
-// writePolicyFetched says the node holds a policy it fetched and has not seen invalidated since, without asking the
-// manager again.
-func (n *Node) writePolicyFetched() bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return !n.larkCfgAt.IsZero()
-}
-
 // writeBoundaryStartRefresh is how old a recorded start may get before a start with the same boundary records it
-// again, so the conversations still started are the ones the record keeps (writeBoundaryStartsLimit).
+// again, so the conversations still started are the ones the record keeps (StartsLimit).
 const writeBoundaryStartRefresh = time.Hour
 
 // noteWriteBoundaryStart records that conversation id was just started as the main conversation with policy, its
 // launch boundary, or, with an empty one, that it no longer counts as such. Records are written one at a time across
 // the process, from what was last written (writeStartsRecords), and only when they change. Never called with n.mu held.
-func (n *Node) noteWriteBoundaryStart(id string, policy proto.AssistantWriteBoundary) {
-	if n == nil || id == "" || n.dir == "" || !filepath.IsAbs(n.dir) {
+func (n Records) Note(id string, policy proto.AssistantWriteBoundary) {
+	if id == "" || n.dir == "" || !filepath.IsAbs(n.dir) {
 		return
 	}
 	policy.WritableRoots = nil
@@ -173,11 +165,11 @@ func (n *Node) noteWriteBoundaryStart(id string, policy proto.AssistantWriteBoun
 	default:
 		next[id] = writeBoundaryStart{WriteBoundary: policy, StartedAt: now}
 	}
-	if len(next) > writeBoundaryStartsLimit {
+	if len(next) > StartsLimit {
 		ids := slices.SortedFunc(maps.Keys(next), func(a, b string) int {
 			return next[b].StartedAt.Compare(next[a].StartedAt)
 		})
-		for _, old := range ids[writeBoundaryStartsLimit:] {
+		for _, old := range ids[StartsLimit:] {
 			delete(next, old)
 		}
 	}
@@ -185,7 +177,7 @@ func (n *Node) noteWriteBoundaryStart(id string, policy proto.AssistantWriteBoun
 	if err != nil {
 		return
 	}
-	if err := writeFileSynced(writeBoundaryStartsPath(n.dir), raw); err != nil {
+	if err := writeFileSynced(StartsPath(n.dir), raw); err != nil {
 		n.logf("write boundary: record a protected start: %v", err) // tried again on the next start
 		return
 	}
@@ -198,3 +190,11 @@ var writeStartsRecords = struct {
 	sync.Mutex
 	byDir map[string]map[string]writeBoundaryStart
 }{byDir: map[string]map[string]writeBoundaryStart{}}
+
+// Records stores only recovery evidence. Neither file grants writable roots.
+type Records struct {
+	dir  string
+	logf func(string, ...any)
+}
+
+func OpenRecords(dir string, logf func(string, ...any)) Records { return Records{dir, logf} }

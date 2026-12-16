@@ -1,0 +1,47 @@
+package execpolicy
+
+import (
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func TestSnapshotIsDetachedAndInvalidationFencesLateFetch(t *testing.T) {
+	var store PolicyStore
+	cfg := proto.AssistantLark{
+		WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, WritableRoots: []string{"/work"}, OSSandbox: true},
+		Gates:         []proto.CommandGate{{Command: "example", Auth: &proto.GateAuth{Header: "X-Test"}, Env: map[string]string{"base": "one"}, Rules: []proto.LarkRule{{Action: "allow", Body: map[string]any{"nested": []any{"one"}}}}}},
+		CLI:           &proto.LarkCLI{Bin: "one"}, MCPServers: []proto.AssistantMCPServer{{Args: []string{"one"}}},
+		Policy: proto.CommandGatePolicy{Rules: []proto.CommandGateRule{{Prefix: []string{"one"}}}},
+	}
+	old, changed, ok := store.Publish(store.Snapshot(), cfg, time.Now())
+	if !ok || !changed || !old.Verified() {
+		t.Fatal("first publish failed")
+	}
+	for _, v := range []proto.AssistantLark{cfg, old.Config()} {
+		v.Gates[0].Auth.Header = "changed"
+		v.Gates[0].Env["base"] = "changed"
+		v.Gates[0].Rules[0].Body["nested"].([]any)[0] = "changed"
+		v.WriteBoundary.WritableRoots[0] = "/"
+		v.CLI.Bin = "changed"
+		v.MCPServers[0].Args[0] = "changed"
+		v.Policy.Rules[0].Prefix[0] = "changed"
+	}
+	got := store.Snapshot().Config()
+	if got.Gates[0].Auth.Header != "X-Test" || got.Gates[0].Env["base"] != "one" || got.Gates[0].Rules[0].Body["nested"].([]any)[0] != "one" || got.WriteBoundary.WritableRoots[0] != "/work" || got.CLI.Bin != "one" || got.MCPServers[0].Args[0] != "one" || got.Policy.Rules[0].Prefix[0] != "one" {
+		t.Fatal("shared mutable policy data")
+	}
+	store.Keep("session", got.WriteBoundary)
+	store.Invalidate()
+	current, _, ok := store.Publish(old, cfg, time.Now())
+	if ok || current.Verified() || !current.Invalid() || current.Config().Gates[0].Rules[0].Action != "deny" {
+		t.Fatal("late fetch restored invalidated allow")
+	}
+	if old.Config().Gates[0].Rules[0].Action != "allow" {
+		t.Fatal("invalidation changed a prior snapshot")
+	}
+	if b := store.Launch("session"); !b.OSSandbox || len(b.WritableRoots) != 0 {
+		t.Fatalf("unverified launch: %+v", b)
+	}
+}

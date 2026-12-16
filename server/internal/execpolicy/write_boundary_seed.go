@@ -1,4 +1,4 @@
-package node
+package execpolicy
 
 import (
 	"encoding/json"
@@ -50,7 +50,7 @@ type writeSeedState struct {
 	policy     proto.AssistantWriteBoundary // what was taken
 }
 
-func writeBoundarySeedPath(dir string) string {
+func SeedPath(dir string) string {
 	return filepath.Join(dir, writeBoundarySeedFile)
 }
 
@@ -60,7 +60,7 @@ func readWriteBoundarySeed(dir string) (seed writeBoundarySeed, found, ok bool) 
 	if dir == "" || !filepath.IsAbs(dir) {
 		return seed, false, false
 	}
-	raw, found, ok := readNodeRecord(writeBoundarySeedPath(dir), writeBoundarySeedMax)
+	raw, found, ok := readNodeRecord(SeedPath(dir), writeBoundarySeedMax)
 	if !ok {
 		return seed, found, false
 	}
@@ -106,7 +106,7 @@ func readNodeRecord(path string, max int64) (raw []byte, found, ok bool) {
 // (larkCfgAt stays zero) and without its writable directories, so nothing is granted before the policy is verified.
 // It applies before the connection's manager is known, so no main conversation or spare started meanwhile goes
 // without the boundary; confirmWriteBoundarySeed drops it then if the record is another manager's.
-func (n *Node) seedWriteBoundaryPolicy() {
+func (n Records) Seed(store *PolicyStore) {
 	seed, found, ok := readWriteBoundarySeed(n.dir)
 	if found && !ok {
 		seed, found, ok = readWriteBoundarySeed(n.dir) // once more: another process may have just replaced it
@@ -122,43 +122,33 @@ func (n *Node) seedWriteBoundaryPolicy() {
 		return
 	}
 	policy.WritableRoots = nil
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if !n.larkCfgAt.IsZero() || !n.larkCfg.WriteBoundary.IsZero() {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if !store.current.at.IsZero() || !store.current.cfg.WriteBoundary.IsZero() {
 		return
 	}
-	n.larkCfg.WriteBoundary = policy
-	n.writeSeed = writeSeedState{active: true, manager: seed.ManagerID, unreadable: !ok, policy: policy}
+	store.current.generation = uint64(writeRecordSequence.Add(1))
+	store.current.cfg.WriteBoundary = policy
+	store.current.seed = writeSeedState{active: true, manager: seed.ManagerID, unreadable: !ok, policy: policy}
 	n.logf("write boundary: no policy fetched yet; going by the one last recorded on this computer")
 }
 
 // confirmWriteBoundarySeed checks a boundary taken from the record against managerID, the manager this connection
 // belongs to: a record of another manager is not gone by, unless a fetch or a kept policy has replaced it already. An
 // unreadable record names no manager and stays until a fetch.
-func (n *Node) confirmWriteBoundarySeed(managerID string) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	s := n.writeSeed
+func (n Records) Confirm(store *PolicyStore, managerID string) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	s := store.current.seed
 	if !s.active || s.unreadable || s.manager == managerID {
 		return
 	}
-	n.writeSeed = writeSeedState{}
-	if n.larkCfgAt.IsZero() && n.larkCfg.WriteBoundary.Equal(s.policy) {
-		n.larkCfg.WriteBoundary = proto.AssistantWriteBoundary{}
+	store.current.generation = uint64(writeRecordSequence.Add(1))
+	store.current.seed = writeSeedState{}
+	if store.current.at.IsZero() && store.current.cfg.WriteBoundary.Equal(s.policy) {
+		store.current.cfg.WriteBoundary = proto.AssistantWriteBoundary{}
 	}
 	n.logf("write boundary: the recorded policy is another manager's; not going by it")
-}
-
-// recordHeldWriteBoundary records the policy this Node has fetched, if any, once its manager is known (node.configure):
-// a fetch that came first is recorded now rather than at the next one.
-func (n *Node) recordHeldWriteBoundary() {
-	n.mu.Lock()
-	// Fetched by this Node, current or invalidated since (an invalidation keeps the boundary); not the record's own.
-	policy, seq, fetched := n.larkCfg.WriteBoundary, n.writeRecordSeq, n.writeRecordSeq != 0 && !n.writeSeed.active
-	n.mu.Unlock()
-	if fetched {
-		n.recordWriteBoundary(policy, seq)
-	}
 }
 
 // recordWriteBoundary records policy, the boundary of the fetch committed as seq (writeRecordSequence), for the
@@ -166,14 +156,8 @@ func (n *Node) recordHeldWriteBoundary() {
 // committed (writeSeedRecords); one not recorded yet (no manager known, an unowned node, or a failed write) is tried
 // again on the next fetch. A Node whose connection was handed over records nothing more, and a record already saying
 // the same, privately, is left as it is. A failure is logged; the policy in memory is what counts.
-func (n *Node) recordWriteBoundary(policy proto.AssistantWriteBoundary, seq int64) {
-	if n == nil || n.dir == "" || !filepath.IsAbs(n.dir) {
-		return
-	}
-	n.mu.Lock()
-	ended := n.recoveryClosed // its connection was handed over: the next one records its own
-	n.mu.Unlock()
-	if ended {
+func (n Records) Record(manager *string, policy proto.AssistantWriteBoundary, seq int64) {
+	if n.dir == "" || !filepath.IsAbs(n.dir) {
 		return
 	}
 	policy.WritableRoots = nil // never granted from the record (seedWriteBoundaryPolicy), so never kept in it
@@ -182,7 +166,7 @@ func (n *Node) recordWriteBoundary(policy proto.AssistantWriteBoundary, seq int6
 	if seq <= writeSeedRecords.recorded[n.dir] {
 		return
 	}
-	manager := n.assistantManagerID.Load()
+
 	if manager == nil || *manager == "" {
 		return
 	}
@@ -195,7 +179,7 @@ func (n *Node) recordWriteBoundary(policy proto.AssistantWriteBoundary, seq int6
 	if err != nil {
 		return
 	}
-	if err := writeFileSynced(writeBoundarySeedPath(n.dir), raw); err != nil {
+	if err := writeFileSynced(SeedPath(n.dir), raw); err != nil {
 		n.logf("write boundary: record the fetched policy: %v", err)
 		return
 	}
@@ -205,7 +189,7 @@ func (n *Node) recordWriteBoundary(policy proto.AssistantWriteBoundary, seq int6
 // writeBoundarySeedPrivate says the record in dir is readable by its owner alone (0600; on Windows, where it is in the
 // user's own profile, it is).
 func writeBoundarySeedPrivate(dir string) bool {
-	info, err := os.Lstat(writeBoundarySeedPath(dir))
+	info, err := os.Lstat(SeedPath(dir))
 	return err == nil && (!osproc.PosixFileMode || info.Mode().Perm() == 0o600)
 }
 

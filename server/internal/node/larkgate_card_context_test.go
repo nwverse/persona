@@ -870,7 +870,7 @@ func TestLarkCheckProducesCleanGatewayCardSummary(t *testing.T) {
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} }
 	fh.mu.Unlock()
 	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = proto.AssistantLark{Gates: []proto.CommandGate{gate}}, time.Now().Add(time.Hour)
+	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{gate}}, time.Now().Add(time.Hour))
 	n.mu.Unlock()
 	t.Cleanup(func() { n.gates().close() })
 

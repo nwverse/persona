@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/execpolicy"
+
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,7 +22,7 @@ func permIs(fi os.FileInfo, want os.FileMode) bool {
 
 func readWriteBoundaryRecord(t *testing.T, dir string) (writeBoundarySeed, bool) {
 	t.Helper()
-	info, err := os.Stat(writeBoundarySeedPath(dir))
+	info, err := os.Stat(execpolicy.SeedPath(dir))
 	if errors.Is(err, os.ErrNotExist) {
 		return writeBoundarySeed{}, false
 	}
@@ -30,7 +32,7 @@ func readWriteBoundaryRecord(t *testing.T, dir string) (writeBoundarySeed, bool)
 	if osproc.PosixFileMode && info.Mode().Perm() != 0o600 {
 		t.Fatalf("record mode %v, want 0600", info.Mode().Perm())
 	}
-	raw, err := os.ReadFile(writeBoundarySeedPath(dir))
+	raw, err := os.ReadFile(execpolicy.SeedPath(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +59,7 @@ func TestWriteBoundaryRecordedOnFetch(t *testing.T) {
 	hub.mu.Unlock()
 	pull := func(t *testing.T) {
 		t.Helper()
-		if _, known := n.pullAssistantLarkKnown(context.Background()); !known {
+		if _, _, known := n.pullPolicy(context.Background()).Boundary(); !known {
 			t.Fatal("the fetch did not commit")
 		}
 	}
@@ -72,7 +74,7 @@ func TestWriteBoundaryRecordedOnFetch(t *testing.T) {
 		t.Fatal("an unowned node recorded a policy")
 	}
 	n.mu.Lock()
-	n.larkCfgAt, n.larkCfgInvalid = time.Time{}, true // invalidated before the manager is known: still this Node's fetch
+	n.policy.Invalidate() // invalidated before the manager is known: still this Node's fetch
 	n.mu.Unlock()
 	manager := "m-1"
 	n.assistantManagerID.Store(&manager)
@@ -82,14 +84,14 @@ func TestWriteBoundaryRecordedOnFetch(t *testing.T) {
 		t.Fatalf("recorded %+v (%v), want the enforced boundary of m-1 without its directories", seed, ok)
 	}
 	old := time.Now().Add(-time.Hour).Truncate(time.Second)
-	if err := os.Chtimes(writeBoundarySeedPath(n.dir), old, old); err != nil {
+	if err := os.Chtimes(execpolicy.SeedPath(n.dir), old, old); err != nil {
 		t.Fatal(err)
 	}
 	pull(t) // the same policy again
-	if info, err := os.Stat(writeBoundarySeedPath(n.dir)); err != nil || !info.ModTime().Equal(old) {
+	if info, err := os.Stat(execpolicy.SeedPath(n.dir)); err != nil || !info.ModTime().Equal(old) {
 		t.Fatalf("the same record was written again (%v)", err)
 	}
-	if err := os.Chmod(writeBoundarySeedPath(n.dir), 0o644); err != nil {
+	if err := os.Chmod(execpolicy.SeedPath(n.dir), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	pull(t) // the same policy, in a record others can read: written again, privately
@@ -103,7 +105,7 @@ func TestWriteBoundaryRecordedOnFetch(t *testing.T) {
 		t.Fatalf("recorded %+v (%v), want the boundary off", seed, ok)
 	}
 	n.mu.Lock()
-	seq := n.writeRecordSeq
+	seq := n.policy.Snapshot().Sequence()
 	n.mu.Unlock()
 	n.recordWriteBoundary(proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}, seq-1) // an earlier fetch landing late
 	if seed, _ := readWriteBoundaryRecord(t, n.dir); !seed.WriteBoundary.IsZero() {
@@ -153,10 +155,10 @@ func TestWriteBoundarySeed(t *testing.T) {
 			}
 			hub.mu.Unlock()
 			if tc.file != nil {
-				path := writeBoundarySeedPath(n.dir)
+				path := execpolicy.SeedPath(n.dir)
 				if tc.link {
 					path = filepath.Join(t.TempDir(), "elsewhere.json")
-					if err := os.Symlink(path, writeBoundarySeedPath(n.dir)); err != nil {
+					if err := os.Symlink(path, execpolicy.SeedPath(n.dir)); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -166,13 +168,13 @@ func TestWriteBoundarySeed(t *testing.T) {
 			}
 			if tc.fetched {
 				n.mu.Lock()
-				n.larkCfgAt = time.Now() // fetched, with the boundary off
+				n.setPolicy(n.policyConfig(), time.Now()) // fetched, with the boundary off
 				n.mu.Unlock()
 			}
 			policy := func() proto.AssistantWriteBoundary {
 				n.mu.Lock()
 				defer n.mu.Unlock()
-				return n.larkCfg.WriteBoundary
+				return n.policyConfig().WriteBoundary
 			}
 			n.seedWriteBoundaryPolicy() // a new Node
 			if got := policy(); !got.Equal(tc.before) {
@@ -226,20 +228,20 @@ func TestWriteBoundarySeedLeavesTheKeptSandbox(t *testing.T) {
 		return nil, nil, false
 	}
 	hub.mu.Unlock()
-	if err := os.WriteFile(writeBoundarySeedPath(n.dir), []byte("{not json"), 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.SeedPath(n.dir), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	n.seedWriteBoundaryPolicy()
 	own := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, OSSandbox: true, WritableRoots: []string{"/srv/notes"}}
 	n.mu.Lock()
-	n.writeLaunchKept = map[string]proto.AssistantWriteBoundary{"conv": own}
+	n.policy.Keep("conv", own)
 	n.mu.Unlock()
 	main := modelExecution{IsMain: true}
 	if got := n.launchWritePolicy(context.Background(), "conv", main); !got.Equal(own) {
 		t.Fatalf("the replacement starts with %+v, want its predecessor's sandboxed %+v", got, own)
 	}
 	n.mu.Lock()
-	_, stillKept := n.writeLaunchKept["conv"]
+	stillKept := n.policy.HasLaunch("conv")
 	n.mu.Unlock()
 	if !stillKept {
 		t.Fatal("a start under a policy that cannot be verified forgot what was kept")
@@ -251,12 +253,12 @@ func TestWriteBoundarySeedLeavesTheKeptSandbox(t *testing.T) {
 	// A record that asks for the OS sandbox the predecessor lacked goes first: nothing starts less confined than it.
 	raw, _ := json.Marshal(writeBoundarySeed{ManagerID: "m-1", WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, OSSandbox: true}})
 	sandboxed, _ := runtimeNode(t)
-	if err := os.WriteFile(writeBoundarySeedPath(sandboxed.dir), raw, 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.SeedPath(sandboxed.dir), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	sandboxed.seedWriteBoundaryPolicy()
 	sandboxed.mu.Lock()
-	sandboxed.writeLaunchKept = map[string]proto.AssistantWriteBoundary{"conv": {Mode: proto.AssistantWriteEnforce}}
+	sandboxed.policy.Keep("conv", proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce})
 	sandboxed.mu.Unlock()
 	if got := sandboxed.launchWritePolicy(context.Background(), "conv", main); !got.OSSandbox {
 		t.Fatalf("the replacement starts with %+v, want the recorded OS sandbox", got)
@@ -267,17 +269,18 @@ func TestWriteBoundarySeedLeavesTheKeptSandbox(t *testing.T) {
 // none (an unowned one, or one that never fetched): the hand-over does not leave it without a policy.
 func TestWriteBoundarySeedKeptThroughAnEmptyHandOver(t *testing.T) {
 	n, _ := runtimeNode(t)
-	if err := os.WriteFile(writeBoundarySeedPath(n.dir), []byte("{not json"), 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.SeedPath(n.dir), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	n.seedWriteBoundaryPolicy()
 	k := newAssistantKeeper()
 	k.mu.Lock()
-	k.larkCfg, k.larkCfgKept = proto.AssistantLark{}, true
+	empty := execpolicy.Snapshot{}
+	k.policy = &empty
 	k.mu.Unlock()
 	k.adopt(n)
 	n.mu.Lock()
-	got, seeded := n.larkCfg.WriteBoundary, n.writeSeed.active
+	got, seeded := n.policyConfig().WriteBoundary, n.policy.Snapshot().Seeded()
 	n.mu.Unlock()
 	if got.IsZero() || !seeded {
 		t.Fatalf("after an empty hand-over the policy is %+v (from the record: %v), want the recorded boundary", got, seeded)
@@ -289,7 +292,7 @@ func TestWriteBoundarySeedKeptThroughAnEmptyHandOver(t *testing.T) {
 func TestWriteBoundarySeedCheckedAfterAHandOver(t *testing.T) {
 	before, _ := runtimeNode(t)
 	raw, _ := json.Marshal(writeBoundarySeed{ManagerID: "m-1", WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}})
-	if err := os.WriteFile(writeBoundarySeedPath(before.dir), raw, 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.SeedPath(before.dir), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	before.seedWriteBoundaryPolicy()
@@ -301,7 +304,7 @@ func TestWriteBoundarySeedCheckedAfterAHandOver(t *testing.T) {
 	k.adopt(after)
 	after.confirmWriteBoundarySeed("m-2")
 	after.mu.Lock()
-	got := after.larkCfg.WriteBoundary
+	got := after.policyConfig().WriteBoundary
 	after.mu.Unlock()
 	if !got.IsZero() {
 		t.Fatalf("another manager's record went through the hand-over: %+v", got)
@@ -313,7 +316,7 @@ func TestWriteBoundarySeedCheckedAfterAHandOver(t *testing.T) {
 func TestWriteBoundarySeedUnreadableOverAHandOver(t *testing.T) {
 	before, _ := runtimeNode(t)
 	raw, _ := json.Marshal(writeBoundarySeed{ManagerID: "m-1", WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}})
-	if err := os.WriteFile(writeBoundarySeedPath(before.dir), raw, 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.SeedPath(before.dir), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	before.seedWriteBoundaryPolicy()
@@ -322,14 +325,14 @@ func TestWriteBoundarySeedUnreadableOverAHandOver(t *testing.T) {
 	k.keep(before, map[string]*assistantProc{})
 	before.mu.Unlock()
 	after, _ := runtimeNode(t)
-	if err := os.WriteFile(writeBoundarySeedPath(after.dir), []byte("{not json"), 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.SeedPath(after.dir), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	after.seedWriteBoundaryPolicy()
 	k.adopt(after)
 	after.confirmWriteBoundarySeed("m-2")
 	after.mu.Lock()
-	got, invalid := after.larkCfg.WriteBoundary, after.larkCfgInvalid
+	got, invalid := after.policyConfig().WriteBoundary, after.policy.Snapshot().Invalid()
 	after.mu.Unlock()
 	if got.IsZero() || invalid {
 		t.Fatalf("after the hand-over the policy is %+v (invalidated: %v), want the unreadable record's boundary, not invalidated", got, invalid)
@@ -344,16 +347,17 @@ func TestWriteBoundarySeedThroughATransportLoss(t *testing.T) {
 	fh.mu.Lock()
 	fh.larkErr = errors.New("the manager cannot answer now")
 	fh.mu.Unlock()
-	if err := os.WriteFile(writeBoundarySeedPath(n.dir), []byte("{not json"), 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.SeedPath(n.dir), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	n.larkCfg.WriteBoundary, n.larkCfgAt = proto.AssistantWriteBoundary{}, time.Time{}
+	n.editPolicy(func(c *proto.AssistantLark) { c.WriteBoundary = proto.AssistantWriteBoundary{} })
+	n.setPolicy(n.policyConfig(), time.Time{})
 	n.mu.Unlock()
 	n.seedWriteBoundaryPolicy()
 	n.mu.Lock()
-	n.invalidateAssistantLarkLocked()
-	invalid, held := n.larkCfgInvalid, n.larkCfg.WriteBoundary
+	n.policy.Invalidate()
+	invalid, held := n.policy.Snapshot().Invalid(), n.policyConfig().WriteBoundary
 	n.mu.Unlock()
 	if invalid || held.IsZero() {
 		t.Fatalf("after a transport loss: invalid %v, policy %+v; want the record's boundary, not invalidated", invalid, held)
@@ -370,7 +374,7 @@ func TestWriteBoundarySeedThroughATransportLoss(t *testing.T) {
 func TestWriteBoundarySeedKeepsAFetchedConfigInvalid(t *testing.T) {
 	first, _ := runtimeNode(t)
 	first.mu.Lock()
-	first.larkCfgFetched = true // fetched, with the boundary off
+	first.setPolicy(proto.AssistantLark{}, time.Now()) // fetched, with the boundary off
 	k := newAssistantKeeper()
 	k.keep(first, map[string]*assistantProc{})
 	first.mu.Unlock()
@@ -380,17 +384,23 @@ func TestWriteBoundarySeedKeepsAFetchedConfigInvalid(t *testing.T) {
 	k.keep(second, map[string]*assistantProc{})
 	second.mu.Unlock()
 	third, _ := runtimeNode(t)
-	if err := os.WriteFile(writeBoundarySeedPath(third.dir), []byte("{not json"), 0o600); err != nil {
+	if err := os.WriteFile(execpolicy.SeedPath(third.dir), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	third.seedWriteBoundaryPolicy()
 	k.adopt(third)
 	third.mu.Lock()
-	invalid := third.larkCfgInvalid
-	third.invalidateAssistantLarkLocked()
-	invalidAfterLoss := third.larkCfgInvalid
+	invalid := third.policy.Snapshot().Invalid()
+	third.policy.Invalidate()
+	invalidAfterLoss := third.policy.Snapshot().Invalid()
 	third.mu.Unlock()
 	if !invalid || !invalidAfterLoss {
 		t.Fatalf("a fetched configuration two hand-overs on: invalid %v, after a transport loss %v; want both invalid", invalid, invalidAfterLoss)
 	}
+}
+
+type writeBoundarySeed struct {
+	ManagerID     string                       `json:"manager_id"`
+	WriteBoundary proto.AssistantWriteBoundary `json:"write_boundary"`
+	UpdatedAt     time.Time                    `json:"updated_at"`
 }

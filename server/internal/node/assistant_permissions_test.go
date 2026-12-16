@@ -60,7 +60,7 @@ func TestAssistantLarkAlwaysRechecksHub(t *testing.T) {
 	fh := withFakeHub(t, n)
 	const session = "66666666-6666-4666-8666-666666666666"
 	n.procs[session] = &assistantProc{id: session, exited: make(chan struct{})}
-	n.larkCfg, n.larkCfgAt = olCfg(), time.Now().Add(time.Hour)
+	n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 	// A grant cached before the upgrade must not bypass the hub either.
 	n.rememberLarkAlways(session, "POST /conversations/*/messages")
 	allow := true
