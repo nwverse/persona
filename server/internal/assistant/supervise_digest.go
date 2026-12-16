@@ -797,11 +797,9 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		}
 		s.logf("supervise: %v; queued", err)
 		if supervisequeue.IsSteerTimeout(err) {
-			for i := range kept {
-				if kept[i].Kind == sigDecisionReply {
-					kept[i].InterruptAttempted = true
-				}
-			}
+			relaypriority.MarkDecisionInterruptAttempted(kept,
+				func(g superviseSignal) bool { return g.Kind == sigDecisionReply },
+				func(g *superviseSignal) { g.InterruptAttempted = true })
 		}
 		if s.queueDigest(to, msg, kept, now, prev) {
 			accepted = true

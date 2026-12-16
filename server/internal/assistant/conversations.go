@@ -2097,9 +2097,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return fmt.Sprintf("Sent to 「%s」 (%s).%s", name, c.SessionID, back), nil
 	}
 	f := relayFailureOf(err)
-	if supervisequeue.IsSteerTimeout(err) {
-		msg.InterruptAttempted = true // queueRelay persists it; watcher armed in sendRelay (#33624 R2-Q5/Q6)
-	}
+	msg.InterruptAttempted = msg.InterruptAttempted || supervisequeue.IsSteerTimeout(err) // persisted for retry; watcher armed in sendRelay (#33624 Q5/Q6)
 	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && !(interject && f == relayFailedBusy) {
 		return "", err
 	}

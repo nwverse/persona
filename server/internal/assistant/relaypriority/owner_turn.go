@@ -78,6 +78,18 @@ func EnforceMachineCallbackInterject(params map[string]any, legacyOn, guardOn, o
 	ApplyLegacyInterject(params, legacyOn, guardOn, ownerTurnActive)
 }
 
+// MarkDecisionInterruptAttempted sets the interrupt-attempted flag on every
+// decision-reply signal after a steer timeout, so the persisted retry pins
+// interject_background=false. The signal type stays in the root package; the
+// traversal lives here to keep the root package's line ratchet (#33624 Q6).
+func MarkDecisionInterruptAttempted[T any](signals []T, isDecision func(T) bool, mark func(*T)) {
+	for i := range signals {
+		if isDecision(signals[i]) {
+			mark(&signals[i])
+		}
+	}
+}
+
 // DigestSignalsInterruptAttempted reports whether any encoded digest signal already had its interrupt time out
 // unsettled. The signal marker is persisted with the pending outbox and travels in msg.Signals, so the relay send
 // chokepoint can pin interject_background=false on the retry even when the guard is off (#33624 review P1-4).

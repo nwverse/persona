@@ -368,10 +368,6 @@ func (s *Service) a2aProcessQueued(ctx context.Context, st a2aStore, cfg assista
 		return nil
 	}
 	sess = s.a2aDecorated(sess)
-	now := s.a2aWakes.clock()
-	if sess.Assistant && s.a2aOwnerTurnActive(t.TargetSession, now) && !relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized) {
-		return nil
-	}
 	rows, err := st.A2AList(ctx, "", t.TargetMachine, t.TargetSession, "", a2aWorking, "", true, nil, 5)
 	if err != nil {
 		return err

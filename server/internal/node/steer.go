@@ -27,24 +27,14 @@ func (n *Node) steerBlocked(id string) bool {
 // One interrupt, then wait for positive evidence of settlement. Only the
 // caller sends the message, through its ordinary send and receipt path.
 func interruptForSteer(ctx context.Context, interrupt func(context.Context) (bool, error), settled func(context.Context) bool) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	done, err := interrupt(ctx)
-	if err != nil && ctx.Err() == nil {
+	ok, err := steerrest.WaitInterrupt(ctx, interrupt, settled)
+	if err != nil {
 		return refusal("steer_interrupt_failed", i18n.T(i18n.From(ctx), "rpc-errors.steer_interrupt_failed"), nil)
 	}
-	tick := time.NewTicker(50 * time.Millisecond)
-	defer tick.Stop()
-	for ctx.Err() == nil {
-		if done || settled(ctx) {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-		case <-tick.C:
-		}
+	if !ok {
+		return refusal("steer_timeout", i18n.T(i18n.From(ctx), "rpc-errors.steer_timeout"), nil)
 	}
-	return refusal("steer_timeout", i18n.T(i18n.From(ctx), "rpc-errors.steer_timeout"), nil)
+	return nil
 }
 
 // steerRuntime returns whether the send should carry native steer. A runtime
