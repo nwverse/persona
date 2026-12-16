@@ -115,6 +115,19 @@ class WebHostTests(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertTrue(self.page_diff({}, {path: code}))
 
+    def test_live_slot_ownership_survives_descriptor_syntax_changes(self):
+        voice = "web/src/modules/voice/module.ts"
+        mail = "web/src/modules/mail/module.ts"
+        declared = {voice: 'const d = {shellSlots: ["shell.live"]}'}
+        for source in (
+            'const shellSlots = ["shell.live"] as const; const d = {shellSlots}',
+            'const d = {["shellSlots"]: ["shell.live"] as const}',
+        ):
+            with self.subTest(source=source):
+                self.assertFalse(self.page_diff(declared, {voice: source}))
+                self.assertTrue(self.page_diff({}, {mail: source}))
+                self.assertTrue(self.page_diff(declared, {voice: source.replace("shell.live", "shell.extra")}))
+
     def test_module_hosts_keep_the_placement_and_loaded_live_paths(self):
         for file, old, new in (
             ("SettingsRows.tsx", "useModuleSlot(place, moduleSlots[place], settingsRowFillers)", "settingsRowFillers(place)"),

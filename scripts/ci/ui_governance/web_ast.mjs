@@ -369,12 +369,20 @@ function discover(source, imports, line, offers, config) {
     contributions.push({ name, owner: ref(owner?.name), source, condition: visibility(node), line: line(node) });
   }
   function moduleEntry(node) {
-    if (feature && ts.isPropertyAssignment(node) && /^(chatSlots|shellSlots|newAgentSlots|tasksSlots|settingsRows)$/.test(ref(node.name))) {
-      const value = node.initializer;
+    if (feature && (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node))) {
+      const field = ref(ts.isComputedPropertyName(node.name) ? node.name.expression : node.name);
+      if (!/^(chatSlots|shellSlots|newAgentSlots|tasksSlots|settingsRows)$/.test(field)) return;
+      let value = unwrap(node.initializer ?? node.name);
+      // A shorthand field can name the same literal list declared at module scope.
+      if (ts.isIdentifier(value)) {
+        const list = source.statements.filter(ts.isVariableStatement).map(s => s.declarationList)
+          .filter(d => d.flags & ts.NodeFlags.Const).flatMap(d => d.declarations).find(d => ref(d.name) === value.text);
+        value = unwrap(list?.initializer) ?? value;
+      }
       // ModuleCode.settingsRows is the implementation map, not the descriptor's list of places.
-      if (ref(node.name) === "settingsRows" && ts.isObjectLiteralExpression(value)) return;
+      if (field === "settingsRows" && ts.isObjectLiteralExpression(value)) return;
       for (const slot of ts.isArrayLiteralExpression(value) ? value.elements : [value])
-        contribution(slot, ref(node.name) + ":" + (ts.isStringLiteralLike(slot) ? slot.text : "<computed>"));
+        contribution(slot, field + ":" + (ts.isStringLiteralLike(slot) ? slot.text : "<computed>"));
     }
     if (moduleHost?.containers && jsx(node)) {
       const local = ref(opening(node).tagName);
