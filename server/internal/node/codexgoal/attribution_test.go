@@ -70,3 +70,27 @@ func TestLastPauseTransitionAnchorsActionNotUsageRefresh(t *testing.T) {
 func newGoalEvent(status, digest string) GoalEvent {
 	return GoalEvent{status: status, digest: digest}
 }
+
+func TestClassifyForWake(t *testing.T) {
+	cases := []struct {
+		name                  string
+		digest, guard, manual string
+		wantManual            bool
+		wantRecord            string
+	}{
+		{"no digest restores", "", "g", "", false, ""},
+		{"explicit manual digest exempt", "m", "g", "m", true, ""},
+		{"guard digest restores", "g", "g", "", false, ""},
+		{"marker lost (no guard) restores", "x", "", "", false, ""},
+		{"guard ledger but new pause transition is external manual", "d2", "d1", "", true, "d2"},
+		{"manual digest wins over stale guard", "m", "g", "m", true, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manual, record := ClassifyForWake(tc.digest, tc.guard, tc.manual)
+			if manual != tc.wantManual || record != tc.wantRecord {
+				t.Fatalf("ClassifyForWake=(%v,%q), want (%v,%q)", manual, record, tc.wantManual, tc.wantRecord)
+			}
+		})
+	}
+}

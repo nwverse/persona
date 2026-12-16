@@ -46,6 +46,9 @@ type FenceStore interface {
 	DeleteCodexWakeFence(context.Context, string, string) error
 }
 
+// AsFenceStore narrows the manager's generic store to the fence capability; nil/unsupported yields nil.
+func AsFenceStore(v any) FenceStore { st, _ := v.(FenceStore); return st }
+
 type fence struct {
 	base    string
 	expires time.Time

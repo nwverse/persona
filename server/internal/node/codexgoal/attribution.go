@@ -1,3 +1,6 @@
+// Package codexgoal owns the node-side Codex goal transition rules and wake attribution.
+//
+//persona:layer library
 package codexgoal
 
 // PauseSource classifies the latest paused rollout event digest against the durable guard-owned
@@ -31,12 +34,12 @@ func Attribute(digest, guardDigest, manualDigest string) int {
 	return SourceUnknown
 }
 
-// ClassifyForWake decides whether a paused transition digest is an explicit owner pause. It returns
-// manual=true only for a pause the ledger explicitly knows as manual, or a fresh pause transition
-// that cannot be the guard's own recorded digest while a guard ledger exists (an unowned pause
-// after the guard's pause is an owner action). When the guard ledger is absent (marker lost across
-// restart/reconnect) the pause is not "explicitly recorded manual", so the wake barrier restores it.
-// recordManual is a digest the node should persist as the durable manual marker.
+// ClassifyForWake distinguishes a guard/system pause from an explicit owner pause. A matching
+// durable ManualDigest is already owner-owned. With a healthy guard ledger, a different pause
+// transition digest cannot be the guard's own pause (the rollout records exactly the digest the
+// guard wrote), so it is an owner pause and its digest is returned for durable recording. When
+// the guard ledger is absent (marker lost across restart/reconnect) the pause is not explicitly
+// attributable to the owner and the wake barrier restores active per the task rule (#33849).
 func ClassifyForWake(digest, guardDigest, manualDigest string) (manual bool, recordManual string) {
 	if digest == "" {
 		return false, ""
@@ -44,11 +47,10 @@ func ClassifyForWake(digest, guardDigest, manualDigest string) (manual bool, rec
 	if manualDigest != "" && digest == manualDigest {
 		return true, ""
 	}
-	if guardDigest != "" && digest == guardDigest {
-		return false, ""
-	}
 	if guardDigest != "" {
-		// A different pause transition after the guard's recorded one is an unowned pause.
+		if digest == guardDigest {
+			return false, ""
+		}
 		return true, digest
 	}
 	return false, ""

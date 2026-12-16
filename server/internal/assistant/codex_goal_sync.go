@@ -20,17 +20,12 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// Codex goal parking follows the task's wait state, not the wording of its reports. This book keeps
-// the last generation sent to each Agent. The dedupe book stays in memory: a manager restart does one
-// reconciliation for connected machines, the node's durable pause ownership prevents a resume of
-// somebody else's pause, and the wake fence is persisted in codex_wake_fences (#33849).
 type goalSyncBook struct {
-	mu       sync.Mutex
-	sessions codexgoal.DedupeBook
-	armed    map[string]bool
-	wake     dispatchguard.WakeBook
-	terminal codexgoal.Book // the durable suppression of terminal failures
-	// wakeFences holds wait episodes whose goal was just resumed for a hub wake; durable across restarts.
+	mu         sync.Mutex
+	sessions   codexgoal.DedupeBook
+	armed      map[string]bool
+	wake       dispatchguard.WakeBook
+	terminal   codexgoal.Book
 	wakeFences codexwake.FenceBook
 }
 
@@ -38,15 +33,7 @@ func wakeKey(ref SessionRef) codexwake.Key {
 	return codexwake.Key{Machine: wireids.MachineID(ref.MachineID), Session: wireids.SessionID(ref.SessionID)}
 }
 
-func (s *Service) wakeStore() codexwake.Store {
-	store, _ := s.store().(codexwake.Store)
-	return store
-}
-
-func (s *Service) fenceStore() codexwake.FenceStore {
-	store, _ := s.store().(codexwake.FenceStore)
-	return store
-}
+func (s *Service) wakeStore() codexwake.Store { st, _ := s.store().(codexwake.Store); return st }
 
 var _ codexwake.Store = (*db.DB)(nil)
 
@@ -105,37 +92,20 @@ func taskGoalWait(t Todo) (bool, string) {
 		t.Phase == assistantwire.TaskPhaseWaiting, t.WaitState)
 }
 
-// sessionGoalLinks aggregates every open, non-released task linked to one Codex session and maps
-// each to its wait identity. The triggering task is always included first (it may be absent from
-// the loaded map in narrow unit harnesses); sibling tasks come from the loaded todo set.
-func (s *Service) sessionGoalLinks(current Todo, machine, session string) []codexgoal.Link {
-	seen := map[string]bool{current.ID: true}
-	links := make([]codexgoal.Link, 0, 2)
-	add := func(tt Todo) {
-		w, g := taskGoalWait(tt)
-		links = append(links, codexgoal.NewLink(w, g))
+func (s *Service) sessionWaitAggregate(cur Todo, machine, session string) (bool, string) {
+	match := func(a TodoAgent) bool {
+		return a.MachineID == machine && a.SessionID == session && a.ReleasedAt == nil && a.DismissedAt == nil
 	}
-	for _, a := range current.Agents {
-		if a.MachineID == machine && a.SessionID == session && a.ReleasedAt == nil && a.DismissedAt == nil {
-			add(current)
-			break
-		}
-	}
+	link := func(t Todo) codexgoal.Link { w, g := taskGoalWait(t); return codexgoal.NewLink(w, g) }
+	links := []codexgoal.Link{link(cur)}
 	s.todos.mu.RLock()
-	for _, candidate := range s.todos.todos {
-		if candidate.DoneAt != nil || seen[candidate.ID] {
-			continue
-		}
-		for _, a := range candidate.Agents {
-			if a.MachineID == machine && a.SessionID == session && a.ReleasedAt == nil && a.DismissedAt == nil {
-				seen[candidate.ID] = true
-				add(copyTodoLocked(candidate))
-				break
-			}
+	for _, t := range s.todos.todos {
+		if t.DoneAt == nil && t.ID != cur.ID && slices.ContainsFunc(t.Agents, match) {
+			links = append(links, link(copyTodoLocked(t)))
 		}
 	}
 	s.todos.mu.RUnlock()
-	return links
+	return codexgoal.AllWaiting(links), codexgoal.AggregateGeneration(links)
 }
 
 // syncCodexGoalsForTask is called after task and supervision writes. It sends only changed generations;
@@ -161,57 +131,39 @@ func (s *Service) syncCodexGoalsForTask(ctx context.Context, t Todo, reconnect .
 		}
 		ref := SessionRef{MachineID: machine, SessionID: a.SessionID}
 		key := wakeKey(ref)
-		// Session-wide aggregation: a pause is allowed only when every linked task is waiting. One
-		// active/just-woken sibling blocks the pause even when this task is waiting (#33849).
-		links := s.sessionGoalLinks(t, machine, a.SessionID)
-		allWaiting := len(links) > 0
-		for _, l := range links {
-			if !l.Waiting() {
-				allWaiting = false
-				break
-			}
-		}
+		allWaiting, sessionGen := s.sessionWaitAggregate(t, machine, a.SessionID)
 		if waiting && allWaiting && row.Goal == nil {
 			continue
 		}
-		// A terminal failure (dead terminal/thread/goal) is suppressed durably until the session
-		// incarnation changes or a sync succeeds; this beats the restart reconciliation retry.
 		if s.goalSync.terminal.Suppressed(ctx, s.store(), s.logf, codexgoal.Key(machine, a.SessionID), codexgoal.Incarnation(row)) {
 			continue
 		}
 		if waiting && !allWaiting {
-			s.logf("task %s: Codex goal pause for %s suppressed by session aggregation: a linked task is active or just woken (reconcile=%v)", t.ID, ref.SessionID, reconcile)
+			s.logf("task %s: Codex goal pause for %s blocked by a linked active task (reconcile=%v)", t.ID, ref.SessionID, reconcile)
 			continue
 		}
 		if !waiting && !allWaiting {
-			// Every linked task has left the wait: release the durable fence promptly. If a
-			// sibling still waits, its own aggregation/fence keeps the thread protected.
-			if _, err := s.goalSync.wakeFences.Clear(ctx, s.fenceStore(), key); err != nil {
+			if _, err := s.goalSync.wakeFences.Clear(ctx, codexwake.AsFenceStore(s.store()), key); err != nil {
 				s.logf("task %s: wake fence clear failed for %s: %v", t.ID, ref.SessionID, err)
 			}
 		}
 		if waiting {
-			generation = codexgoal.AggregateWaitGeneration(links)
-			if generation == "" {
+			if generation = sessionGen; generation == "" {
 				generation = "clear"
 			}
 		} else if generation == "" {
 			generation = "clear"
 		}
 		if waiting {
-			fenced, ferr := s.goalSync.wakeFences.Fenced(ctx, s.fenceStore(), key, generation, time.Now())
+			fenced, ferr := s.goalSync.wakeFences.Fenced(ctx, codexwake.AsFenceStore(s.store()), key, generation, time.Now())
 			if ferr != nil {
 				s.logf("task %s: wake fence read unavailable for %s: %v", t.ID, ref.SessionID, ferr)
 			} else if fenced {
-				// The goal was just confirmed resumed for the wake this same session episode started.
-				// A pause computed from a pre-clear snapshot must not land inside the wake work
-				// (#30468), and the durable fence survives a manager restart (#33849). The fence keys
-				// the exact aggregated generation; a genuinely new wait gets a new generation.
-				s.logf("task %s: Codex goal pause for %s suppressed by active wake fence generation %s (reconcile=%v)", t.ID, ref.SessionID, generation, reconcile)
+				s.logf("task %s: Codex goal pause for %s suppressed by fence %s (reconcile=%v)", t.ID, ref.SessionID, generation, reconcile)
 				continue
 			}
 		}
-		if !s.goalSyncShouldSend(ref, waiting, generation, reconcile) {
+		if !s.goalSync.sessions.ShouldSend(ref, waiting, generation, reconcile) {
 			continue
 		}
 		params := assistantwire.GoalSyncParams{SessionID: wireids.SessionID(a.SessionID), Waiting: waiting, Generation: generation, Reconcile: reconcile}
@@ -226,7 +178,8 @@ func (s *Service) syncCodexGoalsForTask(ctx context.Context, t Todo, reconnect .
 			}
 			params.Generation = generation
 			params.WakeCheck = true
-			if _, _, err := s.resumeCodexGoalForWake(ctx, t, ref, params); err != nil {
+			params.ForceWake = true // live goal/get authority, not a stale snapshot (#33849)
+			if _, err := s.resumeCodexGoalForWake(ctx, t, ref, params); err != nil {
 				s.logf("task %s: wake goal resume blocked: %v", t.ID, err)
 			}
 			continue
@@ -244,10 +197,6 @@ func (s *Service) syncCodexGoalsForTask(ctx context.Context, t Todo, reconnect .
 		}
 		s.goalSyncResult(ctx, t, ref, params.Generation, waiting, reply, err, row)
 	}
-}
-
-func (s *Service) goalSyncShouldSend(ref SessionRef, waiting bool, generation string, reconnect bool) bool {
-	return s.goalSync.sessions.ShouldSend(ref, waiting, generation, reconnect)
 }
 
 func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, generation string, waiting bool, reply assistantwire.GoalSyncReply, callErr error, row proto.Session) {
@@ -295,7 +244,7 @@ func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, ge
 // manager restart; unsupported old nodes retain their previous send behavior. It returns resumed=true when the node
 // actually changed the goal from paused to active; false covers an already-active goal, a pause this guard does not
 // own (an owner manual pause), or an unsupported old node.
-func (s *Service) resumeCodexGoalForWake(ctx context.Context, t Todo, ref SessionRef, params assistantwire.GoalSyncParams) (resumed bool, manual bool, err error) {
+func (s *Service) resumeCodexGoalForWake(ctx context.Context, t Todo, ref SessionRef, params assistantwire.GoalSyncParams) (resumed bool, err error) {
 	var failureCode assistantwire.GoalSyncErrorCode
 	result, err := s.goalSync.wake.Recover(ctx, s.wakeStore(), wakeKey(ref), params.Generation, goalResumeRetryDelay,
 		func(callCtx context.Context, attempt int) error {
@@ -315,14 +264,10 @@ func (s *Service) resumeCodexGoalForWake(ctx context.Context, t Todo, ref Sessio
 			}
 			if callErr == nil && reply.Action != assistantwire.GoalSyncFailed {
 				s.goalSync.terminal.Clear(callCtx, s.store(), s.logf, codexgoal.Key(ref.MachineID, ref.SessionID))
-				s.goalSyncSucceeded(ref, params.Generation)
-				manual = reply.ManualPause
-				// Only a confirmed resume needs the same-episode pause fence. An unchanged reply
-				// means the goal was already active or is an owner-manual pause; there is no
-				// restored-active race to fence.
-				if reply.Action == assistantwire.GoalSyncResumed {
+				s.goalSync.sessions.MarkSucceeded(ref, params.Generation)
+				if reply.Action == assistantwire.GoalSyncResumed { // confirmed resume arms durable fence
 					resumed = true
-					if armErr := s.goalSync.wakeFences.Arm(callCtx, s.fenceStore(), wakeKey(ref), params.Generation, time.Now()); armErr != nil {
+					if armErr := s.goalSync.wakeFences.Arm(callCtx, codexwake.AsFenceStore(s.store()), wakeKey(ref), params.Generation, time.Now()); armErr != nil {
 						s.logf("task %s: persist wake fence for %s failed: %v", t.ID, ref.SessionID, armErr)
 					}
 				}
@@ -350,13 +295,7 @@ func (s *Service) resumeCodexGoalForWake(ctx context.Context, t Todo, ref Sessio
 			s.logf("task %s: persist wake alert marker: %v", t.ID, markErr)
 		}
 	}
-	return resumed, manual, err
-}
-
-// goalSyncSucceeded records the in-memory pause/wake comparison after a confirmed resume. The
-// caller arms the wake fence only when the node actually changed paused -> active.
-func (s *Service) goalSyncSucceeded(ref SessionRef, generation string) {
-	s.goalSync.sessions.MarkSucceeded(ref, generation)
+	return resumed, err
 }
 
 // goalWakeBeforeSend applies the recovery barrier to ordinary live sends.
@@ -395,13 +334,10 @@ func (s *Service) goalWakeBeforeSend(ctx context.Context, device, method string,
 	waiting, _ := taskGoalWait(t)
 	goalPaused := row.Goal != nil && row.Goal.Status == proto.GoalPaused
 	key := wakeKey(SessionRef{MachineID: machine, SessionID: sid})
-	knownPark, knownErr := s.goalSync.wake.Known(ctx, s.wakeStore(), key)
-	if knownErr != nil {
-		return knownErr
+	knownPark, err := s.goalSync.wake.Known(ctx, s.wakeStore(), key)
+	if err != nil {
+		return err
 	}
-	// The cached snapshot/park book are only a fast pre-filter for whether a wake episode is
-	// plausible. Once inside, ForceWake makes the node read the live goal: a lost pauseOwned marker
-	// or a stale active snapshot can no longer make the barrier return unchanged (#33849).
 	if !dispatchguard.WakeRequired(waiting, knownPark, goalPaused) {
 		return nil
 	}
@@ -410,18 +346,12 @@ func (s *Service) goalWakeBeforeSend(ctx context.Context, device, method string,
 	if err != nil {
 		return err
 	}
-	// ForceWake makes the node read thread/goal/get live and restore active unless the pause is
-	// durably attributed to the owner; the cached snapshot only drives the guidance annotation.
 	paramsSync := assistantwire.GoalSyncParams{SessionID: wireids.SessionID(sid), Waiting: false,
 		Generation: generation, WakeCheck: true, ForceWake: true}
-	resumed, _, err := s.resumeCodexGoalForWake(ctx, t, ref, paramsSync)
+	resumed, err := s.resumeCodexGoalForWake(ctx, t, ref, paramsSync)
 	if err != nil {
 		return err
 	}
-	// A live owner-manual pause (or an unsupported old node that could not confirm a restore) is
-	// never force-resumed; append the guard line so the woken Agent does not read "goal paused" as
-	// a stop order (#30468). The cached entry snapshot drives this annotation because the node's
-	// read-back may already have moved the goal. Owner card answers are never annotated.
 	if goalPaused && !resumed && !devicewire.IsOwnerAnswer(ctx) {
 		if text, _ := p["text"].(string); text != "" {
 			p["text"] = codexgoal.AppendPausedGoalWakeGuidance(text)

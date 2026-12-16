@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
+	ncodexgoal "github.com/nwverse/persona/server/internal/node/codexgoal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -34,9 +35,7 @@ type codexGoalPauseOwnership struct {
 	Offset     int64  `json:"offset,omitempty"`
 	Digest     string `json:"digest,omitempty"`
 	Generation string `json:"generation,omitempty"`
-	// ManualDigest is the rollout digest of a paused goal event this node observed but never
-	// caused: an explicit owner/manual pause. It survives node restarts in session state and is
-	// the only pause the wake barrier must not force active (#33849).
+	// ManualDigest anchors an explicit owner pause the wake barrier must not force active (#33849).
 	ManualDigest string `json:"manual_digest,omitempty"`
 }
 
@@ -100,10 +99,18 @@ func (n *Node) codexGoalSync(ctx context.Context, p assistantwire.GoalSyncParams
 		// An older manager or a reconnect asks for a state comparison, not a retry of a known failure.
 		generation = fmt.Sprintf("reconcile:%t:%d", p.Waiting, time.Now().UnixMilli())
 	}
-	// The pre-delivery wake barrier always reads the live goal; it must not be deduped by the
-	// in-memory generation book or trust a cached snapshot / pauseOwned flag (#33849).
-	if p.ForceWake && !p.Waiting {
-		return n.forceCodexGoalActiveForWake(ctx, id, savedState, savedOK), nil
+	if p.ForceWake && !p.Waiting { // live barrier: skip generation dedupe/cached snapshot (#33849)
+		own := codexGoalPauseOwnership{}
+		if savedOK && savedState.CodexGoalPause != nil {
+			own = *savedState.CodexGoalPause
+		}
+		reply := n.forceCodexGoalActiveForWake(ctx, id, own)
+		if reply.Action != assistantwire.GoalSyncFailed && p.WakeCheck {
+			if err := n.checkCodexGoalWakeInput(ctx, id); err != nil {
+				return assistantwire.GoalSyncReply{Action: assistantwire.GoalSyncFailed, Error: assistantwire.GoalSyncError(err.Error()), Code: codexGoalErrorCode(err)}, nil
+			}
+		}
+		return reply, nil
 	}
 	if !p.Reconcile && !p.Retry && state.attempted == generation && state.attemptWait == p.Waiting {
 		return goalSyncReply(state), nil
@@ -209,26 +216,11 @@ func codexGoalErrorCode(err error) assistantwire.GoalSyncErrorCode {
 	}
 	var codexErr *codexError
 	if errors.As(err, &codexErr) {
-		if code := codexGoalTextCode(strings.ToLower(codexErr.Message)); code != "" {
+		if code := ncodexgoal.TextCode(strings.ToLower(codexErr.Message)); code != "" {
 			return code
 		}
 	}
-	return codexGoalTextCode(strings.ToLower(err.Error()))
-}
-
-// codexGoalTextCode matches the stable English error shapes emitted by Codex app-server and the
-// host layers. The thread id may sit between "thread" and "not found".
-func codexGoalTextCode(lower string) assistantwire.GoalSyncErrorCode {
-	switch {
-	case strings.Contains(lower, "terminal finished"):
-		return assistantwire.GoalSyncErrorTerminalFinished
-	case strings.Contains(lower, "no goal exists"):
-		return assistantwire.GoalSyncErrorNoGoal
-	case strings.Contains(lower, "not found") && strings.Contains(lower, "thread"):
-		return assistantwire.GoalSyncErrorThreadMissing
-	default:
-		return ""
-	}
+	return ncodexgoal.TextCode(strings.ToLower(err.Error()))
 }
 
 func goalSyncReply(s codexGoalSyncState) assistantwire.GoalSyncReply {
@@ -280,6 +272,30 @@ func (n *Node) syncCodexGoal(ctx context.Context, id string, waiting, pauseOwned
 	return n.syncCodexGoalTerminal(ctx, id, path, latest.status, waiting, pauseOwned)
 }
 
+// forceCodexGoalActiveForWake is the live pre-delivery barrier: only an explicitly owner-manual
+// pause is kept; every other paused goal is resumed via syncCodexGoal's live get/set/read-back so
+// a lost pauseOwned marker or stale snapshot cannot stall the wake (#33849).
+func (n *Node) forceCodexGoalActiveForWake(ctx context.Context, id string, own codexGoalPauseOwnership) assistantwire.GoalSyncReply {
+	events, _ := ncodexgoal.ParseGoalEvents(n.codexPath(id))
+	if manual, record := ncodexgoal.ClassifyForWake(ncodexgoal.LastPauseTransition(events), own.Digest, own.ManualDigest); manual {
+		if record != "" {
+			own.ManualDigest = record
+			n.saveCodexGoalPauseOwnership(id, own)
+		}
+		return assistantwire.GoalSyncReply{Action: assistantwire.GoalSyncUnchanged, ManualPause: true}
+	}
+	action, err := n.syncCodexGoal(ctx, id, false, true)
+	if err != nil {
+		return assistantwire.GoalSyncReply{Action: assistantwire.GoalSyncFailed, Error: assistantwire.GoalSyncError(err.Error()), Code: codexGoalErrorCode(err)}
+	}
+	if action != assistantwire.GoalSyncResumed {
+		return assistantwire.GoalSyncReply{Action: assistantwire.GoalSyncUnchanged}
+	}
+	n.saveCodexGoalPauseOwnership(id, codexGoalPauseOwnership{ManualDigest: own.ManualDigest})
+	n.goalSync.update(id, func(s *codexGoalSyncState) { s.pauseOwned, s.pauseGen = false, "" })
+	return assistantwire.GoalSyncReply{Action: assistantwire.GoalSyncResumed}
+}
+
 type codexGoalGetResponse struct {
 	Goal *struct {
 		Status string `json:"status"`
@@ -293,9 +309,9 @@ func (n *Node) syncCodexGoalRPC(ctx context.Context, c *codexRemote, thread stri
 	}
 	status := ""
 	if got.Goal != nil {
-		status = normalizeCodexGoalStatus(got.Goal.Status)
+		status = ncodexgoal.NormalizeStatus(got.Goal.Status)
 	}
-	action, ok := codexGoalDesiredTransition(status, waiting, pauseOwned)
+	action, ok := ncodexgoal.DesiredTransition(status, waiting, pauseOwned)
 	if !ok {
 		return assistantwire.GoalSyncUnchanged, nil
 	}
@@ -313,7 +329,7 @@ func (n *Node) syncCodexGoalRPC(ctx context.Context, c *codexRemote, thread stri
 		if err := c.wire.call(ctx, "thread/goal/get", map[string]any{"threadId": thread}, &confirmed); err != nil {
 			return "", fmt.Errorf("resume was sent but its active state could not be confirmed: %w", err)
 		}
-		if confirmed.Goal == nil || normalizeCodexGoalStatus(confirmed.Goal.Status) != proto.GoalActive {
+		if confirmed.Goal == nil || ncodexgoal.NormalizeStatus(confirmed.Goal.Status) != proto.GoalActive {
 			return "", errors.New("resume was not confirmed: the Codex goal is not active")
 		}
 	}
@@ -323,34 +339,8 @@ func (n *Node) syncCodexGoalRPC(ctx context.Context, c *codexRemote, thread stri
 	return assistantwire.GoalSyncResumed, nil
 }
 
-func normalizeCodexGoalStatus(status string) string {
-	switch status {
-	case "usageLimited":
-		return proto.GoalUsageLimited
-	case "budgetLimited":
-		return proto.GoalBudgetLimited
-	default:
-		return status
-	}
-}
-
-// codexGoalDesiredTransition is the whole ownership rule. A resume requires pauseOwned; a pause
-// never replaces a user's paused goal or a terminal/blocked/limited one.
-func codexGoalDesiredTransition(status string, waiting, pauseOwned bool) (action string, ok bool) {
-	if waiting {
-		if status == proto.GoalActive {
-			return "pause", true
-		}
-		return "", false
-	}
-	if pauseOwned && status == proto.GoalPaused {
-		return "resume", true
-	}
-	return "", false
-}
-
 func (n *Node) syncCodexGoalTerminal(ctx context.Context, id, path, status string, waiting, pauseOwned bool) (string, error) {
-	action, ok := codexGoalDesiredTransition(status, waiting, pauseOwned)
+	action, ok := ncodexgoal.DesiredTransition(status, waiting, pauseOwned)
 	if !ok {
 		return assistantwire.GoalSyncUnchanged, nil
 	}

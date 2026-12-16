@@ -164,44 +164,6 @@ func TestCodexGoalSyncLeavesMissingAndUserPausedGoalsAlone(t *testing.T) {
 	}
 }
 
-func TestCodexGoalDesiredTransition(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		status     string
-		waiting    bool
-		pauseOwned bool
-		want       string
-		ok         bool
-	}{
-		{"waiting active pauses", proto.GoalActive, true, false, "pause", true},
-		{"waiting paused stays", proto.GoalPaused, true, false, "", false},
-		{"user pause is not resumed", proto.GoalPaused, false, false, "", false},
-		{"guard pause resumes after wake", proto.GoalPaused, false, true, "resume", true},
-		{"active after manual resume is untouched", proto.GoalActive, false, true, "", false},
-		{"missing goal stays absent", "", true, false, "", false},
-		{"blocked is Codex owned", proto.GoalBlocked, true, false, "", false},
-		{"complete is Codex owned", proto.GoalComplete, true, false, "", false},
-		{"usage limit is Codex owned", proto.GoalUsageLimited, true, false, "", false},
-		{"budget limit is Codex owned", proto.GoalBudgetLimited, true, false, "", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := codexGoalDesiredTransition(tc.status, tc.waiting, tc.pauseOwned)
-			if got != tc.want || ok != tc.ok {
-				t.Fatalf("transition(%q, waiting=%v, owned=%v) = %q,%v; want %q,%v", tc.status, tc.waiting, tc.pauseOwned, got, ok, tc.want, tc.ok)
-			}
-		})
-	}
-}
-
-func TestNormalizeCodexGoalStatus(t *testing.T) {
-	if got := normalizeCodexGoalStatus("usageLimited"); got != proto.GoalUsageLimited {
-		t.Fatalf("usageLimited = %q", got)
-	}
-	if got := normalizeCodexGoalStatus("budgetLimited"); got != proto.GoalBudgetLimited {
-		t.Fatalf("budgetLimited = %q", got)
-	}
-}
-
 func TestCodexGoalErrorCodeClassifiesTerminalFailures(t *testing.T) {
 	terminalRefusal := refusal(notDelivered, "terminal finished", map[string]any{"reason": "terminal_finished"})
 	for _, tc := range []struct {
@@ -222,6 +184,26 @@ func TestCodexGoalErrorCodeClassifiesTerminalFailures(t *testing.T) {
 				t.Fatalf("codexGoalErrorCode(%v) = %q, want %q", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestCodexGoalForceWakeRestoresPausedWithoutOwnership covers #33849 gap 3: a lost/stale
+// pauseOwned marker must not stop the live ForceWake barrier from restoring and confirming active.
+func TestCodexGoalForceWakeRestoresPausedWithoutOwnership(t *testing.T) {
+	n, rpc, id := newGoalSyncNode(t, proto.GoalPaused, false)
+	reply, err := n.codexGoalSync(context.Background(), assistantwire.GoalSyncParams{
+		SessionID: wireids.SessionID(id), Waiting: false, Generation: "wake:wait:1", WakeCheck: true, ForceWake: true})
+	if err != nil || reply.Action != assistantwire.GoalSyncResumed || rpc.setCount() != 1 || rpc.gets < 2 {
+		t.Fatalf("ForceWake reply=%+v err=%v sets=%d gets=%d", reply, err, rpc.setCount(), rpc.gets)
+	}
+}
+
+func TestCodexGoalForceWakeLeavesActiveAlone(t *testing.T) {
+	n, rpc, id := newGoalSyncNode(t, proto.GoalActive, false)
+	reply, err := n.codexGoalSync(context.Background(), assistantwire.GoalSyncParams{
+		SessionID: wireids.SessionID(id), Waiting: false, Generation: "wake:wait:1", ForceWake: true})
+	if err != nil || reply.Action != assistantwire.GoalSyncUnchanged || rpc.setCount() != 0 {
+		t.Fatalf("active ForceWake reply=%+v err=%v sets=%d", reply, err, rpc.setCount())
 	}
 }
 
