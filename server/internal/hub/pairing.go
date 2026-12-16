@@ -41,9 +41,8 @@ type pairCode struct {
 	FP        string    `json:"fp"`
 	TLSPort   int       `json:"tls_port"`
 	Alt       []string  `json:"alt"`
-	// Via: public HTTPS endpoints of online mesh members that forward pairing and app traffic to the center; for a
-	// computer's code, the entry hubs its Persona Link tunnels through to the center's tunnel address (in alt) when it
-	// cannot reach the center directly. Omitted when empty (single hub, no qualifying members, or no hub TLS).
+	// Via: public HTTPS endpoints of online mesh members that forward pairing and app traffic to the center, or carry a
+	// computer's Persona Link to it (its tunnel address in alt). Omitted when empty (single hub, no qualifying members).
 	Via []string `json:"via,omitempty"`
 	// ViaFP: per-member SPKI SHA-256 pins aligned 1:1 with Via for direct-TLS member endpoints;
 	// empty string slots mark public-CA reverse-proxied member hostnames. Omitted when no Via carries a pin.
