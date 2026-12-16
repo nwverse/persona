@@ -9,6 +9,7 @@ import { sessionTitle } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { Button, cx, Dialog, IconButton } from "../../ui/atoms";
+import { CheckMark } from "../../ui/CheckMark";
 import { Icon } from "../../ui/icons";
 import { collectCodingSessions } from "./mixed-feed";
 
@@ -119,8 +120,15 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
   const byKey = useMemo(() => new Map(candidates.map((c) => [c.key, c])), [candidates]);
   const query = search.trim().toLowerCase();
   const visible = query ? candidates.filter((c) => `${c.label} ${candidateType(c)}`.toLowerCase().includes(query)) : candidates;
-  const toggle = (key: string) => setSelected((prev) => prev.some((s) => s.key === key)
-    ? prev.filter((s) => s.key !== key) : prev.length < MAX_MEMBERS ? [...prev, { key }] : prev);
+  // Checkbox values are the owner's local choices. Reconfirming one cannot drop its assigned role.
+  const cancel = (key: string) => setSelected((prev) => prev.filter((s) => s.key !== key));
+  const confirm = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const { checked, value: key } = e.currentTarget;
+    if (!checked) return cancel(key);
+    if (!byKey.has(key)) return;
+    setSelected((prev) => prev.length >= MAX_MEMBERS || prev.some((s) => s.key === key)
+      ? prev : [...prev, { key }]);
+  };
   const assign = (key: string, seatId: string) => {
     const seat = COLLAB_SEATS.find((s) => s.id === seatId);
     setSelected((prev) => {
@@ -193,20 +201,18 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
               {visible.map((c) => {
                 const checked = selected.some((s) => s.key === c.key);
                 return (
-                  <button type="button" key={c.key} data-collab-candidate={c.key} aria-pressed={checked}
-                    disabled={!checked && selected.length >= MAX_MEMBERS} onClick={() => toggle(c.key)}
-                    className={cx("flex w-full items-center gap-2.5 rounded-control p-2 text-left -outline-offset-2 disabled:opacity-50",
+                  <label key={c.key} data-collab-candidate={c.key}
+                    className={cx("flex w-full cursor-pointer items-center gap-2.5 rounded-control p-2 text-left focus-within:ring-1 focus-within:ring-inset focus-within:ring-accent has-disabled:cursor-default has-disabled:opacity-50",
                       checked ? "bg-accent/10" : "hover:bg-hover")}>
+                    <input type="checkbox" name="member" value={c.key} checked={checked} className="sr-only"
+                      disabled={!checked && selected.length >= MAX_MEMBERS} onChange={confirm} />
                     <AgentMark kind={c.kind} />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-tree-row font-medium text-ink" title={c.label}>{c.label}</span>
                       <span className="block truncate text-submeta text-ink-2">{candidateType(c)}</span>
                     </span>
-                    <span className={cx("flex size-4 shrink-0 items-center justify-center rounded-full border",
-                      checked ? "border-accent bg-accent text-white" : "border-line-strong")}>
-                      {checked && <Icon name="check" size={12} stroke={3} />}
-                    </span>
-                  </button>
+                    <CheckMark on={checked} round />
+                  </label>
                 );
               })}
               {query && !visible.length && <p role="status" className="p-3 text-center text-submeta text-ink-2">{t("messages.empty_no_match")}</p>}
@@ -229,6 +235,12 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
               {selected.map(({ key, seat }, i) => {
                 const c = byKey.get(key);
                 const label = c?.label ?? t("messages.collab_member_unavailable");
+                const roles = COLLAB_SEATS.map(({ id, role }) => ({
+                  key: id,
+                  label: SEAT_LABEL[id](),
+                  disabled: (role === "chair" && c?.kind === "ensemble")
+                    || selected.some((other) => other.key !== key && other.seat === id),
+                }));
                 return (
                   <div key={key} data-collab-selected={key} className="flex min-w-0 items-center gap-2 border-b border-line py-2 last:border-0">
                     <div className="min-w-0 flex-1">
@@ -239,14 +251,11 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
                       aria-label={t("messages.collab_assign_role", { name: label })}
                       className="max-w-1/2 rounded-control bg-field px-2 py-1.5 text-submeta text-ink">
                       <option value="">{t("messages.collab_peer")}</option>
-                      {COLLAB_SEATS.map((s) => (
-                        <option key={s.id} value={s.id}
-                          disabled={(s.role === "chair" && c?.kind === "ensemble") || selected.some((other) => other.key !== key && other.seat === s.id)}>
-                          {SEAT_LABEL[s.id]()}
-                        </option>
+                      {roles.map((c) => (
+                        <option key={c.key} value={c.key} disabled={c.disabled}>{c.label}</option>
                       ))}
                     </select>
-                    <IconButton icon="x" label={t("messages.collab_remove_member", { name: label })} size={24} iconSize={13} onClick={() => toggle(key)} />
+                    <IconButton icon="x" label={t("messages.collab_remove_member", { name: label })} size={24} iconSize={13} onClick={() => cancel(key)} />
                   </div>
                 );
               })}

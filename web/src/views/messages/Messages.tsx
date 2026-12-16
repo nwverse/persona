@@ -172,7 +172,6 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
   // Keep the existing placement and both opt-ins. A missing source can be off at the hub or hidden in this browser.
   const credential = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const [setupOwner, setSetupOwner] = useState<string>();
-  const groupLabel = canCreate ? t("messages.collab_new_group") : t("messages.collab_setup");
   const headerMoreMenu = useMenu();
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
@@ -193,7 +192,7 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
     }).catch(() => { if (live) setSetupOwner(undefined); });
     return () => { live = false; };
   }, [checkSetup, credential]);
-  const showGroupAction = canCreate || (!readOnly && !collabOn && !!collabSource)
+  const canSetup = (!readOnly && !collabOn && !!collabSource)
     || (checkSetup && setupOwner === credential);
 
   // Legacy `/api/v1/lark` fallback when the hub exposes no `/api/v1/messaging` sources and the optional Lark module is available.
@@ -370,48 +369,14 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
   };
   const refreshDisabled = useLegacyLark ? s.loading : sourceStates.some((st) => st.loading);
 
-  const openGroupAction = (fromDetail: boolean) => {
-    if (!canCreate) {
-      navigate(SETTINGS + (collabSource ? "#messages-sources" : "#messages-collab"));
-      return;
-    }
-    // Snapshot only the eligible candidate key. Never copy a private message, topic or transcript.
-    const initialMemberKey = !fromDetail ? undefined : agentSession?.canSend ? `ensemble:${agentSession.id}`
-      : codingSession && eligibleCodingSessions([codingSession]).length
-        ? codingKey(codingSession.machine_id, codingSession.session_id)
-        : undefined;
-    setNewGroup({ owner: credential, initialMemberKey });
-  };
-  const detailHeader = codingSession ? <CodingAgentHeader session={codingSession} machines={storeMachines} />
-    : agentSession ? <AgentHeader session={agentSession} />
-    : openedSourceStore ? <SourceChatHeader source={openedSourceStore.state.source} conversation={openedSourceConv} account={openedSourceStore.state.account} />
-    : chat ? <ChatHeader chat={chat} accountName={accounts.selectedName} account={accounts.selected} />
-    : null;
-  // The list always starts empty. Only a detail action may seed the current Agent in the shared dialog.
-  const groupAction = (origin: "list" | "detail", compactOnly = false) => {
-    if (!showGroupAction || !toolbarPlacement.headerPinned.includes(MESSAGES_NEW_COLLABORATION)) return null;
-    const label = canCreate && origin === "detail" && (agentSession?.canSend || codingSession)
-      ? t("messages.collab_from_chat") : groupLabel;
-    return (
-      <span key={MESSAGES_NEW_COLLABORATION} data-ui-placement={MESSAGES_NEW_COLLABORATION} data-collab-origin={origin}
-        className={cx("inline-flex shrink-0", compactOnly && "@4xl:hidden")}>
-        {/* projected messages-new-collaboration action */}
-        <Button
-          tone="secondary"
-          className="group touch-hit relative size-8 !p-0"
-          title={label}
-          aria-label={label}
-          aria-haspopup={canCreate ? "dialog" : undefined}
-          onClick={() => openGroupAction(origin === "detail")}
-        >
-          <Icon name="plus" size={16} />
-          <span aria-hidden className="pointer-events-none absolute end-0 top-full z-20 mt-1 hidden w-max rounded-control bg-tooltip-bg px-2 py-1 text-submeta text-tooltip-fg shadow-overlay group-focus-visible:block">
-            {label}
-          </span>
-        </Button>
-      </span>
-    );
-  };
+  // One projected action for both list and detail. Carry only the eligible member key into a new draft.
+  const initialMemberKey = !open ? undefined : agentSession?.canSend ? `ensemble:${agentSession.id}`
+    : codingSession && eligibleCodingSessions([codingSession]).length
+      ? codingKey(codingSession.machine_id, codingSession.session_id)
+      : undefined;
+  const groupDraft = { owner: credential, initialMemberKey };
+  const groupLabel = initialMemberKey ? t("messages.collab_from_chat") : t("messages.collab_new_group");
+  const openSettings = () => navigate(SETTINGS + (collabSource ? "#messages-sources" : "#messages-collab"));
 
   const headerMoreItems: MenuItem[] = [];
   for (const actionId of toolbarPlacement.headerMore) {
@@ -447,16 +412,19 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
         // overflow row for projected messages-refresh action
         { key: "refresh", label: t("messages.refresh"), icon: "retry", disabled: refreshDisabled, onSelect: refreshAll },
       );
-    } else if (actionId === MESSAGES_NEW_COLLABORATION && showGroupAction) {
+    } else if (actionId === MESSAGES_NEW_COLLABORATION && collabOn) {
+      if (!canCreate) continue;
       headerMoreItems.push(
         // overflow row for projected messages-new-collaboration action
-        { key: "new-collab", label: groupLabel, icon: "plus", onSelect: () => openGroupAction(open) },
+        { key: "new-collab", label: groupLabel, icon: "plus", onSelect: () => setNewGroup(groupDraft) },
       );
     } else if (actionId === MESSAGES_SETTINGS) {
       headerMoreItems.push(
         // overflow row for projected messages-settings action
         { key: "settings", label: t("messages.messages_settings"), icon: "gear", onSelect: () => navigate(SETTINGS) },
       );
+    } else if (actionId === MESSAGES_NEW_COLLABORATION && canSetup) {
+      headerMoreItems.push({ key: "new-collab", label: t("messages.collab_setup"), icon: "plus", onSelect: openSettings });
     }
   }
 
@@ -530,7 +498,20 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
             );
           }
           if (actionId === MESSAGES_NEW_COLLABORATION) {
-            return open ? groupAction("detail", Boolean(detailHeader)) : null;
+            const origin = open ? "detail" : "list";
+            if (canSetup) return (
+              <span key={actionId} data-ui-placement={actionId} data-collab-origin={origin} className="inline-flex">
+                <IconButton icon="plus" iconSize={17} label={t("messages.collab_setup")} onClick={openSettings} />
+              </span>
+            );
+            if (!collabOn) return null;
+            if (!canCreate) return null;
+            return (
+              <span key={actionId} data-ui-placement={actionId} data-collab-origin={origin} className="inline-flex">
+                {/* projected messages-new-collaboration action */}
+                <IconButton icon="plus" iconSize={17} label={groupLabel} aria-haspopup="dialog" onClick={() => setNewGroup(groupDraft)} />
+              </span>
+            );
           }
           return (
             <span key={actionId} data-ui-placement={actionId} className="inline-flex">
@@ -568,7 +549,6 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
       <div className="flex min-h-0 flex-1">
         <section aria-label={t("messages.chat_list")} className={cx("min-h-0 w-full flex-col bg-surface @4xl:flex @4xl:w-[380px] @4xl:shrink-0 @4xl:border-r @4xl:border-line", open ? "hidden" : "flex")}>
           <ChatList
-            groupAction={groupAction("list")}
             selected={selectedKey}
             useLegacyLark={useLegacyLark}
             store={larkChats}
@@ -586,44 +566,54 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
           />
         </section>
         <section aria-label={t("messages.chat")} className={cx("min-h-0 min-w-0 flex-1 flex-col @4xl:flex", open ? "flex" : "hidden")}>
-          {detailHeader && (
-            <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
-              {detailHeader}
-              {groupAction("detail")}
-            </div>
-          )}
           {coding ? (
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <ChatView key={`${coding.mid}/${coding.sid}`} mid={coding.mid} sid={coding.sid} embedded />
+            <div className="flex h-full min-h-0 flex-col">
+              <CodingAgentHeader session={codingSession} machines={storeMachines} />
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <ChatView key={`${coding.mid}/${coding.sid}`} mid={coding.mid} sid={coding.sid} embedded />
+              </div>
             </div>
           ) : agent ? (
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <AgentConversation id={agent} />
+            <div className="flex h-full min-h-0 flex-col">
+              <AgentHeader session={agentSession} />
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <AgentConversation id={agent} />
+              </div>
             </div>
           ) : sourceTarget && openedSourceStore ? (
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <Suspense fallback={<div className="p-5"><Loading label={t("messages.loading_source", { name: openedSourceStore.state.source.name })} /></div>}>
-                {sourceTarget.sourceId === COLLAB_SOURCE_ID && openedSourceStore.state.source.extension === COLLAB_SOURCE_ID ? (
-                  <CollabThread
-                    key={`${credential}:${sourceTarget.sourceId}:${sourceTarget.id}:${openedSourceStore.state.account ?? ""}`}
+            <div className="flex h-full min-h-0 flex-col">
+              <SourceChatHeader
+                source={openedSourceStore.state.source}
+                conversation={openedSourceConv}
+                account={openedSourceStore.state.account}
+              />
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <Suspense fallback={<div className="p-5"><Loading label={t("messages.loading_source", { name: openedSourceStore.state.source.name })} /></div>}>
+                  {sourceTarget.sourceId === COLLAB_SOURCE_ID && openedSourceStore.state.source.extension === COLLAB_SOURCE_ID ? (
+                    <CollabThread
+                      key={`${credential}:${sourceTarget.sourceId}:${sourceTarget.id}:${openedSourceStore.state.account ?? ""}`}
+                      provider={openedSourceStore.sourceProvider}
+                      conversationId={sourceTarget.id}
+                      account={openedSourceStore.state.account}
+                    />
+                  ) : <MessagingThread
+                    key={`${sourceTarget.sourceId}:${sourceTarget.id}:${openedSourceStore.state.account ?? ""}`}
                     provider={openedSourceStore.sourceProvider}
                     conversationId={sourceTarget.id}
                     account={openedSourceStore.state.account}
-                  />
-                ) : <MessagingThread
-                  key={`${sourceTarget.sourceId}:${sourceTarget.id}:${openedSourceStore.state.account ?? ""}`}
-                  provider={openedSourceStore.sourceProvider}
-                  conversationId={sourceTarget.id}
-                  account={openedSourceStore.state.account}
-                />}
-              </Suspense>
+                  />}
+                </Suspense>
+              </div>
             </div>
           ) : id ? (
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              {landing ? (
-                <LarkThread key={entryKey} chat={{ feed: id, title: chat?.name || t("messages.lark_chat"), topic: chat?.is_topic, account: accounts.request,
-                  senderAccount: accounts.selected, group: chat?.is_group, ...landing }} pinsOpen={pins} onPinsOpen={setPins} />
-              ) : <div className="p-5"><Loading label={t("inbox-larkthread.loading")} /></div>}
+            <div className="flex h-full min-h-0 flex-col">
+              <ChatHeader chat={chat} accountName={accounts.selectedName} account={accounts.selected} />
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {landing ? (
+                  <LarkThread key={entryKey} chat={{ feed: id, title: chat?.name || t("messages.lark_chat"), topic: chat?.is_topic, account: accounts.request,
+                    senderAccount: accounts.selected, group: chat?.is_group, ...landing }} pinsOpen={pins} onPinsOpen={setPins} />
+                ) : <div className="p-5"><Loading label={t("inbox-larkthread.loading")} /></div>}
+              </div>
             </div>
           ) : (
             <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
@@ -676,57 +666,59 @@ function SourceChatHeader({ source, conversation, account }: {
     .filter(Boolean)
     .join(" · ");
   return (
-    <>
+    <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
       <SourceAvatar sourceId={source.id} name={conversation?.name || source.name} row={conversation ?? {}} account={account} size={28} />
       <div className="min-w-0 flex-1">
         <p className="truncate text-meta font-semibold text-ink">{conversation?.name || source.name}</p>
         <p className="truncate text-submeta text-ink-3">{subtitle}</p>
       </div>
-    </>
+    </div>
   );
 }
 
-function ChatHeader({ chat, accountName, account }: { chat: LarkConversation; accountName?: string; account?: number }) {
+function ChatHeader({ chat, accountName, account }: { chat?: LarkConversation; accountName?: string; account?: number }) {
+  if (!chat) return null;
   return (
-    <>
+    <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
       <LarkAvatar name={chat.name} size={28} avatarURL={chat.avatar_url} avatar={chat.avatar} account={account} />
       <div className="min-w-0 flex-1">
         <p className="truncate text-meta font-semibold text-ink">{chat.name}</p>
         <p className="truncate text-submeta text-ink-3">{[chat.is_topic ? t("messages.kind_topic") : chat.is_group ? t("messages.kind_group") : t("messages.kind_dm"), accountName].filter(Boolean).join(" · ")}</p>
       </div>
-    </>
+    </div>
   );
 }
 
-function AgentHeader({ session }: { session: AgentSession }) {
+function AgentHeader({ session }: { session?: AgentSession }) {
+  if (!session) return null;
   return (
-    <>
+    <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
       <QuotaRing quota={session.quota} size={28}><AgentAvatar s={session} size={28} /></QuotaRing>
       <div className="min-w-0 flex-1">
         <p className="flex min-w-0 items-center gap-2"><span className="truncate text-meta font-semibold text-ink">{session.title || t("lib-format.untitled_session")}</span><QuotaBattery quota={session.quota} /></p>
         <p className="truncate text-submeta text-ink-3">{[t("messages.kind_agent"), providerLabel(session.provider)].join(" · ")}</p>
       </div>
-    </>
+    </div>
   );
 }
 
-function CodingAgentHeader({ session, machines }: { session: Session; machines: readonly Machine[] }) {
+function CodingAgentHeader({ session, machines }: { session?: Session; machines: readonly Machine[] }) {
+  if (!session) return null;
   const machine = machines.find((m) => m.id === session.machine_id);
   const engine = resolveHostingEngine(session, machine);
   const machineLabel = machineWithHub(session.machine_id, [...machines]) || session.machine_id;
   return (
-    <>
+    <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
       <CodingAgentAvatar session={session} size={28} ring="page" machine={machine} />
       <div className="min-w-0 flex-1">
         <p className="truncate text-meta font-semibold text-ink">{sessionTitle(session)}</p>
         <p className="truncate text-submeta text-ink-3">{[t("messages.kind_coding"), engine?.name, machineLabel].filter(Boolean).join(" · ")}</p>
       </div>
-    </>
+    </div>
   );
 }
 
 function ChatList({
-  groupAction,
   selected,
   useLegacyLark,
   store: larkChats,
@@ -742,7 +734,6 @@ function ChatList({
   mutes,
   machines,
 }: {
-  groupAction: React.ReactNode;
   selected?: string;
   useLegacyLark: boolean;
   store: LarkChatsStore;
@@ -877,17 +868,14 @@ function ChatList({
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-[760px] px-3 pt-3 pb-16 sm:px-4">
-        <div className="flex items-center gap-2">
-          <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-control bg-field px-2.5 focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
-            <Icon name="search" size={13} stroke={2} className="shrink-0 text-ink-3" />
-            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("messages.search_placeholder")} aria-label={t("messages.search_label")} className="min-w-0 flex-1 bg-transparent text-tree-row text-ink outline-none placeholder:text-ink-3" />
-            {query && (
-              /* clears the local messages search input */
-              <IconButton icon="x" label={t("messages.clear")} size={20} iconSize={11} onClick={() => setQuery("")} />
-            )}
-          </label>
-          {groupAction}
-        </div>
+        <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-control bg-field px-2.5 focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
+          <Icon name="search" size={13} stroke={2} className="shrink-0 text-ink-3" />
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("messages.search_placeholder")} aria-label={t("messages.search_label")} className="min-w-0 flex-1 bg-transparent text-tree-row text-ink outline-none placeholder:text-ink-3" />
+          {query && (
+            /* clears the local messages search input */
+            <IconButton icon="x" label={t("messages.clear")} size={20} iconSize={11} onClick={() => setQuery("")} />
+          )}
+        </label>
 
         {filters.length > 0 && (
           <div role="group" aria-label={t("messages.filter_label")} className="mt-2.5 flex flex-wrap gap-1.5 pb-0.5">

@@ -66,14 +66,14 @@ type a2aStore interface {
 	A2ALaunchesForTargets(context.Context, string, []string) ([]db.A2ARow, error)
 }
 
-type a2aRef = relaypriority.Endpoint
+type a2aRef = assistantwire.A2AEndpoint
 
 type a2aCaller struct {
 	Ref   a2aRef
 	Owner string
 }
 
-type a2aEvent = relaypriority.Event
+type a2aEvent = assistantwire.A2AEvent
 
 type a2aSendMeta struct {
 	Priority        string `json:"personaPriority,omitempty"`

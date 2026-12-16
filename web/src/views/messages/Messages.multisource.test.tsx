@@ -401,7 +401,7 @@ describe("multi-source Messages without Lark", () => {
       name.dispatchEvent(new Event("input", { bubbles: true }));
     });
     for (const key of keys) {
-      await act(async () => dialog.querySelector<HTMLButtonElement>(`[data-collab-candidate="${key}"]`)!.click());
+      await act(async () => dialog.querySelector<HTMLLabelElement>(`[data-collab-candidate="${key}"]`)!.click());
       expect(role(key).value).toBe("");
     }
     expect(role(keys[2]).querySelector<HTMLOptionElement>('[value="architect"]')?.disabled).toBe(true);

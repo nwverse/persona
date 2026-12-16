@@ -28,15 +28,15 @@ import type { MessagingMention, MessagingOutgoing } from "../../lib/extension-wi
 import { clock } from "../../lib/format";
 import type { MessagingSourceProvider } from "../../lib/messaging-sources";
 import { isResumed } from "../../lib/reconnect";
-import { href, onLinkClick, type Route } from "../../lib/router";
+import type { Route } from "../../lib/router";
 import { onHubEvent, useStore } from "../../lib/store";
 import { userCards } from "../../lib/supervisor-held";
 import type { Interaction } from "../../lib/types";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { Button, cx, IconButton, Loading, Menu, Pill, toast, useMenu } from "../../ui/atoms";
-import { CountBadge } from "../../ui/CountBadge";
 import { Icon } from "../../ui/icons";
 import { NARROW, useMedia } from "../../ui/media-query";
+import { CollabRouteConfirm } from "./CollabRouteConfirm";
 import {
   MESSAGES_COLLABORATION_MENTIONS,
   MESSAGES_COLLABORATION_QUARANTINE,
@@ -120,7 +120,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   const [sending, setSending] = useState(false);
   const [busy, setBusy] = useState("");
   const [lateOpen, setLateOpen] = useState(false);
-  const [roundtable, setRoundtable] = useState<string | null>(null);
+  const [roundtableDraft, setRoundtable] = useState<string | null>(null);
   const mentionMenu = useMenu();
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
@@ -128,7 +128,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
     () => projectMessagesWorkspaceToolbar(publicPlacements, narrow ? "compact" : "regular"),
     [publicPlacements, narrow],
   );
-  const mentionsVis = toolbarPlacement.visibility[MESSAGES_COLLABORATION_MENTIONS];
+  const mentionsVis = readOnly ? "hidden" : toolbarPlacement.visibility[MESSAGES_COLLABORATION_MENTIONS];
   const quarantineVis = toolbarPlacement.visibility[MESSAGES_COLLABORATION_QUARANTINE];
   const endRef = useRef<HTMLDivElement>(null);
   const lastRead = useRef(0);
@@ -176,7 +176,6 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   const lastRun = run ?? detail?.runs?.at(-1);
   const failure = dispatchFailure(lastRun?.stop_reason);
   const approval = useStore((s) => readOnly ? undefined : turnApproval(run, s.interactions));
-  const review = approval && requestRoute(approval);
 
   useEffect(() => {
     endRef.current?.scrollIntoView?.({ block: "end" });
@@ -227,6 +226,12 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
 
   const chair = detail.group.default_policy?.chair_id || mentionable.find((m) => m.role === "chair")?.participant_id;
   const canRoundtable = chair && mentionable.some((m) => m.participant_id !== chair && m.binding.endpoint_kind !== "ensemble_relay");
+  const roundtable = !readOnly && canRoundtable ? roundtableDraft : null;
+  // Sending the summary request schedules a separate approval for the chair. It never approves that turn.
+  const summaryRequest = run?.status === "running" && run.policy?.mode === "roundtable"
+    && run.roundtable_phase === "feedback_window" && !run.active_turn ? {
+      confirm: () => void control("summary", () => requestCollabSummary(conversationId, run.id)),
+    } : undefined;
   const turnLabel = (id: string) => {
     if (!run || (run.status !== "running" && run.status !== "queued")) return;
     if (id === run.active_turn?.speaker_id) {
@@ -238,7 +243,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2 sm:px-6">
         <span className="inline-flex items-center gap-1 text-submeta font-medium text-ink">
-          {t("messages.collab_seats")} <CountBadge count={members.length} tone="neutral" />
+          {t("messages.collab_seats")} ({members.length})
         </span>
         {lastRun ? (
           <span role="status" data-testid={run ? "collab-active-run" : "collab-last-run"}
@@ -254,10 +259,9 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
                 {t("messages.collab_turn_holder", { name: byId.get(run.active_turn.speaker_id)?.display_name ?? run.active_turn.speaker_id })}
               </span>
             )}
-            {review && (
-              <a href={href(review)} onClick={(e) => onLinkClick(e, review)} className="font-medium text-accent underline">
-                {t("messages.collab_review_send")}
-              </a>
+            {approval && (
+              <CollabRouteConfirm key={approval.id} to={requestRoute(approval)}
+                prompt={t("messages.collab_review_prompt")} label={t("messages.collab_review_send")} />
             )}
           </span>
         ) : (
@@ -275,12 +279,13 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
         )}
         {error && <p role="alert" className="text-submeta text-red">{error}</p>}
         {!readOnly && <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          {run?.status === "running" && run.policy?.mode === "roundtable" && run.roundtable_phase === "feedback_window" && !run.active_turn && (
-            /* host-protected request for a chair turn after all speakers have answered */
-            <Button tone="primary" busy={busy === "summary"} disabled={!!busy}
-              onClick={() => void control("summary", () => requestCollabSummary(conversationId, run.id))}>
-              {t("messages.collab_summary")}
-            </Button>
+          {summaryRequest && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-submeta text-ink-2">{t("messages.collab_summary_prompt")}</span>
+              <Button tone="primary" busy={busy === "summary"} disabled={!!busy} onClick={summaryRequest.confirm}>
+                {t("messages.collab_summary")}
+              </Button>
+            </div>
           )}
           {run?.status === "running" && (
             /* pauses the active collaboration run */
@@ -307,7 +312,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
             </Button>
           )}
         </div>}
-        {!readOnly && canRoundtable && roundtable !== null && !run && (
+        {roundtable !== null && !run && (
           <form
             className="flex w-full items-center gap-2"
             onSubmit={(e) => {
@@ -367,7 +372,6 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
         </div>
       </div>
 
-      {readOnly ? <p className="p-4 text-submeta text-ink-2">{t("messages.read_only_badge")}</p> :
       <div className="shrink-0 border-t border-line bg-surface px-4 py-3 sm:px-6">
         <div className="mx-auto max-w-[760px]">
           {mentionable.length > 0 && mentionsVis === "pinned" && (
@@ -414,29 +418,33 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
               )}
             </div>
           )}
-          <div className="flex items-end gap-2">
-            <textarea
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void send();
-                }
-              }}
-              rows={1}
-              placeholder={t("messages.collab_composer")}
-              aria-label={t("messages.collab_composer")}
-              className="min-w-0 max-h-32 min-h-[38px] flex-1 resize-none rounded-control bg-field px-3 py-2 text-tree-row text-ink outline-none placeholder:text-ink-3"
-            />
-            {/* host-protected send control in collaboration thread composer */}
-            <Button tone="primary" icon="send" busy={sending} disabled={!draft.trim() || !provider.send} onClick={() => void send()}>
-              {t("messages.send")}
-            </Button>
-          </div>
-          <p className="mt-1 text-submeta text-ink-3">{t("messages.collab_mention_hint")}</p>
+          {readOnly ? <p className="text-submeta text-ink-2">{t("messages.read_only_badge")}</p> : (
+            <>
+              <div className="flex items-end gap-2">
+                <textarea
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void send();
+                    }
+                  }}
+                  rows={1}
+                  placeholder={t("messages.collab_composer")}
+                  aria-label={t("messages.collab_composer")}
+                  className="min-w-0 max-h-32 min-h-[38px] flex-1 resize-none rounded-control bg-field px-3 py-2 text-tree-row text-ink outline-none placeholder:text-ink-3"
+                />
+                {/* host-protected send control in collaboration thread composer */}
+                <Button tone="primary" icon="send" busy={sending} disabled={!draft.trim() || !provider.send} onClick={() => void send()}>
+                  {t("messages.send")}
+                </Button>
+              </div>
+              <p className="mt-1 text-submeta text-ink-3">{t("messages.collab_mention_hint")}</p>
+            </>
+          )}
         </div>
-      </div>}
+      </div>
     </div>
   );
 }
@@ -449,15 +457,17 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
   members: Map<string, CollabMember>;
   groupId: string;
   onChanged: () => Promise<void>;
-  /** No run is in flight: an Agent's answer can be sent back to its author. */
   canWrite?: boolean;
   canRelay?: boolean;
+  /** No run is in flight: an Agent's answer can be sent back to its author. */
   canRevise?: boolean;
 }) {
   const [relay, setRelay] = useState<string | null>(null);
   const [relaying, setRelaying] = useState(false);
+  const cancel = () => { if (!relaying) setRelay(null); };
   const [relayedTo, setRelayedTo] = useState<string>();
-  const target = member?.binding?.endpoint_kind === "ensemble_relay" ? member.binding.conversation_id : undefined;
+  const target = canWrite && canRelay && member?.binding?.endpoint_kind === "ensemble_relay"
+    ? member.binding.conversation_id : undefined;
   // Navigate only on request. A send receipt does not identify a reply in the private conversation.
   const agentChat: Route | undefined = target && relayedTo === target ? { name: "messages", path: ["agent", target] } : undefined;
   const [note, setNote] = useState<{ kind: CollabAnnotation["kind"]; text: string } | null>(null);
@@ -550,13 +560,13 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
           <Button tone="primary" type="submit" busy={working === "note"} disabled={!note.text.trim()}>{t("messages.collab_annotate_save")}</Button>
         </form>
       )}
-      {canWrite && canRelay && target && m.kind === "relay_draft" && !m.returned_after_takeover && (
+      {target && (m.kind === "relay_draft" && !m.returned_after_takeover && (
         agentChat ? (
           <span role="status" className="flex flex-wrap items-center gap-2 text-submeta text-ink-2">
             {t("messages.collab_relay_sent")}
-            <a href={href(agentChat)} onClick={(e) => onLinkClick(e, agentChat)} className="font-medium text-accent underline">
-              {t("messages.collab_open_relay")}
-            </a>
+            <CollabRouteConfirm key={target} to={agentChat}
+              prompt={t("messages.collab_relay_prompt", { name: member?.display_name ?? m.sender_id })}
+              label={t("messages.collab_open_relay")} />
           </span>
         ) :
         relay === null ? (
@@ -586,12 +596,12 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
               className="min-w-0 resize-none rounded-control bg-field px-3 py-2 text-tree-row text-ink outline-none placeholder:text-ink-3"
             />
             <div className="flex justify-end gap-2">
-              <Button tone="secondary" disabled={relaying} onClick={() => setRelay(null)}>{t("messages.collab_cancel")}</Button>
+              <Button tone="secondary" disabled={relaying} onClick={cancel}>{t("messages.collab_cancel")}</Button>
               <Button tone="primary" type="submit" busy={relaying} disabled={!relay.trim()}>{t("messages.collab_relay_send")}</Button>
             </div>
           </form>
         )
-      )}
+      ))}
     </div>
   );
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -32,7 +33,7 @@ func TestGroupTurnReceiptAndLease(t *testing.T) {
 				defer cancel()
 				var b, fresh GroupTurns
 				req := codingTurn()
-				to := relaypriority.Endpoint{Machine: "box", Session: "dev-1"}
+				to := assistantwire.A2AEndpoint{Machine: "box", Session: "dev-1"}
 				var owner, request string
 				open, revoked := true, false
 				reads, releases := 0, 0
@@ -42,17 +43,17 @@ func TestGroupTurnReceiptAndLease(t *testing.T) {
 					}
 					return nil
 				}
-				allow := func(_ context.Context, target relaypriority.Endpoint, persona bool) bool {
+				allow := func(_ context.Context, target assistantwire.A2AEndpoint, persona bool) bool {
 					return open && target == to && !persona
 				}
-				start := func(o, r string, target relaypriority.Endpoint) (string, error) {
+				start := func(o, r string, target assistantwire.A2AEndpoint) (string, error) {
 					if !GroupOwner(o) || GroupOwner("session:"+o) || GroupOwner("device:"+o) || GroupSource(o).ConversationID != "" || target != to {
 						t.Fatalf("unexpected actor or target: %q %+v", o, target)
 					}
 					owner, request = o, r
 					return "task-1", nil
 				}
-				read := func(o, id string) (relaypriority.TaskView, error) {
+				read := func(o, id string) (assistantwire.A2ATaskView, error) {
 					reads++
 					if o != owner || id != "task-1" || !b.Live(ctx, o, id, request, to, req.Prompt) {
 						t.Fatal("missing lease for this request")
@@ -61,7 +62,7 @@ func TestGroupTurnReceiptAndLease(t *testing.T) {
 						b.Live(ctx, o, "wrong", request, to, req.Prompt) || b.Live(ctx, o, id, "wrong", to, req.Prompt) {
 						t.Fatal("lease survived restart or allowed mismatched delivery")
 					}
-					v := relaypriority.TaskView{ID: id, Target: to, State: "completed", Events: []relaypriority.Event{
+					v := assistantwire.A2ATaskView{ID: id, Target: to, State: "completed", Events: []assistantwire.A2AEvent{
 						{Kind: "message", ID: request, Text: req.Prompt, Delivery: relaypriority.A2ADelivered},
 						{Kind: "status", State: "completed", Text: "Answer"},
 						{Kind: "connection", Text: "Not an answer"},
@@ -140,7 +141,7 @@ func TestGroupTurnRefusesInvalidLeaseOrEndpoint(t *testing.T) {
 			if mode == "no conversation" {
 				req.Member.Binding.ConversationID = ""
 			}
-			_, err := b.Dispatch(t.Context(), req, live, resolve, func(context.Context, relaypriority.Endpoint, bool) bool { return mode != "denied" }, nil, nil, nil)
+			_, err := b.Dispatch(t.Context(), req, live, resolve, func(context.Context, assistantwire.A2AEndpoint, bool) bool { return mode != "denied" }, nil, nil, nil)
 			if err == nil {
 				t.Fatal("invalid request was accepted")
 			}
@@ -155,18 +156,18 @@ func TestGroupTurnEarlyClaimAndReplay(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		req := codingTurn()
-		to := relaypriority.Endpoint{Machine: "box", Session: "dev-1"}
+		to := assistantwire.A2AEndpoint{Machine: "box", Session: "dev-1"}
 		var b GroupTurns
 		started, finish := make(chan struct{}), make(chan struct{})
 		var owner, request string
-		start := func(o, r string, target relaypriority.Endpoint) (string, error) {
+		start := func(o, r string, target assistantwire.A2AEndpoint) (string, error) {
 			owner, request = o, r
 			close(started)
 			<-finish
 			return "task", nil
 		}
 		live := func(ctx context.Context) error { return ctx.Err() }
-		allow := func(context.Context, relaypriority.Endpoint, bool) bool { return true }
+		allow := func(context.Context, assistantwire.A2AEndpoint, bool) bool { return true }
 		done := make(chan error, 1)
 		go func() {
 			_, err := b.Dispatch(ctx, req, live, nil, allow, start, nil, func(o, id string) {
@@ -208,7 +209,7 @@ func TestGroupTurnInboxVisibility(t *testing.T) {
 		t.Fatal("group request visible before enqueue, or unrelated task hidden")
 	}
 	for _, delivery := range []string{"queued", "sending", "uncertain", "discarded", "unconfirmed", "delivered"} {
-		events := []relaypriority.Event{{Kind: "message", Delivery: delivery}, {Kind: "status", Delivery: "delivered"}}
+		events := []assistantwire.A2AEvent{{Kind: "message", Delivery: delivery}, {Kind: "status", Delivery: "delivered"}}
 		if GroupVisible(owner, session, events) != (delivery == "delivered") {
 			t.Fatalf("unexpected recipient access when delivery=%s", delivery)
 		}

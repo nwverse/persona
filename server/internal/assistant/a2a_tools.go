@@ -87,7 +87,7 @@ type a2aToolArgs struct {
 	transcriptReadOptions
 }
 
-type a2aTaskView = relaypriority.TaskView
+type a2aTaskView = assistantwire.A2ATaskView
 
 func (t *a2aTask) view() a2aTaskView {
 	out := a2aTaskView{ID: t.ID, Context: t.Context, Source: t.source(), Target: t.target(), State: t.State, Queued: t.State == a2aQueued,
@@ -97,7 +97,7 @@ func (t *a2aTask) view() a2aTaskView {
 		out.Capability = dispatchcap.DisplayCapability(r.Resolved.Capability, r.Resolved.LegacyMode)
 		out.PermissionMode, out.Notices = r.Resolved.LegacyMode, r.Resolved.Notices
 	}
-	out.SetWaiting(time.Now())
+	relaypriority.SetWaiting(&out, time.Now())
 	return out
 }
 

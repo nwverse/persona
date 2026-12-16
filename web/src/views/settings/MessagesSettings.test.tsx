@@ -355,6 +355,21 @@ describe("Feishu roundtable approvals", () => {
     expect(writes).toEqual([{ share_summary: summary.id }]);
   });
 
+  it("retries a failed permissions read without acting on a request", async () => {
+    let unavailable = true;
+    const writes = await mount(() => {
+      if (unavailable) throw new TypeError("offline");
+      return view;
+    }, () => reply(view));
+    expect(host.textContent).toContain(t("settings-messages.collab_lark_read_failed"));
+    expect(host.textContent).not.toContain(request.chat_id);
+    unavailable = false;
+    await click(t("settings.retry"));
+    expect(host.textContent).toContain(request.chat_id);
+    expect(dialog()).toBeNull();
+    expect(writes).toEqual([]);
+  });
+
   it("keeps revocation available if the template list cannot load", async () => {
     const writes = await mount(() => view, () => reply(view), true, false);
     expect(host.textContent).toContain(t("settings-messages.collab_lark_groups_failed"));

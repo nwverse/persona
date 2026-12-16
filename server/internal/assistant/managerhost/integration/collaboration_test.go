@@ -301,14 +301,17 @@ func (r *collabRoom) detail(group string) roomDetail {
 
 func (r *collabRoom) wait(what string, ok func() bool) {
 	r.t.Helper()
-	deadline := time.Now().Add(12 * time.Second)
-	for time.Now().Before(deadline) {
-		if ok() {
-			return
+	ctx, cancel := context.WithTimeout(r.t.Context(), 12*time.Second)
+	defer cancel()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for !ok() {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			r.t.Fatalf("waiting for %s: %v, delivered %v", what, ctx.Err(), r.nodes.sent())
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
-	r.t.Fatalf("waiting for %s, delivered %v", what, r.nodes.sent())
 }
 
 func TestCollaborationMessages(t *testing.T) {

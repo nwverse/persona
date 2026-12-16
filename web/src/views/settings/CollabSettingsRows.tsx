@@ -18,7 +18,7 @@ import {
 import { messagingSourcesStore } from "../../lib/messaging-sources";
 import { useStore } from "../../lib/store";
 import { Button, Dialog, cx, toast } from "../../ui/atoms";
-import { Group, Row, RowFailed, SettingMetaBadge, SettingsHint, settingsFieldClass, Switch } from "./SettingsParts";
+import { Group, Row, SettingMetaBadge, settingsFieldClass, Switch } from "./SettingsParts";
 
 type CollabState =
   | { status: "loading" }
@@ -42,7 +42,7 @@ export function CollabSettingsRows({
   const credential = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const credentialRef = useRef(credential);
   credentialRef.current = credential;
-  const [state, setState] = useState<CollabState>({ status: "loading" });
+  const [snapshot, setState] = useState<CollabState>({ status: "loading" });
 
   useEffect(() => {
     const gen = credential;
@@ -71,11 +71,15 @@ export function CollabSettingsRows({
     };
   }, [credential]);
 
-  const ready = state.status === "ready" && state.credential === credential;
-  if (hideWhenUnavailable && !ready) return null;
+  // Never display the previous owner's settings, even before the new read starts.
+  const state = snapshot.status === "ready" && snapshot.credential !== credential
+    ? { status: "loading" } as const : snapshot;
+  if (hideWhenUnavailable && state.status !== "ready") return null;
 
-  const enabled = ready ? state.enabled : false;
-  const busy = ready ? state.busy : false;
+  // Reflect the pending switch immediately, but read Feishu only after the hub confirms.
+  const ready = state.status === "ready" && !state.busy;
+  const enabled = state.status === "ready" && state.enabled;
+  const busy = state.status === "ready" && state.busy;
   const canWrite = ready && state.writable && !readOnlySession;
 
   const change = (next: boolean) => {
@@ -128,7 +132,7 @@ export function CollabSettingsRows({
           label={t("settings-messages.collab_label")}
         />
       </Row>
-      {ready && enabled && !busy && (
+      {ready && enabled && (
         <CollabLarkRows key={`${credential}-${canWrite}`} canWrite={canWrite} credential={credential} showIcons={!grouped} />
       )}
     </>
@@ -161,7 +165,7 @@ function CollabLarkRows({
 }) {
   const [lark, setLark] = useState<CollabLarkSetting | null>(null);
   const [groups, setGroups] = useState<CollabGroup[] | null>(null);
-  const [reload, setReload] = useState(0);
+  const [readAttempt, setReadAttempt] = useState(0);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [review, setReview] = useState<LarkReview | null>(null);
@@ -187,13 +191,21 @@ function CollabLarkRows({
         if (live) setBusy(false);
       });
     return () => { live = false; };
-  }, [credential, reload]);
+  }, [credential, readAttempt]);
 
-  const refresh = () => {
+  // Retry the two reads together. No previous decision may survive a new snapshot.
+  const retry = () => {
+    if (credentialOwner() !== credential) return;
     setReview(null);
-    setReload((n) => n + 1);
+    setBusy(true);
+    setReadAttempt((n) => n + 1);
   };
-  if (failed) return <RowFailed text={t("settings-messages.collab_lark_read_failed")} retry={t("settings.retry")} onRetry={refresh} />;
+  if (failed) return (
+    <div className="flex items-center gap-3 px-4 py-3">
+      <p role="alert" className="min-w-0 flex-1 text-meta text-red">{t("settings-messages.collab_lark_read_failed")}</p>
+      <Button icon="retry" disabled={busy} onClick={retry}>{t("settings.retry")}</Button>
+    </div>
+  );
   if (!lark) return null;
 
   const scoped = Array.isArray(lark.requests) && Array.isArray(lark.bindings);
@@ -201,7 +213,7 @@ function CollabLarkRows({
   const templateMissingFromList = hasTemplate && !groups?.some((g) => g.id === lark.template_group_id);
   const disabled = !canWrite || busy;
 
-  const save = async (input: CollabLarkChange) => {
+  const commit = async (input: CollabLarkChange) => {
     if (disabled || saving.current || credentialOwner() !== credential) return;
     if (!scoped && !("enabled" in input && input.enabled === false)) return;
     saving.current = true;
@@ -211,7 +223,7 @@ function CollabLarkRows({
       if (credentialOwner() !== credential) return;
       if (typeof next?.enabled !== "boolean") {
         setLark(null);
-        refresh();
+        retry();
         return;
       }
       setReview(null);
@@ -223,18 +235,29 @@ function CollabLarkRows({
       // and read a fresh snapshot. Never retry a send or restore its old confirmation dialog.
       toast(t("settings-messages.collab_lark_write_failed"), "error");
       setLark(null);
-      refresh();
+      retry();
     } finally {
       saving.current = false;
     }
   };
 
-  const configure = (input: CollabLarkChange) => {
+  const expand = (item: LarkReview) => {
+    if (disabled || !scoped || credentialOwner() !== credential) return;
+    setReview(item);
+  };
+  const save = (input: CollabLarkChange) => {
     if (lark.enabled && scoped && (lark.requests?.length || lark.bindings?.length)) {
-      setReview({ type: "reset", input });
+      expand({ type: "reset", input });
     } else {
-      void save(input);
+      void commit(input);
     }
+  };
+
+  const prompt = review && canWrite && scoped ? reviewPrompt(review) : null;
+  const cancel = () => { if (!busy) setReview(null); };
+  const confirm = (choice?: Decision) => {
+    if (!choice || choice.disabled) return;
+    void commit(choice.input);
   };
 
   return (
@@ -250,7 +273,7 @@ function CollabLarkRows({
         <Switch
           on={lark.enabled}
           disabled={disabled || (!lark.enabled && (!scoped || !hasTemplate || templateMissingFromList))}
-          onChange={(on) => configure(on ? { enable_requests: true, template_group_id: lark.template_group_id } : { enabled: false })}
+          onChange={(on) => save(on ? { enable_requests: true, template_group_id: lark.template_group_id } : { enabled: false })}
           label={t("settings-messages.collab_lark_label")}
         />
       </Row>
@@ -266,7 +289,7 @@ function CollabLarkRows({
         <select
           value={lark.template_group_id}
           disabled={disabled || !scoped || !groups}
-          onChange={(e) => configure({ template_group_id: e.target.value })}
+          onChange={(e) => save({ template_group_id: e.target.value })}
           className={cx(settingsFieldClass, "min-w-40 max-sm:w-full")}
           aria-label={t("settings-messages.collab_lark_template")}
         >
@@ -282,46 +305,74 @@ function CollabLarkRows({
         </select>
       </Row>
       {!groups && scoped && !busy && (
-        <RowFailed text={t("settings-messages.collab_lark_groups_failed")} retry={t("settings.retry")} onRetry={refresh} />
+        <p role="alert" className="flex items-center justify-between gap-2 px-4 py-2 text-meta text-red">
+          {t("settings-messages.collab_lark_groups_failed")}
+          <Button icon="retry" onClick={retry}>{t("settings.retry")}</Button>
+        </p>
       )}
       {lark.enabled && scoped && canWrite && (
-        <>
-          <Row label={t("settings-messages.collab_lark_access")} hint={t("settings-messages.collab_lark_commands")} wrapLabel wrapHint indented stackOnNarrow>
-            <Button disabled={busy} busy={busy && !review} icon="retry" onClick={refresh}>
+        <section aria-label={t("settings-messages.collab_lark_access")} className="space-y-2 px-4 py-3 pl-7">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-meta font-medium text-ink">{t("settings-messages.collab_lark_access")}</h4>
+            <Button size="sm" disabled={busy} busy={busy && !review} icon="retry" onClick={retry}>
               {t("settings-messages.collab_lark_refresh")}
             </Button>
-          </Row>
-          {lark.requests?.map((request) => (
-            <Row key={request.id} label={t("settings-messages.collab_lark_pending")} hint={<Destination target={request} />} wrapLabel wrapHint indented stackOnNarrow>
-              <Button disabled={busy} onClick={() => setReview({ type: "request", request })}>
-                {t("settings-messages.collab_lark_review_request")}
-              </Button>
-            </Row>
-          ))}
-          {lark.bindings?.map((binding) => (
-            <Row key={binding.id} label={t("settings-messages.collab_lark_approved")} hint={
-              <>
-                <Destination target={binding} />
-                {binding.delivery_failed && <span className="block text-orange">{t("settings-messages.collab_lark_delivery_failed")}</span>}
-              </>
-            } wrapLabel wrapHint indented stackOnNarrow>
-              <div className="flex flex-wrap items-center gap-2">
-                {binding.summary && (
-                  <Button disabled={busy} onClick={() => setReview({ type: "summary", binding })}>
-                    {t("settings-messages.collab_lark_review_summary")}
+          </div>
+          <p className="text-submeta leading-snug text-ink-3">{t("settings-messages.collab_lark_commands")}</p>
+          {!lark.requests?.length && !lark.bindings?.length
+            ? <p className="text-meta text-ink-2">{t("settings-messages.collab_lark_empty")}</p>
+            : <ul className="divide-y divide-line text-submeta text-ink-2">
+              {lark.requests?.map((request) => (
+                <li key={request.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                  <div className="min-w-0">
+                    <p className="text-meta text-ink">{t("settings-messages.collab_lark_pending")}</p>
+                    <Destination target={request} />
+                  </div>
+                  <Button disabled={busy} aria-haspopup="dialog" onClick={() => expand({ type: "request", request })}>
+                    {t("settings-messages.collab_lark_review_request")}
                   </Button>
-                )}
-                <Button disabled={busy} tone="quiet" onClick={() => setReview({ type: "revoke", binding })}>
-                  {t("settings-messages.collab_lark_review_revoke")}
-                </Button>
-              </div>
-            </Row>
-          ))}
-          {!lark.requests?.length && !lark.bindings?.length && <SettingsHint>{t("settings-messages.collab_lark_empty")}</SettingsHint>}
-        </>
+                </li>
+              ))}
+              {lark.bindings?.map((binding) => (
+                <li key={binding.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                  <div className="min-w-0">
+                    <p className="text-meta text-ink">{t("settings-messages.collab_lark_approved")}</p>
+                    <Destination target={binding} />
+                    {binding.delivery_failed && <p className="text-orange">{t("settings-messages.collab_lark_delivery_failed")}</p>}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {binding.summary && (
+                      <Button disabled={busy} aria-haspopup="dialog" onClick={() => expand({ type: "summary", binding })}>
+                        {t("settings-messages.collab_lark_review_summary")}
+                      </Button>
+                    )}
+                    <Button disabled={busy} tone="quiet" aria-haspopup="dialog" onClick={() => expand({ type: "revoke", binding })}>
+                      {t("settings-messages.collab_lark_review_revoke")}
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ul>}
+        </section>
       )}
-      {review && canWrite && scoped && (
-        <LarkReviewDialog review={review} busy={busy} save={save} cancel={() => setReview(null)} />
+      {prompt && (
+        <Dialog open title={prompt.title} onClose={cancel} footer={
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button tone="quiet" disabled={busy} onClick={cancel}>{t("common.cancel")}</Button>
+            {busy ? <span role="status">{t("settings-messages.collab_lark_saving")}</span> : (
+              <>
+                {prompt.decline && (
+                  <Button tone="danger" onClick={() => confirm(prompt.decline)}>{prompt.decline.label}</Button>
+                )}
+                <Button disabled={prompt.accept.disabled} tone={prompt.decline ? "primary" : "danger"} onClick={() => confirm(prompt.accept)}>
+                  {prompt.accept.label}
+                </Button>
+              </>
+            )}
+          </div>
+        }>
+          <div className="space-y-3 text-meta leading-relaxed text-ink-2">{prompt.body}</div>
+        </Dialog>
       )}
     </>
   );
@@ -351,77 +402,66 @@ function Destination({ target }: { target: CollabLarkBinding | CollabLarkRequest
   );
 }
 
-function LarkReviewDialog({ review, busy, save, cancel }: {
-  review: LarkReview;
-  busy: boolean;
-  save: (input: CollabLarkChange) => void;
-  cancel: () => void;
-}) {
-  let title: string;
-  let body: React.ReactNode;
-  let actions: React.ReactNode;
+type Decision = { label: string; input: CollabLarkChange; disabled?: boolean };
+type ReviewPrompt = { title: string; body: React.ReactNode; accept: Decision; decline?: Decision };
+
+// Keep the exact destination, the text shown to the owner and the authorized ID together.
+function reviewPrompt(review: LarkReview): ReviewPrompt | null {
   switch (review.type) {
     case "request": {
       const { request } = review;
-      title = t("settings-messages.collab_lark_request_title");
-      body = (
-        <>
-          <Destination target={request} />
-          <div className="rounded-control bg-inset p-3">
-            <p dir="auto" className="whitespace-pre-wrap break-words text-ink">{request.topic}</p>
-            <p className="mt-1 break-words">{request.members?.join(", ")}</p>
-          </div>
-          <p>{t("settings-messages.collab_lark_allow_hint")}</p>
-        </>
-      );
-      actions = (
-        <>
-          <Button disabled={busy} tone="danger" onClick={() => save({ reject_request: request.id })}>{t("settings-messages.collab_lark_deny")}</Button>
-          <Button disabled={busy || !knownDestination(request) || !request.members?.length} tone="primary" onClick={() => save({ approve_request: request.id })}>{t("settings-messages.collab_lark_approve")}</Button>
-        </>
-      );
-      break;
+      return {
+        title: t("settings-messages.collab_lark_request_title"),
+        body: (
+          <>
+            <Destination target={request} />
+            <div className="rounded-control bg-inset p-3">
+              <p dir="auto" className="whitespace-pre-wrap break-words text-ink">{request.topic}</p>
+              <p className="mt-1 break-words">{request.members?.join(", ")}</p>
+            </div>
+            <p>{t("settings-messages.collab_lark_allow_hint")}</p>
+          </>
+        ),
+        decline: { label: t("settings-messages.collab_lark_deny"), input: { reject_request: request.id } },
+        accept: {
+          label: t("settings-messages.collab_lark_approve"),
+          disabled: !knownDestination(request) || !request.members?.length,
+          input: { approve_request: request.id },
+        },
+      };
     }
     case "summary": {
       const { binding } = review;
       const summary = binding.summary;
       if (!summary) return null;
-      title = t("settings-messages.collab_lark_summary_title");
-      body = (
-        <>
-          <Destination target={binding} />
-          <p dir="auto" className="rounded-control bg-inset p-3 whitespace-pre-wrap break-words text-ink">{summary.text}</p>
-          <p>{t("settings-messages.collab_lark_summary_hint")}</p>
-        </>
-      );
-      actions = (
-        <>
-          <Button disabled={busy} tone="danger" onClick={() => save({ discard_summary: summary.id })}>{t("settings-messages.collab_lark_discard")}</Button>
-          <Button disabled={busy || !knownDestination(binding) || !summary.id || !summary.text} tone="primary" onClick={() => save({ share_summary: summary.id })}>{t("settings-messages.collab_lark_share")}</Button>
-        </>
-      );
-      break;
+      return {
+        title: t("settings-messages.collab_lark_summary_title"),
+        body: (
+          <>
+            <Destination target={binding} />
+            <p dir="auto" className="rounded-control bg-inset p-3 whitespace-pre-wrap break-words text-ink">{summary.text}</p>
+            <p>{t("settings-messages.collab_lark_summary_hint")}</p>
+          </>
+        ),
+        decline: { label: t("settings-messages.collab_lark_discard"), input: { discard_summary: summary.id } },
+        accept: {
+          label: t("settings-messages.collab_lark_share"),
+          disabled: !knownDestination(binding) || !summary.id || !summary.text,
+          input: { share_summary: summary.id },
+        },
+      };
     }
     case "revoke":
-      title = t("settings-messages.collab_lark_revoke_title");
-      body = <><Destination target={review.binding} /><p>{t("settings-messages.collab_lark_revoke_hint")}</p></>;
-      actions = <Button disabled={busy} tone="danger" onClick={() => save({ revoke_binding: review.binding.id })}>{t("settings-messages.collab_lark_revoke")}</Button>;
-      break;
+      return {
+        title: t("settings-messages.collab_lark_revoke_title"),
+        body: <><Destination target={review.binding} /><p>{t("settings-messages.collab_lark_revoke_hint")}</p></>,
+        accept: { label: t("settings-messages.collab_lark_revoke"), input: { revoke_binding: review.binding.id } },
+      };
     case "reset":
-      title = t("settings-messages.collab_lark_reset_title");
-      body = <p>{t("settings-messages.collab_lark_reset_hint")}</p>;
-      actions = <Button disabled={busy} tone="danger" onClick={() => save(review.input)}>{t("settings-messages.collab_lark_reset")}</Button>;
-      break;
+      return {
+        title: t("settings-messages.collab_lark_reset_title"),
+        body: <p>{t("settings-messages.collab_lark_reset_hint")}</p>,
+        accept: { label: t("settings-messages.collab_lark_reset"), input: review.input },
+      };
   }
-
-  return (
-    <Dialog open title={title} onClose={() => { if (!busy) cancel(); }} footer={
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        <Button tone="quiet" disabled={busy} onClick={cancel}>{t("common.cancel")}</Button>
-        {busy ? <span role="status">{t("settings-messages.collab_lark_saving")}</span> : actions}
-      </div>
-    }>
-      <div className="space-y-3 text-meta leading-relaxed text-ink-2">{body}</div>
-    </Dialog>
-  );
 }

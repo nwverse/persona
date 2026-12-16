@@ -11,7 +11,7 @@ const personal = { id: "demo:review", source: "demo", sessionKey: "review", prov
 const newGroup = '[data-ui-placement="core/messages.new-collaboration"] button:visible';
 const detailAction = '[data-collab-origin="detail"] button:visible';
 const listAction = '[data-collab-origin="list"] button:visible';
-const candidate = (key: string) => `button[data-collab-candidate="${key}"]`;
+const candidate = (key: string) => `label[data-collab-candidate="${key}"]`;
 const selected = (key: string) => `[data-collab-selected="${key}"]`;
 const personaKey = `persona:${MACHINE.id}/${MAIN_SESSION.session_id}`;
 const codingKey = `coding:${MACHINE.id}/${AGENT_SESSION.session_id}`;
@@ -286,29 +286,29 @@ for (const [theme, language, width] of screens) {
       },
     });
 
+    await expect(page.locator(listAction)).toHaveCount(1);
+    await page.locator(listAction).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await expect(page.getByRole("dialog").locator("[data-collab-selected]")).toHaveCount(0);
+    await page.getByRole("dialog").getByRole("button", { name: /^(Cancel|取消)$/ }).click();
+    await expect(page.getByRole("dialog")).not.toBeVisible();
     await page.locator(`[data-chat="agent:${personal.id}"]`).click();
     await expect(page.getByText(privateText)).toBeVisible();
     const create = page.locator(detailAction);
     const dialog = page.getByRole("dialog");
     await expect(create).toHaveCount(1);
     await expectInsideViewport(create);
-    if (width === 1280) {
-      await expect(page.locator("section[aria-label]").locator(detailAction)).toBeVisible();
-      await page.locator(listAction).click();
-      await expect(dialog).toBeVisible();
-      await expect(dialog.locator("[data-collab-selected]")).toHaveCount(0);
-      await dialog.getByRole("button", { name: /^(Cancel|取消)$/ }).click();
-      await expect(dialog).not.toBeVisible();
-    } else {
-      await expect(page.locator(listAction)).toHaveCount(0);
-    }
+    // The same toolbar placement follows the active conversation on both form factors.
+    await expect(page.locator("header").locator(detailAction)).toBeVisible();
+    await expect(page.locator(listAction)).toHaveCount(0);
+    await expect(page.locator(newGroup)).toHaveCount(1);
     await page.screenshot({ path: info.outputPath("agent-detail.png"), scale: "css" });
     await create.click();
     const current = dialog.locator(selected(personalKey));
     const name = dialog.getByRole("textbox").first();
     const search = dialog.getByRole("searchbox");
     await expect(current.getByRole("combobox")).toHaveValue("");
-    await expect(dialog.locator(candidate(personalKey))).toHaveAttribute("aria-pressed", "true");
+    await expect(dialog.locator(candidate(personalKey)).getByRole("checkbox")).toBeChecked();
     await current.getByRole("combobox").selectOption("implementer");
     await name.fill("Discarded draft");
     await search.fill("split panel");
@@ -328,7 +328,7 @@ for (const [theme, language, width] of screens) {
     await expect(dialog.locator("[data-collab-selected]")).toHaveCount(1);
     await expect(current.getByRole("combobox")).toHaveValue("");
     await current.getByRole("button").click();
-    await expect(dialog.locator(candidate(personalKey))).toHaveAttribute("aria-pressed", "false");
+    await expect(dialog.locator(candidate(personalKey)).getByRole("checkbox")).not.toBeChecked();
     await name.fill(group.name);
     const submit = dialog.getByRole("button", { name: /^(Create|创建)$/ });
     await expect(submit).toBeDisabled();

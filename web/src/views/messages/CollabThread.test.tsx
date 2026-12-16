@@ -154,7 +154,7 @@ describe("CollabThread", () => {
     const roster = host.querySelector('[data-ui-placement="core/messages.collaboration-mentions"]')!;
     const chips = [...roster.querySelectorAll("button")];
     expect(chips).toHaveLength(32);
-    expect(host.querySelector('[data-count-badge="neutral"]')?.textContent).toBe("33");
+    expect(host.textContent).toContain(`${t("messages.collab_seats")} (33)`);
     expect(chips[0].textContent).toContain(t("messages.collab_run_queued"));
     expect(chips[1].textContent).toContain(t("messages.collab_turn_now"));
     expect(chips[2].textContent).not.toContain(t("messages.collab_run_queued"));
@@ -299,7 +299,17 @@ describe("CollabThread", () => {
     await act(async () => row.querySelector("form")!.requestSubmit());
     const sent = calls.filter((c) => c.method === "POST" && c.url.endsWith("/messages/draft/relay"));
     expect(sent.map((c) => JSON.parse(c.body!))).toEqual([{ text: "Approved summary" }]);
-    expect(row.querySelector("button")).toBeNull();
+    expect(row.querySelector("form, textarea")).toBeNull();
+    expect(row.textContent).toContain(t("messages.collab_relay_prompt", { name: "Verifier" }));
+    const stay = row.querySelector("button")!;
+    expect(stay.textContent).toBe(t("messages.collab_stay"));
+    const currentURL = location.href;
+    await act(async () => stay.click());
+    expect(row.querySelector("a")).toBeNull();
+    expect(location.href).toBe(currentURL);
+    expect(row.textContent).toContain(t("messages.collab_relay_sent"));
+    await act(async () => row.querySelector("button")!.click());
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
     const link = row.querySelector("a")!;
     expect(link.textContent).toBe(t("messages.collab_open_relay"));
     expect(link.getAttribute("href")).toBe("/messages/agent/club%3Aagents%2Freview");
