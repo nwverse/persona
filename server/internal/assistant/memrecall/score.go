@@ -104,6 +104,15 @@ func ScoreEntryDetail(text, facet string, tags, categories, terms []string) (mat
 		catsLower[i] = strings.ToLower(v)
 	}
 	for _, term := range terms {
+		if strings.HasPrefix(term, "space:") {
+			if spaceSelector.MatchString(term) && slices.Contains(tags, term) {
+				matched++
+				subjectHits++
+				exactSubjectHits++
+				discriminativeHit = true
+			}
+			continue
+		}
 		inTag := false
 		exactTag := false
 		for _, v := range tagsLower {
@@ -164,7 +173,7 @@ func ComputeMatchTier(matched, subjectHits, exactSubjectHits, termCount int, mat
 // single-letter tokens padded only with punctuation).
 func IsDiscriminativeTerm(term string) bool {
 	term = strings.ToLower(strings.TrimSpace(term))
-	if term == "" || EntityStopwords[term] || shortFunctionWords[term] {
+	if term == "" || (EntityStopwords[term] && (term == "profile" || intent(term) == Auto)) || shortFunctionWords[term] {
 		return false
 	}
 	if isASCIIString(term) {

@@ -44,6 +44,8 @@ const memoryExtensionIDPrefix = "memory-extension:"
 type RecallEntry struct {
 	id         string
 	rawID      string
+	origin     string
+	priority   int
 	text       string
 	matchText  string
 	facet      string

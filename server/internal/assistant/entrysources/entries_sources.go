@@ -12,9 +12,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/behaviorevents"
 	"github.com/nwverse/persona/server/internal/assistant/entries"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type RecallQuery = memrecall.Query
 
 const (
 	// cardDecisionDefaultTTL bounds interactive question-card decisions unless superseded earlier.
@@ -178,13 +181,19 @@ func (c *Component) Tool(ctx context.Context, machine, session, name string, arg
 		return "", errors.New("entries are only available in the owner's assistant conversations")
 	}
 	if name == "decisions_query" {
-		var p proto.AssistantEntriesParams
+		var p struct {
+			proto.AssistantEntriesParams
+			Channel memrecall.Channel `json:"channel"`
+		}
 		if err := strictParams(name, args, &p); err != nil {
 			return "", err
 		}
+		if !p.Channel.Valid() {
+			return "", conversationsInvalid(name, "invalid channel")
+		}
 		p.Type = "decision"
 		personal := machine != "" && machine == c.host.OwnerMachine(ctx)
-		out, err := c.host.ListEntries(ctx, p, personal)
+		out, err := c.host.ListEntries(ctx, p.AssistantEntriesParams, personal)
 		if err != nil {
 			return "", err
 		}
@@ -205,7 +214,7 @@ func (c *Component) Tool(ctx context.Context, machine, session, name string, arg
 			if p.By != "" || p.Trust != "" || (p.Status != "" && p.Status != "active") {
 				memoryOmitted = "ledger_filters"
 			} else {
-				recalled = c.host.RecallExtensionMemory(ctx, machine, session, p.Project, p.Tag)
+				recalled = c.host.RecallExtensionMemory(ctx, machine, session, p.Project, RecallQuery{Tag: p.Tag, Channel: p.Channel, Personal: p.Scope != nil && p.Scope.Personal != nil && *p.Scope.Personal})
 			}
 			if len(recalled) > 0 {
 				delivered := make([]proto.AssistantEntry, 0, len(recalled))

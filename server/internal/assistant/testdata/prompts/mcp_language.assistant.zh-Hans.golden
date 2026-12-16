@@ -5608,7 +5608,7 @@
   },
   {
     "name": "decisions_query",
-    "description": "memory[] scan: tag hits subjects/scenarios (dispatch,report,verify,review,ops); project filters/boosts; by/trust/non-active omit; scope=ledger",
+    "description": "记忆 channel auto|work|portrait|life|people|all。tag 或 space:<slug>。scope.personal 优先画像",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -5631,6 +5631,9 @@
           "type": "string"
         },
         "project": {
+          "type": "string"
+        },
+        "channel": {
           "type": "string"
         },
         "scope": {

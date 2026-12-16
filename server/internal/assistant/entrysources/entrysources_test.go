@@ -74,6 +74,7 @@ type todoRow struct{ project, supervisor, direction string }
 // RecallMemory and JournalMemory record each entry by its id (JournalMemory with its extension), marked "and more"
 // when the entry carries any other field.
 type fakeHost struct {
+	query     RecallQuery
 	store     platform.Store
 	owner     string
 	guest     bool
@@ -144,8 +145,9 @@ func (h *fakeHost) RecallMemory(_ context.Context, session string, entries []pro
 	}
 	return h.recall(entries)
 }
-func (h *fakeHost) RecallExtensionMemory(_ context.Context, machine, session, project, tag string) []proto.AssistantEntry {
-	h.call("RecallExtensionMemory %s %s %q %q", machine, session, project, tag)
+func (h *fakeHost) RecallExtensionMemory(_ context.Context, machine, session, project string, q RecallQuery) []proto.AssistantEntry {
+	h.query = q
+	h.call("RecallExtensionMemory %s %s %q %q", machine, session, project, q.Tag)
 	return h.extension
 }
 func (h *fakeHost) JournalMemory(_ context.Context, session, role, scene string, entries []proto.AssistantEntry) {
@@ -735,6 +737,21 @@ func TestDecisionRecordAnswersTheLedgersRefusal(t *testing.T) {
 		out, err := r.c.Tool(context.Background(), "box", "conv-main", "decision_record", json.RawMessage(args))
 		if out != "" || err == nil || err.Error() != "append failed" || len(r.store.appended) != at {
 			t.Fatalf("refusal at %d: %q, %v, appended %d", at, out, err, len(r.store.appended))
+		}
+	}
+}
+
+func TestQueryChannels(t *testing.T) {
+	for _, channel := range []string{"auto", "work", "portrait", "life", "people", "all", "invalid"} {
+		r := newRig()
+		args := json.RawMessage(`{"channel":"` + channel + `","scope":{"personal":true}}`)
+		_, err := r.c.Tool(context.Background(), "box", "conv-main", "decisions_query", args)
+		if channel == "invalid" {
+			if err == nil {
+				t.Fatal("unknown channel accepted")
+			}
+		} else if err != nil || !r.host.query.Personal || string(r.host.query.Channel) != channel {
+			t.Fatalf("%s: %+v %v", channel, r.host.query, err)
 		}
 	}
 }
