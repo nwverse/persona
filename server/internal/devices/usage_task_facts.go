@@ -92,11 +92,13 @@ func (d *Devices) loadFirstDispatches(ctx context.Context, st usageTaskStore, id
 //
 // firstAcceptedAt is the earliest accepted review time. A rework verdict is a
 // return, NOT a delivery and never a delivery timestamp.
-func (b taskFactsBundle) reviewFacts(todoID string) (firstExists bool, firstPassed *bool, qualityReworks, acceptanceCount *int, state string, firstAcceptedAt time.Time) {
+func (b taskFactsBundle) reviewFacts(todoID string) (ledgerPresent bool, firstExists bool, firstPassed *bool, qualityReworks, acceptanceCount *int, state string, firstAcceptedAt time.Time) {
 	s, ok := b.supervision[todoID]
 	if !ok {
-		return false, nil, nil, nil, "", time.Time{}
+		// No supervision row at all: every review-derived field is unknown.
+		return false, false, nil, nil, nil, "", time.Time{}
 	}
+	ledgerPresent = true
 	state = s.State
 	var reviews []taskReviewLite
 	if len(s.Reviews) > 0 {
@@ -108,7 +110,7 @@ func (b taskFactsBundle) reviewFacts(todoID string) (firstExists bool, firstPass
 		switch rv.Verdict {
 		case "accepted":
 			ac++
-			if !firstExists {
+			if firstPass == nil {
 				firstExists = true
 				v := true
 				firstPass = &v
@@ -122,14 +124,16 @@ func (b taskFactsBundle) reviewFacts(todoID string) (firstExists bool, firstPass
 			if isQualityRework(rv) {
 				qr++
 			}
-			if !firstExists {
+			if firstPass == nil {
 				firstExists = true
 				v := false
 				firstPass = &v
 			}
 		}
 	}
-	return firstExists, firstPass, &qr, &ac, state, firstAcceptedAt
+	// A present row with an empty/unrecognised review list gives measured zero
+	// counters but no first-pass conclusion: firstPass stays nil (null).
+	return ledgerPresent, firstExists, firstPass, &qr, &ac, state, firstAcceptedAt
 }
 
 // deliveryTime returns the durable first-delivery timestamp, or zero when the
@@ -270,12 +274,25 @@ func (b taskFactsBundle) handoffFactsFor(todoID string, from, to time.Time) hand
 			reopens = append(reopens, e.At)
 		}
 	}
+	// TodoRow.ReopenedAt is the durable latest reopen; unlike the event scan it
+	// survives outside the query window. It is a single value, so multiple
+	// historical reopens cannot be fully reconstructed; when it conflicts with
+	// the ledger cycle the trigger stays unproven/ambiguous rather than guessed.
+	var durableReopen time.Time
+	if t := b.todos[todoID].ReopenedAt; t != nil {
+		durableReopen = *t
+		if !durableReopen.IsZero() {
+			reopens = append(reopens, durableReopen)
+		}
+	}
 	sort.SliceStable(reopens, func(i, j int) bool { return reopens[i].Before(reopens[j]) })
-	// cycleStart is the last accepted/reopen time at or before t (a review
-	// cycle resets after acceptance; reopen clears done_at and round counters).
+	// cycleStart is the last accepted/reopen time at or before t. It MUST use
+	// the full append-only ledger (allRs), because an accepted review before the
+	// window closes the prior cycle even though it is absent from the windowed
+	// rs slice. Reopen boundaries come from the durable ReopenedAt plus events.
 	cycleStart := func(t time.Time) time.Time {
 		var start time.Time
-		for _, r := range rs {
+		for _, r := range allRs {
 			if r.at.After(t) {
 				break
 			}
@@ -302,7 +319,7 @@ func (b taskFactsBundle) handoffFactsFor(todoID string, from, to time.Time) hand
 				right = rt
 			}
 		}
-		if to.IsZero() == false && (right.IsZero() || to.Before(right)) {
+		if !to.IsZero() && (right.IsZero() || to.Before(right)) {
 			right = to // evidence window end is a hard bound
 		}
 		return right
@@ -336,8 +353,22 @@ func (b taskFactsBundle) handoffFactsFor(todoID string, from, to time.Time) hand
 		ladderRound := detailInt(h.Detail, "round")
 		if trigger == nil || ladderRound <= 0 || ladderRound > trigger.round {
 			// No verifiable triggering rework, or an impossible round (ladder
-			// count cannot exceed the ledger's per-rework round number).
+			// count cannot exceed the ledger's per-rework round number). Round
+			// is only a falsifiable bound, never a unique-match key: excluded
+			// rework kinds and config history can make the two counts differ.
 			matches[i] = match{reviewIdx: -1, ambiguous: true}
+			continue
+		}
+		// Same-timestamp opposite verdicts at the trigger are causally
+		// unordered even if the JSON array has an append order.
+		for j := range allRs {
+			r := &allRs[j]
+			if r.at.Equal(trigger.at) && r.verdict != "rework" {
+				matches[i] = match{reviewIdx: -1, ambiguous: true}
+				break
+			}
+		}
+		if matches[i].ambiguous {
 			continue
 		}
 
@@ -445,7 +476,7 @@ func (b taskFactsBundle) reopenCount(todoID string) int {
 // created_at or an in-window second dispatch.
 func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle, from, to time.Time, firstDispatch time.Time, hasDispatch bool) usageattrib.TaskFacts {
 	t := b.todos[todoID]
-	firstExists, firstPassed, qr, acceptanceCount, _, firstAcceptedAt := b.reviewFacts(todoID)
+	_, firstExists, firstPassed, qr, acceptanceCount, _, firstAcceptedAt := b.reviewFacts(todoID)
 	hf := b.handoffFactsFor(todoID, from, to)
 	reopens := b.reopenCount(todoID)
 	deliveredAt := deliveryTime(t, firstAcceptedAt)

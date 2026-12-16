@@ -3,6 +3,7 @@ package devices
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -231,6 +232,176 @@ func TestTaskOutcomesHandoffRoundAnchorAndBounds(t *testing.T) {
 	o = run(st)
 	if o.UpgradeConcluded != 1 || o.UpgradeFirstPassed != 1 {
 		t.Fatalf("round-anchored in-window pass expected: %+v", o)
+	}
+}
+
+// TestTaskOutcomesHandoffCrossWindowCycleReset covers the round-6 boundary:
+// the cycle start must use the FULL ledger (including pre-window accepted
+// reviews) and the todo.reopened_at provenance, not only window-filtered
+// reviews/events.
+func TestTaskOutcomesHandoffCrossWindowCycleReset(t *testing.T) {
+	from := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	link := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	minute := time.Date(2026, 12, 16, 10, 5, 0, 0, time.UTC)
+
+	mk := func(reviews string, todo db.TodoRow, events []db.WorkEvent) *fakeTaskStore {
+		return &fakeTaskStore{
+			enabled: true,
+			buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/c",
+				Input: 10, Output: 5, Requests: 1}},
+			shards: []db.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/c", SessionID: "s1",
+				Input: 10, Output: 5, Requests: 1}},
+			agents:          []db.TodoAgentRow{{TodoID: "c1", MachineID: "m1", SessionID: "s1", LinkedAt: link}},
+			todos:           []db.TodoRow{todo},
+			sup:             []db.TodoSupervisionRow{{TodoID: "c1", State: "accepted", Reviews: json.RawMessage(reviews)}},
+			events:          events,
+			firstDispatches: map[string]time.Time{"c1": link},
+		}
+	}
+	run := func(st *fakeTaskStore) devicewire.UsageTaskOutcome {
+		d := newTaskTestDevices(st)
+		ans, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tw := range append(ans.Tasks, ans.OpenTasks...) {
+			if string(tw.TodoID) == "c1" {
+				return tw.Outcome
+			}
+		}
+		t.Fatal("c1 missing")
+		return devicewire.UsageTaskOutcome{}
+	}
+
+	esc := func(at time.Time, round int) db.WorkEvent {
+		return db.WorkEvent{At: at, Kind: "rework_escalated", Detail: map[string]any{"todo": "c1", "round": round, "action": "next"}}
+	}
+
+	// A) Pre-window rework then pre-window ACCEPTED closes that cycle; the
+	//    in-window escalation has no in-cycle triggering rework, so the later
+	//    in-window accepted must NOT count as this hand-off's success.
+	st := mk(
+		`[{"at":"2026-12-16T09:00:00Z","verdict":"rework","quality_defect":true,"round":1},
+		  {"at":"2026-12-16T09:30:00Z","verdict":"accepted"},
+		  {"at":"2026-12-16T10:40:00Z","verdict":"accepted"}]`,
+		db.TodoRow{ID: "c1", CreatedAt: link},
+		[]db.WorkEvent{esc(time.Date(2026, 12, 16, 10, 10, 0, 0, time.UTC), 1)})
+	o := run(st)
+	if o.UpgradeConcluded != 0 || o.UpgradeFirstPassed != 0 {
+		t.Fatalf("escalation after a pre-window accepted cycle must be unknown, got %+v", o)
+	}
+
+	// B) Pre-window rework, then a pre-window REOPEN recorded on todos; the
+	//    old rework belongs to the closed cycle. Reopen event is outside the
+	//    event read window, but TodoRow.ReopenedAt is durable.
+	reopened := time.Date(2026, 12, 16, 9, 45, 0, 0, time.UTC)
+	st = mk(
+		`[{"at":"2026-12-16T09:00:00Z","verdict":"rework","quality_defect":true,"round":1}]`,
+		db.TodoRow{ID: "c1", CreatedAt: link, ReopenedAt: &reopened},
+		[]db.WorkEvent{esc(time.Date(2026, 12, 16, 10, 10, 0, 0, time.UTC), 1)})
+	o = run(st)
+	if o.UpgradeConcluded != 0 || o.UpgradeFirstPassed != 0 {
+		t.Fatalf("reopen before escalation must invalidate the old trigger, got %+v", o)
+	}
+
+	// C) Normal provable cross-window pairing survives: pre-window rework
+	//    with NO accepted/reopen reset, in-window escalation, in-window pass.
+	st = mk(
+		`[{"at":"2026-12-16T09:00:00Z","verdict":"rework","quality_defect":true,"round":1},
+		  {"at":"2026-12-16T10:40:00Z","verdict":"accepted"}]`,
+		db.TodoRow{ID: "c1", CreatedAt: link},
+		[]db.WorkEvent{esc(time.Date(2026, 12, 16, 10, 10, 0, 0, time.UTC), 1)})
+	o = run(st)
+	if o.UpgradeConcluded != 1 || o.UpgradeFirstPassed != 1 {
+		t.Fatalf("provable cross-window trigger+pass must conclude, got %+v", o)
+	}
+}
+
+// TestTaskOutcomesHandoffTriggerSameTimestampConflictUnknown covers opposite
+// verdicts sharing the trigger timestamp: the causal trigger is unordered, so
+// the hand-off is ambiguous even when a later accepted review exists.
+func TestTaskOutcomesHandoffTriggerSameTimestampConflictUnknown(t *testing.T) {
+	from := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	link := time.Date(2026, 12, 16, 9, 30, 0, 0, time.UTC)
+	minute := time.Date(2026, 12, 16, 10, 5, 0, 0, time.UTC)
+	st := &fakeTaskStore{
+		enabled: true,
+		buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/t",
+			Input: 1, Output: 1, Requests: 1}},
+		shards: []db.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/t", SessionID: "s1",
+			Input: 1, Output: 1, Requests: 1}},
+		agents: []db.TodoAgentRow{{TodoID: "t1", MachineID: "m1", SessionID: "s1", LinkedAt: link}},
+		todos:  []db.TodoRow{{ID: "t1", CreatedAt: link}},
+		sup: []db.TodoSupervisionRow{{TodoID: "t1", State: "accepted", Reviews: json.RawMessage(
+			`[{"at":"2026-12-16T10:10:00Z","verdict":"rework","quality_defect":true,"round":1},
+			  {"at":"2026-12-16T10:10:00Z","verdict":"accepted"},
+			  {"at":"2026-12-16T10:40:00Z","verdict":"accepted"}]`)}},
+		events: []db.WorkEvent{{At: time.Date(2026, 12, 16, 10, 15, 0, 0, time.UTC), Kind: "rework_escalated",
+			Detail: map[string]any{"todo": "t1", "round": 1, "action": "next"}}},
+		firstDispatches: map[string]time.Time{"t1": link},
+	}
+	d := newTaskTestDevices(st)
+	ans, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tw := range append(ans.Tasks, ans.OpenTasks...) {
+		if string(tw.TodoID) != "t1" {
+			continue
+		}
+		o := tw.Outcome
+		if o.UpgradeConcluded != 0 || o.UpgradeFirstPassed != 0 {
+			t.Fatalf("same-timestamp trigger conflict must be unknown: %+v", o)
+		}
+	}
+}
+
+// TestTaskOutcomesEmptySupervisionRowKeepsCountsZeroButFirstPassNull asserts a
+// present supervision row with an empty review list is a measured zero for
+// counters while first_pass stays unknown (null), not false.
+func TestTaskOutcomesEmptySupervisionRowKeepsCountsZeroButFirstPassNull(t *testing.T) {
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	from := base.Add(-time.Hour)
+	to := base.Add(2 * time.Hour)
+	link := base.Add(-30 * time.Minute)
+	st := &fakeTaskStore{
+		enabled: true,
+		buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: base, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/e",
+			Input: 1, Output: 1, Requests: 1}},
+		shards: []db.UsageSessionShardRow{{MachineID: "m1", Ts: base, Model: "m", Agent: "claude", Dir: "~/work/e", SessionID: "s1",
+			Input: 1, Output: 1, Requests: 1}},
+		agents: []db.TodoAgentRow{{TodoID: "e1", MachineID: "m1", SessionID: "s1", LinkedAt: link}},
+		todos:  []db.TodoRow{{ID: "e1", CreatedAt: link}},
+		// Row exists but Reviews is empty (zero verdicts).
+		sup:             []db.TodoSupervisionRow{{TodoID: "e1", State: "active", Reviews: json.RawMessage(`[]`)}},
+		firstDispatches: map[string]time.Time{"e1": link},
+	}
+	d := newTaskTestDevices(st)
+	ans, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var o devicewire.UsageTaskOutcome
+	for _, tw := range append(ans.Tasks, ans.OpenTasks...) {
+		if string(tw.TodoID) == "e1" {
+			o = tw.Outcome
+		}
+	}
+	if o.FirstPass != nil {
+		t.Fatalf("empty ledger must leave first_pass null, got %v", *o.FirstPass)
+	}
+	if o.QualityReworks == nil || *o.QualityReworks != 0 {
+		t.Fatalf("quality_reworks must be measured 0, got %v", o.QualityReworks)
+	}
+	if o.AcceptanceCount == nil || *o.AcceptanceCount != 0 {
+		t.Fatalf("acceptance_count must be measured 0, got %v", o.AcceptanceCount)
+	}
+	raw, _ := json.Marshal(ans)
+	s := string(raw)
+	if !strings.Contains(s, `"first_pass":null`) || !strings.Contains(s, `"quality_reworks":0`) || !strings.Contains(s, `"acceptance_count":0`) {
+		t.Fatalf("empty ledger JSON shape wrong: %s", s)
 	}
 }
 
