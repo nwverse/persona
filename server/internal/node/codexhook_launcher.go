@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -99,7 +100,7 @@ func codexHookPreferredHome(home string) string {
 		return home
 	}
 	home = filepath.Clean(home)
-	realHome, err := evalPathLinks(home)
+	realHome, err := localpath.EvalPathLinks(home)
 	if err != nil {
 		return home
 	}
@@ -119,7 +120,7 @@ func codexHookPreferredHome(home string) string {
 			continue
 		}
 		candidate = filepath.Clean(candidate)
-		real, err := evalPathLinks(candidate)
+		real, err := localpath.EvalPathLinks(candidate)
 		if err == nil && real == realHome && candidate != real {
 			return candidate
 		}
