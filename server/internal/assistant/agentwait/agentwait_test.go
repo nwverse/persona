@@ -32,8 +32,8 @@ func TestObserveExactInputAndFreshCompletion(t *testing.T) {
 		{"idle", "mine", proto.StatusIdle, now.Add(time.Second), items, true, "completed"},
 		{"wrong input", "other", proto.StatusIdle, now.Add(time.Second), items, false, ""},
 		{"cached idle", "mine", proto.StatusIdle, now, items, false, ""},
-		{"idle at reply time", "mine", proto.StatusIdle, items[2].TS, items, false, ""},
-		{"done at reply time", "mine", proto.StatusDone, items[2].TS, items, false, ""},
+		{"idle at reply time", "mine", proto.StatusIdle, items[2].TS, items, true, "completed"},
+		{"done at reply time", "mine", proto.StatusDone, items[2].TS, items, true, "completed"},
 		{"working", "mine", proto.StatusWorking, now.Add(time.Second), items, false, ""},
 		{"no reply", "mine", proto.StatusIdle, now.Add(time.Second), items[:2], false, ""},
 		{"later input", "mine", proto.StatusIdle, now.Add(time.Second), append(append([]proto.Item{}, items...), proto.Item{ID: "later", Role: "user", Kind: proto.KindText}), false, ""},
@@ -232,5 +232,35 @@ func TestMatchQuestionBounds(t *testing.T) {
 	ix, ok := MatchQuestion(cards, "box", "s1", t0)
 	if !ok || ix.ID != "match" {
 		t.Fatalf("MatchQuestion = %+v %v, want match", ix, ok)
+	}
+}
+
+func TestObserveDoneAtReplyTimestamp(t *testing.T) {
+	items := inlineItems("mine", time.Now())
+	at := items[2].TS
+	items = append(items, proto.Item{ID: "end", Role: "system", Kind: "turn_duration", TS: at})
+	for _, status := range []string{proto.StatusIdle, proto.StatusDone} {
+		for _, updated := range []time.Time{at, at.Add(-time.Second)} {
+			if state, reply, _, ok := Observe(items, "mine", proto.Session{Status: status, UpdatedAt: updated}); !ok || state != "completed" || reply != items[2].Text {
+				t.Fatalf("%s at %v: %s %q", status, updated, state, reply)
+			}
+		}
+	}
+}
+
+func TestObserveRejectsStaleSnapshotBeforeReply(t *testing.T) {
+	items := inlineItems("mine", time.Now())
+	c := proto.Session{Status: proto.StatusDone, Agent: "agy", UpdatedAt: items[2].TS.Add(-time.Second)}
+	if _, _, _, ok := Observe(items, "mine", c); ok {
+		t.Fatal("stale snapshot completed without turn end")
+	}
+}
+
+func TestObserveDoesNotCompleteMidTurnWithPendingTool(t *testing.T) {
+	items := inlineItems("mine", time.Now())
+	for _, tail := range []proto.Item{{Kind: proto.KindToolUse}, {Kind: proto.KindThinking}, {Kind: proto.KindNotice, Wake: true}, {Kind: proto.KindText, Role: "assistant", Narration: true}} {
+		if _, _, _, ok := Observe(append(items, tail), "mine", proto.Session{Status: proto.StatusIdle, UpdatedAt: items[2].TS}); ok {
+			t.Fatalf("completed with active tail %+v", tail)
+		}
 	}
 }

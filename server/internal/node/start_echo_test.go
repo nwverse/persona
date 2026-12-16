@@ -17,7 +17,7 @@ func TestStartEchoCorrelatesItsFirstInput(t *testing.T) {
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	f.screenSteps("w1:p2", isKeys(), screenFixture(t, "claude-2.1.312-trust-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.txt"))
 	promptLands(t, f, home, cwd)
-	_, err := request(t, n, "session.start", map[string]any{"session_id": named, "cwd": "~/proj", "prompt": "fix the build", "client_msg_id": "inline-first"})
+	_, err := request(t, n, "session.start", map[string]any{"session_id": named, "cwd": "~/proj", "prompt": "fix the build", "task_attachments": "Review the logs", "client_msg_id": "inline-first"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func TestStartEchoCorrelatesItsFirstInput(t *testing.T) {
 		t.Fatal("first transcript input did not receive the start correlator")
 	}
 	rec, ok := n.echoes.record(named, "inline-first")
-	if !ok || rec.Text != "fix the build" || rec.AfterSeq != 0 {
+	if !ok || rec.Text != "fix the build\n\nReview the logs" || rec.AfterSeq != 0 {
 		t.Fatalf("record %+v present=%v", rec, ok)
 	}
 }

@@ -1005,6 +1005,7 @@ func (w *channelBlockWord) VisitChannelOutOfScope() { w.s = "out_of_scope" }
 
 func (w *channelBlockWord) VisitChannelNotReady() { w.s = "not_ready" }
 
+func (w *channelBlockWord) VisitChannelUnhealthy()    { w.s = "unhealthy" }
 func (w *channelBlockWord) VisitChannelIncompatible() { w.s = "incompatible" }
 
 func readChannelBlock(r launch.ChannelBlock) string {

@@ -1,5 +1,6 @@
 {
   "reason_runtime_unknown": "Runtime \"{runtime}\" is not known.",
+  "reason_channel_unhealthy": "The channel {channel} is currently unavailable on {machine}.",
   "reason_channel_unknown": "Channel \"{channel}\" is not known.",
   "reason_no_common_protocol": "\"{runtime}\" speaks {needs}, but channel \"{channel}\" only offers {offers}, so they can't connect.",
   "reason_model_not_offered": "Channel \"{channel}\" does not offer model {model}.",

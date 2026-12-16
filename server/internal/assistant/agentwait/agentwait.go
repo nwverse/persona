@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // MaxWait is the clamp for a requested wait_seconds; it stays below the transport's normal
@@ -197,36 +198,44 @@ func FindInput(items []proto.Item, inputID string) (proto.Item, bool) {
 	return input, input.ID != ""
 }
 
-// Observe finds this exact input, then a non-narration assistant text reply after it and an
-// idle/done session snapshot strictly newer than that reply. A cached idle snapshot alone is
-// not completion; a later independent input makes attribution ambiguous. Interrupted/offline
-// sessions yield the interrupted state so the caller can report the stopped state. The return
-// values are the state ("completed"/"interrupted"), the clipped reply text and a detail string.
+// Observe accepts only the final reply to this input. A system turn marker need
+// not advance the session's last activity beyond the reply itself.
 func Observe(items []proto.Item, inputID string, c proto.Session) (state, reply, detail string, ok bool) {
+	if inputID == "" {
+		return "", "", "", false
+	}
 	seen := false
 	var replyItem proto.Item
 	for _, it := range items {
-		if !seen {
-			if it.Role == "user" && it.ClientMsgID == inputID {
-				seen = true
-			}
+		switch {
+		case it.Role == "user" && it.ClientMsgID == inputID:
+			seen, replyItem = true, proto.Item{}
+		case !seen:
 			continue
-		}
-		if it.Role == "user" && it.Kind == proto.KindText && it.ClientMsgID != inputID {
+		case it.Role == "user" && it.Kind == proto.KindText:
 			return "", "", "", false
-		}
-		if it.Role == "assistant" && it.Kind == proto.KindText && !it.Narration && strings.TrimSpace(it.Text) != "" {
+		case it.Role == "assistant" && it.Kind == proto.KindText && !it.Narration && strings.TrimSpace(it.Text) != "":
 			replyItem = it
+		case it.Kind == "turn_duration":
+		case it.Kind == proto.KindNotice && it.Text != transcript.InterruptedNotice && !it.Wake && it.Task == nil && it.Injected == nil:
+		default:
+			replyItem = proto.Item{}
 		}
 	}
-	if !seen || replyItem.ID == "" || replyItem.TS.IsZero() || !c.UpdatedAt.After(replyItem.TS) {
+	if replyItem.ID == "" || replyItem.TS.IsZero() {
 		return "", "", "", false
 	}
+	fresh := !c.UpdatedAt.Before(replyItem.TS)
 	switch c.Status {
-	case proto.StatusIdle, proto.StatusDone:
-		return "completed", textfmt.Clip(replyItem.Text, 40000), "", true
+	case proto.StatusDone, proto.StatusIdle:
+		_, end := transcript.LastTurnEnd(items)
+		if fresh || !end.Before(replyItem.TS) {
+			return "completed", textfmt.Clip(replyItem.Text, 40000), "", true
+		}
 	case proto.StatusInterrupted, proto.StatusOffline:
-		return "interrupted", "", "The agent stopped; its latest text is not confirmed as a completed reply.", true
+		if fresh {
+			return "interrupted", "", "The agent stopped; its latest text is not confirmed as a completed reply.", true
+		}
 	}
 	return "", "", "", false
 }

@@ -2535,7 +2535,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := n.checkStartServiceTier(withStartHost(ctx, p.Host), p.ServiceTier, p.Speed, p.Launcher, p.AgentType, p.ResumeSessionID); err != nil {
 			return nil, err
 		}
-		rawPrompt := p.Prompt
+		var rp runtimeStartParams
 		echoImages := 0
 		var runtimeImages []proto.Image
 		if method == "session.start" && len(p.Images) > 0 &&
@@ -2559,7 +2559,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if p.ReopenWorktreeWorkspace && taskSpace == nil {
 			ctx = context.WithValue(ctx, reopenWorktreeWorkspaceKey{}, true)
 		}
-		// Optional tool waits correlate the first input through the existing echo ledger.
 		// Capture the resume boundary before launching, so an identical historical input cannot match.
 		var echoOpts sendOpts
 		_ = json.Unmarshal(params, &echoOpts)
@@ -2573,8 +2572,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				out, _ := result.(map[string]any)
 				session, _ := out["session"].(*proto.Session)
 				if resultErr == nil && session != nil {
+					if st, _ := n.state.get(session.SessionID); st.TaskInstructionChannel != "" || p.ResumeSessionID != "" {
+						rp.Prompt = taskFallback(p.Prompt, p.TaskAttachments)
+					}
 					r := echoRecord{SessionID: session.SessionID, ClientMsgID: echoOpts.ClientMsgID,
-						Text: rawPrompt, Source: p.MessageSource, Images: echoImages, SentAt: sentAt, AfterSeq: after.seq, In: after.in}
+						Text: rp.Prompt, Source: p.MessageSource, Images: echoImages, SentAt: sentAt, AfterSeq: after.seq, In: after.in}
 					if n.echoes.expect(r) {
 						n.notifyEcho(r)
 					}
@@ -2693,7 +2695,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if p.TabName != nil {
 			tab = *p.TabName
 		}
-		rp := runtimeStartParams{Cwd: p.Cwd, Prompt: taskFallback(taskFallback(p.Prompt, p.TaskInstructions), p.TaskAttachments), Launcher: p.Launcher, Model: p.Model, PermissionMode: p.PermissionMode,
+		rp = runtimeStartParams{Cwd: p.Cwd, Prompt: taskFallback(taskFallback(p.Prompt, p.TaskInstructions), p.TaskAttachments), Launcher: p.Launcher, Model: p.Model, PermissionMode: p.PermissionMode,
 			Effort: p.Effort, PlanThen: p.PlanThen, Orchestrator: p.Orchestrator, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
 		if (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) &&
 			strings.TrimSpace(p.Prompt) == "" && strings.TrimSpace(p.TaskAttachments) == "" {
@@ -2701,8 +2703,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			rp.Prompt = ""
 		}
 		if p.ResumeSessionID == "" && runtimeIDRe.MatchString(p.SessionID) {
-			// The id the hub named for a new session goes to a runtime too (Paseo gives its session that id, #8130), so
-			// a start whose answer never comes back is found by it there as in a terminal (the start below).
+			// Preserve the hub ID for recovery after a lost start response.
 			rp.SessionID = p.SessionID
 		}
 		if p.SecretTicket != "" { // only a new Claude Code start in a terminal takes one (control.go secretStartProblem)
@@ -2776,7 +2777,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			return withInstead(res, err, instead)
 		}
-		// Only Claude Code has a session id before it starts; another agent picks its own (start_agent.go).
 		asyncAgent := n.startAgentType(p.Launcher, p.AgentType)
 		if p.Async && p.ResumeSessionID == "" && asyncAgent == "claude" {
 			s, err := n.startAsyncIn(p.Host, p.SessionID, p.Cwd, p.Launcher, p.Prompt, p.WorkspaceID, p.PermissionMode, p.Effort, tab, modelExecution{ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace})

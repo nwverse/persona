@@ -827,9 +827,6 @@ func pickBestMachine(candidates []MachineFact, merged mergedDraft, finalCap Capa
 		if !runtimeSupportsCapability(rtDecl, finalCap, facts.caller.promptReadonly) {
 			continue
 		}
-		if m.isPairUnhealthy(rtDecl.name, chDecl.name) && (!isExplicitSource(merged.runtime.src) || !isExplicitSource(merged.channel.src)) {
-			continue
-		}
 		// Prefer machines where the requested model verifies cleanly with lowest edge tier rank.
 		score := 10
 		if !merged.model.val.IsNone() {
@@ -919,33 +916,6 @@ func resolveRuntimeChannel(
 					return fbRT, fbCH, SourceLauncherDefault(), chSrc, preferSwitchNotice(n, fbNotice), nil
 				}
 			}
-			// Skip a non-pinned actively unhealthy pair when a healthy alternative exists. A pinned
-			// runtime+channel (fully explicit, or a preset expansion) is intentionally passed through to the
-			// downstream launcher-health recovery / placement / agent-start state machines, which probe recovery
-			// or detour to another machine; hard-refusing here broke those core flows.
-			// Dead-auth evidence is different: it is projected as channelNotLoggedIn and rejected earlier by
-			// validatePairOnMachine with launch.channel.not_logged_in plus healthy alternatives, even when pinned.
-			if machine.isPairUnhealthy(rtDecl.name, chDecl.name) && (!isPinnedSource(merged.runtime.src) || !isPinnedSource(merged.channel.src)) {
-				req := pairRequest{model: merged.model.val, capability: finalCap}
-				rtSrc, chSrc := SourceLauncherDefault(), SourceLauncherDefault()
-				if isPinnedSource(merged.runtime.src) {
-					req.runtime = opt.Some(rtName)
-					rtSrc = merged.runtime.src
-				}
-				if isPinnedSource(merged.channel.src) {
-					req.channel = opt.Some(chName)
-					chSrc = merged.channel.src
-				}
-				fbRT, fbCH, fbNotice, fbOK := selectBestPair(machine, req, facts)
-				if fbOK {
-					n := ResolutionNotice{
-						kind:           NoticeKindPairSwitchedUnhealthy(),
-						skippedRuntime: opt.Some(rtName),
-						skippedChannel: opt.Some(chName),
-					}
-					return fbRT, fbCH, rtSrc, chSrc, preferSwitchNotice(n, fbNotice), nil
-				}
-			}
 			// When both runtime and channel come from space/model defaults (not explicit or preset)
 			// and an explicit model does not match the default pair, route to a healthy pair whose catalog lists it.
 			// A pair that only passes the ID on (a passthrough channel, a catalog nobody read) is no evidence that it
@@ -969,6 +939,13 @@ func resolveRuntimeChannel(
 			}
 			return rtDecl, chDecl, merged.runtime.src, merged.channel.src, noNotice, nil
 		}
+		// A configured default can outrank the selected pair even when catalog ranking differs.
+		switchNotice := func(other opt.Option[ResolutionNotice]) opt.Option[ResolutionNotice] {
+			if machine.isNotLoggedIn(chName) || machine.isPairUnhealthy(rtName, chName) {
+				return opt.Some(ResolutionNotice{kind: NoticeKindPairSwitchedUnhealthy(), skippedRuntime: opt.Some(rtName), skippedChannel: opt.Some(chName)})
+			}
+			return other
+		}
 		// If neither is explicit nor from a preset, allow fallback to a runnable default pair on this machine.
 		if !isPinnedSource(merged.runtime.src) && !isPinnedSource(merged.channel.src) {
 			fbRT, fbCH, fbNotice, fbOK := selectBestPair(machine, pairRequest{
@@ -976,7 +953,7 @@ func resolveRuntimeChannel(
 				capability: finalCap,
 			}, facts)
 			if fbOK {
-				return fbRT, fbCH, SourceLauncherDefault(), SourceLauncherDefault(), fbNotice, nil
+				return fbRT, fbCH, SourceLauncherDefault(), SourceLauncherDefault(), switchNotice(fbNotice), nil
 			}
 		}
 		// If only runtime is explicit (channel came from default), try another runnable channel for that runtime.
@@ -987,7 +964,7 @@ func resolveRuntimeChannel(
 				capability: finalCap,
 			}, facts)
 			if fbOK {
-				return fbRT, fbCH, merged.runtime.src, SourceLauncherDefault(), fbNotice, nil
+				return fbRT, fbCH, merged.runtime.src, SourceLauncherDefault(), switchNotice(fbNotice), nil
 			}
 			// If the explicit runtime has a runnable channel on this machine for writable tasks
 			// but was filtered out solely because it cannot enforce read-only, report
@@ -1012,7 +989,7 @@ func resolveRuntimeChannel(
 				capability: finalCap,
 			}, facts)
 			if fbOK {
-				return fbRT, fbCH, SourceLauncherDefault(), merged.channel.src, fbNotice, nil
+				return fbRT, fbCH, SourceLauncherDefault(), merged.channel.src, switchNotice(fbNotice), nil
 			}
 		}
 		return RuntimeDecl{}, ChannelDecl{}, Source{}, Source{}, noNotice, blockFail
@@ -1064,7 +1041,7 @@ func resolveRuntimeChannel(
 		}, facts)
 		if altOK {
 			notice := altNotice
-			if notice.IsNone() && machine.isPairUnhealthy(RuntimeName{}, chName) {
+			if machine.isNotLoggedIn(chName) || unhealthyChannel(machine, chName, facts) {
 				notice = opt.Some(ResolutionNotice{
 					kind:           NoticeKindPairSwitchedUnhealthy(),
 					skippedChannel: opt.Some(chName),
@@ -1126,7 +1103,7 @@ func resolveRuntimeChannel(
 				alternatives: runnableAlternatives(machine, RuntimeName{}, chName, merged.model.val, finalCap, facts),
 			}
 		}
-		reason, code := channelBlockOnMachine(machine, chDecl)
+		reason, code := channelBlockOnMachine(machine, chDecl, unhealthyChannel(machine, chName, facts))
 		return RuntimeDecl{}, ChannelDecl{}, Source{}, Source{}, noNotice, channelUnavailableFailure{
 			Refusal:      fail.NewRefusal(fail.NewCode(code)),
 			machine:      machine.id,
@@ -1189,8 +1166,8 @@ func validatePairOnMachine(
 			alternatives: runnableAlternatives(machine, rtName, chName, modelQuery, finalCap, facts),
 		}
 	}
-	if !channelReadyOnMachine(machine, chDecl) {
-		reason, code := channelBlockOnMachine(machine, chDecl)
+	if unhealthy := machine.isPairUnhealthy(rtName, chName); unhealthy || !channelReadyOnMachine(machine, chDecl) {
+		reason, code := channelBlockOnMachine(machine, chDecl, unhealthy)
 		return RuntimeDecl{}, ChannelDecl{}, channelUnavailableFailure{
 			Refusal:      fail.NewRefusal(fail.NewCode(code)),
 			machine:      machine.id,
@@ -1229,9 +1206,29 @@ func channelReadyOnMachine(machine MachineFact, ch ChannelDecl) bool {
 	return true
 }
 
-func channelBlockOnMachine(machine MachineFact, ch ChannelDecl) (ChannelBlock, string) {
+// For a channel-only request, diagnose pair failures only after selection found no runnable pair.
+func unhealthyChannel(machine MachineFact, name ChannelName, facts LaunchFacts) bool {
+	if machine.isPairUnhealthy(RuntimeName{}, name) {
+		return true
+	}
+	ch, ok := facts.findChannel(name)
+	if !ok {
+		return false
+	}
+	for _, rt := range facts.runtimes.runtimeDeclList {
+		if pairCompatible(rt, ch) && machine.isPairUnhealthy(rt.name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func channelBlockOnMachine(machine MachineFact, ch ChannelDecl, unhealthy bool) (ChannelBlock, string) {
 	if machine.isNotLoggedIn(ch.name) {
 		return ChannelBlockNotLoggedIn(), "launch.channel.not_logged_in"
+	}
+	if unhealthy {
+		return ChannelBlockUnhealthy(), "launch.channel.unhealthy"
 	}
 	if ch.kind == ChannelKindManaged() && !machine.hasChannel(ch.name) {
 		return ChannelBlockOutOfScope(), "launch.channel.out_of_scope"
@@ -1284,7 +1281,8 @@ func pickBestPair(
 		if !req.channel.IsNone() && unwrapChannelName(req.channel) != ch.name {
 			continue
 		}
-		if !channelReadyOnMachine(machine, ch) {
+		signedOut := machine.isNotLoggedIn(ch.name)
+		if !signedOut && !channelReadyOnMachine(machine, ch) {
 			continue
 		}
 		for _, rt := range facts.runtimes.runtimeDeclList {
@@ -1327,7 +1325,7 @@ func pickBestPair(
 				skippedReadonly = append(skippedReadonly, cand)
 				continue
 			}
-			if machine.isPairUnhealthy(rt.name, ch.name) {
+			if signedOut || machine.isPairUnhealthy(rt.name, ch.name) {
 				skippedUnhealthy = append(skippedUnhealthy, cand)
 				continue
 			}

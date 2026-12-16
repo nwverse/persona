@@ -210,6 +210,8 @@ func FormatFailureForModel(f launch.Fail, langCode, rawModel string) error {
 		}
 	case assistantwire.LaunchFailChannelUnavailable:
 		switch d.BlockReason {
+		case "unhealthy":
+			text = i18n.T(lang, "assistant-execution.reason_channel_unhealthy", i18n.Args{"channel": d.Channel, "machine": string(d.Machine)})
 		case "not_logged_in":
 			text = i18n.T(lang, "assistant-execution.reason_channel_not_logged_in", i18n.Args{"runtime": cmp.Or(d.Runtime, d.Channel), "machine": string(d.Machine)})
 		case "out_of_scope":

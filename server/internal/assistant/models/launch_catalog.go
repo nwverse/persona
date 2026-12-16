@@ -821,20 +821,6 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		}
 		swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{Kind: assistantwire.LaunchSwapNoteDesktop, Machine: targetName, From: defDesktop, Model: strings.TrimSpace(draftIn.Model), Lang: string(lang)})
 	}
-	if defL := cmp.Or(spaceDefs.Launcher, modelDefs.Launcher); selLauncher == "" && draftIn.Runtime == "" && draftIn.Channel == "" &&
-		defL != "" && hasTargetDev && !hostRuntime && len(swapNotes) == 0 {
-		// A start that names no launcher, whose default a sign-in check found signed out here, runs what New Agent's
-		// form showed instead (SignedInStandIn, #24277), and says so: a person's, a task's or the assistant's alike.
-		here := list
-		if r, ok := c.LauncherHealth(ctx, targetMachine, defL); ok && r.SignedOut(time.Now()) && here == nil {
-			here, _ = c.LaunchersHere(ctx, targetMachine) // not read for a plain claude default: only once it is signed out
-		}
-		if to := c.SignedInStandIn(ctx, targetMachine, defL, here); to != "" {
-			spaceDefs, modelDefs = assistantwire.LaunchDefaultsInput{}, assistantwire.LaunchDefaultsInput{Launcher: to}
-			swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{Kind: assistantwire.LaunchSwapNoteStandIn, From: defL, To: to,
-				Text: i18n.T(lang, "assistant-tasks.launcher_signed_out_default", i18n.Args{"launcher": defL, "machine": targetName, "to": to})})
-		}
-	}
 	if hostRuntime && liveKnown && strings.TrimSpace(draftIn.Channel) == "" {
 		if asked := cmp.Or(selLauncher, spaceDefs.Launcher, modelDefs.Launcher); asked == "" {
 			if i := slices.IndexFunc(list, func(l proto.Launcher) bool { return compat.Source(l.Source) == effHost }); i >= 0 {

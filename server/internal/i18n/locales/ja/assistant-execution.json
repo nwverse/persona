@@ -1,5 +1,6 @@
 {
   "reason_runtime_unknown": "ランタイム「{runtime}」は不明です。",
+  "reason_channel_unhealthy": "{machine} では現在、チャネル「{channel}」を利用できません。",
   "reason_channel_unknown": "チャネル「{channel}」は不明です。",
   "reason_no_common_protocol": "「{runtime}」は {needs} で通信しますが、チャネル「{channel}」は {offers} しか提供しないため接続できません。",
   "reason_model_not_offered": "チャネル「{channel}」はモデル {model} を提供していません。",
