@@ -3,16 +3,20 @@ package plancheck
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func bindings(t *testing.T, database *db.DB) []db.WorkEvent {
@@ -240,4 +244,131 @@ func QualityHandoff(t *testing.T, database *db.DB, todo string, original []strin
 		t.Fatalf("expected one replacement binding, got %v", rows)
 	}
 	checkUnknown(t, rows)
+}
+
+// LauncherSwitch checks the plan response, saved handoff and exact launch payload.
+// The assistant fixture supplies the actual private plan, HTTP and link operations.
+func LauncherSwitch(t *testing.T, todo, brief, launcher, roleExtension string,
+	request func(string, string, string, string) *httptest.ResponseRecorder,
+	plan func(json.RawMessage) (string, error), findPlan func(string) string,
+	repeat func(string) error, errPlanNotOpen error, linked func() string, started func() []map[string]any) {
+	t.Helper()
+	off := request(http.MethodPost, "/api/v1/todos/"+todo+"/handoff", `{"preview":true,"launcher":"`+launcher+`"}`, "")
+	if off.Code != http.StatusOK || !strings.Contains(off.Body.String(), "deterministic_v1") || strings.Contains(off.Body.String(), `"budget":`) {
+		t.Fatalf("default handoff must keep its stable renderer: %d %s", off.Code, off.Body)
+	}
+	// The main conversation may select another provider as part of its existing dispatch
+	// authority. user_requested records provenance; it is not an extra Start requirement.
+	args, _ := json.Marshal(map[string]any{
+		"tasks": []map[string]any{{
+			"title":  "Continue auth fix on " + launcher,
+			"prompt": "Finish the remaining auth refresh test and run go test -race.", "machine": "box", "cwd": "/code/app",
+			"launcher": launcher, "permission": "acceptEdits", "role": "worker", "user_requested": true,
+			"continues": todo, "continues_why": "Switch launcher to continue the same to-do",
+		}},
+	})
+	planRes, err := plan(args)
+	if err != nil {
+		t.Fatalf("toolTaskPlan: %v", err)
+	}
+	if !strings.Contains(planRes, "without asking") {
+		t.Fatalf("authorized cross-launcher continuation waited for Start: %s", planRes)
+	}
+
+	planID := findPlan(planRes)
+	if planID == "" {
+		t.Fatalf("no plan id in response: %s", planRes)
+	}
+	// Repeating the already-started plan must not dispatch or inject the handoff twice.
+	if err := repeat(planID); !errors.Is(err, errPlanNotOpen) {
+		t.Fatalf("repeated start must reject the closed plan: %v", err)
+	}
+	replacement := linked()
+	// Inspect via GET /api/v1/todos/{id} and GET /api/v1/todos/{id}/handoffs.
+	detailW := request("GET", "/api/v1/todos/"+todo, "", "")
+	if detailW.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/todos/%s = %d %s", todo, detailW.Code, detailW.Body.String())
+	}
+	var detail struct {
+		Handoff *assistantwire.TodoContextHandoff `json:"handoff"`
+	}
+	if err := json.Unmarshal(detailW.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	if detail.Handoff == nil {
+		t.Fatalf("expected optional handoff on to-do detail: %s", detailW.Body.String())
+	}
+	h := detail.Handoff
+	if h.Generator != "deterministic_v2" || h.Strategy != "fresh_full_summary" {
+		t.Fatalf("unexpected generator/strategy: %+v", h)
+	}
+	if h.DeliveryStatus != "accepted" || h.TargetSession.String() != replacement || h.DeliveredAt.IsZero() {
+		t.Fatalf("delivery not recorded as accepted: %+v", h)
+	}
+	if h.SourceSession != "agent01" || h.SourceLauncher != "claude" || h.TargetLauncher != launcher {
+		t.Fatalf("source/target metadata mismatch: %+v", h)
+	}
+	if !strings.HasPrefix(h.BriefRevision, brief+"@") {
+		t.Fatalf("brief_revision mismatch: %q", h.BriefRevision)
+	}
+	if len(h.SourceRanges) == 0 || h.SourceRanges[0].FromSeq != 1 || h.SourceRanges[0].ToSeq != 5 || h.SourceRanges[0].ItemCount != 5 {
+		t.Fatalf("source_ranges mismatch: %+v", h.SourceRanges)
+	}
+	if h.DiffRef == nil || h.DiffRef.Scope != proto.ReviewUncommitted || h.DiffRef.BaseShort != "1111222" || h.DiffRef.Branch != "fix/auth-race" {
+		t.Fatalf("diff_ref mismatch: %+v", h.DiffRef)
+	}
+	if !strings.Contains(h.Summary, "server/auth.go (+18/-4)") || !strings.Contains(h.Summary, ".env.local [refused]") || !strings.Contains(h.Summary, "Initial task prompt:\nInvestigate and fix the refresh race.") {
+		t.Fatalf("summary missing workspace snapshot or refused marker:\n%s", h.Summary)
+	}
+	if h.Budget == nil || h.Budget.KeptTokens+h.Budget.ReservedTokens > h.Budget.LimitTokens {
+		t.Fatalf("summary exceeded cap: %d runes", utf8.RuneCountInString(h.Summary))
+	}
+
+	// Verify the replacement Agent received the EXACT saved handoff BEFORE the task prompt!
+	starts := started()
+	if len(starts) != 1 {
+		t.Fatalf("expected 1 start, got %d", len(starts))
+	}
+	sentPrompt, _ := starts[0]["prompt"].(string)
+	handoffIdx := strings.Index(sentPrompt, prompts.ContextBody(h.Summary))
+	taskIdx := strings.Index(sentPrompt, "Finish the remaining auth refresh test")
+	if !strings.HasPrefix(sentPrompt, `<persona-context kind="engine-switch"`) || !strings.Contains(sentPrompt, `handoff_id="`+string(h.ID)+`"`) ||
+		starts[0]["compact_handoff_id"] != string(h.ID) || handoffIdx < 0 || taskIdx <= handoffIdx {
+		t.Fatalf("saved handoff was not injected before the task prompt: handoffIdx=%d taskIdx=%d", handoffIdx, taskIdx)
+	}
+	if starts[0]["permission_mode"] != "acceptEdits" {
+		t.Fatalf("switch changed permission mode: got %v, want acceptEdits", starts[0]["permission_mode"])
+	}
+
+	// GET /api/v1/todos/{id}/handoffs lists the same artifact.
+	listW := request("GET", "/api/v1/todos/"+todo+"/handoffs", "", "")
+	if listW.Code != http.StatusOK {
+		t.Fatalf("GET handoffs = %d %s", listW.Code, listW.Body.String())
+	}
+	var listed struct {
+		Handoffs []assistantwire.TodoContextHandoff `json:"handoffs"`
+	}
+	if err := json.Unmarshal(listW.Body.Bytes(), &listed); err != nil || len(listed.Handoffs) != 1 || listed.Handoffs[0].ID != h.ID {
+		t.Fatalf("handoffs list mismatch: %+v err=%v", listed, err)
+	}
+
+	// Extensions cannot inspect handoff content or execute handoffs.
+	extDetail := request("GET", "/api/v1/todos/"+todo, "", roleExtension)
+	if extDetail.Code == http.StatusOK {
+		var extBody struct {
+			Handoff *assistantwire.TodoContextHandoff `json:"handoff"`
+		}
+		if err := json.Unmarshal(extDetail.Body.Bytes(), &extBody); err != nil {
+			t.Fatal(err)
+		}
+		if extBody.Handoff != nil {
+			t.Fatal("extension token received private handoff on to-do detail")
+		}
+	}
+	if extList := request("GET", "/api/v1/todos/"+todo+"/handoffs", "", roleExtension); extList.Code != http.StatusForbidden {
+		t.Fatalf("extension GET handoffs = %d, want 403", extList.Code)
+	}
+	if extPost := request("POST", "/api/v1/todos/"+todo+"/handoff", `{"launcher":"codex"}`, roleExtension); extPost.Code != http.StatusForbidden {
+		t.Fatalf("extension POST handoff = %d, want 403", extPost.Code)
+	}
 }

@@ -1000,7 +1000,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return nil
-	}, profileEditOptions{save: save, notify: &notify})
+	}, profileEditOptions{save: save, notify: &notify, selectMain: in.Main != ""})
 	if err != nil {
 		writeSettingsSaveError(w, err)
 		return
