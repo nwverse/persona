@@ -85,9 +85,6 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	if decision, blocked := n.dispatchReadonlyDecision(ctx, in); blocked {
 		return decision, nil
 	}
-	if !req.ReportOnly && !req.Resume && in.HookEventName == "PostToolUse" {
-		n.hooks.ReadonlyProgress(sid, string(in.AgentID))
-	}
 	if !req.ReportOnly {
 		switch in.HookEventName {
 		case "Stop", "SessionStart":
@@ -551,23 +548,7 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any,
 		risk := n.larkCLIRiskIn(ctx, cfg, true)
 		return true, proveLarkCLIReadOnlyArgs(cfg, args, risk, remote, false) == ""
 	}
-	input := json.RawMessage(in.ToolInput)
-	v := readonlyguard.Evaluate(in.ToolName, input, cmp.Or(in.Cwd, st.Cwd), classify, n.dir, identity.DataDir(n.home))
-	if v.Allowed {
-		return nil, false
-	}
-	lang := i18n.From(ctx)
-	reason := i18n.T(lang, "node-dispatch-readonly."+v.Code, i18n.Args{"subject": v.Subject})
-	d := preToolDecision("deny", reason).(map[string]any)
-	agent, use := string(in.AgentID), string(in.ToolUseID)
-	messages := readonlyguard.ReadToolMessages(in.TranscriptPath, sid, agent, use)
-	if stop, alert := n.hooks.ReadonlyDenied(sid, agent, use, messages, readonlyguard.RefusalKey(in.ToolName, v, input), time.Now()); stop {
-		if alert && n.reportTodo(sid) != "" {
-			go n.reportReadonlyStop(context.WithoutCancel(ctx), sid, in.ToolName, v.Code)
-		}
-		d["continue"], d["stopReason"] = false, i18n.T(lang, "node-dispatch-readonly.retry_stopped")
-	}
-	return d, true
+	return n.hooks.ReadonlyDecision(ctx, in, cmp.Or(in.Cwd, st.Cwd), classify, n.reportReadonlyStop, n.dir, identity.DataDir(n.home))
 }
 
 // takesReport says whether an event from a global report-only hook is for the hub and the counters. A session Persona

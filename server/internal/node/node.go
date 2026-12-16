@@ -2165,9 +2165,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.AgyIdleCompaction != nil {
 			n.setAgyIdleCompaction(*c.AgyIdleCompaction)
 		}
-		if c.ReadonlyRetryLimit > 0 {
-			n.hooks.SetReadonlyRetryLimit(c.ReadonlyRetryLimit)
-		}
+		n.hooks.SetReadonlyRetryLimit(c.ReadonlyRetryLimit)
 		if c.PendingInteractionSessions != nil {
 			n.setPendingInteractionSessions(*c.PendingInteractionSessions)
 		}

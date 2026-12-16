@@ -8,7 +8,6 @@ import (
 	"net"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -50,12 +49,8 @@ func (n *Node) acceptWorkerReport(ctx context.Context, session, pane, thread, op
 	return n.acceptBoundReport(ctx, nodeclient.BoundReport, session, pane, thread, op, args)
 }
 
-func (n *Node) reportReadonlyStop(ctx context.Context, session, tool, reason string) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	args, _ := json.Marshal(assistantwire.NewReadonlyStopDetails(tool, reason))
-	res := n.acceptBoundReport(ctx, nodeclient.ReadonlyStopReport, session, "", "", "", args)
-	if res.IsError {
+func (n *Node) reportReadonlyStop(ctx context.Context, session string, args json.RawMessage) {
+	if n.reportTodo(session) != "" && n.acceptBoundReport(ctx, nodeclient.ReadonlyStopReport, session, "", "", "", args).IsError {
 		n.logf("read-only stop: could not queue supervisor alert for %s", short(session))
 	}
 }

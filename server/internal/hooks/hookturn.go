@@ -143,12 +143,12 @@ func (h *Turns) Prompt(id string, now time.Time) {
 }
 
 func (h *Turns) SetReadonlyRetryLimit(limit int) {
-	if h != nil {
+	if h != nil && limit > 0 {
 		h.retryLimit.Store(int64(limit))
 	}
 }
 
-func (h *Turns) ReadonlyDenied(id, agent, use string, messages readonlyguard.ToolMessages, key readonlyguard.DenialKey, now time.Time) (stop, alert bool) {
+func (h *Turns) readonlyDenied(id, agent, use string, messages readonlyguard.ToolMessages, key readonlyguard.DenialKey, now time.Time) (stop, alert bool) {
 	if h == nil {
 		return false, false
 	}
@@ -159,7 +159,7 @@ func (h *Turns) ReadonlyDenied(id, agent, use string, messages readonlyguard.Too
 	return turn.Refuse(agent, use, messages, key)
 }
 
-func (h *Turns) ReadonlyProgress(id, agent string) {
+func (h *Turns) readonlyProgress(id, agent string) {
 	if h == nil {
 		return
 	}
@@ -278,6 +278,9 @@ func judgeHookTurn(s hookSignals) int {
 // the main agent's turns.
 func (h *Turns) Record(req nodeclient.Request, in hookwire.Input, now time.Time) (stopSig string) {
 	sid := string(in.SessionID)
+	if !req.Resume && !req.ReportOnly && in.HookEventName == "PostToolUse" {
+		defer h.readonlyProgress(sid, string(in.AgentID))
+	}
 	if req.Resume || in.AgentID != "" || !nodeclient.ValidSessionID(sid) {
 		return ""
 	}
