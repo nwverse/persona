@@ -392,7 +392,9 @@ func TestRolePipelineAcceptsValidModelRoleHandles(t *testing.T) {
 
 func TestRolePipelineStageZeroKeepsItsRoleOverTheDefault(t *testing.T) {
 	st := &pipelinePlanStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}, rp: newPipelineTestStore()}
-	s, _ := newQuietServiceOn(t, st)
+	s, f := newQuietServiceOn(t, st)
+	f.setItems()
+	seedVerifiedOwnerTurn(t, s, f, "server", "conv1", "Fix the login crash")
 	enablePipeline(t, s, map[string]assistantwire.ModelTier{
 		"review": {Launcher: "isoline-claude", DisplayName: "Reviewer"},
 	})

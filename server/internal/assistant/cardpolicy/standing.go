@@ -153,6 +153,15 @@ func NewRevokedScopeInput(machine, directory string, savedIdentity *proto.Reposi
 	return RevokedScopeInput{machine: machine, directory: directory, savedIdentity: savedIdentity}
 }
 
+// RevokedScopePairs extracts (machine, directory) pairs from RevokedScopeInput slices.
+func RevokedScopePairs(inputs []RevokedScopeInput) [][2]string {
+	out := make([][2]string, 0, len(inputs))
+	for _, in := range inputs {
+		out = append(out, [2]string{in.machine, in.directory})
+	}
+	return out
+}
+
 // ValidRepoIdentity reports whether id is a well-formed, normalized version-1 repository identity.
 func ValidRepoIdentity(id proto.RepositoryIdentity) bool { return validRepoIdentity(id) }
 
@@ -205,6 +214,71 @@ func (r RevokedScope) Label() string {
 		return fmt.Sprintf("%s:%s (%s)", r.machine, r.directory, r.resolvedCwd)
 	}
 	return fmt.Sprintf("%s:%s", r.machine, r.directory)
+}
+
+// Key returns a deterministic compact scope key invariant across JSON round-trips.
+func (r RevokedScope) Key() string {
+	resolved := r.resolvedCwd
+	if r.overflowed {
+		resolved = ""
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%t\x00%t",
+		r.machine, r.directory, resolved, r.repoRel, r.commonDirHash, r.isRepo, r.hasIdentity, r.overflowed)))
+	return "rs_" + base64.RawURLEncoding.EncodeToString(sum[:12])
+}
+
+// FilterRevokedScopes returns scopes excluding any entry whose Key appears in confirmedKeys.
+func FilterRevokedScopes(scopes []RevokedScope, confirmedKeys []string) []RevokedScope {
+	if len(scopes) == 0 || len(confirmedKeys) == 0 {
+		return scopes
+	}
+	confirmed := make(map[string]bool, len(confirmedKeys))
+	for _, k := range confirmedKeys {
+		confirmed[k] = true
+	}
+	var out []RevokedScope
+	for _, sc := range scopes {
+		if !confirmed[sc.Key()] {
+			out = append(out, sc)
+		}
+	}
+	return out
+}
+
+// MergeScopeKeys returns a deduplicated union of scope keys preserving order.
+func MergeScopeKeys(base, extra []string) []string {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, k := range list {
+			if k != "" && !seen[k] {
+				seen[k] = true
+				out = append(out, k)
+			}
+		}
+	}
+	return out
+}
+
+// CarryForwardGrantIdentity returns a freshly verified identity from read when available, or otherwise
+// carries forward the verified saved identity of a removed grant for the exact same (machine, directory).
+func CarryForwardGrantIdentity(machine, directory string, removed []RevokedScopeInput, read func(machine, dir string) (proto.RepositoryIdentity, bool)) *proto.RepositoryIdentity {
+	if read != nil {
+		if id, ok := read(machine, directory); ok && ValidCapturedIdentity(id) {
+			cp := id
+			return &cp
+		}
+	}
+	for _, rem := range removed {
+		if rem.machine == machine && rem.directory == directory && rem.savedIdentity != nil && ValidCapturedIdentity(*rem.savedIdentity) {
+			cp := *rem.savedIdentity
+			return &cp
+		}
+	}
+	return nil
 }
 
 // NewRevokedScope builds a RevokedScope preserving the exact validated machine and directory names.
@@ -339,31 +413,35 @@ func UpdateRevokedScopes(base []RevokedScope, removed, added [][2]string, read f
 	return UpdateRevokedScopesWithSnapshots(base, inputs, added, read)
 }
 
-// UpdateRevokedScopesWithSnapshots computes net scope changes: treats each removed grant's saved live
-// identity as a mandatory protection floor (never replaced by a moved online target or legacy negative),
-// also records any distinct current verified target at removal time, clears scopes provably covered by
-// added verified grants, and enforces the serialized byte bound conservatively without ever evicting entries.
+// UpdateRevokedScopesWithSnapshots computes net scope changes:
+//   - Replacing a grant for the same (machine, directory) in one edit is treated as an edit and records the
+//     previous identity as revoked only when online verification confirms the alias now points elsewhere.
+//   - Removing a grant preserves its saved live identity as a mandatory protection floor (never replaced by a
+//     moved online target or legacy negative), records any distinct current verified target, and when no saved
+//     identity exists on a legacy node (valid non-repo without NonRepoVerified) scopes the hold to that
+//     directory itself rather than the whole machine.
+//   - Newly added verified grants clear scopes they provably cover; overflow compaction never evicts entries.
 func UpdateRevokedScopesWithSnapshots(base []RevokedScope, removed []RevokedScopeInput, added [][2]string, read func(machine, dir string) (proto.RepositoryIdentity, bool)) []RevokedScope {
 	type cacheEntry struct {
 		id proto.RepositoryIdentity
 		ok bool
 	}
 	cache := map[[2]string]cacheEntry{}
-	readCached := func(pair [2]string) *proto.RepositoryIdentity {
+	readRaw := func(pair [2]string) (proto.RepositoryIdentity, bool) {
 		if read == nil {
-			return nil
+			return proto.RepositoryIdentity{}, false
 		}
 		if c, seen := cache[pair]; seen {
-			if c.ok {
-				id := c.id
-				return &id
-			}
-			return nil
+			return c.id, c.ok
 		}
 		id, ok := read(pair[0], pair[1])
-		ok = ok && ValidCapturedIdentity(id)
+		ok = ok && validRepoIdentity(id)
 		cache[pair] = cacheEntry{id: id, ok: ok}
-		if !ok {
+		return id, ok
+	}
+	readVerified := func(pair [2]string) *proto.RepositoryIdentity {
+		id, ok := readRaw(pair)
+		if !ok || !ValidCapturedIdentity(id) {
 			return nil
 		}
 		return &id
@@ -380,13 +458,17 @@ func UpdateRevokedScopesWithSnapshots(base []RevokedScope, removed []RevokedScop
 			cp := *rem.savedIdentity
 			savedID = &cp
 		}
-		curID := readCached(pair)
-		if savedID == nil && curID == nil {
-			if addedExact[pair] && read == nil {
-				continue
-			}
-			if sc, ok := NewRevokedScope(rem.machine, rem.directory, nil); ok {
-				scopes = AppendRevokedScope(scopes, sc)
+		rawID, rawOK := readRaw(pair)
+		var curID *proto.RepositoryIdentity
+		if rawOK && ValidCapturedIdentity(rawID) {
+			cp := rawID
+			curID = &cp
+		}
+		if addedExact[pair] {
+			if savedID != nil && curID != nil && !SameVerifiedIdentity(*savedID, *curID) {
+				if sc, ok := NewRevokedScope(rem.machine, rem.directory, savedID); ok {
+					scopes = AppendRevokedScope(scopes, sc)
+				}
 			}
 			continue
 		}
@@ -394,15 +476,30 @@ func UpdateRevokedScopesWithSnapshots(base []RevokedScope, removed []RevokedScop
 			if sc, ok := NewRevokedScope(rem.machine, rem.directory, savedID); ok {
 				scopes = AppendRevokedScope(scopes, sc)
 			}
+			if curID != nil && !SameVerifiedIdentity(*savedID, *curID) {
+				if sc, ok := NewRevokedScope(rem.machine, rem.directory, curID); ok {
+					scopes = AppendRevokedScope(scopes, sc)
+				}
+			}
+			continue
 		}
-		if curID != nil && (savedID == nil || !SameVerifiedIdentity(*savedID, *curID)) {
+		if curID != nil {
 			if sc, ok := NewRevokedScope(rem.machine, rem.directory, curID); ok {
 				scopes = AppendRevokedScope(scopes, sc)
 			}
+		} else if rawOK && !rawID.IsRepo {
+			// Legacy node returning a resolved non-repo without NonRepoVerified: scope the hold to the
+			// directory itself (and its physical descendants) without expanding to the entire machine.
+			if sc, ok := NewRevokedScope(rem.machine, rem.directory, nil); ok {
+				sc.hasIdentity, sc.resolvedCwd, sc.isRepo = true, rawID.Cwd, false
+				scopes = AppendRevokedScope(scopes, sc)
+			}
+		} else if sc, ok := NewRevokedScope(rem.machine, rem.directory, nil); ok {
+			scopes = AppendRevokedScope(scopes, sc)
 		}
 	}
 	for _, pair := range added {
-		scopes = ClearRegrantedScope(scopes, pair[0], pair[1], readCached(pair))
+		scopes = ClearRegrantedScope(scopes, pair[0], pair[1], readVerified(pair))
 	}
 	return boundRevokedScopesBytes(scopes)
 }
@@ -562,6 +659,13 @@ func hasParentSegment(dir string) bool {
 //   - ScopeUnknown when machine has at least one revoked scope and any required target path is missing or
 //     any target or scope identity cannot be verified.
 func MatchRevokedScopes(scopes []RevokedScope, machine string, targetPaths []string, readIdentity func(dir string) (proto.RepositoryIdentity, bool)) ScopeMatchState {
+	state, _ := MatchedRevokedScopeKeys(scopes, machine, targetPaths, readIdentity)
+	return state
+}
+
+// MatchedRevokedScopeKeys performs the same three-state check as MatchRevokedScopes and additionally returns
+// the deterministic scope keys of every revoked scope that matched or forced ScopeUnknown for targetPaths.
+func MatchedRevokedScopeKeys(scopes []RevokedScope, machine string, targetPaths []string, readIdentity func(dir string) (proto.RepositoryIdentity, bool)) (ScopeMatchState, []string) {
 	var onMachine []RevokedScope
 	for _, sc := range scopes {
 		if sc.machine == machine {
@@ -569,10 +673,10 @@ func MatchRevokedScopes(scopes []RevokedScope, machine string, targetPaths []str
 		}
 	}
 	if len(onMachine) == 0 {
-		return ScopeNoMatch
+		return ScopeNoMatch, nil
 	}
 	if len(targetPaths) == 0 {
-		return ScopeUnknown
+		return ScopeUnknown, nil
 	}
 	type cachedID struct {
 		id proto.RepositoryIdentity
@@ -591,7 +695,15 @@ func MatchRevokedScopes(scopes []RevokedScope, machine string, targetPaths []str
 		return id, ok
 	}
 	seenPaths := map[string]bool{}
-	unknown := false
+	seenKeys := map[string]bool{}
+	var matchedKeys []string
+	addKey := func(sc RevokedScope) {
+		if k := sc.Key(); !seenKeys[k] {
+			seenKeys[k] = true
+			matchedKeys = append(matchedKeys, k)
+		}
+	}
+	matched, unknown := false, false
 	for _, rawDir := range targetPaths {
 		if rawDir == "" {
 			unknown = true
@@ -609,7 +721,8 @@ func MatchRevokedScopes(scopes []RevokedScope, machine string, targetPaths []str
 			cleaned := path.Clean(rawDir)
 			for _, sc := range onMachine {
 				if rawDir == sc.directory || cleaned == sc.directory {
-					return ScopeMatch
+					matched = true
+					addKey(sc)
 				}
 			}
 		}
@@ -622,25 +735,36 @@ func MatchRevokedScopes(scopes []RevokedScope, machine string, targetPaths []str
 			if !sc.validSnapshot() {
 				// Never re-resolve today's alias path as yesterday's revoked identity: require confirmation/reconciliation.
 				unknown = true
+				addKey(sc)
 				continue
 			}
+			hit := false
 			if !sc.overflowed && sc.resolvedCwd != "" && standingDirContains(sc.resolvedCwd, taskID.Cwd) {
-				return ScopeMatch
+				hit = true
 			}
 			if sc.isRepo && taskID.IsRepo && sc.commonDirHash != "" && commonDirDigest(taskID.CommonDir) == sc.commonDirHash &&
 				repoRelCovers(sc.repoRel, strings.TrimPrefix(taskID.Cwd, taskID.Root)) {
-				return ScopeMatch
+				hit = true
+			}
+			if hit {
+				matched = true
+				addKey(sc)
+				continue
 			}
 			// Byte-overflowed snapshots or legacy nodes without NonRepoVerified cannot prove disjointness.
 			if sc.overflowed || (sc.isRepo && !taskID.IsRepo && !taskID.NonRepoVerified) {
 				unknown = true
+				addKey(sc)
 			}
 		}
 	}
-	if unknown {
-		return ScopeUnknown
+	if matched {
+		return ScopeMatch, matchedKeys
 	}
-	return ScopeNoMatch
+	if unknown {
+		return ScopeUnknown, matchedKeys
+	}
+	return ScopeNoMatch, nil
 }
 
 // ValidStandingDirectory reports whether dir is a specific absolute directory without wildcards.

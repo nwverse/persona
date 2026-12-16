@@ -197,7 +197,7 @@ func prepareStandingChangeWith(before, in StandingAuthorizations, now time.Time,
 			removed = append(removed, old)
 		}
 	}
-	addedDir := standingDirPairs(added)
+	addedDir := cardpolicy.RevokedScopePairs(standingRevokedInputs(added))
 	out.RevokedScopes = cardpolicy.UpdateRevokedScopesWithSnapshots(baseRevoked, standingRevokedInputs(removed), addedDir, read)
 	if len(addedDir) > 0 {
 		if err := cardpolicy.CheckRevokedScopeCapacity(out.RevokedScopes, cardpolicy.BuildActiveDirScopes(standingRevokedInputs(out.Authorizations), read)); err != nil {
@@ -350,10 +350,15 @@ func (s *Service) applyStandingAuthorizationsChange(ctx context.Context, before,
 	applyRead := newStandingIdentityReader(ctx, s)
 	s.standingMu.Lock()
 	defer s.standingMu.Unlock()
-	save := after
+	save, removedInputs := after, standingRevokedInputs(removed)
 	save.Authorizations = slices.Clone(after.Authorizations)
+	for i := range save.Authorizations {
+		if g := &save.Authorizations[i]; g.Messages == nil && g.Identity == nil {
+			g.Identity = cardpolicy.CarryForwardGrantIdentity(g.MachineID, g.Directory, removedInputs, applyRead)
+		}
+	}
 	nextRevoked, err := cardpolicy.VerifyAndApplyStandingApproval(
-		before.RevokedScopes, standingRevokedInputs(removed), standingRevokedInputs(added),
+		before.RevokedScopes, removedInputs, standingRevokedInputs(added),
 		standingRevokedInputs(save.Authorizations), clearRevoked, removeRevoked, applyRead, approvalops.ErrStale,
 	)
 	if err != nil {
@@ -407,7 +412,7 @@ func (s *Service) standingAuthorizationRoutes() {
 			return
 		}
 		if i := slices.IndexFunc(before.Authorizations, func(grant StandingAuthorization) bool { return grant.ID == r.PathValue("id") }); i >= 0 {
-			after := StandingAuthorizations{Revision: before.Revision + 1, Authorizations: slices.Delete(slices.Clone(before.Authorizations), i, i+1), RevokedScopes: enrichStandingRevocations(r.Context(), s, before.RevokedScopes, before.Authorizations[i:i+1], nil)}
+			after := StandingAuthorizations{Revision: before.Revision + 1, Authorizations: slices.Delete(slices.Clone(before.Authorizations), i, i+1), RevokedScopes: cardpolicy.UpdateRevokedScopesWithSnapshots(before.RevokedScopes, standingRevokedInputs(before.Authorizations[i:i+1]), nil, newStandingIdentityReader(r.Context(), s))}
 			if err := s.saveStandingAuthorizations(r.Context(), before.Revision, after); err != nil {
 				s.logf("standing authorizations: revoke: %v", err)
 				status, key := http.StatusServiceUnavailable, "http-status.unavailable"
@@ -423,14 +428,6 @@ func (s *Service) standingAuthorizationRoutes() {
 	})
 }
 
-func standingDirPairs(gs []StandingAuthorization) (out [][2]string) {
-	for _, g := range gs {
-		if g.Messages == nil {
-			out = append(out, [2]string{g.MachineID, g.Directory})
-		}
-	}
-	return out
-}
 func standingRevokedInputs(gs []StandingAuthorization) (out []cardpolicy.RevokedScopeInput) {
 	for _, g := range gs {
 		if g.Messages == nil {
@@ -449,9 +446,6 @@ func readStandingIdentity(ctx context.Context, s *Service, machine, dir string) 
 	}
 	return out, true
 }
-func enrichStandingRevocations(ctx context.Context, s *Service, base []cardpolicy.RevokedScope, removed, added []StandingAuthorization) []cardpolicy.RevokedScope {
-	return cardpolicy.UpdateRevokedScopesWithSnapshots(base, standingRevokedInputs(removed), standingDirPairs(added), newStandingIdentityReader(ctx, s))
-}
 func standingTaskPaths(t PlanTask, extra ...string) []string {
 	var repos []string
 	var targetDir string
@@ -463,31 +457,38 @@ func standingTaskPaths(t PlanTask, extra ...string) []string {
 	}
 	return cardpolicy.StandingTaskPaths(t.containerWorkspace(), t.scratchWorkspace() || t.spaceWorkspace(), t.Cwd, taskRunDir(t), targetDir, repos, extra)
 }
-func standingRevocationBlocksTaskFromList(ctx context.Context, s *Service, list StandingAuthorizations, t PlanTask, extra ...string) bool {
+func standingRevocationMatchesTaskFromList(ctx context.Context, s *Service, list StandingAuthorizations, t PlanTask, confirmed []string, extra ...string) (bool, []string) {
 	if len(list.RevokedScopes) == 0 || t.Skipped || t.Machine == "" {
-		return false
+		return false, nil
 	}
-	return cardpolicy.MatchRevokedScopes(list.RevokedScopes, t.Machine, standingTaskPaths(t, extra...), func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) }) != cardpolicy.ScopeNoMatch
+	state, keys := cardpolicy.MatchedRevokedScopeKeys(cardpolicy.FilterRevokedScopes(list.RevokedScopes, confirmed), t.Machine, standingTaskPaths(t, extra...), func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) })
+	return state != cardpolicy.ScopeNoMatch, keys
 }
 func standingRevocationBlocksTask(ctx context.Context, s *Service, t PlanTask, extra ...string) (bool, int64, error) {
 	list, err := s.standingAuthorizations(ctx)
 	if err != nil {
 		return true, 0, err
 	}
-	return standingRevocationBlocksTaskFromList(ctx, s, list, t, extra...), list.Revision, nil
+	blocked, _ := standingRevocationMatchesTaskFromList(ctx, s, list, t, nil, extra...)
+	return blocked, list.Revision, nil
 }
-
 func standingRevocationBlocksAutoStart(ctx context.Context, s *Service, tasks []PlanTask) (bool, int64) {
 	list, err := s.standingAuthorizations(ctx)
 	if err != nil || len(list.RevokedScopes) == 0 {
 		return err != nil, list.Revision
 	}
-	return slices.ContainsFunc(tasks, func(t PlanTask) bool { return standingRevocationBlocksTaskFromList(ctx, s, list, t) }), list.Revision
+	blocked := false
+	for i := range tasks {
+		if b, matched := standingRevocationMatchesTaskFromList(ctx, s, list, tasks[i], nil); b {
+			blocked, tasks[i].StandingConfirmedScopes = true, matched
+		}
+	}
+	return blocked, list.Revision
 }
 
 type standingLaunchHoldError struct {
 	machine, target, sourceCwd string
-	targets                    []string
+	scopes                     []string
 	releasedWorktree           bool
 }
 
@@ -495,21 +496,25 @@ func (e *standingLaunchHoldError) Error() string {
 	return "standing authorization was revoked for the launch directory; owner confirmation is required"
 }
 
-// prepareStandingLaunchAttempt checks standing revocations, builds and freezes the launch prompt from
-// that snapshot, and atomically claims the resolved target against the checked registry revision before
-// every real launch attempt. All node identity RPCs run before the conditional database claim.
+// prepareStandingLaunchAttempt checks standing revocations (exempting only owner-confirmed scope keys on
+// Start cards), freezes the launch prompt from that snapshot, and atomically claims the resolved target
+// against the checked registry revision before every plan-backed launch attempt.
 func (s *Service) prepareStandingLaunchAttempt(ctx context.Context, t *PlanTask, sourceCwd, sourceRunDir string, buildPrompt func(StandingAuthorizations) (string, error)) (string, error) {
 	list, err := s.standingAuthorizations(ctx)
 	if err != nil {
 		return "", fmt.Errorf("read standing authorizations: %w", err)
 	}
-	actualTargets := standingTaskPaths(*t)
-	if t.OwnerStarted && (len(t.StandingHoldTargets) == 0 || cardpolicy.StandingTargetsConfirmed(t.StandingHoldTargets, actualTargets)) {
+	if t.OwnerStarted && t.planID == "" {
 		return buildPrompt(list)
 	}
-	hold := &standingLaunchHoldError{machine: t.Machine, target: taskRunDir(*t), sourceCwd: sourceCwd, targets: actualTargets}
+	var confirmed []string
+	if t.OwnerStarted {
+		confirmed = t.StandingConfirmedScopes
+	}
+	hold := &standingLaunchHoldError{machine: t.Machine, target: taskRunDir(*t), sourceCwd: sourceCwd}
 	for attempt := range 2 {
-		if standingRevocationBlocksTaskFromList(ctx, s, list, *t, sourceCwd, sourceRunDir) {
+		if blocked, matched := standingRevocationMatchesTaskFromList(ctx, s, list, *t, confirmed, sourceCwd, sourceRunDir); blocked {
+			hold.scopes = cardpolicy.MergeScopeKeys(confirmed, matched)
 			return "", hold
 		}
 		builtPrompt, berr := buildPrompt(list)
@@ -519,10 +524,10 @@ func (s *Service) prepareStandingLaunchAttempt(ctx context.Context, t *PlanTask,
 		claimID, changed := "lc_"+randomHex(8), false
 		if t.planID != "" {
 			changed, err = s.claimPlanTaskWithStandingRevision(ctx, t.planID, t.planIndex, list.Revision, func(pt *PlanTask) error {
-				if (t.TodoID != "" && pt.TodoID != t.TodoID) || (pt.Machine != "" && t.Machine != "" && pt.Machine != t.Machine) || pt.StandingHoldPlanID != "" || (pt.run != nil && t.run != nil && *pt.run != *t.run) {
+				if (t.TodoID != "" && pt.TodoID != t.TodoID) || pt.StandingHoldPlanID != "" || (pt.run != nil && t.run != nil && *pt.run != *t.run) {
 					return errLaunchClaimMismatch
 				}
-				pt.Cwd, pt.Repo, pt.WorkspaceResolved, pt.LaunchClaimID = t.Cwd, t.Repo, t.WorkspaceResolved, claimID
+				pt.Machine, pt.Cwd, pt.Repo, pt.WorkspaceResolved, pt.LaunchClaimID = t.Machine, t.Cwd, t.Repo, t.WorkspaceResolved, claimID
 				return nil
 			})
 		}
@@ -558,7 +563,7 @@ func (s *Service) prepareStandingLaunchAttempt(ctx context.Context, t *PlanTask,
 	return "", hold
 }
 
-func (s *Service) buildStandingHoldTask(ctx context.Context, conversation string, t PlanTask, target string, targets []string, releasedWorktree bool, sourceCwd string) (string, PlanTask) {
+func (s *Service) buildStandingHoldTask(ctx context.Context, conversation string, t PlanTask, target string, scopes []string, releasedWorktree bool, sourceCwd string) (string, PlanTask) {
 	holdConv := conversation
 	if t.Parent != "" {
 		if parent, ok := s.todoNow(t.Parent); ok && parent.Origin != "" {
@@ -571,7 +576,7 @@ func (s *Service) buildStandingHoldTask(ctx context.Context, conversation string
 	holdTask := t
 	holdTask.ReuseTodo, holdTask.TodoID, holdTask.ReservedTodoID, holdTask.MachinePolicy = t.TodoID, "", "", machineFixed
 	holdTask.Queue, holdTask.Placement, holdTask.StartOpID, holdTask.startAttempt, holdTask.WorkspaceError, holdTask.LaunchClaimID, holdTask.StandingHoldPlanID = nil, nil, "", nil, nil, "", ""
-	holdTask.StandingHoldTargets = slices.Clone(targets)
+	holdTask.StandingConfirmedScopes = slices.Clone(scopes)
 	holdTask.Error, holdTask.ErrorCode, holdTask.ErrorArgs, holdTask.RetryWith = "", "", nil, nil
 	holdTask.OwnerStarted, holdTask.UserRequested, holdTask.OwnerRequestedVerified = false, false, false
 	if releasedWorktree && sourceCwd != "" {
@@ -586,21 +591,20 @@ func (s *Service) buildStandingHoldTask(ctx context.Context, conversation string
 func (s *Service) createStandingHoldPlan(ctx context.Context, planID, conversation string, i int, t PlanTask, hold *standingLaunchHoldError) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
-	holdID, targets := cardpolicy.StandingHoldPlanID(planID, i, t.TodoID), hold.targets
-	if len(targets) == 0 {
-		targets = standingTaskPaths(t)
-	}
-	holdConv, holdTask := s.buildStandingHoldTask(wctx, conversation, t, hold.target, targets, hold.releasedWorktree, hold.sourceCwd)
+	holdID := cardpolicy.StandingHoldPlanID(planID, i, t.TodoID)
+	holdConv, holdTask := s.buildStandingHoldTask(wctx, conversation, t, hold.target, hold.scopes, hold.releasedWorktree, hold.sourceCwd)
 	if planID != "" {
-		_ = s.patchPlanTask(wctx, planID, i, func(pt *PlanTask) {
+		if err := s.patchPlanTask(wctx, planID, i, func(pt *PlanTask) {
 			if pt.TodoID == t.TodoID || pt.TodoID == "" {
 				pt.StartOpID, pt.startAttempt, pt.LaunchClaimID, pt.Queue = "", nil, "", nil
-				pt.StandingHoldPlanID, pt.StandingHoldTargets = holdID, slices.Clone(targets)
+				pt.StandingHoldPlanID, pt.StandingConfirmedScopes = holdID, slices.Clone(hold.scopes)
 				if hold.releasedWorktree && hold.sourceCwd != "" {
 					pt.Cwd, pt.WorkspaceResolved = hold.sourceCwd, nil
 				}
 			}
-		})
+		}); err != nil {
+			s.logf("task %s: bind standing hold plan %s: %v", t.TodoID, holdID, err)
+		}
 	}
 	if t.Queue != nil {
 		s.todosChanged(wctx)
@@ -630,10 +634,6 @@ func (s *Service) ensureStandingHoldPlan(ctx context.Context, p *TaskPlan, i int
 	if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || len(todo.Agents) > 0 {
 		return
 	}
-	target := pt.Cwd
-	if len(pt.StandingHoldTargets) > 0 {
-		target = pt.StandingHoldTargets[0]
-	}
-	holdConv, holdTask := s.buildStandingHoldTask(ctx, p.Conversation, pt, target, pt.StandingHoldTargets, false, "")
+	holdConv, holdTask := s.buildStandingHoldTask(ctx, p.Conversation, pt, firstNonEmpty(taskRunDir(pt), pt.Cwd), pt.StandingConfirmedScopes, false, "")
 	s.saveStandingHoldPlanIfAbsent(ctx, pt.StandingHoldPlanID, holdConv, holdTask)
 }

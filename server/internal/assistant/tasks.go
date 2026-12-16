@@ -163,10 +163,10 @@ type PlanTask struct {
 	Why       string `json:"why,omitempty"`
 	// OwnerStarted: the owner tapped Start on the plan's card (POST …/start), as against the hub starting it without
 	// asking; the hub's, never what a tool call or an edit says. What a suggested rule counts (rule_suggest.go, #4929).
-	OwnerStarted        bool     `json:"owner_started,omitempty"`
-	LaunchClaimID       string   `json:"launch_claim_id,omitempty"`
-	StandingHoldPlanID  string   `json:"standing_hold_plan_id,omitempty"`
-	StandingHoldTargets []string `json:"standing_hold_targets,omitempty"`
+	OwnerStarted            bool     `json:"owner_started,omitempty"`
+	LaunchClaimID           string   `json:"launch_claim_id,omitempty"`
+	StandingHoldPlanID      string   `json:"standing_hold_plan_id,omitempty"`
+	StandingConfirmedScopes []string `json:"standing_confirmed_scopes,omitempty"`
 	// MemoryTopic: the categories the plan's words were tagged with when they made it wait for the owner's Start
 	// (task_plan's confirmation decision, #13532): a start carries a sensitive memory entry only when it is OwnerStarted
 	// and this carries every one of the entry's categories (memory_handoff.go). The hub's: set when the plan is made,

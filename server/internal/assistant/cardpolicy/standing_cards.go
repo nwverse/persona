@@ -593,19 +593,6 @@ func StandingHoldPlanID(planID string, index int, todoID string) string {
 	return "plan_hold_" + hex.EncodeToString(sum[:6])
 }
 
-// StandingTargetsConfirmed reports whether every non-empty actual path falls within the confirmed target set.
-func StandingTargetsConfirmed(confirmed, actual []string) bool {
-	if len(confirmed) == 0 || len(actual) == 0 {
-		return false
-	}
-	for _, p := range actual {
-		if p == "" || !slices.Contains(confirmed, p) {
-			return false
-		}
-	}
-	return true
-}
-
 // StandingFormatCardLines renders the plain-text summary lines for a standing-authorization approval card.
 func StandingFormatCardLines(title, note, addedLabel string, addedMessageScopes [][2]string, fields [][2]string) string {
 	var lines []string

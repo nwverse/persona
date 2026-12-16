@@ -154,6 +154,47 @@ func TestRevokedStandingScopesThreeState(t *testing.T) {
 	if got := MatchRevokedScopes([]RevokedScope{noIDScope}, "box", []string{"/code/other"}, read); got != ScopeUnknown {
 		t.Fatalf("unresolved identity-less revocation = %v, want ScopeUnknown", got)
 	}
+	// Scope keys remain deterministic across JSON round-trip and filter only confirmed scopes.
+	scOther, _ := NewRevokedScope("box", "/code/other", &otherID)
+	both := []RevokedScope{loaded[0], scOther}
+	state, matchedKeys := MatchedRevokedScopeKeys(both, "box", []string{"/code/app"}, read)
+	if state != ScopeMatch || len(matchedKeys) != 1 || matchedKeys[0] != loaded[0].Key() {
+		t.Fatalf("MatchedRevokedScopeKeys(/code/app) = (%v, %v), want (ScopeMatch, [%s])", state, matchedKeys, loaded[0].Key())
+	}
+	filtered := FilterRevokedScopes(both, matchedKeys)
+	if len(filtered) != 1 || filtered[0].Key() != scOther.Key() {
+		t.Fatalf("FilterRevokedScopes kept %+v, want only scOther", filtered)
+	}
+	if got := MatchRevokedScopes(filtered, "box", []string{"/wt/app/sub"}, read); got != ScopeNoMatch {
+		t.Fatalf("confirmed repo worktree after filtering = %v, want ScopeNoMatch", got)
+	}
+	if got := MatchRevokedScopes(filtered, "box", []string{"/code/other"}, read); got != ScopeMatch {
+		t.Fatalf("unconfirmed revoked repo B after filtering = %v, want ScopeMatch", got)
+	}
+	// Same-edit replacement of identical (machine, dir) while offline produces no false revocation even with a saved identity.
+	offlineRead := func(string, string) (proto.RepositoryIdentity, bool) { return proto.RepositoryIdentity{}, false }
+	if updated := UpdateRevokedScopesWithSnapshots(nil, []RevokedScopeInput{NewRevokedScopeInput("box", "/code/app", &appID)}, [][2]string{{"box", "/code/app"}}, offlineRead); len(updated) != 0 {
+		t.Fatalf("offline same-edit replacement left false revocation: %+v", updated)
+	}
+	if carried := CarryForwardGrantIdentity("box", "/code/app", []RevokedScopeInput{NewRevokedScopeInput("box", "/code/app", &appID)}, offlineRead); carried == nil || !SameVerifiedIdentity(*carried, appID) {
+		t.Fatalf("CarryForwardGrantIdentity offline = %+v, want appID", carried)
+	}
+	// Legacy node non-repo revocation without a saved identity scopes to that directory only, not the whole machine.
+	legacyNotes := proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, Cwd: "/home/example/notes"}
+	legacyRevoked := UpdateRevokedScopesWithSnapshots(nil, []RevokedScopeInput{NewRevokedScopeInput("box", "/home/example/notes", nil)}, nil, func(string, string) (proto.RepositoryIdentity, bool) {
+		return legacyNotes, true
+	})
+	if len(legacyRevoked) != 1 {
+		t.Fatalf("legacy non-repo revoked = %+v, want 1", legacyRevoked)
+	}
+	if got := MatchRevokedScopes(legacyRevoked, "box", []string{"/home/example/notes/sub"}, func(string) (proto.RepositoryIdentity, bool) {
+		return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: false, Cwd: "/home/example/notes/sub"}, true
+	}); got != ScopeMatch {
+		t.Fatalf("legacy non-repo child = %v, want ScopeMatch", got)
+	}
+	if got := MatchRevokedScopes(legacyRevoked, "box", []string{"/code/other"}, read); got != ScopeNoMatch {
+		t.Fatalf("unrelated repo after legacy non-repo revocation = %v, want ScopeNoMatch", got)
+	}
 }
 
 func TestCheckStandingGrantFieldsRejectsInvalidInputs(t *testing.T) {
