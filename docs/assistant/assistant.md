@@ -707,7 +707,8 @@ it as its source. Every such change records the stored value for undo and checks
 when the change names it, still match before saving.
 Workspace checkpoint rewind, the Web sandbox for visual answers, and changes to this permission require explicit owner approval.
 Settings that grant authority (`assistant.rulebooks`, whose writers then
-write rules without a card, standing authorizations), credentials, outward identity and the irreversible ones keep their
+write rules without a card, standing authorizations, and supervisor settings `assistant.leaders`,
+`assistant.leader_acceptance_prompt` and direction notes), credentials, outward identity and the irreversible ones keep their
 card; the context lines make it one informed tap rather than a question back. The hub's own settings (`app.tool
 persona_settings`) ignore the two inputs and keep their own cards.
 
@@ -912,7 +913,10 @@ anthropics/claude-code#97074). Anthropic documents no such weighting, so this is
   long"), and an assistant's start, with its system prompt and tool rules, is often longer. It answers the start-up screens a terminal
   start answers (`claudeready.go`: the folder's trust, first-run screens, the Bypass Permissions confirmation of a start that asked
   for bypass, a guide), then speaks the stream-json `claude -p` speaks: a message is pasted (bracketed) and submitted once the
-  input box takes it; the transcript becomes `system/init` as a turn starts, a `stream_event` per assistant message (usage, model,
+  input box takes it; `tui_submit_confirm` (on by default) then waits about three seconds and requires both the box to clear and
+  the transcript to take the prompt, re-sending Enter only (never re-pasting) up to three times when the draft is still ours;
+  exhaustion or a signal disagreement marks the message undelivered instead of leaving the turn spinning, and `false` restores
+  the legacy box-only check. The transcript becomes `system/init` as a turn starts, a `stream_event` per assistant message (usage, model,
   its text), `compact_boundary`, and `result` at `turn_duration` or an interruption; running background work is read off the mode
   line (`background_tasks_changed`). A turn the screen shows over without a line ending it (a local command such as `/compact`)
   ends after 15 quiet seconds. An `interrupt` control request is Esc and `background_tasks` is Ctrl+B, as in a terminal; the apps' Stop

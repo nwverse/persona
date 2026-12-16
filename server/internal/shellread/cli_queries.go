@@ -276,6 +276,33 @@ func YqQuery(w []string) bool {
 	return len(a) == 1 && strings.HasPrefix(a[0], ".") && isSafeJqFilterExpr(a[0])
 }
 
+// YqReads reports whether yq args run a safe read-only projection over stdin or file operands.
+func YqReads(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if args[0] == "eval" || args[0] == "e" {
+		args = args[1:]
+	}
+	if len(args) == 0 || !strings.HasPrefix(args[0], ".") || !isSafeJqFilterExpr(args[0]) {
+		return false
+	}
+	afterEnd := false
+	for _, f := range args[1:] {
+		if !afterEnd && f == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(f, "-") && f != "-" {
+			return false
+		}
+		if strings.ContainsRune(f, 0) {
+			return false
+		}
+	}
+	return true
+}
+
 // Consume a required flag argument exactly once, including the inline form.
 // A following option must never disappear into a missing value.
 func optionValue(w []string, i *int) (string, string, bool) {
@@ -469,10 +496,40 @@ func TreeReads(w []string) bool {
 	if len(w) == 0 || w[0] != "tree" {
 		return false
 	}
+	afterEnd := false
 	for i := 1; i < len(w); i++ {
-		if w[i] == "-L" && i+1 < len(w) && digits(w[i+1]) {
+		if afterEnd {
+			continue
+		}
+		if w[i] == "--" {
+			afterEnd = true
+			continue
+		}
+		if w[i] == "-L" {
+			if i+1 >= len(w) || !digits(w[i+1]) {
+				return false
+			}
 			i++
 			continue
+		}
+		if v, ok := strings.CutPrefix(w[i], "-L"); ok && digits(v) {
+			continue
+		}
+		if w[i] == "-I" || w[i] == "-P" {
+			if i+1 >= len(w) || w[i+1] == "" || strings.HasPrefix(w[i+1], "-") {
+				return false
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(w[i], "--") {
+			switch w[i] {
+			case "--dirsfirst", "--filesfirst", "--noreport", "--gitignore", "--prune",
+				"--si", "--du", "--ignore-case", "--matchdirs":
+				continue
+			default:
+				return false
+			}
 		}
 		if strings.HasPrefix(w[i], "-") && !treeFlag.MatchString(w[i]) {
 			return false
