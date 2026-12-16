@@ -1064,7 +1064,9 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		canProbe := req.EntryPoint == "task_plan" || req.EntryPoint == "agent_start"
 		if canProbe && hasTargetDev && req.Draft.Channel == "" && req.Draft.Runtime == "" && req.Draft.Preset == "" && presetInput == nil && !req.RequireLauncher {
 			detail := launchadapt.InspectFailure(rf)
-			if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && detail.Code == assistantwire.LaunchFailChannelUnavailable && (detail.BlockReason == "unhealthy" || detail.BlockReason == "not_logged_in") {
+			// A named agent start can recheck a failure, but must respect the sign-in check interval.
+			allowPlacement := req.EntryPoint == "task_plan" || req.Draft.Launcher == ""
+			if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && detail.Code == assistantwire.LaunchFailChannelUnavailable && (detail.BlockReason == "unhealthy" || allowPlacement && detail.BlockReason == "not_logged_in") {
 				name := sel.launcher()
 				if name == "" {
 					name = d.launcherFor(cmp.Or(spaceDefs.Runtime, modelDefs.Runtime), detail.Channel)
