@@ -128,6 +128,11 @@ const parkElse = "A task that waits for nothing is not parked: decide it yoursel
 // readPark checks the external wait and its source-backed evidence before any review is written. The error names
 // everything missing at once.
 func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.Time) (Parked, error) {
+	return readParkInput(reason, until, waitingOn, evidence, now, false)
+}
+
+// Only task_review verifies an owner decision after parsing a long date.
+func readParkInput(reason, until, waitingOn string, evidence *ParkEvidence, now time.Time, review bool) (Parked, error) {
 	p := Parked{Reason: clip(oneLine(reason), 200), WaitingOn: strings.TrimSpace(waitingOn)}
 	var missing []string
 	if p.Reason == "" {
@@ -146,7 +151,7 @@ func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.
 		until = unobservedExternalWait.String()
 	}
 	at, err := parseParkUntil(until, now)
-	if err != nil && p.WaitingOn == parkDate && e != nil && e.Target != "" {
+	if err != nil && review && p.WaitingOn == parkDate && e != nil && e.Target != "" {
 		if date, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(until)); parseErr == nil && date.After(now.Add(parkMax)) {
 			at, err = date, nil
 		}

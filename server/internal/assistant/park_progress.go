@@ -95,7 +95,7 @@ func (v *Supervision) nextParkReading(p Parked, checks []ReviewCheck) (*parkWait
 			readings = append(readings, r.At.Format("2006-01-02T15:04:05Z07:00")+": "+string(data))
 		}
 		data, _ := json.Marshal(reading)
-		return nil, autonomy.Refuse("park_streak_exceeded", true, fmt.Sprintf("Use verdict=needs_user with Change approach / Keep waiting, why_owner, reason, recommend, options and cost_of_waiting. No progress after %d identical results. Readings: %s; proposed: %s", reading.Count, strings.Join(readings, "; "), data))
+		return nil, autonomy.Refuse("park_streak_exceeded", true, fmt.Sprintf("Use verdict=needs_user with Change approach / Keep waiting, why_owner, reason, recommend, options and cost_of_waiting. No progress after %d consecutive identical results. Readings: %s; proposed: %s", reading.Count, strings.Join(readings, "; "), data))
 	}
 	if strings.TrimSpace(p.Reason) == strings.TrimSpace(prev.Reason) {
 		return nil, fmt.Errorf("parked refused: no progress: %d consecutive identical results; change approach recommended. This task_review parked reason must differ from the previous reason %q; another Agent turn does not reset the reading", reading.Count, prev.Reason)

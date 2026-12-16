@@ -29,10 +29,10 @@ func TestMatterRecovery(t *testing.T) {
 	ctx := t.Context()
 	for _, raw := range []string{"ok", "violation", "escalated", ""} {
 		h := fixture{state: raw}
-		if err := gate.Accept(ctx, h, "root", true); err != nil {
+		if err := gate.Accept(ctx, h, "root", true, false); err != nil {
 			t.Fatal(err)
 		}
-		err := gate.Accept(ctx, h, "root", false)
+		err := gate.Accept(ctx, h, "root", false, false)
 		var body struct {
 			Status       int
 			Code         string
@@ -55,28 +55,15 @@ func TestMatterRecovery(t *testing.T) {
 			}
 		}
 	}
+	if err := gate.Accept(ctx, nil, "root", false, true); err == nil || strings.Contains(err.Error(), "parked") || strings.Contains(err.Error(), "follow_up_todo_id") {
+		t.Fatalf("restricted leader recovery: %v", err)
+	}
 	outage := errors.New("offline")
-	if !errors.Is(gate.Accept(ctx, fixture{err: outage}, "root", true), outage) {
+	if !errors.Is(gate.Accept(ctx, fixture{err: outage}, "root", true, false), outage) {
 		t.Fatal("lost database error")
 	}
 	if !gate.Linked("step", "root", "root", nil) || !gate.Linked("step", "root", "step", nil) || !gate.Linked("step", "root", "other", []string{"step"}) || gate.Linked("step", "", "", nil) || gate.Linked("step", "root", "other", nil) {
 		t.Fatal("invalid linkage")
-	}
-}
-
-func TestMatterRoot(t *testing.T) {
-	graph := map[string]string{"first": "root", "second": "root", "nested": "second", "root": "", "cycle": "cycle", "dangling": "missing"}
-	for _, id := range []string{"first", "second", "nested", "root", "cycle", "dangling"} {
-		root, ok := gate.Root(id, func(id string) (string, bool) { p, ok := graph[id]; return p, ok })
-		if id == "cycle" || id == "dangling" {
-			if ok {
-				t.Fatal(id)
-			}
-			continue
-		}
-		if !ok || root != "root" {
-			t.Fatal(id, root)
-		}
 	}
 }
 

@@ -13,7 +13,6 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
-	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -255,7 +254,7 @@ func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix *proto.Inter
 			if !open || !valid {
 				return caller, "", valid
 			}
-			root, allowed := gate.Root(t.ID, func(id string) (string, bool) {
+			root, allowed := autonomy.MatterRoot(t.ID, func(id string) (string, bool) {
 				current, ok := s.todoNow(id)
 				return current.PartOf, ok && current.DoneAt == nil && !current.Cancelled() && !s.todoPolicyBlocked(ctx, ix.MachineID, current)
 			})

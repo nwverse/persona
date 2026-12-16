@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -685,7 +686,7 @@ func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t T
 			missing = append(missing, f.ID+" ("+f.Summary+")")
 		}
 	}
-	if len(missing) == 0 {
+	if gate.Disposed(len(r.Items), len(missing)) {
 		return nil
 	}
 	findings := strings.Join(missing, ", ")

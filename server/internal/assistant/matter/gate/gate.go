@@ -21,24 +21,6 @@ type Host interface {
 	MatterContract(context.Context, string) (string, bool, error)
 }
 
-// Root resolves the complete ancestry. Missing or circular links must never
-// turn a scoped permission into a conversation-wide grant.
-func Root(id string, parent func(string) (string, bool)) (string, bool) {
-	seen := map[string]bool{}
-	for id != "" && !seen[id] {
-		seen[id] = true
-		next, ok := parent(id)
-		if !ok {
-			return "", false
-		}
-		if next == "" {
-			return id, true
-		}
-		id = next
-	}
-	return "", false
-}
-
 // Linked preserves the existing child and prerequisite forms. Two unrelated
 // roots with empty parent IDs do not constitute siblings.
 func Linked(step, parent, nextParent string, after []string) bool {
@@ -47,12 +29,17 @@ func Linked(step, parent, nextParent string, after []string) bool {
 
 // Accept is called for a real child of an open task. The live child link
 // takes precedence over a stale single-step projection after a rolling upgrade.
-func Accept(ctx context.Context, h Host, root string, carried bool) error {
+func Accept(ctx context.Context, h Host, root string, carried, leader bool) error {
 	state := contract.InvariantStateOk()
 	if h != nil {
-		raw, _, err := h.MatterContract(ctx, root)
+		raw, single, err := h.MatterContract(ctx, root)
 		if err != nil {
 			return err
+		}
+		if single {
+			// A persisted single-step root cannot own the child we just read.
+			// Fail closed on a concurrent split or an older writer's stale row.
+			state = contract.InvariantStateViolation()
 		}
 		switch raw {
 		case "", "ok":
@@ -73,6 +60,9 @@ func Accept(ctx context.Context, h Host, root string, carried bool) error {
 	if state.CanAccept(c) {
 		return nil
 	}
+	if leader {
+		return autonomy.Refuse("continuation_required", true, "Use verdict=needs_user with reason and recommend so the supervisor can arrange the next step.")
+	}
 	return autonomy.Refuse("continuation_required", false,
 		"Retry verdict=accepted with deferred_scope and follow_up_todo_id naming an open linked step.",
 		"Use verdict=parked with reason, waiting_on, evidence and until for a bounded wait.",
@@ -92,6 +82,19 @@ func RequireReport(readonly, investigation, declared bool) error {
 		return autonomy.Refuse("findings_required", false, "Call report_to_supervisor(kind=done) with findings, using findings: [] for a clean report.")
 	}
 	return nil
+}
+
+// Disposed checks the result of validating every stored disposition against
+// live evidence, including decisions and replacement tasks.
+func Disposed(total, missing int) bool {
+	f := contract.FindingsResolved()
+	if total == 0 {
+		f = contract.FindingsClean()
+	}
+	if missing > 0 {
+		f = contract.FindingsUnresolved()
+	}
+	return f.CanClose()
 }
 
 // Decisions only lists the decisions still in effect on this task.

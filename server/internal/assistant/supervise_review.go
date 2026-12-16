@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentpick"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
@@ -201,24 +202,9 @@ func readTaskReviewArgs(ctx context.Context, args json.RawMessage, modelLed bool
 	a.FollowUpTodoID = strings.TrimSpace(a.FollowUpTodoID)
 	a.FollowUpMode = taskapp.NormalizeFollowUpMode(a.FollowUpMode)
 	a.CoveredByTodoID = strings.TrimSpace(a.CoveredByTodoID)
-	switch a.Verdict {
-	case reviewAccepted, reviewRework, reviewNeedsUser, reviewParked, reviewCancelled:
-	case reviewFindings:
-	default:
-		return taskReviewCall{}, fmt.Errorf("verdict must be accepted, rework, needs_user, parked, cancelled or findings")
-	}
-	if a.ReworkKind != "" && a.Verdict != reviewRework {
-		return taskReviewCall{}, fmt.Errorf("rework_kind applies to rework only")
-	}
 	withdraw := a.WithdrawNeedsUser
-	if withdraw && (a.Verdict != reviewAccepted || a.UserCheck) {
-		return taskReviewCall{}, fmt.Errorf("withdraw_needs_user applies to accepted only (without user_check)")
-	}
-	if withdraw && a.Note == "" && strings.TrimSpace(a.Reason) == "" {
-		return taskReviewCall{}, fmt.Errorf("withdraw_needs_user: say in note why the user is not needed after all (the decision card is closed with it)")
-	}
-	if !validReworkKind(a.ReworkKind) {
-		return taskReviewCall{}, fmt.Errorf("rework_kind must be external_input, substantive_new, repeated_error or low_roi_edge")
+	if err := taskapp.ValidateVerdict(a.Verdict, a.ReworkKind, a.Note, a.Reason, withdraw, a.UserCheck); err != nil {
+		return taskReviewCall{}, err
 	}
 	if err := taskapp.ValidateFollowUpArgs(a.Verdict, a.DeferredScope, a.FollowUpTodoID, a.FollowUpMode, a.Note, a.Reason); err != nil {
 		return taskReviewCall{}, err
@@ -282,7 +268,7 @@ func readTaskReviewArgs(ctx context.Context, args json.RawMessage, modelLed bool
 			park = Parked{Reason: clip(oneLine(a.Reason), 200), WaitingOn: parkCoveredBy}
 		} else {
 			a.Evidence = prepareInternalDateEvidence(a.Reason, a.WaitingOn, a.Evidence)
-			p, err := readPark(a.Reason, a.Until, a.WaitingOn, a.Evidence, now)
+			p, err := readParkInput(a.Reason, a.Until, a.WaitingOn, a.Evidence, now, true)
 			if err != nil {
 				return taskReviewCall{}, err
 			}
@@ -559,8 +545,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, gapDisposition); err != nil {
 			return "", err
 		}
-		if err := s.acceptLandingGuards(ctx, t, a, a.Checks); err != nil { // deterministic landing guards, each off by default
-			return "", err
+		if !readonly && (t.Supervision == nil || t.Supervision.Investigation == nil) {
+			if err := s.acceptLandingGuards(ctx, t, a, a.Checks); err != nil {
+				return "", err
+			}
 		}
 	}
 	if verdict == reviewAccepted { // delivery_gate: owner wait & criteria first, then PR/issue/deploy gate (supervise_review_delivery.go)
@@ -824,6 +812,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				}
 				if verdict == reviewParked {
 					parkTargetErr = verifyParkTarget(cur, target)
+					if parkTargetErr == nil && park.ownerDate {
+						_, parkTargetErr = gate.Park(ctx, s.todoDB(), cur.ID, park.WaitingOn, park.Evidence.Target, time.Now(), park.Until)
+					}
 					if parkTargetErr != nil {
 						return false
 					}
@@ -837,7 +828,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					return false
 				}
 				if verdict == reviewAccepted {
-					findingErr = s.acceptMatterStep(ctx, cur, readonly, gapDisposition, coverReg.targetID != "")
+					findingErr = s.acceptMatterStep(ctx, cur, readonly, gapDisposition, coverReg.targetID != "", false)
 					if findingErr != nil {
 						return false
 					}
@@ -1557,14 +1548,21 @@ func followUpDecisionPiece(s *Service, ctx context.Context, self string, child T
 // acceptMatterStep runs under both writers. The two last siblings cannot
 // both observe each other as open. Review jobs only finish their own runs,
 // parent and coverage sweeps enqueue a lookback, and merge has its own target.
-func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, readonly bool, disposition acceptanceGapDisposition, covered bool) error {
+func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, readonly bool, disposition acceptanceGapDisposition, covered, leader bool) error {
 	if err := gate.RequireReport(readonly && cur.Supervision != nil, false, cur.Supervision != nil && cur.Supervision.Investigation != nil); err != nil {
 		return err
 	}
 	if cur.PartOf == "" {
 		return nil
 	}
-	root, ok := s.todoNow(cur.PartOf)
+	ancestors := map[string]bool{cur.ID: true}
+	var root Todo
+	_, ok := autonomy.MatterRoot(cur.PartOf, func(id string) (string, bool) {
+		var found bool
+		root, found = s.todoNow(id)
+		ancestors[id] = true
+		return root.PartOf, found && id != cur.ID
+	})
 	if !ok {
 		return db.ErrTodoNotFound
 	}
@@ -1572,11 +1570,11 @@ func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, readonly bool,
 		return nil
 	}
 	active := func(t Todo) bool {
-		return t.ID != cur.ID && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && !t.isConcern() && !isAskTodo(t.ID) && t.ItemType != db.ItemTypePersonal
+		return !ancestors[t.ID] && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && !t.isConcern() && !isAskTodo(t.ID) && t.ItemType != db.ItemTypePersonal
 	}
 	carried := covered || disposition.followUpKnown && active(disposition.followUp) || todoHasActiveAgent(root) || slices.ContainsFunc(s.realPartOfChildren(root), active)
 	host, _ := s.store().(gate.Host)
-	return gate.Accept(ctx, host, root.ID, carried)
+	return gate.Accept(ctx, host, root.ID, carried, leader)
 }
 
 // validateFollowUpDisposition checks follow-up linkage and explicit follow_up_mode readiness inside the write lock.

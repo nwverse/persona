@@ -203,3 +203,21 @@ func (e *Engine) RetireTodo(st SettingStore, id string) {
 		slog.WarnContext(ctx, "Could not revoke closed task grants")
 	}
 }
+
+// MatterRoot resolves the complete ancestry. Missing or circular links must never
+// turn a scoped permission into a conversation-wide grant.
+func MatterRoot(id string, parent func(string) (string, bool)) (string, bool) {
+	seen := map[string]bool{}
+	for id != "" && !seen[id] {
+		seen[id] = true
+		next, ok := parent(id)
+		if !ok {
+			return "", false
+		}
+		if next == "" {
+			return id, true
+		}
+		id = next
+	}
+	return "", false
+}
