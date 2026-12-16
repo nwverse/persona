@@ -13,10 +13,40 @@ Extensions come from three places; the App and the API show them as one list:
 | `hub.json` | `extensions[]` in the manager's `manager.json` (formerly hub.json, hence the source value), written by hand by the owner (the current voice extension), see "Extensions in manager.json" below | Read-only: change it in manager.json or the admin UI |
 | `installed` | A package installed on the hub machine with `personad extension install`, or an extension running elsewhere and attached over a socket | Everything: toggle, configure, secrets, upgrade, roll back, uninstall |
 
-A built-in extension that ships a program of its own is a plugin like any other: its code lives in `server/plugins/<id>`, written against the Go SDK (`sdk/go`) and its own packages only, and its program is built, released and bundled with personad (`server/cmd/personad-<id>`). No such plugin tree ships in this repository today; the former Telegram and WeChat built-in programs now ship as marketplace extensions (see "Telegram: from built-in extension to extension" and "Marketplace extension: WeChat (`wechat`)" below). `server/plugins/guard_test.go` reads every file of the plugins, their programs and the SDK, whatever its build constraints: it fails when a plugin or its program uses any other code of this repository, and when a plugin is imported by anything but a program of its own: a directory of `server/cmd/` whose code uses only the SDK and that plugin (`_test.go` files may import one). The hub registers it before it runs from a declaration of its own, held to the plugin's by a test.
+The former `server/plugins/<id>` layout bundled separate executables under `server/cmd/personad-<id>`.
+Telegram and WeChat now ship through the marketplace. `server/plugins/guard_test.go` still checks
+SDK isolation and restricts imports of those plugins to their own programs and tests across build constraints.
 
 Three forms: **declarative only** (just a manifest, no code runs), **process extension** (the hub starts a child process that speaks the process extension protocol on stdin / stdout, and may also serve HTTP on a unix socket),
 **remote** (runs elsewhere; the hub attaches to it over a unix socket).
+
+## Extension admission
+
+Contributors and Core reviewers use these questions to decide where a feature belongs and what evidence it needs.
+
+1. **Can an external package deliver the feature?** Develop new vertical features in the
+   [official external extension repository](#official-marketplace) (`nwverse/persona-extensions`) by default.
+   Use existing extension points and granted scopes. Keep business rules in the extension.
+2. **Must it ship with Persona?** Document why an external package cannot meet a hard requirement such as
+   offline first use, startup before installation is possible, or migration of an existing installation.
+   Bundling requires Core approval and an entry on the `builtin_standard` allowlist. Put the program in
+   `server/extensions/<id>`, use the same public SDK as an installed package, and keep production and test
+   code free of `server/internal` imports. [Register it once](../architecture/core-and-modules.md#provider-seams)
+   with `builtinext.RegisterStandard` in `server/internal/modules/all`. Never add a temporary Core implementation.
+   The `internal_temp` inventory can only shrink. Both lists govern review and have no role in runtime routing.
+3. **Is a public capability missing?** Before adding an SDK method, hub RPC, permission or contribution capability,
+   cite a production call site or manifest from each of two independent business domains. Expose only their
+   shared, domain-neutral operation. With one consumer, keep the logic local to its extension.
+4. **Will an existing provider or interface change?** During [handoff and rollback](#moving-a-built-in-provider-to-the-official-marketplace),
+   use the verified installation and host policy in `extension.Registry` to select one active provider.
+   Keep one writer per dataset. A manifest cannot transfer another installation's data or credentials.
+   Retire each compatibility path only when its [`internal/upgrade` ledger](../../server/internal/upgrade/testdata/retirements.json)
+   entry meets the [retirement checks](../protocol/rolling-upgrade-compatibility.md#retirement-checks).
+
+For example, protocol 2 alone cannot retire `/api/v1/todos`. Check GET and POST separately, including
+installed extensions using `ListTodos` or `CreateTodo`. The weekly review importer in
+`server/internal/assistant/reviews/upgrade.go` must still handle restorable historical data.
+Check read-only access after disable independently of client and package upgrades.
 
 ## Who owns what (2026-11-05)
 
@@ -456,7 +486,7 @@ A list of accounts, gateways or similar entries (#9504) is one top-level array. 
 with its title, kind (choices, bounds, machine / launcher), current value and default. `set` takes an object of only the fields to change (an `object` field an object of its own fields; `null` puts a field back to its default),
 is checked against the schema (and, for the built-in Messages extension, its one-Mac rule) before any card, and puts a card on the phone that says each changed field `before → after` (a choice by its title, a machine by its name,
 and the field's `x-confirm` sentence when the change turns it on). Only once approved is it saved, through the same path as Settings › Extensions (the extension restarts); a field the card showed that changed meanwhile
-(on another device) is not overwritten: nothing is saved and the assistant is told to read it again. Secrets never pass through it; manager.json's extensions and development installs are not listed.
+(on another device) is not overwritten: nothing is saved and the assistant is told to read it again. A trusted caller (`docs/assistant/todos.md` "Autonomous trusted callers") that changes only declared scalar fields (a boolean, a number, or a string with listed choices; no secret, connection-section, `x-confirm` or formatted field, no `enabled`, nothing that would unbind a credential, and not in an extension with a meeting switch) gets no card under either orchestration policy, unless a privacy space confirms what leaves the conversation: the change is saved after its autonomy audit entry (`GET /api/v1/assistant/autonomy/audit`), whose rollback restores the previous values only while the extension's configuration is unchanged. Secrets never pass through it; manager.json's extensions and development installs are not listed.
 
 **Switching an extension on or off in a conversation**: every extension the user can switch is also `extension.<id>.enabled` in `persona_settings`, with or without a form.
 `get` says whether it is on, which pack members it would take with it and which enabled extensions depend on it. `set` takes `true` / `false`, or `{"enabled": false, "cascade": true}`
@@ -6557,21 +6587,24 @@ Once the built-in is removed, hubs without the extension have no Telegram connec
 
 ## GitHub: from hub to extension (#2830)
 
-The GitHub connector is moving to extension `github` in official repo `nwverse/persona-extensions`, like Lark (`docs/plans/plan-extensions.md` ("Step 3")): `github` is in `connector.MigratableConnectors`,
-so an installed, enabled extension replaces the hub's own connector; disabling, uninstalling or failure to start restores the hub's. Hubs without the extension behave as before. The id stays, preserving login (device-code token in `connector_secrets`),
-Inbox, knowledge base `github-*` sessions, switches, options and mutes; uninstalling the extension **does not delete** these (the hub's connector still needs them, `hasOwnConnector`).
+The built-in GitHub connector and the signed official package now run the same standard program
+(`server/extensions/github`, #31852). An upgrade or rollback stops and drains the current program
+before starting the next one. Disabling the module or the installation leaves the connector stopped.
+See [Core and modules](../architecture/core-and-modules.md) for the build tags and registration.
 
-- **Login source**: the user's choice remains in hub setting `github_auth` (manager.json `github.auth.from_machine` if unset), passed to the extension after every start via `connector.auth.set`;
-  for a computer's gh login, the extension calls `connector.credentials.gh_token` (`gh_login` permission). `GET/PUT /api/v1/connectors/github/auth` stays unchanged: the hub's own connector queries computers and gh sign-ins (even while sidelined),
-  the extension answers source choice and token scopes (`connector.auth.get`), no app changes needed.
-- **Settings**: app-edited Inbox settings (`options.*`) remain on the hub by id, passed back after every extension start; unedited settings initially use the hub's own copy (including manager.json `github.inbox`).
-  manager.json `github.proxy` and `github.auth.host` migrate on first takeover into extension `proxy` and `host` (once only, never overwriting user input, `github.migrated_to_extension`).
-- Hub code reading the GitHub account (avatar tiers) should use connector status, not concrete types. Today it reads only the hub's own connector (#6077).
-- Still undone: remove the hub's own GitHub connector (separate issue after a period of real-hub validation).
+The Manager owns the selected source (`github_auth`) and the existing
+`GET/PUT /api/v1/connectors/github/auth` route. It checks computer logins for the owner and gives the
+program access only to the selected computer and host, subject to the `gh_login` grant. Login, Inbox,
+archive, subscriptions and sent records keep their `github` identity. The Manager replays the selected source
+and connector preferences before polling. It imports legacy `github.proxy` and `github.auth.host` once
+per install and respects subsequent edits. The program answers `connector.auth.get` and reports its
+account through connector status.
 
 ### Validating the takeover on a real hub (#6062)
 
-Before the hub's own GitHub connector is removed, run this on a real hub, against the latest personad and the latest `github` extension. Record both versions. Every case passing means the separate removal issue can start. The known bugs referenced below (#6077, #6107) must be fixed first and their checks run again. Where a case says "record", write down what happened; if it differs from what is expected, file an issue.
+The following checklist documents the historical migration from the in-process connector.
+Its fallback steps apply only to those older builds. For current upgrades, use the signed package
+and rollback tests in `server/internal/extmgr/github_handoff_test.go`.
 
 The cases run in order, and each starts from the state the one before leaves. Where a case changes something the next ones rely on, it ends with a step putting it back.
 
@@ -7006,6 +7039,7 @@ can set addresses, keys and switches; admin has a switch too:
 | `tts_model` | Optional TTS `model` value; empty sends `"default"`. Also accepted in manager.json |
 | `tts_default_voice` | Optional fallback voice id (`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`), always included and marked default in `GET /voices` while TTS is configured. Also accepted in manager.json |
 | `tts_sample_rate` | Optional fallback PCM sample rate (`8000`–`48000` Hz) when the TTS response omits a rate header. Also accepted in manager.json |
+| `tts_send_language` | Optional boolean (default `true`): include an optional ISO 639-1 `language` hint (`ja` or `zh`) inferred per reply in TTS requests; set to `false` to omit it. Also accepted in manager.json |
 | Secret `key` | API key sent as `Authorization: Bearer`; encrypted with `secret.key` in `plugin_secrets`, write-only, endpoint reports only "set" |
 | Secret `tts_key` | Optional Bearer key sent to the form's `tts_url`; write-only secret in `plugin_secrets` (never manager.json). Kept when `tts_url` changes or is cleared, as `key` is when `url` is (#17843, #28946) |
 | `avatar_url` | Optional talking-head avatar service's start endpoint (`http://` or `https://`, no userinfo, query or fragment; #29340, `docs/assistant/voice.md` 5.13). Empty: no avatar. Form only. The avatar's portrait comes from `GET <avatar_url>/poster` when the service has it (5.13, "Poster") |

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -157,7 +158,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		edit := edits[i]
 		task := &p.Tasks[i]
 		before := *task
-		applyPlanEdit(task, edit)
+		if err := applyPlanEdit(task, edit); err != nil {
+			return nil, planInvalid{err}
+		}
 		if before.OwnerStep == ownerStepIrreversible && irreversibleScopeChanged(before, *task, edit) {
 			return nil, planInvalid{i18n.Err("assistant-tasks.irreversible_plan_scope_changed")}
 		}
@@ -181,7 +184,11 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			return nil, planInvalid{errors.New("close_tab_on_accept requires a new to-do from this plan")}
 		}
 		if task.Parent == "" { // Recheck waiting cards against the current to-do before resolving permissions.
-			if err := s.takeOver(ctx, p.Conversation, task, false); err != nil {
+			takeCtx := ctx
+			if ownerStarts(ctx) && task.ProposalDigest != "" && task.ReuseTodo != "" {
+				takeCtx = context.WithValue(ctx, ownerBackendTodoKey{}, task.ReuseTodo)
+			}
+			if err := s.takeOver(takeCtx, p.Conversation, task, false); err != nil {
 				return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
 			}
 		}
@@ -391,7 +398,11 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if t.ReuseTodo != "" {
 			// The todo is already there with its own title, notes and task card in the conversation's feed (a Lark topic
 			// opened it): the task runs on it, and nothing is made or shown twice.
-			todo, err = s.takeTodoForTask(ctx, p.ID, p.Conversation, t)
+			takeCtx := ctx
+			if ownerStarts(ctx) && t.ProposalDigest != "" {
+				takeCtx = context.WithValue(ctx, ownerBackendTodoKey{}, t.ReuseTodo)
+			}
+			todo, err = s.takeTodoForTask(takeCtx, p.ID, p.Conversation, t)
 			if err != nil {
 				t.Error = err.Error()
 				s.rejectPlannedHandoff(ctx, t, err)
@@ -476,6 +487,47 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		t.TodoID = todo.ID
 		t.TodoWriteSeq = s.trevision.writes.Load()
+		// A plan that asked for a collaboration-role pipeline creates its durable document as part of the same start.
+		// A newly launched Stage 0 uses that stage's prompt, runtime and model as the Agent's first message; a reused,
+		// already linked to-do gets the prompt through the production dispatch path.
+		if spec, enabled := rolepipeline.StartRequest(t.RolePipeline, s.collaborationRoles(ctx)); enabled && s.rolePipelineOn(ctx) {
+			var saved *assistantwire.RolePipeline
+			if t.ReuseTodo == "" {
+				saved, err = s.createRolePipelineDocument(ctx, todo, spec, time.Now())
+			} else {
+				saved, err = s.createRolePipeline(ctx, todo, spec, time.Now())
+			}
+			if err != nil {
+				t.Error = err.Error()
+				s.logf("task %s: create its collaboration pipeline: %v", todo.ID, err)
+				held := t.ReuseTodo
+				if held == "" && t.InboxItem != "" {
+					held = todo.ID
+				}
+				s.releaseTakenTodo(held)
+				continue
+			}
+			if t.ReuseTodo == "" && saved != nil && len(saved.Stages) > 0 {
+				stage := saved.Stages[0]
+				t.rolePrompt, t.roleInitial = stage.Prompt, true
+				// The stage's @role goes through the live /model-roles candidate chain, like every task dispatch:
+				// its real launcher, runtime, channel, model, effort and ordered candidates reach the first start.
+				t.Tier = ""
+				if pick, perr := s.models().PickTierCandidate(ctx, string(stage.Role), models.TierFacts{Machine: t.Machine}); perr == nil {
+					t.Tier, t.Launcher, t.Runtime, t.Model = pick.Name, pick.Tier.Launcher, pick.Tier.Runtime, pick.Tier.Model
+					t.Effort, t.Channel, t.Speed = pick.Tier.Effort, pick.Tier.Channel, pick.Tier.Speed
+				} else {
+					t.Launcher, t.Runtime, t.Model = stage.Launcher, stage.Runtime, stage.Model
+					t.Effort, t.Channel, t.Speed = "", "", ""
+				}
+				if stage.ReadOnly {
+					t.Readonly, t.Permission = true, "plan"
+				}
+				if stage.Worktree && !t.usesPreparedWorkspace() && (t.Workspace == nil || t.Workspace.Mode != workspaceNew) {
+					t.Workspace = &TaskWorkspace{Mode: workspaceNew}
+				}
+			}
+		}
 		if t.RequestGate != "" {
 			// Persist the approved edges, including edges inherited from a reused to-do.
 			t.After = cleanIDs(slices.Concat(t.After, todo.After))
@@ -1141,7 +1193,7 @@ func runtimeSessionBusy(c proto.Session) bool {
 		c.State == proto.StateWorking ||
 		c.State == proto.StateNeedsYou ||
 		c.BackgroundWorking ||
-		len(c.Background) > 0 ||
+		c.BlockingBackgroundCount() > 0 ||
 		len(c.Queued) > 0
 }
 
@@ -1753,6 +1805,19 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		// (#6540) reaches here after taskStartTimeout, and a database write on that context fails at once, which
 		// would fail the task although its agent is running. The link gets its own time, like the bookkeeping below.
 		linkCtx, linkCancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+		if t.roleInitial {
+			if p, perr := s.loadRolePipeline(linkCtx, t.TodoID); perr == nil && p != nil && len(p.Stages) > 0 {
+				stage := p.Stages[0]
+				launcher, model, effort := "", stage.Model, ""
+				if t.Dispatch != nil {
+					launcher, model, effort = t.Dispatch.Launcher, cmp.Or(t.Dispatch.Model, model), t.Dispatch.Effort
+				}
+				s.bindRoleStageSession(linkCtx, t.TodoID, assistantwire.RolePipelineStageSession{StageIndex: 0,
+					MachineID: assistantwire.RolePipelineMachineID(mid), SessionID: assistantwire.RolePipelineSessionID(sid), Agent: t.startedAgent,
+					Launcher: launcher, Model: model, Effort: effort, Cwd: t.Cwd, ReadOnly: stage.ReadOnly,
+					Worktree: t.Workspace != nil && t.Workspace.Mode == workspaceNew}, time.Now())
+			}
+		}
 		if t.TerminalTarget.Machine != "" {
 			if saveErr := s.patchPlanTask(linkCtx, planID, i, func(pt *PlanTask) {
 				if pt.TodoID == t.TodoID && pt.CloseTabOnAccept && pt.TerminalCleanup == "" && pt.TerminalTarget.Machine == "" {

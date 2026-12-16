@@ -17,26 +17,17 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// blockingSendHub wraps Hub to pause specific assistant.send RPCs on channels (no fixed sleeps).
-type blockingSendHub struct {
-	Hub
-	mu     sync.Mutex
-	onSend func(ctx context.Context, sessionID string)
-}
-
-func (b *blockingSendHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-	if p.Method == DeviceAssistantSend {
-		var args map[string]any
-		_ = json.Unmarshal(p.Params, &args)
-		sid, _ := args["session_id"].(string)
-		b.mu.Lock()
-		fn := b.onSend
-		b.mu.Unlock()
-		if fn != nil {
-			fn(ctx, sid)
+// blockingSendHub wraps hub to pause specific assistant.send RPCs on channels (no fixed sleeps).
+func blockingSendHub(hub Hub, onSend func(ctx context.Context, sessionID string)) *hubOver {
+	return &hubOver{Hub: hub, deviceCall: func(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+		if p.Method == DeviceAssistantSend {
+			var args map[string]any
+			_ = json.Unmarshal(p.Params, &args)
+			sid, _ := args["session_id"].(string)
+			onSend(ctx, sid)
 		}
-	}
-	return b.Hub.DeviceCall(ctx, p)
+		return hub.DeviceCall(ctx, p)
+	}}
 }
 
 type testWriterLeaseState struct {
@@ -54,6 +45,9 @@ type casTestStore struct {
 	revs  map[string]int64
 	lease *testWriterLeaseState
 	now   func() time.Time
+	// compare and update run first in CompareSettingRevision and UpdateSetting, failing them with their error (nil: none).
+	compare func(ctx context.Context, key string, rev int64, v any) error
+	update  func(key string) error
 }
 
 func newCASTestStore() *casTestStore {
@@ -269,8 +263,22 @@ func (s *casTestStore) SettingWithRevision(ctx context.Context, key string, out 
 	return s.revs[key], true, err
 }
 
-func (s *casTestStore) CompareSettingRevision(_ context.Context, key string, expectedRev int64, v any) (int64, bool, error) {
+func (s *casTestStore) CompareSettingRevision(ctx context.Context, key string, expectedRev int64, v any) (int64, bool, error) {
+	if s.compare != nil {
+		if err := s.compare(ctx, key, expectedRev, v); err != nil {
+			return 0, false, err
+		}
+	}
 	return s.compareSettingRevisionWithLease(nil, key, expectedRev, v)
+}
+
+func (s *casTestStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	if s.update != nil {
+		if err := s.update(key); err != nil {
+			return nil, err
+		}
+	}
+	return s.memStore.UpdateSetting(ctx, key, edit)
 }
 
 func (s *casTestStore) compareSettingRevisionWithLease(l *db.ManagerWriterLease, key string, expectedRev int64, v any) (int64, bool, error) {
@@ -738,7 +746,7 @@ func newDrainTestHarness(t *testing.T, taskID, taskTitle, relayText string) *dra
 	var schedOnce, relayOnce, relOnce sync.Once
 	releaseAll := func() { relOnce.Do(func() { close(releaseSched); close(releaseRelay) }) }
 	t.Cleanup(releaseAll)
-	hub := &blockingSendHub{Hub: baseHub, onSend: func(_ context.Context, sid string) {
+	hub := blockingSendHub(baseHub, func(_ context.Context, sid string) {
 		switch sid {
 		case "conv-sched":
 			schedOnce.Do(func() { close(schedEntered) })
@@ -747,7 +755,7 @@ func newDrainTestHarness(t *testing.T, taskID, taskTitle, relayText string) *dra
 			relayOnce.Do(func() { close(relayEntered) })
 			<-releaseRelay
 		}
-	}}
+	})
 	past := time.Now().Add(-time.Minute).UTC()
 	if err := st.PutSetting(t.Context(), schedule.TasksKey, []schedule.Task{{
 		ID: taskID, Title: taskTitle, Prompt: "Check status", Repeat: schedule.RepeatOnce, At: past, Enabled: true,
@@ -876,11 +884,11 @@ func TestStartupSweepDrainsRelaysImmediatelyWithoutTickDelay(t *testing.T) {
 	baseHub.known["conv-startup"] = true
 	sent := make(chan struct{})
 	var sentOnce sync.Once
-	hub := &blockingSendHub{Hub: baseHub, onSend: func(_ context.Context, sid string) {
+	hub := blockingSendHub(baseHub, func(_ context.Context, sid string) {
 		if sid == "conv-startup" {
 			sentOnce.Do(func() { close(sent) })
 		}
-	}}
+	})
 	s := newServiceOnOpts(t, baseHub, st, Options{Hub: hub})
 	if _, err := s.queueRelayDurable("conv-startup", relayMsg{
 		From: "sender", FromTitle: "Sender", Tool: "conversation_send", Text: "startup catchup", At: time.Now().Add(-time.Minute).UTC(),

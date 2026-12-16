@@ -53,7 +53,7 @@ var componentHooks = []struct {
 	{"internal/assistant/sessionreview/hooks.go", 16}, // the root's session review tests: the book's key and stored form, a review's id prefix, the send answer, the delivery mark, two answered states, a lost write's error, a restart's forgetting, the runs a turn end holds, a review written, failed, finished or answered, and two lookups (#7891)
 	{"internal/assistant/healthtell/hooks.go", 6},     // the root's Tell Health tests: a round and a delivery on their own store, the store's interface, the training chat's setting and pointer, and the retry interval (#7891)
 	{"internal/assistant/task/recovery/hooks.go", 1},  // the root's restart recovery test: the delivery's session check (#7891)
-	{"internal/assistant/notifygate/hooks.go", 1},     // the root's live-round test: the owner-subscribed task the gate finds for a conversation (#7891)
+	{"internal/assistant/notifygate/hooks.go", 2},     // the root's live-round test: the owner-subscribed task the gate finds for a conversation; the root's quiet tests: the low-distraction switch's override (#7891)
 	{"internal/assistant/infotag/hooks.go", 2},        // the root's tagging tests: the turn's budget, and a conversation tagged by the model, an agent or the user (#7891)
 	{"internal/assistant/suggestnext/hooks.go", 2},    // the root's suggestion tests: the call-end knob and the reported step (#7891)
 	// the root's category tests: the model's pick they fake, the idle queue they wait for and a model call of their
@@ -114,6 +114,15 @@ var componentHooks = []struct {
 	{"internal/assistant/nativearchive/hooks.go", 4},
 	// the root's reversible settings test: which cards an extension's token is not shown (#7891)
 	{"internal/assistant/feed/hooks.go", 1},
+	// the root's ledger tests: the node's answer to the same-machine proof (#7891)
+	{"internal/assistant/entries/hooks.go", 1},
+	// the root's meeting room test: the recordings at a calendar item (#7891)
+	{"internal/assistant/kbtools/hooks.go", 1},
+	// the root's Agents display, list view, naming, highlights and Lark card tests: the six settings keys they seed
+	// and read; its Agent-introduced Unread tests: the quiet mode's cache they read and set (#7891)
+	{"internal/assistant/agentprefs/hooks.go", 8},
+	// the root's card decision tests: a card's scope, tags and expiry, and how long a decision is kept (#7891)
+	{"internal/assistant/entrysources/hooks.go", 2},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +

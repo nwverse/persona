@@ -7,7 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,8 +34,8 @@ func TestFollowHandoffsHoldAFailedTargetForAWhile(t *testing.T) {
 	}
 }
 
-func testSegment(id string, ordinal int, machine, sid, engine, launcher, state string) conversationlog.Segment {
-	var s conversationlog.Segment
+func testSegment(id string, ordinal int, machine, sid, engine, launcher, state string) logwire.Segment {
+	var s logwire.Segment
 	s.ID, s.Ordinal, s.MachineID, s.SessionID = id, ordinal, machine, sid
 	s.Engine, s.Launcher, s.State = engine, launcher, state
 	return s
@@ -52,7 +52,7 @@ func TestPlanFollowHandoffMultiStageUsesActiveSegmentNotRoot(t *testing.T) {
 		}
 		lc := &db.LogicalConversation{
 			MachineID: "server", SessionID: "lead-multi", Epoch: 2,
-			Segments: []conversationlog.Segment{
+			Segments: []logwire.Segment{
 				testSegment("seg-1", 1, "server", "lead-multi", "agy|runtime:agy", "agy", "retired"),
 				testSegment("seg-2", 2, "worker-b", "phys-claude", "claude", "claude", "active"),
 			},
@@ -72,7 +72,7 @@ func TestPlanFollowHandoffMultiStageUsesActiveSegmentNotRoot(t *testing.T) {
 		rootRow := proto.Session{SessionID: "lead-multi", MachineID: "server", Assistant: true, Agent: "claude", Launcher: "claude"}
 		lc := &db.LogicalConversation{
 			MachineID: "server", SessionID: "lead-multi", Epoch: 2,
-			Segments: []conversationlog.Segment{
+			Segments: []logwire.Segment{
 				testSegment("seg-1", 1, "server", "lead-multi", "claude", "claude", "retired"),
 				testSegment("seg-2", 2, "server", "phys-agy", "agy|runtime:agy", "agy", "active"),
 			},
@@ -92,7 +92,7 @@ func TestPlanFollowHandoffMultiStageUsesActiveSegmentNotRoot(t *testing.T) {
 		lc := &db.LogicalConversation{
 			MachineID: "server", SessionID: "lead-multi", Epoch: 2,
 			Switch: &db.ConversationSwitch{OperationID: "in-flight", Phase: "preparing"},
-			Segments: []conversationlog.Segment{
+			Segments: []logwire.Segment{
 				testSegment("seg-2", 2, "server", "phys-claude", "claude", "claude", "active"),
 			},
 		}
@@ -159,7 +159,7 @@ func TestPlanFollowHandoffSupportsRuntimeBidirectionalAndRejectsExternal(t *test
 	}
 	extSeg := &db.LogicalConversation{
 		MachineID: "server", SessionID: "chat-ext-seg", Epoch: 2,
-		Segments: []conversationlog.Segment{
+		Segments: []logwire.Segment{
 			testSegment("seg-2", 2, "server", "phys-ext", "claude|external:"+extName, extName, "active"),
 		},
 	}
@@ -218,5 +218,72 @@ func TestPlanLogicalLeadPin(t *testing.T) {
 	extName := proto.ExternalLauncherName("adapter", "demo")
 	if _, ok := convswitch.PlanLogicalLeadPin("server", "server", extName, "claude|external:"+extName, "", "claude", "claude-pinned", "", agents, sameEngine); ok {
 		t.Fatal("external segment must not apply direction pin")
+	}
+}
+
+func TestPlanFollowHandoffWithSourceCrossesSameKindRuntimeBoundary(t *testing.T) {
+	now := time.Unix(4000, 0)
+	agents := func(_ string, l string) string {
+		switch l {
+		case "claude", "team-api", "runtime", "runtime-alias", "runtime-two":
+			return "claude"
+		}
+		return l
+	}
+	sources := func(_ string, l string) string {
+		switch l {
+		case "runtime", "runtime-alias":
+			return "runtime"
+		case "runtime-two":
+			return "runtime-two"
+		}
+		return ""
+	}
+
+	nativeRow := proto.Session{SessionID: "main", MachineID: "server", Assistant: true, Agent: "claude", Launcher: "claude"}
+	// Native claude -> same-kind runtime launcher without an explicit model requires a segment handoff.
+	req, ok := convswitch.PlanFollowHandoffWithSource("server", "main", nativeRow, true, nil,
+		assistantwire.ModelBinding{Provider: "launcher.runtime"}, true, now, nil, agents, sources)
+	if !ok || req.Launcher != "runtime" || req.Model != "" || req.ExpectedEpoch != 1 || !req.FollowsDefault {
+		t.Fatalf("native claude -> runtime: ok=%v req=%+v", ok, req)
+	}
+
+	// Native claude -> native/managed claude launcher keeps switching in place (no segment handoff).
+	if _, ok := convswitch.PlanFollowHandoffWithSource("server", "main", nativeRow, true, nil,
+		assistantwire.ModelBinding{Provider: "launcher.team-api"}, true, now, nil, agents, sources); ok {
+		t.Fatal("native claude -> native/managed claude must not start a segment handoff")
+	}
+
+	// Runtime claude -> native claude or another runtime instance requires a segment handoff.
+	rtRow := proto.Session{
+		SessionID: "main", MachineID: "server", Assistant: true, Agent: "claude",
+		Launcher: "runtime", SourceKind: proto.SourceRuntime, SourceInstanceID: "runtime",
+	}
+	for _, target := range []string{"claude", "runtime-two"} {
+		req, ok := convswitch.PlanFollowHandoffWithSource("server", "main", rtRow, true, nil,
+			assistantwire.ModelBinding{Provider: "launcher." + target}, true, now, nil, agents, sources)
+		if !ok || req.Launcher != target || !req.FollowsDefault {
+			t.Fatalf("runtime -> %s: ok=%v req=%+v", target, ok, req)
+		}
+	}
+
+	// Runtime claude -> alias on the same runtime instance stays in place.
+	if _, ok := convswitch.PlanFollowHandoffWithSource("server", "main", rtRow, true, nil,
+		assistantwire.ModelBinding{Provider: "launcher.runtime-alias"}, true, now, nil, agents, sources); ok {
+		t.Fatal("same runtime instance alias must not start a segment handoff")
+	}
+
+	// Multi-stage active segment uses segment engine runtime identity.
+	lc := &db.LogicalConversation{
+		MachineID: "server", SessionID: "main", Epoch: 2,
+		Segments: []logwire.Segment{
+			testSegment("seg-1", 1, "server", "main", "claude", "claude", "retired"),
+			testSegment("seg-2", 2, "server", "phys-rt", "claude|runtime:runtime", "runtime", "active"),
+		},
+	}
+	req, ok = convswitch.PlanFollowHandoffWithSource("server", "main", nativeRow, true, lc,
+		assistantwire.ModelBinding{Provider: "launcher.claude"}, true, now, nil, agents, sources)
+	if !ok || req.ExpectedEpoch != 2 || req.Launcher != "claude" || !req.FollowsDefault {
+		t.Fatalf("multi-stage runtime -> native claude: ok=%v req=%+v", ok, req)
 	}
 }

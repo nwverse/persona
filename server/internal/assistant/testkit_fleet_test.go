@@ -31,8 +31,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
 	"github.com/nwverse/persona/server/internal/assistant/sharedresources"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/chatsearch"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -985,7 +985,6 @@ func (o *fleetOver) UpdateTaskPlan(ctx context.Context, id, from, to string, tas
 	return o.fleetMem.UpdateTaskPlan(ctx, id, from, to, tasks, at)
 }
 
-// fleetTest is a manager with the fleet on: s, its devices d, its hub f, its store st.
 type fleetTest struct {
 	t      *testing.T
 	s      *Service
@@ -993,6 +992,10 @@ type fleetTest struct {
 	f      *fakeHub
 	st     *fleetMem
 	cancel context.CancelFunc
+}
+
+func (s *Service) snapshotWithCards(ctx context.Context) Snapshot {
+	return s.addSnapshotCards(ctx, s.snapshot(ctx))
 }
 
 func (s *Service) fleetTakeSnapshot(snap Snapshot) {
@@ -1012,7 +1015,6 @@ func newFleetTest(t *testing.T, modulesOff ...string) *fleetTest {
 	return &fleetTest{t: t, s: s, d: d, f: f, st: st}
 }
 
-// newFleetTestNoStore is newFleetTest without a database.
 func newFleetTestNoStore(t *testing.T) *fleetTest {
 	t.Helper()
 	f := newFakeHub()
@@ -1021,8 +1023,6 @@ func newFleetTestNoStore(t *testing.T) *fleetTest {
 	s := New(Options{Hub: f, Logf: testLogf(t), Devices: d})
 	return &fleetTest{t: t, s: s, d: d, f: f}
 }
-
-// event is a node's event on machine as the devices hand it over.
 func (ft *fleetTest) event(machine, name string, params any) bool {
 	b, _ := json.Marshal(params)
 	return ft.s.NodeEvent(machine, name, b)
@@ -1276,6 +1276,7 @@ type memA2AStore struct {
 	mu            sync.Mutex
 	rows          map[string]db.A2ARow
 	launchQueries int
+	onReady       func(ctx context.Context) // runs first in each A2AReady (nil: none)
 }
 
 func newMemA2AStore() *memA2AStore {
@@ -1387,7 +1388,12 @@ func (m *memA2AStore) A2AClaim(_ context.Context, limit int) ([]db.A2ARow, error
 	return out, nil
 }
 
-func (m *memA2AStore) A2AReady(_ context.Context, _, _ string) error { return nil }
+func (m *memA2AStore) A2AReady(ctx context.Context, _, _ string) error {
+	if m.onReady != nil {
+		m.onReady(ctx)
+	}
+	return nil
+}
 
 func (m *memA2AStore) A2ADispatches(_ context.Context, owner, machine, session string, since time.Time) ([]db.A2ARow, error) {
 	m.mu.Lock()
@@ -1714,6 +1720,18 @@ type planMemStore struct {
 	pmu   sync.Mutex
 	plans map[string]db.TaskPlanRow
 	feed  []db.FeedRow
+	onPut func(key string, v any) // sees each PutSetting before memStore writes it (nil: none)
+	// onTaskPlan runs first in each TaskPlan, and onTaskPlansByID in each TaskPlansByID, which fails with its error
+	// (nil: none).
+	onTaskPlan      func(ctx context.Context)
+	onTaskPlansByID func(ctx context.Context, ids []string) error
+}
+
+func (m *planMemStore) PutSetting(ctx context.Context, key string, v any) error {
+	if m.onPut != nil {
+		m.onPut(key, v)
+	}
+	return m.memStore.PutSetting(ctx, key, v)
 }
 
 func (m *planMemStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error {
@@ -1723,7 +1741,10 @@ func (m *planMemStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error
 	return nil
 }
 
-func (m *planMemStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
+func (m *planMemStore) TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error) {
+	if m.onTaskPlan != nil {
+		m.onTaskPlan(ctx)
+	}
 	m.pmu.Lock()
 	defer m.pmu.Unlock()
 	p, ok := m.plans[id]
@@ -1745,7 +1766,12 @@ func (m *planMemStore) TaskPlans(_ context.Context, conversation string) ([]db.T
 	return out, nil
 }
 
-func (m *planMemStore) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+func (m *planMemStore) TaskPlansByID(ctx context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	if m.onTaskPlansByID != nil {
+		if err := m.onTaskPlansByID(ctx, ids); err != nil {
+			return nil, err
+		}
+	}
 	m.pmu.Lock()
 	defer m.pmu.Unlock()
 	var out []db.TaskPlanRow
@@ -2074,7 +2100,7 @@ func waitAgentTabNaming(t *testing.T, s *Service) {
 // agentTasksOn turns assistant.agent_tasks on.
 func agentTasksOn(t *testing.T, s *Service) {
 	t.Helper()
-	setSettings(t, s, func(v *Settings) { v.AgentTasks = new(true) })
+	setSettings(t, s, func(v *Settings) { v.AgentTasks = ptr(true) })
 }
 
 func closeOnEnd(t *testing.T, s *Service, on bool) {
@@ -2622,9 +2648,13 @@ func (*restoredTodoCIStore) ListTodoSources(context.Context) (map[string]db.Todo
 type failingDeferredWorkStore struct {
 	workMemStore
 	fail bool
+	held func() // runs first in each PutSessionWork (nil: none)
 }
 
 func (s *failingDeferredWorkStore) PutSessionWork(ctx context.Context, w db.SessionWork) error {
+	if s.held != nil {
+		s.held()
+	}
 	if s.fail {
 		return errors.New("database unavailable")
 	}
@@ -2799,6 +2829,25 @@ type workMemStore struct {
 	// eventLag makes each event insert take this long, as a database round trip does (the service writes them
 	// in the background, #4179).
 	eventLag time.Duration
+	// putSetting runs first in each PutSetting, failing it with its error (nil: none); failBatch fails each PutSettings.
+	putSetting func(ctx context.Context, key string) error
+	failBatch  atomic.Bool
+}
+
+func (m *workMemStore) PutSetting(ctx context.Context, key string, value any) error {
+	if m.putSetting != nil {
+		if err := m.putSetting(ctx, key); err != nil {
+			return err
+		}
+	}
+	return m.memStore.PutSetting(ctx, key, value)
+}
+
+func (m *workMemStore) PutSettings(ctx context.Context, values map[string]any) error {
+	if m.failBatch.Load() {
+		return errors.New("atomic settings write failed")
+	}
+	return m.memStore.PutSettings(ctx, values)
 }
 
 func (m *workMemStore) PutSessionWork(_ context.Context, w db.SessionWork) error {
@@ -3953,7 +4002,7 @@ func (s *logicalRouteMemStore) BeginConversationSwitch(ctx context.Context, m, i
 	return s.logical.BeginConversationSwitch(ctx, m, id, sw)
 }
 
-func (s *logicalRouteMemStore) PrepareConversationSegment(ctx context.Context, m, id, op string, seg conversationlog.Segment, route db.SegmentRoute, frozen int) error {
+func (s *logicalRouteMemStore) PrepareConversationSegment(ctx context.Context, m, id, op string, seg logwire.Segment, route db.SegmentRoute, frozen int) error {
 	return s.logical.PrepareConversationSegment(ctx, m, id, op, seg, route, frozen)
 }
 
@@ -4192,7 +4241,7 @@ func (st *logicalSpaceMemStore) BeginConversationSwitch(context.Context, string,
 	return nil
 }
 
-func (st *logicalSpaceMemStore) PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, db.SegmentRoute, int) error {
+func (st *logicalSpaceMemStore) PrepareConversationSegment(context.Context, string, string, string, logwire.Segment, db.SegmentRoute, int) error {
 	return nil
 }
 
@@ -4234,11 +4283,9 @@ func (st *logicalSpaceMemStore) ResolveConversationInput(context.Context, string
 	return nil
 }
 
-// placeholderSegment is one segment of switchedLogical, built from the documented zero (archguard's out-literal rule).
-func placeholderSegment(id string, ordinal int, machine, session, engine, state string) conversationlog.Segment {
-	var s conversationlog.Segment
-	s.ID, s.Ordinal, s.MachineID, s.SessionID, s.Engine, s.State = id, ordinal, machine, session, engine, state
-	return s
+// placeholderSegment is one segment of switchedLogical.
+func placeholderSegment(id string, ordinal int, machine, session, engine, state string) logwire.Segment {
+	return logwire.Segment{ID: id, Ordinal: ordinal, MachineID: machine, SessionID: session, Engine: engine, State: state}
 }
 
 // agyTurn is a conversation switched from Claude Code (segment one, frozen at line 6) to agy (segment two, from
@@ -4320,7 +4367,7 @@ func (x *agyTurn) renumber() {
 
 func (x *agyTurn) searchHits(t *testing.T, word string) int {
 	t.Helper()
-	rows, err := x.d.SearchAssistantItems(t.Context(), []string{"server"}, []string{"side-chat"}, chatsearch.Words(word), 10)
+	rows, err := x.d.SearchAssistantItems(t.Context(), []string{"server"}, []string{"side-chat"}, searchtext.Words(word), 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4405,8 +4452,8 @@ func logicalPair(t *testing.T, engine string, source ...string) (*Service, *fake
 	return s, f, d, c
 }
 
-func logicalFixtureTarget(engine string) conversationlog.Segment {
-	return conversationlog.Segment{ID: "two", MachineID: "server", SessionID: "target-chat", Engine: engine, SourceHistory: "h2", Launcher: engine, Model: "target-model", Effort: "medium"}
+func logicalFixtureTarget(engine string) logwire.Segment {
+	return logwire.Segment{ID: "two", MachineID: "server", SessionID: "target-chat", Engine: engine, SourceHistory: "h2", Launcher: engine, Model: "target-model", Effort: "medium"}
 }
 
 func activatePair(t *testing.T, d *db.DB) *db.LogicalConversation {

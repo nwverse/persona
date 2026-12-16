@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -151,7 +152,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			continue
 		}
 		if !onList[id] { // a pane on Claude's agents list stays idle: the transcript is its parked session's (claudebg.go)
-			a.AgentStatus = n.liveStatus(id, a, now)
+			a.AgentStatus = n.liveStatusIn(id, a, now, pass)
 		}
 		s := proto.Session{
 			SessionID: id, Cwd: cwd, Status: a.AgentStatus, PaneID: a.PaneID, TabID: a.TabID,
@@ -484,6 +485,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 						u.turn.lastText = companionPreview.text
 					}
 					n.applyAgyTurnEvidence(&s, conversation, u.turn)
+					if len(u.subagents) > 0 {
+						s.Subagents = agysubagent.Apply(s.SessionID, agyStopped(s.Status), u.subagents, now)
+					}
 				} else if s.LastText == "" && companionPreview.text != "" && n.agyConversation(id, a.PaneID) == conversation {
 					s.LastText = companionPreview.text
 				}
@@ -631,8 +635,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					// The companion streams a reply; its landed steps are still what the row shows as activity (#26900).
 					// The switch suppresses only this transcript-derived step overlay, never activity supplied by the
 					// companion itself. With no step to show, that companion activity stays as it was.
-					if u, readable := n.agyTranscriptMetaForList(conversation, pass); readable && u.turn.activity != "" && !n.live.agyOff.Load() {
-						n.applyAgyActivity(s, u.turn)
+					if u, readable := n.agyTranscriptMetaForList(conversation, pass); readable {
+						if u.turn.activity != "" && !n.live.agyOff.Load() {
+							n.applyAgyActivity(s, u.turn)
+						}
+						if len(s.Subagents) == 0 && len(u.subagents) > 0 {
+							s.Subagents = agysubagent.Apply(s.SessionID, agyStopped(s.Status), u.subagents, now)
+						}
 					}
 				}
 			}
@@ -666,7 +675,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			n.traexRefreshHistory(id)
 		}
 	}
-	for _, s := range n.traexSessions(seen) {
+	for _, s := range n.traexSessionsIn(seen, pass) {
 		out = append(out, s)
 		seen[s.SessionID] = true
 	}
@@ -745,20 +754,23 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			continue
 		}
 		if s.Status == proto.StatusWorking && (s.Agent == "" || s.Agent == "claude" || s.Agent == "codex") {
-			s.ToolLoop = n.toolLoopOf(s.SessionID)
+			s.ToolLoop = n.toolLoopOfIn(s.SessionID, pass)
 		}
 		// The row leaves with a title it can show (#16343): whatever source named it may hold a whole opening prompt,
 		// which the list would otherwise carry everywhere. Every lookup by title above has read the whole one already.
 		s.Title = transcript.ListTitle(s.Title)
 		if pass == nil || !pass.unavailable[s.SessionID] {
-			s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-			fillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
-			// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
-			// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
-			// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.
-			if a, live := agents[s.SessionID]; live {
-				fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
-			}
+			_, live := agents[s.SessionID]
+			n.enrichListedWorkspace(s, live, func() {
+				s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
+				fillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
+				// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
+				// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
+				// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.
+				if a, live := agents[s.SessionID]; live {
+					fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
+				}
+			})
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)
 			if !s.CanFork && s.SourceKind == proto.SourceRuntime {
 				clearForkCap(s)
@@ -805,13 +817,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	linkHostChildren(out, agents)            // herdr's sub-agent terminals under the pane that started them
 	linkOrcaBotRuns(out, n.orcaBotHomes())   // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
 	placeClaudeDesktop(out, origins, n.home) // and in their projects (#8521)
-	n.joinFolderSpaces(out)                  // one folder, one space, whichever app placed a session there (folderspace.go)
+	n.joinFolderSpaces(out, agents)          // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
 		n.noteCheckpointEnds(out)
 	}
 	n.attachSessionRoutes(out, agents)
 	if probe := n.foregroundStall.observe(out, now, func(s *proto.Session) bool {
-		return pass != nil && pass.unavailable[s.SessionID] || n.foregroundStallWaitsForInput(s.SessionID)
+		return pass != nil && pass.unavailable[s.SessionID] || n.waitsForInput(s.SessionID)
 	}); probe != nil {
 		go n.captureForegroundStall(probe)
 	}
@@ -838,7 +850,9 @@ func sortNewestFirst(list []proto.Session) {
 	for i := range order {
 		order[i] = int32(i)
 	}
-	slices.SortStableFunc(order, func(a, b int32) int { return list[b].UpdatedAt.Compare(list[a].UpdatedAt) })
+	slices.SortStableFunc(order, func(a, b int32) int {
+		return cmp.Or(list[b].UpdatedAt.Compare(list[a].UpdatedAt), cmp.Compare(list[a].SessionID, list[b].SessionID))
+	})
 	// Row i takes the row at order[i]: each cycle of the permutation is followed once, its first row held aside.
 	for i := range order {
 		if order[i] < 0 || int(order[i]) == i {

@@ -180,6 +180,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+
 describe("TaskWorkspaceBoard", () => {
   it("folds loose tasks and history and shows only actionable focused tabs", async () => {
     localStorage.setItem("persona.labs.focused_directions", "1");
@@ -1872,8 +1873,8 @@ describe("TaskWorkspaceDetailContext", () => {
     expect(host.querySelector('[role="tablist"]')).toBeNull();
     act(() => host.querySelector<HTMLButtonElement>(".task-child-open")!.click());
     expect(open).toHaveBeenCalledWith("todo_done_1", "team-mgr");
-    const actions = tools.mock.lastCall![0] as { key: string; onSelect: () => void }[];
-    expect(actions.map(action => action.key)).toEqual(["split", "merge", "parent", "trace"]);
+    const actions = tools.mock.lastCall![0] as { placementId: string; onSelect: () => void }[];
+    expect(actions.map(action => action.placementId)).toEqual(["core/tasks.split", "core/tasks.merge", "core/tasks.parent", "core/tasks.trace"]);
     act(() => actions[0].onSelect());
     expect(document.querySelector('[data-testid="tw-split-panel"]')).not.toBeNull();
     expect(document.querySelector('[role="tablist"]')).toBeNull();

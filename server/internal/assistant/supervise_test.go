@@ -285,7 +285,7 @@ func TestSupervisedTaskRound(t *testing.T) {
 		t.Fatal("its turn would be pushed")
 	}
 	var held bool
-	for _, v := range s.snapshot(ctx).Sessions {
+	for _, v := range s.snapshotWithCards(ctx).Sessions {
 		held = held || v.SessionID == "conv1" && v.Supervising
 	}
 	if !held {
@@ -404,12 +404,14 @@ func TestDigestBatches(t *testing.T) {
 	s.signal(superviseSignal{Todo: ids[0], Kind: sigReview, Key: "1", Detail: "做完了"})
 	s.signal(superviseSignal{Todo: ids[1], Kind: sigFailed, Key: "x", Detail: "box 离线"})
 	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 })
-	n := f.notices()[0]
-	if !strings.Contains(n, "有 2 个要你处理") || strings.Index(n, "任务「乙」") > strings.Index(n, "任务「甲」") {
+	if n := f.notices()[0]; !strings.Contains(n, "有 2 个要你处理") || strings.Index(n, "任务「乙」") > strings.Index(n, "任务「甲」") {
 		t.Fatalf("message:\n%s", n)
 	}
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	f.setSessions("server", busy)
+	if _, _, err := s.updateSupervision(ctx, ids[0], func(v *Supervision) bool { v.State = ""; return true }); err != nil {
+		t.Fatal(err)
+	}
 	s.signal(superviseSignal{Todo: ids[0], Kind: sigStalled, Key: "a", Minutes: 25})
 	waitFor(t, "the queued message", func() bool { return s.queuedFor("conv1") == 1 })
 	s.signal(superviseSignal{Todo: ids[1], Kind: sigIdle, Key: "b", Detail: "没做完"})
@@ -417,10 +419,9 @@ func TestDigestBatches(t *testing.T) {
 	if got := s.queuedFor("conv1"); got != 1 {
 		t.Fatalf("%d queued", got)
 	}
-	idle := busy
-	idle.Status = proto.StatusIdle
-	f.setSessions("server", idle)
-	s.drainRelays("server", []proto.Session{idle})
+	busy.Status = proto.StatusIdle
+	f.setSessions("server", busy)
+	s.drainRelays("server", []proto.Session{busy})
 	waitFor(t, "the merged message", func() bool { return len(f.notices()) == 2 })
 	if n := f.notices()[1]; !strings.Contains(n, "25 分钟没有进展") || !strings.Contains(n, "Agent 停下了，但没做完（没做完）") {
 		t.Fatalf("merged:\n%s", n)
@@ -824,6 +825,9 @@ func TestRoutineSupervisionSignalRules(t *testing.T) {
 			t.Errorf("%+v must take the direct path", g)
 		}
 	}
+	if supervisionTriageEligible(superviseSignal{Kind: sigUnjudged}) || !supervisionTriageEligible(superviseSignal{Kind: sigUnjudged, JudgeDown: true}) {
+		t.Errorf("sigUnjudged must bypass triage unless JudgeDown is true")
+	}
 }
 
 func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
@@ -833,9 +837,7 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 	var mu sync.Mutex
 	var requests []supervision.TriageBatch
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Messages []struct{ Content string }
-		}
+		var req struct{ Messages []struct{ Content string } }
 		var items supervision.TriageBatch
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 1 {
 			t.Errorf("invalid model request: %+v, %v", req, err)
@@ -863,11 +865,9 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 	}))
 	t.Cleanup(model.Close)
 	f.mu.Lock()
-	f.hello.Models.AI = ai.Config{BaseURL: model.URL, APIKey: "test-key", Model: "sorting-model"}
-	f.hello.Locale = "en"
+	f.hello.Models.AI, f.hello.Locale = ai.Config{BaseURL: model.URL, APIKey: "test-key", Model: "sorting-model"}, "en"
 	f.mu.Unlock()
-	get := getAssistantView(t, s)
-	if get["supervision_triage"] != false {
+	if get := getAssistantView(t, s); get["supervision_triage"] != false {
 		t.Fatalf("fresh setting: %v", get["supervision_triage"])
 	}
 	if code, view := putAssistant(t, s, `{"supervision_triage":true}`); code != http.StatusOK || view["supervision_triage"] != true {
@@ -875,15 +875,19 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 	}
 	now := time.Now()
 	wake := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "build", At: now.Add(-time.Minute), Detail: "Build is stuck"}
-	deferSignal := superviseSignal{Todo: todo.ID, Kind: sigUnjudged, Key: "idle", At: now.Add(-time.Minute), Detail: "An ordinary stop"}
+	deferSignal := superviseSignal{Todo: todo.ID, Kind: sigUnjudged, JudgeDown: true, Key: "idle", At: now.Add(-time.Minute), Detail: "Judge unavailable"}
 	failed := superviseSignal{Todo: todo.ID, Kind: sigFailed, Key: "launch", At: now.Add(-time.Minute), Detail: "Start failed"}
 	for _, g := range []superviseSignal{wake, deferSignal, failed} {
 		s.signal(g)
 	}
 	s.sendDigest(ctx)
-	got := strings.Join(f.sentTexts("conv1"), "\n")
-	if !strings.Contains(got, "signal="+sigStalled) || !strings.Contains(got, "signal="+sigFailed) || strings.Contains(got, "signal="+sigUnjudged) {
+	if got := strings.Join(f.sentTexts("conv1"), "\n"); !strings.Contains(got, "signal="+sigStalled) || !strings.Contains(got, "signal="+sigFailed) || strings.Contains(got, "signal="+sigUnjudged) {
 		t.Fatalf("supervision delivery: %q", got)
+	}
+	s.signal(superviseSignal{Todo: todo.ID, Kind: sigUnjudged, Key: "unsure-stop", At: now, Detail: "Judge unsure on read-only stop"})
+	s.sendDigest(ctx)
+	if got := strings.Join(f.sentTexts("conv1"), "\n"); !strings.Contains(got, "Judge unsure on read-only stop") {
+		t.Fatalf("stopped-turn sigUnjudged (JudgeDown=false) was swallowed by triage: %q", got)
 	}
 	mu.Lock()
 	calls := slices.Clone(requests)
@@ -899,21 +903,18 @@ func TestSupervisionTriageDeliversWakeAndListsDeferral(t *testing.T) {
 		t.Fatalf("a new owner decision did not reach the supervisor: %q", got)
 	}
 	mu.Lock()
-	nCalls := len(requests)
-	mu.Unlock()
-	if nCalls != 1 {
+	if nCalls := len(requests); nCalls != 1 {
+		mu.Unlock()
 		t.Fatalf("the owner decision was submitted to the sorting model, calls = %d", nCalls)
 	}
-	st := s.store().(supervisionDecisionStore)
-	verdicts, err := st.SupervisionTriage(ctx, []string{supervisionTriageID(wake), supervisionTriageID(deferSignal)})
-	if err != nil || verdicts[supervisionTriageID(wake)] != "wake" || verdicts[supervisionTriageID(deferSignal)] != "defer" {
+	mu.Unlock()
+	if verdicts, err := s.store().(supervisionDecisionStore).SupervisionTriage(ctx, []string{supervisionTriageID(wake), supervisionTriageID(deferSignal)}); err != nil || verdicts[supervisionTriageID(wake)] != "wake" || verdicts[supervisionTriageID(deferSignal)] != "defer" {
 		t.Fatalf("durable verdicts: %v, %v", verdicts, err)
 	}
 	needsBriefingModule(t)
-	at := time.Now().Add(time.Second)
 	brief, _ := s.briefingRunner(t.Context())
 	for _, kind := range []string{"morning", "evening"} {
-		facts := brief.FactsAt(ctx, at, kind)
+		facts := brief.FactsAt(ctx, time.Now().Add(time.Second), kind)
 		if rows := brief.Body(facts, kind).DeferredSupervision; len(rows) != 1 || rows[0].TodoID.String() != todo.ID || rows[0].Reason != "Can wait until the next briefing." {
 			t.Fatalf("%s briefing rows: %+v", kind, rows)
 		}
@@ -960,8 +961,8 @@ func assertOwnerResultClosed(t *testing.T, s *Service, id string, phase assistan
 
 func assertOwnerResultRefused(t *testing.T, s *Service, id string, err error) {
 	t.Helper()
-	if !errors.Is(err, errOwnerResultNeedsReview) {
-		t.Fatalf("expected owner-result refusal, got %v", err)
+	if !errors.Is(err, errOwnerResultNeedsReview) && (err == nil || !strings.Contains(err.Error(), "new round of work")) { // #32112 stale-round earlier refusal
+		t.Fatalf("expected owner-result or stale-round refusal, got %v", err)
 	}
 	if cur := todoNow(s, id); cur.DoneAt != nil || len(cur.Supervision.Reviews) != 0 {
 		t.Fatalf("refusal wrote a review or closed the task: %+v", cur.Supervision)

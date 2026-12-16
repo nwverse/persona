@@ -319,6 +319,8 @@ func (s *Service) sessionsChanged(machine string) {
 	if _, ok := s.fleetMachine(machine); !ok {
 		return
 	}
+	// A node (re)connected or republished its sessions: retry revocation stops that could not be delivered before.
+	_ = (&s.guests.dm).ReconcileWorkspaceStops(context.Background(), machine)
 	list, known := s.publishListAtArchiveMark(machine)
 	s.syncPendingInteractionsToNode(machine)
 	if known {
@@ -419,7 +421,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	if s.directionTreeMachine(machine) && !s.todoRunsOn(machine) {
 		s.directionTreeSoon()
 	}
-	s.todoRunsChanged(machine) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
+	s.todoRunsChanged(machine, true) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
 	if err := s.hub.Tell(event, payload); err != nil && hello.SessionsPatch {
 		f.sent.Forget(machine) // the next change may only be sent against a list known to have been written
 	}

@@ -1921,6 +1921,10 @@ data class ExtensionConnectorItem(
     @SerialName("poll_seconds") val pollSeconds: Int? = null,
     val kinds: List<String>? = null,
     @SerialName("kind_descriptions") val kindDescriptions: Map<String, String>? = null,
+    /**
+     * Maximum archive.history page size. Zero uses the profile default.
+     */
+    @SerialName("history_page_limit") val historyPageLimit: Int? = null,
     @SerialName("archive_sources") val archiveSources: List<String>? = null,
     @SerialName("meta_description") val metaDescription: String? = null,
     val cli: String? = null,
@@ -2177,12 +2181,14 @@ value class ExtensionMCPToolName(val raw: String) {
 }
 
 /**
- * What an assistant tool does: read only reads; write acts on the user's behalf (sends, changes, deletes).
+ * What an assistant tool does: mixed follows write consent and can attest individual read requests; read only reads;
+ * write acts on the user's behalf (sends, changes, deletes).
  */
 object ExtensionMCPToolAccess {
     const val READ = "read"
     const val WRITE = "write"
-    val ALL = listOf("read", "write")
+    const val MIXED = "mixed"
+    val ALL = listOf("read", "write", "mixed")
 }
 
 /**

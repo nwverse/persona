@@ -303,6 +303,15 @@ The canonical board keeps delivered work in Needs you until it is seen (#20161).
 the cue and spoken status. A missing view can use the board's generic owner cue, while a known `finished_unseen`
 view gives the row a quiet completion cue.
 
+## A bounded to-do list's silence is not a deletion (#32769)
+
+The Web's list keeps every open to-do but only the first 20 closed ones by `created_at`. A task made weeks ago and
+closed a minute ago is not in it. A hand-off card took a caught-up list without its row for proof of deletion and said
+"This task no longer exists" for a closed task. Ask the row itself (`GET /api/v1/todos/{id}`, `lookUpTodo` in
+`lib/todo-lookup.ts`): a closed row joins the older closed rows, and only a 404 makes it gone. A failed read decides nothing.
+Keep the card's `ensureTodo` trigger off anything that flips with a list read in flight: when its gone state came and went
+with `todoRefreshing`, each read re-armed the next one and the page read the full list dozens of times a second.
+
 ## Keep to-do projections from one list response (#18344)
 
 Read the selected assistant's board from `boards_by_manager` in the same response as its rows. A legacy scoped read
@@ -455,6 +464,9 @@ saw it: the palette, the extension chart and Files find on the first screen (en 
 startup-preload reported as unlisted first-screen keys. Listing those namespaces (#25235) hid the symptom. A plan root
 the graph does not hold now stops the build. When a Windows-only build reports first-screen keys that macOS and Linux
 builds do not, compare the module ids before adding keys: simulate by making `src()` return backslashes.
+The same bug, under Vite 7's `manualChunks`, was behind the two "Windows gzip drift" raises of `IDLE_TIER_BUDGET`
+(#24868, #25001): with it fixed, Windows and Linux builds of one commit send the same idle tier (#25313). Before raising
+a byte budget for one platform, build that platform and Linux at the same commit with the same Node and compare.
 
 ## Translate the full item, not the page's preview (#8650)
 
@@ -1960,7 +1972,9 @@ nothing new say so. The node tells held from merely unconfirmed by the session's
 
 ### Flat work traces keep expansion separate from execution (#10247)
 
-Changing a live action group's header must not change its identity: search and jump-to-step open those keys, and folded history may replace the first visible item. Close a superseded run inside an already inspected trace, preserve explicit reopen/jump choices, and keep the outer summary's live override separate so completion still collapses it. Count action kinds from the complete group, not the progressive rendering budget; otherwise headers change as idle batches mount. Preview edits only in the current run, while every edit row still opens the complete changes view.
+Changing a live action group's header must not change its identity: search and jump-to-step open those keys, and folded history may replace the first visible item. Close a superseded run inside an already inspected trace, preserve explicit reopen/jump choices, and keep the outer summary's live override separate so completion still collapses it. Count action kinds from the complete group, not the progressive rendering budget; otherwise headers change as idle batches mount. Edits no longer preview in the current run (#32362): every edit row starts folded, opens in place, and has its own button for the complete changes view.
+
+A second button on a row that is itself a button (an edit row's Open in side panel, #32362) goes in the same grid cell as the row, over an empty slot the row keeps for it, not inside it (no button in a button) and not in a wrapper around the row. Give the second button a span of its own as the grid item: as a direct child it also matched `[data-action-row] > button`, which `querySelector` hides (it takes the first) but a strict Playwright locator refuses. The chevron column stays where every other row has it.
 
 ## Filter history after folding, and reconcile search snapshots (#10240)
 

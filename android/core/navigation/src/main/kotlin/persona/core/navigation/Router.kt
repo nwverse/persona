@@ -68,7 +68,7 @@ class Router(
         NewTodoRoute -> ResolvedRoute(AppTab.Agents, key)
         is CompareRunsRoute -> key.takeIf { it.groupId.isNotBlank() }?.let { ResolvedRoute(AppTab.Agents, it) }
         ConnectionSettingsRoute -> resolve(SettingsPageRoute(SettingsPage.Diagnostics))
-        PairingRoute, SavedPromptsRoute, AssistantRepositoriesRoute, AssistantSkillsRoute, is SettingsPageRoute -> ResolvedRoute(AppTab.Persona, key)
+        PairingRoute, SavedPromptsRoute, AssistantRepositoriesRoute, AssistantSkillsRoute, PublishedPagesRoute, is SettingsPageRoute -> ResolvedRoute(AppTab.Persona, key)
         is ExtensionUiRoute -> key.takeIf { it.extensionId.isNotBlank() && it.uiId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is ExtensionRoute -> key.takeIf { it.extensionId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is InboxItemRoute -> key.takeIf { it.itemId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
@@ -174,7 +174,7 @@ class Router(
 
     /** Additional destinations accepted from a route-table link without changing RouteInput.Internal's old contract. */
     private fun resolveLinkedScreen(key: NavKey): ResolvedRoute? = when (key) {
-        OverviewRoute, WorkspaceBoardRoute, SidebarScheduleRoute, StarredMessagesRoute -> ResolvedRoute(AppTab.Persona, key)
+        OverviewRoute, WorkspaceBoardRoute, SidebarScheduleRoute, StarredMessagesRoute, PublishedPagesRoute -> ResolvedRoute(AppTab.Persona, key)
         TodosRoute -> ResolvedRoute(AppTab.Agents, key)
         is TodoDetailRoute -> key.takeIf { it.todoId.isNotBlank() }?.let { ResolvedRoute(AppTab.Agents, it) }
         CoreTasksRoute -> ResolvedRoute(AppTab.Persona, key)
@@ -195,6 +195,8 @@ class Router(
         is ManagerRoute -> key.takeIf { it.managerId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is WeeklyReviewSettingsRoute -> ResolvedRoute(AppTab.Persona, key)
         is WeeklyReviewRoute -> key.takeIf { it.reviewId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
+        is TaskWorkspaceRoute -> ResolvedRoute(AppTab.Persona, key)
+        is HubFileRoute -> key.takeIf { it.isValid }?.let { ResolvedRoute(AppTab.Persona, it) }
         else -> resolve(key)
     }
 }

@@ -22,6 +22,7 @@ import {
   type UIPlacementBucket,
   type UIPlacementOwnerRef,
 } from "../../lib/ui-placements-wire";
+import { clearCheckpointSession, registerCheckpointSession } from "../../lib/rewind-checkpoints";
 import { ChatActionsContext, liveValue, type ChatActions } from "./chat-actions";
 import { LatestReplyId } from "./latest-message-time";
 import { MessageActions } from "./MessageActions";
@@ -169,6 +170,7 @@ beforeEach(async () => {
   localStorage.clear();
   resetStore();
   resetMessagePinsForTests();
+  clearCheckpointSession("m/s");
   setStarredRows(new Map());
   setStarredSummary(0, true);
   setStarredEnabled(true);
@@ -282,10 +284,10 @@ describe("resolveMessageFooterPlacements (pure projection)", () => {
 });
 
 describe("MessageActions + ReplyBar live `core/message.footer` integration", () => {
-  const renderReply = async () => {
+  const renderReply = async (actions = chat) => {
     await act(async () => {
       root.render(
-        <ChatActionsContext.Provider value={chat}>
+        <ChatActionsContext.Provider value={actions}>
           <LatestReplyId.Provider value="a1#0">
             <MessageActions
               text="Architecture summary ready."
@@ -304,6 +306,152 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
     });
     await flush();
   };
+
+  const sideChat: ChatActions = {
+    ...chat, parent: { draftKey: "parent", main: true, title: "Parent" },
+    promoteSideQuestion: vi.fn(), publishReview: vi.fn(),
+  };
+  const overflowLabels = () => [
+    t("chat-messagepins.open_side_panel"), t("side-question.insert"), t("side-question.promote"),
+    t("review-sharing.action"), t("chat-messageactions.pick"),
+  ];
+  const menuLabels = () => [...document.querySelectorAll('[role="menuitem"]')].map(el => el.textContent?.trim());
+
+  it("keeps released inline and context shortcuts on a legacy hub", async () => {
+    installPlacementsFetch(() => makePublicSnapshot());
+    await connectHub(false);
+    await renderReply(sideChat);
+    const [read, parent, promote, review, pick] = overflowLabels();
+    const inline = [...host.querySelectorAll("[data-reply-bar] button")].map(el => el.getAttribute("aria-label"));
+    expect(inline).toEqual(expect.arrayContaining([parent, promote]));
+    act(() => { host.querySelector("p")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+    await flush(2);
+    expect(menuLabels().filter(label => overflowLabels().includes(label!))).toEqual([read, parent, review, pick]);
+  });
+
+  it.each(["desktop", "context", "touch", "long press"])("uses the same five choices for %s even before footer adoption", async surface => {
+    const touch = surface === "touch" || surface === "long press";
+    setViewport({ phone: touch, touch });
+    const snapshot = (hidden: boolean) => {
+      const result = makePublicSnapshot({ revision: hidden ? "hide" : "show", adopted: false });
+      const bucket: UIPlacementBucket = {
+        scope: uIPlacementScope(touch ? "web:compact" : "web:regular"),
+        region_id: uIPlacementRegionID("core/message.more"),
+        entries: ["read-side-threads", "send-to-parent", "promote-side-question", "publish-review", "pick-for-forward"]
+          .map(key => ({ id: uIPlacementID("core/message." + key), binding: { hosts: ["web"] }, visibility: hidden ? "hidden" : "more" })),
+      };
+      result.layout.baseline.push(bucket);
+      result.recommendation.baseline.push(bucket);
+      return result;
+    };
+    let current = snapshot(false);
+    installPlacementsFetch(() => current);
+    await connectHub(true);
+    await renderReply(sideChat);
+    const text = host.querySelector("p")!;
+    if (surface === "long press") {
+      vi.useFakeTimers();
+      try {
+        act(() => {
+          text.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+          vi.advanceTimersByTime(451);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    } else if (surface === "context") {
+      act(() => { text.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+    } else {
+      const label = t(touch ? "chat-messageactions.more" : "chat-replybar.more_actions");
+      const bar = touch ? "[data-reply-touch-bar]" : "[data-reply-bar]";
+      act(() => host.querySelector<HTMLButtonElement>(`${bar} button[aria-label="${label}"]`)!.click());
+    }
+    await flush(3);
+    expect(menuLabels().filter(label => overflowLabels().includes(label!))).toEqual(overflowLabels());
+    current = snapshot(true);
+    FakeSocket.last.push({ type: "ui_placements_changed", owner: PUBLIC_OWNER });
+    await flush();
+    expect(menuLabels().length).toBeGreaterThan(0);
+    expect(menuLabels().filter(label => overflowLabels().includes(label!))).toEqual([]);
+    expect([...host.querySelectorAll("[data-reply-bar] button")].map(el => el.getAttribute("aria-label")))
+      .not.toContain(t("side-question.insert"));
+  });
+
+  it("gates the checkpoint fork by its own placement and never surfaces the rewind submenu when all rewind entries are hidden", async () => {
+    const rewindRun = vi.fn(async () => {});
+    const checkpointFork = vi.fn();
+    const richChat: ChatActions = {
+      ...chat,
+      rewind: { block: liveValue(""), code: true, run: rewindRun, checkpointFork },
+    };
+    registerCheckpointSession("m/s", [
+      { id: "u1", role: "user", kind: "text", text: "one" },
+      { id: "u2", role: "user", kind: "text", text: "two" },
+    ] as unknown as Parameters<typeof registerCheckpointSession>[1], [
+      { turn: 1, changed: 1 },
+    ] as unknown as Parameters<typeof registerCheckpointSession>[2]);
+    const snapshot = (forkVisibility: "hidden" | "more", order?: string[]) => makePublicSnapshot({
+      revision: `rev-fork-${forkVisibility}-${order ? "ordered" : "default"}`,
+      overrides: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: MESSAGE_FOOTER_REGION,
+        ...(order ? { order: order.map((id) => uIPlacementID(id)) } : {}),
+        entries: [
+          { id: uIPlacementID("core/message.rewind-conversation"), visibility: "hidden" },
+          { id: uIPlacementID("core/message.rewind-code"), visibility: "hidden" },
+          { id: uIPlacementID("core/message.rewind-fork"), visibility: forkVisibility },
+        ],
+      }],
+    });
+    let current = snapshot("hidden");
+    installPlacementsFetch(() => current);
+    await connectHub(true);
+    await act(async () => {
+      root.render(
+        <ChatActionsContext.Provider value={richChat}>
+          <MessageActions text="Rewindable message" isUser side messageId="u2" onDelete={() => {}}>
+            <p>Rewindable message</p>
+          </MessageActions>
+        </ChatActionsContext.Provider>,
+      );
+    });
+    await flush();
+    act(() => { host.querySelector("p")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+    await flush(3);
+    expect(menuLabels()).not.toContain(t("rewind.menu"));
+
+    current = snapshot("more", ["core/message.rewind-fork", "core/message.copy", "core/message.quote"]);
+    FakeSocket.last.push({ type: "ui_placements_changed", owner: PUBLIC_OWNER });
+    await flush();
+    act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    act(() => { host.querySelector("p")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+    await flush(3);
+    expect(menuLabels()[0]).toBe(t("rewind.menu"));
+  });
+
+  it("shows More when selection is the only adopted action available on a user bubble", async () => {
+    const snapshot = makePublicSnapshot({ overrides: [{
+      scope: uIPlacementScope("web:regular"), region_id: MESSAGE_FOOTER_REGION,
+      entries: MESSAGE_FOOTER_ENTRY_IDS.map(id => ({ id: uIPlacementID(id), visibility: "hidden" })),
+    }] });
+    const menu: UIPlacementBucket = {
+      scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID("core/message.more"),
+      entries: [{ id: uIPlacementID("core/message.pick-for-forward"), binding: { hosts: ["web"] }, visibility: "more" }],
+    };
+    snapshot.layout.baseline.push(menu);
+    snapshot.recommendation.baseline.push(menu);
+    installPlacementsFetch(() => snapshot);
+    await connectHub(true);
+    await act(async () => root.render(
+      <ChatActionsContext.Provider value={chat}>
+        <MessageActions text="Ready" isUser side messageId="u1#0"><p>Ready</p></MessageActions>
+      </ChatActionsContext.Provider>,
+    ));
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-side-bar] button[aria-haspopup="menu"]')!.click());
+    await flush(3);
+    expect(menuLabels()).toEqual([t("chat-messageactions.pick")]);
+  });
 
   it("preserves legacy ReplyBar layout identically on older Hubs without ui_placements_v1", async () => {
     installPlacementsFetch(() => makePublicSnapshot());

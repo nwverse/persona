@@ -163,7 +163,8 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 // settings skip pushing, and the card ledger records 0 "none of the six" entries.
 func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	ctx := context.Background()
+	ctx := t.Context()
+	setSettings(t, e.s, func(v *Settings) { v.Main = "other" })
 
 	cases := []struct {
 		key      string
@@ -240,7 +241,7 @@ func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 		t.Fatalf("standing message grant class = %q, want %q", standingClass, proto.DecisionOutward)
 	}
 
-	// Already-authorized reversible setting with AutoApproveReversibleSettings on sends zero pushes.
+	e.s.originSet(ctx, "server", "conv1", OriginUser, "", "")
 	beforePushes := len(e.f.pushed())
 	e.f.hello.Assistant.AutoApproveReversibleSettings = true
 	revArgs, _ := json.Marshal(map[string]any{"action": "set", "key": "assistant.main_background_folded", "value": true})
@@ -624,7 +625,7 @@ func TestMemoryStandingBytesAndExtensionSettingsZeroCategoryZero(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = e.s.toolPersonaSettings(callCtx, ToolCall{MachineID: "server", SessionID: "conv1"}, rawArgs)
+		_ = e.s.toolPersonaSettings(outsideDataTurn(callCtx), ToolCall{MachineID: "server", SessionID: "conv1"}, rawArgs)
 	}()
 	var memIX proto.Interaction
 	waitFor(t, "memory standing bytes card pushed", func() bool {

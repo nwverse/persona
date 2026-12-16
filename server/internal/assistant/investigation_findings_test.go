@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -1055,8 +1055,6 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 	t.Run("supervisor_accept_succeeds_after_followup_closed", func(t *testing.T) {
 		s, todo, follow, _, _ := setupInvestigationWithFollowUp(t, investigateLogs)
 		closeFollowUpByOwnerPass(t, s, follow.ID)
-		s.supervisedWorking(ctx, todoNow(s, todo.ID))
-
 		if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": "Follow-up completed."}); err != nil {
 			t.Fatalf("supervisor accept after follow-up closed failed: %v", err)
 		}
@@ -1569,7 +1567,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 	// P1-3: Unanswered needs_user child decision must stay fail-closed when stale; answered child decision unblocks.
 	t.Run("needs_user_child_decision_requires_answered_row_when_stale", func(t *testing.T) {
 		s, f, primary := findingTaskWithHub(t, nil)
-		store := &memDecisionAutoDoneStore{memOwnerDropStore: &memOwnerDropStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}}
+		store := &memOwnerDropStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}, autoDone: true}
 
 		r := reportFindings(t, s, primary, []investigationFinding{findingA})
 		decisionTodo := createRequestAndPiece(t, s, "conv1", "Decide finding disposition", "", primary.ID, nil)
@@ -1796,17 +1794,6 @@ func TestInvestigationWakesCacheBoundedAndHandoffFingerprintIsolated(t *testing.
 	}
 }
 
-type memDecisionAutoDoneStore struct{ *memOwnerDropStore }
-
-func (st *memDecisionAutoDoneStore) AutoDoneTodo(_ context.Context, id, reason string, at, _ time.Time, guard func() error, _ ...*db.TodoRun) (*db.TodoRow, bool, error) {
-	if guard != nil {
-		if err := guard(); err != nil {
-			return nil, false, err
-		}
-	}
-	return &db.TodoRow{ID: id, DoneAt: &at, DoneBy: db.DoneByAuto, DoneReason: reason, UpdatedAt: at}, true, nil
-}
-
 func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 	ctx := context.Background()
 	must := func(t *testing.T, err error) {
@@ -1936,10 +1923,10 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 		{SessionID: "side2", MachineID: "server", Cwd: asstDir, Assistant: true, Status: proto.StatusIdle},
 	}
 	baseLC := func(segID, launcher, runtime string) db.LogicalConversation {
-		var s1, s2 conversationlog.Segment
+		var s1, s2 logwire.Segment
 		s1.ID, s1.Ordinal, s1.MachineID, s1.SessionID, s1.SourceHistory, s1.SourceRevision, s1.State = "s1", 1, "server", "dir1", "h1", 1, "retired"
 		s2.ID, s2.Ordinal, s2.MachineID, s2.SessionID, s2.Launcher, s2.SourceHistory, s2.SourceRevision, s2.State = "s2", 2, "server", segID, launcher, "h2", 1, "active"
-		c := db.LogicalConversation{MachineID: "server", SessionID: "dir1", Epoch: 2, Segments: []conversationlog.Segment{s1, s2}}
+		c := db.LogicalConversation{MachineID: "server", SessionID: "dir1", Epoch: 2, Segments: []logwire.Segment{s1, s2}}
 		if runtime != "" {
 			c.Routes = map[string]db.SegmentRoute{"s2": {Runtime: runtime}}
 		}

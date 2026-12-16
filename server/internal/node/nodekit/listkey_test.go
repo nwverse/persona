@@ -67,7 +67,7 @@ func listKeyFmt(list []proto.Session) string {
 		}
 		fmt.Fprintf(&b, "source:%s/%s/%s/%s/%v/%v/%s/%s\n", s.SourceKind, s.SourceThreadID, s.SourceInstanceID, s.ReadOnlyReason, capsFmt(s.Capabilities), s.Attached, s.CodexRoute, s.CodexRouteNote)
 		for _, t := range s.Background {
-			b.WriteString(string(t.ID) + ",")
+			fmt.Fprintf(&b, "%s,%t,", t.ID, t.Daemon)
 		}
 		b.WriteString(fmt.Sprint(s.BackgroundWaiting) + ",")
 		b.WriteString(fmt.Sprint(uint32(s.BackgroundStalledSince)) + "\n")
@@ -296,6 +296,7 @@ func listKeyVariants() (proto.Session, map[string]proto.Session) {
 		"codex_route":             func(s *proto.Session) { s.CodexRoute = "terminal" },
 		"route_note":              func(s *proto.Session) { s.CodexRouteNote = "" },
 		"background":              func(s *proto.Session) { s.Background = append(s.Background, proto.BackgroundTask{ID: "b2"}) },
+		"background_daemon":       func(s *proto.Session) { s.Background[0].Daemon = true },
 		"background_ended": func(s *proto.Session) {
 			s.SetBackgroundEnded([]proto.BackgroundTask{{ID: "done", Status: "completed", EndedAt: &act}})
 		},
@@ -460,5 +461,42 @@ func TestListKeyQueuedEffort(t *testing.T) {
 	failed := listKey(rows)
 	if base == pending || pending == failed || failed != listKeyFmt(rows) {
 		t.Fatal("the effort choice and its failure must each change the session list key")
+	}
+}
+
+func TestListKeyModelFallbackPointerStable(t *testing.T) {
+	t1 := time.Unix(1_700_000_000, 0).UTC()
+	t2 := time.Unix(1_700_000_000, 0).UTC()
+	t3 := time.Unix(1_700_000_600, 0).UTC()
+	a := []proto.Session{{
+		SessionID: "s1",
+		ModelFallback: &proto.ModelRefusal{
+			Subtype:           "fallback",
+			OriginalModel:     "model-a",
+			FallbackModel:     "model-b",
+			RecoveryReset:     &t1,
+			RecoveryExhausted: false,
+			RecoveryTried:     "model-a → model-b",
+		},
+		ModelRestore: &proto.ModelRestore{State: proto.ModelRestoreNextStart, To: "model-a", At: t1},
+	}}
+	b := []proto.Session{{
+		SessionID: "s1",
+		ModelFallback: &proto.ModelRefusal{
+			Subtype:           "fallback",
+			OriginalModel:     "model-a",
+			FallbackModel:     "model-b",
+			RecoveryReset:     &t2,
+			RecoveryExhausted: false,
+			RecoveryTried:     "model-a → model-b",
+		},
+		ModelRestore: &proto.ModelRestore{State: proto.ModelRestoreNextStart, To: "model-a", At: t2},
+	}}
+	if listKey(a) != listKey(b) {
+		t.Fatalf("distinct ModelFallback pointers with identical values produced different keys:\n%s\nvs\n%s", listKey(a), listKey(b))
+	}
+	b[0].ModelFallback.RecoveryReset = &t3
+	if listKey(a) == listKey(b) {
+		t.Fatal("changing ModelFallback.RecoveryReset did not change ListKey")
 	}
 }

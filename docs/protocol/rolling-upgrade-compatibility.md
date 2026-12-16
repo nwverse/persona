@@ -6,12 +6,49 @@
 
 `client_protocol = 2` means the client no longer depends on the legacy `todos_v2`, `integrations_v2` or
 `settings_v2` wire fields. It handles runtime admission refusals and asks for confirmation before a Hub upgrade
-that would disconnect clients. Web, Android, HarmonyOS, iOS and native macOS have completed this work. Web,
-Android and HarmonyOS now advertise protocol 2; the two Apple clients roll out the declaration separately.
+that would disconnect clients. Web, Android, HarmonyOS, iOS and native macOS all advertise protocol 2.
+The Apple declarations are in [RequestClientMetadata.swift](../../apple/Shared/RequestClientMetadata.swift)
+and [HubCompatibility.swift](../../apple/Mac/Sources/PersonaMacKit/HubCompatibility.swift).
 
 `min_hub_protocol = 1` keeps these clients compatible with an N-1 Hub. The Hub still advertises `Protocol = 1`
 and leaves `MinClientProtocol = 0`, so older clients remain admitted. Raising `MinClientProtocol` to `2` and
 removing the legacy server fields require a separate cutover after real upgrade checks on all five clients.
+
+## Retirement checks
+
+For maintainers preparing a compatibility change, the [retirement ledger](../../server/internal/upgrade/testdata/retirements.json)
+records the exact providers, consumer selectors and required evidence. Run these checks from `server/`
+with `origin/main` fetched. CI can supply the base commit through `CI_BASE_SHA`.
+
+```sh
+go test -count=1 -v ./internal/upgrade -run '^TestRetirementInventory$'
+UPGRADE_AUDIT_MIN_CLIENT=2 go test -count=1 -v ./internal/upgrade -run '^TestRetirementInventory$'
+go test -count=1 ./internal/upgrade -run '^TestRetirementGuards$'
+```
+
+The second command forecasts a higher minimum. Both checks enforce the compiled policy. A protocol 2
+forecast still requires a verified stable bridge, five-client coverage and evidence for historical versions
+and external consumers. The two `expected_*` write checks also depend on their respective flag retirements.
+Keep the six `todos_v2_*` preferences, channel revision checks, saved Labs values and rollback decoding
+under `keep`. A provider can specify a Go type, field and exact count to distinguish a response from storage.
+
+Protocol 2 makes no promise about the mixed `/api/v1/todos` collection or `tasks_kernel`. Migrate callers
+and establish the protocol guarantee separately. Check GET and POST independently. Replace the old
+`/push/ln-mode` calls before removing the aliases. Verify MCP, CLI and extension usage of the retired
+model-led bundle separately. Keep the stored `model_led` to `guided` conversion until old data can no
+longer be restored.
+
+For each new item, use a stable ID and `deprecated` state. Scan by method and route, exact JSON key,
+symbol, nested JSON configuration path or literal. Check reported locations, including shipped generated
+code and shared path constants whose verb is unknown. Review dynamically constructed routes, runtime
+configuration, deployed clients, third-party integrations, private scripts and remote tools manually.
+For each required check, record an `evidence` entry with the matching `check` and an HTTPS `url` to the
+reviewed result. Reviewers verify the evidence itself. An empty scan alone cannot establish readiness.
+
+Once all conditions hold and no consumers remain, remove only the named providers in a reviewed change.
+Set `state` to `removed`, record the release in `removed_in` and keep the selectors to block reintroduction.
+The guard compares with the merge base and follows Git file renames under the same ID. Keep runtime
+preflight rules separate from this source audit.
 
 ## Persona chat totals (#26180)
 
@@ -105,7 +142,7 @@ their existing redacted representation without a structured diff.
 A GA Manager returns `settings_v2: true` in every assistant profile and successful `PUT` or `PATCH` receipt from
 `/api/v1/assistant`, including `labs_seen` receipts. Older Web, iOS, and HarmonyOS clients can use the same field
 to choose the Settings layout. Current Web, iOS, Android, and HarmonyOS clients open their Settings home without
-waiting for the profile. iOS still decodes the optional field for mixed-version responses.
+waiting for the profile.
 [#27231](https://github.com/nwverse/persona/issues/27231)
 
 | Operation | Mixed-version behavior |
@@ -510,25 +547,23 @@ on a new transport, through the same relays:
 
 Nothing is stored: tokens live in each process's memory, so a restarted manager or node connects anew.
 
-### Ordinary conversation pins (#31269)
+### Conversation pins (#31269, #32533)
 
-The hub removes any client-supplied `X-Persona-Conversation-Pins` and sets it to `1` on full-device profile
-requests it proxies when it routes all three operations. A new manager advertises `conversation_pins_supported`
-only with that trusted signal and a revision-aware store. A previous hub supplies no signal; a previous manager
-omits the capability. In either case, web, Apple, Android and HarmonyOS hide ordinary Pin, Unpin and conversion
-actions but keep existing direction management. Only `true` in the selected manager's current profile enables
-the new actions. Neither a cached list nor another manager's support authorizes writes. There is no Labs switch
-or route probe.
+The hub removes client-supplied `X-Persona-Conversation-Pins` and sets it to `1` on full-device profile
+requests when it routes all three operations. Both capabilities use this same trusted signal. A manager
+with a revision-aware store advertises `conversation_pins_supported` for the routes it implements and
+`conversation_pins_orthogonal` when it allows direction leads in the pin list.
 
-On rollback, a stale `end-and-pin` request fails without ending the direction. Never retry it as `end` with a
-body flag (older managers ignore the body) or as separate end and pin calls.
+- Without route support, clients disable pin writes. Cached pins and another manager's profile grant no access.
+- With route support alone, clients keep Directions, Pinned and Recent separate and offer pins only on ordinary chats.
+- With both flags, clients can pin or unpin a lead without ending the direction. Older clients still list leads in
+  Directions and omit duplicates from Pinned. Their `end-and-pin` request also works on an already pinned lead.
+- On rollback, never retry a failed conversion as `end` with a body flag or as separate end and pin calls.
 
-Older clients retain their existing direction actions. Promotion removes an ordinary pin; ending a direction
-does not restore it. An ordinary chat remains available under the older client's normal filters, not necessarily
-in Recent. Upgrades do not convert existing leaders or import client-local IDs. Older preserving writers can
-round-trip unknown fields, but cannot enforce new lifecycle rules. After re-upgrade, confirmed archived, deleted
-and role-conflicting references are hidden. An archive followed by a restore entirely during rollback cannot
-be reconstructed from the final state. There is no second history ledger.
+The first upgrade appends active lead chats without importing client-local IDs. Preserving writers carry the
+migration marker through unrelated edits. A manager that enforces mutual exclusion can still remove a lead's pin
+on a profile write during rollback. Re-upgrade respects the saved marker and never reapplies defaults to those
+directions. Archive and deletion records continue to hide inactive references.
 
 ### Direction session filings (#11463, #11490)
 
@@ -610,6 +645,17 @@ stored before may still carry `bindings` (`proto.LegacyChannelBinding`) and bare
 reads each binding's alias as the name of its runtime or direct API, its Base URL as its protocol's endpoint address,
 and a bare name as `{protocol}`, and never writes `bindings` again. Older computers and `personad launch <alias>` keep
 seeing one managed launcher per runtime and direct API (the channel's `aliases`, read-only), named as before.
+
+### Channel runtime settings and alias views
+
+A channel save takes `runtime_settings` (docs/assistant/execution-spec.md "Runtime settings"), and every launcher view
+carries `channel` for a channel's alias.
+
+| Combination | Behavior |
+| --- | --- |
+| Older client, new hub | It sends no `runtime_settings`: every stored setting stays, including the tuning of launchers folded in before. Its `bindings` keep the settings of their slots, as they kept a folded launcher's. It ignores `channel`, `runtime_settings` and `removed_models` in what it reads. A model list it saves without a model the owner removed keeps that model removed. |
+| New client, older hub | `GET /launchers` has no `channel`, so the Web shows an alias as before and the hub's refusal of its edit (`err_alias_read_only`) still offers the way to the channel. The channel view lists no `runtime_settings`, so the editor shows no Claude Code section; the Models section works, and a refresh may bring back a model the owner removed. |
+| New hub rolled back to an older one | The older hub reads alias names without the fields it does not know (the subagent model and its force, the tier models, max context, the `[1m]` opt-out), so its aliases start without them, and its first channel change writes the catalog back without them or `discovery_removed`; a refresh there brings removed models back. The default model, effort, small model, compact window and arguments stay. Set the others again after rolling forward, or roll back to a channel ledger point saved before the rollback. |
 
 ### Extension event scopes (#19435)
 

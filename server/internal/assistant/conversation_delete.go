@@ -323,8 +323,8 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.protected")}
 	}
 	if seat, _ := s.activeSupervisor(ctx, id); seat.IsDirection() || s.isLeader(ctx, id) {
-		// A current direction's lead conversation (#11392): unpinning it (…/end) ends the direction, after which it
-		// deletes as any other conversation.
+		// A lead chat is protected until its direction ends (#11392).
+		// Unpinning only changes where the chat appears.
 		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.lead_protected")}
 	}
 	c, found := s.session(ctx, machine, id)
@@ -587,6 +587,9 @@ func conversationWrite(method string) bool {
 // the old transcript it would copy, and neither may bypass a tombstone.
 func (s *Service) conversationParamsAvailable(ctx context.Context, machine string, params any) error {
 	ids := assistantwire.ConversationParamIDs(params)
+	if ids == [3]string{} {
+		return nil
+	}
 	if err := checkReservedWebBundleSessions(ids[:]...); err != nil {
 		return err
 	}

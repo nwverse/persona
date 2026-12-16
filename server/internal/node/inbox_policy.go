@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 const (
@@ -151,7 +152,9 @@ type inboxSecretEntry struct {
 // agySecretNames are the credential/configuration files inside an Antigravity CLI data directory that must never be
 // read or modified by an Inbox conversation.
 var agySecretNames = []string{
-	"antigravity-oauth-token",
+	agyLegacyTokenFile,
+	agyUnifiedTokenFile,
+	agyUnifiedSessionFile,
 	"settings.json",
 	"mcp_config.json",
 	"hooks.json",
@@ -691,14 +694,14 @@ func inboxUncleanedCandidates(rawPath, baseCwd, home string) ([]string, bool) {
 			}
 			continue
 		}
-		if resolveBase == "" {
+		if resolveBase == "" && !shellcmd.HostMisreads(exp) {
 			if wd, err := os.Getwd(); err == nil && filepath.IsAbs(wd) {
 				resolveBase = wd
 			} else {
 				anyBad = true
 				continue
 			}
-		} else if !filepath.IsAbs(resolveBase) {
+		} else if !filepath.IsAbs(resolveBase) || shellcmd.HostMisreads(exp) { // Windows: /proc, /c/Users are not under it
 			anyBad = true
 			continue
 		}

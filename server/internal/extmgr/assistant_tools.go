@@ -97,7 +97,7 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 			}
 			taken[name] = true
 			agents := item.Agents && agentSkillsAllowed(p, cachedSpec)
-			if item.Access == wire.MCPToolAccessWrite {
+			if item.Access != wire.MCPToolAccessRead {
 				// Write tools never reach coding Agents in v1: every write is gated by the owner's per-use card
 				// (assistant_tools_write.go) on the assistant main-space path. The raw agents flag still binds the
 				// install consent digest; the effective flag here is always false and the contradiction is logged once.
@@ -120,8 +120,8 @@ func (slot Installation) readTool(name string) (offeredTool, *hubExtension) {
 	if slot.provider == nil || slot.provider.Manifest == nil || extension.DeclaresMemorySources(slot.provider) || !slot.provider.Record.UsesPublicRuntime() || slot.provider.Record.Remote != nil {
 		return offeredTool{}, nil
 	}
-	runtime := slot.host.aliasRuntime(slot.provider.Record)
-	if runtime == nil || slot.host.extensions.reg.SettingsMoved(slot.provider.Record.ID, slot.epoch) {
+	runtime := slot.activeRuntime()
+	if runtime == nil {
 		return offeredTool{}, nil
 	}
 	for _, item := range slot.provider.Manifest.MCPTools() {
@@ -144,8 +144,11 @@ func (slot Installation) CallReadTool(ctx context.Context, machine, session, nam
 	tool, runtime := slot.readTool(name)
 	if runtime != nil && (assistant || tool.agents) && slot.host.extensionCallAllowed(ctx, assistant) {
 		res := runtime.invokeMCPTool(ctx, asker{machine, session}, tool, args, assistant)
+		if slot.runtime != nil && !slot.Current(ctx) {
+			return proto.TextResult("extension tool unavailable", true)
+		}
 		if !res.IsError {
-			observeMCPToolWrite(string(tool.item.ID), tool.item, tool.item.Access == wire.MCPToolAccessWrite, args, slot.host.logf)
+			observeMCPToolWrite(string(tool.item.ID), tool.item, tool.item.Access != wire.MCPToolAccessRead, args, slot.host.logf)
 		}
 		return res
 	}
@@ -193,7 +196,7 @@ func (h *Manager) ExtensionAssistantTool(name string) bool {
 func (h *Manager) callMCPTool(ctx context.Context, by asker, t offeredTool, args json.RawMessage, assistant bool) proto.ToolResult {
 	res := h.extensions.get(t.ext.Record.ID).invokeMCPTool(ctx, by, t, args, assistant)
 	if !res.IsError {
-		observeMCPToolWrite(string(t.item.ID), t.item, t.item.Access == wire.MCPToolAccessWrite, args, h.logf)
+		observeMCPToolWrite(string(t.item.ID), t.item, t.item.Access != wire.MCPToolAccessRead, args, h.logf)
 	}
 	return res
 }

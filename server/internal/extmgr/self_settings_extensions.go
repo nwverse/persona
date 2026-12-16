@@ -15,7 +15,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -262,7 +264,14 @@ func (h *Manager) setExtensionEnabled(ctx context.Context, id, title string, v j
 	}
 	name := extensionDisplayName(p)
 	key := extensionSettingPrefix + id + extensionEnabledSuffix
-	return &selfChange{
+	var identity func() (string, string)
+	if !isPack && !cascade && len(deps) == 0 && !p.Record.InstalledAt.IsZero() && !p.Record.UpdatedAt.IsZero() {
+		expected.revision = switchRevision(p)
+		identity = func() (string, string) {
+			return p.Record.InstalledAt.UTC().String() + "/" + p.Record.Version, expected.revision
+		}
+	}
+	return &selfChange{switchIdentity: identity,
 		summary: strings.Join(lines, "\n"),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
 			warnings, swErr := h.switchExtensionCore(ctx, id, enabled, cascade, actorAssistant, actorAssistant, i18n.En, l, &expected)
@@ -492,7 +501,7 @@ func sameValue(a, b json.RawMessage) bool {
 // setExtensionSettings is set's card: the fields that change, before → after, checked first.
 func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*selfChange, error) {
 	var patch map[string]json.RawMessage
-	if err := json.Unmarshal(v, &patch); err != nil || patch == nil {
+	if err := json.Unmarshal(v, &patch); err != nil || patch == nil || connector.HasRepeatedField(v) {
 		return nil, errors.New(`value must be an object of the fields to change, like {"<field>": <value>}`)
 	}
 	p := h.extensions.reg.Snapshot(id)
@@ -535,7 +544,11 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 	beforeRaw, _ := json.Marshal(patchedBefore)
 	afterRaw, _ := json.Marshal(patchedAfter)
 	preview := h.extensionChangePreview(l, title, fields, before, next)
-	return &selfChange{
+	var runtime *runtimePatch
+	if assessment := h.assessRuntimePatch(p, patchedAfter, raw); len(patch) == len(patchedAfter) && assessment.tier == autonomy.Tier1InternalReversible {
+		runtime = &runtimePatch{h, id, assessment}
+	}
+	return &selfChange{runtime: runtime,
 		summary:        strings.Join(lines, "\n"),
 		preview:        preview,
 		proposalDigest: settingProposalDigest(extensionSettingPrefix+id, "set", string(beforeRaw), string(afterRaw)),
@@ -786,4 +799,20 @@ func (h *Manager) fieldValueText(l i18n.Lang, f extension.Field, v json.RawMessa
 		return name
 	}
 	return s
+}
+
+func switchRevision(p *extension.Extension) string {
+	return p.Record.InstalledAt.UTC().String() + "/" + p.Record.Version + "/" + p.Record.UpdatedAt.UTC().String()
+}
+
+// RestoreScopedSwitch uses the same serialized, non-cascading comparison as a live switch.
+func (h *Manager) RestoreScopedSwitch(ctx context.Context, id, rev string, enabled bool) error {
+	if rev == "" {
+		return approval.ErrStale
+	}
+	_, err := h.switchExtensionCore(ctx, id, !enabled, false, actorAssistant, actorAssistant, i18n.En, h.userLang(), &extensionSwitchExpectation{enabled: enabled, revision: rev})
+	if err != nil {
+		return err
+	}
+	return nil
 }

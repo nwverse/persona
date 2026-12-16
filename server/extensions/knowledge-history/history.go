@@ -57,6 +57,7 @@ type historyDriver struct {
 	rng       *mrand.Rand
 	logf      func(string, ...any)
 	notify    func(ctx context.Context, source string, why historyReason)
+	alerts    *historyAlerts
 	calls     *sync.Mutex
 	instance  string
 	running   *atomic.Pointer[string]
@@ -74,9 +75,11 @@ type historyDriver struct {
 	sourceCfg   history.KBHistorySource
 	info        history.ArchiveSource
 	remotePacer *historyPacer // governs history_anchors, archive_media, and all non-local archive.history calls
-	localPacer  *historyPacer // governs archive.history only while info.HistoryFill == "local"
+	localPacer  *historyPacer // governs local sources and certified local pages
 	// localPaceUsed tracks whether localPacer was restored or used, so non-local runs omit local_pace from status.json.
 	localPaceUsed bool
+	lastStepLocal bool
+	pageOverride  int // refreshed at the gate, separate from the anchor limit
 	// localAnchorSeedDisabled disables fast local anchor seeding for the remainder of the current runSource execution
 	// after a connector returns fill != "local" or refuses local paging (without persisting LocalSeed.Done).
 	localAnchorSeedDisabled bool
@@ -176,6 +179,7 @@ type Reason = historyReason
 type Driver struct {
 	host     Host
 	instance string
+	alerts   historyAlerts
 	calls    sync.Mutex
 	running  atomic.Pointer[string]
 }
@@ -190,7 +194,7 @@ func (s *Driver) newRun(data string) *historyDriver {
 		data: data, src: h, assets: h.Assets, cfg: h.History, connected: h.Connected,
 		now: time.Now, sleep: sleepCtx,
 		rng:  mrand.New(mrand.NewPCG(mrand.Uint64(), mrand.Uint64())),
-		logf: h.Logf, notify: h.Stopped, calls: &s.calls, instance: s.instance, running: &s.running,
+		logf: h.Logf, notify: h.Stopped, alerts: &s.alerts, calls: &s.calls, instance: s.instance, running: &s.running,
 		timeout: CallTimeout,
 	}
 }

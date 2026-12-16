@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkcommentwire"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -37,6 +38,8 @@ type Client interface {
 	Send(ctx context.Context, idType, id, msgType, content, uuid string) (string, error)
 	SendUser(ctx context.Context, openID, msgType, content, uuid string) (messageID, chatID string, err error)
 	Reply(ctx context.Context, messageID, msgType, content, uuid string, inThread bool) (string, error)
+	ReadDocumentComment(ctx context.Context, target larkcommentwire.Target, replyID larkcommentwire.ReplyID) (larkcommentwire.Comment, error)
+	ReplyDocumentComment(ctx context.Context, target larkcommentwire.Target, text string) (string, error)
 	AnswerContent(ctx context.Context, text string) (msgType, content string, err error)
 	UploadImage(ctx context.Context, filename string, data []byte) (string, error)
 	React(ctx context.Context, messageID, emoji string) (string, error)
@@ -190,6 +193,18 @@ type MeetingService interface {
 	OnInvite(ctx context.Context, invite larkmeetingwire.Invite)
 	OnEnded(ctx context.Context, ended larkmeetingwire.Ended)
 	SetAttendance(ctx context.Context, recordingID, attendance string) (*botcard.CardResponse, error)
+
+	// The meeting the owner picks in Persona (docs/protocol/protocol.md "Joining a Feishu meeting the owner picks"):
+	// the bot joins that one by its number (POST /api/v1/meetings/lark/join), where it is (GET …/join/{id}), the
+	// owner's Feishu meetings to pick from (GET /api/v1/meetings/lark/upcoming), and the one-tap authorization to read
+	// their calendar (POST /api/v1/meetings/lark/calendar-grant). larkmeetingwire.ErrJoinOff: not here now.
+	JoinByNumber(ctx context.Context, req larkmeetingwire.LarkMeetingJoinRequest) (larkmeetingwire.LarkMeetingJoin, error)
+	JoinStatus(ctx context.Context, id larkmeetingwire.LarkJoinRecordingID) (larkmeetingwire.LarkMeetingJoin, bool)
+	Upcoming(ctx context.Context) (larkmeetingwire.LarkUpcomingMeetings, error)
+	AskCalendarGrant(ctx context.Context) (larkmeetingwire.LarkCalendarGrant, error)
+	// ForgetOwner ends every join the owner picked that the service keeps, and forgets what it cached of the owner,
+	// telling nobody: the paired owner changed or left.
+	ForgetOwner(ctx context.Context)
 }
 
 // Provider is what the lark module provides.
@@ -314,6 +329,19 @@ func (nopMeetingService) OnEnded(context.Context, larkmeetingwire.Ended)   {}
 func (nopMeetingService) SetAttendance(context.Context, string, string) (*botcard.CardResponse, error) {
 	return nil, nil
 }
+func (nopMeetingService) JoinByNumber(context.Context, larkmeetingwire.LarkMeetingJoinRequest) (larkmeetingwire.LarkMeetingJoin, error) {
+	return larkmeetingwire.LarkMeetingJoin{}, larkmeetingwire.ErrJoinOff
+}
+func (nopMeetingService) JoinStatus(context.Context, larkmeetingwire.LarkJoinRecordingID) (larkmeetingwire.LarkMeetingJoin, bool) {
+	return larkmeetingwire.LarkMeetingJoin{}, false
+}
+func (nopMeetingService) Upcoming(context.Context) (larkmeetingwire.LarkUpcomingMeetings, error) {
+	return larkmeetingwire.LarkUpcomingMeetings{}, larkmeetingwire.ErrJoinOff
+}
+func (nopMeetingService) AskCalendarGrant(context.Context) (larkmeetingwire.LarkCalendarGrant, error) {
+	return larkmeetingwire.LarkCalendarGrant{}, larkmeetingwire.ErrJoinOff
+}
+func (nopMeetingService) ForgetOwner(context.Context) {}
 
 // NopMeetingService returns a no-op MeetingService used when no meeting session implementation is wired.
 func NopMeetingService() MeetingService { return nopMeetingService{} }

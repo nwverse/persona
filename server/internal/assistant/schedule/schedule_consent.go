@@ -96,14 +96,14 @@ var commonRoutineNouns = []string{
 
 // IsUnattended reports whether (machine, session) is currently executing in an
 // unattended or non-owner context (scheduled round, external watch wake,
-// handover, inbox, page routine, or guest conversation).
+// handover, inbox, page routine, or guest conversation). A scheduled prompt
+// still identifies the current turn after a restart clears the live round.
 func (c *Component) IsUnattended(ctx context.Context, machine, session string) bool {
-	return c.recurringCallUnattended(ctx, machine, session)
+	return c.recurringCallUnattended(ctx, machine, session) || c.lastTurnScheduled(ctx, machine, session)
 }
 
-// recurringCallUnattended reports whether the calling conversation is in an
-// unattended or non-owner execution context where direct cardless recurring
-// task creation/modification is never permitted.
+// recurringCallUnattended checks live activity only. verifiedOwnerTurn calls
+// it before and after its own transcript read and checks scheduledTurn on that read.
 func (c *Component) recurringCallUnattended(ctx context.Context, machine, session string) bool {
 	if machine == "" || session == "" {
 		return true
@@ -305,6 +305,7 @@ type taskDefinitionSnapshot struct {
 	Push               string        `json:"push,omitempty"`
 	Inbox              string        `json:"inbox,omitempty"`
 	Until              time.Time     `json:"until,omitzero"`
+	CatchUpMinutes     int           `json:"catch_up_window_minutes,omitempty"`
 	RunIf              *RoutineCheck `json:"run_if,omitempty"`
 	FreshEachRun       bool          `json:"fresh_each_run,omitempty"`
 	TodoID             string        `json:"todo_id,omitempty"`
@@ -347,6 +348,7 @@ func canonicalTaskDefinition(t Task) []byte {
 		Push:               t.Push,
 		Inbox:              t.Inbox,
 		Until:              t.Until.UTC(),
+		CatchUpMinutes:     t.CatchUpMinutes,
 		RunIf:              t.RunIf,
 		FreshEachRun:       t.FreshEachRun,
 		TodoID:             t.TodoID,
@@ -485,7 +487,7 @@ func (c *Component) confirmRecurringTask(ctx context.Context, req recurringConse
 }
 
 func (c *Component) fleetAutonomyRecurringEligible(ctx context.Context, req recurringConsentRequest) bool {
-	if c.fleetAutonomyAllowed == nil || c.fleetAutonomyAudit == nil || !c.host.Hello(ctx).Assistant.InternalFleetAutonomy {
+	if c.fleetAutonomyAllowed == nil || c.fleetAutonomyAudit == nil {
 		return false
 	}
 	if c.IsUnattended(ctx, req.MachineID, req.SessionID) {

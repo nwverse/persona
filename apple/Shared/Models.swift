@@ -977,13 +977,15 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
         let effort: String?
         let runtime: String?
         let channel: String?
+        let pinned: Bool?
 
-        init(launcher: String, model: String?, effort: String?, runtime: String?, channel: String?) {
+        init(launcher: String, model: String?, effort: String?, runtime: String?, channel: String?, pinned: Bool?) {
             self.launcher = launcher
             self.model = model
             self.effort = effort
             self.runtime = runtime
             self.channel = channel
+            self.pinned = pinned
         }
 
         static func == (lhs: Storage, rhs: Storage) -> Bool {
@@ -992,7 +994,8 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
                 lhs.model == rhs.model &&
                 lhs.effort == rhs.effort &&
                 lhs.runtime == rhs.runtime &&
-                lhs.channel == rhs.channel
+                lhs.channel == rhs.channel &&
+                lhs.pinned == rhs.pinned
             )
         }
 
@@ -1002,6 +1005,7 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
             hasher.combine(effort)
             hasher.combine(runtime)
             hasher.combine(channel)
+            hasher.combine(pinned)
         }
     }
 
@@ -1009,31 +1013,38 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
 
     var launcher: String {
         get { storage.launcher }
-        set { storage = Storage(launcher: newValue, model: model, effort: effort, runtime: runtime, channel: channel) }
+        set { storage = Storage(launcher: newValue, model: model, effort: effort, runtime: runtime, channel: channel, pinned: pinned) }
     }
     var model: String? {
         get { storage.model }
-        set { storage = Storage(launcher: launcher, model: newValue, effort: effort, runtime: runtime, channel: channel) }
+        set { storage = Storage(launcher: launcher, model: newValue, effort: effort, runtime: runtime, channel: channel, pinned: pinned) }
     }
     var effort: String? {
         get { storage.effort }
-        set { storage = Storage(launcher: launcher, model: model, effort: newValue, runtime: runtime, channel: channel) }
+        set { storage = Storage(launcher: launcher, model: model, effort: newValue, runtime: runtime, channel: channel, pinned: pinned) }
     }
     var runtime: String? {
         get { storage.runtime }
-        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: newValue, channel: channel) }
+        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: newValue, channel: channel, pinned: pinned) }
     }
     var channel: String? {
         get { storage.channel }
-        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: newValue) }
+        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: newValue, pinned: pinned) }
     }
+    /// True when the conversation's own pick is pinned so Switch all models leaves it alone (#31884).
+    var pinned: Bool? {
+        get { storage.pinned }
+        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel, pinned: newValue) }
+    }
+
+    var isPinned: Bool { pinned == true }
 
     init(launcher: String, model: String? = nil, effort: String? = nil,
-         runtime: String? = nil, channel: String? = nil) {
-        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel)
+         runtime: String? = nil, channel: String? = nil, pinned: Bool? = nil) {
+        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel, pinned: pinned)
     }
 
-    enum CodingKeys: String, CodingKey { case launcher, model, effort, runtime, channel }
+    enum CodingKeys: String, CodingKey { case launcher, model, effort, runtime, channel, pinned }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1042,7 +1053,8 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
         let effort = try c.decodeIfPresent(String.self, forKey: .effort)
         let runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
         let channel = try c.decodeIfPresent(String.self, forKey: .channel)
-        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel)
+        let pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned)
+        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel, pinned: pinned)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1052,6 +1064,7 @@ nonisolated struct ModelPick: Codable, Hashable, Sendable {
         try c.encodeIfPresent(effort, forKey: .effort)
         try c.encodeIfPresent(runtime, forKey: .runtime)
         try c.encodeIfPresent(channel, forKey: .channel)
+        try c.encodeIfPresent(pinned, forKey: .pinned)
     }
 
     /// True when the pick names either a concrete launcher or an explicit execution route dimension.
@@ -1806,6 +1819,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// When the hub saw it enter its current state (`state_since`).
     var stateSince: Date? = nil
     var queued: [String]?
+    /// Zero-based positions in `queued` whose delivery could not be confirmed after an interruption (#31848, #32222).
+    /// Review or withdraw only; never sent by Send Now. Nil from older hubs or when all queued items are normal.
+    var queuedUnconfirmed: [Int]? = nil
     /// The last this many queued messages came from other conversations and arrive when this turn ends (#4342).
     var queuedRelayed: Int? = nil
     /// In a Persona chat, the owner's messages that could not go in and that the assistant keeps and sends again by
@@ -1816,6 +1832,24 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         let count = queued?.count ?? 0
         return count - min(max(queuedRelayed ?? 0, 0), count)
     }
+    /// Valid zero-based positions in the user's own queue (`0..<ownQueuedCount`) whose delivery is unconfirmed (#32222),
+    /// deduplicated while preserving the hub's order for the review edit guard (`expected_unconfirmed`).
+    var unconfirmedQueuedIndexes: [Int] {
+        guard let raw = queuedUnconfirmed, !raw.isEmpty else { return [] }
+        let limit = ownQueuedCount
+        var seen = Set<Int>()
+        return raw.filter { $0 >= 0 && $0 < limit && seen.insert($0).inserted }
+    }
+    /// Set form of `unconfirmedQueuedIndexes` for O(1) row lookups.
+    var unconfirmedQueuedPositions: Set<Int> { Set(unconfirmedQueuedIndexes) }
+    /// Own queued messages eligible for Send Now (excluding unconfirmed review entries).
+    var sendableOwnQueuedCount: Int { max(ownQueuedCount - unconfirmedQueuedPositions.count, 0) }
+    /// True when at least one own queued message can be sent now without triggering `echo_unconfirmed`.
+    var hasSendableQueued: Bool { sendableOwnQueuedCount > 0 }
+    /// True when the user has own queued messages and every one of them is delivery-unconfirmed.
+    var allOwnQueuedUnconfirmed: Bool { ownQueuedCount > 0 && sendableOwnQueuedCount == 0 }
+    /// True when any own queued message is marked delivery-unconfirmed.
+    var hasUnconfirmedQueued: Bool { !unconfirmedQueuedIndexes.isEmpty }
     /// Shells / subagents Claude left running in the background.
     var background: [BackgroundTask]?
     /// Bounded list summaries supply scalars instead of chat-only arrays. Nil means a complete/legacy row.
@@ -2268,6 +2302,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case queuedUnconfirmed = "queued_unconfirmed"
         case queuedRelayed = "queued_relayed"
         case undelivered
         case listWaiting = "waiting", listBackgroundCount = "background_count", listRunningSubagents = "running_subagents", listRunningWorkflows = "running_workflows"
@@ -2413,6 +2448,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         seenAt = try c.decodeIfPresent(Date.self, forKey: .seenAt)
         stateSince = try c.decodeIfPresent(Date.self, forKey: .stateSince)
         queued = try c.decodeIfPresent([String].self, forKey: .queued)
+        queuedUnconfirmed = (try? c.decodeIfPresent([Int].self, forKey: .queuedUnconfirmed)).flatMap { $0.isEmpty ? nil : $0 }
         queuedRelayed = try c.decodeIfPresent(Int.self, forKey: .queuedRelayed)
         undelivered = try? c.decodeIfPresent([UndeliveredMessage].self, forKey: .undelivered) // a malformed one never hides the row
         background = try c.decodeIfPresent([BackgroundTask].self, forKey: .background)
@@ -3256,6 +3292,7 @@ nonisolated extension Session {
         row.workflows = old.workflows
         if !row.assistant, row.undelivered == nil { row.undelivered = old.undelivered }
         row.queued = old.queued
+        row.queuedUnconfirmed = old.queuedUnconfirmed
         row.queuedRelayed = old.queuedRelayed
         if var loop = row.loop, (loop.prompt ?? "").isEmpty, let oldPrompt = old.loop?.prompt, !oldPrompt.isEmpty {
             loop.prompt = oldPrompt

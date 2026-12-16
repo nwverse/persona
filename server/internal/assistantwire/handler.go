@@ -181,6 +181,16 @@ func ConversationParamIDs(params any) [3]string {
 	return [3]string{string(p.SessionID), string(p.Resume), string(p.New)}
 }
 
+// IsListNodeEvent reports whether event is a list- or host-level node event
+// that never carries a single conversation identifier.
+func IsListNodeEvent(event string) bool {
+	switch event {
+	case "sessions.changed", "sessions.revs", "metrics", "usage", "claude.dirs", "codex.inventory":
+		return true
+	}
+	return false
+}
+
 // UserSpokeSender classifies the input that caused a session.user_spoke event.
 type UserSpokeSender string
 
@@ -370,7 +380,8 @@ func CutOff(answer string) bool {
 		return true
 	}
 	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) ||
-		UsageLimitText(answer) || ContextTooLongCanonicalLine(answer) || unsupportedAccountModel().MatchString(answer)
+		UsageLimitText(answer) || ContextTooLongCanonicalLine(answer) || InlineMediaBudgetCanonicalLine(answer) ||
+		unsupportedAccountModel().MatchString(answer)
 }
 
 func startsWithAny(s string, prefixes []string) bool {

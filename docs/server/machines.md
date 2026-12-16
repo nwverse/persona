@@ -261,8 +261,8 @@ reports **machine problems**: what keeps the computer from running Agents now.
   the same line ([launcher-health.md](launcher-health.md) "Execution-agent admission gate"), so a plan task waits or moves instead.
 - **Free space**: the same read also lists each writable disk it looked at with its free and total bytes (`disks` in the sample,
   `proto.DiskSpace`; read-only filesystems are left out, as above). It costs no read of its own, is not stored (the latest sample only)
-  and is what the admission gate's optional free-disk line compares (`min_free_disk_bytes`,
-  [launcher-health.md](launcher-health.md) "Execution-agent admission gate"). Older nodes send none.
+  and is what the admission gate's optional free-disk line compares strictly (`min_free_disk_bytes`,
+  [launcher-health.md](launcher-health.md) "Execution-agent admission gate"). Older nodes that omit `disks` are refused when a positive line applies to them unless opted out with `0`.
 - **Code**: thresholds and readers `server/internal/sysmon/health*.go`; the node's reading, refusal and log `server/internal/node/machine_health.go`;
   the words `server/internal/apierr/machine_problem.go`.
 
@@ -527,6 +527,7 @@ The history starts the day the manager began keeping it; the days before are onl
   backfill listed only the rollouts written in the last two weeks, so their older history is read again, and fills the hours that held none of it. A request names the
   agents it read; only their buckets are stored and only their records move on. An older node names none (the first record, as before); an older manager answers its one
   range, which the node then reads for every agent.
+- **Compressed rollouts (`.jsonl.zst`)** (#32513): live metering, backfill head probing, weekly backfill scans and directory re-split stream `.jsonl.zst` rollouts through the pooled bounded zstd decoder (`usagezst.NewReader`, shared with `codexRolloutReader`), never loading whole files into memory. Live metering skips unchanged compressed files by `(size, mtime)` and deduplicates replies across `.jsonl` ↔ `.jsonl.zst` transitions; weekly backfill streams each `.jsonl.zst` file once per run and stashes future-week token records under a bounded memory budget to avoid cross-week re-decompression, aborting without marking a week done if a stream hits the decompression safety cap. A node advertising `zst: true` in `usage.backfill.status` / `usage.backfill` advances `<agent>:zst` progress records (`codex:zst`, `traex:zst`) while also keeping the legacy `<agent>` records in sync, so existing databases that finished before zst decompression automatically repair missing hours without touching legacy `''` rows or existing same-hour `codex`/`traex` rows (mixed hours that already hold partial aggregated rows are preserved as-is rather than merged, because `machine_usage` has no per-session keys), and older nodes never mark the zst pass done prematurely.
 
 ## Gaps
 

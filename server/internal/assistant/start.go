@@ -450,7 +450,14 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	} else if p.Cwd != "" {
 		cwd = p.Cwd
 	} else if p.GuestTools != nil {
-		cwd, err = s.guestPrepare(ctx, machine) // its own directory: none of the assistant's instructions, memory or skills
+		workspaceGuest := false
+		for _, name := range p.GuestTools {
+			if strings.HasPrefix(name, "workspace_") {
+				workspaceGuest = true
+				break
+			}
+		}
+		cwd, err = s.guestPrepare(ctx, machine, workspaceGuest) // its own directory: none of the assistant's instructions, memory or skills
 	} else {
 		cwd, err = s.prepareSpace(ctx, machine, p.Space)
 	}
@@ -763,6 +770,8 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 			err = s.guestSetHandoff(ctx, machine, guestID, p.GuestHandoff, p.GuestTools)
 		} else if p.GuestGroup != "" {
 			err = s.guestSetGroup(ctx, machine, guestID, p.GuestGroup, p.GuestTools)
+		} else if p.GuestLarkxDM != "" {
+			err = guestSetLarkxDM(s, ctx, machine, guestID, p.GuestLarkxDM, p.GuestTools)
 		} else {
 			err = s.guestSet(ctx, machine, guestID, p.GuestTools)
 		}
@@ -1860,22 +1869,23 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 	}
 	if text, ok := params["text"].(string); ok && !p.VerbatimText {
 		text, own = s.fillWorkspaces(ctx, text) // an @-mentioned workspace: where it is and what worked there (workspace_mention.go)
-		if main {
-			// The agent only orders a workflow command and what the old main conversation left (renderHandoff), so an
-			// ordinary message asks no computer for its launchers.
-			agent := ""
-			if currentKnown {
-				agent = current.Agent
-			}
-			if _, command := agentprompt.WorkflowCommand(text); command {
-				if used, _ := params["launcher"].(string); agent == "" && used != "" {
-					agent = s.models().LauncherAgent(models.WithUnhidden(ctx, used), s.logicalExecutionMachine(ctx, p.MachineID, p.SessionID), used)
-				}
-			}
-			left := s.handoffForAgent(ctx, p.SessionID, agent, text)
-			own = own && left == text // what the old main conversation left is not the sender's words
-			text = left
+		agent := ""
+		if currentKnown {
+			agent = current.Agent
 		}
+		if _, command := agentprompt.WorkflowCommand(text); command {
+			if used, _ := params["launcher"].(string); agent == "" && used != "" {
+				agent = s.models().LauncherAgent(models.WithUnhidden(ctx, used), s.logicalExecutionMachine(ctx, p.MachineID, p.SessionID), used)
+			}
+		}
+		left := text
+		if main {
+			left = s.handoffForAgent(ctx, p.SessionID, agent, text)
+		} else {
+			left = s.directions.handoffs.ConsumeForAgent(ctx, directionHandoffHost{s}, p.SessionID, agent, text)
+		}
+		own = own && left == text
+		text = left
 		params["text"] = text
 	}
 	return params, own, nil
@@ -1984,6 +1994,14 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	}
 	if usePick {
 		return s.sendOnPick(ctx, machine, sid, p, pick, lang)
+	}
+	if followsSetting && !asked && !picked && !supervisor && p["is_main"] != true {
+		source, _ := p["message_source"].(*proto.MessageSource)
+		keep, err := s.schedule().FollowupKeepsModel(ctx, machine, sid, source)
+		if err != nil {
+			return err
+		}
+		followsSetting = !keep
 	}
 	handedOff := false
 	if l == "" && !picked && followsSetting && !hasLeadPin && s.followHandoff(ctx, machine, sid, p) {

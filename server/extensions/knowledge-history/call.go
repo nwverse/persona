@@ -36,14 +36,17 @@ func (d *historyDriver) gate(ctx context.Context) error {
 	if !ok {
 		return halt(false, "not_listed")
 	}
-	// Refresh only the thresholds. Keep the active profile, rest, watch window and samples.
+	d.pageOverride = src.PageLimit
+	// Refresh thresholds and page sizes. Keep the active profile, rest, watch window and samples.
 	if pc := d.remotePacer; pc != nil {
 		defaults := historyProfile(pc.pace.Profile)
+		pc.pace.PageLimit = historyLimit(src.PageLimit, defaults.PageLimit)
 		pc.pace.SlowFloor = historyThreshold(src.SlowFloorMS, defaults.SlowFloor)
 		pc.pace.VerySlow = historyThreshold(src.VerySlowMS, defaults.VerySlow)
 	}
 	if pc := d.localPacer; pc != nil {
 		local := localPaceFor(src)
+		pc.pace.PageLimit = local.PageLimit
 		pc.pace.SlowFloor, pc.pace.VerySlow = local.SlowFloor, local.VerySlow
 	}
 	p, ok, err := e.LoadPlan(d.source)
@@ -122,21 +125,24 @@ func (d *historyDriver) preparePacer(pc *historyPacer, now time.Time) (time.Time
 		pc.notBefore, pc.waiting, pc.notBeforeLogged = time.Time{}, "", false
 	}
 	if end := pc.quietUntil(now); !end.IsZero() {
-		pc.notBefore, pc.waiting, pc.notBeforeLogged, pc.nextCall = end, "quiet", true, time.Time{}
+		pc.notBefore, pc.waiting, pc.notBeforeLogged = end, "quiet", true
 		d.log(logLine{Event: "rest", historyReason: NewReason("quiet")})
 		d.persistPaceStates()
 		return end, "quiet"
 	}
 	if rest, why := pc.rest(now); rest > 0 {
 		end := now.Add(rest)
-		pc.notBefore, pc.waiting, pc.notBeforeLogged, pc.nextCall = end, "resting", true, time.Time{}
+		pc.notBefore, pc.waiting, pc.notBeforeLogged = end, "resting", true
 		unit, val := historyRestArg(rest)
 		d.log(logLine{Event: "rest", historyReason: NewReason(why, unit, val)})
 		d.persistPaceStates()
 		return end, "resting"
 	}
+	if pc.ready {
+		return now, ""
+	}
 	if pc.nextCall.IsZero() {
-		pc.nextCall = now.Add(pc.interval(false, now))
+		pc.armNextCall(now)
 	}
 	return pc.nextCall, ""
 }
@@ -169,12 +175,12 @@ func (d *historyDriver) wait(ctx context.Context, pc *historyPacer, dur time.Dur
 					continue
 				}
 				saved = append(saved, savedWait{pc: p, until: p.notBefore, state: p.waiting, logged: p.notBeforeLogged})
-				p.notBefore, p.waiting, p.notBeforeLogged, p.nextCall = end, "paused", true, time.Time{}
+				p.notBefore, p.waiting, p.notBeforeLogged = end, "paused", true
 			}
 		case state != "retry_wait" && pc != nil:
 			// Retry deadlines belong to individual chats. Restoring one as a source-wide
 			// pace restriction would block newly available work after a restart.
-			pc.notBefore, pc.waiting, pc.notBeforeLogged, pc.nextCall = end, state, true, time.Time{}
+			pc.notBefore, pc.waiting, pc.notBeforeLogged = end, state, true
 		}
 		d.setStatus(d.source, func(st *sourceStatus) {
 			st.State = state
@@ -222,10 +228,9 @@ func (d *historyDriver) wait(ctx context.Context, pc *historyPacer, dur time.Dur
 				} else {
 					s.pc.notBefore, s.pc.waiting, s.pc.notBeforeLogged = time.Time{}, "", false
 				}
-				s.pc.nextCall = time.Time{}
 			}
 		case state != "retry_wait" && pc != nil:
-			pc.notBefore, pc.waiting, pc.notBeforeLogged, pc.nextCall = time.Time{}, "", false, time.Time{}
+			pc.notBefore, pc.waiting, pc.notBeforeLogged = time.Time{}, "", false
 		}
 		d.setStatus(d.source, func(st *sourceStatus) {
 			st.State = "running"
@@ -266,13 +271,21 @@ func (d *historyDriver) paced(ctx context.Context, pc *historyPacer, image bool)
 			return err
 		}
 	}
-	if !image && !pc.nextCall.IsZero() {
-		dur := pc.nextCall.Sub(d.now())
-		pc.nextCall = time.Time{}
-		return d.wait(ctx, nil, dur, "", historyReason{})
+	if !pc.ready && pc.nextCall.IsZero() {
+		pc.armNextCall(d.now())
 	}
-	pc.nextCall = time.Time{}
-	return d.wait(ctx, nil, pc.interval(image, d.now()), "", historyReason{})
+	until := pc.nextCall
+	if image {
+		// Images have their own interval and cannot bypass a pending cooldown.
+		if at := d.now().Add(pc.interval(true, d.now())); at.After(until) {
+			until = at
+		}
+	}
+	if err := d.wait(ctx, nil, until.Sub(d.now()), "", historyReason{}); err != nil {
+		return err
+	}
+	pc.nextCall, pc.ready = time.Time{}, true
+	return nil
 }
 
 // Call is what a call came to: the call's own error (nil: an answer), and what its duration asks for after
@@ -314,26 +327,58 @@ func (c Call) stopWhy(code string) historyReason {
 	return r
 }
 
+// query holds the final limit after the last gate. record runs after timing the
+// request so that merging a search page does not inflate the source latency.
+type callDetails struct {
+	query  *history.HistoryQuery
+	page   *history.HistoryPage
+	record func(*logLine)
+}
+
+type historyRequest func(context.Context) (n int, result, pace string, err error)
+
 // call makes one call of method for chat (its id, hashed in the log) after pc's wait: one in flight, never
 // cancelled by a stop (its context only ends on its own timeout), logged, timed and judged. f returns how many items
 // the answer had, its result and its pace for the log. An error from call itself means no call was made: the gate or
 // the pace's wait ended the run.
-func (d *historyDriver) call(ctx context.Context, pc *historyPacer, method, filing, chat string, image bool, f func(context.Context) (n int, result, pace string, err error)) (Call, error) {
+func (d *historyDriver) call(ctx context.Context, pc *historyPacer, method, filing, chat string, image bool, f historyRequest) (Call, error) {
+	return d.callWithDetails(ctx, pc, method, filing, chat, image, callDetails{}, f)
+}
+
+func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, method, filing, chat string, image bool, details callDetails, f historyRequest) (Call, error) {
 	if pc == nil {
 		pc = d.remotePacer
 	}
 	if pc == d.localPacer {
 		d.localPaceUsed = true
 	}
+	// A hit leaves the remote interval paid. Respect local batch and I/O
+	// limits before another potential hit, then check remote safety last.
+	if method == "history" && pc == d.remotePacer && pc.ready && d.localPacer != nil {
+		if err := d.paced(ctx, d.localPacer, false); err != nil {
+			return Call{}, err
+		}
+	}
 	if err := d.paced(ctx, pc, image); err != nil {
 		return Call{}, err
 	}
 	// A tool can hold the call lock for a full request timeout. If we had
 	// to queue behind it, the gate at the end of pacing may now be stale.
-	if !d.calls.TryLock() {
-		d.calls.Lock()
-		if err := d.gate(ctx); err != nil {
-			d.calls.Unlock()
+	for {
+		if !d.calls.TryLock() {
+			d.calls.Lock()
+			if err := d.gate(ctx); err != nil {
+				d.calls.Unlock()
+				return Call{}, err
+			}
+		}
+		// The interval or lock wait can cross a quiet boundary or a long-rest deadline.
+		now := d.now()
+		if pc.quietUntil(now).IsZero() && !pc.longRestDue(now) {
+			break
+		}
+		d.calls.Unlock()
+		if err := d.paced(ctx, pc, false); err != nil {
 			return Call{}, err
 		}
 	}
@@ -360,6 +405,26 @@ func (d *historyDriver) call(ctx context.Context, pc *historyPacer, method, fili
 	}
 	hash := historyHash(d.key, filing, chat)
 	line := logLine{Method: method, Chat: hash, MS: took.Milliseconds(), Result: result, N: n, Pace: pace}
+	if err == nil && result == "ok" && details.record != nil {
+		details.record(&line)
+	}
+	// A page hint never overrides a failed call or a source pacing signal.
+	if method == "history" && details.page != nil && details.page.LocalOnly && err == nil && details.page.Pace == nil && d.localPacer != nil {
+		pc = d.localPacer
+		d.localPaceUsed = true
+	} else if pc == d.localPacer && d.remotePacer != nil &&
+		((method == "history" && !d.useLocalHistoryPace()) ||
+			(method == "history_anchors" && d.localAnchorSeedDisabled)) {
+		pc = d.remotePacer
+	}
+	if pc == d.localPacer {
+		line.Track = "local"
+	} else {
+		line.Track = "remote"
+	}
+	if method == "history" {
+		d.lastStepLocal = pc == d.localPacer
+	}
 	d.log(line)
 	line.At, line.Source = d.now().UTC(), d.source
 	out := Call{err: err, pacer: pc, method: method, chat: hash, prevOK: d.lastOK}
@@ -367,16 +432,9 @@ func (d *historyDriver) call(ctx context.Context, pc *historyPacer, method, fili
 	if d.lastOK {
 		d.pausedSince = time.Time{}
 	}
-	// If a local-mode history page came back reporting a non-local mode, or a local anchor seed response violated
-	// fill="local", charge its duration observation and any slowness backoff to the remote track instead of localPacer.
-	if pc == d.localPacer && d.remotePacer != nil &&
-		((method == "history" && !d.useLocalHistoryPace()) ||
-			(method == "history_anchors" && d.localAnchorSeedDisabled)) {
-		pc = d.remotePacer
-		pc.nextCall = time.Time{}
-		out.pacer = pc
-	}
-	v := pc.observe(method, result, took, d.now())
+	singlePoint := details.query != nil && details.query.Limit == 1
+	v := pc.observeCall(method, result, n, singlePoint, took, d.now())
+	pc.armNextCall(d.now())
 	out.rest = v.rest
 	if v.stop.Code != "" {
 		out.stop = HaltWhy(true, v.stop)
@@ -420,7 +478,7 @@ func (d *historyDriver) after(ctx context.Context, c Call) error {
 		if d.dualTrack && pc != nil {
 			// Record the rest on this pacer so workLoop can continue serving the other track while it rests.
 			d.lastOK = false
-			pc.notBefore, pc.waiting, pc.notBeforeLogged, pc.nextCall = d.now().Add(c.rest), "resting", true, time.Time{}
+			pc.notBefore, pc.waiting, pc.notBeforeLogged = d.now().Add(c.rest), "resting", true
 			d.persistPaceStates()
 			return nil
 		}

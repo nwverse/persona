@@ -194,6 +194,11 @@ type Placement struct {
 	TaskExecutionLegacyFallback *bool `json:"task_execution_legacy_fallback,omitempty"`
 	// NodeUpdateHandoffGraceSeconds bounds natural-idle update waits before new headless turns are refused (default 60).
 	NodeUpdateHandoffGraceSeconds *int `json:"node_update_handoff_grace_seconds,omitempty"`
+	// InfoTagExitTimeoutSeconds bounds the synchronous info.tag classification of text on its way out (a push, a
+	// send, a card), in seconds. Nil keeps the built-in default (3). The short-budget threshold is 10s of remaining
+	// deadline: the default stays under it, so a deadline is a best-effort timeout_fallback exempt from failure and
+	// circuit accounting; raising the budget to around or above 10s moves timeouts onto the normal failure ledger.
+	InfoTagExitTimeoutSeconds *int `json:"info_tag_exit_timeout_seconds,omitempty"`
 	// ClosedWorktreeTTLHours is manager.json's assistant.closed_worktree_ttl_hours (#23208): a closed task's own
 	// worktree is reclaimed this many hours after the task closed, when nothing in it would be lost. Nil or zero is off.
 	ClosedWorktreeTTLHours *int `json:"closed_worktree_ttl_hours,omitempty"`
@@ -341,11 +346,14 @@ const (
 	// AgentsDisplayGet reads the default manager's shared Agents display settings for another manager.
 	AgentsDisplayGet = "agents.display.get"
 
-	// AppNotify is the hub's push settings: NotifyQuietGet tells whether the user is in their quiet hours now.
+	// AppNotify is the hub's push settings: NotifyQuietGet tells whether the user is in their quiet hours now, and
+	// NotifyPushReady reports whether at least one registered device or browser currently has a usable push route.
 	AppNotify = "notify"
 	// NotifyQuietGet: {} → {quiet}: true while any of the user's devices is inside its quiet hours (#5806), read in
 	// the hub's clock and the user's time zone. The Lark bot's nudges (#6084) wait for it to turn false.
 	NotifyQuietGet = "notify.quiet"
+	// NotifyPushReady: {} → NotifyPushReadyResult: read-only push readiness (direct APNs, push relay, or current Web Push).
+	NotifyPushReady = "notify.push_ready"
 
 	// AppDevices is the hub's signed-in devices: DevicesDescribeMethod (DevicesDescribe → DevicesDescribed) names the
 	// owner's devices by their credential ids, so a call going on now says which device it is on (#21320). An older hub

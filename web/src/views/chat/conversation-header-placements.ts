@@ -4,6 +4,7 @@ import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat"
 import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementBucket, UIPlacementLayout, UIPlacementRecommendation, UIPlacementVisibility } from "../../lib/ui-placements-wire";
+import { fixedChatKeys, headerActionsPlacementBinding, headerOverflowPlacementBinding } from "./fixed-chat-placements";
 import type { IconName } from "../../ui/icons";
 
 export const CONVERSATION_HEADER_REGION = "core/conversation.header" satisfies WebUIPlacementRegionID;
@@ -32,6 +33,7 @@ export const CONVERSATION_COPY_SESSION_ID = "core/conversation.copy-session-id" 
 export const CONVERSATION_DELETE = "core/conversation.delete" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_MOVE_DIRECTION = "core/conversation.move-direction" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_BACKGROUND_ACTIVITY = "core/conversation.background-activity" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_DIRECTION_HANDOFF = "core/conversation.direction-handoff" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_CHAT_WIDTH = "core/conversation.chat-width" satisfies WebUIPlacementEntryID;
 export const chatWidthControl = onDemand(() => import("./ChatWidthToggle"));
 
@@ -62,6 +64,7 @@ export const conversationHeaderPlacementBinding = {
     [CONVERSATION_DELETE]: { label: () => t("chat-chatview.delete_chat"), icon: "trash" },
     [CONVERSATION_MOVE_DIRECTION]: { label: () => t("agentmenus.move_to_direction"), icon: "folder" },
     [CONVERSATION_BACKGROUND_ACTIVITY]: { label: () => t("chat-chatview.background_activity"), icon: "list" },
+    [CONVERSATION_DIRECTION_HANDOFF]: { label: () => t("assistant-assistantchat.direction_handoff_ellipsis"), icon: "compose" },
     [CONVERSATION_CHAT_WIDTH]: { label: () => chatWidthControl.now()?.chatWidthLabel() ?? t("common.loading"), icon: "columns" },
   },
 } as const;
@@ -109,6 +112,7 @@ const BUNDLED_HEADER_ORDER: readonly PlacementID[] = [
   CONVERSATION_DELETE,
   CONVERSATION_MOVE_DIRECTION,
   CONVERSATION_BACKGROUND_ACTIVITY,
+  CONVERSATION_DIRECTION_HANDOFF,
   CONVERSATION_CHAT_WIDTH,
 ];
 
@@ -123,6 +127,7 @@ export function isHeaderPlacementID(id: string): id is PlacementID {
  */
 function bundledHeaderVisibility(id: PlacementID, formFactor: UIPlacementFormFactor): UIPlacementVisibility {
   switch (id) {
+    case CONVERSATION_DIRECTION_HANDOFF:
     case CONVERSATION_CHAT_WIDTH:
       return "hidden";
     case CONVERSATION_TASKS:
@@ -191,6 +196,7 @@ export interface ChatHeaderAction {
   ariaDescription?: string;
   ariaControls?: string;
   badgeCount?: number;
+  onIntent?: () => void;
   variant?: ConversationHeaderVariant;
   onSelect: () => void;
 }
@@ -217,6 +223,7 @@ export interface ChatHeaderOfferedAction {
   ariaDescription?: string;
   ariaControls?: string;
   badgeCount?: number;
+  onIntent?: () => void;
   variant?: ConversationHeaderVariant;
   onSelect: () => void;
 }
@@ -246,17 +253,26 @@ export function projectHeaderBucket(bucket: UIPlacementBucket | undefined): Proj
   return { entries, limit: bucket?.limit };
 }
 
+function fixedHeader(sheet: readonly UIPlacementBucket[]) {
+  return {
+    controls: fixedChatKeys(sheet, headerActionsPlacementBinding),
+    menu: fixedChatKeys(sheet, headerOverflowPlacementBinding),
+  };
+}
+
+export const bundledFixedHeader = fixedHeader([]);
+
 export function projectConversationHeaderPlacements(
   layout: UIPlacementLayout,
   recommendation: UIPlacementRecommendation,
   effective?: readonly UIPlacementBucket[],
-): ProjectedConversationHeader {
-  const forFormFactor = (formFactor: UIPlacementFormFactor): ProjectedHeaderFormFactor => {
+) {
+  const forFormFactor = (formFactor: UIPlacementFormFactor) => {
     const scope = webUIPlacementScope(formFactor);
     const sheet = effective
       ? effective.filter((item) => item.scope === scope)
       : projectUIPlacements(layout, recommendation, scope);
-    return projectHeaderBucket(sheet.find((item) => item.region_id === region));
+    return { ...projectHeaderBucket(sheet.find((item) => item.region_id === region)), fixed: fixedHeader(sheet) };
   };
   return { compact: forFormFactor("compact"), regular: forFormFactor("regular") };
 }
@@ -303,6 +319,7 @@ export function resolveConversationHeaderPlacements(
   const formFactor: UIPlacementFormFactor = compact ? "compact" : "regular";
   const offeredById = new Map<PlacementID, ChatHeaderAction>();
   for (const item of offered) {
+    if (!isHeaderPlacementID(item.id)) continue;
     if (compact && item.id === CONVERSATION_CHAT_WIDTH) continue;
     offeredById.set(item.id, toHeaderAction(item));
   }

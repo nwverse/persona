@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { describe, it } from 'node:test'
@@ -195,6 +195,7 @@ describe('required Persona MCP discovery', () => {
     await client.prompt('s-blip', [{ type: 'text', text: 'First input' }])
     const resumes = calls().filter((call) => call.method === 'session/resume')
     assert.equal(resumes.length, 2)
+    assert.deepEqual(resumes[1].params.mcpServers, resumes[0].params.mcpServers)
     const waited = resumes[1].at - resumes[0].at
     assert.ok(waited >= 350 && waited < 4_000, `retried ${waited} ms after the unreachable resume`)
     assert.deepEqual(preloadLogs(logs).map(({ outcome, reason }) => [outcome, reason]), [
@@ -227,6 +228,46 @@ describe('required Persona MCP discovery', () => {
     assert.equal(preloadLogs(logs).at(-1)?.reason, 'google_unreachable')
   })
 
+  it('protects a normal resume from late history inspection cleanup', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    await client.ensureSessionLoaded('s', dir, servers, [], { inspectOnly: true })
+    const child = client.proc
+    const call = client._rawCall.bind(client)
+    client._rawCall = async (method, ...args) => {
+      const result = await call(method, ...args)
+      // History finishes after discovery but before the normal resume records ownership.
+      if (method === 'session/resume') assert.equal(client.evictInspectOnlySession('s', child), true)
+      return result
+    }
+    await client.ensureSessionLoaded('s', dir, servers)
+    assert.equal(client.isSessionLoaded('s'), true)
+    assert.equal(client.mcpPromptIssue('s'), undefined)
+  })
+
+  it('keeps the server entry stable across reloads and reconnects but requires fresh discovery', TIMEOUT, async (t) => {
+    const { dir, client, calls, setCfg } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    const load = (id) => client.ensureSessionLoaded(id, dir, servers)
+    const entries = () => calls().filter(({ method }) => method === 'session/resume').map(({ params }) => params.mcpServers)
+    await Promise.all([load('one'), load('two')])
+    const initial = calls().find(({ params }) => params.sessionId === 'one').params.mcpServers
+    assert.notDeepEqual(entries()[0], entries()[1])
+    client.invalidateMcp('one')
+    await Promise.all([load('one'), load('one')])
+    assert.equal(entries().length, 3)
+    assert.deepEqual(entries().at(-1), initial)
+    assert.equal(client.mcpPromptIssue('two'), undefined)
+    setCfg({})
+    await assert.rejects(client.ensureSessionLoaded('one', dir, servers, [dir]), { code: 'agy_mcp_unavailable' })
+    assert.deepEqual(entries().at(-1), initial)
+    setCfg({ preload: true })
+    await client.recycle('capacity')
+    await load('one')
+    assert.deepEqual(entries().at(-1), initial)
+    assert.equal(client.mcpPromptIssue('one'), undefined)
+  })
+
   it('confirms Persona MCP inside the write sandbox before prompting',{ ...TIMEOUT, skip: process.platform !== 'darwin' }, async (t) => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agy-sandbox-mcp-')))
     const runtimeTmp = join(dir, 'runtime-tmp')
@@ -246,7 +287,7 @@ describe('required Persona MCP discovery', () => {
     await client.ensureSessionLoaded(sessionId, dir, servers)
     const attached = calls().find(({ method }) => method === 'session/resume')
     const args = attached.params.mcpServers[0].args
-    const receipt = args[args.indexOf('--receipt') + 1]
+    const receipt = join(client.nativeLogs.get(client.proc).directory, args[args.indexOf('--receipt') + 1])
     assert.ok(receipt.startsWith(runtimeTmp + sep))
     assert.match(readFileSync(receipt, 'utf8'), /^\d+\n$/)
     await client.prompt(sessionId, [{ type: 'text', text: 'First input' }])
@@ -263,10 +304,65 @@ describe('required Persona MCP discovery', () => {
     await client.recycle('capacity')
     await assert.rejects(client.prompt(sessionId, [{ type: 'text', text: 'Second input' }]), { code: 'agy_mcp_unavailable' })
     await client.ensureSessionLoaded(sessionId, dir, servers)
+    const [created, resumed] = calls().filter(({ method }) => ['session/new', 'session/resume'].includes(method))
+    assert.deepEqual(resumed.params.mcpServers, created.params.mcpServers)
     await client.prompt(sessionId, [{ type: 'text', text: 'Retry input' }])
     assert.deepEqual(calls().filter((call) => call.method.startsWith('session/')).map((call) => call.method), [
       'session/new', 'session/prompt', 'session/resume', 'session/prompt',
     ])
+  })
+})
+
+describe('a deleted agy start directory (#32251)', () => {
+  it('recreates it so new and existing sessions verify Persona MCP again, and marks the process stale', TIMEOUT, async (t) => {
+    const { dir, client, calls, logs } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true })
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    const first = await client.newSession({ cwd: dir, mcpServers: servers })
+    const child = client.proc
+    const { directory } = client.nativeLogs.get(child)
+
+    rmSync(directory, { recursive: true, force: true })
+    // A new session on the same process: before the fix every one failed with receipt_unavailable.
+    const second = await client.newSession({ cwd: dir, mcpServers: servers })
+    await client.prompt(second.sessionId, [{ type: 'text', text: 'Second session' }])
+    // The first session's receipt went with the directory: it is resumed again before it prompts.
+    await assert.rejects(client.prompt(first.sessionId, [{ type: 'text', text: 'Too early' }]), { code: 'agy_mcp_unavailable' })
+    await client.ensureSessionLoaded(first.sessionId, dir, servers)
+    await client.prompt(first.sessionId, [{ type: 'text', text: 'First session' }])
+
+    assert.equal(client.proc, child, 'the running process stays until the runtime replaces it')
+    assert.equal(client.launchDirLost(), true, 'recreating the directory does not bring the native log back')
+    assert.deepEqual(calls().filter(({ method }) => method.startsWith('session/')).map(({ method }) => method), [
+      'session/new', 'session/new', 'session/prompt', 'session/resume', 'session/prompt',
+    ])
+    assert.deepEqual(preloadLogs(logs).map(({ method, reason }) => [method, reason]), [['session/prompt', 'discovery_unconfirmed']])
+    assert.deepEqual(logs.filter((line) => line.startsWith('{"event":"agy_launch_dir"')).map(JSON.parse), [
+      { event: 'agy_launch_dir', outcome: 'missing' }, { event: 'agy_launch_dir', outcome: 'recreated' },
+    ])
+    assert.match(readFileSync(join(directory, '.persona-owner'), 'utf8'), new RegExp(`"childPid":${child.pid}`))
+  })
+
+  for (const taken of ['file', 'directory']) it(`does not use a path someone else took (${taken}), and a fresh process starts clean`, TIMEOUT, async (t) => {
+    const { dir, client, logs } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true })
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    await client.ensureStarted()
+    const { directory } = client.nativeLogs.get(client.proc)
+    assert.equal(client.launchDirLost(), false)
+    rmSync(directory, { recursive: true, force: true })
+    if (taken === 'file') writeFileSync(directory, '')
+    else mkdirSync(directory)
+    try {
+      await assert.rejects(client.newSession({ cwd: dir, mcpServers: servers }), { code: 'agy_mcp_unavailable' })
+      assert.equal(preloadLogs(logs).at(-1)?.reason, 'receipt_unavailable')
+      assert.equal(client.launchDirLost(), true)
+      if (taken === 'directory') assert.deepEqual(readdirSync(directory), [], 'no receipt in a directory this client did not make')
+      await client.recycle('its temporary start directory was deleted')
+      const { sessionId } = await client.newSession({ cwd: dir, mcpServers: servers })
+      await client.prompt(sessionId, [{ type: 'text', text: 'On a fresh process' }])
+      assert.equal(client.launchDirLost(), false)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 })
 
@@ -449,5 +545,31 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
     assert.equal(newEntry?.appliedMode, undefined)
     assert.equal(newEntry?.appliedEffort, undefined)
     assert.equal(newEntry?.appliedOrch, undefined)
+  })
+})
+
+describe('mcpPromptIssue', () => {
+  it('is the single prompt-verification source and honors the verify flag and guest isolation', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-mcp-issue-'))
+    try {
+      const receipt = join(dir, 'mcp-receipt')
+      assert.equal(new AgyAcpClient({ verifyPersonaMcp: false }).mcpPromptIssue('s'), undefined)
+
+      const client = new AgyAcpClient({ verifyPersonaMcp: true })
+      assert.equal(client.mcpPromptIssue('missing'), 'session_changed')
+      client.loadedSessions.set('s', { mcpReceipt: receipt })
+      assert.equal(client.mcpPromptIssue('s'), 'discovery_unconfirmed')
+      writeFileSync(receipt, 'proxy_exited')
+      assert.equal(client.mcpPromptIssue('s'), 'proxy_exited')
+      writeFileSync(receipt, String(process.pid))
+      assert.equal(client.mcpPromptIssue('s'), undefined)
+
+      const guest = new AgyAcpClient({ verifyPersonaMcp: true, guest: true })
+      guest.loadedSessions.set('g', { mcpReceipt: receipt })
+      writeFileSync(receipt, 'proxy_exited')
+      assert.equal(guest.mcpPromptIssue('g'), undefined, 'guest MCP is not receipt-verified')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

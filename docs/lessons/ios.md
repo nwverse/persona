@@ -167,8 +167,8 @@ launch writes the end). Find what spun from the system's CPU report: symbolicate
 and when the UUID differs (other build paths), check that every return address follows a `bl` to the next frame's
 function before trusting it.
 
-- Work the screen alone needs doesn't run in the background (`RowMemo.prewarms(in:)`): a recording may be what keeps the
-  app alive there.
+- Start row prewarming with `tabActiveTask` so hiding a retained tab or leaving the active scene cancels the work.
+  A recording can keep the process alive after both events.
 - `NSRegularExpression` has no time limit and a cancelled task doesn't stop a running match; text from messages goes
   through `BoundedRegex`, whose `.reportProgress` enumeration stops at a deadline.
 - A killed app can't end its Live Activity, so a running recording's activity has to be told it is still running.
@@ -963,6 +963,14 @@ A frozen transcript can reveal its withheld rows during Jump to Latest and move 
 A shell can keep a chat mounted after switching tabs: `onDisappear` alone does not release its transcript subscription or visible/read owner. Use paired `onTabVisibility` edges on iPhone as well as Mac, keep the store and scroll state, and resume with `since_seq` on return. This pauses client display traffic, not the Agent's work on the hub. Test hidden initial mounts, duplicate visibility notifications, shared subscription owners and returning after missed items. Linux source checks cannot establish SwiftUI frame times; compile, profile both directions and inspect light/dark simulator screenshots on a Mac before publishing the Apple build.
 
 Releasing the socket subscription is not enough if a background prefetch then applies HTTP items into the same hidden store (#1159). Keep disk prefetch for unseen recent chats, but defer retained stores to their next visible subscription. Recheck queued work and fence responses that outlive their last visible owner or store identity. Validate the actual HTTP journal and covered-sequence replay as well as zero delta deliveries: an empty replay after a hidden HTTP update does not prove that visibility owns transcript synchronization.
+
+A reading checkpoint needs the order of the rows the user saw. Index eligible IDs when the transcript commits and
+select the first of the visible IDs as the viewport changes. Hiding earlier history drops its items before the new
+blocks are ready. Check the published window's history and first sequence before saving a line across a clear (#32105).
+Keep the measured viewport even if it arrives before scene activation. SwiftUI can keep the same frame on activation,
+so dropping that measurement leaves visible replies outside the recorded viewport in `StreamingScrollTests`.
+Read tab visibility in the lifecycle callback. Observing the selected tab in the transcript doubled its body evaluations
+per regular-width tab round in `RenderBudgetTests`.
 
 ## Cached Agent-list projections (#1231)
 
@@ -3862,3 +3870,14 @@ An isolated WebKit content world can see the DOM event that page scripts see, wh
 handler private. Check the trusted click in that world during dispatch and spend it once. A Boolean in the guest
 message or a recent timestamp would let a scripted action claim the same tap. Exercise both sides with a real
 XCTest tap on the page and a scripted `button.click()` that must never reach the action endpoint.
+
+## iOS Settings has no Notifications switch until the app asks (2026-12-15)
+
+iOS Settings › Persona shows no Notifications row until the app has called `requestAuthorization` once. A page that
+treated `.notDetermined` like `.denied` said notifications were off and deep-linked to iOS Settings, where there was
+nothing to turn on; once the main screen's ask was closed, nothing could show the system's prompt any more. Treat never
+asked apart from denied everywhere: the page offers Turn On (`NotificationSettingsView.permissionCard`), Background Push
+says Not Turned On, and the main screen shows no outage notice (`PushHealth.status`). Read the push route only once the
+device has registered (`PushRegistrar.refreshRoute` waits for an APNs token and no registration on its way): a
+never-asked device has none, and the read records a missing route that shows as an outage the moment the user allows.
+The first Allow also forgets a missing route read before, which an older version's Settings page wrote.

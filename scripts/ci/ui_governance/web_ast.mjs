@@ -22,6 +22,8 @@ function ref(node) {
   node = unwrap(node);
   if (!node) return "";
   if (ts.isIdentifier(node) || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return node.text;
+  if ([ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(node.kind))
+    return node.getText();
   if (ts.isPropertyAccessExpression(node)) return `${ref(node.expression)}.${node.name.text}`;
   return "";
 }
@@ -29,7 +31,7 @@ function ref(node) {
 function props(node) {
   const fields = ts.isObjectLiteralExpression(node) ? node.properties : opening(node).attributes.properties;
   return Object.fromEntries(fields.filter(field => field.name).map(field =>
-    [field.name.text, unwrap(field.initializer ?? field.name)]));
+    [field.name.text, unwrap(ts.isMethodDeclaration(field) ? field : field.initializer ?? field.name)]));
 }
 
 function key(fields, names) {
@@ -91,7 +93,7 @@ function bindings(source) {
   return { imports, exports, stars, functions };
 }
 
-function scope(body) {
+function scope(body, offers) {
   const values = new Map(), writes = new Map(), returns = [];
   let projected = false;
   function visit(node, guarded) {
@@ -115,7 +117,9 @@ function scope(body) {
     }
     if (branch(node)) { visit(node.right, true); return; }
     if (ts.isCallExpression(node) && ref(node.expression) === "resolveConversationHeaderPlacements" &&
-        ref(node.arguments[1]) === "offeredHeaderActions") projected = true;
+        ref(node.arguments[1]) === offers) projected = true;
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(node.left)) values.set(node.left.text, node.right);
     if (ts.isCallExpression(node) && ["push", "unshift"].includes(node.expression.name?.text)) {
       const name = ref(node.expression.expression);
       if (!writes.has(name)) writes.set(name, []);
@@ -145,7 +149,185 @@ function headerBinding(source) {
   return {};
 }
 
-function analyze(path, text, host) {
+// The operation and its dispatch argument survive copy, icon, and test selector edits.
+function target(node) {
+  node = unwrap(node);
+  if (!node) return "";
+  if (functionNode(node) || ts.isMethodDeclaration(node)) return target(node.body);
+  if (ts.isBlock(node)) return node.statements.map(target).filter(Boolean).join("+");
+  if (ts.isExpressionStatement(node) || ts.isReturnStatement(node) || ts.isVoidExpression(node) ||
+      ts.isAwaitExpression(node)) return target(node.expression);
+  if (ts.isCallExpression(node)) {
+    const name = ref(node.expression);
+    if (/^(console\.)?(log|debug|trace)$/.test(name)) return "";
+    if (/(?:^|\.)(?:copy|copyText|copyToClipboard|writeText)$/.test(name)) return name;
+    const arg = unwrap(node.arguments[0]);
+    return arg && ts.isStringLiteralLike(arg) ? name + "(" + arg.text + ")" : name;
+  }
+  return ref(node);
+}
+
+function operation(fields) {
+  return target(fields.onClick ?? fields.onSelect ?? fields.onPress ?? fields.click ?? fields.run ??
+                fields.action ?? fields.onToggle ?? fields.onChange ?? fields.href ?? fields.to);
+}
+
+const compact = node => node.getText().replace(/\s+/g, "");
+
+const popupPreferences = new Map([
+  ["toggleSelectionBtn", "showSelectionButton"], ["toggleAnnotateBtn", "annotateEnabled"],
+  ["toggleInPageHotkeys", "inPageHotkeys"], ["toggleContextMenus", "contextMenusEnabled"],
+]);
+
+// Only the matching storage write and local presentation updates are preference changes.
+function preferenceSave(toggle, handler) {
+  const key = popupPreferences.get(toggle);
+  if (!key || !handler || !functionNode(handler)) return false;
+  const save = "save" + key[0].toUpperCase() + key.slice(1) + "(" + toggle + ".checked)";
+  const body = handler.body;
+  if (!ts.isBlock(body)) return compact(body) === save;
+  const [first, ...rest] = body.statements;
+  if (!first || !ts.isExpressionStatement(first)) return false;
+  const call = first.expression;
+  if (compact(ts.isAwaitExpression(call) ? call.expression : call) !== save) return false;
+  const updates = new Set(["renderPageTools()", "hidePickerStatus()", "setPickerCtaEnabled(toggleAnnotateBtn.checked)",
+                           "if(toggleAnnotateBtn.checked)hidePickerStatus()"]);
+  return rest.every(statement => updates.has(compact(statement).replace(/;$/, "")));
+}
+
+function visibility(node) {
+  const conditions = [];
+  for (let parent = node.parent; parent && !functionNode(parent); node = parent, parent = parent.parent) {
+    if (branch(parent) && node === parent.right)
+      conditions.push(compact(parent.left) + parent.operatorToken.getText());
+    if (ts.isConditionalExpression(parent) && node !== parent.condition)
+      conditions.push((node === parent.whenFalse ? "!" : "") + compact(parent.condition));
+    if (ts.isIfStatement(parent))
+      conditions.push((node === parent.elseStatement ? "!" : "") + compact(parent.expression));
+    if (ts.isBlock(parent)) {
+      for (const statement of parent.statements) {
+        if (statement === node) break;
+        if (ts.isIfStatement(statement) && ts.isReturnStatement(statement.thenStatement))
+          conditions.push("!" + compact(statement.expression));
+      }
+    }
+  }
+  return conditions.join(" && ");
+}
+
+function discover(source, imports, line, offers) {
+  const entries = [], filters = [];
+  const lists = /(?:actions?|tools?|buttons?|filters?|options?|tabs?|shortcuts?|menus?|menuItems|commands?|categories|badges?|features?|toolbar|overflow)$/i;
+  const component = /(?:Button|Toggle|Switch|Shortcut|MenuItem|Action|Link|Badge|FilterChip|Launcher)$/;
+  function add(node, kind, fields = {}, value = "", local = "", supplier = "") {
+    const id = key(fields, ["data-ui-placement", "placementId", "id", "key", "value", "command", "role"]);
+    const owner = ts.findAncestor(node, p => ts.isFunctionDeclaration(p) || ts.isVariableDeclaration(p));
+    const slot = ts.findAncestor(node, p => jsx(p) && /^(?:Menu|Toolbar|header|footer|nav)$/.test(ref(opening(p).tagName)));
+    const position = key(fields, ["slot", "placement", "region", "position", "surface"]) ||
+      (slot ? ref(opening(slot).tagName) : "");
+    const guard = ["visible", "hidden", "when", "show"].find(name => fields[name]);
+    const condition = [visibility(node), guard && guard + "=" + compact(fields[guard])].filter(Boolean).join(" && ");
+    entries.push({ kind, id: id || value, owner: supplier || ref(owner?.name), position, condition,
+      target: operation(fields), local, line: line(node) });
+  }
+  function collection(node) {
+    for (let p = node.parent; p; p = p.parent) {
+      if (ts.isVariableDeclaration(p) || ts.isPropertyAssignment(p) || ts.isJsxAttribute(p)) return ref(p.name);
+      if (ts.isCallExpression(p) && /^(push|unshift|concat)$/.test(p.expression.name?.text))
+        return ref(p.expression.expression);
+      if (functionNode(p)) return ref(p.name);
+    }
+    return "";
+  }
+  function visit(node) {
+    if (jsx(node)) {
+      const local = ref(opening(node).tagName), fields = props(node);
+      const imported = imports[local]?.[1];
+      const name = imported && imported !== "default" ? imported : local;
+      const input = name === "input" && /^(checkbox|radio|button|submit)$/.test(ref(fields.type));
+      const control = controls.has(name) || component.test(name) || input || name === "a" || name === "option" ||
+        fields.onClick || fields.onPress || fields.onSelect || /^(button|switch|link|menuitem)$/.test(ref(fields.role));
+      if (control || /^[A-Z]/.test(local)) add(node, control ? name : "mount", fields, "", local);
+      for (const prop of ["items", "actions", "more", "toolbar", "overflow"]) {
+        const feed = fields[prop];
+        if (feed && ref(feed)) add(node, "feed " + prop, {}, ref(feed));
+      }
+    } else if (ts.isObjectLiteralExpression(node) && !offers.has(node)) {
+      const fields = props(node), list = collection(node);
+      // An explicit opt-in is a registered, hidden default. Retain any other expression for comparison.
+      if (source.fileName === "browser-extension/lib/storage.js" && ts.isReturnStatement(node.parent)) {
+        for (const key of popupPreferences.values()) {
+          if (!fields[key]) continue;
+          const value = compact(fields[key]);
+          if (value === `raw[STORAGE_KEYS.${key}]===true` || value === "false")
+            add(node, "opt-in preference", {}, key);
+          else add(node, "entry preference", { visible: fields[key] }, key);
+        }
+      }
+      if (fields.click || fields.onSelect || fields.onClick || fields.onPress ||
+          fields.role && /Menu|quit|close|reload|toggleDevTools/.test(ref(fields.role)) ||
+          (fields.label || fields.title) && (fields.action || fields.run || fields.href || fields.role) ||
+          lists.test(list) && (fields.key || fields.id || fields.value || fields.action || fields.run) ||
+          fields.id && (fields.clients || fields.hosts || fields.surfaces || fields.positions)) {
+        add(node, "item " + list, fields);
+        for (const prop of ["clients", "hosts", "surfaces", "positions", "platforms", "formFactors"]) {
+          const values = fields[prop];
+          if (values && ts.isArrayLiteralExpression(values))
+            for (const item of values.elements) add(item, prop + " " + key(fields, ["id", "key"]), {}, ref(item));
+        }
+      }
+    } else if (ts.isArrayLiteralExpression(node) || ts.isCallExpression(node) &&
+               /^(push|unshift|concat)$/.test(node.expression.name?.text)) {
+      const list = ts.isCallExpression(node) ? ref(node.expression.expression) : collection(node);
+      if (lists.test(list) || list === "items" || list === "out") {
+        for (const item of node.elements ?? node.arguments) {
+          if (ts.isStringLiteralLike(item) || ts.isIdentifier(item) || ts.isPropertyAccessExpression(item) ||
+              ts.isCallExpression(item) || ts.isSpreadElement(item))
+            add(item, "item " + list, {}, target(ts.isSpreadElement(item) ? item.expression : item));
+        }
+      }
+    }
+    if (ts.isSpreadElement(node) && ts.isArrayLiteralExpression(node.parent) &&
+        node.parent.elements.length > 1 && /ordered|sorted|\.sort\(/i.test(compact(node.expression))) {
+      for (const item of node.parent.elements)
+        if (item !== node) add(item, "after ordering", {}, target(ts.isSpreadElement(item) ? item.expression : item));
+    }
+    if (ts.isIfStatement(node) && /\.visibility\s*[!=]==?\s*["'](?:hidden|pinned|more)["']/.test(node.expression.getText()))
+      filters.push(compact(node.expression));
+    if (ts.isCallExpression(node)) {
+      const name = ref(node.expression), arg = ref(node.arguments[0]);
+      if (/\.contextMenus\.create$/.test(name) && node.arguments[0] && ts.isObjectLiteralExpression(node.arguments[0]))
+        add(node, "context menu", props(node.arguments[0]));
+      const popup = source.fileName === "browser-extension/popup.js";
+      if (name.endsWith(".addEventListener") && (arg === "click" || popup && arg === "change")) {
+        const owner = popup ? ref(node.expression.expression) : "";
+        if (arg === "change" && preferenceSave(owner, node.arguments[1]))
+          add(node, "opt-in preference", {}, name, "", owner);
+        else add(node, arg, { click: node.arguments[1] }, name, "", owner);
+      }
+      if (source.fileName === "desktop/src/main.ts" && (name === "appMenuTemplate" || name === "installTray")) {
+        const handlers = node.arguments.at(-1);
+        if (handlers && ts.isObjectLiteralExpression(handlers)) {
+          for (const [key, click] of Object.entries(props(handlers))) add(node, "menu binding", { click }, key, "", name);
+        } else add(node, "menu binding", { click: handlers }, name, "", name);
+      }
+      if (name.endsWith(".createElement") && /^(button|a|option)$/.test(arg)) add(node, arg);
+      if (/\.(?:filter|sort|toSorted)$/.test(name) && /action|menu|toolbar|placement|visible|hidden|pinned/i.test(compact(node)))
+        filters.push(name + ":" + node.arguments.map(compact).join(","));
+      if (name === "resolveConversationHeaderPlacements") filters.push(name + ":" + ref(node.arguments[1]));
+      if (name.endsWith(".concat") && /ordered|sorted|\.sort\(|placement/i.test(compact(node.expression)))
+        for (const item of node.arguments) add(item, "after ordering", {}, target(item));
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  return { entries, filters };
+}
+
+function analyze(path, text, config, optional) {
+  const offers = new Set();
+  const { container = { shellHeaders: {} }, builders = { menu: [], arrays: {} }, bindings: display = {} } = config;
+  const host = path === container.path;
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const error = source.parseDiagnostics[0];
   const line = node => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
@@ -159,10 +341,10 @@ function analyze(path, text, host) {
   }
   const transparent = name => /^(React\.)?(Suspense|Fragment)$/.test(name);
 
-  function collect(body, slots) {
-    const { values, writes, returns, projected } = scope(body);
+  function collect(body, slots, array) {
+    const { values, writes, returns, projected } = scope(body, builders.offers);
     const entries = [], resolving = new Set();
-    const roots = new Set(["own", "overflow", "overflowMenuItems", "offeredHeaderActions"]);
+    const roots = new Set([...builders.menu, builders.offers]);
     function walk(node, guarded = false, surface = "") {
       node = unwrap(node);
       if (!node) return;
@@ -173,11 +355,16 @@ function analyze(path, text, host) {
       } else if (branch(node)) {
         next(node.right, true);
       } else if (ts.isIdentifier(node)) {
-        if (!slots || !surface || !roots.has(node.text)) variable(node.text, guarded, surface);
+        if (slots && surface && node.text === builders.offers) {
+          entries.push({ surface, name: "action", id: "unfiltered offers", guarded, line: line(node) });
+        } else if (!slots || !surface || !roots.has(node.text)) variable(node.text, guarded, surface);
       } else if (ts.isArrayLiteralExpression(node)) {
         node.elements.forEach(item => next(item));
       } else if (ts.isSpreadElement(node)) {
         next(node.expression);
+      } else if (surface && ts.isCallExpression(node) && node.expression.name?.text === "concat") {
+        next(node.expression.expression);
+        node.arguments.forEach(item => next(item));
       } else if (ts.isCallExpression(node) && ["map", "flatMap"].includes(node.expression.name?.text)) {
         const callback = node.arguments[0];
         if (callback && functionNode(callback)) {
@@ -190,12 +377,15 @@ function analyze(path, text, host) {
         const fields = props(node);
         if (surface === "panel") {
           walk(fields.openPage, guarded, "panel launcher");
+          for (const field of ["lead", "beside", "eyebrow"]) walk(fields[field], guarded, "toolbar");
           walk(fields.items, guarded, "overflow");
           return;
         }
-        const id = key(fields, ["id", "key", "testId", "icon", "onSelect", "onClick"]);
+        const id = key(fields, ["id", "key", "placementId"]);
         const offer = projected && surface === "offers" && fields.id && ts.isIdentifier(fields.id) ? imports[fields.id.text] : null;
-        if (id || fields.onSelect || fields.onClick) entries.push({ surface, name: "action", id, offer, guarded, line: line(node) });
+        if (offer) offers.add(node);
+        if (id || fields.onSelect || fields.onClick) entries.push({ surface, name: "action", id, offer, guarded,
+          target: operation(fields), condition: visibility(node), line: line(node) });
       } else if (ts.isJsxFragment(node)) {
         node.children.forEach(child => next(child));
       } else if (jsx(node)) {
@@ -212,24 +402,26 @@ function analyze(path, text, host) {
           if (entries.length > start) supplied.push({ local, mounts: entries.splice(start) });
           return;
         }
+        if (independent(name) && surface !== "panel launcher") return;
         const interactive = controls.has(name) || /^(a|input|select|textarea)$/.test(name) || !!fields.onClick;
         const children = node.children ?? [];
         let mount;
         if (!transparent(name) && (interactive || /^[A-Z]/.test(name))) {
-          const id = key(fields, ["testId", "data-testid", "id", "key", "icon", "onClick", "onSelect"]);
-          const primitive = controls.has(name) || name === "Menu" || name === "ChatHeaderActions";
-          mount = { name, local, id, interactive, primitive, guarded, bucket: surface || "toolbar", line: line(node) };
+          const id = key(fields, ["data-ui-placement", "placementId", "id", "key"]);
+          const primitive = controls.has(name) || [display.menu, display.toolbar, display.shell].includes(name);
+          mount = { name, local, id, target: operation(fields), condition: visibility(node), hint: key(fields, ["testId", "data-testid"]), interactive, primitive, guarded, bucket: surface || "toolbar", line: line(node) };
           entries.push(mount);
         }
-        if (name === "ChatHeaderActions") {
+        if (name === display.shell) next(fields.end);
+        if (name === display.toolbar) {
           walk(fields.actions ?? fields.action, guarded, "toolbar actions");
           return;
         }
         if (independent(name)) return;
-        if (name === "Menu") walk(fields.items, guarded, "overflow");
+        if (name === display.menu) walk(fields.items, guarded, "overflow");
         if (transparent(name)) next(fields.fallback, true);
         const start = entries.length;
-        if (name === "Menu") children.forEach(child => walk(child, guarded, "overflow"));
+        if (name === display.menu) children.forEach(child => walk(child, guarded, "overflow"));
         else if (!controls.has(name)) children.forEach(child => next(child));
         if (mount) mount.wrapper = entries.length > start;
       }
@@ -241,32 +433,20 @@ function analyze(path, text, host) {
       for (const [arg, conditional] of writes.get(name) ?? []) walk(arg, guarded || conditional, surface);
       resolving.delete(name);
     }
-    if (slots) {
-      const headers = new Set();
-      for (const container of slots) {
-        headers.add(ts.findAncestor(container, parent => ts.isJsxElement(parent) && tag(parent) === "header") ?? body);
+    if (array) {
+      variable(array, false, "actions");
+    } else if (slots) {
+      for (const root of slots) {
         let guarded = returns.some(([result, condition]) => condition && result &&
-          result.pos <= container.pos && container.end <= result.end);
-        for (let parent = container.parent; parent && parent !== body; parent = parent.parent) {
+          result.pos <= root.pos && root.end <= result.end);
+        for (let parent = root.parent; parent && parent !== body; parent = parent.parent) {
           if (branch(parent) || ts.isConditionalExpression(parent)) guarded = true;
         }
-        walk(container, guarded);
+        walk(root, guarded);
       }
-      for (const name of roots) variable(name, false, name === "offeredHeaderActions" ? "offers" : "overflow");
-      function menus(node) {
-        if (slots.has(node) || functionNode(node)) return;
-        if (jsx(node)) {
-          const name = tag(node);
-          if (independent(name)) return;
-          if (name === "Menu") {
-            walk(props(node).items, false, "overflow");
-            node.children?.forEach(child => walk(child, false, "overflow"));
-            return;
-          }
-        }
-        ts.forEachChild(node, menus);
+      if (host) {
+        for (const name of roots) variable(name, false, name === builders.offers ? "offers" : "overflow");
       }
-      headers.forEach(menus);
     } else {
       for (const [result, guarded] of returns) walk(result, guarded);
     }
@@ -274,40 +454,41 @@ function analyze(path, text, host) {
   }
 
   let slot;
-  if (host) {
-    const containers = new Set();
-    let owner = functions.get("Header");
+  const headerOwner = host ? container.component : container.shellHeaders[path];
+  if (headerOwner) {
+    const owner = functions.get(headerOwner);
+    const headers = new Set();
+    let bound = false;
     function find(node) {
       if (jsx(node) && independent(tag(node))) return;
-      if (jsx(node) && tag(node) === "ChatHeaderActions" && !props(node).action) {
-        owner ??= ts.findAncestor(node, functionNode);
-        let container = ts.findAncestor(node, parent => ts.isJsxElement(parent) && !transparent(tag(parent)));
-        const end = ts.findAncestor(node, parent => {
-          if (!ts.isJsxElement(parent)) return false;
-          const layout = props(parent).className;
-          return layout && ts.isCallExpression(layout) && ref(layout.expression) === "headerSlot" && ref(layout.arguments[1]) === "end";
-        });
-        container = end ?? container ?? ts.findAncestor(node, parent => ts.isJsxFragment(parent) || ts.isJsxElement(parent));
-        if (container) containers.add(container);
+      if (jsx(node) && tag(node) === container.element) headers.add(node);
+      if (jsx(node) && (host ? tag(node) === display.toolbar && props(node).actions : tag(node) === display.shell)) {
+        bound = !!ts.findAncestor(node, parent => headers.has(parent)) || bound;
       }
       ts.forEachChild(node, find);
     }
-    find(owner?.body ?? source);
-    if (!owner || !containers.size) throw new Error(`${path}: conversation header action slot not found`);
-    slot = collect(owner.body, containers);
+    if (owner) find(owner.body);
+    if (!bound && !optional) throw new Error(`${path}: header action slot not found in ${headerOwner}`);
+    slot = owner ? collect(owner.body, headers) : [];
   }
   for (const [name, component] of functions) {
     if ((name === "default" || /^[A-Z]/.test(name)) && component.body) components[name] = collect(component.body);
   }
-  const registered = path.endsWith("/conversation-header-placements.ts") ? headerBinding(source) : undefined;
-  return { imports, exports, stars, components, slot, supplied, registered };
+  for (const [name, array] of Object.entries(builders.arrays[path] ?? {})) {
+    const builder = functions.get(name);
+    if (!builder && optional) continue;
+    if (!builder) throw new Error(`${path}: missing action builder ${name}`);
+    components[name] = collect(builder.body, null, array);
+  }
+  const registered = path === display.placements ? headerBinding(source) : undefined;
+  return { imports, exports, stars, components, slot, supplied, registered, ...discover(source, imports, line, offers) };
 }
 
 for await (const line of createInterface({ input: process.stdin })) {
   try {
     if (version && ts.version !== version) throw new Error(`Expected TypeScript ${version}, found ${ts.version}; reinstall in the trusted web directory`);
-    const { host, files } = JSON.parse(line);
-    const summaries = Object.entries(files).map(([path, text]) => [path, analyze(path, text, path === host)]);
+    const { config, files, optional } = JSON.parse(line);
+    const summaries = Object.entries(files).map(([path, text]) => [path, analyze(path, text, config, optional)]);
     console.log(JSON.stringify({ files: Object.fromEntries(summaries) }));
   } catch (error) {
     console.log(JSON.stringify({ error: error.message }));

@@ -6,11 +6,32 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"path"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	gh "github.com/nwverse/persona/server/extensions/github"
 )
+
+// Package settings filter incoming notifications independently of the
+// connector's account-wide CI and mute options.
+type inboxFilter struct {
+	Repos        []string `json:"repos"`
+	ExcludeRepos []string `json:"exclude_repos"`
+	SkipKinds    []string `json:"skip_kinds"`
+}
+
+func (f inboxFilter) includes(repo, kind string) bool {
+	repo = strings.ToLower(repo)
+	match := func(pattern string) bool {
+		ok, _ := path.Match(strings.ToLower(pattern), repo)
+		return ok
+	}
+	return !slices.Contains(f.SkipKinds, kind) && (len(f.Repos) == 0 || slices.ContainsFunc(f.Repos, match)) &&
+		!slices.ContainsFunc(f.ExcludeRepos, match)
+}
 
 type options struct {
 	CI             string   `json:"ci"`
@@ -69,6 +90,11 @@ func (c *connector) checkpoint(ctx context.Context, updates map[string]gh.Messag
 	}
 	next := c.saved
 	next.InboxMessages = gh.MergeCursors(maps.Clone(next.InboxMessages), updates, epoch, now)
+	// A restart rebuilds the Inbox from GitHub. Replayed cursors should
+	// not require a second write of the credential and checkpoint.
+	if maps.Equal(next.InboxMessages, c.saved.InboxMessages) {
+		return nil
+	}
 	return c.saveLocked(ctx, next)
 }
 
@@ -85,6 +111,13 @@ func (c *connector) settle(ctx context.Context, p wire.ConnectorSettleParams) (w
 		return c.saveLocked(ctx, next) == nil
 	})
 	return wire.ConnectorSettled{Settled: settled}, nil
+}
+
+func (c *connector) newPoller(maxDetails int, ciRecheck time.Duration) *gh.Poller {
+	return c.inbox.Poller(c.read, c.options().rules(), gh.InboxIO{
+		Account: func(context.Context) string { return c.current().Login() }, RatesLow: c.ratesLow, PauseLeft: c.pauseLeft,
+		Include: c.filter.includes, AvatarRef: c.avatarRef, PreviousLast: c.previous, SaveCursors: c.checkpoint, MaxDetails: maxDetails, CIRecheck: ciRecheck,
+	})
 }
 
 // One loop per process, started only after the host replays auth and
@@ -114,10 +147,7 @@ func (c *connector) watch(ctx context.Context) {
 			_ = c.hub.ConnectorChanged(id, wire.ConnectorScopeInbox)
 		}
 		if c.current().Known() {
-			poll := c.inbox.Poller(c.read, c.options().rules(), gh.InboxIO{
-				Account: func(context.Context) string { return c.current().Login() }, RatesLow: c.ratesLow, PauseLeft: c.pauseLeft,
-				AvatarRef: c.avatarRef, PreviousLast: c.previous, SaveCursors: c.checkpoint, MaxDetails: gh.DefaultMaxDetails, CIRecheck: gh.DefaultCIRecheck,
-			})
+			poll := c.newPoller(gh.DefaultMaxDetails, gh.DefaultCIRecheck)
 			delay, moved, _ := poll.Poll(ctx)
 			wait = max(wait, delay)
 			if c.inbox.TakeLeft() || moved {
@@ -144,7 +174,7 @@ func (c *connector) collect(_ context.Context, _ wire.ConnectorParams) (wire.Con
 	for _, t := range c.inbox.Collect() {
 		item := wire.ConnectorInboxThing{Thread: t.Thread, Kind: string(t.Kind), Label: t.Label, Title: t.Title, Sender: t.Sender,
 			Preview: t.Preview, Context: t.Context, At: t.At, Last: t.Last, URL: t.URL, ThreadState: string(t.ThreadState), HeadOid: wire.ConnectorCommitOID(t.HeadOID),
-			ReplyTo: t.ReplyTo, CanReply: write && t.CanReply, Avatar: t.Avatar, Tier: t.Tier, Why: t.Why, Done: t.Done, Read: t.Read}
+			ReplyTo: t.ReplyTo, CanReply: write && t.CanReply, Avatar: t.Avatar, Rules: c.triageRules, Tier: t.Tier, Why: t.Why, Done: t.Done, Read: t.Read}
 		for _, tag := range t.Tags {
 			item.Tags = append(item.Tags, wire.ConnectorTag(tag))
 		}
@@ -168,8 +198,12 @@ func (c *connector) reply(ctx context.Context, p wire.ConnectorInboxReply) (wire
 
 func (c *connector) changes(ctx context.Context, p wire.ConnectorChangesParams) (wire.ConnectorChangesResult, error) {
 	ctx, _ = c.inbox.Bind(ctx)
+	account := c.current()
+	if !account.Known() {
+		return wire.ConnectorChangesResult{Next: p.Cursor}, nil
+	}
 	reader := gh.NewArchive(c.read, c.ratesLow, c.searchQuotaLow, gh.ArchiveListPages, gh.ArchiveForget)
-	page, next, more, err := reader.Changes(ctx, p.Cursor, p.Limit, c.current().Login())
+	page, next, more, err := reader.Changes(ctx, p.Cursor, p.Limit, account.Login())
 	result := wire.ConnectorChangesResult{Next: next, More: more}
 	for _, b := range page {
 		chat := b.Chat

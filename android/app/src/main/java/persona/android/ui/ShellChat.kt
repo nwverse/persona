@@ -168,9 +168,38 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     val translationSettings = wiring?.translationSettings
     val translationPrefs = translationSettings?.prefs?.collectAsStateWithLifecycle()?.value
     // ultracode's quota line (#582) reads this chat's hub
+    val ambientArtifactsHost = persona.feature.chat.LocalArtifactsChatHost.current
+    val currentWiring = wiring
+    val chatArtifactsHost = remember(currentWiring?.artifacts, currentWiring?.artifactsHubOrigins, currentWiring?.scope?.path, ambientArtifactsHost, navigator) {
+        val api = currentWiring?.artifacts
+        val groupScopePath = currentWiring?.scope?.path.orEmpty()
+        when {
+            api != null -> {
+                val sameHub = ambientArtifactsHost != null &&
+                    (ambientArtifactsHost.hubScopePath.isBlank() || ambientArtifactsHost.hubScopePath == groupScopePath)
+                val groupOrigins = currentWiring.artifactsHubOrigins
+                persona.feature.chat.ArtifactsChatHost(
+                    api = api,
+                    hubOrigin = if (sameHub) ambientArtifactsHost.hubOrigin else "",
+                    hubOrigins = {
+                        buildSet {
+                            addAll(groupOrigins())
+                            if (sameHub) addAll(ambientArtifactsHost.currentHubOrigins())
+                        }
+                    },
+                    hubScopePath = groupScopePath,
+                    publishingOrigin = if (sameHub) ambientArtifactsHost.publishingOrigin else "",
+                    onOpenPublishedPages = { navigator.navigate(PublishedPagesRoute) },
+                    onOpenExternalUrl = ambientArtifactsHost?.onOpenExternalUrl,
+                )
+            }
+            else -> ambientArtifactsHost
+        }
+    }
     androidx.compose.runtime.CompositionLocalProvider(
         persona.feature.chat.LocalUsageRead provides wiring?.usage,
         persona.feature.chat.LocalHostAbilities provides hostAbilities,
+        persona.feature.chat.LocalArtifactsChatHost provides chatArtifactsHost,
         persona.core.moduleapi.LocalUIPlacementState provides wiring?.uiPlacements?.state,
         persona.feature.chat.LocalSavedPromptDraftOwner provides metadata?.let {
             persona.feature.chat.savedPromptDraftOwner(wiring?.scope?.hubId, it.manager?.takeIf(String::isNotBlank) ?: managerChoice.defaultId)
@@ -278,6 +307,12 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                         onBackToChat = ::closeFiles,
                         onInsertPath = { path ->
                             composer.value = insertFilePath(composer.value, path, insertionFocused)
+                            closeFiles()
+                            composer.focusRequest++
+                        },
+                        onInsertReviewText = { reviewText ->
+                            composer.value = insertReviewText(composer.value, reviewText)
+                            editor?.changed(composer.draft)
                             closeFiles()
                             composer.focusRequest++
                         },

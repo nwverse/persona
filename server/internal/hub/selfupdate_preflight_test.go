@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/hub/upgradetest"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -99,6 +100,31 @@ func TestExplicitClientFloorRequiresConfirmationAndLeavesControlsReachable(t *te
 	}
 }
 
+func TestUpgradeRequestBeforeHello(t *testing.T) {
+	u := newTestHub(t).upd
+	ctx := context.WithValue(t.Context(), principalKey{}, principal{ID: "phone"})
+	for _, test := range []struct {
+		request                  requestClient
+		wantProtocol, wantMinHub int
+	}{
+		{requestClient{Version: "1", Build: 8, ClientProtocol: 2, MinHubProtocol: 1}, 2, 1},
+		{requestClient{Version: "1", Build: 7, ClientProtocol: 2}, 2, 0},
+		{requestClient{Version: "1", Build: 7, MinHubProtocol: 1}, 0, 1},
+		{requestClient{Version: "1", Build: 8}, 0, 0},
+		{requestClient{Version: "2", Build: 7}, 0, 0},
+		{requestClient{Version: "1", Build: 7}, 1, 1},
+	} {
+		c := test.request
+		c.Platform = "android"
+		apps := map[string]assistantwire.ClientApp{"phone": {Platform: "android", Version: "1", Build: "7", ClientProtocol: 1, MinHubProtocol: 1}}
+		var got assistantwire.ClientApp
+		u.visitUpgradeClients(context.WithValue(ctx, requestClientKey{}, c), apps, func(_ string, a assistantwire.ClientApp, _, _ bool) { got = a })
+		if got.Version != c.Version || got.Build != fmt.Sprint(c.Build) || got.ClientProtocol != test.wantProtocol || got.MinHubProtocol != test.wantMinHub {
+			t.Fatalf("request %+v became %+v", c, got)
+		}
+	}
+}
+
 func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
 	t.Parallel()
 	p := newPublisherWith(t, "v2.0.0", 202611021700, func(m *update.Manifest) {
@@ -128,23 +154,12 @@ func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
 	}()
 	waitFrame := func(want string) {
 		t.Helper()
-		for {
-			_, data, err := conn.Read(ctx)
-			if err != nil {
-				t.Fatalf("waiting for %s: %v", want, err)
-			}
-			var frame struct{ Type string }
-			if err := json.Unmarshal(data, &frame); err != nil {
-				t.Fatal(err)
-			}
-			if frame.Type == want {
-				return
-			}
+		for frameType(readFrame(t, ctx, conn)) != want {
 		}
 	}
 	hello := func(protocol int) {
 		t.Helper()
-		frame := fmt.Sprintf(`{"type":"client_hello","platform":"ios-app","version":"1.2+12","client_protocol":%d}`, protocol)
+		frame := fmt.Sprintf(`{"type":"client_hello","platform":"ios-app","version":"1.2+12","client_protocol":%d,"min_hub_protocol":1}`, protocol)
 		if err := conn.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
 			t.Fatal(err)
 		}
@@ -285,7 +300,7 @@ func releaseAdmissionDatabases(t *testing.T, h *Hub, advanced db.MigrationTrack)
 	if base == "" {
 		t.Skip(dbtest.Env + " is required to verify live generation admission")
 	}
-	hubURL, _ := drillDatabase(t, base, db.HubSet)
+	hubURL, _ := upgradetest.Database(t, base, db.HubSet)
 	h.cfg.DatabaseURL = hubURL
 	hub, err := db.Attach(t.Context(), hubURL, db.HubSet)
 	if err != nil {
@@ -298,7 +313,7 @@ func releaseAdmissionDatabases(t *testing.T, h *Hub, advanced db.MigrationTrack)
 	}
 	active := hub
 	if advanced == db.ManagerMigrationTrack() {
-		managerURL, _ := drillDatabase(t, base, db.ManagerSet)
+		managerURL, _ := upgradetest.Database(t, base, db.ManagerSet)
 		own := managerconf.OwnDatabase{URL: managerURL, Container: "fixture", Moved: time.Now()}
 		if err := managerconf.WriteOwnDatabase(h.cfg.dir, own); err != nil {
 			t.Fatal(err)

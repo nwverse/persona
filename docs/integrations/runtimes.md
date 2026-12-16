@@ -175,6 +175,16 @@ The remaining platform gaps are covered by the same #24036 follow-up:
 - Timestamp fidelity fixes for replay: `hermes` (`integrations/hermes/lib/items.js`) and `grok` (`integrations/grok/lib/map.js`) no longer stamp replayed items with the read moment; they use the event's persisted time and a stable session/file fallback. `cursor-cli` (`integrations/cursor-cli/store.mjs`) always emits a valid stable `ts` (record/envelope time, then the transcript file mtime) instead of omitting it for undated records.
 - The node's `sessions.list` no longer emits an empty `Agent` for warm Claude headless assistant processes (the agent assignment was gated on the Codex app-server context); history rows also fall back to their source/runtime name when an agent is missing. Pure terminal agents without a transcript reader (for example the Gemini CLI and Amp panes matched as `otherAgent`) still show the terminal-only notice; a stable disk reader for them is a separate follow-up, not part of this change.
 
+### Offline and retired runtimes
+
+A session id is opaque and is unique only within its machine and runtime. Persona stores and relays it as a string: it does not parse a namespace prefix, infer from the id whether the runtime is still installed, or rewrite the id when that runtime disconnects. A history or archive read therefore degrades by source, not by rejecting the ids it cannot resolve:
+
+- A connected node returns the rows and source states it can. A machine or runtime source that is offline, unsupported or failed is reported in `history.sources` and makes `history.complete` false; the request still returns the rows available from the other sources. One unavailable runtime must not discard another runtime's or machine's history.
+- History rows are read-only. Listing them does not add them to the live session list, change unread state, notify supervision, or call `send`, `start`, `watch` or `seen`. Opening a row may ask the node for its content; an offline runtime can refuse that read, and the App shows the unavailable or read-only state rather than creating a replacement session or turning the read into a write.
+- Archive metadata retained by the hub remains available through exact lookup and the archived-session info route while the node is away. An archive read owned by an unavailable manager is reported as explicit unavailability or as unsupported, and a merged read rejects partial success instead of presenting one manager's rows as the complete archive.
+
+This is a generic compatibility contract, not a special case for one product. When an interactive runtime is retired but its historical records remain useful, keep send and start disabled and expose only the records the caller may read. The records can continue through the existing history and archive contracts or through a separate read-only information integration: a connector, extension or info API authenticated with read-only credentials, offering only read operations and stable opaque source ids, and reporting availability or an empty result explicitly. That integration owns its source-specific mapping; Persona's core keeps the generic machine and session identity and learns neither the retired product's id format nor its storage layout.
+
 ## Content
 
 - **seq**: each session has one monotonically increasing sequence number, starting at 1 (0 means "nothing yet"). An item's seq is the number of the record that produced it; one record can yield several items,
@@ -1020,11 +1030,13 @@ roster to that response. A running worker in `working` or `mentions` wake mode s
 respectively. Stopped and killed workers show as Stopped. The overview shows the worker count and an expandable
 roster. The coordinator and board messages are outside that count.
 
-Assistant context is an ACP embedded text resource (#12435). Antigravity exports it as a
-`Content of persona-context:///snapshot.txt:` line and context XML inside `USER_INPUT.content`. In compaction, agy
-can truncate recent requests to their prefixes in `# User Requests`. Sending ordinary text first lets that prefix
-carry the user's words even when agy cuts off a large snapshot (#18824). The companion and pane history readers
-remove the complete leading or trailing Persona resource envelope before projecting user text (#12813). A complete trailing
+The companion sends a live Assistant snapshot as an embedded whole-file ACP resource
+(`file:///.persona-snapshot`). No file is created. agy puts the editor buffer in `ADDITIONAL_METADATA`.
+Only two short mentions enter `USER_REQUEST`, which agy copies into the checkpoint's user request list.
+The companion and pane readers remove that pair. Typed records such as compaction recovery travel separately
+and remain available to the summary. The native trajectory owns existing requests. Editing the exported logs
+cannot change them, so both readers still recognize the old `Content of persona-context:///snapshot.txt:`
+envelope (#12813, #32861). A complete trailing
 envelope may contain literal `<persona-context>` tags and attributed recovery / skill-instruction blocks; malformed or
 whitespace URIs, bare labels, other URI schemes and ordinary quoted text retain their existing behavior. If ordinary
 prose follows a resource, only the envelope is removed and the prose stays. History format versions invalidate
@@ -1316,6 +1328,9 @@ a stable path. This keeps the process workspace entry in Antigravity's prompt st
 session still receives its own workspace directory, and a fresh `persona-agy-*/native.log` stays discoverable by the
 node's usage probe. The launch path is released with the worker. Session creation, shared Agent workers, Inbox and
 Guest workers, and launches that cannot safely reserve the stable path use a fresh temporary launch directory.
+If that temporary directory is deleted or replaced while its `agy` keeps running, the worker is stale: the runtime
+replaces it as soon as no turn or background work runs on it, and until then the client recreates the directory (only as a
+new directory of its own) so Persona MCP receipts still work; the native log does not come back (#32251).
 
 Before any cold ACP start, or native CLI model discovery, the companion waits for other recently started active turns
 and native RUNNING conversations in its data directory to settle (idle pending permission prompts never block cold
@@ -1498,7 +1513,12 @@ The normalized text and ordered attachments must match, including an empty capti
 requires the same media type and exact bytes from the native export or a readable local file.
 The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
 
-An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new `CHECKPOINT` (#28400).
+An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new completed `CHECKPOINT` (#28400).
+For local Antigravity maintenance the node sends bare `/compact` when the generated `AGENTS.md` already
+contains the configured instructions. agy otherwise treats text after the command as a question to answer.
+When instructions must travel inline, the node marks the command with `compact_only: true` so the companion
+can cancel the extra reply after the checkpoint. A real question or a steer keeps its reply. Messages arriving
+during cancellation wait for a separate turn (#32861).
 For automatic compaction the node sends `silent_compaction: true`. The companion reports `session.compaction.checkpoint`
 to let waiting input reach the queue, then settles when the prompt finishes or a new message is successfully steered
 into it (#31119). This keeps the previous reply and timestamp in the session list while agy runs tools or acknowledges

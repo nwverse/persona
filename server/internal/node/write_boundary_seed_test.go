@@ -9,8 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// permIs says fi has the permission bits want, where a FileInfo carries real ones (osproc.PosixFileMode, #33026).
+func permIs(fi os.FileInfo, want os.FileMode) bool {
+	return !osproc.PosixFileMode || fi.Mode().Perm() == want
+}
 
 func readWriteBoundaryRecord(t *testing.T, dir string) (writeBoundarySeed, bool) {
 	t.Helper()
@@ -21,7 +27,7 @@ func readWriteBoundaryRecord(t *testing.T, dir string) (writeBoundarySeed, bool)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if osproc.PosixFileMode && info.Mode().Perm() != 0o600 {
 		t.Fatalf("record mode %v, want 0600", info.Mode().Perm())
 	}
 	raw, err := os.ReadFile(writeBoundarySeedPath(dir))

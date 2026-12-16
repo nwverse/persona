@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -623,14 +624,14 @@ func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *
 }
 
 type taskHandoffTestHub struct {
-	Hub
+	Hub       Hub
 	info      map[string]proto.NodeInfo
 	infoErr   error
 	infoWait  bool
 	infoCalls []string
 }
 
-func (h *taskHandoffTestHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *taskHandoffTestHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method == "node.info" {
 		h.Hub.(*fakeHub).mu.Lock()
 		h.infoCalls = append(h.infoCalls, p.Device)
@@ -713,6 +714,7 @@ func stoppedTaskLeader(t *testing.T) (*Service, *fakeHub, Todo) {
 }
 
 var planIDRe = regexp.MustCompile(`plan_[0-9a-f]+`)
+var outsideDataTurn = autonomy.WithExternalDataTurnContext // in such a turn a plan waits for Start, a setting for its card (#32259)
 
 // leaderPlanArgs is a main-conversation task_plan for one writable task leader.
 func leaderPlanArgs(role string) json.RawMessage {
@@ -741,7 +743,7 @@ func workerArgs(extra map[string]any) json.RawMessage {
 func startTaskLeader(t *testing.T, s *Service, f *fakeHub) Todo {
 	t.Helper()
 	ctx := context.Background()
-	res, err := s.toolTaskPlan(ctx, "conv1", leaderPlanArgs("leader"))
+	res, err := s.toolTaskPlan(outsideDataTurn(ctx), "conv1", leaderPlanArgs("leader"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -886,6 +888,7 @@ func repositoryDuplicateService(t *testing.T, links ...string) (*Service, *fakeH
 	database := taskRecoveryDatabase(t) // a copy of the migrated template: these tests are about the plan, not the schema
 	s, f := newQuietServiceOn(t, database)
 	s.briefsOptional = false
+	s.autonomyEngine().MarkExternalDataTurn("server", "conv1", "outside data", time.Time{}) // plans wait for Start
 	todo, err := s.createTodo(t.Context(), "Repair the parser", "Existing work", "conv1", "")
 	if err != nil {
 		t.Fatal(err)
@@ -1066,7 +1069,7 @@ func restartTask(extra map[string]any) json.RawMessage {
 // planRestartTask plans task in conv1 and answers its plan's id.
 func planRestartTask(t *testing.T, s *Service, extra map[string]any) string {
 	t.Helper()
-	res, err := s.toolTaskPlan(context.Background(), "conv1", restartTask(extra))
+	res, err := s.toolTaskPlan(outsideDataTurn(context.Background()), "conv1", restartTask(extra))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1077,10 +1080,8 @@ func planRestartTask(t *testing.T, s *Service, extra map[string]any) string {
 // until its start is over, and answers the to-do and what its session.start carried.
 func startRestartPlan(t *testing.T, s *Service, f *fakeHub, id string, failure error) (string, map[string]any) {
 	t.Helper()
-	f.mu.Lock()
-	f.failStart = failure
-	before := len(f.starts)
-	f.mu.Unlock()
+	f.setFailStart(failure)
+	before := len(startsOf(f))
 	if _, err := s.startPlan(context.Background(), id, nil, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1273,7 +1274,7 @@ func dispatchTerminalTaskOn(t *testing.T, store Store, optIn, receipt bool) (*Se
 	})
 	const args = `{"tasks":[{"title":"Finish a synthetic task","prompt":"Write a task receipt","machine":"box","cwd":"/work",
 		"close_tab_on_accept":true,"terminal_cleanup":"closed","terminal_target":{"machine":"claimed"}}]}`
-	res, err := s.toolTaskPlan(t.Context(), "conv1", json.RawMessage(args))
+	res, err := s.toolTaskPlan(outsideDataTurn(t.Context()), "conv1", json.RawMessage(args))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2590,6 +2591,7 @@ type ctxAwareLinkStore struct {
 	rows        []db.TodoRow
 	linked      int
 	failSession string
+	decisions   []db.TodoDecisionRow // what ListTodoDecisions answers
 }
 
 func newCtxAwareLinkStore() *ctxAwareLinkStore {
@@ -2621,7 +2623,7 @@ func (st *ctxAwareLinkStore) ListTodoSources(context.Context) (map[string]db.Tod
 }
 
 func (st *ctxAwareLinkStore) ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error) {
-	return nil, nil
+	return append([]db.TodoDecisionRow(nil), st.decisions...), nil
 }
 
 func (st *ctxAwareLinkStore) CreateTodo(_ context.Context, t db.TodoRow) error {
@@ -2677,7 +2679,7 @@ func shortTaskStartReconcile(t *testing.T) {
 // successorGateHub holds session.start at a gate, outside the fake's own lock, the way a node that is still building
 // the session holds its answer; fail answers that many of the held starts with an error once the gate opens.
 type successorGateHub struct {
-	*fakeHub
+	Hub
 	arrived  chan struct{}
 	gate     chan struct{}
 	mu       sync.Mutex
@@ -2702,7 +2704,7 @@ func (h *successorGateHub) DeviceCall(ctx context.Context, p DeviceCall) (json.R
 			return nil, errors.New("the node could not start the agent")
 		}
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 // stoppedTaskOnGate is newQuietService with h as the service's hub from the start, and a task whose only agent has
@@ -2721,7 +2723,7 @@ func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
 	// No fake model server: its listener would never count as durably blocked in the test's bubble, and nothing here
 	// asks a model.
 	f.ownModels = true
-	h := &successorGateHub{fakeHub: f, arrived: make(chan struct{}, 4), gate: make(chan struct{})}
+	h := &successorGateHub{Hub: f, arrived: make(chan struct{}, 4), gate: make(chan struct{})}
 	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
 	t.Cleanup(s.stopQuietTimers)
 	shortSupervise(t, s)

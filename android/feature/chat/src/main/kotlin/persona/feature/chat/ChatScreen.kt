@@ -68,6 +68,7 @@ import persona.core.domain.sort.canConfigureStoppedClaudeModes
 import persona.core.domain.sort.canContinueCodex
 import persona.core.domain.sort.canSwitchListedModes
 import persona.core.domain.sort.canInterrupt
+import persona.core.domain.sort.isBackgroundOnly
 import persona.core.domain.sort.isForegroundWorking
 import persona.core.domain.sort.canSend
 import persona.core.domain.sort.isStoppedAgent
@@ -486,6 +487,7 @@ private class ChatPageContext(
     val replyUsage: Map<String, ReplyUsageView>,
     val starredChat: StarredChatContext,
     val onQuestionReadJump: (String) -> Unit,
+    val followUpState: FollowUpModeState,
 ) {
     val key: SessionKey get() = inputs.key
     val session: Session? get() = pageSession.session
@@ -616,9 +618,39 @@ private class ChatPageContext(
         }
     }
 
+    fun followUpOptions(): persona.core.domain.FollowUpDeliveryOptions {
+        val currentSession = session
+        val backgroundEnded = pageAwait.withdrawnTail || currentSession?.isBackgroundOnly() == true ||
+            (agentChat && pageRequests.machine?.online == false)
+        val heldBackground = keptMessages.any { it.isBackgroundBlocked } ||
+            (currentSession?.undelivered?.any { it.isBackgroundBlocked } == true)
+        val cardWaits = decisionIds.isNotEmpty() ||
+            pageRequests.requests.any { it.sessionKey == key } ||
+            (currentSession?.pendingInteractions ?: 0) > 0
+        val launcher = saveables.conversationLauncher.value.takeUnless { persistModelPick }
+        val model = saveables.conversationModel.value.takeUnless { persistModelPick }
+        val next = if (!agentChat && (launcher != null || model != null)) {
+            persona.core.domain.FollowUpTurnOptions(launcher = launcher, model = model)
+        } else null
+        return persona.core.domain.FollowUpDeliveryOptions(
+            assistant = pageRequests.assistantChat,
+            interject = followUpState.steer,
+            interjectAvailable = followUpState.available,
+            backgroundEnded = backgroundEnded,
+            heldBackground = heldBackground,
+            cardWaits = cardWaits,
+            next = next,
+        )
+    }
+
     fun send(command: String? = null, onFailed: () -> Unit = {}): Boolean {
         val composer = inputs.composer
         val contexts = saveables.linkContexts.value
+        val plan = persona.core.domain.FollowUpDelivery.sendPlan(
+            session = session,
+            options = followUpOptions(),
+            controlOrEdit = command != null,
+        )
         return interactionController.send(
             command,
             draft = composer.draft, contexts = contexts, hasContent = composer.hasContent, ready = composer.ready,
@@ -630,6 +662,7 @@ private class ChatPageContext(
             onCleared = { refs ->
                 saveables.linkContexts.value = saveables.linkContexts.value.filterNot { ref -> refs.any { it.id == ref.id } }
             },
+            steer = plan.steer,
         )
     }
 
@@ -1070,6 +1103,11 @@ private fun ChatPage(inputs: ChatPageInputs) {
         persona = renderStyle == ChatRenderStyle.Assistant, hideAnswerId = liveAnswerId, catalog = chrome.actions,
     )
     val starredChat = rememberStarredChat(key, renderStyle, session, personaName, viewSnapshot.canonicalItemIds)
+    val followUpState = rememberFollowUpModeState(
+        assistantManagement = chrome.assistantManagement,
+        connection = connection,
+        managerId = session?.manager ?: pageSources.managerChoice.value.shown,
+    )
     val questionReadsActive = lifecycle == Lifecycle.State.RESUMED && !pageCovered && !readOnly && !rewindEdit.branchView.viewingHistory
     val onQuestionReadJump = rememberChatQuestionReadsEffect(
         key = key,
@@ -1111,6 +1149,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
         modelActions = modelActions, pageCovered = pageCovered, pageListKeys = pageListKeys, virtualReplies = virtualReplies,
         replacement = replacement, pageLinks = pageLinks, liveAnswerId = liveAnswerId,
         replyUsage = replyUsage, starredChat = starredChat, onQuestionReadJump = onQuestionReadJump,
+        followUpState = followUpState,
     )
     actions.current = ctx
     flags.timelineFollow.value = actions.onFollowEnd
@@ -1242,6 +1281,11 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         onOpenHomeTerminal = chrome.onOpenHomeTerminal,
         historyReadOnly = ctx.historyOnly,
     )
+    val allRequests = ctx.pageSources.allRequests.value
+    val taps = ctx.pageRequests.taps.value
+    val awaitingApprovalSteps = remember(allRequests, taps, ctx.projection.lines, ctx.key) {
+        persona.core.domain.lines.awaitingApprovalStepIds(taps.shown(allRequests), ctx.projection.lines, ctx.key)
+    }
     CompositionLocalProvider(
         LocalCodeTerminal provides codeTerminal,
         LocalChatMarkdownCache provides ctx.pageReader.markdownCache,
@@ -1254,6 +1298,10 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         LocalSubagentFolds provides pageSubagents.subagentFolds,
         LocalChatWorkflows provides pageSubagents.workflowCards,
         LocalChatTaskIndex provides ctx.projection.tasks,
+        // Resolve pending permission cards once per session from taps.shown(allRequests) (not homeKey-filtered
+        // pageRequests.requests) so task-dispatched child sessions and folded side sessions still surface waiting
+        // approval steps while preserving optimistic tap dismissal (#27830, #27844).
+        LocalChatAwaitingApprovalSteps provides awaitingApprovalSteps,
         // Pair running foreground subagent calls with the tool results in the displayed snapshot;
         // ChatContent reads this local for the working-count label and its announcement.
         LocalChatAnsweredCalls provides chatAnsweredCalls(ctx.viewSnapshot.items),
@@ -1541,6 +1589,13 @@ private fun ChatPageTopBar(
             },
         )
         else header()
+        AutoClassifierBannerHost(
+            session = session,
+            items = ctx.viewSnapshot.items,
+            controls = ctx.controls,
+            connection = ctx.connection,
+            readOnly = ctx.readOnly,
+        )
         ChatTasks(
             ctx.projection.tasks, ctx.lines, ctx.chatList,
             onFreeze = actions.onFreezeTimeline,
@@ -1566,9 +1621,49 @@ private fun ChatPageBottomBar(
     val session = ctx.session
     val renderStyle = inputs.renderStyle
     if (ctx.messageMenu.forwardPick.selected != null) {
+        val context = LocalContext.current
+        val resources = LocalResources.current
+        val personaName = LocalPersonaName.current
+        val canForward = LocalChatForwarding.current != null
         ForwardPickFooter(
-            ctx.messageMenu.forwardPick, ctx.viewSnapshot.items,
-            Modifier.onSizeChanged { flags.footerHeight.intValue = it.height },
+            pick = ctx.messageMenu.forwardPick,
+            timeline = ctx.viewSnapshot.items,
+            modifier = Modifier.onSizeChanged { flags.footerHeight.intValue = it.height },
+            textUpdates = inputs.textUpdates,
+            canonicalIds = ctx.viewSnapshot.canonicalItemIds,
+            canForward = canForward,
+            onCopy = { targets ->
+                ctx.scope.launch {
+                    try {
+                        val messages = resolveExportMessages(
+                            targets = targets,
+                            key = ctx.key,
+                            session = session,
+                            machine = ctx.pageRequests.machine,
+                            style = renderStyle,
+                            repository = inputs.repository,
+                            resources = resources,
+                            personaName = personaName,
+                        )
+                        val text = ExportText.copy(messages, resources)
+                        if (copyExportTextToClipboard(context, text)) {
+                            ctx.messageMenu.forwardPick.end()
+                            val notice = if (messages.size == 1) resources.getString(R.string.chat_export_copied_one)
+                            else resources.getString(R.string.chat_export_copied_other, messages.size)
+                            if (ctx.feedback?.notice(notice, FeedbackStyle.Success) != true) actions.onNotice(notice)
+                        } else {
+                            val err = resources.getString(R.string.chat_export_copy_failed)
+                            if (ctx.feedback?.notice(err, FeedbackStyle.Error) != true) actions.onNotice(err)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        val err = resources.getString(R.string.chat_export_copy_failed)
+                        if (ctx.feedback?.notice(err, FeedbackStyle.Error) != true) actions.onNotice(err)
+                    }
+                }
+            },
+            onExportImage = { ctx.messageMenu.forwardPick.openExport() },
         )
         return
     }
@@ -1963,8 +2058,11 @@ private fun ChatPageActiveFooter(
     val onWorkflows = remember(ctx.openBackground) {
         ctx.openBackground?.let { open -> { open(BackgroundDestination.LatestWorkflow) } }
     }
+    val composerWorking = !ctx.pageAwait.withdrawnTail && session?.isForegroundWorking == true && !(ctx.agentChat && ctx.pageRequests.machine?.online == false)
+    val followUpOpts = ctx.followUpOptions()
+    val followUpDeliveryMode = persona.core.domain.FollowUpDelivery.deliveryMode(session, followUpOpts)
     LargeWindowComposer(
-        ctx.key, composer, !ctx.pageAwait.withdrawnTail && session?.isForegroundWorking == true && !(ctx.agentChat && ctx.pageRequests.machine?.online == false),
+        ctx.key, composer, composerWorking,
         ctx.interactionController.sending.value || ctx.interactionController.submittedDraft.value != null,
         canClear = saveables.clearingPane.value == null && session?.canTypeClaudeCommands == true,
         service = inputs.composerService,
@@ -2062,6 +2160,7 @@ private fun ChatPageActiveFooter(
         onMention = { ref -> linkContexts = withMention(linkContexts, ref) },
         onMentionTask = { id -> ctx.pageRequests.tasks?.setRoute(ctx.key.sessionId, id) },
         onModel = if (claudeCommands && session.canChangeModes) ({ flags.openModes.value = true }) else null,
+        willQueue = composerWorking && followUpDeliveryMode == persona.core.domain.FollowUpDeliveryMode.Queue,
         onPermissions = if (SessionModes.offersPermissions(session)) ({ flags.openPermissions.value = true }) else null,
         loop = claudeCommands,
         imageLimits = ctx.imageLimits,
@@ -2158,6 +2257,12 @@ private fun ChatPageOverlaysHost(ctx: ChatPageContext) {
         viewingHistory = rewindEdit.branchView.viewingHistory,
         contextInspector = flags.contextInspector,
         onInspectContext = { openContextInspector(ctx) },
+        timeline = ctx.viewSnapshot.items,
+        turns = ctx.projection.turns,
+        textUpdates = inputs.textUpdates,
+        canonicalIds = ctx.viewSnapshot.canonicalItemIds,
+        lines = ctx.lines,
+        covered = chrome.covered,
     )
 }
 

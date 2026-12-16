@@ -212,6 +212,12 @@ interface AssistantManagement {
     suspend fun endDirectionAndPin(session: SessionKey): EndAndPinReceipt =
         throw UnsupportedOperationException("Conversation pins unavailable")
     /**
+     * Files [session] under [direction] (`PUT /api/v1/assistant/sessions/{mid}/{sid}/direction`, #32533):
+     * a direction id, `""` for standalone (remove from direction), or `null` to clear its filing entry.
+     */
+    suspend fun fileSessionToDirection(session: SessionKey, direction: String?): DirectionFilingResult =
+        throw UnsupportedOperationException("Direction sessions unavailable")
+    /**
      * Puts the main conversation away for a new one (POST /api/v1/assistant/main/new, hub feature `assistant_main_new`):
      * it is renamed and archived, and the next message to the main conversation starts a new one. [carrySummary] brings
      * what the old one left; [expect] is the main conversation on screen (a hub where another device replaced it since
@@ -439,6 +445,40 @@ interface AssistantManagement {
     /** Restores a recently removed repository using its undo receipt (POST /api/v1/assistant/repositories/{id}/restore). */
     suspend fun restoreRepository(id: String, receipt: String): RepositoryBinding =
         throw UnsupportedOperationException("Repositories unavailable")
+
+    /** Capability usage analytics and eager budget report (`GET /api/v1/assistant/capabilities/usage`, #28440). */
+    suspend fun capabilityUsage(
+        window: CapabilityWindow = CapabilityWindow.DAYS_7,
+        scene: CapabilityScene = CapabilityScene.MAIN,
+    ): CapabilityUsage = throw CapabilityUnsupportedException()
+
+    /** Owner's capability pinning overrides (`GET /api/v1/assistant/capabilities/pinning`, #28440). */
+    suspend fun capabilityPinning(): CapabilityPinning = throw CapabilityUnsupportedException()
+
+    /** Updates one, a batch, or resets all capability pinning overrides (`PUT /api/v1/assistant/capabilities/pinning`, #28440). */
+    suspend fun updateCapabilityPinning(update: CapabilityPinUpdate): CapabilityPinning =
+        throw CapabilityUnsupportedException()
+
+    /** Owner's role-level tool visibility policies (`GET /api/v1/assistant/tool-visibility`, #28440). */
+    suspend fun toolVisibility(): ToolVisibilityPolicies = throw CapabilityUnsupportedException()
+
+    /** Saves role-level tool visibility policies (`PUT /api/v1/assistant/tool-visibility`, #28440). */
+    suspend fun updateToolVisibility(policies: ToolVisibilityPolicies): ToolVisibilityPolicies =
+        throw CapabilityUnsupportedException()
+
+    /** Current compact vs legacy tool surface status (`GET /api/v1/assistant/capabilities/tool-surface`, #28440). */
+    suspend fun toolSurface(): ToolSurfaceStatus = throw CapabilityUnsupportedException()
+
+    /** Switches tool surface mode with optimistic concurrency (`PUT /api/v1/assistant/capabilities/tool-surface`, #28440). */
+    suspend fun updateToolSurface(mode: ToolSurfaceMode, expectedMode: ToolSurfaceMode): ToolSurfaceStatus =
+        throw CapabilityUnsupportedException()
+
+    /** Lists custom and extension managed MCP servers (`GET /api/v1/assistant/capabilities/mcp-servers`, #28440). */
+    suspend fun managedMcpServers(): ManagedMcpServers = throw CapabilityUnsupportedException()
+
+    /** Creates, updates, pins, or deletes a managed MCP server (`PUT /api/v1/assistant/capabilities/mcp-servers`, #28440). */
+    suspend fun updateManagedMcpServer(update: McpServerUpdate): ManagedMcpServers =
+        throw CapabilityUnsupportedException()
 }
 
 /** One message a chat was found by (`docs/protocol/protocol.md` "Assistant chat search"). `ranges` are UTF-16 `[start, end)` in [snippet]. */

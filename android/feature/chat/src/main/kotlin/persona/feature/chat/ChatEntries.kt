@@ -93,6 +93,10 @@ data class ChatAppBindings(
     val skillCatalog: SkillCatalogApi? = null,
     /** Terminal panes API for Put in terminal on shell code blocks; null when unavailable. */
     val terminalPanes: TerminalPanes? = null,
+    /** Web Publishing API scoped to this hub group's connection; null when unavailable. */
+    val artifacts: ArtifactsApi? = null,
+    /** Normalized Hub origins (primary + alternates) belonging to this hub group for preview origin isolation. */
+    val artifactsHubOrigins: () -> Set<String> = { emptySet() },
 )
 
 interface ChatWiringSource {
@@ -324,9 +328,38 @@ fun ChatDestination(
     val translationSettings = wiring?.translationSettings
     val translationPrefs = translationSettings?.prefs?.collectAsStateWithLifecycle()?.value
     val managerGroup = persona.core.designsystem.LocalManagerGroup.current
+    val existingArtifactsHost = LocalArtifactsChatHost.current
+    val currentWiring = wiring
+    val resolvedArtifactsHost = remember(currentWiring?.artifacts, currentWiring?.artifactsHubOrigins, currentWiring?.scope?.path, existingArtifactsHost, navigator) {
+        val api = currentWiring?.artifacts
+        val groupScopePath = currentWiring?.scope?.path.orEmpty()
+        when {
+            api != null -> {
+                val sameHub = existingArtifactsHost != null &&
+                    (existingArtifactsHost.hubScopePath.isBlank() || existingArtifactsHost.hubScopePath == groupScopePath)
+                val groupOrigins = currentWiring.artifactsHubOrigins
+                ArtifactsChatHost(
+                    api = api,
+                    hubOrigin = if (sameHub) existingArtifactsHost.hubOrigin else "",
+                    hubOrigins = {
+                        buildSet {
+                            addAll(groupOrigins())
+                            if (sameHub) addAll(existingArtifactsHost.currentHubOrigins())
+                        }
+                    },
+                    hubScopePath = groupScopePath,
+                    publishingOrigin = if (sameHub) existingArtifactsHost.publishingOrigin else "",
+                    onOpenPublishedPages = { navigator.navigate(persona.core.navigation.PublishedPagesRoute) },
+                    onOpenExternalUrl = existingArtifactsHost?.onOpenExternalUrl,
+                )
+            }
+            else -> existingArtifactsHost
+        }
+    }
     androidx.compose.runtime.CompositionLocalProvider(
         LocalUsageRead provides wiring?.usage,
         LocalReviewApi provides activeReview,
+        LocalArtifactsChatHost provides resolvedArtifactsHost,
         persona.core.moduleapi.LocalUIPlacementState provides wiring?.uiPlacements?.state,
         LocalSavedPromptDraftOwner provides roleSession?.let {
             savedPromptDraftOwner(wiring?.scope?.hubId, it.manager?.takeIf(String::isNotBlank) ?: managerChoice.defaultId)

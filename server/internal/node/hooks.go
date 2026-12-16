@@ -23,6 +23,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/larkgateport"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -31,7 +33,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/toolschema"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
@@ -176,6 +177,12 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			resp = check
 		} else {
 			resp = map[string]any{}
+		}
+	case nodeclient.LarkCLIReadonlyKind:
+		if terminalOutputSocketPrivate(c, binding) {
+			resp = n.handleLarkCLIReadonlyCheck(ctx, c, req)
+		} else {
+			resp = nodeproto.CLIApproval{Reason: i18n.T(i18n.Resolve(req.Locale).Or(i18n.Default), "node-larkgate.runtime_denied")}
 		}
 	case "ask": // personad ask (scriptcli.go)
 		if err := n.awaitStateLoaded(ctx); err != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) { // a guest or closed worker asks nobody (assistant_aside.go, assistant_guest.go)
@@ -1181,11 +1188,42 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any,
 		return nil, false
 	}
 	st, ok := n.state.get(in.SessionID)
-	if !ok || !st.DispatchReadonly || !readonlyguard.ShouldDeny(in.ToolName, in.ToolInput, cmp.Or(in.Cwd, st.Cwd), n.dir, identity.DataDir(n.home)) {
+	if !ok || !st.DispatchReadonly {
 		return nil, false
 	}
-	n.logf("refused %s for readonly dispatch %s before execution", in.ToolName, short(in.SessionID))
-	return preToolDecision("deny", i18n.T(i18n.From(ctx), "node-dispatch-readonly.write_denied", nil)), true
+	var req gatewayRequest
+	loaded, known := false, false
+	classify := func(cmd string, args []string, cwd string) (bool, bool) {
+		if !loaded {
+			req.config, known = n.assistantLarkKnown(ctx)
+			req.cwd = cwd
+			loaded = true
+		}
+		valid := known && !n.assistantLarkInvalid()
+		literal := func(int) bool { return true }
+		if i := gateOf(req.config.Gates, cmd); i >= 0 {
+			gate := req.config.Gates[i]
+			if gateUsageRequested(args) {
+				_, launch := n.assistantOriginCwd(in.SessionID)
+				return true, readonlyguard.GateUsageAllowed(valid, larkgateport.LocalQuery(gate.Command, args, nil, literal), launch, st.Cwd, func(dir string) bool { return n.hasGateUsageWrapper(dir, gate) })
+			}
+			return true, valid && proveGateReadOnlyArgs(gate, i, args, req, literal)
+		}
+		if cmd != "lark-cli" {
+			return false, false
+		}
+		if !valid {
+			return true, false
+		}
+		req.remote = n.isRemoteRuntimeSession(in.SessionID)
+		req.risk = n.larkCLIRiskIn(ctx, req.config, true)
+		return true, proveLarkCLIReadOnlyArgs(args, req, false) == ""
+	}
+	v := readonlyguard.Evaluate(in.ToolName, in.ToolInput, cmp.Or(in.Cwd, st.Cwd), classify, n.dir, identity.DataDir(n.home))
+	if v.Allowed {
+		return nil, false
+	}
+	return preToolDecision("deny", i18n.T(i18n.From(ctx), "node-dispatch-readonly."+v.Code, i18n.Args{"subject": v.Subject})), true
 }
 
 // hookEventParams is hook.event's params for what a hook saw.
@@ -1199,42 +1237,13 @@ func hookEventParams(in hookInput, stopSig string, reportOnly bool) map[string]a
 		p["report_only"] = true
 	}
 	if in.HookEventName == "UserPromptSubmit" {
-		p["prompt_source"] = promptSource(in.Prompt) // never the prompt itself: the apps see the event too
+		p["prompt_source"] = nodekit.HookPromptSource(in.Prompt) // never the prompt itself: the apps see the event too
 	}
 	return p
 }
 
-// promptSource says who a UserPromptSubmit's prompt is from, for the manager (a meeting's batch is not the user's own
-// message: docs/assistant/meeting-minutes.md "Feeding the attending session"): the kind of message source it carries
-// (meeting, conversation, task…), "notification" for a background task reporting back, "side_conversation" for an
-// unrelated agent_send wrapped by RenderSideConversation, else "user".
-func promptSource(prompt string) string {
-	if inner, ok := transcript.WholePaste(prompt); ok {
-		// A long prompt reaches the hook as Claude Code's paste: a script's or a relay's send is all paste, so its
-		// source block is read inside it (#26605). Never past words typed around a paste: those stay the owner's.
-		prompt = inner
-	}
-	if src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: prompt}); src != nil && src.Kind != "" {
-		return src.Kind
-	}
-	if strings.Contains(prompt, "<task-notification>") {
-		return "notification"
-	}
-	if prompts.IsSideConversation(prompt) {
-		return proto.SourceSideConversation
-	}
-	return "user"
-}
-
-// reportedEvent: what a global report-only hook (globalhooks.go) may tell the hub; the tools are the cards.
 func reportedEvent(in hookInput) bool {
-	switch in.HookEventName {
-	case "SessionStart", "UserPromptSubmit", "Stop", "Notification":
-		return true
-	case "PreToolUse", "PostToolUse":
-		return in.ToolName == "AskUserQuestion" || in.ToolName == "ExitPlanMode"
-	}
-	return false
+	return nodekit.ReportedHookEvent(in.HookEventName, in.ToolName)
 }
 
 // takesReport says whether an event from a global report-only hook is for the hub and the counters. A session Persona

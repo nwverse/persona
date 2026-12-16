@@ -16,6 +16,7 @@ import { useCloseOnBack } from "../lib/back-close";
 import { mediaMatches, NARROW, PHONE, useMedia } from "../lib/viewport";
 import { t } from "../i18n";
 import { PageBoundary } from "./PageBoundary";
+import { ConversationTasksPanel } from "./chat/ConversationTasksPanel";
 import { panelLabel, useWorkspaceRow, type WorkspaceView } from "./WorkspaceTabs";
 import "./SidePanel.css";
 
@@ -30,7 +31,6 @@ const ReviewPanel = lazy(() => import("./session/ReviewPanel").then((m) => ({ de
 const ChangesPanel = lazy(() => import("./session/ChangesPanel").then((m) => ({ default: m.ChangesPanel })));
 const LinkPanel = lazy(() => import("./link/LinkPanel").then((m) => ({ default: m.LinkPanel })));
 const ScreenPanel = lazy(() => import("./machines/ScreenPanel").then((m) => ({ default: m.ScreenPanel })));
-const ConversationTasksPanel = lazy(() => import("./chat/ConversationTasksPanel").then((m) => ({ default: m.ConversationTasksPanel })));
 const TaskPanel = lazy(() => import("./assistant/TaskPanel").then((m) => ({ default: m.TaskPanel })));
 const AgentPanel = lazy(() => import("./assistant/TaskPanel").then((m) => ({ default: m.AgentPanel })));
 const TerminalPanel = lazy(() => import("./session/TerminalPanel").then((m) => ({ default: m.TerminalPanel })));
@@ -343,7 +343,7 @@ export function SidePanelView({
   const back = canGoBack ? onBack : undefined;
   const expanded = expandedRoom !== undefined;
   const expandButton = onToggleExpanded && (
-    // ui-placement-ok: host-protected side-panel expand/restore control
+    // host-protected side-panel expand/restore control
     <IconButton
       icon={expanded ? "collapse" : "expand"}
       label={t(expanded ? "sidepanel.restore_split" : "sidepanel.expand_fullscreen")}
@@ -352,7 +352,7 @@ export function SidePanelView({
     />
   );
   const closeButton = (
-    // ui-placement-ok: host-protected side-panel close control
+    // host-protected side-panel close control
     <IconButton icon="x" label={t("sidepanel.close")} onClick={onClose} />
   );
   const row = workspace?.row(<>{expandButton}{closeButton}</>);
@@ -363,7 +363,7 @@ export function SidePanelView({
   const header = {
     back,
     backButton: back && (
-      // ui-placement-ok: host-protected side-panel stack back navigation
+      // host-protected side-panel stack back navigation
       <IconButton icon="arrowLeft" label={t("sidepanel.back")} onClick={back} />
     ),
     expandButton: row ? undefined : expandButton,
@@ -628,8 +628,9 @@ function SidePanelBody({
     (depsRef.current?.popPanel ?? popPanel)();
   };
 
-  const handleBack = () => {
-    if (!isCurrent()) return;
+  const handleBack = (navigating?: boolean) => {
+    // On a link to another page useSessionPanels saves the current panel and closes it there.
+    if (navigating || !isCurrent()) return;
     const overlays = [...document.querySelectorAll<HTMLElement>("[data-menu],[role=menu],[role=dialog]")].filter(
       (el) => !el.closest("[data-closing],[inert]"),
     );

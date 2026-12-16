@@ -181,7 +181,7 @@ func (h *busyScheduleHost) LastTurnItems(context.Context, string, string) ([]pro
 // RunDue -> runTaskTracked -> source-send path reaches the scripted Call without a nil embedded Host dispatch.
 func (h *busyScheduleHost) GateRun(context.Context, Task) error                         { return nil }
 func (h *busyScheduleHost) RetargetFormerMainTask(context.Context, *Task, *ScheduleRun) {}
-func (h *busyScheduleHost) WorkoutPromptNow(_ context.Context, t Task) (Task, string) {
+func (h *busyScheduleHost) PrepareWorkoutRun(_ context.Context, t Task) (Task, string) {
 	return t, ""
 }
 func (h *busyScheduleHost) SettingsMachineID(context.Context) string { return "mac" }
@@ -193,7 +193,6 @@ func (h *busyScheduleHost) DecoratedSession(machine, id string) (proto.Session, 
 func (h *busyScheduleHost) WorkEntry([2]string) (db.SessionWork, bool) {
 	return db.SessionWork{}, false
 }
-func (h *busyScheduleHost) TurnErrorTransient(proto.Session) bool  { return false }
 func (h *busyScheduleHost) TransientTriageOn(context.Context) bool { return false }
 func (h *busyScheduleHost) QuietRow(proto.Session) func(proto.Session) bool {
 	return func(proto.Session) bool { return false }
@@ -202,19 +201,13 @@ func (h *busyScheduleHost) QuietRowAt(int64, time.Time) func(proto.Session) bool
 	return func(proto.Session) bool { return false }
 }
 func (h *busyScheduleHost) SameTurn(proto.Session, time.Time) bool { return false }
-func (h *busyScheduleHost) SessionTurnErrorCode(proto.Session) string {
-	return ""
-}
-func (h *busyScheduleHost) TurnErrorCode(string) string { return "" }
 func (h *busyScheduleHost) StateWithBackground(_ string, c proto.Session) (string, bool) {
 	return c.State, true
 }
-func (h *busyScheduleHost) SignedOut(proto.Session) bool { return false }
 func (h *busyScheduleHost) AgentState(c proto.Session, _ time.Time) string {
 	return c.State
 }
-func (h *busyScheduleHost) LogicalDeliveryState(c proto.Session) string { return c.State }
-func (h *busyScheduleHost) ManagerCardsOf(string, string) (int, bool)   { return 0, false }
+func (h *busyScheduleHost) ManagerCardsOf(string, string) (int, bool) { return 0, false }
 
 func (h *busyScheduleHost) Call(_ context.Context, _ string, method string, params any, _ any) error {
 	rec := busyCallRecord{method: method}

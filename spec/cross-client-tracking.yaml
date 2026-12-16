@@ -680,14 +680,16 @@ items:
           To-dos when the module is loaded and visible, and explicit calendar links offer setup while it is off. The module's detail
           in Settings › Integrations controls the selected Manager's switch. Settings › Automation has six task attention controls.
       ios:
-        status: experiment
+        status: shipped
         note: >-
-          On supporting hubs, Tasks replaces To-dos by default in the sidebar, More, and Sidebar Pages (#25201).
-          Personal To-dos joins once its module loads. Item links and the calendar can open setup while the module is off (#24893).
-          Labs can return to standard To-dos, which older hubs without `tasks_contracts_v1` also use.
-          The split views use manager-scoped `TasksDiscovery`, server-ordered Core Tasks cursor/ETag/revision reads,
-          and Personal To-dos CRUD, calendar (#24892), and delegation to Core `TaskAddress`.
-          The native Task Workspace board and reorganization use the module contracts (#27130).
+          Graduated to GA (#31885): removed the `tasks_kernel` Labs toggle and legacy writable To-dos opt-out shell so any
+          selected manager advertising `tasks_contracts_v1` / `tasks_write_routes_v1` uses Core Tasks directly via
+          manager-scoped `TasksDiscovery` and server-ordered cursor/ETag/revision reads. Personal To-dos appears in the
+          sidebar, More, and Sidebar Pages when `module.personal-todos` is enabled on the selected manager (with CRUD,
+          Day/Week/Month calendar #24892, and delegation to Core `TaskAddress`); when off, Personal To-dos is hidden and
+          item links route single-home to Core Tasks while explicit calendar links can still offer setup (#24893). Older
+          hubs lacking `tasks_contracts_v1` show read-only upgrade guidance, and unknown capabilities strictly forbid blind
+          writes. The native Task Workspace direction board and reorganization use the module contracts (#27130).
       android:
         status: shipped
         note: >-
@@ -699,18 +701,19 @@ items:
           single-home to Core Tasks. Unsupported older hubs show a read-only upgrade notice and unknown capabilities forbid
           blind writes. Core Tasks details render timeline, actions, and blocker/dependent relationships by task title.
       harmony:
-        status: experiment
+        status: shipped
         note: >-
-          With `tasks_kernel` on, Core Tasks uses `tasks_contracts_v1` and has every to-do until the selected manager
-          announces `module.personal-todos`. The Personal To-dos tab then uses manager-scoped `/api/v1/modules/personal-todos`
+          Core Tasks uses the selected Manager's `tasks_contracts_v1` for reads and `tasks_write_routes_v1` for writes.
+          The Labs switch is retired (#32390). Tasks has every to-do until the Manager announces `module.personal-todos`.
+          The Personal To-dos tab uses manager-scoped `/api/v1/modules/personal-todos`
           for items, due groups, Someday, restore, calendar and delegation to a Core Task. The client also supports the
-          handoff offers and receipts contract (#27129). Opt-out or an older hub returns to standard `/todos` (#25612).
+          handoff offers and receipts contract (#27129). Older Managers without the read contract retain standard `/todos` (#25612).
           Core Tasks includes `CoreTaskIdle` and localized idle reasons, "Waiting on you for" and "Decisions made",
           Agent handoff, read-only criterion expiry and observations, progress `entry_count`, and `directDetailOnly` routing.
           Task dependencies show linked task titles and follow the single-home routing rule (#26775).
     exit_bar: Server and Web pass the GA fixtures for fresh installs, unseeded upgrades and mixed Manager versions. Legacy API clients remain supported through Phase 5.
     evidence:
-      issues: [19908, 23118, 23382, 24893, 25201, 26775, 27128, 27129, 27130, 27236]
+      issues: [19908, 23118, 23382, 24893, 25201, 26775, 27128, 27129, 27130, 27236, 31885, 32390]
       paths:
         - server/internal/assistant/profile.go
         - server/internal/assistant/modules_task_workspace.go
@@ -729,7 +732,6 @@ items:
         - apple/Persona/Features/TasksKernel/CoreTasksListView.swift
         - apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift
         - apple/Persona/Features/TasksKernel/PersonalTodosView.swift
-        - apple/Persona/Features/TasksKernel/TasksKernelLabSection.swift
         - apple/Persona/Features/TasksKernel/TodosSplit.swift
         - apple/Persona/Features/NavigationSchedules/SidebarNavigationController.swift
         - android/core/contracts/src/main/kotlin/persona/core/contracts/api/CoreTasksApi.kt
@@ -742,11 +744,10 @@ items:
         - android/feature/agents/src/main/kotlin/persona/feature/agents/taskskernel/CoreTaskDetailScreen.kt
         - android/feature/agents/src/main/kotlin/persona/feature/agents/taskskernel/PersonalTodosScreen.kt
         - android/feature/agents/src/main/kotlin/persona/feature/agents/taskskernel/PersonalTodoDetailScreen.kt
-        - harmony/entry/src/main/ets/core/LabsSettings.ts
         - harmony/entry/src/main/ets/core/TasksKernel.ts
         - harmony/entry/src/main/ets/core/PersonalTodos.ts
         - harmony/entry/src/main/ets/core/TodoScopeFilter.ts
-        - harmony/entry/src/main/ets/components/LabsSettingsPage.ets
+        - harmony/entry/src/main/ets/models/TodoWorkspace.ets
         - harmony/entry/src/main/ets/components/CoreTasksView.ets
         - harmony/entry/src/main/ets/components/TodoWorkspacePage.ets
         - docs/assistant/todos.md
@@ -2028,8 +2029,8 @@ items:
         status: shipped
         note: "The Everyday models card previews, applies and undoes; a 409 reloads the catalog for the new revision, and a failed Undo is said on its banner (#30107, #30154). It says each source's health and quota, supports balanced-pool mode (2-3 sources) when advertised, exposes tiers_mode (Also replace balanced pools) under Agent presets in single-source mode, folds out the conversations that will follow with pick source and time, and has the cross-agent switch."
       ios:
-        status: gap
-        note: Generated PersonaWire contract only; no Settings entry yet.
+        status: shipped
+        note: "Settings › Model configuration › Switch all models (single-source or 2–3 source balanced-pool mode when advertised, source health/quota, off-by-default options including tiers_mode under Agent presets, cross-agent switch with segments check, preview with folded conversations and separated pinned skips, apply with 409 reload, and single-step Undo handling expired/outdated receipts)."
       android:
         status: shipped
         note: Settings › Model configuration has a Switch all models page (single-source or balanced-pool mode with 2-3 sources when advertised, model, thinking level, options off by default including tiers_mode under Agent presets in single-source mode, preview, apply) and Undo on its result; a 409 reloads the catalog, and an expired or outdated receipt is said and takes Undo away. Sources say their health and quota, the preview folds out the conversations that will follow with pick source and time, and the cross-agent switch sits under the options.
@@ -2062,8 +2063,8 @@ items:
         status: shipped
         note: "`web/src/views/chat/AssistantModelPanel.tsx` (pin switch) and `web/src/views/settings/ModelSwitchAllCard.tsx` (direction pins, pinned counts, will-skip line, pinned skips in the preview)."
       ios:
-        status: gap
-        note: Generated PersonaWire contract only.
+        status: shipped
+        note: "`apple/Persona/Views/Chat/AssistantModelSheet.swift` (pin switch gated on `assistant_model_pick_pin`, sending `{\"pinned\"}` alone and keeping pin across model picks) and `apple/Persona/Views/Settings/ModelSwitchAllView.swift` (direction lead pins, pinned counts, pre-preview will-skip line, separated pinned skips in preview)."
       android:
         status: shipped
         note: "`android/feature/chat/.../ChatModelPill.kt` (pin switch) and `android/feature/settings/.../ModelSwitchAllPage.kt` (direction pins, pinned counts, will-skip line, pinned skips in the preview)."
@@ -2482,18 +2483,18 @@ items:
         - harmony/entry/src/main/ets/components/MentionReferences.ets
         - harmony/tests/direction-mentions.test.mjs
   - id: assistant-conversation-pins
-    title: Pin ordinary Assistant chats without making them directions
+    title: Pin Assistant chats independently of direction supervision
     priority: P2
     kind: feature
     client_changes:
-      - Show Directions and Pinned separately. Resolve pins in manager order before Recent limits, without changing filings or tags.
-      - Apply Pin and Unpin immediately. Confirm direction changes and use only `end-and-pin` to convert a direction to a pinned chat.
+      - Resolve pins in manager order before Recent limits. Show each chat once, retaining the direction role on pinned and unpinned leads.
+      - Apply Pin and Unpin immediately. Confirm direction changes separately. Older clients can still convert a direction with `end-and-pin`.
     impact: People can keep a chat handy across devices without changing who supervises their tasks.
-    rollout: "No Labs switch. Only the selected manager's `conversation_pins_supported: true` enables pin changes and conversion. Older hubs or managers keep existing direction actions."
+    rollout: "Require `conversation_pins_supported: true` for writes. Require `conversation_pins_orthogonal: true` for lead pins and the combined list. Keep separate sections on older profiles. Client updates are tracked in #32533."
     clients:
       server:
         status: shipped
-        note: "Stores up to 50 ordinary pins per manager, retains their sessions and commits direction conversion atomically (#31313)."
+        note: "Supports independent direction pins, migrates existing leads once and keeps legacy conversion atomic (#31313, #32533)."
       web:
         status: shipped
         note: "Sidebar, All Chats and Forward use manager pins instead of browser-local pins (#31358)."
@@ -2509,7 +2510,7 @@ items:
     desktop_note: "Standalone macOS shipped separate Directions and Pinned sections in the Loom sidebar (#31365). Electron follows Web (#31358)."
     exit_bar: Pins sync within one manager without changing supervision. Existing leaders stay directions on upgrade, and a failed conversion never falls back to ending a direction.
     evidence:
-      issues: [31269, 31313, 31358, 31365, 31372, 31350]
+      issues: [31269, 31313, 31358, 31365, 31372, 31350, 32533]
       paths:
         - server/internal/assistant/convpins/integration/service_test.go
         - server/internal/assistant/convpins/integration/postgres_test.go
@@ -2536,7 +2537,7 @@ items:
         note: "The Starter's starter.trailingAction slot and the voice module's dialing hand-off (#31271)."
       ios:
         status: shipped
-        note: "The composer's phone icon opens the conversation with an empty prompt and calls it: a system call on the iPhone, the voice chat in the app on the iPad. Refused at the tap while another voice chat in the app is on; Opening and Still opening, and a 2-minute limit; the iPad's dial given up when the starter leaves the screen; Siri's Ask Persona does not take the page's one-start hold yet (#31254)."
+        note: "The composer's phone icon opens the conversation with an empty prompt and calls it: a system call on the iPhone, the voice chat in the app on the iPad. Refused at the tap while another voice chat in the app is on; Opening and Still opening, and a 2-minute limit; the iPad's dial given up when the starter leaves the screen; Siri's Ask Persona takes the same one-start hold before it opens the main conversation."
       android:
         status: gap
         note: "NewChatPage has no call button and voice speaks protocol 1 (#31272, #31058)."
@@ -2588,3 +2589,39 @@ items:
         - server/internal/extmgr/token_providers.go
         - web/src/views/settings/integrations/FeishuBotTokenSource.tsx
         - docs/extensions/lark-token-providers.md
+  - id: lark-meeting-join
+    title: Send the Feishu meeting bot into a meeting the owner picks
+    priority: P2
+    kind: feature
+    client_changes:
+      - Offer a Feishu meeting choice next to the sound source while hello carries lark_meeting_join, with today's Feishu meetings from the hub and a meeting number field (9 digits or a pasted link, optional password).
+      - Send the bot with POST /api/v1/meetings/lark/join and show joining, in the meeting, waiting for the start (cancel through the recording's stop) and failed with the hub's words and a fallback to recording with the device; name a lark recording elsewhere as the Feishu meeting bot.
+    impact: The owner sends the meeting bot into the one Feishu meeting they pick without inviting it from inside the meeting, and it never joins a meeting on its own.
+    rollout: Additive routes and hello feature; an older hub omits lark_meeting_join and clients show nothing new. Off unless the bot is paired with Join online meetings on. Not deployed; the live join by number, the calendar's meeting links and the in-meeting message are to be confirmed on a real meeting.
+    clients:
+      server:
+        status: experiment
+        note: "Join by number with the invite's dedup, waiting for a meeting that has not started across restarts, per-call-site reasons, the owner's calendar through their grant, the one-line notice and lark_meeting_join (#32149)."
+      web:
+        status: experiment
+        note: "Feishu meeting choice on /meetings with the picker, the main button Let Persona join and the status card; the Feishu meeting bot named in the recording-elsewhere notice; en, zh-Hans and ja strings (#32149)."
+      ios:
+        status: experiment
+        note: "Feishu meeting row in Quick Start with picker (upcoming calendar meetings, Allow / grant_pending with grant_link, meeting number/link, optional SecretField password), Let Persona Join, status card (joining / joined / waiting / failed with hub retryable and action + Record on This Device Instead), 15s polling, lost-state check, relaunch persistence without password, and Recording Elsewhere naming device lark as Feishu meeting bot; en, zh-Hans and ja strings (#32149)."
+      android:
+        status: gap
+        note: "No Feishu meeting choice yet (#32151)."
+      harmony:
+        status: gap
+        note: "No Feishu meeting choice yet (#32152)."
+    exit_bar: Every client with a Meetings page sends the bot into a picked meeting by number or calendar event, shows each state, and never sends it unasked.
+    evidence:
+      issues: [32149, 32151, 32152]
+      paths:
+        - server/internal/modules/lark/meetingbot/meeting_join.go
+        - server/internal/extmgr/bots_meeting_join.go
+        - schema/wire/lark-meeting-join.schema.json
+        - apple/Packages/PersonaWire/Sources/PersonaWire/LarkMeetingJoinWire.swift
+        - apple/Persona/Recording/LarkMeetingJoinModel.swift
+        - apple/Persona/Recording/LarkMeetingJoinViews.swift
+        - docs/protocol/protocol.md

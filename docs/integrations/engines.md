@@ -645,6 +645,20 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   note in front of their own words (#31309). The node's echo matching reads a line's words without the note, and the line it ties to
   a send Persona made is served without it: the send's record says who sent it (the owner, or its `message_source`). The transcript
   keeps the note. Anywhere else the note stays: before another agent's own words it is the only sign that the owner did not write them.
+- **Read in T3 Code** (`node/t3codestatus`): a finished thread is listed `done` (Unread) until it was read, and T3 Code keeps a read
+  mark of its own: a watermark on each thread (`lastVisitedAt`), a thread being Done there while its latest run ended after it. Its
+  desktop and web clients move the watermark while the thread is on screen in a window that is visible and has the focus, so a thread
+  left open behind another window is not read. Its MCP tools and command line do not list the watermark, so the bridge reads it,
+  read-only, from the server's state database, with the end of the run `t3_thread_list` names as the thread's latest. A thread visited
+  at or after that end is listed `idle`: a thread read in T3 Code is not Unread in Persona, and a turn read there before its finished
+  notification is due is not pushed, as with a herdr tab that was focused (`docs/protocol/agent-states.md`, "Seen"). The run is the one
+  the list names, not the thread's last in the database: T3 Code compacts an idle thread in a run of its own, which ends after the
+  watermark and which it does not count as the latest. A client with the thread in view as a run ends moves the watermark to that very
+  time, so equal is read. A thread never visited, a run that has not ended and a time the bridge cannot read are listed as before, and
+  Persona's own record of what was seen decides. A visit changes nothing the list answers, so the watermarks are read again whenever a
+  listed thread's latest run or status changed, and otherwise every 10 seconds. While the database cannot be read (no sqlite3, another
+  schema) nothing new is read: the runs an earlier read found read stay read, every other is listed as before, and the node's log says
+  so once. The other way is **Seen in Persona**, below.
 - **Waiting on the user**: a run that asks a question or wants an approval keeps running in T3 Code, and its thread's status says only
   `running`; T3 Code's `waiting` means background work the run still holds. So for each live thread the bridge reads `pendingRequestCount`
   (`t3_thread_read`, as T3 Code's own command line does), and a thread with one or more is Needs you; `waiting` with none is working. A server
@@ -669,6 +683,26 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   - A message typed instead of answering does not answer the question: T3 Code queues it behind the turn that waits on it (a busy thread
     gets a message as its next turn), and `t3 thread send` says so (`delivery: queued`), which the bridge passes on as `queued: true`
     ([runtimes.md](runtimes.md), `send`), as it does for any message to a busy thread.
+- **Seen in Persona** (`node/t3codevisit`): T3 Code keeps a read mark of its own, a watermark on each thread (`lastVisitedAt`), a thread
+  being Done there while its latest run ended after it. The bridge says so (`caps.seen`), so when its owner sees a thread's session in
+  Persona while the bridge lists it `done`, the manager tells the node (`session.seen`, [runtimes.md](runtimes.md)) and the bridge moves the
+  watermark to now: the thread is not Done in T3 Code either. The watermark moves with T3 Code's `thread.visit` command, which its own
+  clients send for a thread on screen and neither its MCP tools nor its command line do (T3 Code 0.1.11). So the bridge sends it where
+  those clients do, on the server's RPC socket (`/ws`), one request and its answer on a connection of its own. The socket refuses the MCP
+  client session the bridge reads with, so the visits go with a second session the bridge issues with `t3 auth session issue`: an
+  ordinary client's, reading and operating orchestration, listed as "Persona read marks" in T3 Code's Settings › Sharing & access. It is
+  issued with the first visit and lasts 15 minutes, is used for the visits of the next 10 (a list marked read sends many at once), is
+  replaced when it is old or T3 Code refuses it, and is revoked when it is replaced and when the bridge stops; a socket that refuses
+  the one issued in its place too gets no other for 10 minutes. A visit says only that the thread was seen now, not that it was opened
+  in T3 Code. Once visited the thread is read in T3 Code, so the bridge lists it `idle` (**Read in T3 Code**, above) and it is not told
+  again. Best effort: a visit that fails (an older or newer server whose socket speaks another protocol, a thread that is gone) is in
+  the manager's log, and the thread stays Done in T3 Code until it is seen there.
+- **Settled in T3 Code** (#32482): `t3_thread_list` answers `settled` for a thread settled in T3 Code. Its owner settles one with
+  Settle, and T3 Code settles one by itself too: after 7 days without activity (its default), when its pull request merged (an
+  option), and a delegated thread or one whose run was quiet once that run ends. T3 Code clears the mark when the thread starts a new
+  turn. The row of a settled thread says the node read its reply and it asks nothing (`asks_read`, no `asks`), as a session archived
+  in its runtime does, so its closing words do not make it Awaiting your reply ([agent-states.md](../protocol/agent-states.md),
+  "Awaiting your reply"). Its Unread or Seen state does not change.
 - **Writing**: an ordinary message is `t3 thread send` (which sends with `mode: "queue"` on T3 Code) and a new thread `t3 thread start`
   (the message on standard input; pictures below), which run with the machine owner's authority as T3 Code's own clients do. A session
   the bridge issues has T3 Code's narrowest mode ceiling (approval-required), which would refuse sending to threads in T3 Code's default

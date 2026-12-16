@@ -1326,6 +1326,8 @@ export interface ConnectorItem {
   poll_seconds?: number;
   kinds?: string[];
   kind_descriptions?: Record<string, string>;
+  /** Maximum archive.history page size. Zero uses the profile default. */
+  history_page_limit?: number;
   archive_sources?: string[];
   meta_description?: string;
   cli?: string;
@@ -1533,10 +1535,11 @@ export function mCPToolName(raw: string): MCPToolName {
 }
 
 /**
- * What an assistant tool does: read only reads; write acts on the user's behalf (sends, changes, deletes).
+ * What an assistant tool does: mixed follows write consent and can attest individual read requests; read only reads;
+ * write acts on the user's behalf (sends, changes, deletes).
  */
-export type MCPToolAccess = "read" | "write" | (string & {});
-export const MCPTOOL_ACCESSES = ["read", "write"] as const;
+export type MCPToolAccess = "read" | "write" | "mixed" | (string & {});
+export const MCPTOOL_ACCESSES = ["read", "write", "mixed"] as const;
 
 /**
  * The tool's exposure class for the protocol-layer MCP folding policy (#23568). When the field is omitted the class
@@ -6470,6 +6473,8 @@ export interface ConnectorManifest {
   autolinks?: string[];
   poll_seconds?: number;
   kinds?: string[];
+  /** Maximum archive.history page size. Zero uses the profile default. */
+  history_page_limit?: number;
   archive_sources?: string[];
   /** Optional current history read mode, for example local or ephemeral; runtime information, not a capability. */
   history_fill?: string;
@@ -7730,6 +7735,41 @@ export interface ConnectorArchiveMessage {
   media?: string[];
   /** Raw identity clues; the hub keeps only their HMAC. */
   sender_handles?: KBHandle[];
+  /** Current emoji reactions on this message when reported by the source. */
+  reactions?: ConnectorMessageReaction[];
+  /**
+   * When true on an already-archived message ID, instructs the knowledge base to refresh the message's reaction
+   * continuation line in place.
+   */
+  reactions_updated?: boolean;
+}
+
+/**
+ * A person's user ID on the connector's own service, as reported on an emoji reaction.
+ */
+export type ConnectorReactionUserID = string & { readonly __brand: "ConnectorReactionUserID" };
+/** A ConnectorReactionUserID from its raw string. */
+export function connectorReactionUserID(raw: string): ConnectorReactionUserID {
+  return raw as ConnectorReactionUserID;
+}
+
+/**
+ * One person who placed an emoji reaction on an archived message.
+ */
+export interface ConnectorReactionOperator {
+  user_id?: ConnectorReactionUserID;
+  user_name?: string;
+  at?: string;
+}
+
+/**
+ * One emoji reaction type and its operators on an archived message.
+ */
+export interface ConnectorMessageReaction {
+  key: string;
+  label?: string;
+  count?: number;
+  operators?: ConnectorReactionOperator[];
 }
 
 /**
@@ -7804,6 +7844,8 @@ export interface ConnectorHistoryParams {
  */
 export interface ConnectorHistoryPage {
   messages?: ConnectorArchiveMessage[];
+  /** The entire page required no upstream calls. Omit when uncertain. */
+  local_only?: boolean;
   older?: string;
   newer?: string;
   more?: boolean;
@@ -7856,6 +7898,8 @@ export interface ConnectorHistoryAnchorsParams {
  * read mode that produced this page (for example "local") when known.
  */
 export interface ConnectorHistoryAnchors {
+  /** Certified timestamp order across every page of this window, without rewinds. */
+  monotonic_order?: string;
   anchors?: ConnectorHistoryAnchor[];
   next?: string;
   more?: boolean;
@@ -8445,6 +8489,11 @@ export interface ChannelMessage {
    * omitted is refused. Optional for an im channel's older messages.
    */
   owner?: boolean;
+  /**
+   * Opt-in private-DM visitor identity for larkx. The manager verifies it against saved policy; it grants no owner
+   * authority on the ordinary receive path.
+   */
+  guest?: ChannelGuestIdentity;
   /** At most 4 are kept. */
   images?: ChannelBlob[];
   files?: ChannelBlob[];
@@ -8482,6 +8531,18 @@ export interface ChannelMessage {
   candidate_machines?: string[];
   /** What it had that the channel cannot bring, for people (a voice message, a sticker). */
   unsupported?: string[];
+}
+
+/**
+ * An opt-in private-DM visitor identity reported by larkx. The manager verifies it against saved policy; it grants no
+ * owner authority on the ordinary receive path.
+ */
+export interface ChannelGuestIdentity {
+  version: number;
+  sender_id: string;
+  chat_id: string;
+  trigger: string;
+  request_id: string;
 }
 
 /**
@@ -14385,6 +14446,8 @@ export interface MCPToolCallResult {
  * error refuses the write before the owner is asked.
  */
 export interface MCPToolDescribeResult {
+  /** Explicit read-only attestation for this exact mixed-tool invocation. Omission requires approval. */
+  read_only?: boolean;
   /**
    * The card's text: one or more plain sentences naming what the write will do and what it changes; non-blank, at
    * most 2000 characters.

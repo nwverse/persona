@@ -19,13 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-var reversibleLabIDs = []string{
-	"todo_detail_layout", "verify_drawer", "review_report", "sidebar_keep_place", "code_projects",
-	"timeline_highlights", "agents_highlights", "visual_answers_density", "intelligent_ui_v1",
-}
-
 func TestLabsSharedChoices(t *testing.T) {
-	for _, id := range reversibleLabIDs[:5] {
+	for _, id := range settings.UILabIDs() {
 		t.Run(id, func(t *testing.T) { testSharedUILab(t, id) })
 	}
 }
@@ -46,7 +41,7 @@ func TestLabsProfileOptionalValuesAndConflict(t *testing.T) {
 	}
 	manager := assistantwire.AssistantID
 	view := request(http.MethodGet, "full", manager, "", http.StatusOK)
-	for _, id := range reversibleLabIDs[:5] {
+	for _, id := range settings.UILabIDs() {
 		if string(view[id]) != "null" {
 			t.Fatalf("fresh %s must advertise support without a saved choice, got %s", id, view[id])
 		}
@@ -78,13 +73,15 @@ func TestLabsProfileOptionalValuesAndConflict(t *testing.T) {
 
 func TestLabsToolCatalogAndReversibleRestore(t *testing.T) {
 	s, hub, st := newLabsService(t, false)
+	seedGuidedOwner(t, st, "conv1")
 	ctx := t.Context()
 	if w := labsProfileRequest(t, s, http.MethodPut, assistantwire.AssistantID, "full", `{"auto_approve_reversible_settings":true}`); w.Code != http.StatusOK {
 		t.Fatalf("enable reversible settings: %s", w.Body)
 	}
 	list := callSettingsTool(ctx, s, "conv1", map[string]string{"action": "list", "category": "labs"})
 	catalog := labResultText(list)
-	all := append(slices.Clone(reversibleLabIDs), "visual_answers_lane2b")
+	all := append(settings.UILabIDs(), "timeline_highlights", "agents_highlights", "visual_answers_density",
+		"intelligent_ui_v1", "visual_answers_lane2b", "workspace_checkpoint_rewind")
 	if list.IsError || strings.Count(catalog, "- labs.") != len(all) ||
 		strings.Contains(catalog, "terminal_renderer") || strings.Contains(catalog, settings.AutoApproveReversibleSettingsKey) {
 		t.Fatalf("Labs catalog: %s", catalog)
@@ -98,7 +95,7 @@ func TestLabsToolCatalogAndReversibleRestore(t *testing.T) {
 		switch id {
 		case "visual_answers_density":
 			value, before, effective = `"compact"`, `""`, `"auto"`
-		case "visual_answers_lane2b":
+		case "visual_answers_lane2b", "workspace_checkpoint_rewind":
 			tier, reversible = 2, false
 		}
 		want := fmt.Sprintf("Current: %s. Default: %s. Tier: %d. Reversible: %t.", effective, effective, tier, reversible)
@@ -145,7 +142,7 @@ func TestLabsToolConfirmationBoundaries(t *testing.T) {
 	if got := callLabSetting(t.Context(), s, "get", settings.AutoApproveReversibleSettingsKey, "null"); got.IsError || labResultText(got) != "false" {
 		t.Fatal("denied card enabled automatic settings changes")
 	}
-	for _, key := range []string{settings.AutoApproveReversibleSettingsKey, "labs.visual_answers_lane2b"} {
+	for _, key := range []string{settings.AutoApproveReversibleSettingsKey, "labs.visual_answers_lane2b", "labs.workspace_checkpoint_rewind"} {
 		card := requireLabApproval(t, s, hub, key, "true", true)
 		if card.DecisionClass != proto.DecisionInPerson {
 			t.Fatalf("%s confirmation class = %s", key, card.DecisionClass)
@@ -162,6 +159,7 @@ func TestLabsAutomaticSaveRejectsConcurrentChanges(t *testing.T) {
 	for _, patch := range []string{`{"verify_drawer":false}`, `{"auto_approve_reversible_settings":false}`} {
 		t.Run(patch, func(t *testing.T) {
 			s, _, st := newLabsService(t, true)
+			seedGuidedOwner(t, st, "conv1")
 			st.resolvedInsertGate = make(chan struct{})
 			st.resolvedInsertStarted = make(chan struct{})
 			result := make(chan proto.ToolResult, 1)

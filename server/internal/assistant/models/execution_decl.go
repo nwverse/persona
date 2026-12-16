@@ -245,6 +245,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		Machines:             map[string]proto.MachineReadiness{},
 		purpose:              purpose,
 		modelAliases:         map[execModelScope]execModelAliases{},
+		agyCatalogs:          map[execModelScope][]proto.AgentModel{},
 		noAliasContextMarker: map[string]bool{},
 		machineChannels:      map[string]map[string]proto.ChannelSupply{},
 		readonlyUnsupported:  map[string][]string{},
@@ -341,6 +342,9 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		d.machineChannels[dev.ID] = localChannels
 		learnModels := func(ch proto.ChannelSupply, runtime, launcher string) {
 			rows := s.cachedLauncherModelRows(modelCtx, dev.ID, launcher)
+			if runtime == "agy" && len(rows) > 0 {
+				d.agyCatalogs[execModelScope{machine: dev.ID, launcher: launcher}] = rows
+			}
 			if runtime == "claude" && len(rows) > 0 {
 				a := execModelAliases{}
 				a.addRows(rows, d.noAliasContextMarker[launcher])
@@ -378,7 +382,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 			mr.Known = len(z.Launchers) > 0 || z.Sync.SyncedAt != nil
 			devSeen = append(devSeen, z.Launchers...)
 			for _, l := range z.Launchers {
-				if l.ReadonlyUnsupported && snapshotRuntime(l) == "codex" {
+				if l.ReadonlyUnsupported {
 					d.readonlyUnsupported[dev.ID] = execAdd(d.readonlyUnsupported[dev.ID], l.Name)
 				}
 				if l.Source == "persona" || proto.IsExternalLauncher(l.Name) {

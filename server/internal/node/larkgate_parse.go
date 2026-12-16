@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
+	"github.com/nwverse/persona/server/internal/shellread"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -166,7 +167,7 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 		v.deny = "不要读或改 lark-cli 的配置和凭据（~/.lark-cli）：飞书用 lark-cli 命令，它自己带登录。"
 		return v
 	}
-	if commands, ok := literalLarkLoopCommands(cmd, gates); ok {
+	if commands, ok := literalLarkLoopCommands(cmd, gates, dlOpts.safeProjectionPath); ok {
 		v.unknown, v.other = false, true
 		for _, command := range commands {
 			child := classifyLarkAt(command, gates, cwd, risk, extraPATH, depth+1, remote, relax, dlOpts)
@@ -306,6 +307,15 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 			assignmentWords = assignmentWords[1:]
 		}
 		resultAssignment := len(assignmentWords) == 1 && isAssignment(assignmentWords[0])
+		// A printed result may read a saved response. Keep file operands out of
+		// local status queries and out of arguments passed to other programs.
+		var projectFile func([]string) bool
+		if len(s.Nested) > 0 && len(assignmentWords) > 0 && (assignmentWords[0] == "echo" || assignmentWords[0] == "printf") &&
+			len(v.calls) > 0 && !slices.ContainsFunc(v.calls, func(c larkCall) bool { return c.localQuery || !larkCallRead(gates, c) }) {
+			projectFile = func(words []string) bool {
+				return larkgateport.FileProjection(words, segs[:position], dlOpts.safeProjectionPath)
+			}
+		}
 		nestedUnsure := false
 		// fileReads: every substitution that is no filter only reads files (larkFileReadSubstitution).
 		fileReads := true
@@ -327,10 +337,11 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 			if len(child.calls) > 0 || child.unknown || child.unparsed {
 				v.other = true
 			}
-			formatting := larkFilterSubstitution(nested) || resultAssignment && larkAssignmentFormattingSubstitution(nested)
+			filter := larkFilterSubstitution(nested)
+			formatting := filter || (resultAssignment || projectFile != nil) && larkSubstitutionFilter(nested, resultAssignment, projectFile)
 			readResult := resultAssignment && larkClassifiedReadSubstitution(gates, child)
 			nestedUnsure = nestedUnsure || !formatting && !readResult || child.unknown || child.unparsed || child.unsure
-			fileReads = fileReads && (larkFilterSubstitution(nested) || larkFileReadSubstitution(nested)) &&
+			fileReads = fileReads && (filter || larkFileReadSubstitution(nested)) &&
 				len(child.calls) == 0 && !child.unknown && !child.unparsed && !child.unsure
 			merge(child)
 		}
@@ -751,8 +762,6 @@ func codeBuiltinRuns(name string, words []string) bool {
 	return false
 }
 
-// larkFilterSubstitution reports whether a command substitution only formats
-// or prints data. Other programs keep the enclosing gated call conservative.
 // larkClassifiedReadSubstitution is a command substitution made solely of calls already proven to be reads. Its
 // output can be stored or formatted as data; the enclosing executable and any eval/shell use are checked separately.
 func larkClassifiedReadSubstitution(gates []proto.CommandGate, v larkVerdict) bool {
@@ -761,58 +770,41 @@ func larkClassifiedReadSubstitution(gates []proto.CommandGate, v larkVerdict) bo
 }
 
 func larkFilterSubstitution(cmd string) bool {
-	return larkSubstitutionFilter(cmd, false)
+	return larkSubstitutionFilter(cmd, false, nil)
 }
 
-// larkAssignmentFormattingSubstitution also permits self-contained inline formatters. It is used only when a result
-// is saved in a variable; command arguments keep the stricter filter rule above.
-func larkAssignmentFormattingSubstitution(cmd string) bool {
-	return larkSubstitutionFilter(cmd, true)
-}
-
-func larkSubstitutionFilter(cmd string, inlineCode bool) bool {
+// Only assignments may use self-contained inline code. Only a printed
+// pipeline may start with a file projection, with no redirects or nested calls.
+func larkSubstitutionFilter(cmd string, inlineCode bool, projectFile func([]string) bool) bool {
 	segs, ok := shellcmd.Split(cmd)
 	if !ok || len(segs) == 0 {
 		return false
 	}
-	for _, s := range segs {
-		if s.Subst || len(s.Words) == 0 {
+	for i, s := range segs {
+		if s.Subst || len(s.Words) == 0 || projectFile != nil && s.Redirect != "" {
 			return false
 		}
 		words, ok := unwrapCommand(s.Words)
-		if !ok || len(words) == 0 || len(words) != len(s.Words) || !isLarkFilter(words) && (!inlineCode || !selfContainedSegment(words, s.Words, s.Text)) {
+		if !ok || len(words) == 0 || len(words) != len(s.Words) {
+			return false
+		}
+		if i == 0 && projectFile != nil && projectFile(words) {
+			continue
+		}
+		if !isLarkFilter(words) && (!inlineCode || !selfContainedSegment(words, s.Words, s.Text)) {
 			return false
 		}
 	}
 	return true
 }
 
-// larkFileReadSubstitution: a command substitution that only reads files, `cat <file>…` with plain file words or
-// `< file` (#9101). Kept only in a lark-cli read's argument (larkSegmentCLI), as $(head …) is anywhere.
+func (opts larkDownloadOpts) safeProjectionPath(path string) bool {
+	return !opts.remote && isSafeReadOnlyPath(path) && !isVirtualFSPath(path) && !inboxHasCredentialSegment(path) &&
+		(opts.secretCheck == nil || !opts.secretCheck(path, opts.cwd))
+}
+
 func larkFileReadSubstitution(cmd string) bool {
-	segs, ok := shellcmd.Split(cmd)
-	if !ok || len(segs) != 1 || segs[0].Subst {
-		return false
-	}
-	s := segs[0]
-	if len(s.Words) == 0 {
-		return larkReadsFileOnly(s.Redirect)
-	}
-	if s.Redirect != "" || s.Words[0] != "cat" || len(s.Words) < 2 {
-		return false
-	}
-	for _, w := range s.Words[1:] {
-		if strings.HasPrefix(w, "-") || strings.ContainsAny(w, "$`") {
-			return false
-		}
-	}
-	return true
-}
-
-// larkReadsFileOnly: redirect is one input redirection from a file ("<ids.txt"), nothing written, no descriptor moved.
-func larkReadsFileOnly(redirect string) bool {
-	file, ok := strings.CutPrefix(redirect, "<")
-	return ok && file != "" && !strings.ContainsAny(file, "<>&| ")
+	return larkgateport.FileReadSubstitution(cmd, isSafeReadOnlyPath)
 }
 
 // larkSegmentCLI: a segment's command, past loop keywords, assignments and wrappers (timeout N…), is lark-cli.
@@ -901,7 +893,7 @@ func safeRedirect(r string) bool {
 			continue
 		}
 		t = strings.TrimLeft(t, "0123456789&>")
-		t = filepath.Clean(t)
+		t = shellcmd.CleanPath(t) // a POSIX path on every host: filepath.Clean reads /dev/null as \dev\null on Windows
 		if t == "/dev/null" || strings.HasPrefix(t, "/tmp/") {
 			continue
 		}
@@ -1157,7 +1149,7 @@ func larkWordMentionsConfigPath(w string, vars, assignVars map[string]string, ho
 		if larkMentionsConfigPath(candidate) {
 			return true
 		}
-		if strings.Contains(candidate, "lark-cli") && larkMentionsConfigPath(filepath.Clean(candidate)) {
+		if strings.Contains(candidate, "lark-cli") && larkMentionsConfigPath(shellcmd.CleanPath(candidate)) {
 			return true
 		}
 		return false
@@ -1205,7 +1197,7 @@ func larkSafePathInspection(cmd, rawText string, words []string, vars, assignVar
 				check = strings.ReplaceAll(check, "$HOME/", "/home/")
 				check = strings.ReplaceAll(check, "${HOME}/", "/home/")
 			}
-			if larkMentionsConfigPath(check) || larkMentionsConfigPath(filepath.Clean(check)) {
+			if larkMentionsConfigPath(check) || larkMentionsConfigPath(shellcmd.CleanPath(check)) {
 				return false, true
 			}
 			if strings.ContainsAny(check, "$`") {
@@ -1249,7 +1241,7 @@ func larkSafePlainTestSegment(rawText string, vars, assignVars map[string]string
 			return false, false
 		}
 		for _, table := range []map[string]string{vars, assignVars} {
-			if val, _, ok := literalLoopWord(arg, table); ok && (larkMentionsConfigPath(val) || larkMentionsConfigPath(filepath.Clean(val))) {
+			if val, _, ok := literalLoopWord(arg, table); ok && (larkMentionsConfigPath(val) || larkMentionsConfigPath(shellcmd.CleanPath(val))) {
 				return false, true
 			}
 		}
@@ -1660,6 +1652,9 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 		out := expandKnownVars(s, vars)
 		return out, !strings.Contains(out, "$")
 	}
+	if larkgateport.LocalQuery(g.Command, args, env, literal) {
+		return larkCall{localQuery: true, Method: "LOCAL", Path: "/local/" + strings.Join(args, "/")}, "", true
+	}
 	// A literal method is part of the call's identity: even a previously
 	// assigned variable could change before a loop invokes it. A literal GET
 	// can keep variables in its query, but an unresolved route could hide a
@@ -1897,10 +1892,18 @@ func hasCurlDataFile(val string) bool {
 // isLarkFilter reports whether words invokes a pure output-only filter from larkFilters, rejecting
 // flags that write files, execute programs, or mutate system state (#8413).
 func isLarkFilter(words []string) bool {
-	if len(words) == 0 || !larkFilters[words[0]] {
+	if len(words) == 0 {
 		return false
 	}
-	return isSafeFilterInvocation(words[0], words[1:])
+	switch words[0] {
+	case "head":
+		return proveStdinHeadTailArgs(words[1:], false)
+	case "sed", "awk", "cat", "jq", "grep":
+		return shellread.StreamFilter(words)
+	}
+	// rg can search the working tree without a file operand. Leave it to the
+	// local read policy, which also checks the command supplying its input.
+	return larkFilters[words[0]] && isSafeFilterInvocation(words[0], words[1:])
 }
 
 func isSafeFilterInvocation(base string, args []string) bool {
@@ -1911,7 +1914,7 @@ func isSafeFilterInvocation(base string, args []string) bool {
 	case "date":
 		return safeDateArgs(args)
 	case "uniq":
-		return safeUniqArgs(args)
+		return larkgateport.SafeUniqArgs(args)
 	default:
 		return true
 	}
@@ -2021,45 +2024,6 @@ func safeDateArgs(args []string) bool {
 		}
 		// GNU and BSD date treat any positional operand not starting with '+' as a clock-setting timestamp.
 		if !strings.HasPrefix(arg, "+") {
-			return false
-		}
-	}
-	return true
-}
-
-// safeUniqArgs rejects uniq invocations with a second positional operand, which uniq writes to as its output file.
-func safeUniqArgs(args []string) bool {
-	operands := 0
-	afterEnd := false
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if !afterEnd && arg == "--" {
-			afterEnd = true
-			continue
-		}
-		if !afterEnd && strings.HasPrefix(arg, "--") {
-			if !strings.Contains(arg, "=") {
-				switch arg {
-				case "--skip-fields", "--skip-chars", "--check-chars":
-					i++
-				}
-			}
-			continue
-		}
-		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			for j := 1; j < len(arg); j++ {
-				switch arg[j] {
-				case 'f', 's', 'w':
-					if j+1 == len(arg) {
-						i++
-					}
-					j = len(arg)
-				}
-			}
-			continue
-		}
-		operands++
-		if operands > 1 {
 			return false
 		}
 	}

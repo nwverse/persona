@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/builtinext"
@@ -53,7 +54,8 @@ func (h *Manager) addStandardBuiltin(reg *extension.Registry, desc builtinext.St
 		return err
 	}
 	off := builtinext.ProgramOff(h.modules(), desc.Subcommand)
-	if off && manifest.ID != githubwire.ID {
+	liveSwitch := manifest.ID == githubwire.ID || manifest.ID == mailID
+	if off && !liveSwitch {
 		reg.HoldModule(manifest.ID, true)
 		return nil
 	}
@@ -82,10 +84,29 @@ func (h *Manager) addStandardBuiltin(reg *extension.Registry, desc builtinext.St
 	}
 	if !desc.DisableBuiltinHandoff {
 		reg.AllowBuiltinHandoff(manifest.ID)
+		if manifest.ID == githubwire.ID {
+			reg.CheckPreexisting = h.checkPreexistingConnector
+		}
 	}
-	// The connector switch supports live enablement, even after starting off.
-	if off {
-		reg.HoldModule(manifest.ID, true)
+	// An off hold blocks registration. Record it afterward so a live enable can restore the built-in.
+	// An on hold lets loadHandoff distinguish the owner's existing install from a built-in handoff.
+	if liveSwitch {
+		reg.HoldModule(manifest.ID, off)
 	}
 	return nil
+}
+
+// GitHub's account belongs to the connector. Only a local package from the
+// verified official catalog may keep the slot or pass its settings to the
+// built-in. The older program itself never receives the account.
+func (h *Manager) checkPreexistingConnector(p *extension.Extension) (bool, error) {
+	rec, m := p.Record, p.Full
+	if rec.ID != githubwire.ID {
+		return false, nil
+	}
+	if rec.Remote != nil || rec.StorageKey() != rec.ID || m.ID != rec.ID || m.Version != rec.Version ||
+		!slices.Contains(m.Items("connectors"), rec.ID) || !rec.Granted.Covers(m.Permissions) || !h.signedOfficialPackage(rec) {
+		return false, extension.ErrIdentity
+	}
+	return !githubHandoff(m), nil
 }

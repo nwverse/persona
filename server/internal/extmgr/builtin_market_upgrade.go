@@ -6,9 +6,11 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/imessagewire"
+	"github.com/nwverse/persona/server/internal/mailwire"
 )
 
 // builtinMarketUpgrade checks the catalog offer and the final plan against the
@@ -35,8 +37,13 @@ func (h *Manager) builtinMarketUpgrade(rec extension.MarketRecord, entry *extens
 			return false
 		}
 	}
-	if m.ID == githubwire.ID && (!githubHandoff(m) || !reflect.DeepEqual(old.Full.Connectors(), m.Connectors()) || !old.Record.Granted.Covers(m.Permissions)) {
-		return false
+	if m.ID == githubwire.ID || m.ID == mailID {
+		if m.ID == mailID && !mailHandoff(m) || m.ID == githubwire.ID && !githubHandoff(m) {
+			return false
+		}
+		if !reflect.DeepEqual(old.Full.Connectors(), m.Connectors()) || !old.Record.Granted.Covers(m.Permissions) {
+			return false
+		}
 	}
 	if m.ID == imessagewire.ID && !archivedReaderHandoff(m, old.Record.Config) {
 		return false
@@ -200,10 +207,64 @@ func (h *Manager) trustedGitHub(rec extension.Record, m *extension.Manifest) boo
 	if rec.Source == extension.SourceBuiltin {
 		return rec.UsesPublicRuntime()
 	}
-	return officialPackage(rec, func(id string) (string, bool) {
-		ctx, cancel := context.WithTimeout(context.Background(), moduleMarketWait)
-		defer cancel()
-		market, ok := h.moduleMarket(ctx, id)
-		return market.Spec, ok && market.ID == id && market.HasTrustedSignature()
-	})
+	return h.signedOfficialPackage(rec)
+}
+
+func (h *Manager) signedOfficialPackage(rec extension.Record) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), moduleMarketWait)
+	defer cancel()
+	return officialPackage(rec, h.signedMarketSpec(ctx))
+}
+
+// Reserve both the installation and connector names, including in a build
+// without the embedded program. Neither name grants access to a mailbox.
+func claimsMail(m *extension.Manifest) bool {
+	return m.ID == mailID || slices.Contains(m.Items("connectors"), mailID)
+}
+
+// The verified package must keep the exact read, write and archive capabilities.
+func mailManifest() connector.Manifest {
+	return connector.Manifest{
+		Capabilities:  []connector.Capability{connector.CapActions, connector.CapArchive, connector.CapStatus, connector.CapTools},
+		AgentTools:    []string{"mail_*"},
+		ConfirmAlways: []string{mailwire.ToolMove},
+		VisibleWrites: []connector.VisibleWritePolicy{
+			{
+				Action:            mailwire.ToolSend,
+				Audience:          connector.VisibleWriteAudienceHumanExternal,
+				Format:            connector.VisibleWriteFormatPlain,
+				VisibleTextFields: []string{"subject", "text", "html"},
+			},
+			{
+				Action:   mailwire.ToolMove,
+				Audience: connector.VisibleWriteAudienceOwnerInternal,
+			},
+		},
+		Poll:  kbMailPoll,
+		Proxy: true,
+	}
+}
+
+func mailHandoff(m *extension.Manifest) bool {
+	if m == nil || m.ID != mailID || !m.Runtime.SpeaksRPC() || m.Runtime.HTTP || m.Runtime.IsDeno() || m.Node != nil || len(m.Contributes) != 1 {
+		return false
+	}
+	items := m.Connectors()
+	if len(items) != 1 || items[0].ID != mailID || items[0].SendsAsUser {
+		return false
+	}
+	allowed := extension.Permissions{Network: []string{"oauth2.googleapis.com", "gmail.googleapis.com", "login.microsoftonline.com", "imap.gmail.com", "smtp.gmail.com", "outlook.office365.com", "smtp.office365.com"}}
+	return reflect.DeepEqual(connectorManifest(items[0]), mailManifest()) && allowed.Covers(m.Permissions) && len(m.Secrets) == 0 && len(m.HostIntegrations) == 0 && len(m.Tools) == 0 && m.Auth == nil
+}
+
+// A fresh installation may supply public contributions but may not inherit
+// historical account secrets. Require the registry's verified predecessor.
+func (h *Manager) trustedMail(ctx context.Context, p *extension.Extension) bool {
+	if p == nil || !p.Record.Enabled || p.Record.Remote != nil || !p.Record.TrustedBuiltin() || !h.extensions.reg.ContributionProvider(ctx, p) || !mailHandoff(p.Manifest) || !p.Record.Granted.Covers(p.Full.Permissions) {
+		return false
+	}
+	if p.Record.Source == extension.SourceBuiltin {
+		return p.Record.UsesPublicRuntime()
+	}
+	return officialPackage(p.Record, h.signedMarketSpec(ctx))
 }

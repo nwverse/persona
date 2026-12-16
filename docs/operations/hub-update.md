@@ -12,9 +12,50 @@ It introduces no controlled switch. Older apps may display only the release text
 
 ### Pin this message first in Manifest.Notes and Release Notes
 
-Replace every `vX.Y.Z` with the verified Bridge Stable tag before publication. Copy the rendered text between
-the markers into both places, ahead of the changelog. Keep the command on one line. It selects the same
-release for the installer and its downloads even after Latest moves. Use it only on older, installer-managed
+[The Go release policy](../../server/internal/upgrade/release_policy.go) owns the bilingual opening.
+Pass a single release plan to both `personad release manifest` and `personad release verify`. Supply only
+the ordinary changelog in `--notes`. Carry the resulting `Manifest.Notes` into the Release body unchanged,
+before any attribution. Older callers without a plan keep their existing behavior and receive no policy
+or bridge-text checks beyond the usual manifest verification.
+
+| Plan field `bridge` | When to use it | Opening |
+| --- | --- | --- |
+| `none` | Ordinary releases that still accept the original clients and databases without a cutover | Changelog only, even if a bridge is pinned |
+| `self` | A stable bridge with format 1, both client minima at zero, Hub read/write [1,2], Manager read/write [1,1] and both cutovers off | This stable tag |
+| `required` | A release that raises a minimum or activates a cutover, including patches that retain those requirements | The earlier verified stable tag pinned in `recommendedBridgeVersion` |
+
+A beta cannot be the bridge. Across two stable releases, raising either client minimum rules out raising
+a database read or write minimum or starting or advancing a cutover in the same release. Expanding a
+maximum, registering an inactive step and withdrawing a cutover do not count as database increases.
+
+This example shows the policy fields of a release plan. Replace the sample versions and placeholders
+with verified values. Include the existing release plan's commit and build when available. If supplied,
+they must match the manifest, as must any explicit version or channel flags.
+
+```json
+{
+  "schema": 1,
+  "version": "1.2.3",
+  "channel": "release",
+  "bridge": "self",
+  "previous_stable": {
+    "tag": "v1.2.2",
+    "commit": "<full commit of the verified stable tag>",
+    "policy": "previous-policy.json",
+    "sha256": "<lowercase SHA-256 of the exact snapshot bytes>"
+  }
+}
+```
+
+The publisher must verify the previous stable tag and commit and extract
+`server/internal/upgrade/testdata/release-policy.json` from that commit. Resolve relative snapshot paths
+beside the plan. Both commands check the pinned digest and canonical bytes and compare this build's
+embedded snapshot with its compiled policy. A stable plan must have a baseline. For the first release
+after a tag without a snapshot, use a separately reviewed projection of that exact tag and commit.
+Never substitute a beta, the highest local tag or the candidate's own defaults.
+
+The example below uses `vX.Y.Z` for the tag selected by Go. Keep the command on one line. It selects the
+same release for the installer and downloads even after Latest moves. Use it only on older, installer-managed
 Hub machines. Keep the regular update route for machines already at or above that version.
 
 <!-- bridge-notes-start -->
@@ -86,23 +127,24 @@ python3 scripts/test/upgrade_cutover_drill.py --scenario all
   built-in and standalone Managers, package follow, guardian acknowledgement, and both recovery boundaries
   below. The Linux drill substitutes service control for systemd and launchd. Verify those native service
   restarts separately on supported machines.
-- [ ] In the release staging directory, generate the manifest with `release manifest --notes "$NOTES"`
-  alongside the usual release arguments. The flag takes the actual text. A publisher that omits the flag
-  can leave `notes` empty. Verify every shipped edition using the corresponding built program and directory.
-  Set `NOTES` to the reviewed bilingual opening, `PROGRAM` to the local release binary and `DIST` to its
-  staged artifacts.
+- [ ] For each edition and signed rebuild, set `PROGRAM` to its local release binary and `DIST` to its
+  staged artifacts. Use the same verified `PLAN`, build number, commit and changelog for both editions.
+  Repeat verification on the final files before upload.
 
 ```bash
 "$PROGRAM" hub preflight --export | jq -e '.hub_preflight == {"format":1} and .min_client_protocol == 0'
-"$PROGRAM" release verify --dir "$DIST" --manifest "$DIST/latest.json"
-jq -e --arg opening "$NOTES" '($opening | length > 0) and (.notes | startswith($opening))
-  and (.notes | contains("vX.Y.Z") | not) and .hub_preflight == {"format":1}' "$DIST/latest.json"
+"$PROGRAM" release manifest --plan "$PLAN" --dir "$DIST" --build "$BUILD" --commit "$COMMIT" \
+  --notes "$CHANGELOG" --out "$DIST/latest.json"
+"$PROGRAM" release verify --plan "$PLAN" --dir "$DIST" --manifest "$DIST/latest.json"
+jq -r .notes "$DIST/latest.json"
 ```
 
 - [ ] Confirm compiled Hub read/write ranges [1,2] and Manager [1,1]. Compare the published opening in
   both languages with the staged version and inspect the text from an older app. Keep the official download
   available at the immutable tag. After **stable publication**, record online upgrades, service versions,
   reconnects, reads and writes with the actual signed-off artifacts, including an N-1 installation.
+- [ ] Before raising the client minimum, run the [retirement checks](../protocol/rolling-upgrade-compatibility.md#retirement-checks)
+  and review outstanding consumers and evidence. A forecast does not authorize removal.
 - [ ] **Open PR 10 separately only after Bridge Stable ships and passes online acceptance.** Repeat the
   N-1, split database and recovery checks for its specific step. Never ship it together with
   [#30273](https://github.com/nwverse/persona/issues/30273) PR B4 (`MinClientProtocol=2`).
@@ -1569,12 +1611,22 @@ scenario follows the Hub's rebuilt package index through a standalone Manager's 
 | --- | --- | --- |
 | GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, hide_update_notice, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, process}` (`update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
 | GET | `/api/v1/hub/errors/summary` | Read-only error totals and redacted groups, with full credentials. See "Running since and errors" below. |
-| POST | `/api/v1/hub/update/check` | Check immediately. An optional `{"preview": true}` refreshes status without automatic installation. |
+| POST | `/api/v1/hub/update/check` | Check immediately. An optional `{"preview": true}` refreshes status without automatic installation. A client that can poll adds `?async=1`. |
+| GET | `/api/v1/hub/update/check/{id}` | Read the progress or final result of an asynchronous check. Requires the same full credentials as the check. |
 | POST | `/api/v1/hub/update` | Start an update or confirm a client warning. On Web development, `{"target": "latest"}` resolves the latest commit under reservation. `{"now": true}` skips only the idle wait. |
 | PUT | `/api/v1/hub/update/settings` | `{auto}`; `{auto_notice_seen: true}`; `{auto_update_nodes: true\|false}`; `{hide_update_notice: true\|false}` (changing `hide_update_notice` broadcasts `hub_update` to connected clients) |
 | GET | `/api/v1/hub/update/history` | Update history, newest first |
 | GET | `/api/v1/skills` | Skills on the machine running the assistant: `[{name, description, source: user\|builtin\|plugin}]` |
 | WS event | `hub_update` | Shared status with the public fields below, pushed to open clients when state or progress changes |
+
+An asynchronous check returns the usual update status when ready, or HTTP 202 with `check_id`, `check_stage`
+(`resolving`, `downloading`, `verifying`, or `preflight`) and `candidate_version` once known. Clients read the check
+by ID every two seconds while showing the existing checking indicator. The final reply uses the same body and HTTP
+status as a synchronous check, including findings that block installation. The Hub shares concurrent checks of the
+selected source. A successful result for the same caller and mode can be reused for up to 15 seconds. The installation
+path checks the candidate again before switching. Completed replies can be read for up to two minutes and are stored only in memory.
+Leaving the page stops the client's reads. The Hub continues the check within its own deadline. Older Hubs ignore
+`?async=1` and reply synchronously, and older clients keep their synchronous response.
 
 `state`: `idle` / `checking` / `resolving` / `available` / `downloading` / `waiting_idle` / `restarting` / `confirming` / `updated` / `rolled_back` / `failed`.
 

@@ -1284,9 +1284,11 @@ type ConnectorItem struct {
 	PollSeconds      int               `json:"poll_seconds,omitempty"`
 	Kinds            []string          `json:"kinds,omitempty"`
 	KindDescriptions map[string]string `json:"kind_descriptions,omitempty"`
-	ArchiveSources   []string          `json:"archive_sources,omitempty"`
-	MetaDescription  string            `json:"meta_description,omitempty"`
-	CLI              string            `json:"cli,omitempty"`
+	// Maximum archive.history page size. Zero uses the profile default.
+	HistoryPageLimit int      `json:"history_page_limit,omitempty"`
+	ArchiveSources   []string `json:"archive_sources,omitempty"`
+	MetaDescription  string   `json:"meta_description,omitempty"`
+	CLI              string   `json:"cli,omitempty"`
 	// The connector sends messages in the user's name by itself, not through the hub's write gate (a read tool that also
 	// replies, say). Its program may then record each one in the sent-as-user ledger with sent.record, and the install
 	// preview says so.
@@ -1490,15 +1492,16 @@ type MCPToolName string
 // String returns the ID as it is on the wire.
 func (v MCPToolName) String() string { return string(v) }
 
-// MCPToolAccess: what an assistant tool does: read only reads; write acts on the user's behalf (sends, changes,
-// deletes).
+// MCPToolAccess: what an assistant tool does: mixed follows write consent and can attest individual read requests;
+// read only reads; write acts on the user's behalf (sends, changes, deletes).
 const (
 	MCPToolAccessRead  = "read"
 	MCPToolAccessWrite = "write"
+	MCPToolAccessMixed = "mixed"
 )
 
 // MCPToolAccesses are the values of MCPToolAccess, in order.
-var MCPToolAccesses = []string{"read", "write"}
+var MCPToolAccesses = []string{"read", "write", "mixed"}
 
 // MCPToolSensitivity: the tool's exposure class for the protocol-layer MCP folding policy (#23568). When the field is
 // omitted the class is normal (the code default). normal is an ordinary tool. outward is a tool that sends or writes
@@ -6470,10 +6473,12 @@ type ConnectorManifest struct {
 	// Persona's visible-write boundary.
 	HandlePrefixes []string `json:"handle_prefixes,omitempty"`
 	// Destination-platform autolink prefixes exempted from bare-reference observations.
-	Autolinks      []string `json:"autolinks,omitempty"`
-	PollSeconds    int      `json:"poll_seconds,omitempty"`
-	Kinds          []string `json:"kinds,omitempty"`
-	ArchiveSources []string `json:"archive_sources,omitempty"`
+	Autolinks   []string `json:"autolinks,omitempty"`
+	PollSeconds int      `json:"poll_seconds,omitempty"`
+	Kinds       []string `json:"kinds,omitempty"`
+	// Maximum archive.history page size. Zero uses the profile default.
+	HistoryPageLimit int      `json:"history_page_limit,omitempty"`
+	ArchiveSources   []string `json:"archive_sources,omitempty"`
 	// Optional current history read mode, for example local or ephemeral; runtime information, not a capability.
 	HistoryFill     string `json:"history_fill,omitempty"`
 	MetaDescription string `json:"meta_description,omitempty"`
@@ -7551,6 +7556,32 @@ type ConnectorArchiveMessage struct {
 	Media []string `json:"media,omitempty"`
 	// Raw identity clues; the hub keeps only their HMAC.
 	SenderHandles []KBHandle `json:"sender_handles,omitempty"`
+	// Current emoji reactions on this message when reported by the source.
+	Reactions []ConnectorMessageReaction `json:"reactions,omitempty"`
+	// When true on an already-archived message ID, instructs the knowledge base to refresh the message's reaction
+	// continuation line in place.
+	ReactionsUpdated bool `json:"reactions_updated,omitempty"`
+}
+
+// ConnectorReactionUserID: A person's user ID on the connector's own service, as reported on an emoji reaction.
+type ConnectorReactionUserID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorReactionUserID) String() string { return string(v) }
+
+// ConnectorReactionOperator: one person who placed an emoji reaction on an archived message.
+type ConnectorReactionOperator struct {
+	UserID   ConnectorReactionUserID `json:"user_id,omitempty"`
+	UserName string                  `json:"user_name,omitempty"`
+	At       time.Time               `json:"at,omitzero"`
+}
+
+// ConnectorMessageReaction: one emoji reaction type and its operators on an archived message.
+type ConnectorMessageReaction struct {
+	Key       string                      `json:"key"`
+	Label     string                      `json:"label,omitempty"`
+	Count     int                         `json:"count,omitempty"`
+	Operators []ConnectorReactionOperator `json:"operators,omitempty"`
 }
 
 // ConnectorArchiveSenderType: an archived message's sender class as the source reports it: "user" is a person, "bot"
@@ -7617,11 +7648,13 @@ type ConnectorHistoryParams struct {
 // deleted positions, including a history_cursor_unknown deferral without retry. An empty backward page without a
 // cursor retains the legacy start signal.
 type ConnectorHistoryPage struct {
-	Messages   []ConnectorArchiveMessage `json:"messages,omitempty"`
-	Older      string                    `json:"older,omitempty"`
-	Newer      string                    `json:"newer,omitempty"`
-	More       bool                      `json:"more,omitempty"`
-	Unreadable bool                      `json:"unreadable,omitempty"`
+	Messages []ConnectorArchiveMessage `json:"messages,omitempty"`
+	// The entire page required no upstream calls. Omit when uncertain.
+	LocalOnly  bool   `json:"local_only,omitempty"`
+	Older      string `json:"older,omitempty"`
+	Newer      string `json:"newer,omitempty"`
+	More       bool   `json:"more,omitempty"`
+	Unreadable bool   `json:"unreadable,omitempty"`
 	// The range cannot be read in the current history mode; the caller keeps its cursor and does not mark the
 	// conversation done.
 	Deferred bool `json:"deferred,omitempty"`
@@ -7662,11 +7695,13 @@ type ConnectorHistoryAnchorsParams struct {
 // ConnectorHistoryAnchors: history.anchors' answer: next is the cursor for the next call, more says there are more.
 // fill reports the anchor read mode that produced this page (for example "local") when known.
 type ConnectorHistoryAnchors struct {
-	Anchors []ConnectorHistoryAnchor `json:"anchors,omitempty"`
-	Next    string                   `json:"next,omitempty"`
-	More    bool                     `json:"more,omitempty"`
-	Fill    string                   `json:"fill,omitempty"`
-	Pace    *ConnectorPace           `json:"pace,omitempty"`
+	// Certified timestamp order across every page of this window, without rewinds.
+	MonotonicOrder string                   `json:"monotonic_order,omitempty"`
+	Anchors        []ConnectorHistoryAnchor `json:"anchors,omitempty"`
+	Next           string                   `json:"next,omitempty"`
+	More           bool                     `json:"more,omitempty"`
+	Fill           string                   `json:"fill,omitempty"`
+	Pace           *ConnectorPace           `json:"pace,omitempty"`
 }
 
 // ConnectorHistoryAnchor: one message the owner sent (mine) or was mentioned in (mention), at position in chat: the
@@ -8167,6 +8202,9 @@ type ChannelMessage struct {
 	// The extension's attestation that this is the owner's own request. A mention channel must send true; false or
 	// omitted is refused. Optional for an im channel's older messages.
 	Owner *bool `json:"owner,omitempty"`
+	// Opt-in private-DM visitor identity for larkx. The manager verifies it against saved policy; it grants no owner
+	// authority on the ordinary receive path.
+	Guest *ChannelGuestIdentity `json:"guest,omitempty"`
 	// At most 4 are kept.
 	Images []ChannelBlob `json:"images,omitempty"`
 	Files  []ChannelBlob `json:"files,omitempty"`
@@ -8193,6 +8231,16 @@ type ChannelMessage struct {
 	CandidateMachines []string `json:"candidate_machines,omitempty"`
 	// What it had that the channel cannot bring, for people (a voice message, a sticker).
 	Unsupported []string `json:"unsupported,omitempty"`
+}
+
+// ChannelGuestIdentity: an opt-in private-DM visitor identity reported by larkx. The manager verifies it against
+// saved policy; it grants no owner authority on the ordinary receive path.
+type ChannelGuestIdentity struct {
+	Version   int    `json:"version"`
+	SenderID  string `json:"sender_id"`
+	ChatID    string `json:"chat_id"`
+	Trigger   string `json:"trigger"`
+	RequestID string `json:"request_id"`
 }
 
 // ChannelBlob: A picture or a file.
@@ -13875,6 +13923,8 @@ type MCPToolCallResult struct {
 // MCPToolDescribeResult: mcp_tools.describe: the card text the owner approves before the write. The call has no
 // network side effect; an error refuses the write before the owner is asked.
 type MCPToolDescribeResult struct {
+	// Explicit read-only attestation for this exact mixed-tool invocation. Omission requires approval.
+	ReadOnly bool `json:"read_only,omitempty"`
 	// The card's text: one or more plain sentences naming what the write will do and what it changes; non-blank, at most
 	// 2000 characters.
 	Summary string `json:"summary"`
@@ -15634,6 +15684,8 @@ var newDef = map[string]func() any{
 	"ConnectorChatBatch":                  func() any { return new(ConnectorChatBatch) },
 	"ConnectorArchiveChat":                func() any { return new(ConnectorArchiveChat) },
 	"ConnectorArchiveMessage":             func() any { return new(ConnectorArchiveMessage) },
+	"ConnectorReactionOperator":           func() any { return new(ConnectorReactionOperator) },
+	"ConnectorMessageReaction":            func() any { return new(ConnectorMessageReaction) },
 	"ConnectorHistoryChats":               func() any { return new(ConnectorHistoryChats) },
 	"ConnectorHistoryChat":                func() any { return new(ConnectorHistoryChat) },
 	"ConnectorHistoryParams":              func() any { return new(ConnectorHistoryParams) },
@@ -15686,6 +15738,7 @@ var newDef = map[string]func() any{
 	"ConnectorChangedEvent":               func() any { return new(ConnectorChangedEvent) },
 	"ChannelReceiveParams":                func() any { return new(ChannelReceiveParams) },
 	"ChannelMessage":                      func() any { return new(ChannelMessage) },
+	"ChannelGuestIdentity":                func() any { return new(ChannelGuestIdentity) },
 	"ChannelBlob":                         func() any { return new(ChannelBlob) },
 	"ChannelStatusParams":                 func() any { return new(ChannelStatusParams) },
 	"ChannelAccount":                      func() any { return new(ChannelAccount) },

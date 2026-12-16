@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -270,9 +271,10 @@ func runtimeModesUnsupported(ctx context.Context) error {
 type runtimeCallParams struct {
 	MessageSource     *proto.MessageSource      `json:"message_source"`
 	A2AWakeOnSend     bool                      `json:"a2a_wake_on_send"`
-	Steer             bool                      `json:"steer"`
 	Force             bool                      `json:"force"`
+	Interactive       bool                      `json:"interactive"` // a person pressed Stop: the runtime may acknowledge before the turn ends
 	SessionID         string                    `json:"session_id"`
+	StopBackground    bool                      `json:"stop_background"` // session.queue.send_now: stop background work and send (#32474)
 	Text              string                    `json:"text"`
 	Images            []proto.Image             `json:"images,omitempty"`
 	SinceSeq          int                       `json:"since_seq"`
@@ -483,8 +485,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				if p.A2AWakeOnSend {
 					input["a2a_wake_on_send"] = true
 				}
-				if p.Steer && (h.agent() == agyAgent || caps.Steer) {
-					input["steer"] = true
+				if opts.Steer {
+					native, err := n.steerRuntime(ctx, h, p.SessionID, false)
+					if err != nil {
+						return err
+					}
+					if native {
+						input["steer"] = true
+					}
 				}
 				if h.agent() == agyAgent && p.SessionID != "" && !n.isAssistantSession(p.SessionID) {
 					n.prewarmMCPDiscovery(p.SessionID, false)
@@ -552,12 +560,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return nil, errRuntimeUnsupported(label, "中断"), true
 		}
 		// A runtime that waited for the turn to end says so (settled); one that only asked it to stop does not.
-		n.invalidateRuntimeReadFlights(p.SessionID)
-		defer n.invalidateRuntimeReadFlights(p.SessionID)
-		finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
-		out, err := call("session.interrupt", map[string]any{"session_id": p.SessionID})
-		finishAgy(err, runtimeAnswerFlag(out, "settled"))
-		return withFlag(okResult(err), out, "settled"), err, true
+		settled, err := n.interruptRuntimeTurn(ctx, h, p.SessionID, p.Interactive)
+		return nodekit.InterruptAnswer(err, settled), err, true
 	case "session.close":
 		if !caps.Close {
 			return nil, errRuntimeUnsupported(label, "从手机关闭"), true
@@ -888,10 +892,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		defer n.invalidateRuntimeReadFlights(p.SessionID)
 		sentAt := time.Now()
 		finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
-		_, err := call(method, map[string]any{"session_id": p.SessionID})
+		_, err := call(method, map[string]any{"session_id": p.SessionID, "stop_background": p.StopBackground})
 		finishAgy(err, false)
 		if err != nil {
-			return nil, err, true
+			return nil, n.runtimeBackgroundRefusal(ctx, p.SessionID, err), true
 		}
 		if h.agent() == agyAgent && n.clearAgyStopped(p.SessionID, sentAt) {
 			n.publishSessionsSoon()

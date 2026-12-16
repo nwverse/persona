@@ -308,6 +308,7 @@ private class AssistantPageFlags {
     val endingBusy = mutableStateOf(false)
     // Direction transitions (Make / End / Convert to pinned) ask before the hub call (#6214, #31269).
     val leaderConfirm = mutableStateOf<DirectionActionConfirm?>(null)
+    val directionMembership = mutableStateOf<Session?>(null)
     // Archiving a leader conversation via its menu asks before calling the archive API.
     val leaderArchiveConfirm = mutableStateOf<Session?>(null)
     val spaceBusy = mutableStateOf(false)
@@ -320,6 +321,8 @@ private class AssistantPageFlags {
     val readinessHelp = mutableStateOf<persona.core.designsystem.ReadinessHelp?>(null)
     val mainClearAsk = mutableStateOf<(() -> Unit)?>(null)
     val mentionOpen = mutableStateOf(false)
+    val starterCallError = mutableStateOf<String?>(null)
+    val starterHeld = mutableStateOf(false)
 }
 
 @Stable
@@ -534,6 +537,9 @@ private class AssistantPageContext(
 
     fun endDirectionAndPin(session: Session) = mutations.endDirectionAndPin(session)
 
+    fun fileToDirection(session: Session, directionId: String, directionName: String?) =
+        mutations.fileToDirection(session, directionId, directionName)
+
     fun startNewConversation(forCompose: Boolean = false) {
         if (composerState.sendState.sending.value) return
         val page = view.newChat.value
@@ -628,8 +634,54 @@ private class AssistantPageContext(
     suspend fun spaceStartRefused(error: Exception): String =
         assistantSpaceStartRefused(error, readinessPreparation.enabled, readinessPreparation.controller, resources)
 
+    suspend fun openEmptyForStarter(wanted: () -> Boolean): SessionKey? {
+        val sendState = composerState.sendState
+        val currentNewChat = view.newChat.value
+        val startsMain = currentNewChat == null
+        val launcher = sendState.launcher.value.takeIf { active == null && currentNewChat?.space == null }
+        val effectiveTier = sendState.serviceTier.value?.takeIf {
+            persona.core.domain.models.PersonaModelPanel.START_SERVICE_TIER in hubFeatures
+        }
+        val submittedChoice = managerChoice
+        return openStarterEmptyConversation(
+            startsMain = startsMain,
+            launcher = launcher,
+            model = sendState.model.value,
+            effort = sendState.effort.value,
+            serviceTier = effectiveTier,
+            fresh = currentNewChat,
+            shownManager = managerChoice.shown,
+            snapshot = snapshot,
+            submittedChoice = submittedChoice,
+            conversations = conversationsOf,
+            startConversation = inputs.startConversation,
+            startConversationWith = inputs.startConversationWith,
+            startConversationPicked = inputs.startConversationPicked,
+            startConversationWithServiceTier = inputs.startConversationWithServiceTier,
+            onClearStarterPicks = {
+                sendState.launcher.value = null
+                sendState.model.value = null
+                sendState.effort.value = null
+                sendState.serviceTier.value = null
+                sendState.started.value = null
+            },
+            onOpenConversation = { key ->
+                view.openedMain.value = true
+                openConversation(key)
+            },
+            onFailure = { error ->
+                assistantStarterCallRefused(error, readinessPreparation.enabled, readinessPreparation.controller, resources)
+            },
+            onError = { flags.starterCallError.value = it },
+            onRefreshAsync = { scope.launch { assistantAttempt { inputs.repository.refresh() } } },
+            wanted = wanted,
+        )
+    }
+
     /** [resend]: the failed first message's Resend, in place of what the composer holds. */
     fun submit(resend: FirstMessage? = null) {
+        if (flags.starterHeld.value) return
+        flags.starterCallError.value = null
         val blocking = readinessPreparation.blocking
         val composer = composerState.composer
         val draftEditor = composerState.draftEditor
@@ -992,6 +1044,9 @@ private fun AssistantDataEffects(ctx: AssistantPageContext) {
             assistantAttempt { followPhoneZone(pageManagement.settingsApi(), StoredTimezoneChoice(ctx.context)) }
         }
     }
+    LaunchedEffect(ctx.active, view.newChat.value, managerChoice.shown) {
+        ctx.flags.starterCallError.value = null
+    }
     LaunchedEffect(ctx.healthPage) { if (ctx.healthPage && conversationsOf != null) assistantAttempt { ctx.loadHealth() } }
     val homeSpace = ctx.homeSpace
     LaunchedEffect(homeSpace) { homeSpace?.let { slug -> if (conversationsOf != null) assistantAttempt { ctx.loadSpace(slug) } } }
@@ -1156,13 +1211,17 @@ private fun AssistantSidebarPane(ctx: AssistantPageContext) {
         canDelete = { session -> conversationDeleteAllowed(session, deleteSupported, snapshot.mainSession, snapshot.backgroundSupervisor) },
         onPin = if (pageManagement != null && !inputs.demo && snapshot.conversationPinsSupported) ({ ctx.togglePin(it) }) else null,
         onLeader = if (pageManagement != null && !inputs.demo) ({ session ->
-            flags.leaderConfirm.value = if (session.sessionId in snapshot.leaders) {
-                DirectionActionConfirm.End(session)
+            if (snapshot.conversationPinsOrthogonal) {
+                flags.directionMembership.value = session
             } else {
-                DirectionActionConfirm.Make(session)
+                flags.leaderConfirm.value = if (session.sessionId in snapshot.leaders) {
+                    DirectionActionConfirm.End(session)
+                } else {
+                    DirectionActionConfirm.Make(session)
+                }
             }
         }) else null,
-        onEndDirectionAndPin = if (pageManagement != null && !inputs.demo && snapshot.conversationPinsSupported) ({ session ->
+        onEndDirectionAndPin = if (pageManagement != null && !inputs.demo && snapshot.conversationPinsSupported && !snapshot.conversationPinsOrthogonal) ({ session ->
             flags.leaderConfirm.value = DirectionActionConfirm.EndAndPin(session)
         }) else null,
         onRename = if (pageManagement != null && !inputs.demo) ({ history.renaming = it }) else null,
@@ -1199,6 +1258,7 @@ private fun AssistantSidebarPane(ctx: AssistantPageContext) {
         onSpace = { slug -> ctx.scope.launch { view.drawerOpen.value = false }; ctx.openSpacePlace(slug) },
         onNewSpace = ctx.spacesApi?.let { { ctx.scope.launch { view.drawerOpen.value = false }; view.newSpaceOpen.value = true } },
         frontSpace = if (view.newSpaceOpen.value) SpacesModel.NEW else ctx.frontSpace,
+        orthogonalPins = snapshot.conversationPinsOrthogonal,
     )
     ConversationHistoryDialogs(
         history, snapshot.conversations, ctx.scope,
@@ -1522,6 +1582,22 @@ private fun AssistantBottomComposer(ctx: AssistantPageContext, shellLines: List<
     }
     val starterQuotes = ctx.starterQuotes
     val homeSpace = ctx.homeSpace
+    val isNewChatStarter = active == null && !view.viewingMainQueue.value && !ctx.healthPage && !ctx.spacePage && !inputs.demo
+    val starterOnline = inputs.hubOnline && ctx.managers.offline == null &&
+        inputs.connection in setOf(null, persona.core.contracts.api.ConnectionState.Online)
+    val starterCanStart = isNewChatStarter && starterOnline && draftReady && !sending &&
+        firstMessage == null && blocking == null
+    val starterAction = rememberAndRenderStarterSlot(
+        activeStarter = isNewChatStarter,
+        canStart = starterCanStart,
+        assistantName = ctx.assistantName,
+        startsMain = view.newChat.value == null,
+        callError = ctx.flags.starterCallError.value,
+        onDismissError = { ctx.flags.starterCallError.value = null },
+        onHeldChanged = { ctx.flags.starterHeld.value = it },
+        openConversation = { wanted -> ctx.openEmptyForStarter(wanted) },
+    )
+    val starterHeld = ctx.flags.starterHeld.value
     LargeWindowComposer(
         uploadTarget, composer, working = false, sending = sending || !draftReady,
         canClear = false, service = assistantComposerService,
@@ -1532,7 +1608,7 @@ private fun AssistantBottomComposer(ctx: AssistantPageContext, shellLines: List<
         onNotice = { message ->
             if (ctx.feedback?.notice(message) != true) ctx.toast.show(persona.core.designsystem.FeedbackNotice(message))
         },
-        enabled = draftReady && !sending && ctx.managers.offline == null && !(active == null && firstMessage != null),
+        enabled = draftReady && !sending && !starterHeld && ctx.managers.offline == null && !(active == null && firstMessage != null),
         placeholder = ctx.managers.offline ?: if (ctx.healthPage) stringResource(R.string.assistant_health_placeholder)
         else if (ctx.spacePage) stringResource(
             R.string.assistant_spaces_ask_placeholder,
@@ -1557,7 +1633,7 @@ private fun AssistantBottomComposer(ctx: AssistantPageContext, shellLines: List<
                 onNotice = { message ->
                     if (ctx.feedback?.notice(message) != true) ctx.toast.show(persona.core.designsystem.FeedbackNotice(message))
                 },
-                enabled = !sending,
+                enabled = !sending && !starterHeld,
                 pageServiceTier = starterServiceTier,
                 onPageServiceTier = { tier ->
                     if (tier != starterServiceTier) starterStarted = null
@@ -1572,6 +1648,7 @@ private fun AssistantBottomComposer(ctx: AssistantPageContext, shellLines: List<
             }
             if (starterQuotes.isNotEmpty()) StarterQuoteCards(ctx.starterMentions)
         }) else null,
+        trailingAction = starterAction,
     )
 }
 
@@ -1676,7 +1753,7 @@ private fun AssistantMainBodyContent(
         val readinessPrep = ctx.readinessPreparation
         val composer = ctx.composerState.composer
         NewChatPage(
-            enabled = !sending && ctx.composerState.draftReady && composer.ready,
+            enabled = !sending && !ctx.flags.starterHeld.value && ctx.composerState.draftReady && composer.ready,
             machines = inputs.machines, usageHistory = ctx.usageApi,
             onOpenUsage = { inputs.navigator.navigate(UsageCalendarRoute) },
             phoneToolsAvailable = inputs.phoneToolsAvailable, contentPadding = padding, demo = inputs.demo,
@@ -1873,6 +1950,17 @@ private fun AssistantOverlaysAndDialogs(ctx: AssistantPageContext, headerActions
         info = view.info.value, demo = inputs.demo, topicsController = ctx.topicsController,
         onOpenTodo = { id -> inputs.navigator.navigate(TodoDetailRoute(id)) },
         onInfoDismiss = { view.info.value = null },
+    )
+    DirectionMembershipSheet(
+        session = flags.directionMembership.value,
+        snapshot = ctx.snapshot,
+        words = ctx.words,
+        onDismiss = { flags.directionMembership.value = null },
+        onMakeDirection = { ctx.setLeader(it) },
+        onEndDirection = { ctx.setLeader(it) },
+        onFileToDirection = { session, directionId, directionName ->
+            ctx.fileToDirection(session, directionId, directionName)
+        },
     )
     LeaderArchiveConfirmDialog(
         pending = flags.leaderArchiveConfirm.value,
@@ -2287,11 +2375,16 @@ internal fun AssistantDrawer(
     pendingRequests: List<persona.core.contracts.Interaction> = emptyList(),
     groupController: SidebarConversationGroupController? = null,
     groupActions: SidebarGroupActions? = null,
+    orthogonalPins: Boolean = false,
 ) {
     // iOS UnifiedSidebar.atRoot (UnifiedSidebar.swift:39–41): a place root shades its row, not a conversation.
     val shadeConversations = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation
     // "All chats" opens the rest of the conversations in place: this app has no all-conversations page.
     var showAllChats by rememberSaveable { mutableStateOf(false) }
+    var directionsOnly by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(showAllChats, orthogonalPins) {
+        if (!showAllChats || !orthogonalPins) directionsOnly = false
+    }
     // Recent folds on its own too (#6228): the choice is kept on this device across cold starts (the web's
     // localStorage, iOS's @StoredValue), not just configuration changes.
     val foldContext = androidx.compose.ui.platform.LocalContext.current
@@ -2476,41 +2569,66 @@ internal fun AssistantDrawer(
             val recentKeys = groups.recent.mapTo(HashSet()) { it.key }
             groups.others.filterNot { it.key in recentKeys }
         } else groups.others
-        val pinnedHasDisclosure = groups.pinned.any { groups.conversationHome(it).hasSidebarChildren(hiddenFiledKeys = pinnedKeys) }
-        val recentHasDisclosure = groups.recent.any { groups.conversationHome(it).hasSidebarChildren(hiddenFiledKeys = pinnedKeys) }
-        val othersHaveDisclosure = allChats.any { groups.conversationHome(it).hasSidebarChildren(hiddenFiledKeys = pinnedKeys) }
+        val pinnedHasDisclosure = groups.pinned.any { groups.sidebarTreeNode(it).hasSidebarChildren(hiddenFiledKeys = pinnedKeys) }
+        val recentHasDisclosure = groups.recent.any { groups.sidebarTreeNode(it).hasSidebarChildren(hiddenFiledKeys = pinnedKeys) }
+        val othersHaveDisclosure = allChats.any { groups.sidebarTreeNode(it).hasSidebarChildren(hiddenFiledKeys = pinnedKeys) }
         val ordinaryRow: @Composable (Session, GroupPosition, Boolean, Boolean) -> Unit = { session, groupPosition, reserveSlot, isPinned ->
-            val node = groups.conversationHome(session)
-            DirectionLeadRows(node, session.conversationTitle(conversationWords()), groupPosition,
-                onOpenTodo, onOpenAgent, shadedPlace, compact = narrowDrawer,
+            val external = groups.externalDirections[session.sessionId]
+            val target = external?.target
+            val isLeader = !session.archived && session.sessionId in groups.leaderIds
+            val node = groups.sidebarTreeNode(session)
+            val rowTitle = if (isLeader) groups.names[session.sessionId] ?: session.conversationTitle(conversationWords())
+                else session.conversationTitle(conversationWords())
+            DirectionLeadRows(node, rowTitle, groupPosition,
+                onOpenTodo, onOpenAgent, shadedPlace.takeIf { merged == null || !isLeader }, compact = narrowDrawer,
                 mode = SidebarTreeMode.Conversation, onOpenConversation = onOpen,
                 hiddenFiledKeys = pinnedKeys) { position, disclosure ->
                 val builtIn = session.sessionId == groups.background
-                val currentGroup = if (canEditGroups && !builtIn && !session.archived) {
+                val currentGroup = if (canEditGroups && !builtIn && !isLeader && external == null && !session.archived) {
                     persona.core.domain.conversationGroupOf(session.tags, groupDefinitions)
                 } else null
-                ConversationRow(session, selected = shadeConversations && session.key == active,
+                val open: (() -> Unit)? = when {
+                    external == null -> {{ onOpen(session.key) }}
+                    target != null && onOpenAgent != null -> {{ onOpenAgent(target) }}
+                    else -> null
+                }
+                val isSelected = when {
+                    external == null -> shadeConversations && session.key == active
+                    target == null || merged != null -> false
+                    shadedPlace != null -> shadedPlace == AssistantSidebarShade.agent(target)
+                    else -> shadeConversations && target == active
+                }
+                ConversationRow(session, selected = isSelected,
                     position = position,
-                    onOpen = { onOpen(session.key) }, onEnd = onEnd?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onCopy = { onCopy(session) }, onArchive = onArchive?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onDelete = onDelete?.takeIf { !builtIn && canDelete(session) }?.let { action -> { action(session) } },
-                    onRename = onRename?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onEditTags = onEditTags?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onDiagnostics = onDiagnostics?.let { action -> { action(session) } },
+                    onOpen = open, onEnd = onEnd?.takeIf { !builtIn && external == null }?.let { action -> { action(session) } },
+                    onCopy = { onCopy(session) }, onArchive = onArchive?.takeIf { !builtIn && external == null }?.let { action -> { action(session) } },
+                    onDelete = onDelete?.takeIf { !builtIn && external == null && canDelete(session) }?.let { action -> { action(session) } },
+                    onRename = onRename?.takeIf { !builtIn && external == null }?.let { action -> { action(session) } },
+                    onEditTags = onEditTags?.takeIf { !builtIn && !isLeader && external == null }?.let { action -> { action(session) } },
+                    onDiagnostics = onDiagnostics?.takeIf { external == null }?.let { action -> { action(session) } },
                     pinned = isPinned,
-                    onPin = onPin?.takeIf { !builtIn && groups.conversationPinsSupported }?.let { action -> { action(session) } },
-                    onLeader = onLeader?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onArrange = onArrange,
-                    onNewGroup = if (canEditGroups && !builtIn && !session.archived) ({ groupEditor = ConversationGroupEditorTarget.New(session) }) else null,
-                    onMoveToGroup = if (canEditGroups && !builtIn && !session.archived && groupDefinitions.isNotEmpty()) ({ moveToGroupChat = session }) else null,
-                    onRemoveFromGroup = if (canEditGroups && !builtIn && !session.archived && currentGroup != null) ({
+                    onPin = onPin?.takeIf { !builtIn && external == null && groups.conversationPinsSupported && (!isLeader || orthogonalPins) }?.let { action -> { action(session) } },
+                    leader = isLeader,
+                    onLeader = onLeader?.takeIf { !builtIn && external == null }?.let { action -> { action(session) } },
+                    onEndDirectionAndPin = onEndDirectionAndPin?.takeIf { isLeader && !orthogonalPins && external == null && groups.conversationPinsSupported }?.let { action -> { action(session) } },
+                    onArrange = onArrange?.takeIf { !isLeader && external == null },
+                    onNewGroup = if (canEditGroups && !builtIn && !isLeader && external == null && !session.archived) ({ groupEditor = ConversationGroupEditorTarget.New(session) }) else null,
+                    onMoveToGroup = if (canEditGroups && !builtIn && !isLeader && external == null && !session.archived && groupDefinitions.isNotEmpty()) ({ moveToGroupChat = session }) else null,
+                    onRemoveFromGroup = if (canEditGroups && !builtIn && !isLeader && external == null && !session.archived && currentGroup != null) ({
                         resolvedGroupActions?.onMoveChat?.invoke(session, "", null)
                     }) else null,
-                    named = if (builtIn) stringResource(R.string.assistant_background_supervisor) else null,
+                    counts = if (isLeader) leaderCountsLabel(groups.counts[session.sessionId], resources) else null,
+                    named = if (builtIn) stringResource(R.string.assistant_background_supervisor)
+                        else if (isLeader) groups.names[session.sessionId]
+                        else null,
                     origin = if (builtIn) AssistantConversationOrigin.Task.id else session.origin,
+                    menuEnabled = external == null,
+                    showState = external == null,
                     compact = narrowDrawer, disclosure = disclosure,
-                    working = node?.running == true,
-                    reserveLeadingSlot = narrowDrawer && reserveSlot)
+                    working = if (isLeader) groups.counts[session.sessionId]?.running == true else node?.running == true,
+                    reserveLeadingSlot = narrowDrawer && reserveSlot,
+                    showDirectionMark = isLeader && orthogonalPins,
+                    orthogonalPins = orthogonalPins)
             }
         }
         val sidebarPageEntries = buildSidebarPageEntries(
@@ -2707,7 +2825,7 @@ internal fun AssistantDrawer(
                         else -> null
                     }
                     val isLeader = !row.session.archived && row.session.sessionId in groups.leaderIds
-                    val isPinned = !row.session.archived && !isLeader && row.session.sessionId in groups.pinnedIds
+                    val isPinned = !row.session.archived && (orthogonalPins || !isLeader) && row.session.sessionId in groups.pinnedIds
                     val isBuiltIn = row.session.sessionId == groups.background
                     ConversationRow(row.session, selected = when {
                         external == null -> shadeConversations && row.session.key == active
@@ -2727,18 +2845,21 @@ internal fun AssistantDrawer(
                             else onEditTags?.let { action -> { action(row.session) } },
                         onDiagnostics = onDiagnostics?.let { action -> { action(row.session) } },
                         pinned = isPinned,
-                        onPin = onPin?.takeIf { !row.session.archived && !isLeader && !isBuiltIn && external == null && groups.conversationPinsSupported }
+                        onPin = onPin?.takeIf { !row.session.archived && (orthogonalPins || !isLeader) && !isBuiltIn && external == null && groups.conversationPinsSupported }
                             ?.let { action -> { action(row.session) } },
                         leader = isLeader,
                         onLeader = onLeader?.takeIf { !row.session.archived && !isBuiltIn && external == null }
                             ?.let { action -> { action(row.session) } },
-                        onEndDirectionAndPin = onEndDirectionAndPin?.takeIf { isLeader && external == null && groups.conversationPinsSupported }
+                        onEndDirectionAndPin = onEndDirectionAndPin?.takeIf { isLeader && !orthogonalPins && external == null && groups.conversationPinsSupported }
                             ?.let { action -> { action(row.session) } },
                         onArrange = onArrange,
+                        named = if (isLeader) groups.names[row.session.sessionId] else null,
                         menuEnabled = external == null,
                         showState = external == null,
                         said = row.hit?.takeIf { external == null }?.let(::markedSnippet),
-                        compact = narrowDrawer)
+                        compact = narrowDrawer,
+                        showDirectionMark = isLeader && orthogonalPins,
+                        orthogonalPins = orthogonalPins)
                 }
                 if (rows.isEmpty() && !showFoundMain) item {
                     JEmptyState(stringResource(R.string.assistant_no_match), stringResource(R.string.assistant_no_match_detail))
@@ -2796,16 +2917,32 @@ internal fun AssistantDrawer(
             // Every other chat is under one "All chats" row, which opens the list in place (a search lists what it finds
             // at once instead; the drawer's search finds every conversation either way).
             val searching = query.isNotBlank()
-            if (!searching && (allChats.isNotEmpty() || groups.unarchivedChatCount != null)) item(key = "all-chats") {
+            val canFilterDirections = orthogonalPins && groups.leaderIds.isNotEmpty()
+            val hasExpandableAllChats = allChats.isNotEmpty() || canFilterDirections
+            if (!searching && (hasExpandableAllChats || groups.unarchivedChatCount != null)) item(key = "all-chats") {
                 AllChatsSidebarRow(
                     narrowDrawer = narrowDrawer,
-                    expanded = showAllChats && allChats.isNotEmpty(),
+                    expanded = showAllChats && hasExpandableAllChats,
                     unarchivedChatCount = groups.unarchivedChatCount,
-                    onClick = { if (allChats.isNotEmpty() || showAllChats) showAllChats = !showAllChats },
+                    onClick = { if (hasExpandableAllChats || showAllChats) showAllChats = !showAllChats },
                 )
             }
-            if (searching || showAllChats) itemsIndexed(allChats, key = { _, session -> session.key.path }) { index, session ->
-                ordinaryRow(session, GroupPosition.of(index, allChats.size), othersHaveDisclosure, false)
+            if (!searching && showAllChats && canFilterDirections) item(key = "all-chats-directions-filter") {
+                Row(Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.xs)) {
+                    JChip(
+                        text = stringResource(R.string.assistant_directions_only),
+                        selected = directionsOnly,
+                        icon = PersonaIcons.goal,
+                        modifier = Modifier.testTag("sidebar-all-chats-directions-filter"),
+                        onClick = { directionsOnly = !directionsOnly },
+                    )
+                }
+            }
+            val displayedAllChats = if (!searching && showAllChats && canFilterDirections && directionsOnly) {
+                (groups.pinned + groups.others).distinctBy { it.key }.filter { it.sessionId in groups.leaderIds }
+            } else allChats
+            if (searching || showAllChats) itemsIndexed(displayedAllChats, key = { _, session -> session.key.path }) { index, session ->
+                ordinaryRow(session, GroupPosition.of(index, displayedAllChats.size), othersHaveDisclosure, session.sessionId in groups.pinnedIds)
             }
             // Archived (N) at the end, where the archived conversations are (iOS `archivedRow`); a search lists only what it finds.
             if (!searching && archivedCount > 0 && onArchived != null) item(key = "archived") {
@@ -3187,6 +3324,10 @@ internal fun ConversationRow(
     compact: Boolean = false,
     /** Reserves the leading tree disclosure slot (used by narrow Pinned leads so status dots align vertically). */
     reserveLeadingSlot: Boolean = false,
+    /** Shows a lightweight direction indicator badge on direction rows in orthogonal mode (#32533). */
+    showDirectionMark: Boolean = false,
+    /** Uses consolidated Pin/Unpin + Direction… menu semantics when orthogonal pins are supported (#32533). */
+    orthogonalPins: Boolean = false,
 ) {
     var menu by remember { mutableStateOf(false) }
     // What opened an automatic chat takes precedence; a user's own chat keeps its latest message's channel mark (#5196).
@@ -3198,8 +3339,17 @@ internal fun ConversationRow(
     val sourceMark: (@Composable () -> Unit)? = source?.let { s -> { ConversationOriginMark(s, opener) } }
         ?: channel?.let { c -> { JChannelMark(c, size = MarkSize.Inline) } }
     val archivedLabel = if (session.archived) stringResource(R.string.assistant_archived) else null
-    val accessory: (@Composable () -> Unit)? = if (sourceMark == null && archivedLabel == null) null else {
+    val accessory: (@Composable () -> Unit)? = if (sourceMark == null && archivedLabel == null && !showDirectionMark) null else {
         {
+            if (showDirectionMark) {
+                JIcon(
+                    icon = PersonaIcons.goal,
+                    contentDescription = stringResource(R.string.assistant_direction_badge),
+                    modifier = Modifier.testTag("conversation-direction-mark-${session.sessionId}"),
+                    size = Tokens.Size.markS,
+                    tint = PersonaTheme.palette.ink3,
+                )
+            }
             archivedLabel?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3, maxLines = 1) }
             sourceMark?.invoke()
         }
@@ -3287,7 +3437,8 @@ internal fun ConversationRow(
         actions = conversationActions(androidx.compose.ui.platform.LocalResources.current, leader, session.isLive, onLeader, onCopy, onEnd,
             onArchive, onRename = onRename, onEditTags = onEditTags, onDiagnostics = onDiagnostics, onArrange = onArrange,
             onDelete = onDelete, glass = true, pinned = pinned, onPin = onPin, onEndDirectionAndPin = onEndDirectionAndPin,
-            onNewGroup = onNewGroup, onMoveToGroup = onMoveToGroup, onRemoveFromGroup = onRemoveFromGroup),
+            onNewGroup = onNewGroup, onMoveToGroup = onMoveToGroup, onRemoveFromGroup = onRemoveFromGroup,
+            orthogonalPins = orthogonalPins),
         // The long press's preview (iOS's context menu): what it last said (the row shows only the title) and when.
         preview = session.lastText?.let { persona.core.domain.plainMarkdown(it) }?.takeIf { it.isNotBlank() },
         previewCaption = historyTime(session.updated, resources),
@@ -3347,6 +3498,7 @@ internal fun conversationActions(
     onArrange: (() -> Unit)? = null, onDelete: (() -> Unit)? = null,
     pinned: Boolean = false, onPin: (() -> Unit)? = null, onEndDirectionAndPin: (() -> Unit)? = null,
     onNewGroup: (() -> Unit)? = null, onMoveToGroup: (() -> Unit)? = null, onRemoveFromGroup: (() -> Unit)? = null,
+    orthogonalPins: Boolean = false,
 ): List<JAction> =
     buildList {
         val hasGroupActions = !leader && (onNewGroup != null || onMoveToGroup != null || onRemoveFromGroup != null)
@@ -3379,14 +3531,31 @@ internal fun conversationActions(
                 ))
             }
             onLeader?.let {
-                addWithGroupSep(JAction(resources.getString(R.string.assistant_make_leader), PersonaIcons.goal, onClick = it))
+                addWithGroupSep(JAction(
+                    resources.getString(if (orthogonalPins) R.string.assistant_direction_membership_menu else R.string.assistant_make_leader),
+                    PersonaIcons.goal,
+                    separatorBefore = orthogonalPins && onPin != null,
+                    onClick = it,
+                ))
             }
         } else {
-            onEndDirectionAndPin?.let {
-                add(JAction(resources.getString(R.string.assistant_convert_direction_to_pin), PersonaIcons.pin, onClick = it))
+            val pinOrConvert = if (orthogonalPins) onPin else onEndDirectionAndPin
+            val pinOrConvertLabel = when {
+                orthogonalPins && pinned -> R.string.assistant_unpin_conversation
+                orthogonalPins -> R.string.assistant_pin_conversation
+                else -> R.string.assistant_convert_direction_to_pin
+            }
+            val pinOrConvertIcon = if (orthogonalPins && pinned) PersonaIcons.pinned else PersonaIcons.pin
+            pinOrConvert?.let {
+                add(JAction(resources.getString(pinOrConvertLabel), pinOrConvertIcon, onClick = it))
             }
             onLeader?.let {
-                add(JAction(resources.getString(R.string.assistant_end_leader), PersonaIcons.goal, onClick = it))
+                add(JAction(
+                    resources.getString(if (orthogonalPins) R.string.assistant_direction_membership_menu else R.string.assistant_end_leader),
+                    PersonaIcons.goal,
+                    separatorBefore = orthogonalPins && pinOrConvert != null,
+                    onClick = it,
+                ))
             }
         }
         onRename?.let { addWithGroupSep(JAction(resources.getString(R.string.assistant_rename_menu), PersonaIcons.edit, onClick = it)) }

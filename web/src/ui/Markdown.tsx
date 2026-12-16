@@ -696,13 +696,13 @@ export function MermaidPre({ children }: { children?: React.ReactNode }) {
 // rehype-katex turns those into formulas before they get here.
 const hasClass = (cls: string | undefined, name: string) => (cls ?? "").split(/\s+/).includes(name);
 
-function renderPre(children: React.ReactNode) {
+function renderPre(children: React.ReactNode, pending = false) {
   const code = () => textOf(children).replace(/\n$/, "");
   if (hasClass(codeClass(children), "math-display")) return <div className="whitespace-pre-wrap" data-math-pending="display">{`$$\n${code()}\n$$`}</div>;
   const lang = codeLanguage(children);
   if (lang === "mermaid" && canHighlightCode(textOf(children))) return <MermaidPre>{children}</MermaidPre>;
   // the assistant's cards (#1850): drawn with the extensions' components; a block that does not read stays code
-  if (CARD_LANGUAGES.includes(lang)) return <AssistantCard lang={lang} code={textOf(children)} fallback={<CodeBlock lang={lang}>{children}</CodeBlock>} />;
+  if (CARD_LANGUAGES.includes(lang)) return <AssistantCard lang={lang} code={textOf(children)} fallback={<CodeBlock lang={lang}>{children}</CodeBlock>} pending={pending} />;
   return <CodeBlock lang={lang}>{children}</CodeBlock>;
 }
 
@@ -710,7 +710,7 @@ export const markdownComponents: Components = {
   a: ({ href, children }) => <Link href={href}>{children}</Link>,
   // third-party images stay unloaded until tapped (#8162); the hub's own images render inline
   img: (props) => <ExternalImage {...props} />,
-  pre: ({ children }) => renderPre(children),
+  pre: ({ children, ...props }) => renderPre(children, "data-assistant-card-pending" in props),
   code: ({ className, children, node: _node, "data-linked": linked, ...rest }: React.ComponentProps<"code"> & { node?: unknown; "data-linked"?: unknown }) =>
     hasClass(className, "math-inline") ? (
       <span data-math-pending="inline">${children}$</span>
@@ -953,16 +953,16 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
       data-wrap={wrapped ? "true" : undefined}
     >
       <div data-code-head="">
-        <div className="flex h-8 items-center gap-2 bg-ink/[0.05] pr-1.5 pl-3 text-xs text-ink-3 select-none" data-code-bar>
+        <div className="flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1 bg-ink/[0.05] py-1 pr-1.5 pl-3 text-xs text-ink-3 select-none dark:border-b dark:border-line-strong" data-code-bar>
           {label && <span className="min-w-0 truncate font-mono font-medium">{label}</span>}
-          <div className="ml-auto flex shrink-0 flex-row-reverse items-center gap-1">
+          <div className="ml-auto flex shrink-0 flex-row-reverse flex-wrap items-center gap-1">
             <button
               type="button"
               aria-label={t("ui-markdown.copy_code")}
               title={t("ui-markdown.copy_code")}
               data-code-copy
               onClick={handleCopy}
-              className={`touch-hit inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 transition-colors duration-150 ${
+              className={`touch-hit inline-flex min-h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 py-0.5 transition-colors duration-150 ${
                 copied ? "text-green" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
               }`}
             >
@@ -976,7 +976,7 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
               aria-pressed={wrapped}
               data-code-wrap
               onClick={() => setWrapped((w) => !w)}
-              className={`touch-hit inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 transition-colors duration-150 ${
+              className={`touch-hit inline-flex min-h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 py-0.5 transition-colors duration-150 ${
                 wrapped ? "bg-hover-2 text-ink" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
               }`}
             >
@@ -1059,7 +1059,7 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
   }, []);
   const tableTool = "flex size-6 shrink-0 items-center justify-center rounded-chip bg-surface text-ink-3 shadow-btn pointer-events-none group-hover/table:pointer-events-auto hover:text-ink focus-visible:pointer-events-auto [@media(hover:none)]:pointer-events-auto";
   return (
-    <div ref={wrapRef} className="md-table group/table relative">
+    <div ref={wrapRef} className="md-table group/table relative min-w-0 max-w-full">
       <table {...rest} ref={tableRef}>
         {children}
       </table>
@@ -1068,8 +1068,8 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
         data-table-copy
         className={
           canShare
-            ? "pointer-events-none absolute top-0 right-0 flex h-9 items-center justify-end gap-1 rounded-tr-card bg-linear-to-r from-transparent to-inset to-30% pl-3 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/table:opacity-100 has-[:focus-visible]:opacity-100 [@media(hover:none)]:opacity-100"
-            : "pointer-events-none absolute top-0 right-0 flex h-9 w-9 items-center justify-end rounded-tr-card bg-linear-to-r from-transparent to-inset to-40% pr-1.5 opacity-0 transition-opacity duration-150 group-hover/table:opacity-100 has-[:focus-visible]:opacity-100 [@media(hover:none)]:opacity-100"
+            ? "pointer-events-none absolute top-0 right-0 flex h-9 items-center justify-end gap-1 rounded-tr-card bg-linear-to-r from-transparent to-inset to-30% pl-3 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/table:opacity-100 has-[:focus-visible]:opacity-100 dark:to-hover [@media(hover:none)]:opacity-100"
+            : "pointer-events-none absolute top-0 right-0 flex h-9 w-9 items-center justify-end rounded-tr-card bg-linear-to-r from-transparent to-inset to-40% pr-1.5 opacity-0 transition-opacity duration-150 group-hover/table:opacity-100 has-[:focus-visible]:opacity-100 dark:to-hover [@media(hover:none)]:opacity-100"
         }
       >
         {canShare && (
@@ -1160,7 +1160,8 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
 // `streaming`: the text is still being written (the assistant's delta): rendered at most every 100 ms or so, in chunks
 // (only the last is parsed again), what the growing end leaves open closed for the moment, its words fading in.
 // `fade`: a block that just arrived whole: its words fade in once, then it is rendered plain. Neither fades with
-// "Reply animation" off or reduced motion; once streaming ends it is plain Markdown again, without the fade's spans.
+// "Reply animation" off or reduced motion; at settlement the growing tail is plain, while sealed chunks keep their
+// existing fade DOM instead of parsing again.
 // `lineBreaks`: a reply, read line by line as it was written (#2088, `reply-breaks.ts`): a single line break is one,
 // and steps numbered on from 5 right under a line of text are a list.
 // `outward`: words a card will send for others to read once allowed (a GitHub comment, #24195): drawn so that nothing
@@ -1301,6 +1302,11 @@ function RichMarkdown({ text, small, compact, mid, cwd, streaming, fade, skipFad
     const lines = lineBreaks ? replyBreaks(text) : text;
     return linkify(normalizeMath(streaming ? repairStreamingMarkdown(lines) : lines), { math: true });
   }, [text, streaming, lineBreaks, sharePreview]);
+  const pendingCard = useMemo(() => {
+    if (!streaming || sharePreview || !/persona-(?:view|card)/i.test(text)) return undefined;
+    const last = assistantBlocks(text).at(-1);
+    return last && !last.complete ? last.language : undefined;
+  }, [text, streaming, sharePreview]);
   const remarkPlugins = sharePreview ? REMARK_SHARE_PREVIEW : lineBreaks ? REMARK_LINES : REMARK;
   const wantsMath = useMemo(() => !sharePreview && hasMath(md), [md, sharePreview]);
   const katex = useMath(wantsMath);
@@ -1357,8 +1363,8 @@ function RichMarkdown({ text, small, compact, mid, cwd, streaming, fade, skipFad
         }}
       >
         {chunks ? (
-          chunks.map((c) => (
-            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} />
+          chunks.map((c, index) => (
+            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
           ))
         ) : tree ? (
           tree

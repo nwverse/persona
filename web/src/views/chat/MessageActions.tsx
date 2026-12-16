@@ -30,7 +30,7 @@ import { Icon, type IconName } from "../../ui/icons";
 import { NO_HOVER, useMedia } from "../../ui/media-query";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { useChatActions, type ChatActions } from "./chat-actions";
-import { resolveMessageFooterPlacements, type MessageFooterEntryID } from "./message-footer-placements";
+import { messageMoreVisibility, resolveMessageFooterPlacements, type MessageFooterEntryID } from "./message-footer-placements";
 import { pickParts } from "./picking-parts";
 import { LatestReplyId, useIsLatestMessage } from "./latest-message-time";
 import { offersTranslation, useReplyTranslation, type ReplyTranslationSource } from "../../lib/reply-translation";
@@ -82,7 +82,7 @@ function messageActions(
 ): { actions: Action[]; inPlaceEdit: boolean } {
   if (editMeta?.imageOnly || !text.trim()) return { actions: [], inPlaceEdit: false };
   const out: Action[] = [
-    // ui-placement-ok: copy action bound by the message footer
+    // copy action bound by the message footer
     {
       key: "copy", label: t("chat-messageactions.copy"), icon: "copy",
       onSelect: copy,
@@ -90,7 +90,7 @@ function messageActions(
   ];
   if (chat?.canCompose) {
     out.push(
-      // ui-placement-ok: quote action bound by the message footer
+      // quote action bound by the message footer
       { key: "quote", label: t("chat-messageactions.quote"), icon: "quote", onSelect: () => runWithText(text, loadFull, (value) => sendDraft(chat.draftKey, { type: "quote", text: value, from: isUser ? t("chat-messageactions.me") : chat.speaker, ts, task })) },
     );
   }
@@ -104,7 +104,7 @@ function messageActions(
       (!editMeta.images?.length || chat.rewind.editInPlace),
     );
     out.push(
-      // ui-placement-ok: the message menu owns edits to the current message
+      // the message menu owns edits to the current message
       {
         key: "edit",
         label: t(inPlaceEdit ? "chat-messageactions.edit_in_place" : "chat-messageactions.edit"),
@@ -126,11 +126,11 @@ export function messageContextActions(text: string, chat: ChatActions | null, fo
   const out: Action[] = [];
   const send = chat.forward;
   if (send && forward) out.push(
-    // ui-placement-ok: forward action bound by the message footer
+    // forward action bound by the message footer
     { key: "forward", label: t("chat-forward.forward"), icon: "forward", onSelect: () => send(forward) },
   );
   if (chat.canCompose) out.push(
-    // ui-placement-ok: uses this message as context from the message menu
+    // uses this message as context from the message menu
     {
       key: "context", label: t("chat-messageactions.use_as_context"), icon: "clip",
       onSelect: () => runWithText(text, loadFull, (value) => addContext(chat.draftKey, newContext("context", title, "", value))),
@@ -262,7 +262,7 @@ export function MessageActions({
   const { actions: message, inPlaceEdit } = messageActions(chat, text, copyShown, Boolean(isUser), ts, task, pick, editText, { messageId, userMessage, images, imageOnly }, completeText);
   const actions = showTranslateInMenu ? [
     message[0],
-    // ui-placement-ok: translation row for the projected message action
+    // translation row for the projected message action
     {
       key: "translate", label: t(translation.shown ? "chat-messageactions.show_original" : "chat-messageactions.translate"), icon: "translate",
       onSelect: () => {
@@ -285,6 +285,7 @@ export function MessageActions({
   const canFork = Boolean(itemId && chat?.fork && !itemId.startsWith("line") && itemId.includes("#"));
   const canRewindHere = Boolean(isUser && messageId && !chat?.viewingHistory && chat?.rewind && ((editText ?? text).trim() || (imageOnly && chat.rewind.editInPlace)));
   const canRewindCode = Boolean(canRewindHere && chat?.rewind && chat.rewind.code !== false && !(chat.rewind.assistant ?? chat.assistant));
+  const canRewindFork = Boolean(canRewindHere && messageId && chat?.draftKey && chat.rewind?.checkpointFork);
   const canShareImage = Boolean(chat?.shareImage && pick && !imageOnly && text.trim());
   const canSaveAsPrompt = Boolean(isUser && chat?.canCompose && !chat?.viewingHistory && text.trim());
   const canScrollToTop = Boolean(!side && !isUser && corner);
@@ -310,7 +311,7 @@ export function MessageActions({
         }
         if (canScrollToTop) {
           byId.set("core/message.scroll-to-top",
-            // ui-placement-ok: scroll-to-top action bound by the message footer
+            // scroll-to-top action bound by the message footer
             {
               key: "scroll-to-top",
               label: t("chat-messageactions.scroll_to_top"),
@@ -333,6 +334,7 @@ export function MessageActions({
             || (id === "core/message.select-text" && canSelectText)
             || (id === "core/message.rewind-conversation" && canRewindHere)
             || (id === "core/message.rewind-code" && canRewindCode)
+            || (id === "core/message.rewind-fork" && canRewindFork)
             || (id === "core/message.delete" && Boolean(onDelete))
           ) {
             pinnedSide.push({ kind: "extra", placementId: id });
@@ -347,7 +349,9 @@ export function MessageActions({
     : actions
         .filter((a) => !(side && (a.key === "forward" || a.key === "context")))
         .map((action) => ({ kind: "action", action }));
-  const hasMore = footerPlacements.live
+  const canPickInMore = Boolean(pick && chat?.forward && !chat.pick
+    && messageMoreVisibility(footerPlacements, "core/message.pick-for-forward", "side") !== "hidden");
+  const hasMore = canPickInMore || (footerPlacements.live
     ? Boolean(
         (footerPlacements.visibility["core/message.copy"] === "more" && actions.some((a) => a.key === "copy"))
         || (footerPlacements.visibility["core/message.quote"] === "more" && actions.some((a) => a.key === "quote"))
@@ -366,11 +370,12 @@ export function MessageActions({
         || (canRewindHere && (
           footerPlacements.visibility["core/message.rewind-conversation"] === "more"
           || (canRewindCode && footerPlacements.visibility["core/message.rewind-code"] === "more")
+          || (canRewindFork && footerPlacements.visibility["core/message.rewind-fork"] === "more")
         ))
-        || (pinSource && !imageOnly && text.trim()),
+        || (pinSource && !imageOnly && text.trim() && messageMoreVisibility(footerPlacements, "core/message.read-side-threads", "side") !== "hidden"),
       )
     : Boolean((starAvailable === "write" && starSource) || (pinSource && !imageOnly && text.trim()) || canFork || onDelete || ((side || isUser) && !imageOnly && chat?.canCompose) ||
-        (side && !imageOnly && (chat?.forward || chat?.shareImage) && pick) || canRewindHere);
+        (side && !imageOnly && (chat?.forward || chat?.shareImage) && pick) || canRewindHere));
   // Your bubble's hover bar sits to its left; in a narrow window a wide bubble leaves no room there and the bar fell
   // off the screen, its buttons still reached by Tab (audit item 73). Measured when the pointer comes or focus moves in
   // (not for every bubble as the chat opens): with no room, the same buttons sit under the bubble instead, so the one
@@ -538,7 +543,7 @@ export function MessageActions({
             const { action: a, placementId } = entry;
             const isCopy = a.key === "copy";
             return (
-              // ui-placement-ok: renders projected footer actions and native message edits
+              // renders projected footer actions and native message edits
               <button
                 key={a.key}
                 type="button"
@@ -556,7 +561,7 @@ export function MessageActions({
             );
           })}
         {!footerPlacements.live && !side && !isUser && (
-          // ui-placement-ok: returns to the top of the transcript in bundled fallback
+          // returns to the top of the transcript in bundled fallback
           <button
             type="button"
             aria-label={t("chat-messageactions.scroll_to_top")}
@@ -568,7 +573,7 @@ export function MessageActions({
           </button>
         )}
         {hasMore && (
-          // ui-placement-ok: opens overflow for the message actions
+          // opens overflow for the message actions
           <button
             type="button"
             aria-label={t("chat-messageactions.more")}

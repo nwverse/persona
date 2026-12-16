@@ -17,6 +17,21 @@ import (
 
 func manifestFor(t *testing.T, module string) modapi.Info {
 	t.Helper()
+	if module == "github" {
+		return modapi.Info{ID: "github", API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module.github", Title: "GitHub", Categories: []string{"data"}, Tier: modapi.TierFeatured, HotReload: true, HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetConnector, ID: "github"}}
+	}
+	if module == "imessage" {
+		// Messages has no module.json since #32124: server/internal/modules/all/imessage_standard.go reports this.
+		return modapi.Info{ID: "imessage", API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module.imessage",
+			Title: "Messages (iMessage)", Categories: []string{"channels"}, Tier: modapi.TierFeatured,
+			HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetExtension, ID: "imessage"}}
+	}
+	if module == "mail" {
+		// Mail has no module.json since #32285: server/internal/modules/all/mail.go reports this.
+		return modapi.Info{ID: "mail", API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module.mail",
+			Title: "Mail", Categories: []string{"data"}, Tier: modapi.TierFeatured,
+			HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetService, ID: "mail"}}
+	}
 	raw, err := os.ReadFile(filepath.Join("..", "..", "modules", module, "module.json"))
 	if err != nil {
 		t.Fatal(err)

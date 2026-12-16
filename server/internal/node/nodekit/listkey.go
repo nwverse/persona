@@ -79,10 +79,13 @@ func ListKey(list []proto.Session, size int) string {
 		}
 		// A completed background scan can discover a fallback without a new transcript revision or status.
 		if s.ModelFallback != nil || s.TurnErrorCode != "" {
-			fmt.Fprintf(&w.b, "model-fallback:%+v/%q\n", s.ModelFallback, s.TurnErrorCode)
+			writeModelFallbackKey(&w, s.ModelFallback, s.TurnErrorCode)
 		}
 		if s.ModelRestore != nil { // a restore asked (model_restore.go): no new revision says so
-			fmt.Fprintf(&w.b, "model-restore:%+v\n", *s.ModelRestore)
+			w.b.WriteString("model-restore:")
+			w.quote(s.ModelRestore.State, '/')
+			w.quote(s.ModelRestore.To, '/')
+			w.int(s.ModelRestore.At.UnixNano(), '\n')
 		}
 		if s.Activity != "" { // a new step shows at once, not with the next 10 s of updated_at
 			w.b.WriteString("activity:")
@@ -165,6 +168,7 @@ func ListKey(list []proto.Session, size int) string {
 		w.str(s.CodexRouteNote, '\n')
 		for _, t := range s.Background {
 			w.str(string(t.ID), ',')
+			w.str(strconv.FormatBool(t.Daemon), ',')
 		}
 		w.str(strconv.FormatBool(s.BackgroundWaiting), ',')
 		w.str(strconv.FormatUint(uint64(s.BackgroundStalledSince), 10), '\n') // a stall that begins or ends changes the row; its time is fixed while it lasts
@@ -375,4 +379,25 @@ func writeUltracodeKey(w *keyWriter, s *proto.Session) {
 		w.int(s.UltracodeLostAt.UnixNano(), '/')
 	}
 	w.b.WriteByte('\n')
+}
+
+func writeModelFallbackKey(w *keyWriter, mf *proto.ModelRefusal, errCode string) {
+	w.b.WriteString("model-fallback:")
+	if mf != nil {
+		w.quote(mf.Subtype, '/')
+		w.quote(mf.OriginalModel, '/')
+		w.quote(mf.FallbackModel, '/')
+		w.quote(mf.Category, '/')
+		w.quote(mf.Scope, '/')
+		w.quote(mf.Explanation, '/')
+		w.quote(mf.Text, '/')
+		w.int(unixOf(mf.RecoveryReset), '/')
+		w.str(strconv.FormatBool(mf.RecoveryExhausted), '/')
+		w.str(strconv.FormatBool(mf.RecoveryReturning), '/')
+		w.quote(mf.RecoveryTried, '/')
+		w.str(strconv.FormatBool(mf.FallbackAnswered), '/')
+	} else {
+		w.b.WriteString("-/")
+	}
+	w.quote(errCode, '\n')
 }

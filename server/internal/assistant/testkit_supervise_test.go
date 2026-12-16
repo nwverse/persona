@@ -18,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -524,6 +524,7 @@ type selfCheckTestStore struct {
 	modelUsage     map[string]db.ModelUsage
 	sentAsUser     []db.SentAsUser
 	cardSettingErr error
+	putSettingsErr error // what PutSettings answers (nil: memStore's)
 }
 
 func (s *selfCheckTestStore) Setting(ctx context.Context, key string, dst any) (bool, error) {
@@ -531,6 +532,13 @@ func (s *selfCheckTestStore) Setting(ctx context.Context, key string, dst any) (
 		return false, s.cardSettingErr
 	}
 	return s.memStore.Setting(ctx, key, dst)
+}
+
+func (s *selfCheckTestStore) PutSettings(ctx context.Context, values map[string]any) error {
+	if s.putSettingsErr != nil {
+		return s.putSettingsErr
+	}
+	return s.memStore.PutSettings(ctx, values)
 }
 
 func (s *selfCheckTestStore) MarkConfirmationNotified(context.Context, string, time.Time, time.Time, string) error {
@@ -856,10 +864,8 @@ func newBackgroundServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 // permission for that task. Tests of legacy model, decision and review behavior use this rather than bypassing the gate.
 func tellLegacyBackground(t *testing.T, s *Service, f *fakeHub, todoID, background string) {
 	t.Helper()
-	s.signal(superviseSignal{Todo: todoID, Kind: sigStalled, Key: "legacy-notice", To: background, Minutes: 50, At: time.Now()})
-	waitFor(t, "the legacy background notification", func() bool {
-		return strings.Contains(strings.Join(f.noticesTo(background), "\n"), todoID)
-	})
+	s.signal(superviseSignal{Todo: todoID, Kind: sigInterrupted, Key: "legacy-notice", To: background, At: time.Now()})
+	waitFor(t, "the legacy background notification", func() bool { return strings.Contains(strings.Join(f.noticesTo(background), "\n"), todoID) })
 	// Visibility precedes deliverDigest's grant defer. Use the production read barrier before inspecting or restarting.
 	if !s.legacyBackgroundNotice(context.Background(), background, todoID) {
 		t.Fatal("the visible legacy notice did not publish its closeout grant")
@@ -930,6 +936,8 @@ type logicalHistoryMemStore struct {
 	lmu        sync.Mutex
 	logical    []db.LogicalConversation
 	dispatched map[string]bool
+	epochRace  func() error // runs first in each epoch check, AcquireConversationLease's too (nil: none)
+	observe    func() error // what ObserveConversationRevision answers (nil: nil)
 }
 
 var (
@@ -976,6 +984,11 @@ func (st *logicalHistoryMemStore) LogicalConversation(_ context.Context, machine
 }
 
 func (st *logicalHistoryMemStore) CheckConversationEpoch(ctx context.Context, machine, session string, epoch int64) (*db.LogicalConversation, error) {
+	if st.epochRace != nil {
+		if err := st.epochRace(); err != nil {
+			return nil, err
+		}
+	}
 	c, err := st.LogicalConversation(ctx, machine, session)
 	if err != nil {
 		return nil, err
@@ -1016,7 +1029,7 @@ func (st *logicalHistoryMemStore) BeginConversationSwitch(context.Context, strin
 	return nil
 }
 
-func (st *logicalHistoryMemStore) PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, db.SegmentRoute, int) error {
+func (st *logicalHistoryMemStore) PrepareConversationSegment(context.Context, string, string, string, logwire.Segment, db.SegmentRoute, int) error {
 	return nil
 }
 
@@ -1037,6 +1050,9 @@ func (st *logicalHistoryMemStore) ObserveConversationSource(context.Context, str
 }
 
 func (st *logicalHistoryMemStore) ObserveConversationRevision(context.Context, string, string, int64) error {
+	if st.observe != nil {
+		return st.observe()
+	}
 	return nil
 }
 
