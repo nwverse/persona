@@ -184,7 +184,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		}
 		// Forgetting is the owner's request: the summary that may still hold what was forgotten is rewritten at the
 		// next round, not at the end of the rewrite cooldown (pacing.go).
-		p.Dirty, p.RefreshAsked = true, true
+		p.askRewrite()
 		if err := e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, true); err != nil {
 			return out, err
 		}

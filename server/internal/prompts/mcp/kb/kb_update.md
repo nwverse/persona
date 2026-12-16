@@ -1,4 +1,4 @@
-Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. remove_* unlinks IDs. User only: parent ("" = root), milestones, sources, mode. Omit milestone id to add. Reference-only keeps pointers; full restores details.{{template "shared/mcp_language" .}}
+Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. remove_* unlink IDs. User only: parent ("" = root), milestones, sources, mode, refresh (rewrite summary now). Omit milestone id to add. Reference-only keeps pointers.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -19,7 +19,7 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "stable_identity": {
       "type": "array",
-      "description": "required to initialize people",
+      "description": "new people need it",
       "items": {
         "type": "object",
         "required": ["kind", "value"],
@@ -35,16 +35,19 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "ack_timeline_through": {
       "type": "integer",
-      "description": "reviewed project timeline_end; alone with ack_timeline_hash"
+      "description": "reviewed timeline_end; alone with ack_timeline_hash"
     },
     "ack_timeline_hash": {
       "type": "string",
-      "description": "matching freshness.timeline_hash"
+      "description": "freshness.timeline_hash"
     },
     "merge_into": {
       "type": "string"
     },
     "unmerge": {
+      "type": "boolean"
+    },
+    "refresh": {
       "type": "boolean"
     },
     "parent": {
@@ -110,7 +113,7 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "log": {
       "type": "string",
-      "description": "append a project timeline entry"
+      "description": "append a timeline entry"
     },
     "aliases": {
       "type": "array",

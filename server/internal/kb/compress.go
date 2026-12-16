@@ -92,7 +92,10 @@ type chatDigest struct {
 
 // DueForCompression lists chats with news to fold into their summary: enough new messages (the pacing's chat_min_lines,
 // 50), or some that have been quiet a while, once the chat's last compression is the pacing's chat_min_interval ago
-// (pacing.go). A chat that waits keeps its pending messages; they go into its next compression.
+// (pacing.go). A chat that waits keeps its pending messages; they go into its next compression. A compression that
+// stopped short of its pending messages goes on at once (CompressMore); one that lost a race with messages archived
+// while it ran counts its line threshold from there and is due again once the chat is quiet (CompressRaced): a chat in
+// the middle of a burst is not compressed again at every round only to lose the race again.
 func (e *Engine) DueForCompression(now time.Time) []*Chat {
 	pace := e.pacing()
 	var out []*Chat
@@ -101,7 +104,7 @@ func (e *Engine) DueForCompression(now time.Time) []*Chat {
 			continue
 		}
 		quiet := now.Sub(c.LastAt) >= compressQuiet || c.CompressedAt.IsZero() && now.Sub(c.Created) >= compressQuiet
-		if c.Pending >= pace.lines() || quiet && pace.chatDue(c, now) {
+		if c.CompressMore || c.Pending-c.CompressRaced >= pace.lines() || quiet && (c.CompressRaced > 0 || pace.chatDue(c, now)) {
 			out = append(out, c)
 		}
 	}
@@ -122,12 +125,20 @@ func samePendingWork(current, snapshot *Chat) bool {
 // settleCompression advances only when no live pending work changed while the
 // model judged its snapshot. The minute boundary and pending count move together
 // for both a successful summary and a refusal; unseen IDs must remain readable.
-func settleCompression(current, snapshot *Chat) bool {
+// A window that stopped short (compress_window.go) moves the boundary to where it
+// stopped and leaves the rest pending, to go on at once. A snapshot that lost the
+// race leaves both and records the pending count it lost at (CompressRaced).
+func settleCompression(current, snapshot *Chat, w compressWindow) bool {
 	if !samePendingWork(current, snapshot) {
+		current.CompressRaced, current.CompressMore = current.Pending, false
 		return false
 	}
-	current.Pending = 0
-	current.CoveredUntil = snapshot.LastAt.Add(time.Minute)
+	if w.rest > 0 {
+		current.Pending, current.CoveredUntil = w.rest, w.until
+	} else {
+		current.Pending, current.CoveredUntil = 0, snapshot.LastAt.Add(time.Minute)
+	}
+	current.CompressMore, current.CompressRaced = w.rest > 0, 0
 	return true
 }
 
@@ -135,7 +146,7 @@ func settleCompression(current, snapshot *Chat) bool {
 // log. A refused snapshot is settled without a summary only when no new live work arrived; otherwise that work stays
 // eligible for another judgment. Any other failure puts the chat off (compressRetry). A paused connection, no model set
 // up and an ended run change nothing: the chat stays due.
-func (e *Engine) compressFailed(ctx context.Context, c *Chat, err error) error {
+func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, err error) error {
 	if deferred(ctx, err) {
 		return err
 	}
@@ -149,7 +160,7 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, err error) error {
 		return err
 	}
 	if errors.Is(err, ai.ErrRefused) {
-		settled := settleCompression(current, c)
+		settled := settleCompression(current, c, w)
 		current.CompressFailures, current.CompressRetryAt, current.CompressFailReason = 0, time.Time{}, ""
 		current.CompressBackoffRev = compressBackoffRev
 		if perr := e.Store.PutChat(current); perr != nil {
@@ -246,7 +257,12 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	if e.Model == nil {
 		return nil
 	}
+	// The first compression reads the chat's recent history, the newest that fits one call; every later one reads its
+	// pending messages, oldest first and all of them, in as many calls as it takes (compress_window.go).
 	from := c.CoveredUntil
+	var news string
+	var w compressWindow
+	var err error
 	if from.IsZero() {
 		from = c.Created.AddDate(0, 0, -30)
 		// A Moments post is archived when it first concerns me, often long after it was written: the 30 days before
@@ -255,15 +271,17 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		if c.Kind == "moment" {
 			from = c.Created.AddDate(-1, 0, 0)
 		}
+		news, err = e.Store.readSince(c.ID, from, compressInput)
+	} else {
+		news, w, err = e.Store.readPending(c.ID, from, compressInput, c.Pending)
 	}
-	news, err := e.Store.readSince(c.ID, from, compressInput)
 	if err != nil {
-		return e.compressFailed(ctx, c, err)
+		return e.compressFailed(ctx, c, w, err)
 	}
 	if strings.TrimSpace(news) == "" {
 		_, err := e.putCompressed(c, func(cur *Chat) {
 			if samePendingWork(cur, c) {
-				cur.Pending = 0
+				cur.Pending, cur.CompressMore, cur.CompressRaced = 0, false, 0
 			}
 		})
 		return err
@@ -276,7 +294,7 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.compress"), prompts.RenderKBCompress(owner), in, 4000, &d); err != nil {
-		return e.compressFailed(ctx, c, err)
+		return e.compressFailed(ctx, c, w, err)
 	}
 	fresh, ok := e.Store.Chat(c.ID)
 	if !ok { // forgotten while the model wrote (ForgetSource): not written back
@@ -314,8 +332,9 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		}
 		// New IDs can share a timestamp or minute with the snapshot. Keep the
 		// pending work and its old coverage boundary when live ingestion moved,
-		// so the next pass also reads those messages at minute precision.
-		settleCompression(cur, &started)
+		// so the next pass also reads those messages at minute precision (it is
+		// due once the chat is quiet: CompressRaced, not the pacing's interval).
+		settleCompression(cur, &started, w)
 		cur.CompressedAt = now
 		cur.CompressFailures, cur.CompressRetryAt, cur.CompressFailReason = 0, time.Time{}, ""
 		cur.CompressBackoffRev = compressBackoffRev

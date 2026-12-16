@@ -82,6 +82,12 @@ type Chat struct {
 	CompressFailReason string    `json:"compress_fail_reason,omitempty"`
 	CompressBackoffRev int       `json:"compress_backoff_rev,omitempty"`
 
+	// CompressMore: the last compression stopped short of the pending messages (compress_window.go), so the next goes
+	// on at once. CompressRaced: Pending when the last one lost a race with messages archived while it ran (0: it did
+	// not), so the next waits for the chat to go quiet or for chat_min_lines more (pacing.go), not for the next round.
+	CompressMore  bool `json:"compress_more,omitempty"`
+	CompressRaced int  `json:"compress_raced,omitempty"`
+
 	// State is where the conversation stands at its source (kbwire.ChatOpen, ChatMerged, ChatClosed; "" none
 	// reported) and StateAt since when, as Ingest last recorded them (#9427): the source's fact, never the model's.
 	State     string    `json:"state,omitempty"`

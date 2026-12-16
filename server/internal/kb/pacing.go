@@ -3,7 +3,9 @@ package kb
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"time"
 )
 
@@ -68,7 +70,7 @@ type pacingDoc struct {
 }
 
 // ParsePacing reads the settings document over the defaults. An empty document, or null, is DefaultPacing; an unknown
-// field, a duration that does not parse or is out of 0..168h, or a count out of range is an error.
+// field, text after the object, a duration that does not parse or is out of 0..168h, or a count out of range is an error.
 func ParsePacing(raw []byte) (Pacing, error) {
 	p := DefaultPacing()
 	raw = bytes.TrimSpace(raw)
@@ -78,8 +80,12 @@ func ParsePacing(raw []byte) (Pacing, error) {
 	var doc pacingDoc
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&doc); err != nil {
-		return Pacing{}, fmt.Errorf("%s must be a JSON object of chat_min_interval, chat_min_lines, project_cooldown, distill_cooldown, merge_batch and merge_wait: %v", PacingSettingKey, err)
+	err := dec.Decode(&doc)
+	if err == nil && dec.Decode(new(json.RawMessage)) != io.EOF {
+		err = errors.New("text after the object")
+	}
+	if err != nil {
+		return Pacing{}, fmt.Errorf("%s must be one JSON object of chat_min_interval, chat_min_lines, project_cooldown, distill_cooldown, merge_batch and merge_wait: %v", PacingSettingKey, err)
 	}
 	for _, d := range []struct {
 		name string
@@ -166,4 +172,14 @@ func (p Pacing) distillDue(mark topicMark, now time.Time) bool {
 // mergeWait, or the topic does not say when its candidates came (written before pacing: merged as before).
 func (p Pacing) mergeDue(t *Topic, now time.Time) bool {
 	return t.Waiting >= max(p.mergeBatch, 1) || t.WaitingSince.IsZero() || waited(t.WaitingSince, now, p.mergeWait)
+}
+
+// askRewrite marks p for a rewrite at the next round, past the cooldown: the owner (or the assistant on their behalf)
+// asked for it, or changed the project in a way its summary must follow at once (forgetting a source, merging and
+// unmerging by hand). A reference-only project has no summary to rewrite, so it is only marked dirty as before.
+func (p *Project) askRewrite() {
+	p.Dirty = true
+	if !p.referenceOnly() {
+		p.RefreshAsked = true
+	}
 }

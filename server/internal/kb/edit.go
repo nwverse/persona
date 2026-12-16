@@ -152,6 +152,15 @@ func (s *Store) putEntity(kind, id string, v any, t *Tagging, manual bool, repla
 				keys = append(keys, "goal", "my_role", "note", "keywords", "status", "kind")
 			}
 		}
+		// The rewrite pacing's state (pacing.go) is commitProject's too: it alone stamps rewritten_at and clears dirty
+		// and refresh_asked, and it writes its own way. A writer here keeps the time on disk and may raise a mark but
+		// never lower one, so a copy read before a rewrite neither restarts its cooldown nor drops a refresh asked since.
+		keys = append(keys, "rewritten_at")
+		for _, key := range []string{"dirty", "refresh_asked"} {
+			if string(current[key]) == "true" {
+				keys = append(keys, key)
+			}
+		}
 		for _, key := range keys {
 			if value, ok := current[key]; ok {
 				incoming[key] = value

@@ -429,7 +429,8 @@ func TestSeedKeywordsIsAOneTimeMigration(t *testing.T) {
 	// The rewrite cleared the mark without giving keywords (the model gave none); then the hub restarts twice.
 	p = mustProject(t, e, "old-work")
 	p.Dirty = false
-	if err := e.Store.PutProject(p); err != nil {
+	if err := e.Store.writeProjectReplayMetadata(p); err != nil { // as commitProject writes it
+
 		t.Fatal(err)
 	}
 	for range 2 {

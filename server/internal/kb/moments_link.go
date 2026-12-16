@@ -274,24 +274,32 @@ const seedKeywordsFile = ".keywords-seeded"
 // them keywords (projects from before keywords existed). Returns how many. It is a one-time migration: once it ran, a
 // marker in the projects' directory says so and later starts mark nothing (it ran at every start, and a project the
 // model gives no keywords was marked and rewritten again after every restart).
+// A read-only store marks nothing and writes no marker; a project that could not be marked leaves the marker unwritten,
+// so the next start tries again (a project marked already is skipped then: it is dirty).
 func (e *Engine) SeedKeywords(recent time.Duration) int {
+	if e.Store.ReadOnly() {
+		return 0
+	}
 	marker := filepath.Join(e.Store.Dir, KindProject, seedKeywordsFile)
 	if _, err := os.Lstat(marker); err == nil || !errors.Is(err, fs.ErrNotExist) {
 		return 0 // done, or the marker cannot be read now: nothing is marked on a guess
 	}
-	n := 0
-	defer func() {
-		if err := writeJSON(marker, map[string]any{"done": e.now().UTC(), "marked": n}); err != nil {
-			e.logf("keywords: the one-time backfill's marker: %v (it runs again at the next start)", err)
-		}
-	}()
+	n, failed := 0, 0
 	for _, p := range e.Store.Projects() {
 		if !p.Live() || p.referenceOnly() || p.Status == "ignored" || p.Status == "done" || len(p.Keywords) > 0 || p.Dirty || e.now().Sub(p.Updated) > recent {
 			continue
 		}
 		p.Dirty = true
-		if e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, false) == nil { // not PutProject: Updated stays
-			n++
+		if err := e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, false); err != nil { // not PutProject: Updated stays
+			failed++
+			e.logf("keywords: project %s: %v (the one-time backfill runs again at the next start)", p.Slug, err)
+			continue
+		}
+		n++
+	}
+	if failed == 0 {
+		if err := writeJSON(marker, map[string]any{"done": e.now().UTC(), "marked": n}); err != nil {
+			e.logf("keywords: the one-time backfill's marker: %v (it runs again at the next start)", err)
 		}
 	}
 	return n

@@ -56,7 +56,14 @@ func (e *Engine) RefreshTopics(ctx context.Context, max int) int {
 			dirty = append(dirty, t)
 		}
 	}
-	sort.SliceStable(dirty, func(i, j int) bool { return dirty[i].Updated.Before(dirty[j].Updated) })
+	// Waiting longest: since its oldest candidate came (Updated for a topic written before pacing said when).
+	since := func(t *Topic) time.Time {
+		if !t.WaitingSince.IsZero() {
+			return t.WaitingSince
+		}
+		return t.Updated
+	}
+	sort.SliceStable(dirty, func(i, j int) bool { return since(dirty[i]).Before(since(dirty[j])) })
 	dirty = dirty[:min(len(dirty), max)]
 	var tried atomic.Int32
 	e.bounded(ctx, len(dirty), topicWorkers, func(i int) bool {
@@ -101,7 +108,7 @@ func (e *Engine) settleDirtyTopic(slug string) error {
 	if err != nil {
 		return err
 	}
-	return s.writeTopic(t, f, time.Now().UTC())
+	return s.writeTopic(t, f, e.now().UTC())
 }
 
 func (e *Engine) mergeTopic(ctx context.Context, slug string) error {

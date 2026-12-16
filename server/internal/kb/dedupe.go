@@ -405,6 +405,9 @@ func (e *Engine) mergeProjects(keepSlug, dropSlug, why string, manual bool) erro
 	}
 	_ = e.Store.AppendLog(keep.Slug, time.Now(), "Persona", fmt.Sprintf("合并了项目「%s」（%s）", drop.Name, why))
 	keep.Dirty = true
+	if manual { // the owner merged them: the merged summary is rewritten at the next round (pacing.go)
+		keep.askRewrite()
+	}
 	keep.Updated = time.Now().UTC()
 	if err := e.Store.putEntity(KindProject, keep.Slug, keep, &keep.Tagging, manual); err != nil {
 		return err

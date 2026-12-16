@@ -225,7 +225,8 @@ func (e *Engine) unmergeProject(drop *Project) error {
 		if err := e.unmergeLogs(keep.Slug, drop.Slug, siblings); err != nil {
 			return err
 		}
-		keep.Dirty, keep.Updated = true, now
+		keep.Updated = now
+		keep.askRewrite() // the owner's own change: both projects' summaries are rewritten at the next round
 		if err := e.Store.putEntity(KindProject, keep.Slug, keep, &keep.Tagging, true); err != nil {
 			return err
 		}
@@ -251,7 +252,8 @@ func (e *Engine) unmergeProject(drop *Project) error {
 	if rec != nil && rec.Status != "" && rec.Status != "merged" {
 		drop.Status = rec.Status
 	}
-	drop.MergedInto, drop.Merge, drop.Dirty, drop.Updated = "", nil, true, now
+	drop.MergedInto, drop.Merge, drop.Updated = "", nil, now
+	drop.askRewrite()
 	if err := e.Store.putEntity(KindProject, drop.Slug, drop, &drop.Tagging, true); err != nil {
 		return err
 	}

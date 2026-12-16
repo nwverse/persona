@@ -48,8 +48,8 @@ func TestKBRewritePacingSetting(t *testing.T) {
 	if err != nil || ch == nil {
 		t.Fatalf("set: %v", err)
 	}
-	if !strings.Contains(ch.card, `"project_cooldown":"4h0m0s"`) || !strings.Contains(ch.card, `"project_cooldown":"2h0m0s"`) {
-		t.Fatalf("the card does not show the change: %s", ch.card)
+	if want := "Knowledge base rewrite pacing: project_cooldown: 4h → 2h; merge_wait: 12h → 0s."; !strings.HasPrefix(ch.card, want) {
+		t.Fatalf("the card does not say the change in short: %s, want it to start %q", ch.card, want)
 	}
 	if !strings.Contains(ch.applied, KBRewritePacingKey) {
 		t.Fatalf("applied = %q", ch.applied)
