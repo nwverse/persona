@@ -44,7 +44,6 @@ type Host interface {
 	PhysicalLogicalConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error)
 	HistorySession(ctx context.Context, machine, sid string) (proto.Session, bool)
 	IsAssistantRow(row proto.Session) bool
-	SessionEngineAgent(row proto.Session) string
 	AdoptOrdinary(ctx context.Context, machine, id string, row proto.Session) (*db.LogicalConversation, error)
 	LogicalChanged()
 	MainRoute(ctx context.Context) (mainChat, machine string)

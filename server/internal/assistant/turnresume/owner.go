@@ -38,7 +38,7 @@ func (c *Component) RecordOwner(ctx context.Context, machine, physicalSession, i
 			}
 		}
 		if !known || !c.host.IsAssistantRow(row) ||
-			proto.AssistantExecutionIdentity(c.host.SessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher) != "claude" {
+			proto.AssistantExecutionIdentity(SessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher) != "claude" {
 			return
 		}
 		conv, err = c.host.AdoptOrdinary(ctx, machine, physicalSession, row)

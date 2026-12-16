@@ -242,8 +242,7 @@ func (s *Service) PhysicalLogicalConversation(ctx context.Context, m, sid string
 func (s *Service) HistorySession(ctx context.Context, m, sid string) (proto.Session, bool) {
 	return s.historySession(ctx, m, sid)
 }
-func (s *Service) IsAssistantRow(row proto.Session) bool       { return s.isAssistantRow(row) }
-func (s *Service) SessionEngineAgent(row proto.Session) string { return sessionEngineAgent(row) }
+func (s *Service) IsAssistantRow(row proto.Session) bool { return s.isAssistantRow(row) }
 func (s *Service) AdoptOrdinary(ctx context.Context, m, id string, row proto.Session) (*db.LogicalConversation, error) {
 	ls, ok := s.store().(logicalConversationStore)
 	if !ok {
