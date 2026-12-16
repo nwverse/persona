@@ -232,8 +232,8 @@ func (s *Service) ReadOnlyPhysical(ctx context.Context, m, method string, p any)
 }
 func (s *Service) SameMachine(a, b string) bool { return s.physicalSameMachine(a, b) }
 func (s *Service) PhysicalLogicalConversation(ctx context.Context, m, sid string) (*db.LogicalConversation, error) {
-	ls, ok := s.store().(logicalConversationStore)
-	if !ok {
+	ls, _ := s.store().(logicalConversationStore)
+	if ls == nil {
 		return nil, nil
 	}
 	return s.physicalLogicalConversation(ctx, ls, m, sid)
@@ -243,8 +243,8 @@ func (s *Service) HistorySession(ctx context.Context, m, sid string) (proto.Sess
 }
 func (s *Service) IsAssistantRow(row proto.Session) bool { return s.isAssistantRow(row) }
 func (s *Service) AdoptOrdinary(ctx context.Context, m, id string, row proto.Session) (*db.LogicalConversation, error) {
-	ls, ok := s.store().(logicalConversationStore)
-	if !ok {
+	ls, _ := s.store().(logicalConversationStore)
+	if ls == nil {
 		return nil, nil
 	}
 	return s.adoptLogicalSwitchSource(ctx, ls, m, id, row, true, false)
