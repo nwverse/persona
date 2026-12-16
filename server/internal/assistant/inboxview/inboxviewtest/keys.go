@@ -14,9 +14,11 @@ import (
 )
 
 // CheckListedPaths checks that the projection keeps every path outside its drop lists.
-func CheckListedPaths(t testing.TB, original, projection any, caseDrops []string, drops ...map[string]string) {
+// It captures the original paths before projecting so that mutations cannot hide dropped paths.
+func CheckListedPaths[T any](t testing.TB, original *T, project func() T, caseDrops []string, drops ...map[string]string) {
 	t.Helper()
-	all, listed := jsonPaths(t, original), jsonPaths(t, projection)
+	all := jsonPaths(t, original)
+	listed := jsonPaths(t, project())
 	dropped := func(p string) (string, bool) {
 		for {
 			for _, group := range drops {

@@ -136,7 +136,7 @@ func TestListedKeys(t *testing.T) {
 		{"stale_reply", stale, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			inboxviewtest.CheckListedPaths(t, c.it, c.it.listed(), c.drops, listedDrops, listedDropsOpenPRs)
+			inboxviewtest.CheckListedPaths(t, c.it, c.it.listed, c.drops, listedDrops, listedDropsOpenPRs)
 		})
 	}
 	// Every entry still names something: an item without the path no longer has it to leave out.
