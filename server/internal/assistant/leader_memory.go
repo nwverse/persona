@@ -141,7 +141,7 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 		return memoryExtensionIDPrefix + e.ID, normalizeMemoryLine(e.Text), e.Tags, e.Rank
 	})
 	for _, entry := range hits {
-		text := entry.Text
+		text := entry.Guarded(f.MemoryLang)
 		if f.MemoryCheck {
 			text += memoryapp.ProvenanceTail(entry.Where, f.MemoryPlace, f.MemoryMain, f.MemoryLang)
 		}

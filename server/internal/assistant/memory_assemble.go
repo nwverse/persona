@@ -193,8 +193,12 @@ func (s *Service) assembleMemory(ctx context.Context, f assembleFor, p proto.Ass
 // assembleForConversation fills the conversation's track and category topic.
 func (s *Service) assembleForConversation(ctx context.Context, sid string, r assembleRole) assembleFor {
 	space, known := s.conversationSpace(ctx, sid)
+	current, query := memoryapp.Turn(ctx)
+	if current != "" {
+		space, known = current, true
+	}
 	u := s.conversationUse(ctx, sid)
-	f := assembleFor{Role: r, Space: space, SpaceKnown: known, Topic: u.Categories, TopicKnown: u.Known}
+	f := assembleFor{Role: r, Query: query, Space: space, SpaceKnown: known, Topic: u.Categories, TopicKnown: u.Known}
 	s.checkMemoryApplicability(ctx, &f, sid, "", "", space)
 	return f
 }
@@ -236,7 +240,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	if session != physical && session != "" && sp == "" {
 		sp, _ = s.conversationSpace(ctx, session)
 	}
-	if project == "" && role == "leader" && session != "" {
+	if project == "" && role == "leader" && session != "" && sp == "" {
 		project, _ = s.leaderBoundProject(ctx, session)
 	}
 	p := s.spaceProfile(ctx, sp)

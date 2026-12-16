@@ -74,7 +74,7 @@ func (p *Pins) Select(machine, session string, entries []Entry) []Entry {
 	var out []Entry
 	for _, v := range version {
 		if e, found := current[v.id]; found && e.Source == v.source {
-			e.Text = v.text
+			e.Text, e.Standing = v.text, true
 			out = append(out, e)
 		}
 	}

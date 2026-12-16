@@ -343,7 +343,7 @@ func (s Scene) Applicable(e proto.AssistantEntry, strict, check bool, place [4]s
 	if !strings.HasPrefix(string(e.ID), ExtensionEntryIDPrefix) {
 		return true
 	}
-	if strict || s.Space != "" {
+	if strict || s.Space != "" || len(s.Projects) > 0 {
 		if !Located(e.Where, place, main, s.Projects) {
 			return false
 		}

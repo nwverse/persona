@@ -66,7 +66,7 @@ func (s *Service) spaceClaudeMD(ctx context.Context, here string, e trackEntry, 
 	hello := s.hello(ctx)
 	d := prompts.AssistantSpaceClaudeMD{Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Title: oneLine(e.Title), DirName: e.DirName,
 		Language: answerLanguage(hello.Locale), WorkGuide: workGuide, CollaborationRoles: s.collaborationRolesEnabled(ctx)}
-	if s.spaceProfile(ctx, e.Slug).Domain == "general" {
+	if e.contextProfile("").Domain == "general" {
 		d.Notes = s.notes(ctx)
 	}
 	if d.Title == "" {

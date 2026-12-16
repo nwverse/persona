@@ -1,10 +1,12 @@
 package memoryapp
 
 import (
-	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/proto"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestMemorySceneIsolation(t *testing.T) {
@@ -53,5 +55,37 @@ func TestMemorySceneSpeakerAndLegacy(t *testing.T) {
 	w.UpdatedAt = "bad"
 	if _, ok, _ := FromWire(w); ok {
 		t.Fatal("invalid date")
+	}
+}
+
+func TestSceneRecallOverflowsStayReachable(t *testing.T) {
+	no := false
+	scene := Scene{MemoryEntriesParams: wire.MemoryEntriesParams{Domain: "work", Space: "team", Projects: []string{"demo"}, Query: "roadmap"}}
+	req := scene.Request(true)
+	if req.Space != "team" || req.Domain != "work" || req.Query != "roadmap" || len(req.Projects) != 1 || len(req.Layers) != 5 {
+		t.Fatal(req)
+	}
+	pool := []Entry{
+		{ID: "legacy", Text: "roadmap changed", Tags: []string{"project:demo"}},
+		{ID: "other", Text: "roadmap elsewhere", Tags: []string{"scope:project:other"}},
+		{ID: "hidden", Text: "roadmap personal", Domain: "health"},
+		{ID: "core", Text: strings.Repeat("a", 3900), Standing: true},
+	}
+	live := Entry{ID: "stance", Text: "check assumptions", Layer: "stance", Domain: "work", Topic: "roadmap", SpeakerVerified: &no}
+	var visible []Entry
+	for _, e := range Combine([]Entry{live}, pool) {
+		if scene.Includes(e) {
+			visible = append(visible, e)
+		}
+	}
+	text, items := scene.Dynamic(visible, "English", 2560, memrecall.NewTurnDedup(), strings.ToLower, func(Entry) string { return "" }, nil)
+	if len(items) != 2 || strings.Contains(text, "elsewhere") || strings.Contains(text, "personal") || !strings.Contains(text, "Verify with the user") || !strings.Contains(text, "roadmap changed") {
+		t.Fatal(text)
+	}
+	for _, lang := range []string{"English", "日本語", ""} {
+		block, kept := Standing(scene.Entries(visible, lang), lang, 4096)
+		if len(block) > 4096 || len(kept) == 0 {
+			t.Fatal(len(block))
+		}
 	}
 }

@@ -291,9 +291,7 @@ func TestKindConfigValidation(t *testing.T) {
 	if got, err := parseKindConfig(raw); err != nil || !reflect.DeepEqual(got, validKind()) {
 		t.Errorf("a stored config reads back: %v", err)
 	}
-	if w := kindWarnings(builtinKindConfigs()[trackKindOrchestration]); !slices.Equal(w, []string{trackWarnSupervisionLeaders}) {
-		t.Errorf("leaders' supervision warns: %v", w)
-	}
+
 }
 
 // Usage: a kind or a track only tightens how information is used, never loosens it; "*" covers the

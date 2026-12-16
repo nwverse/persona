@@ -19,6 +19,7 @@ type Record struct {
 	Projects          []string
 	ContextMode       string
 	SupervisionPolicy string
+	SupervisorID      string
 	Assembly          string
 	Slug              string
 	DirName           string
@@ -59,7 +60,9 @@ func (c *Catalog) Add(r Record) {
 	if sf != nil || df != nil || rf != nil || slug.IsMain() {
 		return
 	}
-	c.profiles = append(c.profiles, spaceprofile.NewProfile(slug, dir, root))
+	// An invalid policy must never remove directory protection.
+	policy, _ := parseContext(r, r.SupervisorID)
+	c.profiles = append(c.profiles, spaceprofile.NewConfiguredProfile(slug, dir, root, policy))
 }
 
 // JudgeWorkdir judges whether POSIX-normalized cwd may host an agent under the accumulated host layout.

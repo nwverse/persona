@@ -1,9 +1,10 @@
 package spaceprofile_test
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"slices"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 )
 
 func TestSpaceProfilePolicy(t *testing.T) {

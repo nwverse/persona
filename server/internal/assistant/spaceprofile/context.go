@@ -1,8 +1,9 @@
 package spaceprofile
 
 import (
-	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
 
 // Domain is the declared memory boundary. The zero Domain is unspecified.
@@ -27,7 +28,7 @@ type ContextMode struct{ contextMode string }
 func ParseContextMode(raw string) (out outcome.Of[ContextMode, Fail]) {
 	switch raw {
 	case "", "track":
-		return out.Ok(ContextMode{})
+		return out.Ok(ContextMode{contextMode: "track"})
 	case "engineering", "none":
 		return out.Ok(ContextMode{contextMode: raw})
 	}
@@ -36,9 +37,6 @@ func ParseContextMode(raw string) (out outcome.Of[ContextMode, Fail]) {
 
 // Wire names the effective context mode for adapters.
 func (m ContextMode) Wire() string {
-	if m.contextMode == "" {
-		return "track"
-	}
 	return m.contextMode
 }
 
@@ -49,7 +47,7 @@ type SupervisionPolicy struct{ supervisionPolicy string }
 func ParseSupervisionPolicy(raw string) (out outcome.Of[SupervisionPolicy, Fail]) {
 	switch raw {
 	case "", "none":
-		return out.Ok(SupervisionPolicy{})
+		return out.Ok(SupervisionPolicy{supervisionPolicy: "none"})
 	case "leaders", "routine":
 		return out.Ok(SupervisionPolicy{supervisionPolicy: raw})
 	}
@@ -66,9 +64,6 @@ func ResolveSupervision(p SupervisionPolicy, seat SupervisorID) SupervisionPolic
 
 // Wire names the effective supervision policy for adapters.
 func (p SupervisionPolicy) Wire() string {
-	if p.supervisionPolicy == "" {
-		return "none"
-	}
 	return p.supervisionPolicy
 }
 
@@ -85,3 +80,32 @@ func ParseProject(raw string) (out outcome.Of[Project, Fail]) {
 
 // Wire names a project for adapters.
 func (p Project) Wire() string { return p.project }
+
+// Context is the policy attached to a space. The zero Context carries no
+// declarations. Bindings retain their order, with the default project first.
+type Context struct {
+	domain      Domain
+	projects    []Project
+	mode        ContextMode
+	supervision SupervisionPolicy
+}
+
+// NewContext owns a copy of the bindings so a configuration edit cannot
+// change a profile that a conversation is already reading.
+func NewContext(domain Domain, projects []Project, mode ContextMode, policy SupervisionPolicy) Context {
+	return Context{domain: domain, projects: append([]Project(nil), projects...), mode: mode, supervision: policy}
+}
+
+// ContextVisitor receives the resolved policy and ordered project bindings.
+type ContextVisitor interface {
+	VisitContext(Domain, ContextMode, SupervisionPolicy)
+	VisitProject(Project)
+}
+
+// Accept presents the effective configuration to an adapter.
+func (c Context) Accept(v ContextVisitor) {
+	v.VisitContext(c.domain, c.mode, c.supervision)
+	for _, project := range c.projects {
+		v.VisitProject(project)
+	}
+}

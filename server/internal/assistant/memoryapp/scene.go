@@ -1,6 +1,7 @@
 package memoryapp
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ type Entry struct {
 	SpeakerVerified                            *bool
 }
 
+// ValidDomain admits the legacy absence or a known domain.
 func ValidDomain(s string) bool {
 	switch s {
 	case "", "general", "work", "life", "health":
@@ -30,6 +32,8 @@ func ValidDomain(s string) bool {
 	}
 	return false
 }
+
+// ValidLayer checks an explicitly requested layer.
 func ValidLayer(s string) bool {
 	switch s {
 	case "interaction_rule", "domain_principle", "stance", "portrait", "fact":
@@ -38,6 +42,7 @@ func ValidLayer(s string) bool {
 	return false
 }
 
+// FromWire preserves attribution and normalizes a missing topic to the first subject.
 func FromWire(w wire.MemoryEntry) (Entry, bool, map[string]int) {
 	where, who, when, ok, drops := ValidateReported(w)
 	if !ok || !ValidDomain(w.Domain) || w.Layer != "" && !ValidLayer(w.Layer) {
@@ -109,7 +114,7 @@ func (s Scene) Includes(e Entry) bool {
 	if len(s.Layers) > 0 && !slices.Contains(s.Layers, e.Layer) {
 		return false
 	}
-	if s.Assembly == "track" && e.Domain != "" && e.Domain != "general" && e.OriginSpace != "" && e.OriginSpace != s.Space && (e.Where == nil || e.Where.Mode != proto.AssistantEntryApplicabilityLimited) {
+	if s.Assembly == "track" && d != "" && d != "general" && e.OriginSpace != "" && e.OriginSpace != s.Space && (e.Where == nil || e.Where.Mode != proto.AssistantEntryApplicabilityLimited) {
 		return false
 	}
 	if len(s.Projects) == 0 {
@@ -117,7 +122,7 @@ func (s Scene) Includes(e Entry) bool {
 	}
 	scoped := false
 	for _, tag := range e.Tags {
-		if slug, ok := strings.CutPrefix(strings.ToLower(tag), "project:"); ok {
+		if slug, ok := strings.CutPrefix(strings.TrimPrefix(strings.ToLower(tag), "scope:"), "project:"); ok {
 			scoped = true
 			if slices.Contains(s.Projects, slug) {
 				return true
@@ -160,4 +165,16 @@ func (s *Scene) Narrow(domain string, layers []string, project string) bool {
 	}
 	s.Layers = layers
 	return true
+}
+
+type turnKey struct{}
+
+// WithTurn retains the resolved space on a first turn before the conversation
+// index knows the new session. An empty index result must never widen the scope.
+func WithTurn(ctx context.Context, space, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, [2]string{space, query})
+}
+func Turn(ctx context.Context) (string, string) {
+	facts, _ := ctx.Value(turnKey{}).([2]string)
+	return facts[0], facts[1]
 }

@@ -229,7 +229,7 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 	if !s.ownersPersonal(ctx, machine, session) {
 		return ""
 	}
-	b := s.cachedExtensionMemoryBatch(ctx).standingOnly()
+	b := s.cachedExtensionMemoryBatch(ctx)
 	b.Entries = s.live.standing.Select(machine, session, b.Entries)
 	if len(b.Entries) == 0 {
 		return ""
@@ -390,17 +390,7 @@ func (s *Service) recallExtensionMemoryFor(ctx context.Context, session string, 
 	if len(a.Entries) == 0 {
 		return nil
 	}
-	byID := make(map[string]memoryExtensionEntry, len(b.Entries))
-	for _, orig := range b.Entries {
-		byID[memoryExtensionIDPrefix+orig.ID] = orig
-	}
-	candidates := make([]memrecall.RecallEntry, 0, len(a.Entries))
-	for idx, e := range a.Entries {
-		orig := byID[string(e.ID)]
-		candidates = append(candidates, memrecall.NewRecallEntry(
-			string(e.ID), orig.ID, e.Text, orig.Facet, orig.Subjects(), orig.Categories, e.MemoryExtension, orig.Rank, idx,
-		).WithMatchText(orig.Text).WithOrigin(orig.OriginSpace))
-	}
+	candidates := memoryapp.RecallCandidates(b.Entries, a.Entries)
 	picked := q.InSpace(f.Space, f.SpaceKnown, candidates).Select(
 		memrecall.RecallSNREnabled(os.Getenv), candidates, projectSlug, projectName,
 		&s.live.turnRecall, session, memoryRecallMax, normalizeMemoryLine,

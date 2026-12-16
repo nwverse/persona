@@ -99,7 +99,7 @@ func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall
 	var delivered []proto.AssistantEntry
 	for _, e := range s.Matches(entries, dedup, norm) {
 		id := ExtensionEntryIDPrefix + e.ID
-		if add(e.Text + tail(e)) {
+		if add(e.Guarded(lang) + tail(e)) {
 			dedup.Add(id, norm(e.Text))
 			delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.Source})
 		}
@@ -142,4 +142,21 @@ func BatchOf(pages []wire.MemoryEntriesResult) (Batch, map[string]int) {
 	}
 	memrecall.OrderForAssembly(b.Entries, func(e Entry) bool { return e.Standing }, func(e Entry) int { return e.Rank })
 	return b, drops
+}
+
+// RecallCandidates uses the source text for relevance, and the guarded text
+// for delivery. Attribution warnings must not turn into search hits.
+func RecallCandidates(pool []Entry, visible []proto.AssistantEntry) []memrecall.RecallEntry {
+	byID := make(map[string]Entry, len(pool))
+	for _, orig := range pool {
+		byID[ExtensionEntryIDPrefix+orig.ID] = orig
+	}
+	candidates := make([]memrecall.RecallEntry, 0, len(visible))
+	for idx, e := range visible {
+		orig := byID[string(e.ID)]
+		candidates = append(candidates, memrecall.NewRecallEntry(
+			string(e.ID), orig.ID, e.Text, orig.Facet, orig.Subjects(), orig.Categories, e.MemoryExtension, orig.Rank, idx,
+		).WithMatchText(orig.Text).WithOrigin(orig.OriginSpace))
+	}
+	return candidates
 }

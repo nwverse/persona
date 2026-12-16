@@ -41,7 +41,7 @@ func (s *Service) nonSensitiveExtensionEntries(ctx context.Context, session stri
 			continue
 		}
 		ae := e.Assistant(f.MemoryLang)
-		e.Text = ae.Text
+
 		ae.Scope.Executor = memoryapp.MemoryExecutor(ae, f.MemoryCheck, f.MemoryRole)
 		if !f.Scene.Applicable(ae, false, f.MemoryCheck, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryTodoClosed) {
 			continue
@@ -71,8 +71,10 @@ func (s *Service) standingTurnDedup(ctx context.Context, session string, b memor
 	if len(standing.Entries) == 0 {
 		return d
 	}
-	a := s.assembleExtension(ctx, s.assembleForConversation(ctx, session, assembleStanding), standing)
-	for _, e := range a.Entries {
+	f := s.assembleForConversation(ctx, session, assembleStanding)
+	a := s.assembleExtension(ctx, f, standing)
+	_, selected := memoryapp.Standing(a.Entries, f.MemoryLang, memoryExtensionStandingCeiling)
+	for _, e := range selected {
 		d.Add(string(e.ID), normalizeMemoryLine(e.Text))
 	}
 	return d

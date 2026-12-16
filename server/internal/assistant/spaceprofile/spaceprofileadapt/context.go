@@ -2,9 +2,10 @@ package spaceprofileadapt
 
 import (
 	"errors"
+	"slices"
+
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
-	"slices"
 )
 
 // Context resolves a track's effective policy after kind and per-space overrides.
@@ -19,24 +20,44 @@ func Context(r Record, seat string) (Record, error) {
 			r.Domain = "work"
 		}
 	}
+	policy, err := parseContext(r, seat)
+	if err != nil {
+		return Record{}, err
+	}
+	out := contextProjection{record: r}
+	out.record.Projects = nil
+	out.record.SupervisorID = seat
+	policy.Accept(&out)
+	return out.record, nil
+}
+
+type contextProjection struct{ record Record }
+
+func (p *contextProjection) VisitContext(d spaceprofile.Domain, m spaceprofile.ContextMode, s spaceprofile.SupervisionPolicy) {
+	p.record.Domain, p.record.ContextMode, p.record.SupervisionPolicy = d.Wire(), m.Wire(), s.Wire()
+}
+func (p *contextProjection) VisitProject(project spaceprofile.Project) {
+	p.record.Projects = append(p.record.Projects, project.Wire())
+}
+
+func parseContext(r Record, seat string) (spaceprofile.Context, error) {
+	var empty spaceprofile.Context
 	domain, df := outcome.Unpack(spaceprofile.ParseDomain(r.Domain))
 	mode, mf := outcome.Unpack(spaceprofile.ParseContextMode(r.ContextMode))
 	policy, pf := outcome.Unpack(spaceprofile.ParseSupervisionPolicy(r.SupervisionPolicy))
 	supervisor, sf := outcome.Unpack(spaceprofile.ParseSupervisorID(seat))
 	if df != nil || mf != nil || pf != nil || sf != nil {
-		return Record{}, errors.New("invalid space context configuration")
+		return empty, errors.New("invalid space context configuration")
 	}
-	r.Domain, r.ContextMode, r.SupervisionPolicy = domain.Wire(), mode.Wire(), spaceprofile.ResolveSupervision(policy, supervisor).Wire()
-	var projects []string
+	var projects []spaceprofile.Project
 	for _, raw := range r.Projects {
 		project, f := outcome.Unpack(spaceprofile.ParseProject(raw))
 		if f != nil {
-			return Record{}, errors.New("projects: expected project slugs")
+			return empty, errors.New("projects: expected project slugs")
 		}
-		if !slices.Contains(projects, project.Wire()) {
-			projects = append(projects, project.Wire())
+		if !slices.Contains(projects, project) {
+			projects = append(projects, project)
 		}
 	}
-	r.Projects = projects
-	return r, nil
+	return spaceprofile.NewContext(domain, projects, mode, spaceprofile.ResolveSupervision(policy, supervisor)), nil
 }
