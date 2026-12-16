@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -171,6 +172,12 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	}
 	if p.DeferMCP {
 		params["defer_mcp"] = true
+	}
+	if p.assistantSessionID != "" {
+		if !n.cursorAssistantPoCActive() || h.id() != cursor.ECursorACPRuntimeID {
+			return nil, nil, errCursorAssistantPoCDisabled
+		}
+		params["assistant_session_id"] = p.assistantSessionID
 	}
 	inputSession := p.SessionID
 	if p.Resume == "" && h.reportsInput() && inputSession == "" {

@@ -33,6 +33,9 @@ type runtimeEndpoint interface {
 	ensureAgyDesktopMCPForRuntime()
 	releaseClaimedCodex()
 	cursorDefaultPermissionMode() string
+	registerCursorAssistantRoot(pid int, sessionID, cwd string, alive func() bool) error
+	unregisterCursorAssistantRoot(pid int)
+	cursorAssistantPoCActive() bool
 	runtimeAsk(context.Context, *runtimeConn, json.RawMessage) (any, error)
 	runtimeTools(context.Context, *runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	callRuntimeTool(context.Context, *runtimeRegistry, *runtimeConn, runtimeToolCall) (any, error)

@@ -2,6 +2,7 @@ package cursor
 
 import (
 	"context"
+	"encoding/json"
 	"os/exec"
 	"sync"
 	"time"
@@ -72,6 +73,9 @@ func NewProcForTest(closed bool, closeErr error, done chan struct{}) *cursorACPP
 }
 
 // Bridge seam methods.
+func (b *cursorACPBridge) HandleStartForTest(ctx context.Context, params json.RawMessage) (any, error) {
+	return b.handleStart(ctx, params)
+}
 func (b *cursorACPBridge) GetOrDiscoverSessionForTest(id string) (*cursorACPSession, error) {
 	return b.getOrDiscoverSession(id)
 }

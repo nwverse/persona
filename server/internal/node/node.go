@@ -452,6 +452,8 @@ type Node struct {
 	// cursorACPOff disables the default Cursor ACP start path so new Cursor starts fall back to terminal mode
 	// (node.configure cursor_acp, cursoracp_route.go); off (ACP enabled) by default.
 	cursorACPOff atomic.Bool
+	// cursorAssistantPoC gates experimental Cursor ACP assistant root binding in tests (off by default).
+	cursorAssistantPoC atomic.Bool
 	// cursorDefaultMode is the configured default permission mode for new Cursor sessions when no explicit
 	// permission_mode is passed (node.configure cursor_default_permission_mode); defaults to bypassPermissions.
 	cursorDefaultMode atomic.Pointer[string]
@@ -459,6 +461,8 @@ type Node struct {
 	cursorPanes cursorPanes
 	// cursorAsk: when each open Cursor approval card was first seen (cursorask.go)
 	cursorAsk cursorAsks
+	// cursorAssistantRoots: experimental Cursor ACP assistant worker roots (cursoracp_assistant_poc.go); guarded by mu.
+	cursorAssistantRoots map[int]cursorAssistantRoot
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.

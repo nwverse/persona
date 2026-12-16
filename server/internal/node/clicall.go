@@ -192,6 +192,16 @@ func (n *Node) localAssistantRoots() map[int]string {
 	if n.spare != nil {
 		add(n.spare.id, n.spare)
 	}
+	if n.cursorAssistantPoCActive() {
+		for pid, r := range n.cursorAssistantRoots {
+			if pid <= 1 || r.sessionID == "" || r.alive == nil || !r.alive() {
+				continue
+			}
+			if _, exists := found[pid]; !exists {
+				found[pid] = root{r.sessionID, r.start}
+			}
+		}
+	}
 	n.mu.Unlock()
 	roots := make(map[int]string, len(found))
 	for pid, r := range found {

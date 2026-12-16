@@ -26,8 +26,9 @@ func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
 	if session == "" {
 		return ""
 	}
-	type caller struct{ session, cwd string }
 	roots := map[int]localext.CallerRoot{}
+	type cursorCaller struct{ session, cwd, start string }
+	var cursorRoots map[int]cursorCaller
 	n.mu.Lock()
 	add := func(id string, p *assistantProc) {
 		if p == nil || p.cmd == nil || p.cmd.Process == nil {
@@ -56,7 +57,26 @@ func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
 	if n.spare != nil {
 		add(n.spare.id, n.spare)
 	}
+	if n.cursorAssistantPoCActive() {
+		for pid, r := range n.cursorAssistantRoots {
+			if pid <= 1 || r.sessionID == "" || r.cwd == "" || r.alive == nil || !r.alive() {
+				continue
+			}
+			if _, exists := roots[pid]; !exists {
+				if cursorRoots == nil {
+					cursorRoots = map[int]cursorCaller{}
+				}
+				cursorRoots[pid] = cursorCaller{r.sessionID, r.cwd, r.start}
+			}
+		}
+	}
 	n.mu.Unlock()
+	for pid, r := range cursorRoots {
+		if r.start != "" && procStartMarkOf(pid) != r.start {
+			continue
+		}
+		roots[pid] = localext.NewCallerRoot(r.session, r.cwd)
+	}
 	return localext.ResolveCallerCwd(pids, roots, session, func(key string) string {
 		return n.canonicalAssistantSession(n.resolveAssistantKey(key))
 	})

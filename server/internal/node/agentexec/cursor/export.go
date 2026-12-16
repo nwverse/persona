@@ -61,6 +61,13 @@ func (s *Snapshot) ToSeq() int          { return s.toSeq }
 func (s *Snapshot) History() string     { return s.history }
 
 func (b *ACPBridge) SetNodeInfo(f func() (bin, dir string)) { b.nodeInfo = f }
+
+// The node owns Main Chat state; these callbacks let the bridge consult it without importing node.
+func (b *ACPBridge) SetAssistantPoCEnabled(f func() bool) { b.poCEnabled = f }
+func (b *ACPBridge) SetBindAssistantRoot(f func(pid int, assistantSessionID, cwd string, alive func() bool) error) {
+	b.bindAssistantRoot = f
+}
+func (b *ACPBridge) SetUnbindAssistantRoot(f func(pid int)) { b.unbindAssistantRoot = f }
 func (b *ACPBridge) SetDefaultMode(m string)                { b.setDefaultMode(m) }
 func (b *ACPBridge) InstanceID() string                     { return b.instance }
 func (b *ACPBridge) RunContext(ctx context.Context, version string) error {

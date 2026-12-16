@@ -41,13 +41,16 @@ var cursorACPPermissionModes = proto.PermissionModeSetOf(
 )
 
 type cursorACPBridge struct {
-	home     string
-	conn     io.ReadWriteCloser
-	peer     *rpc.Peer
-	logf     func(format string, args ...any)
-	nodeInfo func() (bin, dir string)
-	instance string
-	version  string
+	home                string
+	conn                io.ReadWriteCloser
+	peer                *rpc.Peer
+	logf                func(format string, args ...any)
+	nodeInfo            func() (bin, dir string)
+	poCEnabled          func() bool
+	bindAssistantRoot   func(pid int, assistantSessionID, cwd string, alive func() bool) error
+	unbindAssistantRoot func(pid int)
+	instance            string
+	version             string
 
 	nextCardSeq atomic.Int64
 	wake        chan struct{}
@@ -83,37 +86,39 @@ type cursorACPSession struct {
 	// so two goroutines never open two subprocesses for the same ACP session.
 	opMu sync.Mutex
 
-	mu               sync.Mutex
-	cwd              string
-	title            string
-	dir              string // <cursorRoot>/acp-sessions/<uuid>
-	storeDB          string // <dir>/store.db
-	mode             string // Persona permission_mode: default, acceptEdits, plan, bypassPermissions
-	acpMode          string // Last known ACP modeId on active proc: "agent" or "plan"
-	modeGen          uint64 // Monotonic counter incremented on explicit mode updates
-	model            string
-	effort           string
-	modelGen         uint64 // Monotonic counter incremented on explicit model/effort updates
-	acpModel         string // Authoritative ACP base model currentValue from ConfigOptions
-	acpThought       string // Authoritative ACP raw thought_level currentValue from ConfigOptions
-	acpFast          bool   // Authoritative ACP fast currentValue == "true"
-	acpContext       string // Authoritative ACP context currentValue (e.g. "300k", "1m")
-	modelConfigID    string
-	modelValues      []acpConfigOptionValue
-	thoughtConfigID  string
-	thoughtValues    []acpConfigOptionValue
-	fastConfigID     string
-	contextConfigID  string
-	contextValues    []acpConfigOptionValue
-	availableModels  []acpModelInfo
-	status           string
-	updatedAt        time.Time
-	rev              int64
-	lastText         string
-	plan             *proto.PlanInfo
-	externalOpenPID  int
-	closedExplicitly bool
-	stopping         bool
+	mu                 sync.Mutex
+	assistantSessionID string // in-memory PoC assistant session binding; never restored from disk
+	assistantRootPID   int    // live worker PID registered in Node.cursorAssistantRoots
+	cwd                string
+	title              string
+	dir                string // <cursorRoot>/acp-sessions/<uuid>
+	storeDB            string // <dir>/store.db
+	mode               string // Persona permission_mode: default, acceptEdits, plan, bypassPermissions
+	acpMode            string // Last known ACP modeId on active proc: "agent" or "plan"
+	modeGen            uint64 // Monotonic counter incremented on explicit mode updates
+	model              string
+	effort             string
+	modelGen           uint64 // Monotonic counter incremented on explicit model/effort updates
+	acpModel           string // Authoritative ACP base model currentValue from ConfigOptions
+	acpThought         string // Authoritative ACP raw thought_level currentValue from ConfigOptions
+	acpFast            bool   // Authoritative ACP fast currentValue == "true"
+	acpContext         string // Authoritative ACP context currentValue (e.g. "300k", "1m")
+	modelConfigID      string
+	modelValues        []acpConfigOptionValue
+	thoughtConfigID    string
+	thoughtValues      []acpConfigOptionValue
+	fastConfigID       string
+	contextConfigID    string
+	contextValues      []acpConfigOptionValue
+	availableModels    []acpModelInfo
+	status             string
+	updatedAt          time.Time
+	rev                int64
+	lastText           string
+	plan               *proto.PlanInfo
+	externalOpenPID    int
+	closedExplicitly   bool
+	stopping           bool
 
 	proc         *cursorACPProc
 	lock         *cursorACPSessionLock
@@ -266,7 +271,36 @@ func (b *cursorACPBridge) stopAllWorkers() {
 	}
 	b.mu.Unlock()
 	for _, s := range list {
-		s.stopWorker()
+		b.stopSessionWorker(s)
+	}
+}
+
+func (b *cursorACPBridge) assistantPoCEnabled() bool {
+	if b != nil && b.poCEnabled != nil {
+		return b.poCEnabled()
+	}
+	return cursorAssistantPoCEnvEnabled()
+}
+
+func (b *cursorACPBridge) bindSessionAssistantRoot(pid int, assistantSessionID, cwd string, alive func() bool) error {
+	if b == nil || !b.assistantPoCEnabled() || b.bindAssistantRoot == nil {
+		return errCursorAssistantPoCDisabled
+	}
+	return b.bindAssistantRoot(pid, assistantSessionID, cwd, alive)
+}
+
+func (b *cursorACPBridge) unbindSessionAssistantRoot(pid int) {
+	if b != nil && b.unbindAssistantRoot != nil && pid > 1 {
+		b.unbindAssistantRoot(pid)
+	}
+}
+
+func (b *cursorACPBridge) stopSessionWorker(s *cursorACPSession) {
+	if s == nil {
+		return
+	}
+	if rootPID := s.stopWorker(); rootPID > 1 {
+		b.unbindSessionAssistantRoot(rootPID)
 	}
 }
 
@@ -585,21 +619,44 @@ func (b *cursorACPBridge) request(ctx context.Context, method string, params jso
 
 func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
-		Cwd            string        `json:"cwd"`
-		Prompt         string        `json:"prompt"`
-		Images         []proto.Image `json:"images"`
-		Resume         string        `json:"resume"`
-		Model          string        `json:"model"`
-		Effort         string        `json:"effort"`
-		PermissionMode string        `json:"permission_mode"`
+		Cwd                string        `json:"cwd"`
+		Prompt             string        `json:"prompt"`
+		Images             []proto.Image `json:"images"`
+		Resume             string        `json:"resume"`
+		Model              string        `json:"model"`
+		Effort             string        `json:"effort"`
+		PermissionMode     string        `json:"permission_mode"`
+		AssistantSessionID string        `json:"assistant_session_id"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	asstSID := strings.TrimSpace(p.AssistantSessionID)
+	if asstSID == "" && b.assistantPoCEnabled() {
+		asstSID = strings.TrimSpace(os.Getenv(cursorAssistantPoCSessionEnv))
+	}
+	if asstSID != "" && (!b.assistantPoCEnabled() || b.bindAssistantRoot == nil) {
+		return nil, &rpc.Error{Code: "unsupported", Message: errCursorAssistantPoCDisabled.Error()}
 	}
 	if p.Resume != "" {
 		s, err := b.getOrDiscoverSession(p.Resume)
 		if err != nil {
 			return nil, err
+		}
+		if asstSID != "" {
+			s.mu.Lock()
+			existingAsst := s.assistantSessionID
+			hadWorker := s.proc != nil && s.proc.Alive()
+			s.mu.Unlock()
+			if existingAsst != "" && existingAsst != asstSID {
+				return nil, &rpc.Error{Code: "invalid_params", Message: fmt.Sprintf("session %s is already bound to assistant session %s", s.id, existingAsst)}
+			}
+			if existingAsst == "" && hadWorker {
+				b.stopSessionWorker(s)
+			}
+			s.mu.Lock()
+			s.assistantSessionID = asstSID
+			s.mu.Unlock()
 		}
 		if p.PermissionMode != "" {
 			mode := normalizeCursorACPMode(p.PermissionMode)
@@ -679,11 +736,12 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	// Leave s.model / s.effort empty until session/new reports ACP's authoritative configOptions
 	// and applySessionModelAndEffort verifies any explicitly requested model/effort.
 	s := &cursorACPSession{
-		cwd:       cwd,
-		mode:      mode,
-		status:    proto.StatusIdle,
-		updatedAt: time.Now().UTC(),
-		toolCalls: make(map[string]*cursorACPToolCall),
+		assistantSessionID: asstSID,
+		cwd:                cwd,
+		mode:               mode,
+		status:             proto.StatusIdle,
+		updatedAt:          time.Now().UTC(),
+		toolCalls:          make(map[string]*cursorACPToolCall),
 	}
 
 	proc, _, err := startCursorACPProc(
@@ -691,7 +749,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 		cwd,
 		model,
 		b.version,
-		b.extraProcEnv(""),
+		b.extraProcEnv("", asstSID),
 		func(method string, raw json.RawMessage) { b.handleACPNotify(s, method, raw) },
 		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
 			return b.handleACPRequest(rctx, s, method, raw)
@@ -701,20 +759,32 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	if err != nil {
 		return nil, mapCursorACPError(err)
 	}
+	if asstSID != "" {
+		if err := b.bindSessionAssistantRoot(proc.pid, asstSID, cwd, proc.Alive); err != nil {
+			proc.Close()
+			return nil, &rpc.Error{Code: "unsupported", Message: err.Error()}
+		}
+	}
 
 	var newRes acpSessionNewResult
 	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	err = proc.Call(callCtx, "session/new", agentjson.Object{
 		"cwd":        cwd,
-		"mcpServers": b.buildMCPServers(""),
+		"mcpServers": b.buildMCPServers("", asstSID),
 	}, &newRes)
 	cancel()
 	if err != nil {
+		if asstSID != "" {
+			b.unbindSessionAssistantRoot(proc.pid)
+		}
 		proc.Close()
 		return nil, mapCursorACPError(err)
 	}
 	uuid := strings.ToLower(strings.TrimSpace(newRes.SessionID))
 	if uuid == "" {
+		if asstSID != "" {
+			b.unbindSessionAssistantRoot(proc.pid)
+		}
 		proc.Close()
 		return nil, &rpc.Error{Code: codeCursorACPHandshakeFailed, Message: "cursor-agent acp session/new returned empty sessionId"}
 	}
@@ -732,6 +802,9 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	s.dir = sessionDir
 	s.storeDB = filepath.Join(sessionDir, "store.db")
 	s.proc = proc
+	if asstSID != "" {
+		s.assistantRootPID = proc.pid
+	}
 	s.lock = lock
 	s.loaded = true
 	s.historyGen = 1
@@ -754,8 +827,12 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 		if err := b.applySessionModelAndEffort(ctx, s, model, effort); err != nil {
 			s.mu.Lock()
 			s.proc = nil
+			s.assistantRootPID = 0
 			s.lock = nil
 			s.mu.Unlock()
+			if asstSID != "" {
+				b.unbindSessionAssistantRoot(proc.pid)
+			}
 			proc.Close()
 			if lock != nil {
 				lock.Release()
@@ -985,7 +1062,7 @@ func (b *cursorACPBridge) handleClose(_ context.Context, params json.RawMessage)
 	if err != nil {
 		return nil, err
 	}
-	s.stopWorker()
+	b.stopSessionWorker(s)
 	s.mu.Lock()
 	s.status = proto.StatusOffline
 	s.closedExplicitly = true
@@ -1417,6 +1494,8 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 		s.mu.Unlock()
 		return nil
 	}
+	asstSID := s.assistantSessionID
+	oldRootPID := s.assistantRootPID
 	cwd := s.cwd
 	model := s.model
 	effort := s.effort
@@ -1427,6 +1506,10 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	desiredMode := s.mode
 	modeGen := s.modeGen
 	s.mu.Unlock()
+
+	if asstSID != "" && (!b.assistantPoCEnabled() || b.bindAssistantRoot == nil) {
+		return &rpc.Error{Code: "unsupported", Message: errCursorAssistantPoCDisabled.Error()}
+	}
 
 	// Cross-process guard 1: check whether an external process already has store.db open.
 	if storeDB != "" {
@@ -1451,7 +1534,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 		cwd,
 		model,
 		b.version,
-		b.extraProcEnv(s.id),
+		b.extraProcEnv(s.id, asstSID),
 		func(method string, raw json.RawMessage) { b.handleACPNotify(s, method, raw) },
 		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
 			return b.handleACPRequest(rctx, s, method, raw)
@@ -1462,10 +1545,23 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 		lock.Release()
 		return err
 	}
+	if oldRootPID > 1 && oldRootPID != proc.pid {
+		b.unbindSessionAssistantRoot(oldRootPID)
+	}
+	if asstSID != "" {
+		if err := b.bindSessionAssistantRoot(proc.pid, asstSID, cwd, proc.Alive); err != nil {
+			proc.Close()
+			lock.Release()
+			return &rpc.Error{Code: "unsupported", Message: err.Error()}
+		}
+	}
 
 	// Prepare replay state: suppress live notifications while session/load replays history.
 	s.mu.Lock()
 	s.proc = proc
+	if asstSID != "" {
+		s.assistantRootPID = proc.pid
+	}
 	s.lock = lock
 	s.loading = true
 	s.items = nil
@@ -1484,7 +1580,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	err = proc.Call(loadCtx, "session/load", agentjson.Object{
 		"sessionId":  uuid,
 		"cwd":        cwd,
-		"mcpServers": b.buildMCPServers(s.id),
+		"mcpServers": b.buildMCPServers(s.id, asstSID),
 	}, &loadRes)
 	cancel()
 	if err != nil {
@@ -1493,10 +1589,16 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 		if s.proc == proc {
 			s.proc = nil
 		}
+		if s.assistantRootPID == proc.pid {
+			s.assistantRootPID = 0
+		}
 		if s.lock == lock {
 			s.lock = nil
 		}
 		s.mu.Unlock()
+		if asstSID != "" {
+			b.unbindSessionAssistantRoot(proc.pid)
+		}
 		proc.Close()
 		lock.Release()
 		b.publishSessionPIDs()
@@ -2836,8 +2938,10 @@ func (b *cursorACPBridge) reclaimIfIdle(s *cursorACPSession) {
 		return
 	}
 	proc := s.proc
+	rootPID := s.assistantRootPID
 	lock := s.lock
 	s.proc = nil
+	s.assistantRootPID = 0
 	s.lock = nil
 	s.acpMode = ""
 	s.cancelIdleTimerLocked()
@@ -2845,20 +2949,23 @@ func (b *cursorACPBridge) reclaimIfIdle(s *cursorACPSession) {
 		s.status = proto.StatusIdle
 	}
 	s.mu.Unlock()
+	b.unbindSessionAssistantRoot(rootPID)
 	proc.Close()
 	lock.Release()
 	b.publishSessionPIDs()
 	b.wakeSoon()
 }
 
-func (s *cursorACPSession) stopWorker() {
+func (s *cursorACPSession) stopWorker() int {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.mu.Lock()
 	proc := s.proc
+	rootPID := s.assistantRootPID
 	lock := s.lock
 	cancel := s.turnCancel
 	s.proc = nil
+	s.assistantRootPID = 0
 	s.lock = nil
 	s.acpMode = ""
 	s.turnCancel = nil
@@ -2871,17 +2978,26 @@ func (s *cursorACPSession) stopWorker() {
 		cancel()
 	}
 	if proc != nil {
+		if rootPID <= 1 {
+			rootPID = proc.pid
+		}
 		proc.Close()
 	}
 	if lock != nil {
 		lock.Release()
 	}
+	return rootPID
 }
 
 func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
 	s.mu.Lock()
+	rootPID := s.assistantRootPID
+	if rootPID <= 1 && s.proc != nil {
+		rootPID = s.proc.pid
+	}
 	lock := s.lock
 	s.proc = nil
+	s.assistantRootPID = 0
 	s.lock = nil
 	s.acpMode = ""
 	s.cancelIdleTimerLocked()
@@ -2899,6 +3015,7 @@ func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
 	}
 	s.rev++
 	s.mu.Unlock()
+	b.unbindSessionAssistantRoot(rootPID)
 	if len(flushed) > 0 {
 		b.pushItems(s.id, flushed, history)
 	}
@@ -2919,14 +3036,17 @@ func (b *cursorACPBridge) resolveNodeInfo() (bin, dir string) {
 	return strings.TrimSpace(bin), strings.TrimSpace(dir)
 }
 
-func (b *cursorACPBridge) extraProcEnv(sessionID string) map[string]string {
+func (b *cursorACPBridge) extraProcEnv(sessionID, assistantSessionID string) map[string]string {
 	_, dir := b.resolveNodeInfo()
 	out := map[string]string{}
 	if dir != "" {
 		out["PERSONA_HOME"] = dir
 	}
-	if strings.TrimSpace(sessionID) != "" {
-		out["PERSONA_SESSION_ID"] = strings.TrimSpace(sessionID)
+	if asstSID := strings.TrimSpace(assistantSessionID); asstSID != "" && b.assistantPoCEnabled() {
+		out["PERSONA_SESSION_ID"] = asstSID
+		out["PERSONA_ASSISTANT"] = "1"
+	} else if sid := strings.TrimSpace(sessionID); sid != "" {
+		out["PERSONA_SESSION_ID"] = sid
 	}
 	if len(out) == 0 {
 		return nil
@@ -2934,16 +3054,23 @@ func (b *cursorACPBridge) extraProcEnv(sessionID string) map[string]string {
 	return out
 }
 
-func (b *cursorACPBridge) buildMCPServers(sessionID string) []agentjson.Object {
+// buildMCPServers returns the ACP stdio MCP server configuration injecting Persona's
+// `personad mcp` server into Cursor ACP sessions (both session/new and session/load).
+func (b *cursorACPBridge) buildMCPServers(sessionID, assistantSessionID string) []agentjson.Object {
 	bin, dir := b.resolveNodeInfo()
 	if bin == "" {
 		return []agentjson.Object{}
 	}
-	env := make([]map[string]string, 0, 2)
+	env := make([]map[string]string, 0, 3)
 	if dir != "" {
 		env = append(env, map[string]string{"name": "PERSONA_HOME", "value": dir})
 	}
-	if sid := strings.TrimSpace(sessionID); sid != "" {
+	if asstSID := strings.TrimSpace(assistantSessionID); asstSID != "" && b.assistantPoCEnabled() {
+		env = append(env,
+			map[string]string{"name": "PERSONA_SESSION_ID", "value": asstSID},
+			map[string]string{"name": "PERSONA_ASSISTANT", "value": "1"},
+		)
+	} else if sid := strings.TrimSpace(sessionID); sid != "" {
 		env = append(env, map[string]string{"name": "PERSONA_SESSION_ID", "value": sid})
 	}
 	return []agentjson.Object{
@@ -2972,8 +3099,9 @@ func (b *cursorACPBridge) publishSessionPIDs() {
 		s.mu.Lock()
 		proc := s.proc
 		sid := s.id
+		isAsst := s.assistantSessionID != ""
 		s.mu.Unlock()
-		if sid != "" && proc != nil && proc.Alive() && proc.pid > 1 {
+		if !isAsst && sid != "" && proc != nil && proc.Alive() && proc.pid > 1 {
 			pids[sid] = proc.pid
 		}
 	}
