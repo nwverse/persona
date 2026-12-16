@@ -28,5 +28,9 @@
   "summary": "步骤 {steps} · 冷唤醒 {cold}",
   "target": "缓存命中率目标 90%",
   "truncated": "仅显示最近的步骤。",
-  "unavailable": "暂时无法读取本机缓存用量。"
+  "unavailable": "暂时无法读取本机缓存用量。",
+  "low_hits": "低命中大请求",
+  "low_hit_prompts": "低命中请求",
+  "low_hit_definition": "净新输入至少 100,000 Token 的大请求中，缓存读取占可缓存输入不足 20% 的步骤。用于发现只剩 system/tools 锚点命中、历史按全新输入计费且未写缓存的断链。",
+  "no_low_hits": "这个时间窗口内没有低命中大请求。"
 }

@@ -103,11 +103,44 @@ func TestLocalizedProtocolViews(test *testing.T) {
 		if detail.Title != words["details"] || len(detail.Sections[0].Items[0].Rows) != 6 || detail.Sections[1].Items[0].Rows[0][1] != words["other_models"] || detail.Sections[1].Items[0].Rows[0][3] != "50K" {
 			test.Fatalf("%s detail: %+v", locale, detail)
 		}
+		// The low-hit section is always present in detail (empty-state when none).
+		var lowHitSection *wire.Section
+		for i := range detail.Sections {
+			if detail.Sections[i].Title == words["low_hits"] {
+				lowHitSection = &detail.Sections[i]
+			}
+		}
+		if lowHitSection == nil || len(lowHitSection.Items) != 1 {
+			test.Fatalf("%s low-hit section missing: %+v", locale, detail.Sections)
+		}
 		for _, result := range []*wire.View{card, page, detail} {
 			raw, err := json.Marshal(result)
 			if err != nil || wire.CheckViewJSON(raw) != nil || result.Sections[0].Footer == "" || result.Sections[0].Footer != words["truncated"] {
 				test.Fatalf("%s invalid or unlabeled partial view: %s", locale, raw)
 			}
+		}
+	}
+	// A 350k anchored-prefix entry must surface one low-hit row in every locale.
+	for _, locale := range []string{"en-US", "zh-Hans", "ja"} {
+		words := messages[language(locale)]
+		snapshot := &wire.MachineUsageSnapshot{Entries: []wire.MachineUsageEntry{
+			{Engine: "claude", Model: "seed-dev", AgeMs: 60000, Input: 353707, CacheRead: 28638},
+			{Engine: "claude", Model: "seed-dev", AgeMs: 60000, Input: 2971, CacheRead: 377032},
+		}}
+		page := view(wire.UIParams{Locale: locale, Contribution: PageID, State: "24h:detail"}, snapshot, "")
+		var found bool
+		for _, section := range page.Sections {
+			if section.Title != words["low_hits"] {
+				continue
+			}
+			table := section.Items[0]
+			if len(table.Rows) != 1 || table.Rows[0][2] != "1" || table.Rows[0][3] != "354K" {
+				test.Fatalf("%s low-hit row wrong: %+v", locale, section.Items[0])
+			}
+			found = true
+		}
+		if !found {
+			test.Fatalf("%s low-hit section absent", locale)
 		}
 	}
 }
