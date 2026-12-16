@@ -672,10 +672,13 @@ func TestDistBudget(t *testing.T) {
 	// Aligning `integrations/antigravity/lib/runtime.js` `foldBgSteps`/`slimBgToolCall` with `background.js`
 	// (`default_api:` tool names, `CORTEX_STEP_TYPE_SYSTEM_MESSAGE`, failed `PLANNER_RESPONSE`, #33878) adds
 	// 61 B packed (516,783 B -> 516,844 B, exact measured size).
+	// Handling `CORTEX_STEP_STATUS_*` and `CORTEX_STEP_TYPE_SYSTEM_MESSAGE` in
+	// `integrations/antigravity/lib/{map,desktop}.js` (#33890) adds 49 B packed
+	// (516,844 B -> 516,893 B, exact measured size).
 	// Persisting bounded atomic `.persona-prompt-retries` receipts and aligning `withoutRetriedInputs` retry
 	// blockers across `integrations/antigravity/{src/prompt-notice.ts,src/prompt-session.ts,lib/runtime.js}`
-	// (#33783) adds 1,002 B packed (516,844 B -> 517,846 B, exact measured size).
-	const budget = 517_846
+	// (#33783) adds 1,002 B packed (516,893 B -> 517,895 B, exact measured size).
+	const budget = 517_895
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
