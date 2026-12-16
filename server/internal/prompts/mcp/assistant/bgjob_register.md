@@ -1,4 +1,4 @@
-Monitor kb_history by source or an extension by job_key.{{template "shared/mcp_language" .}}
+Watch kb_history or an extension job.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -11,6 +11,7 @@ Monitor kb_history by source or an extension by job_key.{{template "shared/mcp_l
   ],
   "properties": {
     "probe_kind": {
+      "type": "string",
       "enum": [
         "builtin",
         "extension_rpc",
