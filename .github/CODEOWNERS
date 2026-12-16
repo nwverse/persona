@@ -106,6 +106,7 @@
 /web/src/core/module-settings.ts @chyroc @szupzj18
 /web/src/core/module-switch-write.ts @chyroc @szupzj18
 /web/src/core/module-switch.ts @chyroc @szupzj18
+/web/src/core/ui-contracts/ @chyroc @szupzj18
 /web/src/lib/agent-filter.ts @chyroc @szupzj18
 /web/src/lib/agent-groups.ts @chyroc @szupzj18
 /web/src/lib/agent-kind.ts @chyroc @szupzj18

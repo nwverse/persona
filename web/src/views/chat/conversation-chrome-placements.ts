@@ -2,9 +2,9 @@
 // Entries default per `conversationChromePlacementBinding.entries[*].defaultVisibility`:
 // - Default `pinned` entries stay shown when unadopted so upgrades keep existing chrome unchanged.
 // - Default `hidden` binary entries (e.g. `core/conversation.leader-timeline`) stay off unless explicitly `pinned` with a `web` binding.
+import { shellProjection } from "../../core/ui-contracts";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { effectiveUIPlacements } from "../../lib/ui-placements-effective";
-import { webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -61,8 +61,7 @@ export function projectConversationChrome(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedConversationChrome {
-  if (!placements) return DEFAULT_CONVERSATION_CHROME;
-  const bucket = effectiveUIPlacements(placements, webUIPlacementScope(formFactor)).find((item) => item.region_id === CONVERSATION_CHROME_REGION);
+  const bucket = shellProjection(placements, formFactor, CONVERSATION_CHROME_REGION);
   if (!bucket?.entries?.length) return DEFAULT_CONVERSATION_CHROME;
 
   const hidden = new Set<string>();
