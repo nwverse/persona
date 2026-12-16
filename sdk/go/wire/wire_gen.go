@@ -7752,8 +7752,12 @@ type ConnectorKBItem struct {
 	// Other ids other sources store the same content under (a wiki node token).
 	Aliases []string `json:"aliases,omitempty"`
 	// Only grows: an item handed over with a lower revision than the stored one does not replace it.
-	Revision int    `json:"revision,omitempty"`
-	BodyHash string `json:"body_hash,omitempty"`
+	Revision            int       `json:"revision,omitempty"`
+	BodyState           string    `json:"body_state,omitempty"`
+	BodyBytes           int       `json:"body_bytes,omitempty"`
+	BodyFetchedAt       time.Time `json:"body_fetched_at,omitzero"`
+	BodySourceUpdatedAt time.Time `json:"body_source_updated_at,omitzero"`
+	BodyHash            string    `json:"body_hash,omitempty"`
 	// The item's text (a document as Markdown, a meeting's transcript), bounded by the source.
 	Content string `json:"content,omitempty"`
 	// The document's summary, as kb.get shows it.
@@ -8439,8 +8443,9 @@ type KBHandle struct {
 
 // KBListParams: kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed).
 type KBListParams struct {
-	Kind string `json:"kind"`
-	Tag  string `json:"tag,omitempty"`
+	Kind            string `json:"kind"`
+	IncludeUntitled bool   `json:"include_untitled,omitempty"`
+	Tag             string `json:"tag,omitempty"`
 	// 0 is 30.
 	Limit  int `json:"limit,omitempty"`
 	Offset int `json:"offset,omitempty"`
@@ -8465,9 +8470,13 @@ type KBEntry struct {
 	// P0 (critical) … P3 (ignorable).
 	Importance string `json:"importance,omitempty"`
 	// 0–100: how much it concerns the owner.
-	Relevance int       `json:"relevance"`
-	Tags      []string  `json:"tags,omitempty"`
-	Updated   time.Time `json:"updated"`
+	Relevance           int       `json:"relevance"`
+	Tags                []string  `json:"tags,omitempty"`
+	Updated             time.Time `json:"updated"`
+	BodyState           string    `json:"body_state,omitempty"`
+	BodyBytes           int       `json:"body_bytes,omitempty"`
+	BodyFetchedAt       time.Time `json:"body_fetched_at,omitzero"`
+	BodySourceUpdatedAt time.Time `json:"body_source_updated_at,omitzero"`
 	// When the entity was last modified on disk (for recordings: meta.updated, advancing when minutes or summary are
 	// rewritten; for controlled docs: last write time). Absent when unset or from an older hub.
 	ModifiedAt time.Time `json:"modified_at,omitzero"`

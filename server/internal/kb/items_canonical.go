@@ -164,8 +164,17 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 			next.Signals, changed = signals, true
 		}
 	}
+	if decision == larksyncwire.DecideSame && owner == source && it.bodyChanged(old) && (it.Content == "" || old.Content == it.Content) {
+		it.inheritBody(old)
+		next.copyBody(it)
+		next.Content, next.BodyHash = it.Content, it.BodyHash
+		next.TaggedAt = time.Time{}
+		changed = true
+	}
 	if decision == larksyncwire.DecideNewer {
-		retag := it.Title != "" && it.Title != old.Title || it.Content != old.Content
+		it.inheritBody(old)
+		next.copyBody(it)
+		retag := it.Title != "" && it.Title != old.Title || it.Content != old.Content || it.BodyState != old.BodyState
 		if it.Title != "" {
 			next.Title = it.Title
 		}
@@ -213,7 +222,7 @@ func keepCanonical(it, old *Item) {
 	}
 	it.CanonicalKey, it.Aliases, it.Sources = old.CanonicalKey, mergeAliases(it.ID, old.Aliases, it.Aliases), old.Sources
 	it.Revision = max(it.Revision, old.Revision)
-	if it.Content == "" && it.BodyHash == "" {
+	if it.Content == "" && it.BodyHash == "" && it.BodyState == "" {
 		it.Content, it.BodyHash = old.Content, old.BodyHash
 	}
 }

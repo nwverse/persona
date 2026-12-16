@@ -30,7 +30,11 @@ type Item struct {
 	Revision int64  `json:"revision,omitempty"`
 	BodyHash string `json:"body_hash,omitempty"`
 	// Content is the item's text (a document as Markdown, a meeting's transcript), bounded by the source.
-	Content string `json:"content,omitempty"`
+	BodyState           string    `json:"body_state,omitempty"`
+	BodyBytes           int       `json:"body_bytes,omitempty"`
+	BodyFetchedAt       time.Time `json:"body_fetched_at,omitzero"`
+	BodySourceUpdatedAt time.Time `json:"body_source_updated_at,omitzero"`
+	Content             string    `json:"content,omitempty"`
 	// Summary is the document's summary, kb.get's summary for it (a controlled document's, kb.put_doc).
 	Summary string `json:"summary,omitempty"`
 	// Category is the document's information category, a lowercase slug (NormalizeCategory); one of

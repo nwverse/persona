@@ -217,6 +217,9 @@ func renderKBGetFullRaw(
 ) string {
 	meta, folded := formatMetaJSON(kind, d)
 	var b strings.Builder
+	if info := detailBody(e, kind, d); info != "" {
+		b.WriteString(info + "\n")
+	}
 	review := reviewText
 	if review != "" && EstTokens(d.Summary)+EstTokens(string(meta))+EstTokens(review) > GetMaxTokens/2 {
 		b.WriteString(review)

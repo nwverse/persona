@@ -7970,6 +7970,10 @@ export interface ConnectorKBItem {
   aliases?: string[];
   /** Only grows: an item handed over with a lower revision than the stored one does not replace it. */
   revision?: number;
+  body_state?: string;
+  body_bytes?: number;
+  body_fetched_at?: string;
+  body_source_updated_at?: string;
   body_hash?: string;
   /** The item's text (a document as Markdown, a meeting's transcript), bounded by the source. */
   content?: string;
@@ -8743,6 +8747,7 @@ export interface KBHandle {
  */
 export interface KBListParams {
   kind: KBKind;
+  include_untitled?: boolean;
   tag?: string;
   /** 0 is 30. */
   limit?: number;
@@ -8771,6 +8776,10 @@ export interface KBEntry {
   relevance: number;
   tags?: string[];
   updated: string;
+  body_state?: string;
+  body_bytes?: number;
+  body_fetched_at?: string;
+  body_source_updated_at?: string;
   /**
    * When the entity was last modified on disk (for recordings: meta.updated, advancing when minutes or summary are
    * rewritten; for controlled docs: last write time). Absent when unset or from an older hub.

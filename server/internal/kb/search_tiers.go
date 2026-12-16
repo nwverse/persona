@@ -146,7 +146,7 @@ func lineSkipped(l string, skips []func(line string) bool) bool {
 // walk stops entirely.
 func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps func(string) bool, filter *searchFilter,
 	extraDirs []string, messages bool, perLayerCap int, needRankMeta bool, proximityMode bool, kindFilter string,
-	skipPath func(rel string) bool, skips []func(line string) bool,
+	skipPath func(rel string) bool, skips []func(line string) bool, coverage *searchCoverage,
 ) []tieredHit {
 	recording := e.Store.recordingSearchView()
 	folded := e.foldedMeetingFiles() // a folded meeting's item, which List leaves out
@@ -158,6 +158,9 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 	var out []tieredHit
 	var kept [2]int
 	bothFull := func() bool {
+		if coverage != nil {
+			return false
+		}
 		if kindFilter != "" && kindFilter != KindProject && kindFilter != KindTopic {
 			return kept[layerOriginal] >= perLayerCap
 		}
@@ -180,7 +183,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 			return
 		}
 		layer := searchLayerOf(rel)
-		if kept[layer] >= perLayerCap {
+		if coverage == nil && kept[layer] >= perLayerCap {
 			return
 		}
 		t, _, ok := e.searchText(p, gen, recording)
@@ -196,7 +199,14 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 		}
 		if proximityMode {
 			rem := perLayerCap - kept[layer]
+			if coverage != nil {
+				rem = len(t.raw) + 1
+			}
 			for _, snippet := range proximitySnippets(t, ws, skips, rem) {
+				coverage.match(rel)
+				if kept[layer] >= perLayerCap {
+					continue
+				}
 				out = append(out, tieredHit{
 					Hit:        Hit{Path: rel, Line: snippet},
 					Layer:      layer,
@@ -211,10 +221,14 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 		if needRankMeta {
 			lines := nonEmptyLines(t, skips)
 			for i, ln := range lines {
-				if kept[layer] >= perLayerCap {
+				if coverage == nil && kept[layer] >= perLayerCap {
 					return
 				}
 				if !hasAny(ln.folded, ws) {
+					continue
+				}
+				coverage.match(rel)
+				if kept[layer] >= perLayerCap {
 					continue
 				}
 				out = append(out, tieredHit{
@@ -229,10 +243,14 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 			return
 		}
 		for _, l := range strings.Split(t.raw, "\n") {
-			if kept[layer] >= perLayerCap {
+			if coverage == nil && kept[layer] >= perLayerCap {
 				return
 			}
 			if !match(l) || lineSkipped(l, skips) {
+				continue
+			}
+			coverage.match(rel)
+			if kept[layer] >= perLayerCap {
 				continue
 			}
 			out = append(out, tieredHit{
@@ -282,7 +300,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 					skipMask[i] = true
 					return
 				}
-				if kept[searchLayerOf(d.rel)] >= perLayerCap {
+				if coverage == nil && kept[searchLayerOf(d.rel)] >= perLayerCap {
 					skipMask[i] = true
 					return
 				}
@@ -437,6 +455,12 @@ func (e *Engine) searchTiered(query string, messages bool, limit int, skipPath f
 func (e *Engine) searchTieredScoped(query, kindFilter string, messages bool, limit int, skipPath func(rel string) bool,
 	skip ...func(line string) bool,
 ) searchReport {
+	return e.searchTieredCovered(nil, query, kindFilter, messages, limit, skipPath, skip...)
+}
+
+func (e *Engine) searchTieredCovered(coverage *searchCoverage, query, kindFilter string, messages bool, limit int, skipPath func(rel string) bool,
+	skip ...func(line string) bool,
+) searchReport {
 	ws := words(query)
 	report := searchReport{Query: query, Words: ws}
 	if len(ws) == 0 || limit <= 0 {
@@ -460,7 +484,7 @@ func (e *Engine) searchTieredScoped(query, kindFilter string, messages bool, lim
 	// Stage 1: strict same-line AND on whitespace-split words (pruned by .search/ index when available).
 	andFilter := e.searchFilter(ws)
 	andHits := e.collectTiered(ws, matcher(query), func(lowered string) bool { return hasAll(lowered, ws) },
-		andFilter, extraDirs, messages, limit, false, false, kindFilter, skipPath, skip)
+		andFilter, extraDirs, messages, limit, false, false, kindFilter, skipPath, skip, coverage)
 	if len(andHits) > 0 {
 		report.Hits = selectTiered(andHits, limit, false)
 		return report
@@ -474,7 +498,7 @@ func (e *Engine) searchTieredScoped(query, kindFilter string, messages bool, lim
 		sFilter = e.searchFilter(sTokens)
 		segMatch := func(l string) bool { return hasAll(fold(l), sTokens) }
 		segHits := e.collectTiered(sTokens, segMatch, func(lowered string) bool { return hasAll(lowered, sTokens) },
-			sFilter, extraDirs, messages, limit, false, false, kindFilter, skipPath, skip)
+			sFilter, extraDirs, messages, limit, false, false, kindFilter, skipPath, skip, coverage)
 		if len(segHits) > 0 {
 			report.Words = sTokens
 			report.Hits = selectTiered(segHits, limit, false)
@@ -501,7 +525,7 @@ func (e *Engine) searchTieredScoped(query, kindFilter string, messages bool, lim
 		if !slices.Equal(proxTerms, sTokens) {
 			anchorMatch := func(l string) bool { return hasAll(fold(l), proxTerms) }
 			anchorHits := e.collectTiered(proxTerms, anchorMatch, func(lowered string) bool { return hasAll(lowered, proxTerms) },
-				proxFilter, extraDirs, messages, limit, false, false, kindFilter, skipPath, skip)
+				proxFilter, extraDirs, messages, limit, false, false, kindFilter, skipPath, skip, coverage)
 			if len(anchorHits) > 0 {
 				report.Words = proxTerms
 				report.Fallback = true
@@ -512,7 +536,7 @@ func (e *Engine) searchTieredScoped(query, kindFilter string, messages bool, lim
 		}
 		pool := max(limit*4, 80)
 		proxHits := e.collectTiered(proxTerms, nil, func(lowered string) bool { return hasAll(lowered, proxTerms) },
-			proxFilter, extraDirs, messages, pool, false, true, kindFilter, skipPath, skip)
+			proxFilter, extraDirs, messages, pool, false, true, kindFilter, skipPath, skip, coverage)
 		if len(proxHits) > 0 {
 			report.Words = proxTerms
 			report.Fallback = true
@@ -533,7 +557,7 @@ func (e *Engine) searchTieredScoped(query, kindFilter string, messages bool, lim
 	pool := max(limit*6, 120)
 	orFilter := e.searchFilterAny(relaxedTerms)
 	orHits := e.collectTiered(relaxedTerms, orLineMatcher(relaxedTerms), func(lowered string) bool { return hasAny(lowered, relaxedTerms) },
-		orFilter, extraDirs, messages, pool, true, false, kindFilter, skipPath, skip)
+		orFilter, extraDirs, messages, pool, true, false, kindFilter, skipPath, skip, coverage)
 	if len(orHits) == 0 {
 		return report
 	}

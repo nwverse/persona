@@ -45,34 +45,32 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if meetingtools.IsRoomScope(ctx) {
 			skipPath = meetingtools.SkipKBPath(e, skipPath)
 		}
-		var out string
-		switch {
-		case a.Kind == "":
-			out = e.SearchTieredText(a.Query, messages, limit, skipPath, c.profileSkip(ctx)...)
-		case knowledge.RPCKind(a.Kind):
-			out = e.SearchKindText(a.Query, a.Kind, messages, limit, skipPath, c.profileSkip(ctx)...)
-		default:
+		if a.Kind != "" && !knowledge.RPCKind(a.Kind) {
 			return "", fmt.Errorf("kind %q: one of projects, chats, people, docs, meetings, events, recordings, topics", a.Kind)
 		}
+		out, total, ids, truncated := e.SearchCoverageText(a.Query, a.Kind, messages, limit, skipPath, c.profileSkip(ctx)...)
 		if out == "" {
-			// A neutral, localized line: it can be relayed to the owner, so it never names the store's disk path.
 			l := c.host.Lang(ctx)
 			if strings.TrimSpace(a.Query) == "" {
-				return i18n.T(l, "assistant-kb_tools.search_empty_no_query"), nil
+				out = i18n.T(l, "assistant-kb_tools.search_empty_no_query")
+			} else {
+				out = i18n.T(l, "assistant-kb_tools.search_empty", i18n.Args{"query": a.Query})
 			}
-			return i18n.T(l, "assistant-kb_tools.search_empty", i18n.Args{"query": a.Query}), nil
 		}
+		header, _ := json.Marshal(map[string]any{"total_candidates": total, "matched_bodyless": ids, "truncated_by_limit": truncated, "index_ready": kb.SearchIndexed && e.Store.SearchIndexReady(), "sync_warnings": c.warnings(ctx)})
+		out = string(header) + "\n" + out
 		return out, nil
 	case "kb_list":
 		var a struct {
-			Kind, Tag string
-			Limit     int
+			Kind, Tag       string
+			IncludeUntitled bool `json:"include_untitled,omitempty"`
+			Limit           int
 		}
 		_ = json.Unmarshal(args, &a)
 		if a.Limit <= 0 {
 			a.Limit = 30
 		}
-		items := e.List(a.Kind, a.Tag)
+		items := e.List(a.Kind, a.Tag, a.IncludeUntitled)
 		if a.Kind == kb.KindDoc && c.host.OutwardReader(ctx) {
 			filtered := items[:0]
 			for _, it := range items {
@@ -112,6 +110,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 				fmt.Fprintf(&b, "- %s · %s %s %s %s%s", x.ID, x.Name, c.host.ListRank(x.Importance, x.Relevance),
 					strings.Join(x.Tags, ","), x.Extra, prefix(" — ", x.OneLine))
 			}
+			b.WriteString(knowledge.BodyInfo(x))
 			knowledge.WriteProjectReview(&b, lang, x.ProjectMode, x.Freshness, x.Sources, true)
 			b.WriteByte('\n')
 		}
@@ -207,6 +206,9 @@ func (c *Component) recordingsAt(ctx context.Context, e *kb.Engine, kind, id str
 	var b strings.Builder
 	b.WriteString("\nRecorded at it (kb_get kind=recordings for the minutes and the transcript):\n")
 	for _, x := range c.recordingLines(ctx, e, at, 10) {
+		if d, err := e.Get(kb.KindRecording, x.ID, 0); err == nil {
+			x.Extra += knowledge.RecordingInfo(e, d)
+		}
 		fmt.Fprintf(&b, "- %s · %s %s\n", x.ID, x.Name, x.Extra)
 	}
 	return b.String()

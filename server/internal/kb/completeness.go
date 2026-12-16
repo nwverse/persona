@@ -1,0 +1,98 @@
+package kb
+
+import "time"
+
+func (it *Item) normalizeBody() {
+	if it.Content != "" {
+		if it.BodyState == "" {
+			it.BodyState = "complete"
+		}
+		if it.BodyBytes == 0 {
+			it.BodyBytes = len(it.Content)
+		}
+	}
+}
+
+func (it Item) sourceUpdated() time.Time {
+	if it.BodySourceUpdatedAt.IsZero() {
+		return it.ModifiedAt
+	}
+	return it.BodySourceUpdatedAt
+}
+
+func (it Item) Stale() bool {
+	source := it.sourceUpdated()
+	return !it.BodyFetchedAt.IsZero() && !source.IsZero() && it.BodyFetchedAt.Before(source)
+}
+
+func (it Item) MetadataOnly() bool {
+	if it.BodyState != "" {
+		return it.BodyState != "complete"
+	}
+	return it.Content == "" && (it.Kind == KindDoc || it.Kind == KindMeeting)
+}
+
+func (it *Item) copyBody(src *Item) {
+	it.BodyState, it.BodyBytes = src.BodyState, src.BodyBytes
+	it.BodyFetchedAt, it.BodySourceUpdatedAt = src.BodyFetchedAt, src.BodySourceUpdatedAt
+	it.ModifiedAt = src.ModifiedAt
+}
+
+// An older source may refresh a title without knowing about the stored body.
+func (it *Item) inheritBody(old *Item) {
+	if it.BodyState == "" && it.Content == "" && it.BodyHash == "" {
+		modified, source := it.ModifiedAt, it.BodySourceUpdatedAt
+		it.Content, it.BodyHash = old.Content, old.BodyHash
+		it.copyBody(old)
+		if !modified.IsZero() {
+			it.ModifiedAt = modified
+		}
+		if !source.IsZero() {
+			it.BodySourceUpdatedAt = source
+		}
+	}
+	if it.Content == old.Content && it.BodyFetchedAt.IsZero() {
+		it.BodyFetchedAt = old.BodyFetchedAt
+	}
+}
+
+func (it Item) bodyChanged(old *Item) bool {
+	it.inheritBody(old)
+	return it.Content != old.Content || it.BodyState != old.BodyState || it.BodyBytes != old.BodyBytes ||
+		!it.BodyFetchedAt.Equal(old.BodyFetchedAt) || !it.sourceUpdated().Equal(old.sourceUpdated())
+}
+
+// searchCoverage counts visible matches before ranking without retaining unbounded snippets.
+type searchCoverage struct {
+	store *Store
+	total int
+	ids   []string
+	seen  map[string]bool
+}
+
+func (c *searchCoverage) match(rel string) {
+	if c == nil {
+		return
+	}
+	c.total++
+	kind, id, ok := entryOf(rel)
+	if !ok || (kind != KindDoc && kind != KindMeeting && kind != KindEvent) || c.seen[rel] {
+		return
+	}
+	c.seen[rel] = true
+	if it, ok := c.store.Item(kind, id); ok && it.Content == "" {
+		c.ids = append(c.ids, it.ID)
+	}
+}
+
+func (e *Engine) SearchCoverageText(query, kind string, messages bool, limit int, skipPath func(string) bool, skip ...func(string) bool) (string, int, []string, bool) {
+	c := &searchCoverage{store: e.Store, ids: []string{}, seen: map[string]bool{}}
+	if kind != "" {
+		hits := e.searchKindCovered(c, query, kind, messages, limit, skipPath, skip...)
+		if len(hits) > 0 {
+			return FormatSearchHits(hits), c.total, c.ids, c.total > len(hits)
+		}
+	}
+	report := e.searchTieredCovered(c, query, kind, messages, limit, skipPath, skip...)
+	return FormatSearchReport(report), c.total, c.ids, c.total > len(report.Hits)
+}

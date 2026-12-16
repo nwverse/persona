@@ -105,7 +105,7 @@ func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.
 				res.Skipped++
 				continue
 			}
-			if old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
+			if !it.bodyChanged(old) && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
 				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), it.Signals) { // canonical: a reordering is no change
 					// Only why it concerns the owner moved: keep them as the source says now, without tagging it again.
 					old.Signals = it.Signals
@@ -302,7 +302,7 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 	due := map[string]bool{}
 	for _, k := range []string{KindEvent, KindMeeting, KindDoc} {
 		for _, it := range e.Store.Items(k) {
-			if it.TaggedAt.IsZero() && it.Title != "" && !it.Locked {
+			if !it.MetadataOnly() && it.TaggedAt.IsZero() && it.Title != "" && !it.Locked {
 				key := it.Kind + "/" + it.ID
 				due[key] = true
 				if e.retries().items.waits(key, itemAbout(it), now) {
@@ -359,9 +359,11 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 				continue
 			}
 			key := it.Kind + "/" + it.ID
-			if _, exists := e.Store.Item(it.Kind, it.ID); !exists {
+			cur, exists := e.Store.Item(it.Kind, it.ID)
+			if !exists || cur.MetadataOnly() || cur.Locked || cur.bodyChanged(it) || cur.Title != it.Title {
 				continue
 			}
+			it = cur
 			applyTags(&it.Tagging, t.Importance, int(t.Relevance), t.Tags, now)
 			it.Note = oneLine(t.Note)
 			if p := e.FindProject(t.Project); p != nil {
@@ -517,6 +519,10 @@ func (e *Engine) SearchRanked(query string, messages bool, limit int, skip ...fu
 // SearchKindFiltered is SearchKind with an optional path predicate; files for which skipPath returns true are skipped
 // before being read and never consume limit.
 func (e *Engine) SearchKindFiltered(query, kind string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) []Hit {
+	return e.searchKindCovered(nil, query, kind, messages, limit, skipPath, skip...)
+}
+
+func (e *Engine) searchKindCovered(coverage *searchCoverage, query, kind string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) []Hit {
 	switch kind {
 	case KindProject, KindChat, KindPerson, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic:
 	default:
@@ -528,6 +534,7 @@ func (e *Engine) SearchKindFiltered(query, kind string, messages bool, limit int
 	}
 	s.skip = skip
 	s.skipPath = skipPath
+	s.coverage = coverage
 	list := e.List(kind, "")
 	if kind == KindRecording { // kb_list's order for recordings, newest first (List ranks them by the model's importance)
 		start := map[string]time.Time{}
@@ -589,6 +596,7 @@ func (e *Engine) SearchKind(query, kind string, messages bool, limit int, skip .
 
 // searcher gathers the hits of Search and SearchKind: the lines with every word of the query, at most limit.
 type searcher struct {
+	coverage  *searchCoverage
 	e         *Engine
 	match     func(string) bool
 	ws        []string
@@ -674,7 +682,7 @@ func (s *searcher) scanAll(l []*dirEnt, keep ...func(*dirEnt) bool) {
 	}
 }
 
-func (s *searcher) full() bool { return len(s.hits) >= s.limit }
+func (s *searcher) full() bool { return s.coverage == nil && len(s.hits) >= s.limit }
 
 // scan adds the lines of file p that match, until the limit.
 func (s *searcher) scan(p string) {
@@ -694,6 +702,10 @@ func (s *searcher) scan(p string) {
 			return
 		}
 		if s.match(l) && !s.skipped(l) {
+			s.coverage.match(rel)
+			if len(s.hits) >= s.limit {
+				continue
+			}
 			s.hits = append(s.hits, Hit{Path: rel, Line: clip(strings.TrimSpace(l), 300)})
 		}
 	}
@@ -733,7 +745,7 @@ func Rank(list []Entry) {
 
 // List returns the entities of a kind as ranked entries; tag filters to those carrying it. The meetings leave out the
 // other join entries of a meeting a recording carries (meetingFold), so every list shows that meeting once.
-func (e *Engine) List(kind, tag string) []Entry {
+func (e *Engine) List(kind, tag string, includeUntitled ...bool) []Entry {
 	var out []Entry
 	has := func(t []string) bool {
 		if tag == "" {
@@ -770,7 +782,7 @@ func (e *Engine) List(kind, tag string) []Entry {
 			fold = e.meetingFold(items)
 		}
 		for _, it := range items {
-			if has(it.Tags) && it.Title != "" && !fold.folds(it.ID) {
+			if has(it.Tags) && (it.Title != "" || len(includeUntitled) > 0 && includeUntitled[0]) && !fold.folds(it.ID) {
 				out = append(out, itemEntry(kind, it))
 			}
 		}
@@ -828,12 +840,12 @@ func itemEntry(kind string, it *Item) Entry {
 		Relevance:  it.Relevance,
 		Tags:       it.Tags,
 		Updated:    it.At,
-		ModifiedAt: it.ModifiedAt,
-		Revision:   it.Revision,
-		Category:   it.Category,
-		Sensitive:  it.Sensitive,
-		Extra:      it.URL,
-		Source:     it.Source,
+		ModifiedAt: it.ModifiedAt, BodyState: it.BodyState, BodyBytes: it.BodyBytes, BodyFetchedAt: it.BodyFetchedAt, BodySourceUpdatedAt: it.BodySourceUpdatedAt,
+		Revision:  it.Revision,
+		Category:  it.Category,
+		Sensitive: it.Sensitive,
+		Extra:     it.URL,
+		Source:    it.Source,
 	}
 }
 
@@ -909,6 +921,7 @@ func digestEntry(x Entry) prompts.KBDigestEntry {
 // after the item was deleted meanwhile (a prune, a forget) does not bring it back (putEntity skips a persisted item
 // that is no longer there).
 func carryOver(it, old *Item) {
+	it.inheritBody(old)
 	it.Tagging, it.Projects, it.Note, it.Seen = old.Tagging, old.Projects, old.Note, old.Seen
 	it.Tagging.TaggedAt = time.Time{}
 }

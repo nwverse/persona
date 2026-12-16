@@ -264,10 +264,10 @@ func TestKBSearch(t *testing.T) {
 	if got := h.tool(t, ctx, "kb_search", `{"query":"HealthTokenSecret","messages":false}`); !strings.Contains(got, "wearable-weekly") {
 		t.Fatalf("the owner's search: %q", got)
 	}
-	if got := h.tool(t, ctx, "kb_search", `{"query":"nothing-matches-this","messages":false}`); got != i18n.T(i18n.Default, "assistant-kb_tools.search_empty", i18n.Args{"query": "nothing-matches-this"}) {
+	if got := h.tool(t, ctx, "kb_search", `{"query":"nothing-matches-this","messages":false}`); searchBody(got) != i18n.T(i18n.Default, "assistant-kb_tools.search_empty", i18n.Args{"query": "nothing-matches-this"}) {
 		t.Fatalf("an empty search: %q", got)
 	}
-	if got := h.tool(t, ctx, "kb_search", `{"query":"  "}`); got != i18n.T(i18n.Default, "assistant-kb_tools.search_empty_no_query") {
+	if got := h.tool(t, ctx, "kb_search", `{"query":"  "}`); searchBody(got) != i18n.T(i18n.Default, "assistant-kb_tools.search_empty_no_query") {
 		t.Fatalf("a search for nothing: %q", got)
 	}
 	if _, err := New(h).Tool(ctx, "kb_search", json.RawMessage(`{"query":"x","kind":"files"}`)); err == nil ||
@@ -282,7 +282,7 @@ func TestKBSearch(t *testing.T) {
 		t.Fatalf("an outward reader's search of a document it may read: %q", got)
 	}
 	h.SetHello(assistantwire.Hello{Locale: "en"})
-	if got := h.tool(t, ctx, "kb_search", `{"query":"nothing-matches-this","messages":false}`); got != i18n.T("en", "assistant-kb_tools.search_empty", i18n.Args{"query": "nothing-matches-this"}) {
+	if got := h.tool(t, ctx, "kb_search", `{"query":"nothing-matches-this","messages":false}`); searchBody(got) != i18n.T("en", "assistant-kb_tools.search_empty", i18n.Args{"query": "nothing-matches-this"}) {
 		t.Fatalf("an empty search in English: %q", got)
 	}
 	if asked := h.Asked(); len(asked) != 0 {
@@ -525,7 +525,7 @@ func TestKBSearchPrivateProfileForAnOutwardReader(t *testing.T) {
 				t.Errorf("an outward reader's kb_search %s lost %q:\n%s", args, w, out)
 			}
 		}
-		if strings.Count(out, "\n") != 2 {
+		if strings.Count(out, "\n")-1 != 2 {
 			t.Errorf("the private lines took up kb_search %s's limit:\n%s", args, out)
 		}
 	}
@@ -559,12 +559,12 @@ func TestKBSearchMessagesAndLimits(t *testing.T) {
 		{`{"query":"RolloutToken","kind":"chats","limit":500}`, 200},
 	} {
 		out := h.tool(t, ctx, "kb_search", tc.args)
-		if n, m := strings.Count(out, "\n"), strings.Count(out, "chats/lark-f1/messages/"); n != tc.want || m != tc.want {
+		if n, m := strings.Count(out, "\n")-1, strings.Count(out, "chats/lark-f1/messages/"); n != tc.want || m != tc.want {
 			t.Errorf("kb_search %s: %d lines, %d of them messages, want %d:\n%s", tc.args, n, m, tc.want, out)
 		}
 	}
 	for _, args := range []string{`{"query":"RolloutToken","messages":false}`, `{"query":"RolloutToken","kind":"chats","messages":false}`} {
-		if got := h.tool(t, ctx, "kb_search", args); got != i18n.T(i18n.Default, "assistant-kb_tools.search_empty", i18n.Args{"query": "RolloutToken"}) {
+		if got := h.tool(t, ctx, "kb_search", args); searchBody(got) != i18n.T(i18n.Default, "assistant-kb_tools.search_empty", i18n.Args{"query": "RolloutToken"}) {
 			t.Errorf("kb_search %s: %q", args, got)
 		}
 	}
@@ -636,3 +636,5 @@ func TestKBUpdateLinksAndMerges(t *testing.T) {
 		t.Fatalf("unmerge said %q", got)
 	}
 }
+
+func searchBody(out string) string { _, body, _ := strings.Cut(out, "\n"); return body }
