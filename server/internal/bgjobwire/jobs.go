@@ -3,7 +3,10 @@
 //persona:layer contract
 package bgjobwire
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 type JobState string
 
@@ -25,6 +28,7 @@ type JobSnapshot struct {
 	State      JobState   `json:"state"`
 	ProgressAt *time.Time `json:"progress_at,omitempty"`
 	Cursor     string     `json:"cursor,omitempty"`
+	Done       *int64     `json:"done,omitempty"`
 	Processed  *int64     `json:"processed,omitempty"`
 	Total      *int64     `json:"total,omitempty"`
 	ResumeAt   *time.Time `json:"resume_at,omitempty"`
@@ -50,10 +54,12 @@ type JobsStatusResult struct {
 	Jobs []JobSnapshot `json:"jobs"`
 }
 
+type JobHint struct{ ExtensionID, JobKey string }
 type ProbeSpec struct {
-	Source string `json:"source,omitempty"`
-	JobKey string `json:"job_key,omitempty"`
-	Tool   string `json:"tool,omitempty"`
+	Args   json.RawMessage `json:"probe_args,omitempty"`
+	Source string          `json:"source,omitempty"`
+	JobKey string          `json:"job_key,omitempty"`
+	Tool   string          `json:"tool,omitempty"`
 }
 
 // Job is the persisted manager projection. Revision guards an observation
@@ -107,6 +113,6 @@ type TodoID string
 
 // Caller carries the verified conversation and trust verdicts for one tool call.
 type Caller struct {
-	Session                               SupervisorID
-	Main, Leader, Guest, Trusted, Tainted bool
+	Session                                          SupervisorID
+	MainSpace, Main, Leader, Guest, Trusted, Tainted bool
 }

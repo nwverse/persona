@@ -70,7 +70,7 @@ func (s *Service) JobCaller(ctx context.Context) bgjobwire.Caller {
 		}
 	}
 	r := s.callerRestrictions(ctx, s.canonical(c.machine), c.conversation)
-	return bgjobwire.Caller{Session: bgjobwire.SupervisorID(c.conversation), Main: role.IsMain(), Leader: role.IsLeader(),
+	return bgjobwire.Caller{Session: bgjobwire.SupervisorID(c.conversation), MainSpace: s.agentCallerSpace(ctx, c.machine, c.conversation) == "", Main: role.IsMain(), Leader: role.IsLeader(),
 		Guest: r.guest || r.failed, Tainted: r.tainted || r.external || r.waking, Trusted: s.autonomousCaller(ctx, c.machine, c.conversation).Trusted()}
 }
 func (s *Service) JobRoute(ctx context.Context, id string) (main, parent string, private bool) {

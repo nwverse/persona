@@ -99,11 +99,11 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 		if len(args) > 4096 || json.Unmarshal(args, &a) != nil {
 			return "", errInvalid
 		}
-		if a.Kind != "builtin" || a.Target != "kb_history" {
-			return "", errors.New("probe_unsupported: only builtin kb_history is available")
-		}
-		if decode(args, &a) != nil || a.Spec.JobKey != "" || a.Spec.Tool != "" || a.Spec.Source == "" || strings.TrimSpace(a.Spec.Source) != a.Spec.Source || len(a.Spec.Source) > 128 || strings.ContainsAny(a.Spec.Source, "|\x00\r\n") {
+		if decode(args, &a) != nil {
 			return "", errInvalid
+		}
+		if err := m.validateProbe(ctx, c, a); err != nil {
+			return "", err
 		}
 		var id [6]byte
 		if _, err := rand.Read(id[:]); err != nil {

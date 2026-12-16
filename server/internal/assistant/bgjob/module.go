@@ -47,11 +47,12 @@ type History interface {
 }
 
 type Module struct {
-	host    Host
-	history History
+	host       Host
+	history    History
+	extensions func() ExtensionProbes
 }
 
-func New(h Host, history History) Module { return Module{h, history} }
+func New(h Host, history History) Module { return Module{host: h, history: history} }
 func (Module) Name() seam.ModuleName     { return seam.NewModuleName("background-jobs") }
 func (m Module) Register(k seam.Kernel) {
 	k.Loop(seam.NewLoopName("bg-job-watch"), m.loop)
@@ -73,6 +74,10 @@ func (m Module) loop(ctx context.Context) {
 	start := time.Now()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	var hints <-chan w.JobHint
+	if e := m.probes(); e != nil {
+		hints = e.JobHints()
+	}
 	source := ""
 	for ctx.Err() == nil {
 		m.round(ctx, source, time.Now(), time.Since(start) < 45*time.Second)
@@ -82,6 +87,9 @@ func (m Module) loop(ctx context.Context) {
 		case <-ticker.C:
 			source = ""
 		case source = <-m.history.JobWakes():
+		case hint := <-hints:
+			m.wake(ctx, hint)
+			source = ""
 		}
 	}
 }
@@ -106,6 +114,14 @@ func (m Module) round(ctx context.Context, source string, now time.Time, grace b
 			return
 		}
 		// A rolling downgrade must leave registrations from a newer probe alone.
+		if j.ProbeKind == "extension_rpc" || j.ProbeKind == "extension_read_tool" {
+			if m.probes() != nil {
+				if err := m.poll(ctx, st, j, nil, time.Now().UTC(), grace); err != nil {
+					m.host.Logf("extension job %s: %v", j.ID, err)
+				}
+			}
+			continue
+		}
 		if j.ProbeKind != "builtin" || j.ProbeTarget != "kb_history" {
 			continue
 		}
@@ -143,12 +159,22 @@ func (m Module) poll(ctx context.Context, st Store, j w.Job, samples []w.JobSnap
 	j.UpdatedAt = now
 	main, parent, private := m.host.JobRoute(ctx, string(j.SupervisorID))
 	if j.ObservedState != w.StateCompleted {
-		s, ok := sample(samples, j.ProbeSpec.Source)
+		observe := func(retry bool) (w.JobSnapshot, bool) {
+			if j.ProbeKind != "builtin" {
+				s, err := m.probes().ProbeJob(ctx, j.ProbeTarget, j.ProbeSpec)
+				return s, err == nil || s.State == w.StateUnavailable
+			}
+			if retry {
+				samples = m.snapshots(ctx)
+			}
+			return sample(samples, j.ProbeSpec.Source)
+		}
+		s, ok := observe(false)
 		// Re-read an unexpected stop immediately under the short deadline.
 		// Always re-read before escalation, even on a stop hint.
 		urgent := s.State == w.StateWaitingConfirmation || s.State == w.StateFailed || s.State == w.StatePaused
 		if ok && (urgent && s.State != j.ObservedState || modeladapt.Plan(j, main, parent, private).Escalate) {
-			s, ok = sample(m.snapshots(ctx), j.ProbeSpec.Source)
+			s, ok = observe(true)
 		}
 		if !ok {
 			if !grace {

@@ -364,3 +364,61 @@ func TestSupervisedJobsRestRespectsSlowPolling(t *testing.T) {
 		}
 	}
 }
+
+func (f *fixture) JobHints() <-chan w.JobHint { return nil }
+func (f *fixture) ProbeJob(context.Context, string, w.ProbeSpec) (w.JobSnapshot, error) {
+	f.reads++
+	return f.snapshots[0], f.readErr
+}
+func (f *fixture) WakeSupervisedJobs(_ context.Context, h w.JobHint) error {
+	if f.j.ProbeTarget == h.ExtensionID && f.j.ProbeSpec.JobKey == h.JobKey {
+		f.j.NextPollAt = time.Now()
+	}
+	return nil
+}
+func TestSupervisedJobsExtensionRegistration(t *testing.T) {
+	ctx := t.Context()
+	_, f := registered(t)
+	keys := map[string]bool{f.j.DedupKey: true}
+	m := WithExtensions(f, f, &f)
+	f.snapshots = []w.JobSnapshot{{State: w.StateRunning, Summary: "Bearer abcdefghijklmnopqrstuvwxyz", ActionHint: strings.Repeat("a", 300)}}
+	for _, kind := range []string{"extension_rpc", "extension_read_tool"} {
+		f.j = w.Job{}
+		spec := w.ProbeSpec{JobKey: "one"}
+		if kind == "extension_read_tool" {
+			spec.Tool = "sync_status"
+		}
+		title := "Sync"
+		args, _ := json.Marshal(registration{options: options{Title: &title}, Kind: kind, Target: "demo", Spec: spec})
+		if spec.Tool != "" {
+			if _, err := m.call(ctx, "bgjob_register", args); !errors.Is(err, errDenied) {
+				t.Fatal(err)
+			}
+			f.caller.MainSpace = true
+		}
+		if _, err := m.call(ctx, "bgjob_register", args); err != nil {
+			t.Fatal(err)
+		}
+		if keys[f.j.DedupKey] {
+			t.Fatal(f.j.DedupKey)
+		}
+		keys[f.j.DedupKey] = true
+		f.j.NextPollAt = time.Now().Add(time.Hour)
+		if spec.Tool == "" {
+			m.wake(ctx, w.JobHint{ExtensionID: "demo", JobKey: "one"})
+			if f.j.NextPollAt.After(time.Now()) || len(f.wakes) != 0 {
+				t.Fatal(f.j)
+			}
+		}
+		m.round(ctx, "", time.Now(), false)
+		if f.j.ObservedState != w.StateRunning || len(f.j.ActionHint) != 256 || f.j.Summary != "[redacted]" || len(f.wakes) != 0 {
+			t.Fatal(f.j)
+		}
+		f.snapshots[0].State = w.StateUnavailable
+		m.round(ctx, "", time.Now(), false)
+		if f.j.ConsecutiveProbeErr != 0 || f.j.ObservedState != w.StateUnavailable {
+			t.Fatal(f.j)
+		}
+		f.snapshots[0].State = w.StateRunning
+	}
+}
