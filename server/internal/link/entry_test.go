@@ -1,6 +1,7 @@
 package link
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,12 +36,14 @@ type fakeEntry struct {
 	url      string // https://entry.example.test:<port>
 	pin      string
 	addr     string
-	target   string       // the one CONNECT target it takes
-	upstream atomic.Value // string: where its tunnels go (the hub)
-	refuse   atomic.Int32 // a status to answer CONNECT with instead
-	down     atomic.Bool  // not running: connections to it are refused
-	dials    atomic.Int32 // TCP connections Link opened to it
-	connects atomic.Int32 // tunnels it opened
+	target   string                 // the one CONNECT target it takes
+	upstream atomic.Value           // string: where its tunnels go (the hub)
+	refuse   atomic.Int32           // a status to answer CONNECT with instead
+	busyFor  atomic.Int32           // the Retry-After of its 429, in seconds; 1 (an entry hub's) when unset
+	down     atomic.Bool            // not running: connections to it are refused
+	also     atomic.Pointer[string] // one more host:port it answers at: a URL without a port reaches it on 443
+	dials    atomic.Int32           // TCP connections Link opened to it
+	connects atomic.Int32           // tunnels it opened
 	mu       sync.Mutex
 	conns    []net.Conn
 }
@@ -62,7 +66,7 @@ func newFakeEntry(t *testing.T, target, upstream string) *fakeEntry {
 	sum := sha256.Sum256(cert.Leaf.RawSubjectPublicKeyInfo)
 	e.pin = base64.RawURLEncoding.EncodeToString(sum[:])
 	restore := UseDialerForTesting(func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if addr != net.JoinHostPort(entryHost, port) {
+		if also := e.also.Load(); addr != net.JoinHostPort(entryHost, port) && (also == nil || addr != *also) {
 			return (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, network, addr)
 		}
 		e.dials.Add(1)
@@ -81,6 +85,9 @@ func (e *fakeEntry) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if code := e.refuse.Load(); code != 0 {
+		if code == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", strconv.Itoa(int(cmp.Or(e.busyFor.Load(), 1))))
+		}
 		http.Error(w, "refused", int(code))
 		return
 	}
@@ -398,4 +405,134 @@ func TestEndpointsUpdateTheEntryHubs(t *testing.T) {
 	requireThat(t, slices.Equal(push(`{"type":"endpoints","via":[{"url":"https://a.example.com","fp":"pa"}]}`), []Entry{a, b}), "kept in use")
 	l.entry = ""
 	requireThat(t, slices.Equal(push(`{"type":"endpoints","via":[]}`), []Entry(nil)), "removed once off it")
+}
+
+// A hub names an entry hub on 443 without the port (https://entry.example.com, https://[2001:db8::1]), as it names
+// every public address. What the status file keeps about a failure there reads back in each language the same as the
+// link says it, and a saved line whose host is no address stays as it is.
+func TestPortlessEntryHubFailuresReadBackInEveryLanguage(t *testing.T) {
+	hub := newSSHTestHub(t, "")
+	blocked := newGatedDirectListener(t, hub.target, false)
+	entry := newFakeEntry(t, tunnelTarget(blocked), hub.target)
+	for _, host := range []string{entryHost, "[2001:db8::1]"} {
+		at := net.JoinHostPort(strings.Trim(host, "[]"), "443")
+		entry.also.Store(&at)
+		for _, tc := range []struct {
+			name  string
+			setup func(*Config)
+		}{
+			{"offline", func(*Config) { entry.down.Store(true) }},
+			{"per-network limit", func(*Config) { entry.refuse.Store(http.StatusTooManyRequests) }},
+			{"hub unreachable from it", func(*Config) { entry.refuse.Store(http.StatusServiceUnavailable) }},
+			{"refused", func(*Config) { entry.refuse.Store(http.StatusForbidden) }},
+			{"another key", func(c *Config) { c.Via[0].FP = hub.pin }},
+		} {
+			t.Run(host+"/"+tc.name, func(t *testing.T) {
+				entry.down.Store(false)
+				entry.refuse.Store(0)
+				c := entryTestConfig(hub, blocked, entry)
+				c.Via = []Entry{{URL: "https://" + host, FP: entry.pin}}
+				tc.setup(&c)
+				_, err := dialEntry(context.Background(), &c)
+				requireThat(t, err != nil, "dialed through %s", host)
+				saved := summary(err)
+				requireThat(t, strings.HasPrefix(saved, attemptOn(i18n.Default, host, "")), "saved %q", saved)
+				for _, lang := range []i18n.Lang{i18n.En, i18n.Ja, i18n.ZhHans} {
+					requireEqual(t, StatusErrorText(lang, saved), summaryText(lang, err))
+				}
+				requireThat(t, strings.HasPrefix(StatusErrorText(i18n.En, saved), attemptOn(i18n.En, host, "")), "read back %q", StatusErrorText(i18n.En, saved))
+			})
+		}
+	}
+
+	reason := i18n.T(i18n.Default, "link-errors.entry_unreachable")
+	for _, host := range []string{"user@entry.example.com", "entry example.com", "entry.example.com?x", "\tentry.example.com", "entry"} {
+		saved := attemptOn(i18n.Default, host, reason)
+		requireEqual(t, StatusErrorText(i18n.En, saved), saved)
+	}
+	// Only an entry hub goes without its port; any other address has one.
+	other := i18n.T(i18n.Default, "link-errors.attempt", i18n.Args{"kind": kindText(i18n.Default, "name"), "host": "hub.example.com", "error": reason})
+	requireEqual(t, StatusErrorText(i18n.En, other), other)
+}
+
+// attemptOn is how a failure through the entry hub at host reads in l.
+func attemptOn(l i18n.Lang, host, reason string) string {
+	return i18n.T(l, "link-errors.attempt", i18n.Args{"kind": kindText(l, KindEntry), "host": host, "error": reason})
+}
+
+// Pairing through an entry hub the system does not trust (the hub gave no pin for it) says so in the entry hub's
+// own words in every language, without the request around them. A wrong hub behind a willing entry hub is still the
+// hub's pin, as directly.
+func TestPairingThroughAnUntrustedEntryHubSaysWhichHopFailed(t *testing.T) {
+	hub := newSSHTestHub(t, "")
+	blocked := newGatedDirectListener(t, hub.target, false)
+	entry := newFakeEntry(t, tunnelTarget(blocked), hub.target)
+	pairLink := func(pin string) string {
+		return "persona://link?" + url.Values{
+			"url": {"http://127.0.0.1:1"}, "tls": {portOf(blocked.url)}, "fp": {hub.pin}, "hub": {"h1"}, "token": {"jp_pair"},
+			"machine": {"laptop"}, "alt": {"https://" + tunnelTarget(blocked)}, "via": {entry.url}, "via_fp": {pin},
+		}.Encode()
+	}
+	_, err := Pair(context.Background(), pairLink(""), "", "", newConfigPath(t))
+	requireThat(t, err != nil && entry.connects.Load() == 0, "paired through an untrusted entry hub (tunnels %d): %v", entry.connects.Load(), err)
+	requireThat(t, !errors.Is(err, errPin) && !errors.Is(err, errCredentialRefused), "an entry hub's certificate blames the hub: %v", err)
+	for _, lang := range []i18n.Lang{i18n.En, i18n.Ja} {
+		// The entry hub's own line, among the direct addresses' (theirs carry the request, as they always have).
+		text := ErrorText(lang, err)
+		line := text[max(0, strings.Index(text, entry.url+": ")):]
+		line, _, _ = strings.Cut(line, "\n")
+		requireEqual(t, line, entry.url+": "+i18n.T(lang, "link-errors.entry_tls_failed"))
+	}
+
+	other := newSSHTestHub(t, "")
+	entry.upstream.Store(other.target)
+	_, err = Pair(context.Background(), pairLink(entry.pin), "", "", newConfigPath(t))
+	requireThat(t, errors.Is(err, errPin), "a wrong hub through the entry hub: %v", err)
+}
+
+// Only well-formed addresses count: an entry hub's https URL with a port when it has one, and the hub's tunnel
+// address with a name before .persona.invalid and a port a TCP connection can use.
+func TestMalformedEntryAddressesAreIgnored(t *testing.T) {
+	want := []Entry{{URL: "https://entry.example.com"}}
+	requireThat(t, slices.Equal(cleanEntries([]Entry{{URL: "https://entry.example.com:"}, {URL: "https:entry.example.com"},
+		{URL: "https://entry.example.com"}}), want), "entries %+v", cleanEntries([]Entry{{URL: "https://entry.example.com:"}}))
+
+	target := func(hub, endpoint string) string {
+		return entryTarget(&Config{Hub: hub, FP: "pin", Endpoints: []Endpoint{{URL: endpoint, Kind: "name"}}, Via: want})
+	}
+	for _, tc := range []struct{ hub, endpoint string }{
+		{"", "https://.persona.invalid:18662"},
+		{"h1", "https://h1.persona.invalid:99999"},
+		{"", "https://h1.persona.invalid:99999"},
+		{"h1", "https://h1.persona.invalid:0"},
+	} {
+		requireEqual(t, target(tc.hub, tc.endpoint), "")
+	}
+	requireEqual(t, target("", "https://h1.persona.invalid:18662"), "https://h1.persona.invalid:18662")
+	requireEqual(t, target("H1", "https://h1.persona.invalid.:18662"), "https://h1.persona.invalid:18662")
+}
+
+// An entry hub at its per-network tunnel limit (429) pauses the link as the hub's own 429 does: its Retry-After
+// counts and no recovery probe opens more tunnels through it meanwhile. An outbound proxy's refusal is unchanged.
+func TestABusyEntryHubPausesTheRecoveryProbes(t *testing.T) {
+	hub := newSSHTestHub(t, "")
+	blocked := newGatedDirectListener(t, hub.target, false)
+	entry := newFakeEntry(t, tunnelTarget(blocked), hub.target)
+	entry.refuse.Store(http.StatusTooManyRequests)
+	c := entryTestConfig(hub, blocked, entry)
+	_, err := dialActive(context.Background(), &c, "", "", nil)
+	requireThat(t, err != nil && blocked.attempts.Load() > 0, "dialed (direct attempts %d)", blocked.attempts.Load())
+	wait, probe := retryWait(err, 0)
+	requireThat(t, wait == time.Second && !probe, "retry after %s, probing %v: %v", wait, probe, err)
+	wait, probe = retryWait(err, 5*time.Second)
+	requireThat(t, wait == 5*time.Second && !probe, "retry after %s, probing %v", wait, probe)
+
+	// A relay holds the link no longer than the longest backoff, whatever it asks.
+	entry.busyFor.Store(86400)
+	_, err = dialActive(context.Background(), &c, "", "", nil)
+	wait, probe = retryWait(err, 0)
+	requireThat(t, wait == time.Minute && !probe, "retry after %s, probing %v: %v", wait, probe, err)
+
+	_, probe = retryWait(&attemptError{ep: Endpoint{Kind: KindProxy}, err: refusedError(false, http.StatusTooManyRequests)}, 5*time.Second)
+	requireThat(t, probe, "a proxy's 429 stops the probes")
 }

@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"golang.org/x/net/http/httpproxy"
@@ -587,14 +588,27 @@ func statusErrorText(l i18n.Lang, text string, depth int) string {
 	if left, detail, ok := strings.Cut(text, separator); ok && detail != "" {
 		for prefix, kind := range catalog.kinds {
 			if host, found := strings.CutPrefix(left, prefix); found {
-				hostOnly, _, _ := strings.Cut(host, "/")
-				if _, _, err := net.SplitHostPort(hostOnly); err == nil {
+				if hostOnly, _, _ := strings.Cut(host, "/"); savedHost(kind, hostOnly) {
 					return i18n.T(l, "link-errors.attempt", i18n.Args{"kind": kindText(l, kind), "host": host, "error": statusErrorText(l, detail, depth+1)})
 				}
 			}
 		}
 	}
 	return text
+}
+
+// savedHost: host, as a saved attempt line of kind names it, is an address. host:port; or, for an entry hub, which
+// goes by its URL and so without the port on 443, a public name (it has a dot) or a bracketed IPv6 literal alone.
+func savedHost(kind, host string) bool {
+	if _, _, err := net.SplitHostPort(host); err == nil {
+		return true
+	}
+	if kind != KindEntry || !strings.ContainsAny(host, ".[") ||
+		strings.ContainsFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return false
+	}
+	u, err := url.Parse("https://" + host)
+	return err == nil && u.User == nil && u.Host == host && u.Hostname() != "" && u.Port() == "" && !strings.HasSuffix(host, ":")
 }
 
 // nodeMissingErrorText recognizes the adjacent placeholders in the canonical node-down diagnostic.
@@ -678,6 +692,7 @@ const ProxyOff = "off"
 type proxyError struct {
 	key    string
 	status int
+	retry  time.Duration // an entry hub's 429: its Retry-After
 	cause  error
 }
 

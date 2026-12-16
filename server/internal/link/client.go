@@ -121,13 +121,19 @@ func handshakeError(resp *http.Response, err error) error {
 	return he
 }
 
-// retryWait suppresses recovery probes when a route returns 429, including within joined errors.
+// retryWait suppresses recovery probes when a route returns 429, including within joined errors: the hub, or an
+// entry hub at its per-network tunnel limit (each probe through it would take one more).
 func retryWait(err error, wait time.Duration) (time.Duration, bool) {
 	switch e := err.(type) {
 	case *httpError:
 		if e.status == http.StatusTooManyRequests {
 			return max(wait, e.retry), false
 		}
+	case *proxyError:
+		if e.key == "link-errors.entry_busy" {
+			return max(wait, e.retry), false
+		}
+		return retryWait(e.cause, wait)
 	case interface{ Unwrap() []error }:
 		probe := true
 		for _, child := range e.Unwrap() {

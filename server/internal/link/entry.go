@@ -37,8 +37,9 @@ func cleanEntries(in []Entry) []Entry {
 	seen := map[string]bool{}
 	for _, e := range in {
 		u, err := url.Parse(strings.TrimSpace(e.URL))
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-			(u.Port() != "" && !validPort(u.Port())) || strings.HasSuffix(strings.ToLower(u.Hostname()), tunnelSuffix) {
+		if err != nil || u.Scheme != "https" || u.Opaque != "" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" ||
+			u.Fragment != "" || strings.HasSuffix(u.Host, ":") || (u.Port() != "" && !validPort(u.Port())) ||
+			strings.HasSuffix(strings.ToLower(u.Hostname()), tunnelSuffix) {
 			continue
 		}
 		clean := Entry{URL: "https://" + strings.ToLower(u.Host), FP: strings.TrimSpace(e.FP)}
@@ -73,14 +74,17 @@ func entryTarget(c *Config) string {
 	if c.FP == "" {
 		return ""
 	}
-	want := strings.ToLower(c.Hub) + tunnelSuffix
+	// The hub's own name; any, before the suffix, for a pairing that does not say which hub it is.
+	named := func(host string) bool { return host == strings.ToLower(c.Hub)+tunnelSuffix }
+	if c.Hub == "" {
+		named = func(host string) bool { return len(host) > len(tunnelSuffix) && strings.HasSuffix(host, tunnelSuffix) }
+	}
 	for _, ep := range c.Endpoints {
 		u, err := url.Parse(ep.URL)
-		if err != nil || u.Scheme != "https" || u.Port() == "" {
+		if err != nil || u.Scheme != "https" || !validPort(u.Port()) {
 			continue
 		}
-		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-		if host == want || (c.Hub == "" && strings.HasSuffix(host, tunnelSuffix)) {
+		if host := strings.ToLower(strings.TrimSuffix(u.Hostname(), ".")); named(host) {
 			return "https://" + net.JoinHostPort(host, u.Port())
 		}
 	}
@@ -143,15 +147,19 @@ func entryDial(e Entry, onConn func(net.Conn)) func(context.Context, string, str
 }
 
 // entryHopError says where an attempt through an entry hub failed. The entry hub's own failures, the hub's identity
-// and the hub's answers stay as they are; anything else happened after the entry hub opened the tunnel, so between it
-// and the hub, or at the hub.
+// and the hub's answers say so; anything else happened after the entry hub opened the tunnel, so between it and the
+// hub, or at the hub.
 func entryHopError(err error) error {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errPin) || isCertError(err) ||
-		errors.Is(err, errHubRejected) || websocket.CloseStatus(err) != -1 {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return err
 	}
+	// The entry hub's own failure, in its words without the request around them; its certificate error inside is not
+	// the hub's. The hub's TLS runs inside the tunnel, so its failures never come wrapped in one.
 	if pe, ok := errors.AsType[*proxyError](err); ok {
-		return pe // the hop's own words, without the request around them
+		return pe
+	}
+	if errors.Is(err, errPin) || isCertError(err) || errors.Is(err, errHubRejected) || websocket.CloseStatus(err) != -1 {
+		return err
 	}
 	if _, ok := errors.AsType[*httpError](err); ok {
 		return err

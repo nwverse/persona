@@ -658,8 +658,8 @@ func (l *link) endpoints(m Message, c *Config, o Options, rep *reporter) {
 				f.Endpoints = hub
 			}
 			if m.Via != nil {
-				// The hub's entry hubs now: the next dial uses them. A link running through one that went away keeps
-				// running; when it ends, the next dial no longer tries it.
+				// The hub's entry hubs now, with the one this link runs through kept last (above): the next dial uses
+				// them. That one leaves with the first list after the link runs another way.
 				f.Via = via
 			}
 			eps, saved = f.Endpoints, f.Via

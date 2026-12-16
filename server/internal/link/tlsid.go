@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -611,7 +612,11 @@ func connectThrough(ctx context.Context, raw net.Conn, authorization string, sec
 		return nil, hopError(entry, "connect_failed", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, refusedError(entry, resp.StatusCode)
+		refused := refusedError(entry, resp.StatusCode)
+		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 && refused.key == "link-errors.entry_busy" {
+			refused.retry = time.Duration(min(s, 60)) * time.Second // a relay holds the link no longer than the longest backoff
+		}
+		return nil, refused
 	}
 	// The hub's TLS starts with this side's hello: a proxy that already sent tunnel bytes is not one to trust.
 	if br.Buffered() != 0 {
