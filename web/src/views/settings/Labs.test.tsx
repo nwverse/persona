@@ -89,6 +89,44 @@ describe("Settings › Labs", () => {
     expect(preview()).toBe("off");
   });
 
+  it("switches the default assistant's ongoing Health conversation on and off", async () => {
+    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
+    setRosterDefault("assistant");
+    let health_main_chat: boolean | null = null;
+    const writes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") {
+        const patch = JSON.parse(String(init.body));
+        writes.push(patch);
+        health_main_chat = patch.health_main_chat;
+      }
+      return Response.json({ manager: "assistant", health_main_chat });
+    });
+    await render();
+    const lab = host.querySelector('[data-settings-group="health-main-chat-lab"]')!;
+    const toggle = () => lab.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(lab.textContent).toContain(t("settings-labs.health_main_chat_rollback"));
+    await click(toggle());
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    await click(toggle());
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(writes).toEqual([
+      { health_main_chat: true, expected_ui_labs: { health_main_chat: null } },
+      { health_main_chat: false, expected_ui_labs: { health_main_chat: true } },
+    ]);
+  });
+
+  it("shows the ongoing Health switch as unavailable on an older assistant", async () => {
+    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
+    setRosterDefault("assistant");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant" }));
+    await render();
+    const lab = host.querySelector('[data-settings-group="health-main-chat-lab"]')!;
+    expect(lab.textContent).toContain(t("settings-labs.health_main_chat_unsupported"));
+    expect(lab.querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(true);
+  });
+
   it("previews and saves the Health layout as a browser-only opt-in", async () => {
     registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
     await render();

@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -334,5 +335,71 @@ func TestHealthTellRepliesPushFixedText(t *testing.T) {
 	l := ft.s.lang(t.Context())
 	if n.LongMS != 0 || n.Title != i18n.T(l, "push.health_title") || n.Body != i18n.T(l, "push.health_body") || strings.Contains(n.Body, "private") {
 		t.Fatalf("finished notice: %+v", n)
+	}
+}
+
+func TestHealthMainChatFromAppStart(t *testing.T) {
+	s, f, st := healthTellService(t)
+	tellNodeListsStarts(f)
+	setSettings(t, s, func(v *Settings) { v.HealthMainChat = assistantwire.LabOn })
+	create := func() string {
+		t.Helper()
+		w := serve(s, "POST", "/api/v1/assistant/conversations", `{"space":"health","prompt":"How did I sleep?"}`)
+		if w.Code != 200 {
+			t.Fatalf("start returned %d: %s", w.Code, w.Body)
+		}
+		var got appConversationStarted
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Session.SessionID == "" {
+			t.Fatalf("start returned no session: %s (%v)", w.Body, err)
+		}
+		// The fake node returns app-started IDs without publishing their rows.
+		f.mu.Lock()
+		f.sessions["server"] = append(f.sessions["server"], proto.Session{MachineID: "server", SessionID: got.Session.SessionID,
+			Space: SpaceHealth, Assistant: true, Cwd: "/home/me/" + s.healthRel(), Launcher: "claude"})
+		f.mu.Unlock()
+		return got.Session.SessionID
+	}
+	main, temp := create(), create()
+	if main == temp {
+		t.Fatal("new Health chat reused the main session")
+	}
+	for _, path := range []string{"/api/v1/assistant?space=health", "/api/v1/assistant"} {
+		w := serve(s, "GET", path, "")
+		var got assistantView
+		if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != 200 || err != nil {
+			t.Fatalf("read returned %d: %s (%v)", w.Code, w.Body, err)
+		}
+		want := ""
+		if strings.HasSuffix(path, "space=health") {
+			want = main
+		}
+		if got.MainSessionID != want {
+			t.Fatalf("main_session_id on %s = %q, want %q", path, got.MainSessionID, want)
+		}
+	}
+	row := tellHealth(t, s, "ongoing-health", "Keep tracking this")
+	s.healthTell().TellRound(t.Context(), st)
+	if got := st.row(t, row.ID); got.SessionID != main {
+		t.Fatalf("Tell Health went to %q, want %q", got.SessionID, main)
+	}
+	for _, op := range []struct{ method, suffix, body string }{
+		{"POST", "/archive", ""},
+		{"DELETE", "", `{"machine_id":"server"}`},
+	} {
+		w := serve(s, op.method, "/api/v1/assistant/conversations/"+main+op.suffix, op.body)
+		if w.Code != 200 {
+			t.Fatalf("%s %s returned %d: %s", op.method, op.suffix, w.Code, w.Body)
+		}
+		if got := s.healthTell().MainChat(t.Context()); got.SessionID != "" {
+			t.Fatalf("unavailable chat %q still selected", got.SessionID)
+		}
+		next := tellHealth(t, s, "after-unavailable-"+op.method, "Another note")
+		s.healthTell().TellRound(t.Context(), st)
+		replacement := st.row(t, next.ID)
+		if replacement.SessionID == main || replacement.SessionID == temp ||
+			replacement.SessionID == "" || replacement.Status != "delivered" {
+			t.Fatalf("did not start a replacement for %q: %+v", main, replacement)
+		}
+		main = replacement.SessionID
 	}
 }

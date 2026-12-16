@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"sync/atomic"
@@ -73,9 +74,17 @@ func (h healthTellHost) TellUnconfirmed(ctx context.Context) {
 	h.s.push(withCard(ctx, cardHealthTellFailed), Notification{Title: i18n.T(lang, "push.health_title"), Body: i18n.T(lang, "push.health_tell_unconfirmed"), Track: SpaceHealth})
 }
 
-func (h healthTellHost) TrainingChatOpen(ctx context.Context, machine, session string) bool {
+func (h healthTellHost) TrainingChatOpen(ctx context.Context, machine, session string, ongoing bool) bool {
 	if h.s.conversationAvailable(ctx, machine, session) != nil {
 		return false
+	}
+	if ongoing {
+		row, ok := h.s.session(ctx, machine, session)
+		target := cmp.Or(string(row.ExecutionMachineID()), machine)
+		_, installed := h.s.device(ctx, target)
+		archived, err := h.s.archiveSnapshot(ctx)
+		return ok && installed && err == nil && archived[session] == nil &&
+			row.Assistant && row.Space == SpaceHealth && !row.Archived && !row.IsDeleted()
 	}
 	_, ok := h.s.schedule().TaskSourceCwd(ctx, schedule.Task{Space: SpaceHealth, MachineID: machine, SessionID: session})
 	return ok

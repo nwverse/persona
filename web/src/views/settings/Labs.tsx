@@ -5,6 +5,7 @@
 // changes, internal debug controls and placeholder demos out of Labs. ConfigurationForm draws each trial's source.
 import { lazy, Suspense, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
+import { moduleOn, subscribeModules } from "../../core/module-host";
 import { BASE } from "../../lib/base";
 import { navigate } from "../../lib/router";
 import type { ConfigurationDocument, ConfigurationGroup, ConfigurationSource } from "../../lib/configuration/contract";
@@ -30,6 +31,7 @@ import { readableWorkRowsLabsSource } from "../../lib/labs-readable-work-rows";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { mainContextMenuLabsSource } from "../../lib/labs-main-context-menu";
 import { normalizeVisualAnswersDensity, visualAnswersLabsSource } from "../../lib/labs-visual-answers";
+import { HEALTH_MAIN_CHAT, healthMainChatLabsSource } from "../../lib/labs-health-main-chat";
 import { healthStrengthAtlasLabsSource } from "../../lib/labs-health-strength-atlas";
 import { useChosenManager, useKnownDefault, useShownManager, sameManager } from "../../lib/manager-choice";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
@@ -303,6 +305,7 @@ function CollaborationRolesLink({ manager }: { manager: string }) {
 
 function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly LabId[] }) {
   const healthManager = useKnownDefault();
+  const healthOn = useSyncExternalStore(subscribeModules, () => moduleOn("health"));
   const card = (id: LabId, source: ConfigurationSource, field: string = id, group?: string) => (
     <div key={source.key} data-settings-group={group} className="mb-6">
       <ConfigurationForm
@@ -364,6 +367,7 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
         </div>
       )}
       {card("todo_detail_layout", todoDetailLayoutLabsSource(manager), "layout", "todo-detail-layout-lab")}
+      {healthManager && healthOn && card(HEALTH_MAIN_CHAT, healthMainChatLabsSource(healthManager), HEALTH_MAIN_CHAT, "health-main-chat-lab")}
       <div data-settings-group="health-workspace-lab" className="mb-6"><HealthWorkspaceLab /></div>
       <div data-settings-group="health-dashboard-lab" className="mb-6 ml-3">
         <ConfigurationForm
