@@ -412,7 +412,9 @@ func RenderVoiceReadResult(d VoiceReadResult) string { return render("voice/read
 // RenderVoiceSnapshotRefresh is the bound conversation's snapshot told again within a session (voice/snapshot_refresh,
 // #33179): on a dialect that takes context without answering it (quietContextWire), after a result was told. d is the
 // session's instructions with the new Target.
-func RenderVoiceSnapshotRefresh(d VoiceInstructions) string { return render("voice/snapshot_refresh", d) }
+func RenderVoiceSnapshotRefresh(d VoiceInstructions) string {
+	return render("voice/snapshot_refresh", d)
+}
 
 // agentOutputTag is anything a reader could take for the start or end of an <agent_output> block.
 var agentOutputTag = lazyre.New(`(?i)<\s*/?\s*agent_output\b[^>]*>`)
