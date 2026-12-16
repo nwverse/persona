@@ -229,7 +229,6 @@
         "web/src/views/messages/CollabThread.tsx": {"bindings": ["CollabRow"]},
         "web/src/views/assistant/History.tsx": {"bindings": ["ConvRow"]},
         "web/src/views/assistant/Routines.tsx": {"bindings": ["TaskRow"], "builders": ["rowItems"]},
-        "web/src/views/assistant/TaskOutcomesSection.tsx": {"bindings": ["OutcomeRow"]},
         "web/src/views/assistant/DecisionRow.tsx": {"bindings": ["DecisionRow"], "builders": ["items"]},
         "web/src/views/assistant/TaskRows.tsx": {"bindings": ["VerifyPassRow", "AssistantReviewRow"]},
         "web/src/views/assistant/WaitingTaskRow.tsx": {"bindings": ["WaitingTaskRow"]},
