@@ -18,6 +18,7 @@ internal/assistant/dispatchwaitwire
 internal/assistant/todo/timeline/timelinewire
 internal/assistantwire
 internal/bgjobwire
+internal/hooks/hookwire
 internal/buswire
 internal/changelogwire
 internal/cliwire
