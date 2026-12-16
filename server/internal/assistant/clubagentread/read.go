@@ -1,6 +1,7 @@
-// Package clubagentread reads a personal Agent session (the club connector's club_agent_read result) as the state of
-// the run a Persona to-do follows on it: what the connector says, else what the latest turn shows, and which message
-// that turn is, so a later read can tell a new reply from the same one.
+// Package clubagentread follows a personal Agent session (the club connector's club_agent_read result) as the run a
+// Persona to-do follows on it: Observe reads what the connector says, else what the latest turn shows and which
+// message it is; Follower moves each followed run on from those reads, and keeps reading a finished one for a while,
+// as an Agent may acknowledge first and post its result from a background job later.
 //
 //persona:layer library
 package clubagentread

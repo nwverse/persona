@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
@@ -36,39 +34,6 @@ const (
 
 // clubAgentPollEvery is how often followed personal Agent sessions are read; tests shorten it.
 var clubAgentPollEvery = 30 * time.Second
-
-const (
-	// clubAgentFollowAfterDone is how long a finished run's session is still read for a later reply. A personal Agent
-	// may answer first with a short acknowledgement and post its real result from a background job hours later: that
-	// acknowledgement reads like any reply, so a finished run is not the end of what the session can say.
-	clubAgentFollowAfterDone = 12 * time.Hour
-	// clubAgentAfterDoneEvery is how often a finished run's session is read in that window: rarely, as nothing is
-	// expected of it.
-	clubAgentAfterDoneEvery = 5 * time.Minute
-)
-
-// clubAgentAfter is a finished run still read for a later reply: the latest message when it finished (unknown after a
-// restart, when the run's summary and time stand in for it) and when the session was last read.
-type clubAgentAfter struct {
-	mark   string
-	known  bool
-	readAt time.Time
-}
-
-// clubAgentRuns is the poller's memory: when each followed session's current stretch started, what was last seen, and
-// the finished runs still read for a later reply.
-type clubAgentRuns struct {
-	mu      sync.Mutex
-	started map[string]time.Time
-	seen    map[string]clubagentread.Turn
-	after   map[string]clubAgentAfter
-}
-
-func (r *clubAgentRuns) init() {
-	if r.started == nil {
-		r.started, r.seen, r.after = map[string]time.Time{}, map[string]clubagentread.Turn{}, map[string]clubAgentAfter{}
-	}
-}
 
 func isClubAgentWrite(name string) bool {
 	return name == clubAgentStartTool || name == clubAgentSendTool
@@ -153,28 +118,6 @@ func withClubAgentTodoArgs(tools []proto.Tool) []proto.Tool {
 	return tools
 }
 
-// clubAgentStartedKey is the session_key a club_agent_start result names (the connector answers with a line and the
-// new session as JSON).
-func clubAgentStartedKey(res proto.ToolResult) string {
-	for _, c := range res.Content {
-		text := c.Text
-		for i := strings.IndexByte(text, '{'); i >= 0; {
-			var v struct {
-				SessionKey string `json:"session_key"`
-			}
-			if json.NewDecoder(strings.NewReader(text[i:])).Decode(&v) == nil && strings.TrimSpace(v.SessionKey) != "" {
-				return strings.TrimSpace(v.SessionKey)
-			}
-			next := strings.IndexByte(text[i+1:], '{')
-			if next < 0 {
-				break
-			}
-			i += next + 1
-		}
-	}
-	return ""
-}
-
 // clubAgentRunOf is the open to-do that follows personal Agent session key.
 func (s *Service) clubAgentRunOf(key string) (Todo, bool) {
 	s.todos.mu.RLock()
@@ -201,7 +144,7 @@ func (s *Service) clubAgentTracked(ctx context.Context, session, name string, ar
 	_ = json.Unmarshal(args, &a)
 	key := strings.TrimSpace(a.SessionKey)
 	if name == clubAgentStartTool {
-		key = clubAgentStartedKey(res)
+		key = clubagentread.StartedKey(res)
 	}
 	if key == "" {
 		return res
@@ -258,7 +201,7 @@ func (s *Service) startClubAgentRun(ctx context.Context, id, key string) error {
 		same := cur.Source == clubAgentRunSource && string(cur.RunID) == key
 		switch {
 		case same && cur.Status == assistantwire.TodoExternalRunStatusRunning:
-			s.noteClubAgentStretch(key, time.Now().UTC())
+			s.clubAgents.Stretch(key, time.Now().UTC())
 			return nil
 		case externalRunTerminal(cur) && (same || cur.Source == clubAgentRunSource):
 			if _, _, err := s.clearTodoExternalRun(ctx, id); err != nil {
@@ -274,7 +217,7 @@ func (s *Service) startClubAgentRun(ctx context.Context, id, key string) error {
 		Status: assistantwire.TodoExternalRunStatusRunning, UpdatedAt: now,
 	}, externalRunUpsert)
 	if err == nil {
-		s.noteClubAgentStretch(key, now)
+		s.clubAgents.Stretch(key, now)
 	}
 	return err
 }
@@ -288,16 +231,6 @@ func (s *Service) nextClubAgentRunAt(id string) time.Time {
 	return now
 }
 
-func (s *Service) noteClubAgentStretch(key string, at time.Time) {
-	r := &s.clubAgents
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.init()
-	r.started[key] = at
-	delete(r.seen, key)
-	delete(r.after, key)
-}
-
 // clubAgentRunLoop reads the followed personal Agent sessions until ctx ends.
 func (s *Service) clubAgentRunLoop(ctx context.Context) {
 	t := time.NewTicker(clubAgentPollEvery)
@@ -307,215 +240,60 @@ func (s *Service) clubAgentRunLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			s.pollClubAgentRuns(ctx)
+			s.pollClubAgentRuns(ctx, time.Now())
 		}
 	}
 }
 
-// pollClubAgentRuns reads each followed session whose run is running or waiting and moves the run on. It also reads,
-// every clubAgentAfterDoneEvery, the session of each run that finished within clubAgentFollowAfterDone, so a reply
-// posted after the run was taken as done (an Agent that acknowledged first and answers from a background job) or the
-// session working again follows the to-do again instead of being lost.
-func (s *Service) pollClubAgentRuns(ctx context.Context) {
+// pollClubAgentRuns hands the open to-dos that follow a personal Agent run to the follower (clubagentread.Follower).
+func (s *Service) pollClubAgentRuns(ctx context.Context, now time.Time) {
 	if s.ext == nil || !s.externalRunSupervisionEnabled(ctx) {
 		return
 	}
-	type followed struct {
-		id  string
-		run assistantwire.TodoExternalRun
-	}
-	var runs, finished []followed
-	now := time.Now()
+	var ids []string
 	s.todos.mu.RLock()
 	for id, t := range s.todos.todos {
-		if t.DoneAt != nil || t.ExternalRun == nil || t.ExternalRun.Source != clubAgentRunSource {
-			continue
-		}
-		switch run := *t.ExternalRun; {
-		case externalRunActive(&run):
-			runs = append(runs, followed{id, run})
-		case run.Status == assistantwire.TodoExternalRunStatusDone && now.Sub(run.UpdatedAt) < clubAgentFollowAfterDone:
-			finished = append(finished, followed{id, run})
+		if t.DoneAt == nil && t.ExternalRun != nil && t.ExternalRun.Source == clubAgentRunSource {
+			ids = append(ids, id)
 		}
 	}
 	s.todos.mu.RUnlock()
-	r := &s.clubAgents
-	r.mu.Lock()
-	r.init()
-	for key := range r.after {
-		if !slices.ContainsFunc(finished, func(f followed) bool { return string(f.run.RunID) == key }) {
-			delete(r.after, key) // its window ended, its to-do finished, or another run took its place
-		}
-	}
-	r.mu.Unlock()
-	for _, f := range runs {
-		if ctx.Err() != nil {
-			return
-		}
-		s.pollClubAgentRun(ctx, f.id, f.run)
-	}
-	for _, f := range finished {
-		if ctx.Err() != nil {
-			return
-		}
-		s.pollFinishedClubAgentRun(ctx, f.id, f.run, now)
-	}
+	s.clubAgents.Poll(ctx, clubAgentHost{s}, ids, now)
 }
 
-// readClubAgentSession is the session's latest turn as club_agent_read gives it; false: it could not be read.
-func (s *Service) readClubAgentSession(ctx context.Context, key string) (proto.ToolResult, bool) {
+// clubAgentHost is the Service as the personal Agent follower sees it.
+type clubAgentHost struct{ s *Service }
+
+func (h clubAgentHost) Run(id string) (assistantwire.TodoExternalRun, bool) {
+	t, ok := h.s.todoNow(id)
+	if !ok || t.DoneAt != nil || t.ExternalRun == nil || t.ExternalRun.Source != clubAgentRunSource {
+		return assistantwire.TodoExternalRun{}, false
+	}
+	return *t.ExternalRun, true
+}
+
+func (h clubAgentHost) Read(ctx context.Context, key string) (proto.ToolResult, bool) {
 	args, _ := json.Marshal(map[string]any{"session_key": key, "turns": 1})
 	readCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	res, ok := s.ext.CallTool(readCtx, "", "", clubAgentReadTool, args, true)
+	res, ok := h.s.ext.CallTool(readCtx, "", "", clubAgentReadTool, args, true)
 	return res, ok && !res.IsError
 }
 
-func (s *Service) pollClubAgentRun(ctx context.Context, id string, run assistantwire.TodoExternalRun) {
-	key := string(run.RunID)
-	res, ok := s.readClubAgentSession(ctx, key)
-	if !ok {
-		return
+func (h clubAgentHost) Put(ctx context.Context, id string, run assistantwire.TodoExternalRun, link bool) error {
+	mode := externalRunUpdate
+	if link {
+		mode = externalRunUpsert
 	}
-	r := &s.clubAgents
-	r.mu.Lock()
-	r.init()
-	since, known := r.started[key]
-	if !known {
-		since = run.UpdatedAt // a manager that restarted: the stretch began no later than the run's last update
-	}
-	r.mu.Unlock()
-	obs, explicit, ok := clubagentread.Observe(res, since)
-	if !ok {
-		return
-	}
-	s.advanceClubAgentRun(ctx, id, run, obs, explicit)
+	_, _, err := h.s.putTodoExternalRun(ctx, id, run, mode)
+	return err
 }
 
-// advanceClubAgentRun moves a running or waiting run to what its session was read as. A finished run is remembered for
-// clubAgentFollowAfterDone with the message it finished on; failed and cancelled runs are forgotten.
-func (s *Service) advanceClubAgentRun(ctx context.Context, id string, run assistantwire.TodoExternalRun, obs clubagentread.Turn, explicit bool) {
-	key := string(run.RunID)
-	r := &s.clubAgents
-	r.mu.Lock()
-	r.init()
-	last, seen := r.seen[key]
-	r.seen[key] = obs
-	r.mu.Unlock()
-	if obs.Status() == run.Status {
-		return
-	}
-	// A reply read off the turn may still be streaming: it counts once two reads in a row show the same text.
-	if !explicit && obs.Status() == assistantwire.TodoExternalRunStatusDone && (!seen || !last.Same(obs)) {
-		return
-	}
-	next := assistantwire.TodoExternalRun{
-		Source: clubAgentRunSource, RunID: run.RunID, Status: obs.Status(), UpdatedAt: s.nextClubAgentRunAt(id),
-	}
-	if obs.Status() != assistantwire.TodoExternalRunStatusRunning {
-		next.Summary = clipRunesTo(oneLine(obs.Reply()), 300)
-	}
-	if _, _, err := s.putTodoExternalRun(ctx, id, next, externalRunUpdate); err != nil {
-		s.logf("club agent %s: %s on to-do %s: %v", key, obs.Status(), id, err)
-		return
-	}
-	if !externalRunTerminal(&next) {
-		return
-	}
-	r.mu.Lock()
-	delete(r.started, key)
-	delete(r.seen, key)
-	delete(r.after, key)
-	if next.Status == assistantwire.TodoExternalRunStatusDone {
-		r.after[key] = clubAgentAfter{mark: obs.Mark(), known: true, readAt: time.Now()}
-	}
-	r.mu.Unlock()
+func (h clubAgentHost) Clear(ctx context.Context, id string) error {
+	_, _, err := h.s.clearTodoExternalRun(ctx, id)
+	return err
 }
 
-// pollFinishedClubAgentRun reads a finished run's session when it is due and, when the session said something after
-// the run finished, follows it again on the to-do (reopenClubAgentRun) and moves it on from that read.
-func (s *Service) pollFinishedClubAgentRun(ctx context.Context, id string, run assistantwire.TodoExternalRun, now time.Time) {
-	key := string(run.RunID)
-	r := &s.clubAgents
-	r.mu.Lock()
-	r.init()
-	after := r.after[key]
-	if now.Sub(after.readAt) < clubAgentAfterDoneEvery {
-		r.mu.Unlock()
-		return
-	}
-	after.readAt = now // a session that cannot be read is not asked again before the next turn either
-	r.after[key] = after
-	r.mu.Unlock()
-	res, ok := s.readClubAgentSession(ctx, key)
-	if !ok {
-		return
-	}
-	obs, explicit, ok := clubagentread.Observe(res, time.Time{})
-	if !ok {
-		return
-	}
-	if !clubAgentLateTurn(run, after, obs, explicit) {
-		if !after.known {
-			r.mu.Lock()
-			if cur, ok := r.after[key]; ok && !cur.known {
-				cur.mark, cur.known = obs.Mark(), true
-				r.after[key] = cur
-			}
-			r.mu.Unlock()
-		}
-		return
-	}
-	since := run.UpdatedAt.Truncate(time.Second)
-	if !obs.At().IsZero() && obs.At().Before(since) {
-		since = obs.At() // the connector's clock behind the hub's: the late reply still counts for the new stretch
-	}
-	reopened, ok := s.reopenClubAgentRun(ctx, id, run, since)
-	if !ok {
-		return
-	}
-	if obs, explicit, ok = clubagentread.Observe(res, since); ok {
-		s.advanceClubAgentRun(ctx, id, reopened, obs, explicit)
-	}
-}
-
-// clubAgentLateTurn: a finished run's session, read again, says something after the run finished. The connector says
-// it is working, waiting or failed again; or its latest reply is not the one the run finished on (by the message read
-// then, or after a restart by the run's summary and time).
-func clubAgentLateTurn(run assistantwire.TodoExternalRun, after clubAgentAfter, obs clubagentread.Turn, explicit bool) bool {
-	if obs.Status() != assistantwire.TodoExternalRunStatusDone {
-		return explicit
-	}
-	if strings.TrimSpace(obs.Reply()) == "" {
-		return false
-	}
-	if after.known {
-		return obs.Mark() != after.mark
-	}
-	return clipRunesTo(oneLine(obs.Reply()), 300) != run.Summary && (obs.At().IsZero() || !obs.At().Before(run.UpdatedAt.Truncate(time.Second)))
-}
-
-// reopenClubAgentRun follows a finished run again as running, the way a new send to its session does (a terminal run
-// never moves back, so it is unlinked and linked again), as a stretch that began at since. false: the to-do moved on
-// meanwhile (finished, or a send or a person changed its run) or the run could not be linked.
-func (s *Service) reopenClubAgentRun(ctx context.Context, id string, run assistantwire.TodoExternalRun, since time.Time) (assistantwire.TodoExternalRun, bool) {
-	key := string(run.RunID)
-	cur, ok := s.todoNow(id)
-	if !ok || cur.DoneAt != nil || cur.ExternalRun == nil || *cur.ExternalRun != run {
-		return assistantwire.TodoExternalRun{}, false
-	}
-	if _, _, err := s.clearTodoExternalRun(ctx, id); err != nil {
-		s.logf("club agent %s: reopen on to-do %s: %v", key, id, err)
-		return assistantwire.TodoExternalRun{}, false
-	}
-	next := assistantwire.TodoExternalRun{
-		Source: clubAgentRunSource, RunID: run.RunID, Status: assistantwire.TodoExternalRunStatusRunning, UpdatedAt: s.nextClubAgentRunAt(id),
-	}
-	if _, _, err := s.putTodoExternalRun(ctx, id, next, externalRunUpsert); err != nil {
-		s.logf("club agent %s: reopen on to-do %s: %v", key, id, err)
-		return assistantwire.TodoExternalRun{}, false
-	}
-	s.noteClubAgentStretch(key, since)
-	s.logf("club agent %s: the session spoke after its run finished; following it again on to-do %s", key, id)
-	return next, true
-}
+func (h clubAgentHost) At(id string) time.Time          { return h.s.nextClubAgentRunAt(id) }
+func (h clubAgentHost) Summary(reply string) string     { return clipRunesTo(oneLine(reply), 300) }
+func (h clubAgentHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
