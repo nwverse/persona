@@ -918,7 +918,7 @@ func TestAssistantRecoveryCannotRestartOnTheOldNodeAfterHandover(t *testing.T) {
 	assistantRecoverySend = func(_ context.Context, n *Node, p *assistantProc, _, _ string, _ modelExecution) error {
 		close(entered)
 		<-release // the connection starts handing over before this send enters assistantSend's session lock
-		defer n.execution().Input.Take(p.id)()
+		defer n.execution().Writes().Take(p.id)()
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		if n.recoveries[p.id] == r && n.processes.Session(p.id) == nil {
@@ -1317,7 +1317,7 @@ func TestAssistantInterruptCancelsBeforeWaiting(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
 	n.recoveries = map[string]*assistantTurnRecovery{id: {running: true}}
-	unlock := n.execution().Input.Take(id) // another send holds the conversation
+	unlock := n.execution().Writes().Take(id) // another send holds the conversation
 	done := make(chan struct{})
 	go func() {
 		_ = n.assistantInterrupt(id)

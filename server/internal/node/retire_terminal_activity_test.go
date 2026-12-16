@@ -57,7 +57,7 @@ func TestAutomaticRetirementRechecksRunningAgent(t *testing.T) {
 					input <- err
 				}()
 				waitFor(t, "input queued after an interrupt", func() bool {
-					return !n.execution().Input.Idle(sidA, 0)
+					return !n.execution().Input().Idle(sidA, 0)
 				})
 				close(inspected)
 			})
@@ -138,7 +138,7 @@ func TestAutomaticTerminalCloseRechecksInputBeforeClosing(t *testing.T) {
 							input <- err
 						}()
 						waitFor(t, "input queued during terminal inspection", func() bool {
-							return !n.execution().Input.Idle(sidA, 0)
+							return !n.execution().Input().Idle(sidA, 0)
 						})
 					case "cancelled":
 						cancel()

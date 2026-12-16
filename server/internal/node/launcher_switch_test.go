@@ -949,7 +949,7 @@ func TestCdThen(t *testing.T) {
 // out holds the session's typing lock (stopping the agent it starts then would leave the switch for nothing).
 func TestStopRefusedAtOnceDuringASwitch(t *testing.T) {
 	n, _, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	unlock := n.execution().Input.Take(sidA) // the message carrying the switch out
+	unlock := n.execution().Writes().Take(sidA) // the message carrying the switch out
 	defer unlock()
 	done := n.markSwitching(sidA)
 	defer done()

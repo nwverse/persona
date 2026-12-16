@@ -215,7 +215,7 @@ func (n *Node) recordCodexHeldFailure(t *codexDesktopThread, msgs []codexDesktop
 			continue
 		}
 		ctx := i18n.With(context.Background(), m.lang)
-		n.execution().Deliveries.Replace(m.clientID, codexDesktopDeliveryError(ctx, err))
+		n.execution().Deliveries().Replace(m.clientID, codexDesktopDeliveryError(ctx, err))
 		if !maybeDelivered(err) {
 			if _, ok := n.echoes.record(id, m.clientID); ok {
 				n.echoes.forget(id, m.clientID)

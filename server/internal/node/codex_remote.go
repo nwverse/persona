@@ -1284,7 +1284,7 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 }
 
 func (n *Node) attachCodex(ctx context.Context, id string) error {
-	defer n.execution().Input.Take(id)()
+	defer n.execution().Writes().Take(id)()
 	c, _, err := n.codexOwnerCtx(ctx, id)
 	if err != nil {
 		return codexOwnerRefusal(err, "仅查看")
@@ -1616,7 +1616,7 @@ func (c *codexRemote) activeTurn(ctx context.Context, thread string) string {
 }
 
 func (n *Node) interruptCodex(ctx context.Context, id string) error {
-	defer n.execution().Input.Take(id)()
+	defer n.execution().Writes().Take(id)()
 	c, t, err := n.codexOwnerCtx(ctx, id)
 	if errors.Is(err, errCodexNoOwner) {
 		if src, ok := n.codexSource(id); ok && codexDesktopChat(src) {

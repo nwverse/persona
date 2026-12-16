@@ -429,7 +429,7 @@ func TestSetModelHonorsContextCancel(t *testing.T) {
 		}()
 
 		waitFor(t, "prompt typed before poll wait", func() bool {
-			_, ok := n.execution().Input.Recent("w1:p1")
+			_, ok := n.execution().Input().Recent("w1:p1")
 			return ok
 		})
 		readsBeforeCancel := len(f.trace("pane.read"))

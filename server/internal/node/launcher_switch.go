@@ -213,7 +213,7 @@ func (n *Node) launcherModes(ctx context.Context, id, launcher, from, model, mod
 	}
 	// One at a time with the messages: one carrying a switch out writes the record anew, and would drop a pick made
 	// meanwhile; this one waits for it, and is then taken against the launcher the agent runs on by then.
-	unlock := n.execution().Input.Take(id)
+	unlock := n.execution().Writes().Take(id)
 	own, _ := n.engineOwnLauncher(id, n.liveEngine(id))
 	// Off its launcher (again by then: a switch carried out meanwhile puts it back on), picking that launcher is the
 	// switch back to it, unless a switch to another one waits: that pick cancels it, as it does for an agent on it.
@@ -243,7 +243,7 @@ func (n *Node) launcherModes(ctx context.Context, id, launcher, from, model, mod
 	}
 	if err := n.setModes(ctx, id, mode, ""); err != nil {
 		// The request did not go through: the switch it recorded goes too, the one before it back.
-		unlock := n.execution().Input.Take(id)
+		unlock := n.execution().Writes().Take(id)
 		if cur := n.pendingSwitch(id); cur != nil && *cur == ps {
 			n.putPendingSwitch(id, before)
 		}
@@ -1014,7 +1014,7 @@ func (n *Node) awaitSwitch(ctx context.Context, id string) {
 	}
 	_ = n.starts.wait(ctx, id)
 	_ = n.switches().wait(ctx, id)
-	n.execution().Input.Take(id)() // the message's turn, whose switch registers only once it is under way
+	n.execution().Writes().Take(id)() // the message's turn, whose switch registers only once it is under way
 }
 
 // resumeTurn is the user's Resume of session id taking its turn: once no switch quits it, starts it again or holds it

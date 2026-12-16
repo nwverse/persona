@@ -204,14 +204,14 @@ func TestCheckPaneWaitsOutWhatWasJustTyped(t *testing.T) {
 	typed := screenFixture(t, "claude-2.1.312-typed-162.ansi") // the box shows "fix the flaky test"
 	f := &fakePane{screens: []string{typed, screenFixture(t, "claude-2.1.312-empty-162.ansi")}, clearAfter: 3}
 	n := &Node{hosts: herdrHosts(f.serve(t))}
-	n.execution().Input.Typed("w1:p1", "fix the flaky test\nand the second line of the message")
+	n.execution().Input().Typed("w1:p1", "fix the flaky test\nand the second line of the message")
 	if err := n.checkPane(context.Background(), "w1:p1", "claude", ""); err != nil {
 		t.Fatalf("our own message taken for a draft: %v", err)
 	}
 	// Someone else's draft in another pane is still a draft.
 	g := &fakePane{screens: []string{typed}}
 	m := &Node{hosts: herdrHosts(g.serve(t))}
-	m.execution().Input.Typed("w1:p2", "fix the flaky test")
+	m.execution().Input().Typed("w1:p2", "fix the flaky test")
 	if code, _ := refusalOf(t, m.checkPane(context.Background(), "w1:p1", "claude", "")); code != "input_draft" {
 		t.Fatalf("a draft in another pane: %s", code)
 	}

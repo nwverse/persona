@@ -889,7 +889,7 @@ type echoCheck struct {
 func (n *Node) checkEcho(ctx context.Context, id, clientMsgID string) echoCheck {
 	check := n.readEcho(ctx, id, clientMsgID)
 	if check.state == proto.EchoKnownUnseen {
-		previous, canRetry := n.execution().Deliveries.Completed(clientMsgID)
+		previous, canRetry := n.execution().Deliveries().Completed(clientMsgID)
 		if !canRetry {
 			return echoCheck{state: proto.EchoUnknown}
 		}

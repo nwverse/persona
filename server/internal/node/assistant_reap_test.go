@@ -88,7 +88,7 @@ func TestSweepAssistantsDoesNotReapAfterConcurrentActivity(t *testing.T) {
 		{
 			name: "assistantLife held mid-sweep",
 			inter: func(t *testing.T, n *Node, idleProc *assistantProc) (*assistantProc, *reapHookStdin, func()) {
-				unlock := n.execution().Life.Take(idleID)
+				unlock := n.assistantSessions().Life().Take(idleID)
 				return idleProc, idleProc.stdin.(*reapHookStdin), unlock
 			},
 		},

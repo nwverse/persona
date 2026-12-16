@@ -305,7 +305,7 @@ func TestRestoreModelLockHeldThenCancelled(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
 	p, counter := rsProc(rsID)
 	e.setProc(p)
-	unlock := e.n.execution().Life.Take(rsID)
+	unlock := e.n.assistantSessions().Life().Take(rsID)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { _, err := e.n.restoreModel(ctx, rsID); done <- err }()
@@ -508,7 +508,7 @@ func TestRestoreModelCancelledDuringReads(t *testing.T) {
 	var heldDuring bool
 	e.fh.mu.Lock()
 	e.fh.onModel = func() {
-		if unlock, ok := e.n.execution().Life.TryTake(rsID); ok {
+		if unlock, ok := e.n.assistantSessions().Life().TryTake(rsID); ok {
 			unlock()
 		} else {
 			heldDuring = true
@@ -546,7 +546,7 @@ func TestCompactIdleTakesTurns(t *testing.T) {
 	e := newRestoreEnv(t, rsUser)
 	p, c := rsProc(rsID)
 	e.setProc(p)
-	unlock := e.n.execution().Life.Take(rsID)
+	unlock := e.n.assistantSessions().Life().Take(rsID)
 	e.n.compactIdle(p)
 	unlock()
 	if _, writes := c.counts(); writes != 0 {

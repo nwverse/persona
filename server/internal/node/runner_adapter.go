@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
@@ -169,7 +168,7 @@ func (k *assistantKeeper) handOffRunners(procs []*assistantProc) []*assistantPro
 	}
 	leases := k.runnerLeases()
 	outcomes := map[string]string{}
-	var runners []sessionexec.Runner
+	host := runnerExit(dataDir)
 	handed := make([]bool, len(procs))
 	for i, p := range procs {
 		if p.runner == nil {
@@ -184,22 +183,18 @@ func (k *assistantKeeper) handOffRunners(procs []*assistantProc) []*assistantPro
 			continue
 		}
 		r := p.runner
-		runners = append(runners, sessionexec.Runner{
-			Session: p.id, Conv: sessionhost.ConvID(r.conv), Runtime: r.runtime,
-			Detach: func() (uint64, bool) {
-				cursor, ok := r.handOff(runnerHandoverWithin)
-				if ok {
-					handed[i] = true
-					liveAssistants.Delete(p)
-				}
-				return cursor, ok
-			},
-			Encode: func(cursor uint64) ([]byte, error) {
+		host.Track(p.id, sessionhost.ConvID(r.conv), r.runtime, func() (uint64, bool) {
+			cursor, ok := r.handOff(runnerHandoverWithin)
+			if ok {
+				handed[i] = true
+				liveAssistants.Delete(p)
+			}
+			return cursor, ok
+		},
+			func(cursor uint64) ([]byte, error) {
 				return runnerRuntimeOf(r.runtime).handOff(dataDir, p, cursor, leases)
-			},
-		})
+			})
 	}
-	host := runnerExit(dataDir, runners)
 	runRunnerExit(dataDir, updateID, host, handoverWriteHosts(host, exitHerdr(procs)), outcomes)
 	var rest []*assistantProc
 	for i, p := range procs {

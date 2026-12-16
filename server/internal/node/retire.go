@@ -77,7 +77,7 @@ func (n *Node) retire(ctx context.Context, id string, closeTerminal, afterExit b
 	if guard.Active && !guard.HasExpectedRev && guard.ExpectedUpdatedAt.IsZero() {
 		return false, refusal(notRetirable, "guarded retire requires activity version or timestamp", nil)
 	}
-	release := n.execution().Recovery.Take(id)
+	release := n.execution().Recovery().Take(id)
 	defer release()
 	if err := n.resolveStopRuntime(ctx, id); err != nil {
 		return false, err
@@ -317,7 +317,7 @@ func (n *Node) closeIdleTerminal(ctx context.Context, id string, cause proto.Sto
 		stopped, err = n.stopWithGuard(ctx, id, true, cause, true)
 		return stopped, false, err
 	}
-	release := n.execution().Recovery.Take(id)
+	release := n.execution().Recovery().Take(id)
 	defer release()
 	if err := ctx.Err(); err != nil {
 		return false, false, err
@@ -350,7 +350,7 @@ func (n *Node) checkAutomaticStop(ctx context.Context, id string) error {
 	if err := admissionFrom(ctx).Check(); err != nil {
 		return err
 	}
-	if !n.execution().Input.Idle(id, stopInputIdle) {
+	if !n.execution().Input().Idle(id, stopInputIdle) {
 		return refusal(notRetirable, "input is pending or was received within the last 10 minutes", nil)
 	}
 	return nil
@@ -363,7 +363,7 @@ func (n *Node) closeExitedChecked(ctx context.Context, id string, before func() 
 	if err := n.switchingRefusal(id); err != nil {
 		return false, err
 	}
-	unlock := n.execution().Input.Take(id)
+	unlock := n.execution().Writes().Take(id)
 	defer unlock()
 	if before != nil {
 		if err := before(); err != nil {
@@ -456,7 +456,7 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	if err != nil {
 		return false, err
 	}
-	release := n.execution().Recovery.Take(id)
+	release := n.execution().Recovery().Take(id)
 	defer release()
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -604,7 +604,7 @@ func (n *Node) stoppable(id string, retire bool) (unlock func(), a host.Agent, o
 		// minutes: stopping the agent it starts then would leave the switch for nothing (launcher_switch.go).
 		return no(notRetirable, "still starting")
 	}
-	unlock = n.execution().Input.Take(id) // not while a message is on its way in (a send may be resuming it right now)
+	unlock = n.execution().Writes().Take(id) // not while a message is on its way in (a send may be resuming it right now)
 	fail := func(code, why string) (func(), host.Agent, bool, error) {
 		unlock()
 		return no(code, why)

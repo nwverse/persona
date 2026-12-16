@@ -58,7 +58,7 @@ func TestClearSegmentInterrupt(t *testing.T) {
 				delete(f.results, "thread/backgroundTerminals/list")
 				f.mu.Unlock()
 			case "concurrent send":
-				defer n.execution().Input.Take(testThread)()
+				defer n.execution().Writes().Take(testThread)()
 			}
 			if tc.code == "" {
 				go func() {

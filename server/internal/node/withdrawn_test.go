@@ -244,7 +244,7 @@ func TestNotWithdrawn(t *testing.T) {
 			}
 			n, _ := withdrawNode(t, sim, c.lines)
 			if c.hold {
-				unlock := n.execution().Input.Take(withdrawID)
+				unlock := n.execution().Writes().Take(withdrawID)
 				defer unlock()
 			}
 			if decided := n.lookOnce(withdrawID, "w1:p1"); decided == c.again {

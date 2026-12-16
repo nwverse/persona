@@ -14,11 +14,11 @@ import (
 func TestLeaseChangesWhileQueued(t *testing.T) {
 	var d Directory
 	route := proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: "pane"}
-	a, err := d.Routes.Admit("s", route, "a:1")
+	a, err := d.Routes().Admit("s", route, "a:1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	release := d.Input.Take("s")
+	release := d.Writes().Take("s")
 	entered := make(chan struct{})
 	done := make(chan error)
 	go func() {
@@ -29,18 +29,18 @@ func TestLeaseChangesWhileQueued(t *testing.T) {
 		done <- err
 	}()
 	<-entered
-	if d.Input.Idle("s", 0) {
+	if d.Input().Idle("s", 0) {
 		t.Fatal("stop overtook waiting input")
 	}
-	other := d.Input.Take("other")
-	d.Routes.Advance("s", proto.SessionRouteRef{}, "a:2")
+	other := d.Writes().Take("other")
+	d.Routes().Advance("s", proto.SessionRouteRef{}, "a:2")
 	release()
 	var e *rpc.Error
 	if err := <-done; !errors.As(err, &e) || e.Code != proto.CodeStaleRoute || DeliveredOf(e) != "none" {
 		t.Fatalf("stale send: %v", err)
 	}
 	other()
-	if !d.Input.Idle("s", 0) {
+	if !d.Input().Idle("s", 0) {
 		t.Fatal("leaked input reservation")
 	}
 }
@@ -146,19 +146,19 @@ func TestConnectionReplacementInvalidatesOutstandingOperations(t *testing.T) {
 }
 
 func TestStopRequiresRetirementBeforeAllowingSupervisorResume(t *testing.T) {
-	stop := Stop{Cause: proto.StopIdle, CloseTerminal: true}
-	if _, err := stop.Resolve(true); err == nil {
+	cause, retire := proto.StopIdle, false
+	if _, err := ResolveStop(cause, retire, true, true); err == nil {
 		t.Fatal("automatic stop without retirement")
 	}
-	if cause, err := stop.Resolve(false); err != nil || cause != proto.StopUser {
+	if cause, err := ResolveStop(cause, retire, true, false); err != nil || cause != proto.StopUser {
 		t.Fatalf("ordinary stop: %q %v", cause, err)
 	}
-	stop.Retire = true
-	if cause, err := stop.Resolve(true); err != nil || cause != proto.StopIdle {
+	retire = true
+	if cause, err := ResolveStop(cause, retire, true, true); err != nil || cause != proto.StopIdle {
 		t.Fatalf("idle stop: %q %v", cause, err)
 	}
-	stop.Cause = proto.StopRestart
-	if _, err := stop.Resolve(true); err == nil {
+	cause = proto.StopRestart
+	if _, err := ResolveStop(cause, retire, true, true); err == nil {
 		t.Fatal("restart closed a terminal")
 	}
 }

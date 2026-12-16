@@ -24,7 +24,7 @@ func (n *Node) admitSession(ctx context.Context, id string, params json.RawMessa
 	if p.Epoch == "" && n.logical == nil {
 		return ctx, nil
 	}
-	a, err := n.execution().Routes.Admit(id, p.Route, p.Epoch)
+	a, err := n.execution().Routes().Admit(id, p.Route, p.Epoch)
 	if err != nil {
 		return ctx, err
 	}

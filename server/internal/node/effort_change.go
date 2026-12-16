@@ -157,7 +157,7 @@ func (n *Node) wakeEffortChange(s *proto.Session) {
 }
 
 func (n *Node) tryEffortChange(id string) {
-	unlock, ok := n.execution().Input.TryTake(id)
+	unlock, ok := n.execution().Writes().TryTake(id)
 	if !ok {
 		return
 	}

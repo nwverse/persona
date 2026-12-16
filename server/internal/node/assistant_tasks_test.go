@@ -805,7 +805,7 @@ func TestCodexRecoveryRechecksInventoryAtDetach(t *testing.T) {
 			hub.mu.Unlock()
 			recovery := &assistantTurnRecovery{}
 			n.recoveries = map[string]*assistantTurnRecovery{p.id: recovery}
-			unlock := n.execution().Life.Take(p.id)
+			unlock := n.assistantSessions().Life().Take(p.id)
 			var releaseOnce sync.Once
 			release := func() { releaseOnce.Do(unlock) }
 			defer release()
@@ -910,7 +910,7 @@ func TestCodexOrdinarySendPreservesConcurrentTaskInventory(t *testing.T) {
 	selected := &taskSelectionHookContext{Context: ctx, onSelection: func() {
 		conn.commitTaskSync(0, want, nil)
 	}}
-	unlock := n.execution().Life.Take(p.id)
+	unlock := n.assistantSessions().Life().Take(p.id)
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(unlock) }
 	defer release()

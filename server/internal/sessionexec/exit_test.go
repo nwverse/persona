@@ -20,13 +20,13 @@ func TestExitOwnershipAndCursors(t *testing.T) {
 	for _, written := range []bool{true, false} {
 		inputs := handover.NewInSeqTracker()
 		inputs.Restore("key", 17)
-		h := ExitHost{Host: inventory{}, Inputs: inputs, Logf: t.Logf, Companions: func() CompanionSnapshot {
+		h := NewExitHost(inventory{}, inputs, func() CompanionSnapshot {
 			return func(map[sessionhost.ConvID]sessionhost.Hosted) ([]sessionhost.Hosted, []string) {
 				return []sessionhost.Hosted{{Conv: "helper", Companion: true}}, nil
 			}
-		}}
+		}, t.Logf)
 		for _, id := range []string{"key", "broken", "absent", "local"} {
-			h.Runners = append(h.Runners, Runner{Session: "s-" + id, Conv: sessionhost.ConvID(id), Runtime: "test", Detach: func() (uint64, bool) { return 41, id != "local" }, Encode: func(seq uint64) ([]byte, error) {
+			h.Track("s-"+id, sessionhost.ConvID(id), "test", func() (uint64, bool) { return 41, id != "local" }, func(seq uint64) ([]byte, error) {
 				if id == "broken" {
 					return nil, errors.New("encoding failed")
 				}
@@ -34,7 +34,7 @@ func TestExitOwnershipAndCursors(t *testing.T) {
 					t.Fatal("encoded an unowned entry or wrong cursor")
 				}
 				return []byte("state"), nil
-			}})
+			})
 		}
 		entries, err := h.List(t.Context())
 		if err != nil || len(entries) != 2 || string(entries[0].AdapterBlob) != "state" {

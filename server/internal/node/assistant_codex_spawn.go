@@ -349,4 +349,4 @@ func (p codexSparePort) AbandonFreshStart(id string) {
 	p.n.mu.Unlock()
 }
 
-func (p codexSparePort) Lock(id string) func() { return p.n.execution().Life.Take(id) }
+func (p codexSparePort) Lock(id string) func() { return p.n.assistantSessions().Life().Take(id) }

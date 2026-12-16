@@ -368,8 +368,8 @@ func (n *Node) assistantStopBackgroundTasks(ctx context.Context, id string) ([]s
 	if id == "" {
 		return nil, errors.New("session_id is required")
 	}
-	defer n.execution().Input.Take(id)()
-	defer n.execution().Life.Take(id)()
+	defer n.execution().Writes().Take(id)()
+	defer n.assistantSessions().Life().Take(id)()
 	n.mu.Lock()
 	p := n.processes.Session(id)
 	n.mu.Unlock()

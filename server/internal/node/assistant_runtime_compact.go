@@ -50,7 +50,7 @@ func (n *Node) assistantCompactRuntime(ctx context.Context, id string, onlyRunni
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	defer n.execution().Input.Take(id)()
+	defer n.execution().Writes().Take(id)()
 	if err := ctx.Err(); err != nil {
 		return err
 	}

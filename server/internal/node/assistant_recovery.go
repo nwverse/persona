@@ -733,7 +733,7 @@ func (n *Node) runAssistantRecovery(p *assistantProc, r *assistantTurnRecovery, 
 // finishAssistantRecoveryOnExit waits for an in-flight send before treating a process exit as final. A failed starter
 // may be replaced by assistantSend's own missing-command retry; its old exit event must not clear the replacement's recovery.
 func (n *Node) finishAssistantRecoveryOnExit(p *assistantProc, r *assistantTurnRecovery) {
-	defer n.execution().Input.Take(p.id)()
+	defer n.execution().Writes().Take(p.id)()
 	n.mu.Lock()
 	current := n.processes.Session(p.id)
 	valid := n.recoveries[p.id] == r

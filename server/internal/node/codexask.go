@@ -851,13 +851,13 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 		return fmt.Errorf("question cancellation is unavailable through this Codex answer route")
 	}
 	if waitUntilIdle {
-		unlock, ok := n.execution().Input.TryTake(session)
+		unlock, ok := n.execution().Writes().TryTake(session)
 		if !ok {
 			return codexAnswerWaiting("Another delivery is using this Agent.", "delivery_busy")
 		}
 		defer unlock()
 	} else {
-		defer n.execution().Input.Take(session)()
+		defer n.execution().Writes().Take(session)()
 	}
 	var card *codexCard
 	if !createdAt.IsZero() {

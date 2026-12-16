@@ -490,7 +490,7 @@ func sendWhileItSettles(t *testing.T, n *Node, p *assistantProc, params map[stri
 		sent <- answer{out, err}
 	}()
 	waitFor(t, "the send to wait for the process", func() bool {
-		unlock, free := n.execution().Life.TryTake(roundConversation)
+		unlock, free := n.assistantSessions().Life().TryTake(roundConversation)
 		if free {
 			unlock()
 		}

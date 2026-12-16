@@ -14,18 +14,28 @@ import (
 // Directory separates input, startup and recovery. A start may need to
 // supply its own first prompt before queued user input can run.
 type Directory struct {
-	Connection ConnectionRef[context.Context]
-	Routes     Routes
-	Input      Input
-	Recovery   Queue
-	Deliveries Deliveries
+	connection ConnectionRef[context.Context]
+	routes     Routes
+	input      Input
+	writes     Queue
+	recovery   Queue
+	deliveries Deliveries
 	order      Queue
 }
+
+func (d *Directory) Connect(ctx context.Context) *Binding[context.Context] {
+	return d.connection.Bind(ctx)
+}
+func (d *Directory) Routes() *Routes         { return &d.routes }
+func (d *Directory) Input() *Input           { return &d.input }
+func (d *Directory) Writes() *Queue          { return &d.writes }
+func (d *Directory) Recovery() *Queue        { return &d.recovery }
+func (d *Directory) Deliveries() *Deliveries { return &d.deliveries }
 
 // Begin records arrival before a potentially slow startup. Check the lease
 // after waiting and before allowing any input to reach the adapter.
 func (d *Directory) Begin(ctx context.Context, id string, a Admission, ready func() error) (func(), error) {
-	finish := d.Input.Arrive(id)
+	finish := d.input.Arrive(id)
 	leave, err := d.order.Enter(ctx, id)
 	if err != nil {
 		finish()
@@ -38,7 +48,7 @@ func (d *Directory) Begin(ctx context.Context, id string, a Admission, ready fun
 			return nil, err
 		}
 	}
-	release, err := d.Input.Enter(ctx, id)
+	release, err := d.writes.Enter(ctx, id)
 	if err != nil {
 		finish()
 		return nil, err
@@ -118,16 +128,21 @@ func (q *Queue) Enter(ctx context.Context, id string) (func(), error) {
 }
 
 type Input struct {
-	Now func() time.Time
-	Queue
+	clock    func() time.Time
 	mu       sync.Mutex
 	activity map[string]activity
 	last     map[string]typedText
 }
 
+func (t *Input) UseClock(clock func() time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.clock = clock
+}
+
 func (t *Input) now() time.Time {
-	if t.Now != nil {
-		return t.Now()
+	if t.clock != nil {
+		return t.clock()
 	}
 	return time.Now()
 }
@@ -141,6 +156,7 @@ func (t *Input) Arrive(id string) func() {
 	t.change(id, 1)
 	return func() { t.change(id, -1) }
 }
+
 func (t *Input) change(id string, delta int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

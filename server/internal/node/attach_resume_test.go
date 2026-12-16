@@ -541,7 +541,7 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	old := r.node.Load()
 	first := old.logical
 	d := old.execution()
-	if err := d.Deliveries.Once("accepted", func() error { return nil }); err != nil {
+	if err := d.Deliveries().Once("accepted", func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	m, c := net.Pipe()
@@ -562,7 +562,7 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	if next.execution() != d {
 		t.Fatal("replacement lost the resident session directory")
 	}
-	if err := next.execution().Deliveries.Once("accepted", func() error { t.Fatal("resent accepted input"); return nil }); err != nil {
+	if err := next.execution().Deliveries().Once("accepted", func() error { t.Fatal("resent accepted input"); return nil }); err != nil {
 		t.Fatal(err)
 	}
 }

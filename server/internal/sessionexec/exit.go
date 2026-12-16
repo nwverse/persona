@@ -9,14 +9,14 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
 )
 
-// Runner supplies the two adapter operations needed at exit. A successful
+// A runner supplies the two adapter operations needed at exit. A successful
 // detach relinquishes the old reader, even if encoding subsequently fails.
-type Runner struct {
-	Session string
-	Conv    sessionhost.ConvID
-	Runtime string
-	Detach  func() (uint64, bool)
-	Encode  func(uint64) ([]byte, error)
+type runner struct {
+	session string
+	conv    sessionhost.ConvID
+	runtime string
+	detach  func() (uint64, bool)
+	encode  func(uint64) ([]byte, error)
 }
 
 type CompanionSnapshot func(map[sessionhost.ConvID]sessionhost.Hosted) ([]sessionhost.Hosted, []string)
@@ -25,15 +25,32 @@ type CompanionSnapshot func(map[sessionhost.ConvID]sessionhost.Hosted) ([]sessio
 // lists and detaches serially, then publishes its snapshot at Spawn. Results
 // are read only after that signal or Run's return. Rollback lists the base host.
 type ExitHost struct {
-	sessionhost.Host
-	Runners    []Runner
-	Inputs     *handover.InSeqTracker
-	Companions func() CompanionSnapshot
-	Logf       func(string, ...any)
+	base       sessionhost.Host
+	runners    []runner
+	inputs     *handover.InSeqTracker
+	companions func() CompanionSnapshot
+	logf       func(string, ...any)
 
 	cursors  map[sessionhost.ConvID]sessionhost.Cursor
 	detached map[sessionhost.ConvID]string
 	release  []string
+}
+
+func NewExitHost(base sessionhost.Host, inputs *handover.InSeqTracker, companions func() CompanionSnapshot, logf func(string, ...any)) *ExitHost {
+	return &ExitHost{base: base, inputs: inputs, companions: companions, logf: logf}
+}
+
+// Track adds one eligible reader before the coordinator starts its snapshot.
+func (h *ExitHost) Track(session string, conv sessionhost.ConvID, runtime string, detach func() (uint64, bool), encode func(uint64) ([]byte, error)) {
+	h.runners = append(h.runners, runner{session, conv, runtime, detach, encode})
+}
+
+func (h *ExitHost) Kind() sessionhost.Kind { return h.base.Kind() }
+func (h *ExitHost) Launch(ctx context.Context, s sessionhost.LaunchSpec) (sessionhost.Ref, error) {
+	return h.base.Launch(ctx, s)
+}
+func (h *ExitHost) Release(ctx context.Context, r sessionhost.Ref, why string) error {
+	return h.base.Release(ctx, r, why)
 }
 
 func (h *ExitHost) List(ctx context.Context) ([]sessionhost.Hosted, error) {
@@ -41,49 +58,49 @@ func (h *ExitHost) List(ctx context.Context) ([]sessionhost.Hosted, error) {
 		return nil, err
 	}
 	if h.cursors != nil {
-		return h.Host.List(ctx)
+		return h.base.List(ctx)
 	}
 	h.cursors = map[sessionhost.ConvID]sessionhost.Cursor{}
 	h.detached = map[sessionhost.ConvID]string{}
-	companions := h.Companions()
+	companions := h.companions()
 	// Each reader can take the entire drain window.
 	type result struct {
 		cursor uint64
 		ok     bool
 	}
-	results := make([]result, len(h.Runners))
+	results := make([]result, len(h.runners))
 	var wg sync.WaitGroup
-	for i, r := range h.Runners {
-		wg.Go(func() { results[i].cursor, results[i].ok = r.Detach() })
+	for i, r := range h.runners {
+		wg.Go(func() { results[i].cursor, results[i].ok = r.detach() })
 	}
 	wg.Wait()
-	listed, err := h.Host.List(ctx)
+	listed, err := h.base.List(ctx)
 	if err != nil {
-		h.Logf("runner handover: list the runners: %v", err)
+		h.logf("runner handover: list the runners: %v", err)
 	}
 	disk := make(map[sessionhost.ConvID]sessionhost.Hosted, len(listed))
 	for _, e := range listed {
 		disk[e.Conv] = e
 	}
 	var entries []sessionhost.Hosted
-	for i, r := range h.Runners {
+	for i, r := range h.runners {
 		x := results[i]
 		if !x.ok {
 			continue
 		}
-		h.detached[r.Conv] = r.Session
-		e, ok := disk[r.Conv]
+		h.detached[r.conv] = r.session
+		e, ok := disk[r.conv]
 		if !ok {
-			h.Logf("runner %s missing from inventory after detach", r.Conv)
+			h.logf("runner %s missing from inventory after detach", r.conv)
 			continue
 		}
-		blob, err := r.Encode(x.cursor)
+		blob, err := r.encode(x.cursor)
 		if err != nil {
-			h.Logf("runner %s: encode handover: %v", r.Conv, err)
+			h.logf("runner %s: encode handover: %v", r.conv, err)
 			continue
 		}
-		e.Runtime, e.AdapterBlob = r.Runtime, blob
-		e.OutSeq, e.InSeq = x.cursor, h.Inputs.Written(r.Conv)
+		e.Runtime, e.AdapterBlob = r.runtime, blob
+		e.OutSeq, e.InSeq = x.cursor, h.inputs.Written(r.conv)
 		h.cursors[e.Conv] = e.Cursor()
 		entries = append(entries, e)
 	}
@@ -130,11 +147,11 @@ func (h *ExitHost) Attach(ctx context.Context, ref sessionhost.Ref, c sessionhos
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return h.Host.Attach(ctx, ref, c)
+	return h.base.Attach(ctx, ref, c)
 }
 func (h *ExitHost) Probe(ctx context.Context, ref sessionhost.Ref) (sessionhost.Health, error) {
 	if err := ctx.Err(); err != nil {
 		return sessionhost.Health{}, err
 	}
-	return h.Host.Probe(ctx, ref)
+	return h.base.Probe(ctx, ref)
 }

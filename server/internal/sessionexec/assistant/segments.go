@@ -13,10 +13,14 @@ import (
 )
 
 type Sessions struct {
-	sessionexec.Directory
-	Life     sessionexec.Queue
-	Segments Segments
+	execution sessionexec.Directory
+	life      sessionexec.Queue
+	segments  Segments
 }
+
+func (s *Sessions) Execution() *sessionexec.Directory { return &s.execution }
+func (s *Sessions) Life() *sessionexec.Queue          { return &s.life }
+func (s *Sessions) Segments() *Segments               { return &s.segments }
 
 // Segments serializes changes to a segment's authority. Restores of an
 // active segment can overlap. A retirement excludes them until committed.
@@ -48,18 +52,21 @@ func (s *Segments) Record(id, client string) {
 	}
 	s.receipts[id], _ = Append(s.receipts[id], client)
 }
+
 func (s *Segments) Accepted(id, client string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Contains(s.receipts[id], client)
 }
+
 func (s *Segments) Snapshot() map[string][]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return maps.Clone(s.receipts) // Append never mutates a published slice.
 }
 
-func (s *Segments) Retire(id string) (func(), bool)  { return s.reserve(id, -1) }
+func (s *Segments) Retire(id string) (func(), bool) { return s.reserve(id, -1) }
+
 func (s *Segments) Restore(id string) (func(), bool) { return s.reserve(id, 1) }
 
 func (s *Segments) reserve(id string, delta int) (func(), bool) {

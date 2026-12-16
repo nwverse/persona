@@ -432,7 +432,7 @@ func TestRunAgySwitchCommandHonorsContextCancel(t *testing.T) {
 		}()
 
 		waitFor(t, "prompt typed before poll wait", func() bool {
-			_, ok := n.execution().Input.Recent(agyTestPane)
+			_, ok := n.execution().Input().Recent(agyTestPane)
 			return ok
 		})
 		cancel()

@@ -32,7 +32,7 @@ func (n *Node) recordSegmentInput(sessionID, clientMsgID string) {
 	if sessionID == "" || clientMsgID == "" {
 		return
 	}
-	n.execution().Segments.Record(sessionID, clientMsgID)
+	n.assistantSessions().Segments().Record(sessionID, clientMsgID)
 	if n.state != nil {
 		n.state.update(sessionID, func(st *sessionState) bool {
 			next, changed := assistant.Append(st.SegmentInputs, clientMsgID)
@@ -49,7 +49,7 @@ func (n *Node) segmentInputAccepted(sessionID, clientMsgID string) bool {
 	if sessionID == "" || clientMsgID == "" {
 		return false
 	}
-	if n.execution().Segments.Accepted(sessionID, clientMsgID) {
+	if n.assistantSessions().Segments().Accepted(sessionID, clientMsgID) {
 		return true
 	}
 	if n.state != nil {
@@ -66,7 +66,7 @@ func (n *Node) flushSegmentInputs() {
 	if n.state == nil {
 		return
 	}
-	pending := n.execution().Segments.Snapshot()
+	pending := n.assistantSessions().Segments().Snapshot()
 	for sid, ids := range pending {
 		n.state.update(sid, func(st *sessionState) bool {
 			merged := assistant.Merge(st.SegmentInputs, ids)
@@ -211,7 +211,7 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	if method == "assistant.segment.receipt" {
 		return map[string]any{"unknown": true}, nil
 	}
-	if !n.execution().Segments.Start(operation) {
+	if !n.assistantSessions().Segments().Start(operation) {
 		return map[string]any{"unknown": true}, nil
 	}
 	// The preparation API accepts no input. The manager's role policy (supervision_instructions) is kept: the first
@@ -279,22 +279,22 @@ func (n *Node) assistantSegmentRetire(ctx context.Context, id string, epoch, sup
 	if err := n.segmentEpochRefusal(ctx, id, epoch, false); err != nil {
 		return nil, err
 	}
-	segUnlock, ok := n.execution().Segments.Retire(id)
+	segUnlock, ok := n.assistantSessions().Segments().Retire(id)
 	if !ok {
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 	}
 	defer segUnlock()
-	unlock, ok := n.execution().Input.TryTake(id)
+	unlock, ok := n.execution().Writes().TryTake(id)
 	if !ok {
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 	}
 	defer unlock()
-	life, ok := n.execution().Life.TryTake(id)
+	life, ok := n.assistantSessions().Life().TryTake(id)
 	if !ok {
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 	}
 	defer life()
-	if n.segmentHasInteraction(id) || !n.execution().Input.Idle(id, 0) || n.runtimes.activeCompaction(id) != nil {
+	if n.segmentHasInteraction(id) || !n.execution().Input().Idle(id, 0) || n.runtimes.activeCompaction(id) != nil {
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "assistant-conversation_segments.busy"), nil)
 	}
 	n.mu.Lock()
@@ -314,7 +314,7 @@ func (n *Node) assistantSegmentRetire(ctx context.Context, id string, epoch, sup
 		}
 	}
 	// A card or input can arrive while the runtime is answering the background inventory probe.
-	if n.segmentHasInteraction(id) || !n.execution().Input.Idle(id, 0) {
+	if n.segmentHasInteraction(id) || !n.execution().Input().Idle(id, 0) {
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "assistant-conversation_segments.busy"), nil)
 	}
 	if err := n.markAssistantSegmentRetired(ctx, id, epoch, process); err != nil {
@@ -368,7 +368,7 @@ func (n *Node) assistantSegmentRestore(ctx context.Context, id string, epoch int
 	if err := n.segmentEpochRefusal(ctx, id, epoch, true); err != nil {
 		return nil, err
 	}
-	segUnlock, ok := n.execution().Segments.Restore(id)
+	segUnlock, ok := n.assistantSessions().Segments().Restore(id)
 	if !ok {
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 	}
@@ -386,12 +386,12 @@ func (n *Node) assistantSegmentRestore(ctx context.Context, id string, epoch int
 	// The segment is currently retired: guard lifting SegmentRetired with typing
 	// and assistantLife so restoration cannot interleave with a close, compaction,
 	// or interrupt running on the retired session.
-	unlock, ok := n.execution().Input.TryTake(id)
+	unlock, ok := n.execution().Writes().TryTake(id)
 	if !ok {
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 	}
 	defer unlock()
-	life, ok := n.execution().Life.TryTake(id)
+	life, ok := n.assistantSessions().Life().TryTake(id)
 	if !ok {
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 	}

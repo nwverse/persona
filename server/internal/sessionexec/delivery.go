@@ -42,13 +42,13 @@ type Receipt struct {
 
 const sentTTL = 10 * time.Minute
 
-// once runs send for a client_msg_id at most once: a retry waits for a send in flight and returns its outcome, or
+// Once runs send for a client_msg_id at most once: a retry waits for a send in flight and returns its outcome, or
 // succeeds at once after a delivered one. Refused sends (nothing typed) are forgotten, so their retry runs again.
 func (l *Deliveries) Once(id string, send func() error) error {
 	return l.OnceReplacing(id, nil, send)
 }
 
-// completed returns the cached attempt and whether it can be replaced after an echo check. An in-flight or
+// Completed returns the cached attempt and whether it can be replaced after an echo check. An in-flight or
 // acknowledged send may still be written to the transcript later.
 func (l *Deliveries) Completed(id string) (*Receipt, bool) {
 	l.mu.Lock()

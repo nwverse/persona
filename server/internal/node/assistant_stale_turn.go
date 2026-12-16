@@ -267,7 +267,7 @@ func (n *Node) maybeProbeStaleCodexTurn(p *assistantProc) {
 	p.mu.Lock()
 	p.cx.mu.Lock()
 	now := time.Now()
-	due := n.canReconcileCodexTurnLocked(p) && !p.staleProbing && n.execution().Input.Idle(p.id, 0) &&
+	due := n.canReconcileCodexTurnLocked(p) && !p.staleProbing && n.execution().Input().Idle(p.id, 0) &&
 		p.quiet() >= assistantStaleTurn && now.Sub(p.staleLooked) >= assistantStaleRecheck
 	turn := staleCodexTurn{id: p.cx.turnID, out: p.lastOut.Load()}
 	if due {
@@ -313,7 +313,7 @@ func (n *Node) probeStaleCodexTurn(p *assistantProc, turn staleCodexTurn) {
 }
 
 func (n *Node) reconcileQuietCodexTurn(p *assistantProc, turn staleCodexTurn) {
-	unlock, ok := n.execution().Input.TryTake(p.id)
+	unlock, ok := n.execution().Writes().TryTake(p.id)
 	if !ok {
 		return
 	}
@@ -337,7 +337,7 @@ func (n *Node) recycleQuietCodexTurn(p *assistantProc, turn staleCodexTurn) {
 	if !p.cx.syncTasks(ctx) {
 		return
 	}
-	unlock, ok := n.execution().Input.TryTake(p.id)
+	unlock, ok := n.execution().Writes().TryTake(p.id)
 	if !ok {
 		return
 	}
@@ -370,7 +370,7 @@ func (n *Node) withQuietCodexTurn(p *assistantProc, turn staleCodexTurn, commit 
 	p.cx.mu.Lock()
 	defer p.cx.mu.Unlock()
 	return n.canReconcileCodexTurnLocked(p) && p.cx.turnID == turn.id && p.lastOut.Load() == turn.out &&
-		p.quiet() >= assistantStaleTurn && n.execution().Input.CommitIdle(p.id, commit)
+		p.quiet() >= assistantStaleTurn && n.execution().Input().CommitIdle(p.id, commit)
 }
 
 func (p *assistantProc) finishQuietCodexTurnLocked() {

@@ -32,7 +32,7 @@ func (n *Node) closeAbandonedCodex(ctx context.Context, key string) error {
 	if !pending {
 		return nil
 	}
-	defer n.execution().Input.Take("codex-cleanup:" + key)()
+	defer n.execution().Writes().Take("codex-cleanup:" + key)()
 	for {
 		n.mu.Lock()
 		starts := slices.Clone(n.codexAbandoned[key])

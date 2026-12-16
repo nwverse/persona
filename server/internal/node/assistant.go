@@ -1390,7 +1390,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// One at a time with restoreModel and compactions on this conversation's process (model_restore.go): a restore
 	// either sees the process this send made busy, or this send starts a new one after the restore closed it.
 	lockedID := id
-	defer n.execution().Life.Take(lockedID)()
+	defer n.assistantSessions().Life().Take(lockedID)()
 	timing.mark("lifecycle_locked", true)
 	n.mu.Lock()
 	p = n.processes.Session(id)
@@ -2532,7 +2532,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				if p.cacheWarmTripped() {
 					go func() {
 						n := p.ownerOr(n)
-						defer n.execution().Life.Take(p.id)()
+						defer n.assistantSessions().Life().Take(p.id)()
 						n.recycleTrippedCacheWarm(p)
 					}()
 				}

@@ -52,7 +52,7 @@ func (n *Node) onRouteFenceEvent(event string, params json.RawMessage) bool {
 	if p.Route != nil && p.Route.Valid() {
 		route = *p.Route
 	}
-	n.execution().Routes.Advance(n.resolveAlias(p.SessionID), route, p.Epoch)
+	n.execution().Routes().Advance(n.resolveAlias(p.SessionID), route, p.Epoch)
 	return true
 }
 

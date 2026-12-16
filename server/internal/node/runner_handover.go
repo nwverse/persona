@@ -313,8 +313,8 @@ func runnerHandoverArmed() (bool, string, string) {
 // which then takes its sessions back from the same snapshot (handover.Coordinator's rollback).
 var runnerExitWait = 10 * time.Minute
 
-func runnerExit(dataDir string, runners []sessionexec.Runner) *sessionexec.ExitHost {
-	return &sessionexec.ExitHost{Host: runnerSessionHost{dataDir: dataDir}, Runners: runners, Inputs: runnerInputs, Companions: handOffCompanions, Logf: log.Printf}
+func runnerExit(dataDir string) *sessionexec.ExitHost {
+	return sessionexec.NewExitHost(runnerSessionHost{dataDir: dataDir}, runnerInputs, handOffCompanions, log.Printf)
 }
 
 // runRunnerExit returns at Spawn (the durable snapshot owns the readers)

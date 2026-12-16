@@ -38,7 +38,7 @@ func testAutomaticStopDoesNotOvertakeInput(t *testing.T, closeTerminal bool) {
 			once.Do(func() { close(entered) })
 		}
 	})
-	held := n.execution().Input.Take(sidA)
+	held := n.execution().Writes().Take(sidA)
 	defer func() {
 		if held != nil {
 			held()
@@ -69,7 +69,7 @@ func testAutomaticStopDoesNotOvertakeInput(t *testing.T, closeTerminal bool) {
 		input <- err
 	}()
 	waitFor(t, "the incoming message waiting behind the typing lock", func() bool {
-		return !n.execution().Input.Idle(sidA, 0)
+		return !n.execution().Input().Idle(sidA, 0)
 	})
 	held()
 	held = nil
@@ -116,7 +116,7 @@ func TestAutomaticStopRechecksFreshRuntimeAndInputGrace(t *testing.T) {
 				unlock()
 				if change == "expired input" {
 					// Advance the grace window in this fixture only.
-					n.execution().Input.Now = func() time.Time { return time.Now().Add(stopInputIdle + time.Second) }
+					n.execution().Input().UseClock(func() time.Time { return time.Now().Add(stopInputIdle + time.Second) })
 				} else if change == "explicit stop" {
 					method = "session.stop"
 				} else if change == "cancelled" {

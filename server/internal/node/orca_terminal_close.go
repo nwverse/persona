@@ -436,12 +436,12 @@ func (n *Node) closeOrcaTaskSpace(ctx context.Context, task, workspace string) (
 }
 
 func (n *Node) closeStoppedOrcaTaskTab(ctx context.Context, h *orcaHost, id string, st sessionState) (bool, error) {
-	unlock, ok := n.execution().Recovery.TryTake(id)
+	unlock, ok := n.execution().Recovery().TryTake(id)
 	if !ok {
 		return false, orcaTerminalRefusal()
 	}
 	defer unlock()
-	unlockTyping, ok := n.execution().Input.TryTake(id)
+	unlockTyping, ok := n.execution().Writes().TryTake(id)
 	if !ok {
 		return false, orcaTerminalRefusal()
 	}

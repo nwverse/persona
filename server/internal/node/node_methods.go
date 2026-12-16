@@ -26,12 +26,15 @@ type sessionHandler func(context.Context, Admission, json.RawMessage) (any, erro
 // Admission identifies the call that passed session middleware. Only the session
 // dispatcher supplies it. Its zero value matches no registered method.
 type Admission struct {
-	sessionexec.Admission
+	lease     sessionexec.Admission
 	method    methodName
 	sessionID string
 }
 
+func (a Admission) Check() error { return a.lease.Check() }
+
 // SessionID is the resolved target, including any alias or thread mapping.
+
 func (a Admission) SessionID() string { return a.sessionID }
 
 // Bind registers a handler that needs no session. The handler owns its dependencies.

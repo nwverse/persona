@@ -366,7 +366,7 @@ func (n *Node) roundSettled(p *assistantProc) {
 	retire := p.retire
 	p.mu.Unlock()
 	if retire {
-		unlock := n.execution().Life.Take(p.id)
+		unlock := n.assistantSessions().Life().Take(p.id)
 		// A send may have replaced p while this waited for the lock: stopSettled says true for p having exited then
 		// too, and the background tasks remembered for the conversation are its new process's (recoverAssistantTasks
 		// tells it of them after a node restart). Every process of the conversation starts under this lock, so p is

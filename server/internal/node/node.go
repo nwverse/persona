@@ -801,7 +801,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	if n.keeper != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
 	}
-	n.logical = n.execution().Connection.Bind(ctx)
+	n.logical = n.execution().Connect(ctx)
 	defer n.logical.Release()
 	n.sessionConfigReady = make(chan struct{})
 	n.assistantConfigReady = make(chan struct{})
@@ -1746,9 +1746,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"closed": done, "guard_verified": true}, nil
 	}
 	if method == "session.stop" || method == nodeproto.StopIfIdle {
-		var a sessionexec.Stop
+		var a struct {
+			Retire        bool            `json:"retire"`
+			CloseTerminal bool            `json:"close_terminal"`
+			Cause         proto.StopCause `json:"stop_cause"`
+		}
 		_ = json.Unmarshal(params, &a)
-		cause, err := a.Resolve(method == nodeproto.StopIfIdle)
+		cause, err := sessionexec.ResolveStop(a.Cause, a.Retire, a.CloseTerminal, method == nodeproto.StopIfIdle)
 		if err != nil {
 			return nil, refusal(notRetirable, err.Error(), nil)
 		}
@@ -1768,7 +1772,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if method == "session.ultracode" {
 		return ok(n.setUltracode(ctx, p.SessionID, p.Ultracode, p.DismissLost))
 	}
-	admission := Admission{method: methodName(method), sessionID: p.SessionID, Admission: admissionFrom(ctx)}
+	admission := Admission{method: methodName(method), sessionID: p.SessionID, lease: admissionFrom(ctx)}
 	if h := n.methods().sessions[admission.method]; h != nil {
 		if err := admission.Check(); err != nil {
 			return nil, err
@@ -1890,7 +1894,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				})
 			}
 			if q.RouteEpochPrefix != "" {
-				n.execution().Routes.NotePrefix(q.RouteEpochPrefix)
+				n.execution().Routes().NotePrefix(q.RouteEpochPrefix)
 			}
 			n.writeUnread(ctx, q.Replay) // before the answer: the last manager's unread events come first
 		}
@@ -2510,7 +2514,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}()
 		}
 		if p.ResumeSessionID != "" {
-			defer n.execution().Recovery.Take(p.ResumeSessionID)()
+			defer n.execution().Recovery().Take(p.ResumeSessionID)()
 			ctx = withOmpResumeSend(ctx, p.Images, p.ClientMsgID) // what a resumed omp is sent with the prompt (ompresume.go)
 		}
 		if p.ResumeAutomatic {
@@ -2889,7 +2893,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				dedupKey = opts.ClientMsgID
 			}
 			var id string
-			err := n.execution().Deliveries.Once(dedupKey, func() (err error) {
+			err := n.execution().Deliveries().Once(dedupKey, func() (err error) {
 				id, err = send()
 				if err == nil {
 					n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
@@ -2917,7 +2921,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// A start under a given id with its first message's client_msg_id (a meeting's room, its follow-up, Just me's
 		// new main chat): sent once, and its transcript item carries the id, as a session.send's (echo.go).
 		var id string
-		err := n.execution().Deliveries.Once(opts.ClientMsgID, func() error {
+		err := n.execution().Deliveries().Once(opts.ClientMsgID, func() error {
 			return n.sendEchoed(p.NewSessionID, opts.ClientMsgID, p.Text, len(p.Images), echoAfter{}, func() (err error) {
 				id, err = send()
 				return err
@@ -3028,7 +3032,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			ctx = withRuntimeInterject(ctx, interject)
 		}
 		syntheticSegment := isSyntheticSegmentMsgID(opts.ClientMsgID)
-		err := n.execution().Deliveries.OnceReplacing(opts.ClientMsgID, previous, func() error {
+		err := n.execution().Deliveries().OnceReplacing(opts.ClientMsgID, previous, func() error {
 			if retry != nil {
 				return n.sendUnseen(ctx, p.SessionID, p.Text, p.Images, opts, *retry)
 			}
@@ -4154,15 +4158,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return ok(nil)
 		}
 		if n.isAssistantSession(p.SessionID) {
-			defer n.execution().Input.Take(p.SessionID)()
+			defer n.execution().Writes().Take(p.SessionID)()
 			n.forgetCacheWarm(p.SessionID)
 			n.cancelAssistantRecovery(p.SessionID)
 			n.stopAssistantProcessAndForgetTasks(p.SessionID)
 			return ok(nil)
 		}
-		release := n.execution().Recovery.Take(p.SessionID)
+		release := n.execution().Recovery().Take(p.SessionID)
 		defer release()
-		unlock := n.execution().Input.Take(p.SessionID)
+		unlock := n.execution().Writes().Take(p.SessionID)
 		defer unlock()
 		return ok(n.close(withCloseTerminalToken(ctx, closeParams.TerminalToken), p.SessionID))
 	case "session.archive", "session.unarchive": // the tool's own archive (archive.go); a runtime's answers above
