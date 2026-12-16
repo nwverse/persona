@@ -2,10 +2,12 @@ package inturn
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -102,5 +104,33 @@ func TestHookPullCancellation(t *testing.T) {
 	})
 	if err == nil || out.Block != "" || !restored || b.Busy("chat") {
 		t.Fatal("canceled pull consumed the update")
+	}
+}
+
+func TestHookOversizedHeadClearsHint(t *testing.T) {
+	checkHookHeadBudget(t, MaxInlineToolResultBytes+1, 0, false)
+}
+
+func TestHookReceiptLeavesHeadForNextTool(t *testing.T) {
+	checkHookHeadBudget(t, MaxInlineToolResultBytes, 1, true)
+}
+
+func checkHookHeadBudget(t *testing.T, size, used int, wantMore bool) {
+	t.Helper()
+	var b Book[string]
+	head := strings.Repeat("x", size)
+	now := time.Now()
+	b.Hold("chat", "first", now, head)
+	b.Hold("chat", "second", now, "later")
+	req := assistantwire.InTurnQuery{SessionID: "chat", Used: used}
+	out, err := b.Pull(t.Context(), "machine", req, func(budget int) (string, bool, func(bool)) {
+		taken := b.TakeFitting("chat", now, nil, func(text string) string { return text }, budget)
+		return Merge(taken), b.HasMatching("chat", nil), nil
+	})
+	if err != nil || out.Block != "" || out.Receipt != "" || out.More != wantMore || b.Busy("chat") {
+		t.Fatalf("pull with %d bytes used: %+v, %v", used, out, err)
+	}
+	if left := b.Take("chat", now); len(left) != 2 || left[0] != head || left[1] != "later" {
+		t.Fatal("non-fitting head was removed or overtaken")
 	}
 }

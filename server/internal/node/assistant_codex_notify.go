@@ -81,11 +81,12 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 	var ev struct {
 		ThreadID string `json:"threadId"`
 		Settings struct {
-			Approval    json.RawMessage `json:"approvalPolicy"`
-			Sandbox     json.RawMessage `json:"sandboxPolicy"`
-			Permissions json.RawMessage `json:"permissions"`
-			Model       string          `json:"model"`
-			ServiceTier json.RawMessage `json:"serviceTier"`
+			Approval      json.RawMessage `json:"approvalPolicy"`
+			SandboxPolicy json.RawMessage `json:"sandboxPolicy"`
+			SandboxRaw    json.RawMessage `json:"sandbox"`
+			Permissions   json.RawMessage `json:"permissions"`
+			Model         string          `json:"model"`
+			ServiceTier   json.RawMessage `json:"serviceTier"`
 		} `json:"threadSettings"`
 		TurnID string `json:"turnId"`
 		Delta  string `json:"delta"`
@@ -133,7 +134,8 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 	case "thread/settings/updated":
 		c.mu.Lock()
 		// An out-of-band policy change invalidates the thread acknowledgement.
-		if ev.Settings.Approval != nil || ev.Settings.Sandbox != nil || ev.Settings.Permissions != nil {
+		hasAny := ev.Settings.Approval != nil || ev.Settings.SandboxPolicy != nil || ev.Settings.SandboxRaw != nil || ev.Settings.Permissions != nil
+		if hasAny {
 			c.policy = nodekit.CodexPolicy{}
 		}
 		c.speedModel = firstNonEmpty(ev.Settings.Model, c.speedModel)

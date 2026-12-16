@@ -240,6 +240,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	}
 	c.mu.Lock()
 	c.threadID = res.Thread.ID
+	// A new mode needs thread/start or thread/resume to confirm it. Turn replies do not echo policy.
 	c.policy = nodekit.CodexPolicy{}
 	if !resume || rawID == res.Thread.ID {
 		spec := codexPolicySpec(mode)

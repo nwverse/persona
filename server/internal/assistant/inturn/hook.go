@@ -93,7 +93,9 @@ func (b *Book[T]) Pull(ctx context.Context, machine string, q assistantwire.InTu
 		if finish != nil {
 			finish(false)
 		}
-		reply.More = more
+		// A full budget cannot fit this head. Leave it to the turn-end
+		// drain. A receipt may leave more room on the next tool call.
+		reply.More = more && (q.Used > 0 || ctx.Err() != nil)
 		return reply, ctx.Err()
 	}
 	var key [16]byte

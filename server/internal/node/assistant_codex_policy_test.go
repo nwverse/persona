@@ -72,9 +72,23 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 						t.Fatal("stale turn proof survived a mode change")
 					}
 					n.noteModes(p.id, tc.mode, "")
-					c.notification("thread/settings/updated", json.RawMessage(`{"threadId":"`+testThread+`","threadSettings":{"approvalPolicy":"unknown"}}`))
-					if read().Valid() {
-						t.Fatal("unexpected policy change was attested")
+					c.mu.Lock()
+					confirmed := c.policy
+					c.mu.Unlock()
+					for name, settings := range map[string]string{
+						"approval":        `{"approvalPolicy":"unknown"}`,
+						"sandboxAlias":    `{"sandbox":{"type":"readOnly"}}`,
+						"sandboxConflict": `{"sandboxPolicy":{"type":"dangerFullAccess"},"sandbox":{"type":"readOnly"}}`,
+					} {
+						t.Run(name, func(t *testing.T) {
+							c.mu.Lock()
+							c.policy = confirmed
+							c.mu.Unlock()
+							c.notification("thread/settings/updated", json.RawMessage(`{"threadId":"`+testThread+`","threadSettings":`+settings+`}`))
+							if read().Valid() {
+								t.Fatalf("policy change was attested: %s", settings)
+							}
+						})
 					}
 				}
 				var turn struct {

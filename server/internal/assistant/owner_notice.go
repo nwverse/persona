@@ -55,16 +55,16 @@ func (b *relayBook) ownerNoticeTextFiltered(sessionID string, now time.Time, exc
 // touching the first block's JSON. When there is no notice it returns result unchanged (same slice header and
 // contents), preserving the byte-for-byte no-wait contract.
 func appendOwnerWaitingNotice(result proto.ToolResult, sessionID string, s *Service) proto.ToolResult {
-	var notice string
-	if s != nil {
-		// Suppress the waiting summary for verified quotes the same tool call's in-turn block delivers in full.
-		notice = s.relays.ownerNoticeTextFiltered(sessionID, time.Now().UTC(), func(m relayMsg) bool {
-			once := relayMsgID(sessionID, m)
-			return s.a2aInTurn.Busy(sessionID) || s.a2aInTurn.HasMatching(sessionID, func(n inTurnNote) bool {
-				return n.conv != nil && relayMsgID(sessionID, *n.conv) == once
-			})
-		})
+	if s == nil || s.a2aInTurn.Busy(sessionID) {
+		// An outstanding claim must not clear the existing announcement marks.
+		return result
 	}
+	notice := s.relays.ownerNoticeTextFiltered(sessionID, time.Now().UTC(), func(m relayMsg) bool {
+		once := relayMsgID(sessionID, m)
+		return s.a2aInTurn.HasMatching(sessionID, func(n inTurnNote) bool {
+			return n.conv != nil && relayMsgID(sessionID, *n.conv) == once
+		})
+	})
 	if notice == "" {
 		return result
 	}

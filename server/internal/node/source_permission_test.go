@@ -26,7 +26,7 @@ func TestSourcePermissionUsesLiveProcessAndCurrentMode(t *testing.T) {
 	p.cmd = &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
 	p.born = time.Now()
 	args := json.RawMessage(`{"text":"synthetic report"}`)
-	for _, tc := range []struct{ mode, want string }{{proto.ModeBypass, peerModeBypass}, {"default", peerModePrompting}, {"plan", ""}, {"", ""}, {"unknown", ""}} {
+	for _, tc := range []struct{ mode, want string }{{"default", peerModePrompting}, {"plan", ""}, {"", ""}, {"unknown", ""}, {proto.ModeBypass, peerModeBypass}} {
 		p.mu.Lock()
 		p.mode = tc.mode
 		p.mu.Unlock()
@@ -35,9 +35,6 @@ func TestSourcePermissionUsesLiveProcessAndCurrentMode(t *testing.T) {
 			t.Fatalf("%s: %+v", tc.mode, proof)
 		}
 	}
-	p.mu.Lock()
-	p.mode = proto.ModeBypass
-	p.mu.Unlock()
 	if n.sourcePermissionIn([]int{-1}, sidA, "agent_send", args).Valid() || n.sourcePermissionIn([]int{os.Getpid()}, sidB, "agent_send", args).Valid() {
 		t.Fatal("caller claimed another process/session")
 	}
@@ -249,17 +246,12 @@ func checkSourceSocket(t *testing.T, name string, args json.RawMessage) {
 			t.Fatalf("%s %s %s: %v", name, tc.mode, tc.session, got)
 		}
 	}
-	if n.sourcePermissionIn([]int{os.Getpid()}, sidB, "a2a_send", args).Valid() {
-		t.Fatal("sourcePermissionIn attested a2a_send for another session")
+	if n.sourcePermissionIn([]int{os.Getpid()}, sidB, name, args).Valid() {
+		t.Fatalf("%s attested for another session", name)
 	}
-	// An exited process is attested nothing (fail closed), and its pid no longer names sidA at all: the call is refused
-	// on the node before it reaches the hub (localAssistantRoots).
 	close(p.exited)
-	if n.sourcePermissionIn([]int{os.Getpid()}, sidA, "a2a_send", args).Valid() {
-		t.Fatal("an exited process was attested a2a_send")
-	}
-	if id, ok := n.localAssistantRoots()[os.Getpid()]; ok {
-		t.Fatalf("an exited process's pid still names %q", id)
+	if _, ok := n.localAssistantRoots()[os.Getpid()]; ok || n.sourcePermissionIn([]int{os.Getpid()}, sidA, name, args).Valid() {
+		t.Fatalf("exited process still owns %s", name)
 	}
 }
 

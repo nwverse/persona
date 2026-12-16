@@ -37,23 +37,17 @@ func TestChildReportReachesTheParentAtItsNextToolCallInTheTurn(t *testing.T) {
 	}
 
 	large := proto.TextResult(strings.Repeat("x", inturn.MaxInlineToolResultBytes+1), false)
-	if out := s.a2aAttachInTurn(ctx, parent.Session, large); len(out.Content) != 1 {
-		t.Fatalf("an oversized result was modified: %+v", out.Content)
-	}
-	if got := a2aDeliveryNow(st, task.ID, seq); got != a2aQueued {
-		t.Fatalf("the oversized result claimed the report: %q", got)
+	if out := s.a2aAttachInTurn(ctx, parent.Session, large); len(out.Content) != 1 || a2aDeliveryNow(st, task.ID, seq) != a2aQueued {
+		t.Fatal("oversized result changed or claimed a pending report")
 	}
 	out := s.a2aAttachInTurn(ctx, parent.Session, proto.TextResult("listed", false)) // its next tool call carries it
 	if len(out.Content) != 2 || out.Content[0].Text != "listed" || !strings.Contains(out.Content[1].Text, "Which airport") {
 		t.Fatalf("the tool call did not carry the child's report: %+v", out.Content)
 	}
-	task, _ = decodeA2A(st.A2AGet(ctx, task.ID))
-	if got := task.Events[a2aEventIndex(task, seq)].Delivery; got != a2aDelivered {
+	if got := a2aDeliveryNow(st, task.ID, seq); got != a2aDelivered {
 		t.Fatalf("report delivery %q after the tool call showed it, want delivered", got)
 	}
-	if again := s.a2aAttachInTurn(ctx, parent.Session, proto.TextResult("again", false)); len(again.Content) != 1 {
-		t.Fatalf("the report was shown twice: %+v", again.Content) // once, and not sent again after the turn
-	}
+	requireNoneHeld(t, s, parent, "already shown report")
 	h.mu.Lock()
 	h.sessions[parent.Machine][0].Status = proto.StatusDone
 	h.mu.Unlock()
@@ -77,9 +71,7 @@ func TestDeliveredReportIsNotAttachedAgain(t *testing.T) {
 	if err := s.a2aSave(ctx, st, task); err != nil {
 		t.Fatal(err)
 	}
-	if out := s.a2aAttachInTurn(ctx, parent.Session, proto.TextResult("ok", false)); len(out.Content) != 1 {
-		t.Fatalf("a delivered report was attached again: %+v", out.Content)
-	}
+	requireNoneHeld(t, s, parent, "delivered report")
 }
 
 // Both senders use the normal authorization path. Only the receiver can consume the persisted queue.
@@ -252,11 +244,8 @@ func TestInTurnBlockWakePathLeavesConversationRelays(t *testing.T) {
 	if out := s.a2aAttachInTurn(ctx, "conv1", proto.TextResult("ok", false)); len(out.Content) != 1 || s.queuedFor("conv1") != 1 {
 		t.Fatalf("the oversized merged block consumed the relay: content=%+v queued=%d", out.Content, s.queuedFor("conv1"))
 	}
-	if merged := s.inTurnBlock(ctx, "conv1", true, 1<<20); !strings.Contains(merged, "keep me for a tool call") {
-		t.Fatalf("tool path must carry relay: %q", merged)
-	}
-	if n := s.queuedFor("conv1"); n != 0 {
-		t.Fatalf("claimed relay should leave queue, got %d", n)
+	if merged := s.inTurnBlock(ctx, "conv1", true, 1<<20); !strings.Contains(merged, "keep me for a tool call") || s.queuedFor("conv1") != 0 {
+		t.Fatalf("tool path must claim and deliver the relay: %q", merged)
 	}
 }
 
@@ -641,10 +630,14 @@ func TestA2AWakeInFlightAndOutcomesForPiggybackedReport(t *testing.T) {
 	})
 }
 
-func TestInTurnHookSharesRelayClaim(t *testing.T) {
+func TestInTurnHookSharesRelayClaim(t *testing.T)       { checkInTurnHook(t, "") }
+func TestInTurnHookStartedCustomDirectory(t *testing.T) { checkInTurnHook(t, t.TempDir()) }
+
+func checkInTurnHook(t *testing.T, cwd string) {
+	t.Helper()
 	d := newFleetDevs()
 	d.add("server", "Computer")
-	row := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}
+	row := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: cwd == "", Cwd: cwd, Agent: "claude", Status: proto.StatusWorking}
 	d.setSessions("server", []proto.Session{row})
 	s, _ := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: d})
 	stopHolds(t, s)
@@ -654,6 +647,12 @@ func TestInTurnHookSharesRelayClaim(t *testing.T) {
 	req := assistantwire.InTurnQuery{SessionID: "conv1"}
 	if _, err := s.pullInTurn(ctx, "other", req); err == nil {
 		t.Fatal("wrong machine claimed relay")
+	}
+	if cwd != "" {
+		if _, err := s.pullInTurn(ctx, "server", req); err == nil {
+			t.Fatal("custom directory without manager origin was trusted")
+		}
+		s.originSet(ctx, "server", row.SessionID, OriginUser, "", "")
 	}
 	raw, _ := json.Marshal(req)
 	out, handled, err := s.NodeRequest(ctx, "server", assistantwire.NodeInTurn, raw)
@@ -669,18 +668,14 @@ func TestInTurnHookSharesRelayClaim(t *testing.T) {
 	s.ownerRoundsSeen([]proto.Session{row})
 	var wg sync.WaitGroup
 	wg.Go(func() { s.drainRelays("server", []proto.Session{row}) })
-	if v := s.a2aAttachInTurn(ctx, "conv1", proto.TextResult("ok", false)); len(v.Content) != 1 {
-		t.Error("MCP duplicated the hook")
-	}
+	mcp := s.a2aAttachInTurn(ctx, row.SessionID, proto.TextResult("ok", false))
 	wg.Wait()
-	if s.queuedFor("conv1") != 1 || drainingNow(s, "conv1") {
-		t.Fatal("claim lost before ack")
+	if len(mcp.Content) != 1 || s.queuedFor(row.SessionID) != 1 || drainingNow(s, row.SessionID) {
+		t.Fatal("MCP or the drain took the pending hook claim")
 	}
 	req.Receipt = result.Receipt
 	if _, err = s.pullInTurn(ctx, "server", req); err != nil || s.queuedFor("conv1") != 0 {
 		t.Fatal("ack did not settle", err)
 	}
-	if v := s.inTurnBlock(ctx, "conv1", true, inturn.MaxInlineToolResultBytes); v != "" {
-		t.Fatalf("second delivery: %q", v)
-	}
+	requireNoneHeld(t, s, a2aRef{Session: row.SessionID}, "acknowledged hook")
 }

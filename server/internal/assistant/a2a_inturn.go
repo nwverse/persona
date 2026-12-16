@@ -92,7 +92,7 @@ func (s *Service) signalInTurn(ctx context.Context, machine, id string) {
 func (s *Service) pullInTurn(ctx context.Context, machine string, q assistantwire.InTurnQuery) (assistantwire.InTurnReply, error) {
 	id := q.SessionID.String()
 	_, guest, err := s.guestOf(ctx, machine, id)
-	if err != nil || guest || !s.assistantCaller(ctx, machine, id) || !s.listsAssistantSession(machine, id) || s.isShadowedAssistant(s.settings(ctx), machine, id) {
+	if err != nil || guest || !s.assistantCaller(ctx, machine, id) || !s.listedAssistant(machine, id) || s.isShadowedAssistant(s.settings(ctx), machine, id) {
 		return assistantwire.InTurnReply{}, errors.New("unverified in-turn session")
 	}
 	return s.a2aInTurn.Pull(ctx, machine, q, func(budget int) (string, bool, func(bool)) {
