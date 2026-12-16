@@ -103,17 +103,23 @@ func blockedReportArgs(t *testing.T, text string) json.RawMessage {
 	return mustJSON(t, map[string]any{"kind": "blocked", "text": text})
 }
 
-// waitForSentText polls the captured supervisor relay text for up to 40s: the digest gather window is 15s.
-func waitForSentText(t *testing.T, hub *parkWatchIntegrationHub, want string) string {
+// waitUntilDigest polls on a ticker for up to 40s: the supervision digest gather window is 15s.
+func waitUntilDigest(t *testing.T, desc string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(40 * time.Second)
-	for time.Now().Before(deadline) {
-		if got := hub.sentTextJoined(); strings.Contains(got, want) {
-			return got
+	deadline := time.NewTimer(40 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if cond() {
+			return
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %s", desc)
+		case <-tick.C:
+		}
 	}
-	return hub.sentTextJoined()
 }
 
 // Without any bound wake, a blocked report still gets the unscheduled-wait nudge in the supervisor digest.
@@ -124,9 +130,9 @@ func TestUnscheduledWaitNudgePresentWithoutBoundWake(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("blocked report failed: %+v", res)
 	}
-	if got := waitForSentText(t, hub, "record task_review parked"); !strings.Contains(got, "record task_review parked") {
-		t.Fatalf("expected the unscheduled-wait nudge in the supervisor digest, got: %s", got)
-	}
+	waitUntilDigest(t, "supervisor digest carries the unscheduled nudge", func() bool {
+		return strings.Contains(hub.sentTextJoined(), "record task_review parked")
+	})
 }
 
 // Once the Agent owns an active wait_until watch, a later blocked report must not add the park nudge again.
@@ -155,10 +161,10 @@ func TestUnscheduledWaitNudgeSuppressedWithActiveWaitUntil(t *testing.T) {
 		t.Fatalf("blocked report after wait_until failed: %+v", res)
 	}
 	// Wait for this report's own digest to be delivered, then assert the nudge is absent.
-	got := waitForSentText(t, hub, "Still waiting for build 101")
-	if !strings.Contains(got, "Still waiting for build 101") {
-		t.Fatalf("report digest was not delivered: %s", got)
-	}
+	waitUntilDigest(t, "report digest delivered", func() bool {
+		return strings.Contains(hub.sentTextJoined(), "Still waiting for build 101")
+	})
+	got := hub.sentTextJoined()
 	if strings.Contains(got, "record task_review parked") || strings.Contains(got, "No observable wait") {
 		t.Fatalf("active wait_until must suppress the park nudge: %s", got)
 	}
