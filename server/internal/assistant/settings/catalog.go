@@ -379,7 +379,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		DispatchModeKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_dispatch_mode"),
-			About: "Off by default. Shadow compares read-only advice with launches without changing tasks. Live actions are unavailable. Set mode to off to stop new decisions.",
+			About: "Off by default. Shadow compares read-only advice with launches without changing tasks. Live actions are unavailable. Set wait=true in shadow to admit explicit background_task waits for the selected projects. Off stops new admissions only. Registered waits continue to recover and deliver.",
 			Value: `{"mode":"off|shadow","provider":"dispatch-policy","projects":["project"],"routes":{"review":["primary","next"]},"roles":{"primary":"role","next":"backup"},"route":false,"handoff":false,"wait":false}`,
 		},
 		ReworkEscalationKey: {
