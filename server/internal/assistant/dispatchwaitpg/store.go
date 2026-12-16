@@ -2,6 +2,8 @@ package dispatchwaitpg
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"time"
@@ -25,7 +27,9 @@ type TxRunner interface {
 // Its public row shapes are the contract package dispatchwaitwire; the state machine's aliases are
 // identical types, so this store is passed directly to dispatchwait.New without an adapter.
 type Store struct {
-	db TxRunner
+	db    TxRunner
+	owner string
+	lease time.Duration
 }
 
 // NewStore builds a Postgres store over a transaction runner. Migrations must be applied first.
@@ -33,7 +37,11 @@ func NewStore(db TxRunner) (*Store, error) {
 	if db == nil {
 		return nil, errors.New("dispatchwaitpg: a transaction runner is required")
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db, lease: DefaultLease}
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	s.owner = "dwpg-" + hex.EncodeToString(b[:])
+	return s, nil
 }
 
 const selectColumns = `key, wait_id, todo_id, revision, action_key, attempt_id, generation,

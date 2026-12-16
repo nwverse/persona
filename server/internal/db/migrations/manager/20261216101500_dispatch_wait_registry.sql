@@ -44,8 +44,20 @@ CREATE TABLE IF NOT EXISTS dispatch_wait_wake_outbox (
     body         jsonb NOT NULL CHECK (jsonb_typeof(body) = 'object'),
     delivered_at timestamptz,
     attempts     int NOT NULL DEFAULT 0,
-    last_error   text NOT NULL DEFAULT ''
+    last_error   text NOT NULL DEFAULT '',
+    -- Claim lease: a worker claims a row for lease_until. The row is not claimable by another
+    -- worker while the lease is valid, which closes the window between the claim transaction
+    -- committing and the delivery completing. A crashed worker leaves the lease to expire, after
+    -- which the row is redelivered (at-least-once; the sink dedupes on event_id).
+    lease_owner  text NOT NULL DEFAULT '',
+    leased_at    timestamptz,
+    lease_until  timestamptz
 );
 
 CREATE INDEX IF NOT EXISTS idx_dispatch_wait_outbox_pending
     ON dispatch_wait_wake_outbox(wake_at) WHERE delivered_at IS NULL;
+
+-- Partial index supports the lease-expiry reclaim scan.
+CREATE INDEX IF NOT EXISTS idx_dispatch_wait_outbox_lease
+    ON dispatch_wait_wake_outbox(lease_until)
+    WHERE delivered_at IS NULL AND lease_until IS NOT NULL;
