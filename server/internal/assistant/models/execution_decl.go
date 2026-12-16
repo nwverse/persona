@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -456,22 +457,9 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		d.Aliases = append(d.Aliases, aliases[name])
 	}
 	if computers {
+		now := time.Now()
 		for _, rec := range s.HealthRecords(ctx, "", "") {
-			if rec.State == HealthNotLoggedIn {
-				d.foldNotLoggedIn(rec)
-				continue
-			}
-			if !rec.Failing() || rec.Machine == "" {
-				continue
-			}
-			rt, ch := d.unhealthyPairOf(rec)
-			if ch == "" {
-				continue
-			}
-			if d.unhealthyPairs == nil {
-				d.unhealthyPairs = map[string][][2]string{}
-			}
-			d.unhealthyPairs[rec.Machine] = append(d.unhealthyPairs[rec.Machine], [2]string{rt, ch})
+			d.foldDispatchHealth(rec, now)
 		}
 	}
 	d.Channels = RunnableRuntimes(d.Channels, d.Runtimes)
@@ -529,20 +517,41 @@ func (d ExecDecl) catalog(machine string) proto.ExecutionCatalog {
 	return out
 }
 
-// HealthRecords supplies active records. Dispatch respects every unresolved sign-in
-// failure without changing the picker's separate SignedOut evidence.
-func (d *ExecDecl) foldNotLoggedIn(rec LauncherHealth) {
-	_, channel := d.unhealthyPairOf(rec)
-	if rec.Machine == "" || channel == "" {
+// HealthRecords retains sign-in history for recovery. Only recent evidence
+// blocks dispatch, and only a native channel has a local sign-in.
+func (d *ExecDecl) foldDispatchHealth(rec LauncherHealth, now time.Time) {
+	if rec.Machine == "" {
 		return
 	}
-	if d.channelNotLoggedIn == nil {
-		d.channelNotLoggedIn = map[string]map[string]bool{}
+	rt, channel := d.unhealthyPairOf(rec)
+	if channel == "" {
+		return
 	}
-	if d.channelNotLoggedIn[rec.Machine] == nil {
-		d.channelNotLoggedIn[rec.Machine] = map[string]bool{}
+	if rec.State == HealthNotLoggedIn {
+		age := now.Sub(rec.CheckedAt)
+		if rec.ChannelKind == proto.ChannelNative {
+			if !(rec.SignedOut(now) && !rec.SignedOutAt.After(now)) && (rec.CheckedAt.IsZero() || age < 0 || age >= HealthSignedOutTrust) {
+				return
+			}
+			if d.channelNotLoggedIn == nil {
+				d.channelNotLoggedIn = map[string]map[string]bool{}
+			}
+			if d.channelNotLoggedIn[rec.Machine] == nil {
+				d.channelNotLoggedIn[rec.Machine] = map[string]bool{}
+			}
+			d.channelNotLoggedIn[rec.Machine][channel] = true
+			return
+		}
+		if rec.CheckedAt.IsZero() || age < 0 || age >= HealthStale {
+			return
+		}
+	} else if !rec.Failing() {
+		return
 	}
-	d.channelNotLoggedIn[rec.Machine][channel] = true
+	if d.unhealthyPairs == nil {
+		d.unhealthyPairs = map[string][][2]string{}
+	}
+	d.unhealthyPairs[rec.Machine] = append(d.unhealthyPairs[rec.Machine], [2]string{rt, channel})
 }
 
 // unhealthyPairOf maps one failing LauncherHealth record to the (runtime, channel) pair it affects,

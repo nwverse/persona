@@ -268,3 +268,40 @@ func TestObserveDoesNotCompleteMidTurnWithPendingTool(t *testing.T) {
 		}
 	}
 }
+
+func TestObservePresentationTailAndRepeatedInput(t *testing.T) {
+	at := time.Date(2026, 1, 10, 12, 0, 0, 0, time.FixedZone("east", 8*3600))
+	items := inlineItems("mine", at)
+	items[2].Text = "first line\nsecond line"
+	session := proto.Session{Status: proto.StatusDone, UpdatedAt: items[2].TS.UTC()}
+	for _, tail := range []proto.Item{{Kind: proto.KindVisualization, Role: "assistant"}, {Kind: proto.KindRecap}, {Kind: "model_change", Role: "system"}} {
+		page := append(items, tail)
+		if state, reply, _, ok := Observe(page, "mine", session); !ok || state != "completed" || reply != items[2].Text {
+			t.Fatalf("metadata %s: %q %q", tail.Kind, state, reply)
+		}
+		if _, _, _, ok := Observe(append(page, proto.Item{Kind: proto.KindToolUse}, tail), "mine", session); ok {
+			t.Fatal("presentation hid a tool")
+		}
+	}
+	repeated := append(items, proto.Item{Kind: proto.KindToolUse}, proto.Item{Kind: "turn_duration"}, items[1])
+	if _, _, _, ok := Observe(repeated, "mine", session); ok {
+		t.Fatal("prior reply crossed a repeated input")
+	}
+	if _, reply, _, ok := Observe(append(repeated, items[2]), "mine", session); !ok || reply != items[2].Text {
+		t.Fatal("repeat did not reset active state")
+	}
+}
+
+func TestObserveRuntimeTurnEnds(t *testing.T) {
+	items := inlineItems("mine", time.Date(2026, 1, 10, 12, 0, 0, 0, time.UTC))
+	codex := transcript.ParseLine(4, []byte(`{"timestamp":"2026-01-10T12:00:01Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn","duration_ms":1000}}`), &transcript.Meta{})
+	if len(codex) != 1 || codex[0].TurnDuration == nil {
+		t.Fatalf("missing Codex turn: %+v", codex)
+	}
+	for agent, end := range map[string]proto.Item{"codex": codex[0], "agy": {ID: "end", Role: "system", Kind: "turn_duration", TS: items[2].TS, TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "reply", UserItemID: "input"}}} {
+		page := append(items, proto.Item{Role: "assistant", Kind: proto.KindVisualization}, end)
+		if state, reply, _, ok := Observe(page, "mine", proto.Session{Agent: agent, Status: proto.StatusDone, UpdatedAt: items[1].TS}); !ok || state != "completed" || reply != items[2].Text {
+			t.Fatalf("%s: %q %q", agent, state, reply)
+		}
+	}
+}

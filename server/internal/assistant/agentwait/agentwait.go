@@ -209,13 +209,15 @@ func Observe(items []proto.Item, inputID string, c proto.Session) (state, reply,
 	for _, it := range items {
 		switch {
 		case it.Role == "user" && it.ClientMsgID == inputID:
-			seen, replyItem = true, proto.Item{}
+			seen, replyItem, active, ended = true, proto.Item{}, false, false
 		case !seen:
 			continue
 		case it.Role == "user" && it.Kind == proto.KindText:
 			return "", "", "", false
 		case it.Role == "assistant" && it.Kind == proto.KindText && !it.Narration && strings.TrimSpace(it.Text) != "":
 			replyItem, active, ended = it, false, false
+		case it.Kind == proto.KindVisualization, it.Kind == proto.KindRecap, it.Role == "system" && it.Kind == "model_change":
+			continue
 		case it.Kind == "turn_duration":
 			ended = true
 		case it.Kind == proto.KindNotice && it.Text != transcript.InterruptedNotice && !it.Wake && it.Task == nil && it.Injected == nil:
