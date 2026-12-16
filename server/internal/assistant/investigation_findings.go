@@ -694,8 +694,6 @@ func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t T
 	return i18n.ErrEnglish("assistant-tasks.investigation_findings_open", i18n.Args{"findings": findings})
 }
 
-// investigationTransitionGaps is the transition (i18n/HTTP) view of the gate,
-// including the #15578 verified external-wait carve-out.
 func (s *Service) investigationTransitionGaps(ctx context.Context, t Todo, v *Supervision, r *investigationFindings, park *ParkEvidence) ([]closeoutgate.Gap, bool) {
 	var gaps []closeoutgate.Gap
 	waitUsed, parkCoversOne := false, false
@@ -706,8 +704,6 @@ func (s *Service) investigationTransitionGaps(ctx context.Context, t Todo, v *Su
 			waitUsed, parkCoversOne = true, true
 			continue
 		}
-		// The transition predates finding-scoped done binding; DoneScoped is a
-		// durable proof so it counts as covered here too.
 		if d.Done != "" && (s.findingDoneCovered(t, v, f.Next) || d.DoneScoped) ||
 			len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f) ||
 			d.NeedsUser != "" && s.investigationDecisionCovers(ctx, t, f) ||
@@ -719,9 +715,7 @@ func (s *Service) investigationTransitionGaps(ctx context.Context, t Todo, v *Su
 	return gaps, parkCoversOne
 }
 
-// investigationAggregateError builds the one-pass, copy-ready gap report used
-// by task_review closeout. It keeps the i18n transition error for other entry
-// points (owner Pass/HTTP 422, delete, park automation).
+// investigationAggregateError is the one-pass task_review closeout report.
 func (s *Service) investigationAggregateError(ctx context.Context, t Todo, v *Supervision, checks []ReviewCheck) error {
 	if v == nil || v.Investigation == nil {
 		return nil
@@ -740,8 +734,6 @@ func (s *Service) investigationAggregateError(ctx context.Context, t Todo, v *Su
 	return errors.New(closeoutgate.Aggregate(closeoutgate.Gap{}, gaps, nil))
 }
 
-// investigationFindingGaps evaluates every finding and returns ALL of its
-// closeout gaps in one pass.
 func (s *Service) investigationFindingGaps(ctx context.Context, t Todo, v *Supervision, r *investigationFindings, checks []ReviewCheck) []closeoutgate.Gap {
 	var gaps []closeoutgate.Gap
 	for _, f := range r.Items {
@@ -750,7 +742,6 @@ func (s *Service) investigationFindingGaps(ctx context.Context, t Todo, v *Super
 	return gaps
 }
 
-// findingCloseoutFacts collects the live facts the pure gate needs.
 func (s *Service) findingCloseoutFacts(ctx context.Context, t Todo, v *Supervision, f recordedFinding, checks []ReviewCheck) closeoutgate.Facts {
 	d := f.Disposition
 	b := closeoutgate.NewFacts(f.ID, f.Summary, f.Next)
@@ -899,12 +890,8 @@ func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t
 
 const reviewFindings = "findings"
 
-// autoBindFindingFollowUps applies the structured follow_up_todo_id binding a
-// supervisor supplied in a findings disposition (#33522): an existing, open,
-// supervised target is attached with part_of and carries the exact next action
-// in its notes. The stricter exact-next validation still runs in the write
-// boundary. This performs independent to-do writes and therefore runs OUTSIDE
-// the supervision write lock.
+// autoBindFindingFollowUps attaches explicit follow_up_todo_id targets (#33522);
+// runs outside the ledger lock.
 func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in *findingReview) {
 	if in == nil || parent.Supervision == nil || parent.Supervision.Investigation == nil {
 		return
@@ -944,9 +931,7 @@ func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in 
 	}
 }
 
-// recordCloseoutRejection durably counts one refused closeout attempt so the
-// snapshot and the ten-minute reminder can act on it. It is a best-effort side
-// write after the refused review; the refusal itself is returned to the caller.
+// recordCloseoutRejection counts one refusal for the health line/reminder.
 func (s *Service) recordCloseoutRejection(ctx context.Context, id, reason string, now time.Time) {
 	if strings.TrimSpace(reason) == "" {
 		reason = "closeout check failed"
