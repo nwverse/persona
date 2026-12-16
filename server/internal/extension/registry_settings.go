@@ -340,12 +340,25 @@ var ErrSecretNotCleared = i18n.Err("extension-status.secret_not_cleared")
 // SetConfigClearing is SetConfig saying which secrets the change deleted. Entry-list removals and address changes
 // commit their secret deletions with the configuration. BoundSecrets retains its legacy fail-closed cleanup.
 func (r *Registry) SetConfigClearing(ctx context.Context, id string, raw json.RawMessage, actor string) (cleared []string, err error) {
-	return r.saveConfig(ctx, id, raw, actor, false, false, nil, nil)
+	return r.saveConfig(ctx, id, raw, actor, nil, nil, nil)
 }
 
 // SaveConfig commits a draft at its expected revision and checks it under the operation lock. An empty revision
 // never matches a saved configuration.
 func (r *Registry) SaveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool, expected string) ([]string, error) {
+	return r.saveDraft(ctx, id, raw, actor, listSelector(preserveLists, preserveLists), expected)
+}
+
+func listSelector(entries, objects bool) func(*Schema) map[string]bool {
+	return func(s *Schema) map[string]bool { return s.preservedLists(entries, objects) }
+}
+
+// SaveConfigPreservingFields restores the named lists from the revision being edited.
+func (r *Registry) SaveConfigPreservingFields(ctx context.Context, id string, raw json.RawMessage, actor string, preserved map[string]bool, expected string) ([]string, error) {
+	return r.saveDraft(ctx, id, raw, actor, func(*Schema) map[string]bool { return preserved }, expected)
+}
+
+func (r *Registry) saveDraft(ctx context.Context, id string, raw json.RawMessage, actor string, selectLists func(*Schema) map[string]bool, expected string) ([]string, error) {
 	if program := r.Snapshot(id); program != nil && program.Schema.HasMeetingSwitch() {
 		var err error
 		raw, _, err = meetingDraft(raw)
@@ -353,7 +366,7 @@ func (r *Registry) SaveConfig(ctx context.Context, id string, raw json.RawMessag
 			return nil, err
 		}
 	}
-	return r.saveConfig(ctx, id, raw, actor, preserveLists, preserveLists, &expected, nil)
+	return r.saveConfig(ctx, id, raw, actor, selectLists, &expected, nil)
 }
 
 // SaveConfigPreserving commits a draft like SaveConfig while preserving secret entry lists and plain object lists
@@ -371,7 +384,7 @@ func (r *Registry) SaveConfigPreserving(ctx context.Context, id string, raw json
 			return nil, ErrSettingsMoved
 		}
 	}
-	cleared, err := r.saveConfig(ctx, id, raw, actor, preserveEntryLists, preserveObjectLists, &expected, nil)
+	cleared, err := r.saveConfig(ctx, id, raw, actor, listSelector(preserveEntryLists, preserveObjectLists), &expected, nil)
 	if err == nil && want != nil {
 		_, err = r.MeetingTranscription(ctx, program, want)
 	}
@@ -381,11 +394,11 @@ func (r *Registry) SaveConfigPreserving(ctx context.Context, id string, raw json
 // SaveRuntimeConfig returns the exact commit revision while the operation lock is held.
 func (r *Registry) SaveRuntimeConfig(ctx context.Context, id string, raw json.RawMessage, expected string) (string, error) {
 	var committed string
-	_, err := r.saveConfig(ctx, id, raw, "assistant", true, true, &expected, &committed)
+	_, err := r.saveConfig(ctx, id, raw, "assistant", listSelector(true, true), &expected, &committed)
 	return committed, err
 }
 
-func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveEntryLists, preserveObjectLists bool, expected *string, committed *string) (cleared []string, err error) {
+func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, selectLists func(*Schema) map[string]bool, expected *string, committed *string) (cleared []string, err error) {
 	p, err := r.editableSnapshot(id)
 	if err != nil {
 		return nil, err
@@ -393,7 +406,11 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 	if expected != nil && *expected != configRevision(p) {
 		return nil, ErrSettingsMoved
 	}
-	prepared, err := prepareEntryConfig(p, raw, preserveEntryLists, preserveObjectLists)
+	var preserved map[string]bool
+	if selectLists != nil {
+		preserved = selectLists(p.Schema)
+	}
+	prepared, err := prepareEntryConfig(p, raw, preserved)
 	if err != nil {
 		return nil, err
 	}
