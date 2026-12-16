@@ -299,34 +299,21 @@ func TestCodexHookInstallKeepsUserHooks(t *testing.T) {
 	if changed, err := installCodexHooks(path, command); err != nil || !changed {
 		t.Fatalf("initial install = %v, %v", changed, err)
 	}
-	before, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before, _ := os.Stat(path)
 	old := time.Unix(1_700_000_000, 0)
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
 	}
-	bodyBefore, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bodyBefore, _ := os.ReadFile(path)
 	backupsBefore, _ := filepath.Glob(path + ".persona-bak-*")
 	if changed, err := installCodexHooks(path, command); err != nil || changed {
 		t.Fatalf("repeat install = %v, %v", changed, err)
 	}
-	after, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bodyAfter, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	after, _ := os.Stat(path)
+	bodyAfter, _ := os.ReadFile(path)
 	backupsAfter, _ := filepath.Glob(path + ".persona-bak-*")
 	if !os.SameFile(before, after) || !after.ModTime().Equal(old) || string(bodyBefore) != string(bodyAfter) || len(backupsAfter) != len(backupsBefore) {
-		t.Fatalf("identical Codex install rewrote hooks.json: same_file=%v before=%v after=%v backups=%d->%d",
-			os.SameFile(before, after), before.ModTime(), after.ModTime(), len(backupsBefore), len(backupsAfter))
+		t.Fatalf("identical install rewrote hooks.json: same=%v mtime=%v backups=%d->%d", os.SameFile(before, after), after.ModTime(), len(backupsBefore), len(backupsAfter))
 	}
 	var file struct {
 		Future json.RawMessage
