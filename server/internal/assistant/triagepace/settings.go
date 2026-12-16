@@ -1,6 +1,7 @@
 package triagepace
 
 import (
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -41,7 +42,7 @@ const (
 var IntNames = []string{cooldownName, recheckName}
 
 // CatalogKey is the persona_settings key of a short name: inbox.triage_cooldown_minutes, inbox.recheck_minutes.
-func CatalogKey(name string) string { return "inbox." + name[len("inbox_"):] }
+func CatalogKey(name string) string { return "inbox." + strings.TrimPrefix(name, "inbox_") }
 
 // IntRange is the whole numbers a setting takes, both ends included.
 func IntRange(name string) (lo, hi int) {

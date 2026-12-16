@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -173,25 +175,126 @@ func settleLater(anchor, contextText, last, start, settledOf string, msgs []Sett
 // SettleConcernsOwner says whether what came after an event (past its settle floor, and past seen, the newest position
 // the model was last asked about; "" none) concerns the owner, so that a recheck asks the model whether the event is
 // over: in a direct chat any such message; in a group the owner's own, one from whoever wrote the event's messages, one
-// that replies to or sits in the thread of them, or one named finds the owner's name in. Anything else is the group's
-// own talk: the event keeps its grade and no model is asked (the grouping model still reads it as a new batch).
-func SettleConcernsOwner(anchor, contextText, last, start, settledOf, seen string, group bool, msgs []SettleMessage, named func(string) bool) bool {
+// that replies to or sits in the thread of them or of the owner's messages (following a chain of replies), or one
+// named finds the owner's name in. others makes every later message count, for a group whose new messages no grouping
+// model reads (it would not see a third party close the event). Anything else is the group's own talk: the event keeps
+// its grade and no model is asked.
+func SettleConcernsOwner(anchor, contextText, last, start, settledOf, seen string, group, others bool, msgs []SettleMessage, named func(string) bool) bool {
 	ours, later := settleLater(anchor, contextText, last, start, settledOf, msgs)
 	askers := map[string]bool{}
 	for _, m := range msgs {
-		if ours[m.id] && !m.mine && m.sender != "" {
+		switch {
+		case m.mine:
+			ours[m.id] = true
+		case ours[m.id] && m.sender != "":
 			askers[m.sender] = true
 		}
 	}
 	for _, m := range later {
+		targeted := ours[m.replyTo] || m.thread != "" && ours[m.thread]
+		if targeted {
+			ours[m.id] = true // a reply to a reply is in the same exchange
+		}
 		if seen != "" && !PositionAfter(m.pos, seen) {
 			continue
 		}
-		if !group || m.mine || askers[m.sender] || ours[m.replyTo] || m.thread != "" && ours[m.thread] || named(m.text) {
+		if !group || others || m.mine || askers[m.sender] || targeted || named(m.text) {
 			return true
 		}
 	}
 	return false
+}
+
+// The notes the Lark plugin ends a context line with, and how it writes the owner and an @ of the owner: matched,
+// never shown.
+var (
+	contextNoteRe = lazyre.New(`\(id=([^,()\s]+)((?:,[^,()]*)*)\)\s*$`)
+	replyNoteRe   = lazyre.New(`^\s*(?:回复|话题)\s+(\S+)$`) // i18n-ignore: the connector's own words, matched, never shown
+)
+
+const (
+	ownerSender = "我"   // i18n-ignore: the connector's own words, matched, never shown
+	atOwnerNote = "@了我" // i18n-ignore: the connector's own words, matched, never shown
+)
+
+// SettleToolUnsupported says an error shows a connector has no group.tool / messages_around to read a conversation.
+func SettleToolUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	if callerror.Unsupported(err) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "does not relate batches") || strings.Contains(msg, "no group")
+}
+
+// KnownReadError is a source read code this build has words for; any other (a newer hub's) is ReadFailed, so no raw
+// i18n key shows.
+func KnownReadError(code string) string {
+	switch code {
+	case assistantwire.ReadTimeout, assistantwire.ReadRateLimited, assistantwire.ReadLoginRefused, assistantwire.ReadFailed:
+		return code
+	}
+	return assistantwire.ReadFailed
+}
+
+// AddressesOwner says whether a line of fresh (lines of contextText new since the item was last sorted) is aimed at
+// the owner by the conversation's own notes: it replies to, or sits in the topic of, a message the owner wrote in
+// contextText (the Lark plugin's "(id=…, 回复 …, 话题 …)"; the owner's lines are the ones whose sender is 我), or its
+// sender's note says it @s the owner (我 in "（@了我）").
+func AddressesOwner(contextText, fresh string) bool {
+	if strings.TrimSpace(fresh) == "" {
+		return false
+	}
+	mine := map[string]bool{}
+	for _, line := range strings.Split(contextText, "\n") {
+		if id, _ := contextNote(line); id != "" && ownLine(line) {
+			mine[id] = true
+		}
+	}
+	for _, line := range strings.Split(fresh, "\n") {
+		if sender, _, ok := strings.Cut(stripTime(line), "："); ok && strings.Contains(sender, atOwnerNote) {
+			return true
+		}
+		_, targets := contextNote(line)
+		for _, t := range targets {
+			if mine[t] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// contextNote is a context line's own id and the messages its note says it replies to or sits in the topic of.
+func contextNote(line string) (id string, targets []string) {
+	m := contextNoteRe.FindStringSubmatch(line)
+	if m == nil {
+		return "", nil
+	}
+	for _, part := range strings.Split(m[2], ",") {
+		if t := replyNoteRe.FindStringSubmatch(part); t != nil {
+			targets = append(targets, t[1])
+		}
+	}
+	return m[1], targets
+}
+
+// stripTime is a context line without its leading "[MM-DD hh:mm] " time.
+func stripTime(line string) string {
+	if strings.HasPrefix(line, "[") {
+		if _, rest, ok := strings.Cut(line, "] "); ok {
+			return rest
+		}
+	}
+	return line
+}
+
+// ownLine says a context line is the owner's: its sender is 我, with or without a note in brackets after it.
+func ownLine(line string) bool {
+	rest, ok := strings.CutPrefix(stripTime(line), ownerSender)
+	return ok && (strings.HasPrefix(rest, "：") || strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, "（") || strings.HasPrefix(rest, "("))
 }
 
 // BuildSettlePromptLines converts messages strictly after floor (excluding owner recalls) into

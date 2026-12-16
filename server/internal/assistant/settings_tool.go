@@ -683,7 +683,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 	settings = append(settings, s.staleTodoOwnSettings()...)
 	settings = append(settings, s.idleAutoRotateSettings(getSet)...)
 	settings = append(settings, s.watchStallSettings(getSet)...)
-	settings = append(settings, s.intOwnSettings(getSet, triagepace.IntNames, triagepace.CatalogKey, triagepace.IntRange, triagepace.IntKeys,
+	settings = append(settings, intOwnSettings(s, getSet, triagepace.IntNames, triagepace.CatalogKey, triagepace.IntRange, triagepace.IntKeys,
 		func(v Settings, name string) int { return triagepace.IntValue(v.InboxPaceSettings, name) },
 		func(v *Settings, name string) **int { return triagepace.Field(&v.InboxPaceSettings, name) })...) // the Inbox's pacing
 	return append(settings, communicationSetting)
@@ -691,7 +691,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 
 // intOwnSettings binds a component's bounded whole-number settings by short name: their catalog key, the range they
 // take, their messages (bad, unchanged, change, saved), the value in effect and the stored field.
-func (s *Service) intOwnSettings(a, names []string, key func(string) string, bounds func(string) (int, int),
+func intOwnSettings(s *Service, a, names []string, key func(string) string, bounds func(string) (int, int),
 	msgs func(string) (string, string, string, string), value func(Settings, string) int, field func(*Settings, string) **int) []ownSetting {
 	out := make([]ownSetting, 0, len(names))
 	for _, name := range names {
@@ -719,7 +719,7 @@ func (s *Service) watchStallSettings(a []string) []ownSetting {
 				func(v *Settings) **bool { return &v.WatchStallGuard }, watchstall.GuardApplied)
 		}}
 	fields := map[string]func(*Settings) **int{"watch_max_wait_minutes": func(v *Settings) **int { return &v.WatchMaxWaitMinutes }, "watch_stall_after_minutes": func(v *Settings) **int { return &v.WatchStallAfterMinutes }, "watch_stall_escalate_minutes": func(v *Settings) **int { return &v.WatchStallEscalateMinutes }}
-	return append([]ownSetting{guard}, s.intOwnSettings(a, watchstall.IntNames, watchstall.CatalogKey, watchstall.IntRange, watchstall.IntKeys,
+	return append([]ownSetting{guard}, intOwnSettings(s, a, watchstall.IntNames, watchstall.CatalogKey, watchstall.IntRange, watchstall.IntKeys,
 		func(v Settings, name string) int { return watchstall.IntValue(v.Settings, name) }, func(v *Settings, name string) **int { return fields[name](v) })...)
 }
 
@@ -1245,10 +1245,11 @@ func (s *Service) setIdleAutoCompact(ctx context.Context, raw json.RawMessage) (
 }
 
 func (s *Service) setIntSetting(ctx context.Context, raw json.RawMessage, valid func(int) bool, badKey string, before int, unchanged bool, unchangedKey, changeKey string, tokenFormat bool, field func(*Settings) **int, savedKey string) (*ownChange, error) {
-	var value int
-	if err := json.Unmarshal(raw, &value); err != nil || !valid(value) {
+	var in *int // null is no number, not zero
+	if err := json.Unmarshal(raw, &in); err != nil || in == nil || !valid(*in) {
 		return nil, i18n.Err(badKey)
 	}
+	value := *in
 	if unchanged && value == before {
 		return &ownChange{summary: i18n.T(s.lang(ctx), unchangedKey)}, nil
 	}

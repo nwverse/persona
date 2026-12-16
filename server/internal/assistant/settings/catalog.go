@@ -815,18 +815,23 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"inbox.triage_cooldown_minutes": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_inbox_triage_cooldown_minutes"),
 			About: "10 by default. When new activity reaches an Inbox item the triage model already sorted, the item waits " +
-				"at least this many minutes after its last sort before the model is asked again, and sorts everything that " +
-				"came meanwhile at once. A direct message, an @ of the owner, or a message that names the owner or one of " +
-				"their aliases (owner_aliases) is sorted at once; a group chat's FYI or noise without an @ of the owner keeps " +
-				"the item's grade by rule, with no model call. 0 sorts every change again. Applies from the next Inbox round",
+				"at least this many minutes after the model's last sort before the model is asked again, and everything that " +
+				"came meanwhile is sorted at once. A direct message, an @ of the owner, a message naming the owner or one of " +
+				"their aliases (owner_aliases), or a reply to or in the thread of the owner's own message is sorted at once. " +
+				"In a group chat whose rules grade the activity FYI or noise, with none of these and no @all, the item keeps " +
+				"its grade by rule with no model call. 0 turns this pacing off: every change is sorted again and nothing is " +
+				"kept by rule. Applies from the next Inbox round",
 			Value: "a whole number from 0 to 1440 minutes",
 		},
 		"inbox.recheck_minutes": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_inbox_recheck_minutes"),
 			About: "60 by default. How often an open \"Needs you\" Inbox item is looked at again for being handled elsewhere " +
-				"(answered or closed in its source). The triage model is asked only when a later message concerns the owner: " +
-				"any message of a direct chat; in a group the owner's own, a reply to or in the thread of the item's messages, " +
-				"or one that names the owner or an alias. Otherwise the item keeps its grade. Applies from the next pass",
+				"(answered or closed in its source). The triage model is asked only when a message newer than what it last " +
+				"saw concerns the owner: any message of a direct chat; in a group the owner's own, one from whoever wrote " +
+				"the item's messages, a reply to or in the thread of them or of the owner's messages (following reply " +
+				"chains), or one naming the owner or an alias. When no grouping model reads the group's new messages (it is " +
+				"off or failing), any newer message counts, so a third party closing it is seen. Otherwise the item keeps " +
+				"its grade. Applies from the next pass",
 			Value: "a whole number from 5 to 1440 minutes",
 		},
 		"assistant.pr_events_route_to_agent": {

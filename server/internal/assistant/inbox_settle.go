@@ -109,18 +109,6 @@ func settleAnchor(it *InboxItem) string {
 	return inboxcontext.ExtractLastContextID(it.Context)
 }
 
-// settleGroupToolUnsupported reports errors showing a connector does not expose group.tool / messages_around.
-func settleGroupToolUnsupported(err error) bool {
-	if err == nil {
-		return false
-	}
-	if unsupported(err) {
-		return true
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "does not relate batches") || strings.Contains(msg, "no group")
-}
-
 // settleConversation returns the connector and conversation thread to read through messages_around for a Lark item:
 // a grouping event's own connector/thread, or for an ungrouped migrated Lark direct chat its migrated connector and
 // chat thread ("chat:<feed>" or "chat:<account>:<feed>"). Under b.mu.
@@ -176,7 +164,7 @@ func (s *Service) settleInbox(ctx context.Context) {
 	if !b.settling.TryLock() {
 		return
 	}
-	now, every := time.Now(), triagepace.RecheckEvery(s.settings(ctx).InboxPaceSettings)
+	now, every := triagepace.Now(), triagepace.RecheckEvery(s.settings(ctx).InboxPaceSettings)
 	b.mu.Lock()
 	if b.settleAsked == nil {
 		b.settleAsked, b.settleSeen = map[string]time.Time{}, map[string]string{}
@@ -303,7 +291,7 @@ func (s *Service) settleOne(ctx context.Context, it *InboxItem) (*inboxWrite, bo
 	err := s.appCall(ctx, AppInbox, inboxGroupTool, map[string]any{"source": snap.connector,
 		"call": connector.GroupToolCall{Thread: snap.thread, Name: connector.GroupMessagesAround, Args: args}}, &res)
 	if err != nil {
-		if settleGroupToolUnsupported(err) {
+		if inboxcontext.SettleToolUnsupported(err) {
 			b.mu.Lock()
 			if b.settleNoGroup == nil {
 				b.settleNoGroup = map[string]bool{}
@@ -322,8 +310,9 @@ func (s *Service) settleOne(ctx context.Context, it *InboxItem) (*inboxWrite, bo
 	if newest == "" || newest == asked { // nothing after the event, or the model already said "open" to exactly these
 		return nil, false
 	}
-	if !inboxcontext.SettleConcernsOwner(snap.anchor, snap.context, snap.last, snap.start, snap.settledOf, asked, snap.group, settleIn(msgs),
-		triagepace.Named(append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...))) {
+	// What concerns the owner, or anything when no grouping model reads the group's new batches (it would see a close).
+	if !inboxcontext.SettleConcernsOwner(snap.anchor, snap.context, snap.last, snap.start, snap.settledOf, asked, snap.group,
+		!s.inbox.grouping.byModel(snap.connector), settleIn(msgs), triagepace.Named(append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...))) {
 		return nil, false // nothing after it concerns the owner (a group's own talk): it keeps its grade, no model asked
 	}
 	allowed, visibilityErr = s.inboxVisibilityModelAllowed(ctx, it)
@@ -358,10 +347,6 @@ func (s *Service) settleOne(ctx context.Context, it *InboxItem) (*inboxWrite, bo
 	return w, tell
 }
 
-func settleFloor(snap settleSnapshot) string {
-	return inboxcontext.SettleFloor(snap.settledOf, snap.last)
-}
-
 const recalledText = inboxcontext.RecalledMessageText
 
 func settleVerdict(snap settleSnapshot, msgs []settleMsg) (how, at, newest string) {
@@ -383,7 +368,7 @@ func settleIn(msgs []settleMsg) []inboxcontext.SettleMessage {
 // message of the owner's after the event is taken as "over": the chain never says the owner replied when they didn't.
 // A "committed" (the owner took on more work) comes back as how settledCommitted, with todo the follow-up to offer.
 func (s *Service) askSettled(ctx context.Context, snap settleSnapshot, msgs []settleMsg) (how, why, todo, at string, answered bool) {
-	later, newestPos, mine := inboxcontext.BuildSettlePromptLines(settleFloor(snap), settleIn(msgs))
+	later, newestPos, mine := inboxcontext.BuildSettlePromptLines(inboxcontext.SettleFloor(snap.settledOf, snap.last), settleIn(msgs))
 	if len(later) == 0 {
 		return "", "", "", "", false
 	}

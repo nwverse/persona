@@ -315,7 +315,8 @@ func TestInboxSettleCommittedReplyOffersATodo(t *testing.T) {
 }
 
 // In a group, what came after the event and concerns the owner goes to the model, the owner's message quoting it too
-// (#21483), which files it as replied or over or leaves it open; nothing after the event, or only chatter, asks nothing.
+// (#21483), which files it as replied or over or leaves it open; nothing after the event, or only chatter while a
+// grouping model reads the group, asks nothing. Without one, a third party's message is asked about (it may close it).
 func TestInboxSettleGroup(t *testing.T) {
 	for _, tc := range []struct {
 		name, answer, reply string
@@ -331,6 +332,8 @@ func TestInboxSettleGroup(t *testing.T) {
 			{"id":"m1060","pos":"1060","sender":"我","text":"示例：午饭吃啥","mine":true}]}`, `{"state":"open","reason":"无关"}`, 1, "", nil},
 		{"chatter", `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
 			{"id":"m1060","pos":"1060","sender":"丁","text":"示例：午饭吃啥"}]}`, `{"state":"over"}`, 0, "", nil},
+		{"chatter, no grouping model", `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
+			{"id":"m1060","pos":"1060","sender":"丁","text":"示例：已经部署好了"}]}`, `{"state":"over"}`, 1, doneByManager, nil},
 		{"nothing after", `{"messages":[{"id":"m1050","pos":"1050","sender":"丙","text":"示例：在吗"},
 			{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"}]}`, `{"state":"over"}`, 0, "", nil},
 		{"cut answer", `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},{"id":"m1060","pos":"1060","sender":"我","text":"示例`,
@@ -357,6 +360,7 @@ func TestInboxSettleGroup(t *testing.T) {
 			if tc.change != nil {
 				tc.change(it)
 			}
+			h.Service.noteGroupWhy("lark", map[bool]string{true: "the model is off"}[tc.name == "chatter, no grouping model"])
 			h.settleAndWait()
 			mu.Lock()
 			calls := *n

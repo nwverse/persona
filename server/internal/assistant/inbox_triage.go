@@ -50,9 +50,10 @@ func (s *Service) triageInbox(ctx context.Context) {
 	if !b.triaging.TryLock() {
 		return
 	}
-	now, cooldown, owner := time.Now(), triagepace.Cooldown(s.settings(ctx).InboxPaceSettings), append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...)
+	now, cooldown, owner := triagepace.Now(), triagepace.Cooldown(s.settings(ctx).InboxPaceSettings), append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...)
 	b.mu.Lock()
 	var todo, stale, ruled []*InboxItem
+	var kept []*inboxWrite
 	for _, it := range b.items {
 		if it.VisibilityExcluded || it.externallyRouted() {
 			continue
@@ -68,10 +69,12 @@ func (s *Service) triageInbox(ctx context.Context) {
 				}
 				continue
 			}
-			step := b.pace.Triage(it.ID, it.TriagedAt != "", triagepace.NewMove(it.Kind, it.Preview, it.Last, it.TriagedAt, it.Lark,
-				it.Mail != nil && it.Mail.Direct, b.ruleTier(it)), it.Context, owner, cooldown, now)
-			if step.Keeps() { // a group's FYI or noise without an @ of the owner: the grade stands, no model (as handled above)
-				it.TriagedAt = it.Last
+			move := triagepace.NewMove(it.Kind, it.Preview, it.Context, it.Last, it.TriagedAt).Lark(it.Lark).MailDirect(it.Mail != nil && it.Mail.Direct)
+			if step := b.pace.Triage(it.ID, move.Rule(b.ruleTier(it), it.Connector != nil && it.Connector.RuleTier == "").Pending(it.RuleOf != ""), owner, cooldown, now); step.Keeps() {
+				w := beginWrite(it) // a group's FYI or noise: the grade stands by rule, saved as a sort is, with no model
+				it.TriagedAt, it.RuleOf = it.Last, ""
+				b.settle(w)
+				kept = append(kept, w)
 			} else if step.Asks() { // else it waits out its cooldown: a pass after that asks
 				todo = append(todo, it)
 			}
@@ -87,6 +90,7 @@ func (s *Service) triageInbox(ctx context.Context) {
 		todo = append(todo, it)
 	}
 	b.mu.Unlock()
+	s.saveWrites(ctx, kept, "its triage by rule")
 	if len(todo) == 0 {
 		b.triaging.Unlock()
 		s.fileFoldersSoon(ctx)
@@ -117,6 +121,15 @@ func (s *Service) triageInbox(ctx context.Context) {
 		s.fileFoldersSoon(ctx) // where the items go (inbox_folders.go), in its own background pass
 		s.handInbox(ctx)
 	}()
+}
+
+// WaitInbox waits for s's background triage, admission and settle passes started so far: a test that drives the Inbox
+// from outside the package (InboxCollected) reads what they did after it.
+func WaitInbox(s *Service) {
+	for _, pass := range []*sync.Mutex{&s.inbox.triaging, &s.inbox.admitting, &s.inbox.settling} {
+		pass.Lock()
+		pass.Unlock() //nolint:staticcheck // waiting for the pass
+	}
 }
 
 // triage asks the model about an item in the list whose content changed; when the model fails the item gets its
@@ -164,6 +177,7 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 		}
 		return nil
 	case v.state == "":
+		b.pace.Sorted(it.ID, v.seen, triagepace.Now()) // committed: the cooldown counts from here, and these lines are seen
 		if !keepsWords(it) && (it.TitleBy != TitleByAssistant || it.TriagedAt != last) {
 			it.Summary = v.summary
 		}
@@ -195,7 +209,7 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 		// (nothing to wait for), and not a held connection (handled above). The rule-tiered items are not asked again
 		// right after a failure: new items asking it in the meantime find out first whether it is back.
 		it.RuleOf = last
-		b.pace.DeferRuled(time.Now())
+		b.pace.DeferRuled(triagepace.Now())
 	} else {
 		it.TriagedAt = last
 	}
@@ -243,6 +257,8 @@ type triageVerdict struct {
 	responseTier          assistantwire.InboxResponseTier
 	urgent                bool   // someone waits, a deadline is near (action only)
 	state                 string // "" when answered
+	asked                 bool   // the model was called; seen is the conversation it was given (askTriage)
+	seen                  string
 	why                   string // the state for people: "model out of quota"
 	err                   error
 }
@@ -269,18 +285,15 @@ func (s *Service) askTriage(ctx context.Context, it *InboxItem, timeout time.Dur
 		b.mu.Unlock()
 		return last, v
 	}
-	input, rules := prompts.RenderInboxItem(b.triagePromptItem(it, language)), strings.TrimSpace(it.Rules)
-	b.pace.Asked(it.ID, it.Context, time.Now()) // its next sort waits the cooldown from now (triagepace)
+	input, rules, seen := prompts.RenderInboxItem(b.triagePromptItem(it, language)), strings.TrimSpace(it.Rules), it.Context
 	b.mu.Unlock()
-	return last, s.triageModelIn(ctx, input, rules, timeout, hello)
+	v = s.triageModelIn(ctx, input, rules, timeout, hello)
+	v.seen = seen
+	return last, v
 }
 
-// triageModel asks the triage model about one item's prompt input under rules (its source's; "" the Inbox's).
-func (s *Service) triageModel(ctx context.Context, input, rules string, timeout time.Duration) (v triageVerdict) {
-	return s.triageModelIn(ctx, input, rules, timeout, s.hello(ctx))
-}
-
-// triageModelIn uses the same owner/language snapshot as the input wrapper.
+// triageModelIn asks the triage model about one item's prompt input under rules (its source's; "" the Inbox's), with
+// the same owner and language snapshot as the input.
 func (s *Service) triageModelIn(ctx context.Context, input, rules string, timeout time.Duration, hello Hello) (v triageVerdict) {
 	if rules == "" {
 		rules = s.inboxConfig(ctx).Rules
@@ -305,7 +318,7 @@ func (s *Service) triageModelIn(ctx context.Context, input, rules string, timeou
 	if v.tier == TierAction {
 		v.responseTier = inboxautoagent.NormalizeResponseTier(out.ResponseTier)
 	}
-	v.err = err
+	v.err, v.asked = err, true
 	return v
 }
 

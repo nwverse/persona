@@ -200,6 +200,14 @@ var errNoFallback = errors.New("no group.fallback")
 // unsupported says whether a connector answered that it has no such method.
 func unsupported(err error) bool { return callerror.Unsupported(err) }
 
+// byModel says the model related connector id's last batch (noteGroupWhy).
+func (gr *inboxGrouping) byModel(id string) bool {
+	gr.mu.Lock()
+	defer gr.mu.Unlock()
+	why, seen := gr.why[id]
+	return seen && why == ""
+}
+
 // noteGroupWhy logs when a connector's batches start going by rules (or why changes), and when the model is back.
 func (s *Service) noteGroupWhy(id, why string) {
 	gr := &s.inbox.grouping
