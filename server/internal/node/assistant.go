@@ -2033,9 +2033,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				p.mu.Lock()
 				busy, interruptedAt := p.busy, p.interruptedAt
 				p.mu.Unlock()
-				// The interactive TUI bridge runs Claude in its own private tmux pane and is absent from n.agents;
-				// its translated "[Request interrupted by user]" result is the matching settlement evidence (#33624).
-				a, live := n.agent(id) // an interrupted/rest pane state settles before busy clears (#33479)
+				a, live := n.agent(id) // private-TUI pane has no n.agents entry; interrupted result is its evidence (#33624)
 				return steerrest.Settled(busy, interruptedAt, issuedAt, live, n.liveStatus(id, a, time.Now()))
 			}); err != nil {
 				return "", err
@@ -2507,13 +2505,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			compactLang, compactCanceled := p.compactLang, p.compactCanceled
 			contextTokens := p.context
 			if steerrest.InterruptedResult(ev.Result) {
-				// Prefer the transcript row time the TUI bridge attached; the read
-				// time can misattribute a late previous-turn result (#33624 R2-Q3).
-				if at, ok := steerrest.ParseInterruptAt(ev.InterruptAt); ok {
-					p.interruptedAt = at
-				} else {
-					p.interruptedAt = time.Now()
-				}
+				p.interruptedAt = steerrest.InterruptTime(ev.InterruptAt, time.Now()) // transcript time beats read time (#33624 R2-Q3)
 			}
 			p.manual, p.releaseCompaction = false, false
 			p.compactLang, p.compactCanceled = "", false

@@ -109,6 +109,33 @@ func ParseInterruptAt(raw string) (time.Time, bool) {
 	return at, err == nil
 }
 
+// InterruptTime returns the transcript time when present, else the read time.
+func InterruptTime(raw string, fallback time.Time) time.Time {
+	if at, ok := ParseInterruptAt(raw); ok {
+		return at
+	}
+	return fallback
+}
+
+// StampInterrupt carries an interrupt attempt time onto a translator result
+// map and reports whether it was stamped (#33624 R2-Q3).
+func StampInterrupt(result map[string]any, at time.Time) bool {
+	if at.IsZero() || result == nil {
+		return false
+	}
+	result["interrupt_at"] = at.UTC().Format(time.RFC3339Nano)
+	return true
+}
+
+// DenyAnswerOnly reports whether an answer-only recovery turn must block a
+// tool and returns the deny reason. It keeps the root hook thin (#33624 R2-Q5).
+func (g *AnswerOnlyGuards) Deny(session, tool string, now time.Time) (string, bool) {
+	if !g.Blocked(session, tool, now) {
+		return "", false
+	}
+	return "This recovery only asks for the missing reply; tools are disabled for it.", true
+}
+
 // BindResultInterrupt stamps a screen/transcript result event with the attempt
 // time so the node accepts it only as the matching turn's settlement.
 func BindResultInterrupt(ev map[string]any, at time.Time) {
