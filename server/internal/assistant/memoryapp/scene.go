@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -122,9 +123,13 @@ func (s Scene) Includes(e Entry) bool {
 	}
 	scoped := false
 	for _, tag := range e.Tags {
-		if slug, ok := strings.CutPrefix(strings.TrimPrefix(strings.ToLower(tag), "scope:"), "project:"); ok {
+		if strings.HasPrefix(strings.TrimPrefix(strings.ToLower(tag), "scope:"), "project:") {
+			slug := memrecall.NormalizeProject(tag)
+			if slug == "" {
+				continue
+			}
 			scoped = true
-			if slices.Contains(s.Projects, slug) {
+			if slices.ContainsFunc(s.Projects, func(p string) bool { return memrecall.NormalizeProject(p) == slug }) {
 				return true
 			}
 		}
@@ -157,8 +162,8 @@ func (s *Scene) Narrow(domain string, layers []string, project string) bool {
 		}
 		s.Domain = domain
 	}
-	if project != "" {
-		if len(s.Projects) > 0 && !slices.Contains(s.Projects, project) {
+	if project = memrecall.NormalizeProject(project); project != "" {
+		if s.Space != "" && len(s.Projects) > 0 && !slices.ContainsFunc(s.Projects, func(p string) bool { return memrecall.NormalizeProject(p) == project }) {
 			return false
 		}
 		s.Projects = []string{project}

@@ -122,8 +122,8 @@ type memoryExtensionBatch memoryapp.Batch
 
 // standingBudget applies the pure memoryapp budget rule with this manager's choices (#15312).
 func (b memoryExtensionBatch) standingBudget(owner int) int {
-	return memoryapp.StandingBudget(b.StandingBytes, owner, memoryExtensionStandingDefault,
-		memoryExtensionStandingMost, memoryExtensionStandingOptions)
+	return min(memoryExtensionStandingCeiling, memoryapp.StandingBudget(b.StandingBytes, owner, memoryExtensionStandingDefault,
+		memoryExtensionStandingCeiling, memoryExtensionStandingOptions))
 }
 
 // memoryExtensionSource hands the assembler the memory extension's entries: personal says the receiver may see what is about the owner (every one of them is).

@@ -21,7 +21,7 @@ func ParseDomain(raw string) (out outcome.Of[Domain, Fail]) {
 // Wire returns the configured domain for adapters.
 func (d Domain) Wire() string { return d.domain }
 
-// ContextMode selects how much space context is carried. The zero value is compact.
+// ContextMode selects how much space context is carried. The zero ContextMode is unspecified.
 type ContextMode struct{ contextMode string }
 
 // ParseContextMode checks the context setting.
@@ -40,7 +40,7 @@ func (m ContextMode) Wire() string {
 	return m.contextMode
 }
 
-// SupervisionPolicy is the routing preference. The zero value disables patrols.
+// SupervisionPolicy is the routing preference. The zero SupervisionPolicy is unspecified.
 type SupervisionPolicy struct{ supervisionPolicy string }
 
 // ParseSupervisionPolicy validates the background supervision setting.
@@ -81,8 +81,8 @@ func ParseProject(raw string) (out outcome.Of[Project, Fail]) {
 // Wire names a project for adapters.
 func (p Project) Wire() string { return p.project }
 
-// Context is the policy attached to a space. The zero Context carries no
-// declarations. Bindings retain their order, with the default project first.
+// Context is the policy attached to a space. The zero Context is unconfigured.
+// Bindings retain their order, with the default project first.
 type Context struct {
 	domain      Domain
 	projects    []Project

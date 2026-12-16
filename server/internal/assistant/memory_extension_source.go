@@ -235,8 +235,9 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 		return ""
 	}
 	f := s.assembleForConversation(ctx, session, assembleStanding)
+	f.renderStanding = true
 	a := s.assembleExtension(ctx, f, b)
-	section, entries := memoryapp.Standing(a.Entries, f.MemoryLang, memoryExtensionStandingCeiling)
+	section, entries := memoryapp.Standing(a.Entries, f.MemoryLang, b.standingBudget(s.memoryExtensionStandingBytes(ctx)))
 	s.live.standing.Remember(machine, session, b.Entries, entries)
 	s.journalMemory(ctx, session, "", "standing", entries)
 	for _, e := range entries {
@@ -379,8 +380,8 @@ func (s *Service) recallExtensionMemoryFor(ctx context.Context, session string, 
 		return nil
 	}
 	f.Scene.Query = q.Tag()
-	if projectSlug != "" {
-		f.MemoryPlace[memoryapp.PlaceProject] = projectSlug
+	if slug := memrecall.NormalizeProject(projectSlug); slug != "" {
+		f.MemoryPlace[memoryapp.PlaceProject] = slug
 	}
 	b := s.extensionMemoryBatch(ctx)
 	if f.Scene.Space != "" || len(q.Layers()) > 0 || q.Domain() != "" {

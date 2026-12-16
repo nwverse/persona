@@ -32,8 +32,6 @@ const (
 	memoryStandingPersonalMax = 1536
 	// Default standing budget when the extension states none and the owner kept the default choice.
 	memoryExtensionStandingDefault = 4096
-	// Most an extension may state while the owner's choice is below it; a larger choice raises the cap to itself.
-	memoryExtensionStandingMost = 8192
 	// Higher saved choices remain readable during rolling upgrades.
 	memoryExtensionStandingCeiling = 4096
 	// Ledger pages read newest first; older entries would not fit before newer ones.
@@ -57,6 +55,7 @@ type assembleFor struct {
 	MemoryNow         time.Time
 	MemoryLang        string
 	MemoryTodoClosed  func(string) bool
+	renderStanding    bool
 	handoffRules      bool
 }
 
@@ -89,6 +88,8 @@ func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(pr
 		size := len(e.Text)
 		var left *int
 		switch {
+		case ext && f.Role == assembleStanding && f.renderStanding:
+			// Rendered selection charges heading and row IDs in one pass below.
 		case ext && (f.Role == assembleStanding || f.Role == assembleHandOffRules):
 			left = &extStandingLeft
 		case f.Role == assembleStanding && entryScene(u, f) == sceneSourceTrack:

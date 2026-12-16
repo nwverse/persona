@@ -787,3 +787,43 @@ func TestDecisionsQuerySensitivePortraits(t *testing.T) {
 		t.Fatal("sensitive portrait entered standing memory")
 	}
 }
+
+type sceneMemoryReader struct {
+	fakeMemoryReader
+	asked []wire.MemoryEntriesParams
+}
+
+func (r *sceneMemoryReader) MemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, p wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
+	r.asked = append(r.asked, p)
+	no := false
+	return []extmgr.MemorySourceRead{{Extension: "qa", Pages: qaMemoryPage(
+		wire.MemoryEntry{ID: "answer", Layer: "stance", Domain: "work", Text: "verify assumptions", Topic: "milestone", Status: "active", SpeakerVerified: &no},
+		wire.MemoryEntry{ID: "unrelated", Layer: "fact", Domain: "health", Text: "private example", Topic: "milestone", Status: "active"},
+		wire.MemoryEntry{ID: "elsewhere", Layer: "stance", Domain: "work", Text: "outside project", Topic: "milestone", Status: "active", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "other"}}}},
+	)}}
+}
+
+func TestMemorySceneProviderAndTool(t *testing.T) {
+	s, _, st, _ := memoryAssembleService(t)
+	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+	r := &sceneMemoryReader{}
+	s.setMemorySources(r)
+	p := ContextParams{MachineID: "qa-machine", SessionID: "qa-plain-1", Query: "milestone"}
+	text := s.Context(t.Context(), p).Text
+	if !strings.Contains(text, "verify assumptions") || strings.Contains(text, "private example") || strings.Contains(text, "outside project") {
+		t.Fatal(text)
+	}
+	if len(r.asked) != 1 || r.asked[0].Space != "qa-plain" || r.asked[0].Domain != "work" || r.asked[0].Query != "milestone" || !slices.Contains(r.asked[0].Layers, "stance") {
+		t.Fatal(r.asked)
+	}
+	// Start a new turn without the topic. A tool can now retrieve the same item.
+	p.Query = ""
+	s.Context(t.Context(), p)
+	got, err := s.toolEntries(t.Context(), p.MachineID, p.SessionID, "decisions_query", json.RawMessage(`{"domain":"work","layers":["stance"],"project":"demo","tag":"milestone"}`))
+	if err != nil || !strings.Contains(got, "verify assumptions") || strings.Contains(got, "outside project") || strings.Contains(got, "private example") {
+		t.Fatal(err, got)
+	}
+	if len(r.asked) != 2 || !slices.Equal(r.asked[1].Projects, []string{"demo"}) || !slices.Equal(r.asked[1].Layers, []string{"stance"}) {
+		t.Fatal(r.asked)
+	}
+}

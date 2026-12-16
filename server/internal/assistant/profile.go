@@ -327,15 +327,11 @@ type Settings struct {
 	HealthStrengthAtlas *bool `json:"health_strength_atlas,omitempty"`
 	// SidebarDerivedNav enables the 3-tab Assistant sidebar and derived work navigation across clients (#25221). nil is off (the default).
 	SidebarDerivedNav *bool `json:"sidebar_derived_nav,omitempty"`
-	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
-	// standing channel carries when the extension states no budget, and the most it may state above 8192
-	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
-	// 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB). Read on every assembly, so a change applies from the next message.
+	// Preserve all four historical choices for peers that read this setting.
+	// The rendered section has an independent hard cap of 4096 bytes.
 	MemoryExtensionStandingBytes *int `json:"memory_extension_standing_bytes,omitempty"`
-	// MemoryEntityNonMain opens entity-mentioned memory sections (memory_entity.go) to the owner's conversations
-	// outside the main chat: direction leaders, space/track conversations and ordinary non-main chats. nil/false is
-	// the default and keeps the historical main-conversation-only behavior byte-for-byte; the same switch is the
-	// one-step rollback. Read on every assembly, so a change applies from the next message.
+	// MemoryEntityNonMain enables recall for ordinary side chats and direction leaders.
+	// Named spaces already recall relevant entries within their own boundaries.
 	MemoryEntityNonMain   *bool `json:"memory_entity_non_main,omitempty"`
 	MemoryApplicability   *bool `json:"memory_applicability,omitempty"`
 	MemoryHandoffStanding *bool `json:"memory_handoff_standing,omitempty"`
@@ -1429,10 +1425,10 @@ type assistantView struct {
 	SidebarDerivedNav             bool     `json:"sidebar_derived_nav"`
 	LabsSeen                      []string `json:"labs_seen"`
 	AutoApproveReversibleSettings bool     `json:"auto_approve_reversible_settings"`
-	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
+	// MemoryExtensionStandingBytes is the saved preference: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
 	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
-	// owner's direction leaders, space/track and ordinary non-main conversations.
+	// owner's direction leaders and ordinary non-main conversations.
 	MemoryEntityNonMain bool `json:"memory_entity_non_main"`
 	// MemoryApplicability is in effect; MemoryHandoffStanding is the saved standing-rules switch (active only with applicability).
 	MemoryApplicability   bool `json:"memory_applicability"`

@@ -19,6 +19,9 @@ func TestMemorySceneIsolation(t *testing.T) {
 	if s.Includes(Entry{Tags: []string{"track:life"}}) || !s.Includes(Entry{}) || !s.Includes(Entry{Domain: "general"}) {
 		t.Fatal("legacy or general")
 	}
+	if !s.Includes(Entry{Tags: []string{"SCOPE:PROJECT: Two "}}) || !s.Includes(Entry{Tags: []string{"scope:project:"}}) {
+		t.Fatal("legacy project normalization")
+	}
 	if s.Narrow("life", nil, "") || s.Narrow("work", nil, "three") || !s.Narrow("work", []string{"stance"}, "two") {
 		t.Fatal("scope widening")
 	}
@@ -87,5 +90,41 @@ func TestSceneRecallOverflowsStayReachable(t *testing.T) {
 		if len(block) > 4096 || len(kept) == 0 {
 			t.Fatal(len(block))
 		}
+	}
+}
+
+func TestStandingPinRechecksScopeAndSpeaker(t *testing.T) {
+	no := false
+	original := Entry{ID: "rule", Domain: "work", Text: "first", SpeakerVerified: &no}
+	var pins Pins
+	pins.Remember("machine", "session", []Entry{original}, []proto.AssistantEntry{original.Assistant("")})
+	changed := Entry{ID: "rule", Domain: "work", Text: "next"}
+	got := pins.Select("machine", "session", []Entry{changed})
+	if len(got) != 1 || got[0].Text != "first" || got[0].Guarded("en") == got[0].Text {
+		t.Fatal(got)
+	}
+	changed.Domain = "health"
+	if got := pins.Select("machine", "session", []Entry{changed}); len(got) != 0 {
+		t.Fatal(got)
+	}
+	pins.Reset("machine", "session")
+	if got := pins.Select("machine", "session", []Entry{changed}); len(got) != 1 || got[0].Text != "next" {
+		t.Fatal(got)
+	}
+}
+
+func TestStandingRejectsTaskOnly(t *testing.T) {
+	w := qaWhere("limited", []proto.AssistantEntryPlace{qaPlace(proto.AssistantEntryPlaceTask, "a")}, nil)
+	place := CurrentPlace(SystemPersona, "team", "", "a")
+	if located(w, place, false, nil, true) || !Located(w, place, false, nil) {
+		t.Fatal("task-only context")
+	}
+}
+
+func TestStandingSkipsOversizedRowsWhole(t *testing.T) {
+	entries := []proto.AssistantEntry{{ID: "small", Text: "kept"}, {ID: "large", Text: strings.Repeat("a", 4096)}}
+	block, kept := Standing(entries, "", 4096)
+	if len(block) > 4096 || len(kept) != 1 || kept[0].ID != "small" {
+		t.Fatal(len(block), len(kept))
 	}
 }

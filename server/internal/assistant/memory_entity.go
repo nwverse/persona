@@ -72,8 +72,9 @@ func (s *Service) standingTurnDedup(ctx context.Context, session string, b memor
 		return d
 	}
 	f := s.assembleForConversation(ctx, session, assembleStanding)
+	f.renderStanding = true
 	a := s.assembleExtension(ctx, f, standing)
-	_, selected := memoryapp.Standing(a.Entries, f.MemoryLang, memoryExtensionStandingCeiling)
+	_, selected := memoryapp.Standing(a.Entries, f.MemoryLang, b.standingBudget(s.memoryExtensionStandingBytes(ctx)))
 	for _, e := range selected {
 		d.Add(string(e.ID), normalizeMemoryLine(e.Text))
 	}

@@ -318,13 +318,21 @@ func finestPlaceLevel(c [4]string) int {
 // recall. A missing coordinate, or main being an ancestor, is not evidence.
 // Resolve exclusions across all bindings before considering any positive hit.
 func Located(w *proto.AssistantEntryWhere, place [4]string, main bool, projects []string) bool {
+	return located(w, place, main, projects, false)
+}
+
+func located(w *proto.AssistantEntryWhere, place [4]string, main bool, projects []string, standing bool) bool {
 	if w == nil {
 		return true
 	}
-	depth := func(refs []proto.AssistantEntryPlace) int {
+	depth := func(refs []proto.AssistantEntryPlace, positive bool) int {
 		best := -1
 		for _, ref := range refs {
-			if ref.Kind == proto.AssistantEntryPlaceProject && slices.Contains(projects, placeCoord(string(ref.ID))) {
+			// A task alone cannot authorize standing context for its whole session.
+			if positive && standing && ref.Kind == proto.AssistantEntryPlaceTask {
+				continue
+			}
+			if ref.Kind == proto.AssistantEntryPlaceProject && slices.ContainsFunc(projects, func(p string) bool { return placeCoord(p) == placeCoord(string(ref.ID)) }) {
 				best = max(best, PlaceProject)
 			} else {
 				best = max(best, placeCoverDepth(ref, place, main))
@@ -332,10 +340,10 @@ func Located(w *proto.AssistantEntryWhere, place [4]string, main bool, projects 
 		}
 		return best
 	}
-	if ex := depth(w.Excluded); ex >= 0 && ex >= depth(w.Reincluded) {
+	if ex := depth(w.Excluded, false); ex >= 0 && ex >= depth(w.Reincluded, false) {
 		return false
 	}
-	return w.Mode != proto.AssistantEntryApplicabilityLimited || depth(w.Places) >= 0
+	return w.Mode != proto.AssistantEntryApplicabilityLimited || depth(w.Places, true) >= 0
 }
 
 // Applicable keeps the legacy indeterminate-place policy for unscoped, on-demand reads.
@@ -344,7 +352,7 @@ func (s Scene) Applicable(e proto.AssistantEntry, strict, check bool, place [4]s
 		return true
 	}
 	if strict || s.Space != "" || len(s.Projects) > 0 {
-		if !Located(e.Where, place, main, s.Projects) {
+		if !located(e.Where, place, main, s.Projects, strict) {
 			return false
 		}
 		return !check || whoAllows(e.Who, role) && whenAllows(e.When, now, closed)

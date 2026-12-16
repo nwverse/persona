@@ -42,7 +42,10 @@ type Pins struct {
 	sessions map[[2]string][]pinned
 	order    [][2]string
 }
-type pinned struct{ id, source, text string }
+type pinned struct {
+	id, source, text, domain string
+	unverified               bool
+}
 
 func (p *Pins) Reset(machine, session string) {
 	p.mu.Lock()
@@ -67,13 +70,23 @@ func (p *Pins) Select(machine, session string, entries []Entry) []Entry {
 	if !ok {
 		return entries
 	}
-	current := make(map[string]Entry, len(entries))
+	wanted := make(map[string]int, len(version))
+	for i, v := range version {
+		wanted[v.id] = i
+	}
+	current := make([]Entry, len(version))
 	for _, e := range entries {
-		current[e.ID] = e
+		if i, ok := wanted[e.ID]; ok {
+			current[i] = e
+		}
 	}
 	var out []Entry
-	for _, v := range version {
-		if e, found := current[v.id]; found && e.Source == v.source {
+	for i, v := range version {
+		if e := current[i]; e.ID != "" && e.Source == v.source && e.domain() == v.domain {
+			if v.unverified {
+				no := false
+				e.SpeakerVerified = &no
+			}
 			e.Text, e.Standing = v.text, true
 			out = append(out, e)
 		}
@@ -106,7 +119,7 @@ func (p *Pins) Remember(machine, session string, entries []Entry, selected []pro
 	var v []pinned
 	for _, e := range entries {
 		if chosen[e.ID] {
-			v = append(v, pinned{e.ID, e.Source, e.Text})
+			v = append(v, pinned{id: e.ID, source: e.Source, text: e.Text, domain: e.domain(), unverified: e.SpeakerVerified != nil && !*e.SpeakerVerified})
 		}
 	}
 	p.sessions[key] = v
