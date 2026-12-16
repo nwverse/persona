@@ -134,7 +134,10 @@ class NativeHosts(unittest.TestCase):
         self.assertEqual(set(sources) - covered, set())
 
     def test_production_bindings_without_page_discovery(self):
+        assistant = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
         cases = [
+            (assistant, 'if (showDirectionMark) {', 'JIcon(extra, null)\nif (showDirectionMark) {', 'ConversationRow'),
+            (assistant, 'isLeader && showDirectionBadges', 'isLeader', 'showDirectionBadges'),
             (SCREEN, 'onFiles = chrome.onFiles', 'onFiles = null', 'ChatPageTopBar'),
             (TASKS + 'CoreTasksPanes.kt', 'onClick = onToggle', 'onClick = open', 'TasksSessionPaneToggle'),
             (ETS + 'components/ShellHoverDeck.ets', "'fold.hover.prev'", "'fold.hover.jump'", 'hoverDeckPill'),
