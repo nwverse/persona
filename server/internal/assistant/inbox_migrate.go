@@ -100,7 +100,7 @@ func (b *inboxBook) adoptMigratedDocumentAccount(id string, t connector.InboxThi
 		sum := sha1.Sum([]byte(t.Thread + "\n" + it.Last))
 		fallbackID := id + ":" + hex.EncodeToString(sum[:8])
 		if migratedDocumentIDAccount(it) != block.AccountID &&
-			!(it.ID == t.Extra.LegacyID && it.Last == t.Last) && it.ID != fallbackID {
+			!(it.ID == t.Extra.LegacyID && it.holdsLast(t.Last)) && it.ID != fallbackID {
 			continue
 		}
 		b.roundWrite(it)
@@ -253,7 +253,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 		if open != nil {
 			wrote := false
 			switch {
-			case open.Last != t.Last:
+			case !open.holdsLast(t.Last):
 				prev := seenOf(open)
 				b.roundWrite(open)
 				wrote = true
@@ -305,7 +305,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 			}
 			continue
 		}
-		if t.Read || now.Sub(t.At) > inboxWindow || done != nil && (done.Last == t.Last || !t.At.After(done.UpdatedAt)) {
+		if t.Read || now.Sub(t.At) > inboxWindow || done != nil && (done.holdsLast(t.Last) || !t.At.After(done.UpdatedAt)) {
 			continue
 		}
 		itemID := t.Extra.LegacyID
@@ -340,7 +340,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 // tiered without the model, and a rule the connector sends again as the tier changes re-tiers it (applyMigrated).
 func fillMigrated(it *InboxItem, t connector.InboxThing) {
 	it.Kind, it.Title, it.Sender, it.Preview, it.Context = t.Kind, t.Title, t.Sender, t.Preview, t.Context
-	it.UpdatedAt, it.Last, it.Rules = t.At, t.Last, t.Rules
+	it.UpdatedAt, it.Last, it.LastAlias, it.Rules = t.At, t.Last, "", t.Rules
 	it.lastText, it.lastTextOf = cleanExternalText(t.LastText, inboxLastTextMax), t.Last
 	it.Avatar, it.Count = t.Extra.Avatar, max(t.Extra.Count, 1)
 	setBlocks(it, t.Extra)

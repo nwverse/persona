@@ -641,7 +641,7 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	it := b.items[thing.ID]
-	if it != nil && it.Last == thing.Last {
+	if it != nil && it.holdsLast(thing.Last) {
 		return nil
 	}
 	wasDone := it != nil && it.DoneAt != nil
