@@ -174,7 +174,9 @@ func editedGateIndex(old proto.CommandGate, gates []proto.CommandGate) int {
 		return -1
 	}
 	g := gates[i]
-	if old.Plugin != g.Plugin || old.Script != g.Script || old.PathPrefix != g.PathPrefix || old.Relay != g.Relay || old.BaseEnv != g.BaseEnv || *old.Auth != *g.Auth || !maps.Equal(old.Env, g.Env) {
+	if old.Plugin != g.Plugin || old.Script != g.Script || old.PathPrefix != g.PathPrefix ||
+		old.Relay != g.Relay || old.SocketEnv != g.SocketEnv || old.BaseEnv != g.BaseEnv ||
+		*old.Auth != *g.Auth || !maps.Equal(old.Env, g.Env) {
 		return -1
 	}
 	return i
