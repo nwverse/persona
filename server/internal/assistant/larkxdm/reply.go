@@ -96,6 +96,7 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 	rec.Answering = true
 	mode, requestID, chatID, senderID := rec.Mode, rec.RequestID, rec.ChatID, rec.SenderID
 	question, reviewPolicy, reviewError := rec.Question, rec.Review, rec.OnReviewError
+	boundary, customPrompt := rec.OwnerBoundary, rec.ReviewPrompt
 	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
@@ -112,7 +113,7 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 	// reviewPolicy "rules" is the configurable no-model path: regex rules remain the floor. "model_and_rules" also
 	// runs the cheap review model; the phase-two small-model output filter hooks into reviewModel below.
 	if mode == "auto" && review.Action == "allow" && reviewPolicy == "model_and_rules" {
-		modelreview, err := s.reviewModel(ctx, question, text)
+		modelreview, err := s.reviewModel(ctx, question, text, reviewInput{OwnerBoundary: boundary, CustomPrompt: customPrompt})
 		if err != nil {
 			if reviewError == "block" {
 				review = reviewDecision{Action: "block", Reason: "review_unavailable"}
@@ -130,13 +131,19 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 		return proto.TextResult("shadow mode: the draft was recorded for the owner and nothing was sent; end the turn", false)
 	}
 	if mode == "all_confirm" || review.Action == "confirm" {
-		return s.holdDraft(ctx, k, text, review.Reason)
+		holdReason := review.Reason
+		if holdReason == "" {
+			holdReason = "manual_approval_required"
+		}
+		return s.holdDraft(ctx, k, text, holdReason)
 	}
 	if review.Action == "block" {
 		finishRecord(ctx, h, b, k, stateDeclined, review.Reason)
-		return proto.TextResult("this answer may not be sent; give a brief refusal instead", true)
+		h.Audit(ctx, "review_blocked", review.Reason, turn, session)
+		return proto.TextResult("this answer may not be sent; review blocked it: "+ReasonText(h.Lang(ctx), review.Reason)+
+			". Give a brief refusal in the visitor's language and do not reveal the internal reason code.", true)
 	}
-	if err := h.SendAnswer(ctx, chatID, requestID, text); err != nil {
+	if err := h.SendAnswer(ctx, chatID, requestID, text, SendClassAnswer); err != nil {
 		return proto.TextResult("the answer could not be delivered; do not retry blindly", true)
 	}
 	finishRecord(ctx, h, b, k, stateSent, review.Reason)
@@ -182,6 +189,10 @@ func (s *Service) holdDraft(ctx context.Context, k, draft, reason string) proto.
 		return proto.TextResult("the draft could not be saved for approval", true)
 	}
 	requestID, session, question := rec.RequestID, rec.SessionID, rec.Question
+	noticeCustom := rec.HoldNotice
+	noticeAlready := rec.HoldNoticeSent
+	noticeQuestion := rec.Question
+	chatID, senderID := rec.ChatID, rec.SenderID
 	noLiveEvidence := rec.WorkspaceRevision != "" && rec.WorkspaceFailures > 0
 	b.mu.Unlock()
 
@@ -190,6 +201,9 @@ func (s *Service) holdDraft(ctx context.Context, k, draft, reason string) proto.
 	lang := h.Lang(ctx)
 	background := i18n.T(lang, "assistant-feishu.larkx_dm_decision_background", i18n.Args{
 		"question": clipRunes(question, 500), "draft": draft})
+	if line := reasonLine(lang, reason); line != "" {
+		background = line + "\n\n" + background
+	}
 	if noLiveEvidence {
 		background = i18n.T(lang, "assistant-feishu.larkx_dm_decision_no_live_evidence") + "\n\n" + background
 	}
@@ -213,8 +227,27 @@ func (s *Service) holdDraft(ctx context.Context, k, draft, reason string) proto.
 		_ = b.save(ctx, h)
 	}
 	b.mu.Unlock()
+
+	// Only after the owner card exists do we tell the visitor the request is being checked. The placeholder has its
+	// own channel ref and the durable HoldNoticeSent flag, so repeated tool calls or a later retry send it at most
+	// once; the approved draft keeps its own ref and is never collapsed with the placeholder.
+	if !noticeAlready {
+		notice := holdNoticeText(h, ctx, noticeQuestion, noticeCustom)
+		if err := h.SendAnswer(ctx, chatID, requestID, notice, SendClassHoldNotice); err != nil {
+			h.Logf("larkx dm: hold notice send failed for %s: %v", requestID, err)
+			h.Audit(ctx, "hold_notice_failed", reason, auditTurn(requestID, chatID, senderID), session)
+		} else {
+			b.mu.Lock()
+			if current := b.records[k]; current != nil && current.RequestID == requestID {
+				current.HoldNoticeSent = true
+				_ = b.save(ctx, h)
+			}
+			b.mu.Unlock()
+			h.Audit(ctx, "hold_notice_sent", reason, auditTurn(requestID, chatID, senderID), session)
+		}
+	}
 	h.Audit(ctx, "review_held", reason, assistantwire.LarkxDMGuestTurn{RequestID: assistantwire.LarkxDMRequestID(requestID)}, session)
-	return proto.TextResult("held for the owner's confirmation; do not claim it was sent and end the turn", false)
+	return proto.TextResult("held for the owner's confirmation; do not claim the draft was sent and end the turn", false)
 }
 
 // DecisionDecided sends only the stored draft after the exact send option. Any other answer drops it.
@@ -249,7 +282,7 @@ func (s *Service) DecisionDecided(ctx context.Context, ref, option string) {
 		return
 	}
 	b.mu.Unlock()
-	if err := h.SendAnswer(ctx, chatID, requestID, draft); err != nil {
+	if err := h.SendAnswer(ctx, chatID, requestID, draft, SendClassAnswer); err != nil {
 		return
 	}
 	b.mu.Lock()
