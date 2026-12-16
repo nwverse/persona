@@ -534,6 +534,9 @@ func TestAcceptLeavesBriefScopeToSupervisor(t *testing.T) {
 	const brief = "Scope:\n1. Ship the webhook fix\n2. Review alarm rules"
 	const criterion = "Webhook fix shipped"
 	s, _, todo := multiScopeReviewTask(t, "Webhook fix", brief, []string{criterion}, "Webhook fix shipped")
+	worker := todo.Agents[0]
+	_, reportErr := s.recordInvestigationFindings(t.Context(), todo, SessionRef{MachineID: worker.MachineID, SessionID: worker.SessionID}, []investigationFinding{}, time.Now())
+	requireSupervisionOK(t, reportErr)
 	raw := reviewRaw(t, todo.ID, map[string]any{
 		"verdict": reviewAccepted,
 		"note":    "The webhook fix shipped. Alarm rules were left untouched.",
