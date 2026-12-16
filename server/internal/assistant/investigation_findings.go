@@ -887,15 +887,11 @@ func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in 
 				}
 				target, _ = s.todoNow(id)
 			}
-			if target.ID != "" && target.Supervision != nil && !taskapp.FindingTextBinding(target.Notes, next) && !taskapp.FindingDoneWhenHas(target.Supervision.DoneWhen, next) {
-				notes := strings.TrimRight(target.Notes, "\n")
-				if notes == "" {
-					notes = "Finding: " + next
-				} else {
-					notes += "\nFinding: " + next
-				}
-				if _, err := s.editTodo(ctx, id, db.TodoEdit{Notes: &notes}); err != nil {
-					s.logf("closeout gate: write next action into follow-up %s: %v", id, err)
+			if target.Supervision != nil && !taskapp.FindingDoneWhenHas(target.Supervision.DoneWhen, next) {
+				if notes := closeoutgate.BoundNote(target.Notes, next); notes != "" {
+					if _, err := s.editTodo(ctx, id, db.TodoEdit{Notes: &notes}); err != nil {
+						s.logf("closeout gate: write next action into follow-up %s: %v", id, err)
+					}
 				}
 			}
 		}
@@ -1237,17 +1233,15 @@ func (s *Service) sweepCloseoutRejectionReminders(ctx context.Context, now time.
 		if !rj.DueForReminder(now) {
 			continue
 		}
-		sig := superviseSignal{
-			Todo: t.ID, Kind: sigIdle, Handoff: true,
-			Key:    fmt.Sprintf("closeout-reject|%s|n%d", rj.LastAt().UTC().Format(time.RFC3339Nano), rj.Count()),
-			Detail: fmt.Sprintf("Closeout was refused %d time(s); the task still waits for your disposition. Review the complete gap list and call task_review with the matching findings disposition.", rj.Count()),
-			To:     s.todoReadySupervisor(ctx, s.settings(ctx), t),
-		}
+		rs := closeoutgate.NewReminderSignal(rj.Count(), rj.LastAt())
+		sig := superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true, Key: rs.Key(), Detail: rs.Detail(),
+			To: s.todoReadySupervisor(ctx, s.settings(ctx), t)}
 		if !s.signalReplacing(nil, sig) {
 			continue
 		}
+		lastAt := rj.LastAt()
 		_, _, _ = s.updateSupervisionAt(ctx, t.ID, now, func(cur *Supervision) bool {
-			if cur.Investigation == nil || cur.Investigation.Rejections == nil || !cur.Investigation.Rejections.LastAt().Equal(rj.LastAt()) {
+			if cur.Investigation == nil || cur.Investigation.Rejections == nil || !cur.Investigation.Rejections.LastAt().Equal(lastAt) {
 				return false
 			}
 			cur.Investigation.Rejections.MarkReminded(now)
