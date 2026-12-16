@@ -88,8 +88,7 @@ func (n *Node) fileBoundaryDecision(ctx context.Context, session, cwd, tool stri
 	if !ok {
 		return writeboundary.Decision{}
 	}
-	policy, _, known := n.policySnapshot(ctx).Boundary()
-	return execpolicy.Check(policy, known, protectedHook(ctx), vouched, n.home, n.writeBoundaryRoots(policy, convCwd), unknownPolicyReason(ctx), func(b writeboundary.Boundary) writeboundary.Decision {
+	return n.checkWrite(ctx, n.policySnapshot(ctx), convCwd, vouched, func(b writeboundary.Boundary) writeboundary.Decision {
 		if explicitPaths != nil {
 			return b.CheckPaths(cwd, explicitPaths)
 		}
@@ -122,14 +121,18 @@ func (n *Node) resolveWriteBoundary(ctx context.Context, ix proto.Interaction, d
 	return proto.Resolution{Allow: proto.Bool(true)}, true, nil
 }
 
-// writeBoundaryBash is the boundary's decision on a shell command; known says cfg is a fetched, current policy
-// (assistantLarkKnown).
-func (n *Node) writeBoundaryBash(ctx context.Context, cfg proto.AssistantLark, known bool, session, cwd, command string) writeboundary.Decision {
+func (n *Node) checkWrite(ctx context.Context, policy execpolicy.Snapshot, cwd string, vouched bool, check func(writeboundary.Boundary) writeboundary.Decision) writeboundary.Decision {
+	return policy.Check(protectedHook(ctx), vouched, n.home, func(b proto.AssistantWriteBoundary) []string {
+		return n.writeBoundaryRoots(b, cwd)
+	}, unknownPolicyReason(ctx), check)
+}
+
+func (n *Node) writeBoundaryBash(ctx context.Context, policy execpolicy.Snapshot, session, cwd, command string) writeboundary.Decision {
 	convCwd, vouched, ok := n.writeBoundaryTarget(ctx, session)
 	if !ok {
 		return writeboundary.Decision{}
 	}
-	return execpolicy.Check(cfg.WriteBoundary, known, protectedHook(ctx), vouched, n.home, n.writeBoundaryRoots(cfg.WriteBoundary, convCwd), unknownPolicyReason(ctx), func(b writeboundary.Boundary) writeboundary.Decision { return b.CheckCommand(cwd, command) })
+	return n.checkWrite(ctx, policy, convCwd, vouched, func(b writeboundary.Boundary) writeboundary.Decision { return b.CheckCommand(cwd, command) })
 }
 
 type runtimeMainConversationKey struct{}
@@ -403,8 +406,8 @@ func (n *Node) codexBoundaryRoots(ctx context.Context, isMain bool, cwd string, 
 	if !isMain {
 		return nil, nil
 	}
-	lark, known := n.assistantLarkKnown(ctx)
-	cfg := lark.WriteBoundary
+	snapshot := n.policySnapshot(ctx)
+	cfg, _, known := snapshot.Boundary()
 	fromLaunch := false
 	if !known && launched.OSSandbox && !cfg.OSSandbox {
 		// Started confined, with no policy to go by or one that cannot be verified and lacks the OS sandbox: the
@@ -415,7 +418,7 @@ func (n *Node) codexBoundaryRoots(ctx context.Context, isMain bool, cwd string, 
 	if cfg.IsZero() || !cfg.OSSandbox {
 		return nil, nil
 	}
-	if !fromLaunch && n.assistantLarkInvalid() {
+	if !fromLaunch && snapshot.Invalid() {
 		return nil, errors.New("main conversation write policy is unavailable")
 	}
 	roots := writeboundary.CanonicalRoots(n.home, n.writeBoundaryRoots(cfg, cwd))
@@ -441,8 +444,7 @@ func (n *Node) writeBoundaryBashOnly(ctx context.Context, in hookInput, ix proto
 	if json.Unmarshal(in.ToolInput, &a) != nil || a.Command == "" {
 		return nil, nil
 	}
-	cfg, known := n.assistantLarkKnown(ctx)
-	decision := n.writeBoundaryBash(ctx, cfg, known, in.SessionID, in.Cwd, a.Command)
+	decision := n.writeBoundaryBash(ctx, n.policySnapshot(ctx), in.SessionID, in.Cwd, a.Command)
 	res, handled, err := n.resolveWriteBoundary(ctx, ix, decision)
 	if !handled {
 		return nil, err

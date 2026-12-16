@@ -477,7 +477,7 @@ func (r *mcpGateProxyRig) grantsCount() int {
 	gp := r.n.gates()
 	gp.mu.Lock()
 	defer gp.mu.Unlock()
-	return len(gp.grants)
+	return len(gp.grants.Pending())
 }
 
 func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {

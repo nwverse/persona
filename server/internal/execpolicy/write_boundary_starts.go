@@ -116,7 +116,7 @@ func (n Records) LoadStarts(store *PolicyStore) {
 		kept[id] = start.WriteBoundary
 	}
 	store.mu.Lock()
-	store.kept = mergeLaunches(store.kept, kept)
+	store.launches.Merge(Launches{kept})
 	store.mu.Unlock()
 }
 

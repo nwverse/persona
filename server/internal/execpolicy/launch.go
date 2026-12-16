@@ -9,15 +9,18 @@ import (
 
 // Check applies the same unknown-policy protection to files and commands.
 // A launch marker alone can tighten a decision but never authorize a write.
-func Check(policy proto.AssistantWriteBoundary, known, protected, vouched bool, home string, roots []string, unknownReason string, check func(writeboundary.Boundary) writeboundary.Decision) writeboundary.Decision {
+func (p Snapshot) Check(protected, vouched bool, home string, roots func(proto.AssistantWriteBoundary) []string, unknownReason string, check func(writeboundary.Boundary) writeboundary.Decision) writeboundary.Decision {
+	policy, _, known := p.Boundary()
 	if policy.IsZero() && (known || !protected) {
 		return writeboundary.Decision{}
 	}
-	if !known {
+	var writable []string
+	if known {
+		writable = roots(policy)
+	} else {
 		policy.Mode = proto.AssistantWriteEnforce
-		roots = nil
 	}
-	d := check(writeboundary.New(string(policy.Mode), home, roots))
+	d := check(writeboundary.New(string(policy.Mode), home, writable))
 	if !known && (d.Action() == writeboundary.Confirm || d.Action() == writeboundary.Deny) {
 		return d.AsDenied().WithReason(unknownReason)
 	}
@@ -58,62 +61,61 @@ func (l *Launches) Keep(id string, b proto.AssistantWriteBoundary) {
 	}
 	l.kept[id] = cloneBoundary(b)
 }
-func (l *Launches) Merge(other Launches) { l.kept = mergeLaunches(l.kept, other.kept) }
-func mergeLaunches(into, from map[string]proto.AssistantWriteBoundary) map[string]proto.AssistantWriteBoundary {
-	for id, b := range from {
-		if _, ok := into[id]; ok {
-			continue
+
+func (l *Launches) Merge(other Launches) {
+	for id, b := range other.kept {
+		if _, ok := l.kept[id]; !ok {
+			l.Keep(id, b)
 		}
-		if into == nil {
-			into = make(map[string]proto.AssistantWriteBoundary)
-		}
-		into[id] = b
 	}
-	return into
 }
+
 func (s *PolicyStore) Keep(id string, b proto.AssistantWriteBoundary) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	l := Launches{s.kept}
-	l.Keep(id, b)
-	s.kept = l.kept
+	s.launches.Keep(id, b)
 }
+
 func (s *PolicyStore) Launches() Launches {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Launches{maps.Clone(s.kept)}
+	return Launches{maps.Clone(s.launches.kept)}
 }
+
 func (s *PolicyStore) Adopt(l *Launches) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.kept = mergeLaunches(l.kept, s.kept)
-	l.kept = nil
+	l.Merge(s.launches)
+	s.launches = *l
+	*l = Launches{}
 }
+
 func (s *PolicyStore) HasLaunch(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.kept[id]
+	_, ok := s.launches.kept[id]
 	return ok
 }
+
 func (s *PolicyStore) Forget(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.kept, id)
+	delete(s.launches.kept, id)
 }
 
 func (s *PolicyStore) Launch(id string) proto.AssistantWriteBoundary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, known, current := s.current.LaunchPolicy()
-	kept, ok := s.kept[id]
+	kept, ok := s.launches.kept[id]
 	if !known || (!current && KeepSandbox(kept, b)) {
 		return cloneBoundary(kept)
 	}
 	if ok && current {
 		if b.IsZero() {
-			delete(s.kept, id)
+			delete(s.launches.kept, id)
 		} else {
-			s.kept[id] = cloneBoundary(b)
+			s.launches.kept[id] = cloneBoundary(b)
 		}
 	}
 	return b

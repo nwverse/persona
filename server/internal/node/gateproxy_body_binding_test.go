@@ -105,7 +105,7 @@ func TestGateBodyNumbersCompareByExactValue(t *testing.T) {
 	pending := func() int {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return len(p.grants)
+		return len(p.grants.Pending())
 	}
 	for _, c := range []struct {
 		name, confirmed string
@@ -145,7 +145,7 @@ func TestGateBodyNumbersCompareByExactValue(t *testing.T) {
 			}
 		}
 		p.mu.Lock()
-		p.grants = nil
+		p.grants.Clear()
 		p.mu.Unlock()
 	})
 }

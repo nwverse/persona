@@ -305,7 +305,7 @@ func TestKeptHealthConversationStillNeedsTheCardThroughTheNextConnection(t *test
 	if code, _ := send(t, "POST", url, `{"text":"hi"}`); code != http.StatusForbidden {
 		t.Fatalf("a write no card confirmed, after the connection changed: %d", code)
 	}
-	next.grantGateCalls(next.policyConfig(), "h1", []larkCall{{Gate: 0, Method: "POST", Path: "/conversations/7123/messages", Body: `{"text":"hi"}`}},
+	next.grantGateCalls(next.policy.Snapshot(), next.policyConfig(), "h1", []larkCall{{Gate: 0, Method: "POST", Path: "/conversations/7123/messages", Body: `{"text":"hi"}`}},
 		proto.LarkLetThrough{Kind: proto.LarkThroughCard})
 	if code, _ := send(t, "POST", url, `{"text":"hi"}`); code != http.StatusOK {
 		t.Fatalf("the write the next connection's phone confirmed: %d", code)

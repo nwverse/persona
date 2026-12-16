@@ -127,16 +127,17 @@ func TestLarkEditGrantKeepsTheApprovedAgentAccount(t *testing.T) {
 	gate.PathPrefix = "/agent/v1"
 	cfg := proto.AssistantLark{Gates: []proto.CommandGate{gate}}
 	call := larkCall{Gate: 0, Method: http.MethodPost, Path: "/conversations/F1/messages", Body: `{"text":"edited"}`, Account: "2"}
-	if err := n.grantEdited(cfg, testThread, call, proto.LarkLetThrough{Kind: proto.LarkThroughCard}); err != nil {
+	n.setPolicy(cfg, time.Now())
+	if err := n.grantEdited(n.policy.Snapshot(), cfg, testThread, call, nil, proto.LarkLetThrough{Kind: proto.LarkThroughCard}); err != nil {
 		t.Fatal(err)
 	}
 	p := n.gates()
 	t.Cleanup(p.close)
 	key := gateKey{command: gate.Command, session: testThread}
-	if _, ok := p.take(key, http.MethodPost, call.Path, "", "", []byte(call.Body), true); ok {
+	if _, _, _, ok := p.take(&n.policy, n.policy.Snapshot(), key, larkCall{Method: http.MethodPost, Path: call.Path, Account: ""}, []byte(call.Body), true); ok {
 		t.Fatal("an edited added-account grant was taken by the primary account")
 	}
-	if _, ok := p.take(key, http.MethodPost, call.Path, "", "2", []byte(call.Body), true); !ok {
+	if _, _, _, ok := p.take(&n.policy, n.policy.Snapshot(), key, larkCall{Method: http.MethodPost, Path: call.Path, Account: "2"}, []byte(call.Body), true); !ok {
 		t.Fatal("the edited added-account request lost its grant")
 	}
 }
@@ -311,17 +312,17 @@ func TestLarkEditRetiresTheGrantOfItsOwnCard(t *testing.T) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var ownOriginal, otherOriginal, edited bool
-	for _, grant := range p.grants {
-		switch grant.through.InteractionID {
+	for _, grant := range p.grants.Pending() {
+		switch grant.InteractionID {
 		case card.ID:
-			ownOriginal = ownOriginal || grant.through.EditedFrom == ""
-			edited = edited || grant.through.EditedFrom == "original"
+			ownOriginal = ownOriginal || grant.EditedFrom == ""
+			edited = edited || grant.EditedFrom == "original"
 		case "ix_another_card":
 			otherOriginal = true
 		}
 	}
 	if ownOriginal || !otherOriginal || !edited {
-		t.Fatalf("grants after edit: own original %v, other card %v, edited %v; grants %+v", ownOriginal, otherOriginal, edited, p.grants)
+		t.Fatalf("grants after edit: own original %v, other card %v, edited %v; grants %+v", ownOriginal, otherOriginal, edited, p.grants.Pending())
 	}
 }
 
@@ -465,7 +466,7 @@ func TestLarkEditDeniedByTheSameRuleAfterApproval(t *testing.T) {
 	}
 	p := r.n.gates()
 	p.mu.Lock()
-	grants := len(p.grants)
+	grants := len(p.grants.Pending())
 	p.mu.Unlock()
 	if grants != 0 {
 		t.Fatalf("%d grants survived a denied edit; the original must be retired and no edited grant made", grants)
@@ -567,7 +568,7 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 		}
 		p := r.n.gates()
 		p.mu.Lock()
-		grants := len(p.grants)
+		grants := len(p.grants.Pending())
 		p.mu.Unlock()
 		if grants != 0 {
 			t.Fatalf("%d grant(s) leaked after hot-reloaded deny edit", grants)

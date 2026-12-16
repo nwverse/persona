@@ -14,10 +14,10 @@ import (
 // PolicyStore publishes complete snapshots. No RPC, process or connection is
 // retained. A late fetch cannot overwrite a newer policy or an invalidation.
 type PolicyStore struct {
-	mu      sync.Mutex
-	current Snapshot
-	tried   time.Time
-	kept    map[string]proto.AssistantWriteBoundary
+	mu       sync.Mutex
+	current  Snapshot
+	tried    time.Time
+	launches Launches
 }
 
 // Snapshot carries verification and generation with the exact rules checked.
@@ -67,7 +67,7 @@ func (s *PolicyStore) Publish(previous Snapshot, cfg proto.AssistantLark, now ti
 		return old, false, false
 	}
 	profileChanged = !old.cfg.WriteBoundary.Equal(cfg.WriteBoundary) || old.invalid && !cfg.WriteBoundary.IsZero() || old.seed.active
-	next = Snapshot{cfg: cloneConfig(cfg), at: now, fetched: true, sequence: writeRecordSequence.Add(1), writeGeneration: old.writeGeneration, generation: old.generation}
+	next = Snapshot{cfg: cloneConfig(cfg), at: now, fetched: !now.IsZero(), sequence: writeRecordSequence.Add(1), writeGeneration: old.writeGeneration, generation: old.generation}
 	if profileChanged || next.writeGeneration == 0 {
 		next.writeGeneration = max(old.writeGeneration+1, now.UnixMilli())
 	}
@@ -76,6 +76,7 @@ func (s *PolicyStore) Publish(previous Snapshot, cfg proto.AssistantLark, now ti
 		next.generation = uint64(next.sequence)
 	}
 	s.current = next
+	s.tried = time.Time{}
 	return next, profileChanged, true
 }
 

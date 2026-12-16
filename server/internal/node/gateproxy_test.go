@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/execpolicy"
+
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -262,10 +264,7 @@ func TestGateProxyHoldsRequestsToTheRules(t *testing.T) {
 	if code, _ := send(t, "POST", base+"/api/v1/conversations/F2/messages", `{"text":"what the shell filled in"}`); code != http.StatusOK {
 		t.Fatalf("a confirmed body the shell fills in: %d", code)
 	}
-	p.grant("ex", "", larkCall{Method: "POST", Path: "/conversations/F3/messages"}, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
-	p.mu.Lock()
-	p.grants[len(p.grants)-1].until = time.Now().Add(-time.Second)
-	p.mu.Unlock()
+	p.issue(n.policy.Snapshot(), "ex", "", larkCall{Method: "POST", Path: "/conversations/F3/messages"}, proto.LarkLetThrough{Kind: proto.LarkThroughCard}, time.Now().Add(-execpolicy.GrantLifetime))
 	if code, _ := send(t, "POST", base+"/api/v1/conversations/F3/messages", `{}`); code != http.StatusForbidden {
 		t.Fatalf("a grant past its time: %d", code)
 	}
@@ -425,7 +424,7 @@ func TestKeptConversationSendsThroughTheNextConnection(t *testing.T) {
 	next := &Node{dir: t.TempDir(), keeper: keeper, logger: discard}
 	next.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
 	next.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_TOKEN"] = "rotated" })
-	next.grantGateCalls(next.policyConfig(), "", []larkCall{{Gate: 0, Method: "POST", Path: "/conversations/F1/messages", Body: `{"text":"hi"}`}}, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+	next.grantGateCalls(next.policy.Snapshot(), next.policyConfig(), "", []larkCall{{Gate: 0, Method: "POST", Path: "/conversations/F1/messages", Body: `{"text":"hi"}`}}, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
 	if code, _ := send(t, "POST", base+"/api/v1/conversations/F1/messages", `{"text":"hi"}`); code != http.StatusOK {
 		t.Fatalf("a kept conversation's write the next connection let through: %d", code)
 	}
@@ -1599,7 +1598,7 @@ func TestAssistantLarkForGateRefreshes(t *testing.T) {
 	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{stale}}, time.Now().Add(-5*time.Second))
 	n.mu.Unlock()
-	cfg := n.assistantLarkForGate(t.Context(), "ex")
+	cfg := n.gatePolicy(t.Context(), "ex").Config()
 	if len(cfg.Gates) != 1 || cfg.Gates[0].Env["EX_BASE"] != "http://127.0.0.1:1" {
 		t.Fatalf("refreshed: %+v", cfg)
 	}
@@ -1622,13 +1621,13 @@ func TestAssistantLarkForGateThrottlesAnAttempt(t *testing.T) {
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{stale}}, time.Now().Add(-5*time.Second))
 	n.policy.BeginRefresh(time.Now(), gateRefreshInterval)
 	n.mu.Unlock()
-	if cfg := n.assistantLarkForGate(t.Context(), "ex"); cfg.Gates[0].Env["EX_BASE"] != "" {
+	if cfg := n.gatePolicy(t.Context(), "ex").Config(); cfg.Gates[0].Env["EX_BASE"] != "" {
 		t.Fatalf("a recent attempt still called the hub: %+v", cfg)
 	}
 	n.mu.Lock()
 	n.setPolicy(n.policyConfig(), time.Now().Add(-5*time.Second))
 	n.mu.Unlock()
-	if cfg := n.assistantLarkForGate(t.Context(), "ex"); cfg.Gates[0].Env["EX_BASE"] != "http://127.0.0.1:1" {
+	if cfg := n.gatePolicy(t.Context(), "ex").Config(); cfg.Gates[0].Env["EX_BASE"] != "http://127.0.0.1:1" {
 		t.Fatalf("a later request refreshed: %+v", cfg)
 	}
 }
@@ -1899,7 +1898,7 @@ func TestGateGetDataRuleAllowedWriteStillAllow(t *testing.T) {
 	}
 	p := r.n.gates()
 	p.mu.Lock()
-	grants := len(p.grants)
+	grants := len(p.grants.Pending())
 	p.mu.Unlock()
 	if grants != 0 {
 		t.Errorf("rule-allowed -G write created %d grants, want zero", grants)
@@ -2118,7 +2117,7 @@ func TestGateURLQueryFragmentTwoOutstandingGrants(t *testing.T) {
 	}
 	p := r.n.gates()
 	p.mu.Lock()
-	remaining := len(p.grants)
+	remaining := len(p.grants.Pending())
 	p.mu.Unlock()
 	if remaining != 0 {
 		t.Errorf("two ?a requests left %d grants, want both consumed", remaining)
@@ -2163,7 +2162,7 @@ func TestGateURLQueryEmptyFragmentTwoOutstandingGrants(t *testing.T) {
 	}
 	p := r.n.gates()
 	p.mu.Lock()
-	remaining := len(p.grants)
+	remaining := len(p.grants.Pending())
 	p.mu.Unlock()
 	if remaining != 0 {
 		t.Errorf("two empty-query requests left %d grants, want both consumed", remaining)
@@ -2189,7 +2188,7 @@ func TestGateURLQueryVariableReferencesCannotBeConfirmed(t *testing.T) {
 			}
 			p := r.n.gates()
 			p.mu.Lock()
-			grants := len(p.grants)
+			grants := len(p.grants.Pending())
 			p.mu.Unlock()
 			if grants != 0 {
 				t.Errorf("variable reference created %d grants, want zero", grants)
@@ -2308,7 +2307,7 @@ func TestGateURLQueryUnknownConfirmedAndAllowedGET(t *testing.T) {
 				}
 				p := r.n.gates()
 				p.mu.Lock()
-				grants := len(p.grants)
+				grants := len(p.grants.Pending())
 				p.mu.Unlock()
 				if grants != 0 {
 					t.Errorf("unknown query left %d grants, want zero", grants)
@@ -2383,7 +2382,7 @@ func TestGateURLQueryUnresolvedExpansionCannotBeConfirmed(t *testing.T) {
 			}
 			p := r.n.gates()
 			p.mu.Lock()
-			grants := len(p.grants)
+			grants := len(p.grants.Pending())
 			p.mu.Unlock()
 			if grants != 0 {
 				t.Errorf("unresolved expansion created %d grants, want zero", grants)
@@ -2424,7 +2423,7 @@ func TestGateURLQueryUnresolvedExpansionRulesStillAllow(t *testing.T) {
 			}
 			p := r.n.gates()
 			p.mu.Lock()
-			grants := len(p.grants)
+			grants := len(p.grants.Pending())
 			p.mu.Unlock()
 			if grants != 0 {
 				t.Errorf("call without a grant created %d grants", grants)
@@ -2517,7 +2516,7 @@ func TestGateURLQueryStdinRulesStillAllow(t *testing.T) {
 			}
 			p := r.n.gates()
 			p.mu.Lock()
-			grants := len(p.grants)
+			grants := len(p.grants.Pending())
 			p.mu.Unlock()
 			if grants != 0 {
 				t.Errorf("rule-allowed stdin query created %d grants, want zero", grants)
@@ -2541,11 +2540,34 @@ func TestGateURLQueryStdinCannotBeConfirmed(t *testing.T) {
 			}
 			p := r.n.gates()
 			p.mu.Lock()
-			grants := len(p.grants)
+			grants := len(p.grants.Pending())
 			p.mu.Unlock()
 			if grants != 0 {
 				t.Errorf("stdin query created %d grants, want zero", grants)
 			}
 		})
+	}
+}
+
+func (p *gateProxy) grant(command, session string, c larkCall, through proto.LarkLetThrough) {
+	p.issue(p.cur.Load().policy.Snapshot(), command, session, c, through, time.Now())
+}
+
+func TestGateProxyCannotSpendApprovalAfterRevalidation(t *testing.T) {
+	api := newFakeAPI(t)
+	n, _ := gateNode(t, api.URL)
+	p := n.gates()
+	base, release, err := p.open("ex", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	cfg := n.policyConfig()
+	c := larkCall{Method: "POST", Path: "/conversations/F1/messages", Body: `{"text":"hi"}`}
+	p.grant("ex", "s", c, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+	n.policy.Invalidate()
+	n.setPolicy(cfg, time.Now())
+	if code, _ := send(t, c.Method, base+"/api/v1"+c.Path, c.Body); code != http.StatusForbidden || len(api.requests()) != 0 {
+		t.Fatalf("revalidated policy forwarded stale approval: status %d", code)
 	}
 }
