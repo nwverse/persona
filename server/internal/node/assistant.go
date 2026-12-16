@@ -2979,8 +2979,6 @@ func assistantAnswer(m quickMeta) string {
 	return m.answer
 }
 
-// turnresume.Deps adapters for the fenced continuation.
-
 func (n *Node) StopCause(id string) proto.StopCause            { return n.stopCause(id) }
 func (n *Node) Refusal(code, reason string) error              { return refusal(code, reason, nil) }
 func (n *Node) PeerCall() turnresume.PeerCall                  { return n.peer }
@@ -2998,8 +2996,6 @@ func (n *Node) RunnerSlot(id string) (<-chan struct{}, bool, bool) {
 	return s.done, s.childFinished(), true
 }
 
-// ProcState is the single locked read turnresume needs for liveness, the
-// no-tools fence and turn busyness.
 func (n *Node) ProcState(id string) (alive, toolsDisabled, busy bool) {
 	n.mu.Lock()
 	p := n.procs[id]

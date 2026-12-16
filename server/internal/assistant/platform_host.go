@@ -224,7 +224,6 @@ func (h settingsHost) TierPermissionModes(ctx context.Context, launcher string) 
 	return h.s.models().PermissionModesForLauncher(ctx, "", launcher, nil)
 }
 
-// *Service itself is the turnresume Host: it already implements platform.Base.
 var _ turnresume.Host = (*Service)(nil)
 
 func (s *Service) turnResumeComponent() *turnresume.Component { return turnresume.New(s) }
