@@ -215,3 +215,61 @@ func TestArchiveBudgetAtFinalFolder(t *testing.T) {
 		t.Fatalf("rebuild: %+v %v", out, err)
 	}
 }
+
+func TestArchiveInterruptedFolderLeadsNextPage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		boxes := []string{"INBOX", "Notes", "Orders", "Projects", "Travel"}
+		var reads, interrupted []string
+		s := &recoverySource{
+			accounts: []MailAccount{{ID: "alpha"}},
+			discover: func(context.Context, string) ([]string, error) { return boxes, nil },
+			list: func(ctx context.Context, o ListOptions) (*ListResult, error) {
+				reads = append(reads, o.Mailbox)
+				select {
+				case <-time.After(10 * time.Second):
+					return &ListResult{Messages: []MailSummary{{UID: 7}}}, nil
+				case <-ctx.Done():
+					interrupted = append(interrupted, o.Mailbox)
+					return nil, ctx.Err()
+				}
+			},
+		}
+		var rotation archiveRotation
+		first, err := rotation.collect(t.Context(), s, "", time.Now)
+		healthy := mailwire.SyncNote{Stage: "archive_account", Account: "alpha"}
+		if err != nil || !first.More || len(first.Batches) != 4 || !slices.Equal(reads, boxes) || !slices.Equal(interrupted, []string{"Travel"}) || slices.Contains(first.Notes, healthy) {
+			t.Fatalf("first page: reads %v interrupted %v notes %v error %v", reads, interrupted, first.Notes, err)
+		}
+		reads = nil
+		second, err := rotation.collect(t.Context(), s, first.Next, time.Now)
+		if err != nil || len(reads) == 0 || reads[0] != "Travel" || len(second.Batches) != 1 || !slices.Contains(second.Notes, healthy) {
+			t.Fatalf("second page: reads %v interrupted %v notes %v error %v", reads, interrupted, second.Notes, err)
+		}
+		var uids map[string]uint32
+		if err := json.Unmarshal([]byte(second.Next), &uids); err != nil {
+			t.Fatal(err)
+		}
+		for _, box := range boxes {
+			if uids[portable.FolderKey("alpha", box)] != 7 {
+				t.Fatalf("missing checkpoint for %s: %s", box, second.Next)
+			}
+		}
+	})
+}
+
+func TestArchiveBodyLoginRefusalStopsIMAPFolderReads(t *testing.T) {
+	var reads []string
+	s := &recoverySource{
+		accounts: []MailAccount{{ID: "alpha"}},
+		discover: func(context.Context, string) ([]string, error) { return []string{"INBOX", "Notes"}, nil },
+		list: func(_ context.Context, o ListOptions) (*ListResult, error) {
+			reads = append(reads, o.Mailbox)
+			return &ListResult{Messages: []MailSummary{{UID: 3}}}, nil
+		},
+		body: func(context.Context) (*MailMessage, error) { return nil, hostError(portable.ErrLoginRefused) },
+	}
+	out, err := CollectArchive(t.Context(), s, "")
+	if err != nil || out.Failure != "login_refused" || !slices.Equal(reads, []string{"INBOX"}) || len(out.Batches) != 1 {
+		t.Fatalf("reads %v failure %q batches %d error %v", reads, out.Failure, len(out.Batches), err)
+	}
+}

@@ -238,8 +238,6 @@ func (r *archiveRotation) collect(parent context.Context, s ArchiveSource, curso
 			break
 		}
 		a := scan.account
-		state := folderProgress{lastArchivedAt: now()}
-		scan.progress.folders[f.key] = state
 		// Include lock acquisition, leaving room for another account. Individual
 		// IMAP operations still have their own limits when filling gaps.
 		folderCtx, done := context.WithTimeout(ctx, archiveSoftBudget-networkTimeout)
@@ -259,8 +257,11 @@ func (r *archiveRotation) collect(parent context.Context, s ArchiveSource, curso
 		scan.summaries, scan.gaps = prefer(scan.summaries, first), prefer(scan.gaps, gap)
 		scan.more = scan.more || page.More
 		out.More = out.More || page.More
-		state.covered = first == "" && gap == "" && !page.More
-		scan.progress.folders[f.key] = state
+		// A page deadline must leave an interrupted folder's priority and coverage intact.
+		scan.progress.folders[f.key] = folderProgress{
+			lastArchivedAt: now(),
+			covered:        first == "" && gap == "" && !page.More,
+		}
 		scan.skip = first == "timeout" || gap == "timeout" || first == "login_refused" || gap == "login_refused"
 		// ReadFolder already advanced the checkpoint. Finish all receipts with
 		// snippets if the budget expires while fetching optional bodies.
@@ -274,7 +275,9 @@ func (r *archiveRotation) collect(parent context.Context, s ArchiveSource, curso
 				}
 				if !stopped() {
 					if errors.Is(err, mailwire.ErrLoginRefused) {
-						// Stop optional body reads but keep independent folder summaries.
+						// A refused IMAP session also blocks folder reads. Other
+						// sources may still provide summaries after a body refusal.
+						scan.skip = errors.Is(err, portable.ErrLoginRefused)
 						scan.code = "login_refused"
 					}
 					code := ""
