@@ -27,6 +27,28 @@ func AllowParkWithFindings(in ParkFacts) bool {
 	return in.enabled && in.hasUnresolved
 }
 
+// SupervisorParkBypassesReviewGate reports whether an explicit supervisor
+// task_review(verdict="parked") may proceed even when the findings report has
+// not been findings-review confirmed, is stale for this round, or still has
+// open items. The findings stay durable and are handled on the next wake or
+// closeout. Automatic parks pass false: they must keep the strict #15578 gate
+// and must never hide unresolved findings. evidence.kind (watch/person_reply/…)
+// does not change this decision; the same gate runs after evidence admission.
+func SupervisorParkBypassesReviewGate(explicitSupervisorPark bool) bool {
+	return explicitSupervisorPark
+}
+
+// ParkKeepsFindings is the single coverage-gate decision for a park with
+// unresolved findings: an explicit supervisor park or a verified external wait
+// covering one finding is admitted; otherwise the park is allowed only once
+// every finding is disposed (allDisposed).
+func ParkKeepsFindings(explicitSupervisorPark, externalWaitCoversOne, allDisposed bool) bool {
+	if explicitSupervisorPark || externalWaitCoversOne {
+		return true
+	}
+	return allDisposed
+}
+
 // EvidenceBindingKind says how a done_evidence disposition is bound.
 type EvidenceBindingKind = string
 

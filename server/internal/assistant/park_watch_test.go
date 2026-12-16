@@ -648,3 +648,27 @@ func TestParkWakeMarkerSurvivesMergeAndJSON(t *testing.T) {
 		t.Fatalf("legacy signal must default ParkWake false: %+v err=%v", legacy, err)
 	}
 }
+
+// TestParkWatchAllowsUnconfirmedInvestigationFindings (#33522): an explicit
+// supervisor parked+watch admits a reported-but-unconfirmed finding and keeps it.
+func TestParkWatchAllowsUnconfirmedInvestigationFindings(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	holdDigest(s)
+	s.setStore(func() Store { return &parkWatchTestStore{memStore: &memStore{}, granted: map[string]bool{"box\ntrue": true}} })
+	enableWaitUntilForTest(t, s)
+	setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID = "conv1", "server" })
+	_, _, _ = s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+		v.Supervisor = "conv1"
+		v.Investigation = &investigationFindings{Version: 1, Round: v.Round, ReportedAt: time.Now().UTC(), Items: []recordedFinding{{investigationFinding: investigateLogs}}}
+		return true
+	})
+	a := parkEvidenceArgs("watch")
+	a["waiting_on"] = parkExternalEvent
+	a["evidence"].(map[string]any)["watch"] = map[string]any{"machine": "box", "command": "true", "trigger": "changed"}
+	if _, err := reviewErr(s, task.ID, a); err != nil {
+		t.Fatalf("watch park with open findings: %v", err)
+	}
+	if got := todoNow(s, task.ID); got.Supervision.state(got) != reviewParked || len(got.Supervision.Investigation.Items) != 1 {
+		t.Fatalf("park must retain findings: %+v", got.Supervision.State)
+	}
+}

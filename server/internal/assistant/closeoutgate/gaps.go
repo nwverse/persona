@@ -197,7 +197,7 @@ func ForFinding(f Facts) []Gap {
 		}
 	default:
 		add(KindFindingOpen,
-			fmt.Sprintf("Dispose of finding %q with one of: follow_up_todo_id (an open, supervised, linked follow-up), done_evidence (with proof for %q), owner_drop_decision_id, needs_user_todo_id, or wait_target.", f.id, f.next))
+			fmt.Sprintf("Dispose of finding %q with exactly one of: follow_up_todo_id (an existing, open or completed-and-supervisor-verified, supervised follow-up todo that binds the exact next action), done_evidence (non-empty proof/observation for %q), owner_drop_decision_id (a current explicit owner drop decision), needs_user_todo_id (a separate child decision todo), or wait_target. wait_target must exactly equal the external target named in the same task_review parked evidence (evidence.target / the watch target): a real external actor, object or date the supervisor is waiting on, not an arbitrary marker and not an unrelated open todo id; at most one finding may use wait_target per review, and the matching park needs valid evidence (kind watch/external_event with wake and watch, or person_reply with the reply).", f.id, f.next))
 	}
 	return out
 }

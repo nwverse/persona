@@ -565,7 +565,7 @@ func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t T
 		return nil
 	}
 	r := v.Investigation
-	if !r.current(t, v) || r.Confirmed != r.Version {
+	if (!r.current(t, v) || r.Confirmed != r.Version) && !(r.Version > 0 && park != nil && closeoutgate.SupervisorParkBypassesReviewGate(park.SupervisorInitiated)) { // explicit supervisor park may leave an unconfirmed report open (#33522)
 		if park == nil && s.confirmedStaleFindingsCoveredLocked(ctx, t, v, r, checked, workersGone) {
 			return nil
 		}
