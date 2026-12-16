@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +13,7 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"

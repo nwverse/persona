@@ -6,6 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/agentpick"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
@@ -23,9 +27,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"strings"
-	"time"
 )
 
 // ---- the assistant's task_review tool ----
@@ -460,7 +461,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if a.Verdict == reviewRework && !decided {
 		if blocked, safetyCap, count := t.Supervision.reworkBlockedWithLimit(a.ReworkKind, modelLed, reworkCap); blocked {
-			return "", reworkCapError(t.ID, safetyCap, count, reworkCap)
+			return "", taskapp.ReworkCapError(t.ID, safetyCap, count, effectiveMaxReworkRounds(reworkCap), maxReworkRounds)
 		}
 	}
 	returned := t.Supervision != nil && slices.ContainsFunc(t.Supervision.Criteria, func(c db.TodoCriterion) bool { return c.ReturnPending })
@@ -547,7 +548,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if coverReg.targetID != "" {
 		gapDisposition = gapDisposition.withCoveredBy(coverReg.target)
 	}
-	readonly := verdict == reviewAccepted && s.todoStages(ctx)[t.ID].Readonly
+	var readonly bool
+	if verdict == reviewAccepted {
+		readonly, err = s.readonlyStage(ctx, t.ID)
+		if err != nil {
+			return "", err
+		}
+	}
 	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !a.UserCheck && t.DoneAt == nil {
 		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, gapDisposition); err != nil {
 			return "", err
@@ -565,7 +572,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		if t.DoneAt == nil && t.Supervision != nil && t.Supervision.Waits != nil && !withdraw {
 			w := *t.Supervision.Waits
-			return "", ownerWaitError(t.ID, &w)
+			return "", taskapp.OwnerWaitError(t.ID, w.Reason)
 		}
 		if a.Outcome != outcomeCannot && t.Supervision != nil {
 			var err error
@@ -1064,7 +1071,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", criteriaErr
 	}
 	if refused {
-		return "", reworkCapError(t.ID, refusedSafetyCap, refusedCount, reworkCap)
+		return "", taskapp.ReworkCapError(t.ID, refusedSafetyCap, refusedCount, effectiveMaxReworkRounds(reworkCap), maxReworkRounds)
 	}
 	if waitProgressErr != nil {
 		return "", waitProgressErr
@@ -1082,7 +1089,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	if waiting != nil {
-		return "", ownerWaitError(t.ID, waiting)
+		return "", taskapp.OwnerWaitError(t.ID, waiting.Reason)
 	}
 	if withdrawGone {
 		return "", fmt.Errorf("task %s no longer waits for the user (needs_user): nothing to withdraw; review it as usual", t.ID)
@@ -1551,7 +1558,7 @@ func followUpDecisionPiece(s *Service, ctx context.Context, self string, child T
 // both observe each other as open. Review jobs only finish their own runs,
 // parent and coverage sweeps enqueue a lookback, and merge has its own target.
 func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, readonly bool, disposition acceptanceGapDisposition, covered bool) error {
-	if err := gate.RequireReport(readonly, false, cur.Supervision != nil && cur.Supervision.Investigation != nil); err != nil {
+	if err := gate.RequireReport(readonly && cur.Supervision != nil, false, cur.Supervision != nil && cur.Supervision.Investigation != nil); err != nil {
 		return err
 	}
 	if cur.PartOf == "" {
@@ -1973,43 +1980,6 @@ func (s *Service) resumeStoppedTaskAgent(ctx context.Context, t Todo, c proto.Se
 		params["client_msg_id"] = clientMsgID
 	}
 	return s.resumeAndSend(ctx, cmp.Or(t.Origin, supervisorOf(t)), am, c, params, "rework of this task", text, "", nil)
-}
-
-// ownerWaitError refuses accepting task id while its latest stretch of work stopped on a decision only the owner can
-// make (OwnerWait, #1277): closing it would drop the decision, the way a task whose drafts wait for the owner to pick one
-// was once accepted as done.
-func ownerWaitError(id string, w *OwnerWait) error {
-	why := ""
-	if w.Reason != "" {
-		why = fmt.Sprintf(" (the done judge: %q)", w.Reason)
-	}
-	return fmt.Errorf("task %s stopped on a decision its agent says only the owner can make%s: accepting it would close "+
-		"the task and lose that decision. If it is the owner's (goals, what only they know, speaking as them, spending, "+
-		"an irreversible step they have not agreed to, an action only they can do), review it needs_user as a decision "+
-		"they can answer (why_owner, reason, recommend, options, cost_of_waiting); otherwise decide it yourself, or if "+
-		"the owner already decided, send the answer to its agent with agent_send and review the work it does next; or "+
-		"cancelled when it is no longer wanted", id, why)
-}
-
-// reworkCapError refuses a rework past its cap (either the strict stalled/low-ROI cap or the overall
-// safety valve) that states no decision: the task goes to the owner only as a decision they can answer (#3804).
-func reworkCapError(id string, safetyCap bool, count, stalledCap int) error {
-	if safetyCap {
-		return fmt.Errorf("task %s was sent back %d times already (overall rework safety cap %d): further rework is refused regardless of rework_kind. "+
-			"Review it needs_user with why_owner, reason (what is to be decided: how it should go on), recommend, options "+
-			"(2 to 4, each {label, leads_to}: one more round, taking it as it is, dropping it) and cost_of_waiting; or accept it as it "+
-			"is (accepted), or end it (cancelled)", id, count, maxTotalReworkRounds)
-	}
-	limit := effectiveMaxReworkRounds(stalledCap)
-	sentCount := cmp.Or(count, limit)
-	nextRound := "another"
-	if limit == maxReworkRounds && sentCount == maxReworkRounds {
-		nextRound = "a third"
-	}
-	return fmt.Errorf("task %s was sent back %d times already (stalled/low-ROI cap %d): %s stalled/low-ROI rework goes to the user, and only as a decision they can "+
-		"answer. Review it needs_user with why_owner, reason (what is to be decided: how it should go on), recommend, options "+
-		"(2 to 4, each {label, leads_to}: one more round, taking it as it is, dropping it) and cost_of_waiting; or accept it as it "+
-		"is (accepted; prefer accepted with a brief note over low-ROI edge cases), or end it (cancelled)", id, sentCount, limit, nextRound)
 }
 
 // restated checks a needs_user against what the owner answered the task's decision before (decision.go): after "You

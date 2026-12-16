@@ -411,6 +411,7 @@ func TestSessionReviewStopFailureIsRetried(t *testing.T) {
 	}
 	fx.node.stopErr = nil
 	fx.ft.s.sessionReviewTick(context.Background(), time.Now())
+	sessionReviewAssertCard(t, sessionReviewOneCard(t, fx.ft.s), sessionReviewDisplayReport, 2)
 	if got := fx.node.stoppedOf(fx.ft.f); len(got) != 2 {
 		t.Fatalf("stop was not retried after the transient failure: %v", got)
 	}

@@ -110,7 +110,7 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park external wait
     },
     "until": {
       "type": "string",
-      "description": "duration/RFC3339"
+      "description": "Up to 14 days. For a later date use waiting_on=date and evidence.target with the owner decision ID matching the RFC3339 date."
     },
     "recheck_url_if_approval_required": {
       "type": "string",

@@ -2113,14 +2113,11 @@ func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options)
 	f.mu.Lock()
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
 	f.mu.Unlock()
-	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
-		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app", "readonly": true,
-		"why": "这个仓库最近在 box 上", "done_when": []string{"PR 合并到 master", " ", "浅色 / 深色截图贴进 PR", "PR 合并到 master"},
-		"expect_minutes": 30,
-	}}})
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", raw); err != nil {
-		t.Fatal(err)
-	}
+	// This fixture implements a repair. Read-only investigations declare their findings separately.
+	startReviewPlanTask(t, s, "conv1", PlanTask{
+		Title: "修登录崩溃", Prompt: "iPad 横屏时登录页崩溃，修好并补测试", Cwd: "/code/app", Role: "worker",
+		Why: "这个仓库最近在 box 上", DoneWhen: []string{"PR 合并到 master", " ", "浅色 / 深色截图贴进 PR", "PR 合并到 master"}, ExpectMinutes: 30,
+	})
 	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 && s.taskStarting.Load() == 0 })
 	waitAgentTabNaming(t, s) // the start's detached tab naming asks agent.title: callers count model and node calls
 	f.setSessions("box", reviewWorker(proto.StatusOffline))

@@ -124,7 +124,10 @@ func (r *investigationFindings) current(t Todo, v *Supervision) bool {
 func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worker SessionRef, in []investigationFinding, now time.Time) (uint64, error) {
 	s.reviewDismissals.actions.acquire(t.ID)
 	defer s.reviewDismissals.actions.release(t.ID)
-	readonly := s.todoStages(ctx)[t.ID].Readonly
+	readonly, readErr := s.readonlyStage(ctx, t.ID)
+	if readErr != nil {
+		return 0, readErr
+	}
 	var version uint64
 	var blocked error
 	_, _, err := s.updateSupervisionGuardedAt(ctx, t.ID, now, func(cur Todo) bool {

@@ -20,6 +20,9 @@ func TestTodoMergeClosesTheSourceAsBefore(t *testing.T) {
 		if !ok || got.DoneAt == nil {
 			t.Fatalf("the merged source is not closed: %+v (found %t)", got, ok)
 		}
+		if got.MergedInto != targetID || todoNow(s, targetID).DoneAt != nil {
+			t.Fatal("merge lost its live target")
+		}
 		if got.DoneBy != db.DoneByCancelled || got.DoneReason != "merged into "+targetID {
 			t.Fatalf("source closed by %q for %q, want %q for %q", got.DoneBy, got.DoneReason, db.DoneByCancelled,
 				"merged into "+targetID)
