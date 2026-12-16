@@ -73,12 +73,12 @@ func RequiresNativeTurnEnd(c proto.Session) bool {
 }
 
 // WritesNativeTurnEnd reports whether c's runtime emits native turn_duration turn-end records
-// (Claude Code, Codex, Antigravity CLI, and Antigravity Desktop).
+// (Claude Code, Codex, and Antigravity CLI). Antigravity Desktop does not pass turnEnded to map.js
+// and therefore settles by row status via KnownNoNativeTurnEnd.
 func WritesNativeTurnEnd(c proto.Session) bool {
 	return RequiresNativeTurnEnd(c) ||
 		assistantwire.EngineForCLIName(c.Agent) == assistantwire.CLIAgy ||
-		assistantwire.EngineForCLIName(c.Launcher) == assistantwire.CLIAgy ||
-		c.Agent == "antigravity-desktop" || c.Launcher == "antigravity-desktop"
+		assistantwire.EngineForCLIName(c.Launcher) == assistantwire.CLIAgy
 }
 
 // KnownNoNativeTurnEnd reports whether c belongs to a known shipped runtime that never emits native
@@ -89,7 +89,7 @@ func KnownNoNativeTurnEnd(c proto.Session) bool {
 	}
 	for _, name := range []string{c.Agent, c.Launcher} {
 		switch name {
-		case "pi", "omp", "opencode", "cursor", "cursor-cli", "kiro", "grok", "hermes", "traex", "paseo", "gemini", "aider", "dsh", "managed-agents":
+		case "antigravity-desktop", "pi", "omp", "opencode", "cursor", "cursor-cli", "kiro", "grok", "hermes", "traex", "paseo", "gemini", "aider", "dsh", "managed-agents":
 			return true
 		}
 	}
@@ -274,6 +274,19 @@ func AnnotateAbortedSubagentReply(text string) string {
 		return "[sub-agent stopped: last turn was interrupted/aborted with no reply]"
 	}
 	return "[sub-agent stopped: last turn was interrupted/aborted]\n" + text
+}
+
+// AnnotateInterruptedReply prepends a factual marker for the completion judge when a turn ended
+// with a native interruption before its final answer (or on a non-runnable stopped sub-agent).
+func AnnotateInterruptedReply(text string, stoppedChild bool) string {
+	if stoppedChild {
+		return AnnotateAbortedSubagentReply(text)
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "[agent turn interrupted before final answer with no reply]"
+	}
+	return "[agent turn interrupted before final answer]\n" + text
 }
 
 // AnnotateAbortedSubagentReceipt appends a concise note to a done receipt summary when one or more

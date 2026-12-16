@@ -1,6 +1,8 @@
 package taskapp
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -388,8 +390,9 @@ func TestWritesNativeTurnEndAndNativeTurnEndClosed(t *testing.T) {
 	if !WritesNativeTurnEnd(proto.Session{Agent: "antigravity"}) {
 		t.Fatal("expected antigravity agent to write native turn end")
 	}
-	if !WritesNativeTurnEnd(proto.Session{Agent: "antigravity-desktop"}) || !WritesNativeTurnEnd(proto.Session{Launcher: "antigravity-desktop"}) {
-		t.Fatal("expected antigravity-desktop to write native turn end")
+	if WritesNativeTurnEnd(proto.Session{Agent: "antigravity-desktop"}) || WritesNativeTurnEnd(proto.Session{Launcher: "antigravity-desktop"}) ||
+		!KnownNoNativeTurnEnd(proto.Session{Agent: "antigravity-desktop"}) || !KnownNoNativeTurnEnd(proto.Session{Launcher: "antigravity-desktop"}) {
+		t.Fatal("antigravity-desktop does not emit turnEnded markers and must classify as KnownNoNativeTurnEnd, not WritesNativeTurnEnd")
 	}
 	if !WritesNativeTurnEnd(proto.Session{Launcher: "agy"}) || !WritesNativeTurnEnd(proto.Session{Launcher: "agy-remote-cli"}) {
 		t.Fatal("expected agy and agy-remote-cli launchers to write native turn end")
@@ -460,8 +463,8 @@ func TestWritesNativeTurnEndAndNativeTurnEndClosed(t *testing.T) {
 		{ID: "s0#0", Role: "user", Kind: proto.KindText, Text: "Run", TS: now.Add(-2 * time.Second)},
 		{ID: "s1#0", Role: "assistant", Kind: proto.KindText, Text: "API Error: Boom", TS: now.Add(-time.Second)},
 	}
-	if !AgyErrorTurnClosed(proto.Session{Agent: "antigravity-desktop", Status: proto.StatusDone, State: proto.StateIdle, TurnError: "Boom"}, rawErrItems, "Boom", now) {
-		t.Fatal("antigravity-desktop error with API Error: prefix must pass AgyErrorTurnClosed")
+	if !AgyErrorTurnClosed(proto.Session{Agent: "agy", Status: proto.StatusDone, State: proto.StateIdle, TurnError: "Boom"}, rawErrItems, "Boom", now) {
+		t.Fatal("agy error with API Error: prefix must pass AgyErrorTurnClosed")
 	}
 	if HasTurnDurationItem(openWithReply) {
 		t.Fatal("openWithReply should not report HasTurnDurationItem")
@@ -483,14 +486,48 @@ func TestWritesNativeTurnEndAndNativeTurnEndClosed(t *testing.T) {
 
 func TestShippedRuntimesClassifiedAndUnheardPeerSettled(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-	shipped := []string{
-		"dsh", "managed-agents", "antigravity-desktop", "pi", "omp", "opencode",
-		"cursor", "grok", "kiro", "hermes", "paseo", "traex", "agy", "claude", "codex",
+	checkIntegrationsDir := func(t *testing.T, root string) {
+		t.Helper()
+		agentsOf := map[string][]string{
+			"antigravity":    {"agy", "antigravity-desktop"},
+			"cursor-cli":     {"cursor"},
+			"dsh":            {"dsh"},
+			"grok":           {"grok"},
+			"hermes":         {"hermes"},
+			"kiro":           {"kiro"},
+			"managed-agents": {"managed-agents"},
+			"omp":            {"omp"},
+			"opencode":       {"opencode"},
+			"paseo":          {"paseo"},
+			"pi":             {"pi"},
+		}
+		notRuntimes := map[string]bool{"claude-code-plugin": true, "guacamole-rdp": true, "runtime-sdk": true}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatalf("read integrations dir %s: %v", root, err)
+		}
+		for _, e := range entries {
+			if !e.IsDir() || notRuntimes[e.Name()] {
+				continue
+			}
+			ids, ok := agentsOf[e.Name()]
+			if !ok {
+				t.Errorf("integrations/%s is not mapped to agent IDs in runtime classification guard", e.Name())
+				continue
+			}
+			for _, id := range ids {
+				row := proto.Session{Agent: id}
+				if !WritesNativeTurnEnd(row) && !KnownNoNativeTurnEnd(row) {
+					t.Errorf("integrations/%s agent %q must be classified in WritesNativeTurnEnd or KnownNoNativeTurnEnd", e.Name(), id)
+				}
+			}
+		}
 	}
-	for _, agent := range shipped {
+	checkIntegrationsDir(t, filepath.Join("..", "..", "..", "..", "..", "integrations"))
+	for _, agent := range []string{"claude", "codex", "traex"} {
 		row := proto.Session{Agent: agent}
 		if !WritesNativeTurnEnd(row) && !KnownNoNativeTurnEnd(row) {
-			t.Errorf("shipped runtime %q must be classified in WritesNativeTurnEnd or KnownNoNativeTurnEnd", agent)
+			t.Errorf("built-in runtime %q must be classified in WritesNativeTurnEnd or KnownNoNativeTurnEnd", agent)
 		}
 	}
 	if KnownNoNativeTurnEnd(proto.Session{Agent: "PI"}) || WritesNativeTurnEnd(proto.Session{Agent: "AGY"}) {
@@ -501,14 +538,31 @@ func TestShippedRuntimesClassifiedAndUnheardPeerSettled(t *testing.T) {
 		{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Write docs", TS: now.Add(-10 * time.Second)},
 		{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Done.", TS: now.Add(-5 * time.Second)},
 	}
-	for _, agent := range []string{"dsh", "managed-agents", "custom-managed-runtime"} {
-		skip, closed := UnheardPeerSettled(proto.Session{Agent: agent, Status: proto.StatusIdle}, nil, replyOnly, true, "", now)
-		if !skip || !closed {
-			t.Errorf("agent %q readable reply-only without turn_duration = (%v, %v), want (true, true)", agent, skip, closed)
+	for _, agent := range []string{"antigravity-desktop", "dsh", "managed-agents", "custom-managed-runtime"} {
+		for _, status := range []string{proto.StatusIdle, proto.StatusDone} {
+			skip, closed := UnheardPeerSettled(proto.Session{Agent: agent, Status: status}, nil, replyOnly, true, "", now)
+			if !skip || !closed {
+				t.Errorf("agent %q status=%q readable reply-only without turn_duration = (%v, %v), want (true, true)", agent, status, skip, closed)
+			}
 		}
+	}
+	if skip, closed := UnheardPeerSettled(proto.Session{Agent: "antigravity-desktop", Launcher: "antigravity-desktop", Status: proto.StatusIdle}, nil, nil, false, "", now); !skip || !closed {
+		t.Fatalf("unreadable antigravity-desktop runtime = (%v, %v), want (true, true)", skip, closed)
 	}
 	if skip, closed := UnheardPeerSettled(proto.Session{Agent: "future_native", Status: proto.StatusIdle}, nil, nil, false, "", now); skip || closed {
 		t.Fatalf("unreadable unknown runtime = (%v, %v), want (false, false)", skip, closed)
+	}
+}
+
+func TestAnnotateInterruptedReply(t *testing.T) {
+	if got := AnnotateInterruptedReply("All tests pass. Running lint.", false); !strings.Contains(got, "interrupted") || !strings.Contains(got, "All tests pass. Running lint.") {
+		t.Fatalf("AnnotateInterruptedReply(live) = %q, want interrupted marker + original text", got)
+	}
+	if got := AnnotateInterruptedReply("", false); !strings.Contains(got, "interrupted") {
+		t.Fatalf("AnnotateInterruptedReply(live empty) = %q, want interrupted marker", got)
+	}
+	if got := AnnotateInterruptedReply("partial", true); got != AnnotateAbortedSubagentReply("partial") {
+		t.Fatalf("AnnotateInterruptedReply(stoppedChild=true) = %q, want %q", got, AnnotateAbortedSubagentReply("partial"))
 	}
 }
 

@@ -147,8 +147,8 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 		if text == "" && listed {
 			text = strings.TrimSpace(resolved.LastText)
 		}
-		if read && taskapp.TurnEndInterrupted(items) && listed && taskapp.NonRunnableStoppedChild(resolved) {
-			text = taskapp.AnnotateAbortedSubagentReply(text)
+		if read && taskapp.TurnEndInterrupted(items) && (taskTurnAwaitingAnswer(items) || listed && taskapp.NonRunnableStoppedChild(resolved)) {
+			text = taskapp.AnnotateInterruptedReply(text, listed && taskapp.NonRunnableStoppedChild(resolved))
 		}
 		if text == "" {
 			continue
