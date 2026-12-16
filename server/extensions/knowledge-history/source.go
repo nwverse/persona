@@ -284,6 +284,7 @@ func (d *historyDriver) stopAll(ctx context.Context, why historyReason) {
 
 // historyWork is a chat the run imports, with what the selection reads of it (as of the step).
 type historyWork struct {
+	cache    *historyAnchorsCache // complete search snapshot, scoped to one positional step
 	chat     planChat
 	id       string // the knowledge-base chat id
 	need     history.ReadPlan
