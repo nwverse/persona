@@ -56,3 +56,20 @@ func TestMetadataOnlyTagAndRefill(t *testing.T) {
 		t.Fatal(it)
 	}
 }
+
+func TestCanonicalBodyCompletion(t *testing.T) {
+	e := testEngine(t, nil)
+	w := kbwire.Item{Kind: KindMeeting, ID: "meeting", CanonicalKey: "meeting:one", Revision: 4, Title: "Agenda", BodyState: "truncated", Content: "partial"}
+	collect(t, e, "example", w)
+	w.BodyState = "complete"
+	w.Content = "complete transcript"
+	collect(t, e, "example", w)
+	w.Revision = 3
+	w.BodyState = "pending_sync"
+	w.Content = ""
+	collect(t, e, "example", w)
+	it, ok := e.Store.Item(KindMeeting, w.ID)
+	if !ok || it.BodyState != "complete" || it.Content != "complete transcript" || it.BodyBytes != len(it.Content) {
+		t.Fatal(it)
+	}
+}

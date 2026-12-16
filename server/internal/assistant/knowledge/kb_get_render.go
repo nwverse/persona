@@ -74,17 +74,24 @@ func RenderKBGet(
 	recapActions func(id string, rc *kb.DayRecap) string,
 	recordingsAt func(kind, id string) string,
 ) string {
+	prefix := ""
+	switch section {
+	case "meta", "summary", "log", "messages", "compact":
+		if info := detailBody(e, kind, d); info != "" {
+			prefix = info + "\n"
+		}
+	}
 	switch section {
 	case "meta":
-		return FitKBGet(renderKBGetMeta(e, kind, d, reviewText), d.Path)
+		return FitKBGet(prefix+renderKBGetMeta(e, kind, d, reviewText), d.Path)
 	case "summary":
-		return FitKBGet(renderKBGetSummary(e, kind, d, limit, offset, minutesActions, recapActions), d.Path)
+		return FitKBGet(prefix+renderKBGetSummary(e, kind, d, limit, offset, minutesActions, recapActions), d.Path)
 	case "log":
-		return FitKBGet(renderKBGetLog(e, kind, d, limit, offset), d.Path)
+		return FitKBGet(prefix+renderKBGetLog(e, kind, d, limit, offset), d.Path)
 	case "messages":
-		return FitKBGet(renderKBGetMessages(kind, d, limit, offset, loc), d.Path)
+		return FitKBGet(prefix+renderKBGetMessages(kind, d, limit, offset, loc), d.Path)
 	case "compact":
-		return FitKBGet(renderKBGetCompact(e, kind, d, limit, reviewText, minutesActions, recapActions), d.Path)
+		return FitKBGet(prefix+renderKBGetCompact(e, kind, d, limit, reviewText, minutesActions, recapActions), d.Path)
 	default:
 		return renderKBGetFull(e, kind, d, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt)
 	}

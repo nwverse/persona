@@ -1,6 +1,10 @@
 package kb
 
-import "time"
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/kbwire"
+)
 
 func (it *Item) normalizeBody() {
 	if it.Content != "" {
@@ -21,15 +25,11 @@ func (it Item) sourceUpdated() time.Time {
 }
 
 func (it Item) Stale() bool {
-	source := it.sourceUpdated()
-	return !it.BodyFetchedAt.IsZero() && !source.IsZero() && it.BodyFetchedAt.Before(source)
+	return (kbwire.Item{BodyFetchedAt: it.BodyFetchedAt, BodySourceUpdatedAt: it.BodySourceUpdatedAt, ModifiedAt: it.ModifiedAt}).Stale()
 }
 
 func (it Item) MetadataOnly() bool {
-	if it.BodyState != "" {
-		return it.BodyState != "complete"
-	}
-	return it.Content == "" && (it.Kind == KindDoc || it.Kind == KindMeeting)
+	return (kbwire.Item{Kind: it.Kind, Content: it.Content, BodyState: it.BodyState}).MetadataOnly()
 }
 
 func (it *Item) copyBody(src *Item) {
@@ -41,9 +41,15 @@ func (it *Item) copyBody(src *Item) {
 // An older source may refresh a title without knowing about the stored body.
 func (it *Item) inheritBody(old *Item) {
 	if it.BodyState == "" && it.Content == "" && it.BodyHash == "" {
-		modified, source := it.ModifiedAt, it.BodySourceUpdatedAt
+		modified, source, fetched, size := it.ModifiedAt, it.BodySourceUpdatedAt, it.BodyFetchedAt, it.BodyBytes
 		it.Content, it.BodyHash = old.Content, old.BodyHash
 		it.copyBody(old)
+		if !fetched.IsZero() {
+			it.BodyFetchedAt = fetched
+		}
+		if size != 0 {
+			it.BodyBytes = size
+		}
 		if !modified.IsZero() {
 			it.ModifiedAt = modified
 		}

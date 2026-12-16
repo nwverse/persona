@@ -105,7 +105,7 @@ func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.
 				res.Skipped++
 				continue
 			}
-			if !it.bodyChanged(old) && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
+			if !it.bodyChanged(old) && old.Revision == it.Revision && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
 				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), it.Signals) { // canonical: a reordering is no change
 					// Only why it concerns the owner moved: keep them as the source says now, without tagging it again.
 					old.Signals = it.Signals
@@ -837,20 +837,24 @@ func Tagged(entries []Entry, tag string) []Entry {
 // that supplied it (#8872).
 func itemEntry(kind string, it *Item) Entry {
 	return Entry{
-		Kind:       kind,
-		ID:         it.ID,
-		Name:       it.Title,
-		OneLine:    it.Note,
-		Importance: it.Importance,
-		Relevance:  it.Relevance,
-		Tags:       it.Tags,
-		Updated:    it.At,
-		ModifiedAt: it.ModifiedAt, BodyState: it.BodyState, BodyBytes: it.BodyBytes, BodyFetchedAt: it.BodyFetchedAt, BodySourceUpdatedAt: it.BodySourceUpdatedAt,
-		Revision:  it.Revision,
-		Category:  it.Category,
-		Sensitive: it.Sensitive,
-		Extra:     it.URL,
-		Source:    it.Source,
+		Kind:                kind,
+		ID:                  it.ID,
+		Name:                it.Title,
+		OneLine:             it.Note,
+		Importance:          it.Importance,
+		Relevance:           it.Relevance,
+		Tags:                it.Tags,
+		Updated:             it.At,
+		ModifiedAt:          it.ModifiedAt,
+		BodyState:           it.BodyState,
+		BodyBytes:           it.BodyBytes,
+		BodyFetchedAt:       it.BodyFetchedAt,
+		BodySourceUpdatedAt: it.sourceUpdated(),
+		Revision:            it.Revision,
+		Category:            it.Category,
+		Sensitive:           it.Sensitive,
+		Extra:               it.URL,
+		Source:              it.Source,
 	}
 }
 

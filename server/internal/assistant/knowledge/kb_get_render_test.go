@@ -193,3 +193,22 @@ func TestRenderKBGetSectionsAndCompactView(t *testing.T) {
 		}
 	})
 }
+
+func TestRecordingCompleteness(t *testing.T) {
+	e := newWindowTestEngine(t)
+	for _, doc := range []*kb.Item{{Kind: kb.KindDoc, ID: "shared", URL: "https://example.org/shared", BodyState: "pending_sync"}, {Kind: kb.KindDoc, ID: "hidden", URL: "https://example.org/shared", Sensitive: true, Content: "private"}} {
+		if err := e.Store.PutItem(doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := &kb.Detail{Paused: "module_off", Meta: []byte(`{"complete":true,"segments":1}`), Minutes: []byte(`{"partial":true,"materials_truncated":true,"references":[{"url":"https://example.org/shared"}]}`), Recap: []byte(`{"gaps":[{"from":1,"to":2,"reason":"paused"}]}`)}
+	got := RecordingInfo(e, d)
+	for _, want := range []string{`"paused":"module_off"`, `"partial":true`, `"materials_truncated":true`, `"minutes":{"body_state":"truncated"}`, `"reason":"paused"`, `"shared":"pending_sync"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in %s", want, got)
+		}
+	}
+	if strings.Contains(got, "hidden") {
+		t.Fatal(got)
+	}
+}

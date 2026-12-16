@@ -151,9 +151,8 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 	next.Sources = larksyncwire.MergeSources(have, it.Sources)
 	changed := len(next.Sources) != len(old.Sources)
 	decision := larksyncwire.Decide(larksyncwire.IndexRecord{Revision: old.Revision, BodyHash: old.BodyHash}, true, it.Revision, it.BodyHash)
-	if decision == larksyncwire.DecideSame && old.Content == "" && old.BodyHash == "" && it.Content != "" {
-		// A stored item that never had a body (a link's stub, the gateway's metadata) takes the first one handed
-		// over, whatever revision it comes with.
+	if decision == larksyncwire.DecideSame && (old.Content == "" && old.BodyHash == "" || owner == source && old.MetadataOnly() && !it.MetadataOnly()) && it.Content != "" {
+		// A first body or an owner completing a partial body can arrive at the same revision.
 		decision = larksyncwire.DecideNewer
 	}
 	if decision != larksyncwire.DecideStale {

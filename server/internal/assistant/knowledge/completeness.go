@@ -77,7 +77,9 @@ func RecordingInfo(e *kb.Engine, d *kb.Detail) string {
 	if r.Complete && (r.Segments > 0 || len(d.Segments) > 0 || d.Recent != "") {
 		recState = "complete"
 	}
-	if len(gaps) > 0 {
+	if r.Trimmed() {
+		recState = "not_found"
+	} else if len(gaps) > 0 {
 		recState = "truncated"
 	}
 	info := map[string]any{"body_state": recState, "paused": d.Paused, "partial": m.Partial || recap.Partial, "materials_truncated": m.MaterialsTruncated, "gaps": gaps, "minutes": map[string]string{"body_state": state}}
@@ -92,6 +94,41 @@ func RecordingInfo(e *kb.Engine, d *kb.Detail) string {
 			}
 		}
 	}
+	if docs := linkedDocuments(e, d, m.References); len(docs) > 0 {
+		info["documents"] = docs
+	}
 	raw, _ := json.Marshal(info)
 	return " " + string(raw)
+}
+
+// Only identify documents that are explicitly linked or match a shared URL.
+// A meeting must never become an alternate way to enumerate sensitive documents.
+func linkedDocuments(e *kb.Engine, d *kb.Detail, refs []recordingwire.MinutesReference) map[string]string {
+	states := map[string]string{}
+	for _, link := range d.Links {
+		if link.Kind == kb.KindDoc && !DocSensitive(link.Sensitive, link.Category) {
+			states[link.ID] = link.BodyState
+		}
+	}
+	var urls []string
+	for _, ref := range refs {
+		if ref.URL != "" {
+			urls = append(urls, ref.URL)
+		}
+	}
+	if len(urls) == 0 {
+		return states
+	}
+	for _, doc := range e.List(kb.KindDoc, "", true) {
+		if doc.Extra == "" || DocSensitive(doc.Sensitive, doc.Category) {
+			continue
+		}
+		for _, url := range urls {
+			if recordingwire.SameArtifactURL(doc.Extra, url) {
+				states[doc.ID] = doc.BodyState
+				break
+			}
+		}
+	}
+	return states
 }
