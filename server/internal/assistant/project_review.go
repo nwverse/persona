@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"slices"
 	"strings"
 	"time"
@@ -193,7 +194,7 @@ func (s *Service) projectReviewSession(ctx context.Context, row proto.Session, p
 	case row.Status == proto.StatusWorking:
 		switch {
 		case previous == proto.StatusBlocked || previous == proto.StatusInterrupted ||
-			row.ActivityAt != nil && activityCall(row.Activity) == callProgress:
+			row.ActivityAt != nil && supervisepure.ActivityCall(row.Activity) == supervisepure.CallProgress:
 			phase = "working"
 		case previous == "":
 			phase = "working_after_reconnect"

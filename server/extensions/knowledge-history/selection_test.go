@@ -99,6 +99,9 @@ func TestHistoryWidenedSelectionRevokesTheApproval(t *testing.T) {
 	}
 	ht.plan(true, nil)
 	ht.run()
+	if jobs := ht.driver.JobSnapshots(t.Context()); len(jobs) != 1 || jobs[0].State != "waiting_confirmation" || readStatus(ht.data)[testSource].State != "idle" {
+		t.Fatalf("plan changed during run: %+v", jobs)
+	}
 	if got := src.count("page"); got != 2 {
 		t.Fatalf("%d pages: a call was made after the selection widened", got)
 	}

@@ -69,6 +69,11 @@ go server/extensions/second-opinion second-opinion
 go server/extensions/volc/... volc
 go server/extensions/web-publishing web-publishing
 go server/extensions/weekly-review weekly-review
+go server/internal/assistant/bgjob core
+go server/internal/assistant/bgjob/model core
+go server/internal/assistant/bgjob/model/modeladapt core
+go server/internal/assistant/supervisepure core
+go server/internal/bgjobwire core
 go server/internal/modules/*/... *
 go server/internal/modules/all core
 go server/internal/modules/all/node core
