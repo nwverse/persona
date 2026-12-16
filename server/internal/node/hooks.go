@@ -131,7 +131,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		n.notifyHookEvent(ctx, req, in, stopSig)
 	}
 	if in.HookEventName == "PreToolUse" {
-		if reason, deny := turnresume.PreToolDeny(n, in.SessionID); deny {
+		if reason, deny := turnresume.PreToolDeny(n, sid); deny {
 			return preToolDecision("deny", reason), nil
 		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
