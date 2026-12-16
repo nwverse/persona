@@ -158,6 +158,13 @@ func (a *app) action(id string, on bool, done func(error)) {
 	switch id {
 	case ActReconnect:
 		background(a, func() (struct{}, error) { return struct{}{}, a.host.Reconnect() }, func(_ struct{}, err error) { finish(err, "") })
+	case ActBrowser:
+		target := BrowserURL(a.snap)
+		if target == "" {
+			finish(nil, "")
+			return
+		}
+		finish(shellOpen(target), "")
 	case ActRestart:
 		background(a, func() (struct{}, error) { return struct{}{}, a.host.RestartService() }, func(_ struct{}, err error) {
 			finish(err, i18n.T(a.lang, "link-tray.service_restarted"))
@@ -209,12 +216,15 @@ func (a *app) showMenu(x, y int32) {
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	add(mfString, labels[ActPanel], ActPanel)
 	for _, act := range a.view.Actions {
-		if act.ID == ActReconnect {
+		switch act.ID {
+		case ActReconnect:
 			flags := uint32(mfString)
 			if act.Disabled {
 				flags |= mfGrayed
 			}
 			add(flags, labels[ActReconnect], ActReconnect)
+		case ActBrowser:
+			add(mfString, labels[ActBrowser], ActBrowser)
 		}
 	}
 	add(mfString, labels[ActPair], ActPair)

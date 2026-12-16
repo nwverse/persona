@@ -31,6 +31,7 @@ import SwiftUI
             ("connected", status("connected") {
                 $0.address = endpoints[0].url; $0.kind = "lan"; $0.since = now.addingTimeInterval(-7_380); $0.node = "online"
                 $0.hubName = "Home"; $0.meshHubs = 3
+                $0.attention = LinkAttention(webURL: "https://hub.example.com/persona/")
             }, nil),
             ("connected-one-hub", status("connected") {
                 $0.address = endpoints[0].url; $0.kind = "lan"; $0.since = now.addingTimeInterval(-7_380); $0.node = "online"
@@ -59,6 +60,7 @@ import SwiftUI
             // Passive mode: the hub dials this Mac.
             ("passive-connected", passive("connected") {
                 $0.address = "192.0.2.10"; $0.since = now.addingTimeInterval(-7_380); $0.node = "online"
+                $0.attention = LinkAttention(webURL: "https://hub.example.com/persona/")
             }, nil),
             ("passive-listening", passive("listening") {
                 $0.lastSeen = now.addingTimeInterval(-180); $0.from = "192.0.2.10"; $0.node = "online"
@@ -76,7 +78,7 @@ import SwiftUI
             // Last, so the indexes above stay: a hub behind an HTTPS reverse proxy, checked with the system's CAs.
             ("connected-proxy", LinkStatus(state: "connected", machine: "macbook", address: proxied[0].url, kind: "name",
                                            since: now.addingTimeInterval(-600), node: "online", endpoints: proxied, hubName: "Home",
-                                           meshHubs: 1, trust: "system"), nil),
+                                           meshHubs: 1, trust: "system", attention: LinkAttention(webURL: "https://hub.example.com/prefix/")), nil),
             // Paired from a link the phone made: the hub waits for 「是我的电脑」 (pending).
             ("awaiting-confirm", status("connected") {
                 $0.address = endpoints[0].url; $0.kind = "lan"; $0.since = now.addingTimeInterval(-40); $0.node = "online"
@@ -91,6 +93,9 @@ import SwiftUI
                        passive: s?.passive == true && s?.state != "unpaired" ? pairedPassive : nil, node: nodeInstalled)
                 png(MenuView(model: m, now: now), dark: dark, to: dir.appendingPathComponent("menu-\(name)-\(mode).png"))
             }
+            let browserMenu = LinkModel()
+            browserMenu.show(menus[0].1, endpoints: endpoints, machine: "macbook", node: nodeInstalled, showBrowserInMenu: true)
+            png(MenuView(model: browserMenu, now: now), dark: dark, to: dir.appendingPathComponent("menu-browser-enabled-\(mode).png"))
             // No persona-link runs: the background service stopped, or was never installed (paired, and not yet).
             let stopped = LinkModel()
             stopped.show(menus[0].1, running: false, endpoints: endpoints, machine: "macbook", node: nodeInstalled)
@@ -115,6 +120,9 @@ import SwiftUI
             // i18n-ignore: persona-link's own output, kept as it is
             png(PairView(model: paired, result: (true, "配对好了：这台是 hub 上的「macbook」，凭据存在 ~/.persona/link.json。")),
                 dark: dark, to: dir.appendingPathComponent("pair-paired-\(mode).png"))
+            let browserSetting = LinkModel()
+            browserSetting.show(menus[0].1, endpoints: endpoints, machine: "macbook", showBrowserInMenu: true)
+            png(PairView(model: browserSetting), dark: dark, to: dir.appendingPathComponent("pair-browser-enabled-\(mode).png"))
             let fresh = LinkModel()
             fresh.show(LinkStatus(state: "unpaired"))
             png(PairView(model: fresh, link: "persona://link?url=http%3A%2F%2F192.0.2.10%3A18660&tls=18662&machine=macbook&token=jp_…",

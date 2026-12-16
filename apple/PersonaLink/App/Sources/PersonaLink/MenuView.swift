@@ -2,7 +2,7 @@ import ServiceManagement
 import SwiftUI
 
 /// The menu bar panel: one status block, then menu-like rows. The same rows as the Windows tray's panel
-/// (server/internal/linktray model.go `actions`): pairing and the connection only, no notifications or sessions.
+/// (server/internal/linktray model.go `actions`): pairing, the connection and opening Persona, no notifications or sessions.
 struct MenuView: View {
     let model: LinkModel
     var now: Date? = nil // fixed in snapshots
@@ -19,6 +19,9 @@ struct MenuView: View {
             VStack(spacing: 2) {
                 if !model.passive { // passive mode: the hub dials, there is nothing to dial again from here
                     MenuRow(title: linkText("Reconnect Now"), symbol: "arrow.clockwise", disabled: !canReconnect) { model.reconnect() }
+                }
+                if model.showsMenuPlacement(.openBrowser), model.browserURL != nil {
+                    MenuRow(title: linkText("Open Persona in Browser"), symbol: "globe", placement: .openBrowser) { model.openBrowser() }
                 }
                 MenuRow(title: model.look == .unpaired ? linkText("Paste Pairing Link…") : linkText("Pair / Change Connection…"), symbol: "link") {
                     openWindow(id: "pair")
@@ -365,6 +368,7 @@ struct MenuRow: View {
     let symbol: String
     var shortcut: String? = nil
     var disabled = false
+    var placement: PersonaLinkMenuPlacement? = nil
     let action: () -> Void
 
     var body: some View {

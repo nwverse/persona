@@ -121,6 +121,12 @@ func TestCommandTerminalLanguages(t *testing.T) {
 			ja: func(*fakeEnv) string { return "モード：hub に接続（アクティブ）\n" },
 		},
 		{
+			name: "browser menu", run: func(f *fakeEnv) error { return browserMenuCmd(f.env, nil) },
+			zh: func(*fakeEnv) string { return "关\n" },
+			en: func(*fakeEnv) string { return "off\n" },
+			ja: func(*fakeEnv) string { return "オフ\n" },
+		},
+		{
 			name: "logs", run: func(f *fakeEnv) error { return logs(f.env, nil) },
 			zh: func(f *fakeEnv) string { return "还没有日志（" + f.logPath() + " 不存在）。\n" },
 			en: func(f *fakeEnv) string { return "No log yet (" + f.logPath() + " does not exist).\n" },

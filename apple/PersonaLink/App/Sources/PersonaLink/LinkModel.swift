@@ -11,6 +11,15 @@ struct LinkEndpoint: Codable, Hashable, Identifiable {
     var id: String { url }
 }
 
+/// The live summary the Persona server sends for this computer. Its web URL includes any reverse-proxy path.
+struct LinkAttention: Decodable, Equatable {
+    var webURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case webURL = "web_url"
+    }
+}
+
 /// Optional SSH tunnel settings in link.json and status (`ssh`, internal/link SSH).
 struct SSHConfig: Codable, Equatable {
     var server: String
@@ -65,6 +74,8 @@ struct LinkStatus: Decodable, Equatable {
     /// The persona-link that wrote link.status.json, and its version ("stopped" when it exited normally).
     var pid: Int?
     var version: String?
+    /// What the live Persona server reports for this computer, including its browser URL.
+    var attention: LinkAttention? = nil
 
     var passive: Bool { mode == "passive" }
     var systemTrust: Bool { trust == "system" }
@@ -75,7 +86,7 @@ struct LinkStatus: Decodable, Equatable {
     var renamable: Bool { !passive && state == "connected" && !(machineName ?? "").isEmpty && pending != true }
 
     enum CodingKeys: String, CodingKey {
-        case state, machine, address, kind, since, node, error, retry, endpoints, ssh, mode, listen, addrs, from, trust, pending, pid, version
+        case state, machine, address, kind, since, node, error, retry, endpoints, attention, ssh, mode, listen, addrs, from, trust, pending, pid, version
         case sshError = "ssh_error"
         case nodeError = "node_error"
         case hubName = "hub_name"
@@ -404,6 +415,13 @@ enum LinkText {
     /// The status to show: persona-link's while it runs; without it, nothing it said still holds.
     var liveStatus: LinkStatus? { running ? status : nil }
 
+    /// The hub address to open in the browser, or nil when no safe URL is known.
+    private(set) var browserURL: URL?
+    /// Explicit local opt-in for the optional browser shortcut in the menu bar and Windows tray.
+    private(set) var showBrowserInMenu = false
+    private(set) var menuSettingsBusy = false
+    private(set) var menuSettingsNote: String?
+
     /// Default SSH tunnel target (`127.0.0.1:<TLS port>`) from saved endpoints, or the hub's usual TLS port.
     var defaultSSHTarget: String {
         for e in endpoints {
@@ -514,7 +532,8 @@ enum LinkText {
     /// Used by the snapshots and tests: a state without reading any file.
     func show(_ status: LinkStatus?, running: Bool = true, serviceInstalled: Bool = true, endpoints: [LinkEndpoint] = [],
               machine: String? = nil, mode: String? = nil, passive: PassivePairing? = nil, node: NodeService? = nil,
-              ssh: SSHConfig? = nil, serviceSnapshot: ServiceManager.Snapshot? = nil) {
+              ssh: SSHConfig? = nil, serviceSnapshot: ServiceManager.Snapshot? = nil,
+              showBrowserInMenu: Bool = false) {
         self.status = status
         self.running = running && status != nil
         self.loaded = true
@@ -533,6 +552,10 @@ enum LinkText {
         self.configMode = mode ?? status?.mode
         self.passivePairing = passive
         self.nodeService = node
+        self.showBrowserInMenu = showBrowserInMenu
+        self.menuSettingsBusy = false
+        self.menuSettingsNote = nil
+        updateBrowserURL()
     }
 
     /// What the files say now: read off the main thread (docs/apple/performance.md P1).
@@ -552,10 +575,28 @@ enum LinkText {
         var ssh: SSHConfig?
         var mode: String?
         var passive: PassivePairing?
+        var showBrowserInMenu = false
+
+        enum CodingKeys: String, CodingKey {
+            case machine, token, endpoints, ssh, mode, passive
+            case showBrowserInMenu = "show_browser_in_menu"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            machine = try c.decodeIfPresent(String.self, forKey: .machine)
+            token = try c.decodeIfPresent(String.self, forKey: .token)
+            endpoints = try c.decodeIfPresent([LinkEndpoint].self, forKey: .endpoints)
+            ssh = try c.decodeIfPresent(SSHConfig.self, forKey: .ssh)
+            mode = try c.decodeIfPresent(String.self, forKey: .mode)
+            passive = try c.decodeIfPresent(PassivePairing.self, forKey: .passive)
+            showBrowserInMenu = try c.decodeIfPresent(Bool.self, forKey: .showBrowserInMenu) ?? false
+        }
 
         static func == (a: Config, b: Config) -> Bool {
             a.machine == b.machine && (a.token ?? "").isEmpty == (b.token ?? "").isEmpty && a.endpoints == b.endpoints
                 && a.ssh == b.ssh && a.mode == b.mode && a.passive == b.passive
+                && a.showBrowserInMenu == b.showBrowserInMenu
         }
     }
 
@@ -588,6 +629,14 @@ enum LinkText {
         if pairedMachine != machine { pairedMachine = machine }
         if configMode != c?.mode { configMode = c?.mode }
         if passivePairing != c?.passive { passivePairing = c?.passive }
+        let nextShowBrowserInMenu = c?.showBrowserInMenu ?? false
+        if showBrowserInMenu != nextShowBrowserInMenu { showBrowserInMenu = nextShowBrowserInMenu }
+        updateBrowserURL()
+    }
+
+    private func updateBrowserURL() {
+        let next = Self.browserURL(status: liveStatus, paired: paired, endpoints: endpoints, passive: passive)
+        if browserURL != next { browserURL = next }
     }
 
     private func signal(_ sig: Int32) {
@@ -608,6 +657,31 @@ enum LinkText {
         }
     }
 
+    /// Saves only the explicit menu placement choice through the shared local CLI; it never reconnects, restarts a
+    /// service, or changes connection settings. Failures restore the previous toggle state.
+    func setShowBrowserInMenu(_ on: Bool) {
+        guard paired, !menuSettingsBusy, showBrowserInMenu != on else { return }
+        let previous = showBrowserInMenu
+        showBrowserInMenu = on
+        menuSettingsNote = nil
+        menuSettingsBusy = true
+        Task {
+            let result = await Self.runHelper(Self.browserMenuArguments(on), stdin: nil)
+            menuSettingsBusy = false
+            if result.ok {
+                updateBrowserURL()
+                refresh()
+            } else {
+                showBrowserInMenu = previous
+                menuSettingsNote = result.message
+            }
+        }
+    }
+
+    nonisolated static func browserMenuArguments(_ on: Bool) -> [String] {
+        ["browser-menu", on ? "on" : "off"]
+    }
+
     func setLaunchAtLogin(_ on: Bool) {
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
@@ -624,6 +698,12 @@ enum LinkText {
     /// The folder with link.log and the node's log.
     func openLogs() {
         Task.detached(priority: .userInitiated) { NSWorkspace.shared.open(Self.stateURL) }
+    }
+
+    /// Opens the current Persona server in the default browser without changing the connection or settings.
+    func openBrowser() {
+        guard let url = browserURL else { return }
+        Task.detached(priority: .userInitiated) { NSWorkspace.shared.open(url) }
     }
 
     /// Quits the App only: the background service keeps the connection.
@@ -1021,6 +1101,40 @@ enum LinkText {
             if ma != mb { return ma }
             return a.offset < b.offset
         }.map(\.element)
+    }
+
+    /// Chooses the browser URL without touching the link: the live hub URL, the active connection's address, then the
+    /// highest-ranked saved active-mode endpoint. Passive mode never falls back to active mode's separate pairing.
+    nonisolated static func browserURL(status: LinkStatus?, paired: Bool, endpoints: [LinkEndpoint], passive: Bool) -> URL? {
+        if let status, status.state != "unpaired" {
+            if let url = sanitizedBrowserURL(status.attention?.webURL) { return url }
+            if status.state == "connected", !passive, let url = sanitizedBrowserURL(status.address) { return url }
+        }
+        guard status?.state != "unpaired", !passive, paired else { return nil }
+        for endpoint in ranked(endpoints) {
+            if let url = sanitizedBrowserURL(endpoint.url) { return url }
+        }
+        return nil
+    }
+
+    /// Keeps an HTTP(S) hub URL and its percent-encoded reverse-proxy path, without user info, query or fragment.
+    nonisolated static func sanitizedBrowserURL(_ raw: String?) -> URL? {
+        guard let raw else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, !value.contains("\\") else { return nil }
+        guard !value.unicodeScalars.contains(where: {
+            CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
+        }) else { return nil }
+        guard var components = URLComponents(string: value),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty,
+              components.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        components.scheme = scheme
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        return components.url
     }
 
     nonisolated static func runHelper(_ args: [String], stdin: String?) async -> (ok: Bool, message: String) {

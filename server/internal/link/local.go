@@ -44,8 +44,11 @@ type Config struct {
 	Proxy       string     `json:"proxy,omitempty"`        // an outbound HTTP(S) CONNECT proxy; "off" disables environment proxies
 	ProxyAlways bool       `json:"proxy_always,omitempty"` // SSH.Always takes precedence over ProxyAlways
 	ProxyFirst  bool       `json:"proxy_first,omitempty"`
-	Mode        string     `json:"mode,omitempty"` // ModeActive (also when empty: files from before passive mode) or ModePassive
-	Passive     *Passive   `json:"passive,omitempty"`
+	// ShowBrowserInMenu opts in to the optional menu/tray shortcut that opens the Persona server in the
+	// default browser. It is local presentation state and does not belong to the pairing fingerprint.
+	ShowBrowserInMenu bool     `json:"show_browser_in_menu,omitempty"`
+	Mode              string   `json:"mode,omitempty"` // ModeActive (also when empty: files from before passive mode) or ModePassive
+	Passive           *Passive `json:"passive,omitempty"`
 }
 
 // The two modes (docs/operations/link.md "Passive mode").
@@ -543,6 +546,18 @@ func RemoveAddress(path, raw string) error {
 			return err
 		}
 		c.Endpoints = withoutEndpoint(c.Endpoints, e.URL)
+		return nil
+	})
+}
+
+// SetShowBrowserInMenu records the person's explicit choice to expose the optional browser shortcut. It
+// changes only this local preference in link.json and never asks the running connector to reconnect.
+func SetShowBrowserInMenu(path string, on bool) error {
+	return Update(path, func(c *Config) error {
+		if c.Token == "" && !c.Passive.Paired() {
+			return NewTextError("link-errors.not_paired", nil)
+		}
+		c.ShowBrowserInMenu = on
 		return nil
 	})
 }

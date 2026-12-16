@@ -726,12 +726,14 @@ func PairWithSSH(ctx context.Context, raw, machine, name, path string, ssh *SSH,
 		keep.Endpoints = append(manual, c.Endpoints...)
 		keep.Proxy, keep.ProxyAlways = old.Proxy, old.ProxyAlways // the computer's network setting, not the pairing's
 		keep.ProxyFirst = old.ProxyFirst
+		keep.ShowBrowserInMenu = old.ShowBrowserInMenu // local menu preference survives re-pairing
 		if err := keep.setSSH(cmp.Or(ssh, old.SSH)); err != nil {
 			return err
 		}
 		c.SSH = keep.SSH
 		// Pairing with a hub's link means dialing it; what passive mode had stays for switching back.
 		keep.Mode, keep.Passive = ModeActive, old.Passive
+		c.ShowBrowserInMenu = keep.ShowBrowserInMenu
 		*old = keep
 		return nil
 	})

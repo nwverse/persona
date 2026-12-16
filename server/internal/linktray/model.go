@@ -146,6 +146,7 @@ type Line struct {
 // Action ids, the same in the panel, the right-click menu and the bridge.
 const (
 	ActReconnect = "reconnect"
+	ActBrowser   = "open_browser"
 	ActPair      = "pair"
 	ActRestart   = "restart_service"
 	ActInstall   = "install_service"
@@ -476,6 +477,9 @@ func actions(l i18n.Lang, s Snapshot, look Look) []Action {
 		// Only a running persona-link with a pairing can redial.
 		out = append(out, Action{ID: ActReconnect, Label: i18n.T(l, "link-tray.action_reconnect"), Icon: "refresh",
 			Disabled: s.live() == nil || look == LookUnpaired})
+	}
+	if s.Config != nil && s.Config.ShowBrowserInMenu && BrowserURL(s) != "" {
+		out = append(out, Action{ID: ActBrowser, Label: i18n.T(l, "link-tray.action_browser"), Icon: "globe"})
 	}
 	pair := Action{ID: ActPair, Label: i18n.T(l, "link-tray.action_pair_change"), Icon: "link"}
 	if look == LookUnpaired {

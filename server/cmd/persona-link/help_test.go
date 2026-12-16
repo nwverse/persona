@@ -46,7 +46,7 @@ func TestSubcommandHelpExitsZero(t *testing.T) {
 		return stdout.String(), stderr.String(), code
 	}
 	run := func(args ...string) (string, string, int) { return runAs("", args...) }
-	for _, args := range [][]string{{"install", "-h"}, {"node", "-h"}, {"node", "install", "--help"}, {"mode", "-h"}, {"status", "-h"}, {"status", "--json", "-help"}} {
+	for _, args := range [][]string{{"install", "-h"}, {"node", "-h"}, {"node", "install", "--help"}, {"mode", "-h"}, {"browser-menu", "-h"}, {"status", "-h"}, {"status", "--json", "-help"}} {
 		out, _, code := run(args...)
 		if code != 0 || !strings.Contains(out, "persona-link "+args[0]) || strings.Contains(out, "persona-link discover") {
 			t.Errorf("%q: exit %d, stdout %q", args, code, out)

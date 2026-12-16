@@ -84,16 +84,18 @@ type Address struct {
 
 // PairState is the window's data: what each mode has paired, the addresses, the mode in use.
 type PairState struct {
-	Mode             string    `json:"mode"`
-	ActivePaired     bool      `json:"active_paired"`
-	Machine          string    `json:"machine,omitempty"`
-	SystemTrust      bool      `json:"system_trust,omitempty"`
-	SSH              *link.SSH `json:"ssh,omitempty"`
-	DefaultSSHTarget string    `json:"default_ssh_target,omitempty"`
-	Addresses        []Address `json:"addresses"`
-	PassivePaired    bool      `json:"passive_paired"`
-	PassiveText      string    `json:"passive_text,omitempty"` // who passive mode is paired with
-	Listen           string    `json:"listen"`
+	Mode              string    `json:"mode"`
+	ActivePaired      bool      `json:"active_paired"`
+	ShowBrowserInMenu bool      `json:"show_browser_in_menu"`
+	CanChangeMenu     bool      `json:"can_change_menu"`
+	Machine           string    `json:"machine,omitempty"`
+	SystemTrust       bool      `json:"system_trust,omitempty"`
+	SSH               *link.SSH `json:"ssh,omitempty"`
+	DefaultSSHTarget  string    `json:"default_ssh_target,omitempty"`
+	Addresses         []Address `json:"addresses"`
+	PassivePaired     bool      `json:"passive_paired"`
+	PassiveText       string    `json:"passive_text,omitempty"` // who passive mode is paired with
+	Listen            string    `json:"listen"`
 	// SwitchBack: the other mode is paired, so the window offers to go back to it without pairing again.
 	SwitchToActive  string `json:"switch_to_active,omitempty"`
 	SwitchToPassive string `json:"switch_to_passive,omitempty"`
@@ -104,6 +106,7 @@ func BuildPair(l i18n.Lang, s Snapshot) PairState {
 	c := s.Config
 	p := PairState{Mode: s.Mode(), Listen: link.DefaultListen, Addresses: []Address{}}
 	if c != nil {
+		p.ShowBrowserInMenu = c.ShowBrowserInMenu
 		p.Listen = c.Passive.ListenAddr()
 		p.ActivePaired = c.Token != ""
 		if p.ActivePaired {
@@ -147,6 +150,7 @@ func BuildPair(l i18n.Lang, s Snapshot) PairState {
 			}
 		}
 	}
+	p.CanChangeMenu = p.ActivePaired || p.PassivePaired
 	if p.Mode == link.ModePassive && p.ActivePaired {
 		p.SwitchToActive = i18n.T(l, "link-tray.switch_to_active")
 	}

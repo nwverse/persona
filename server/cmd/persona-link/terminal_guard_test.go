@@ -156,6 +156,7 @@ func TestEnglishCommandPathsHaveNoCJKOrUnfilledPlaceholders(t *testing.T) {
 			return nodeCmd(f.env, []string{"status"})
 		}},
 		{"mode", func(t *testing.T, f *fakeEnv) error { return modeCmd(f.env, nil) }},
+		{"browser menu", func(t *testing.T, f *fakeEnv) error { return browserMenuCmd(f.env, nil) }},
 		{"uninstall without a unit", func(t *testing.T, f *fakeEnv) error { return uninstall(f.env, nil) }},
 		{"node status", func(t *testing.T, f *fakeEnv) error { return nodeCmd(f.env, []string{"status"}) }},
 		{"logs without a file", func(t *testing.T, f *fakeEnv) error { return logs(f.env, nil) }},

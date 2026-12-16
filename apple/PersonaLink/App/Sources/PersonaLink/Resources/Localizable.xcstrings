@@ -1726,6 +1726,29 @@
         }
       }
     },
+    "Off by default. When on, the menu opens the Persona server in your default browser when its address is known. It never reconnects or changes connection settings." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off by default. When on, the menu opens the Persona server in your default browser when its address is known. It never reconnects or changes connection settings."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "既定ではオフです。オンにすると、アドレスが分かっているときにメニューから既定のブラウザで Persona サーバーを開けます。再接続や接続設定の変更は行いません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认关闭。开启后，地址已知时菜单会在默认浏览器中打开 Persona 服务器；不会重连或更改连接设置。"
+          }
+        }
+      }
+    },
     "Offline" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1791,6 +1814,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "打开登录项设置…"
+          }
+        }
+      }
+    },
+    "Open Persona in Browser" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Persona in Browser"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ブラウザで Persona を開く"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在浏览器中打开 Persona"
           }
         }
       }
@@ -1883,6 +1929,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "配对这台电脑"
+          }
+        }
+      }
+    },
+    "Pair with the Persona server first." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pair with the Persona server first."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "先に Persona サーバーとペアリングしてください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "先与 Persona 服务器配对。"
           }
         }
       }
@@ -2504,6 +2573,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "后台服务没在运行"
+          }
+        }
+      }
+    },
+    "Show “Open Persona in Browser”" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show “Open Persona in Browser”"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「ブラウザで Persona を開く」を表示"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示“在浏览器中打开 Persona”"
           }
         }
       }
