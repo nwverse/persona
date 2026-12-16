@@ -30,4 +30,8 @@ type UILabs struct {
 	ReviewReport      LabChoice `json:"review_report"`
 	SidebarKeepPlace  LabChoice `json:"sidebar_keep_place"`
 	CodeProjects      LabChoice `json:"code_projects"`
+	KBTopicTree       LabChoice `json:"kb_topic_tree"`
+	SideWorkspace     LabChoice `json:"side_workspace"`
+	SessionInsights   LabChoice `json:"session_insights"`
+	SelectionMenu     LabChoice `json:"selection_menu"`
 }

@@ -1571,6 +1571,10 @@ export interface AssistantInfo extends TodoReadMetadata {
   review_report?: UILabChoice;
   sidebar_keep_place?: UILabChoice;
   code_projects?: UILabChoice;
+  kb_topic_tree?: UILabChoice;
+  side_workspace?: UILabChoice;
+  session_insights?: UILabChoice;
+  selection_menu?: UILabChoice;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
   dictation_transcription_mode?: "auto" | "hub" | "device";

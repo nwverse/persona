@@ -54,6 +54,10 @@ func TestLabsProfileOptionalValuesAndConflict(t *testing.T) {
 		if got := request(http.MethodPut, "full", manager, off, http.StatusOK)[id]; string(got) != "false" {
 			t.Fatalf("%s must retain explicit false: %s", id, got)
 		}
+		reset := fmt.Sprintf(`{%q:null,"expected_ui_labs":{%q:false}}`, id, id)
+		if got := request(http.MethodPut, "full", manager, reset, http.StatusOK)[id]; string(got) != "null" {
+			t.Fatalf("%s must reset to unset: %s", id, got)
+		}
 	}
 	if string(view["auto_approve_reversible_settings"]) != "false" || view["terminal_renderer"] != nil {
 		t.Fatalf("unexpected default autonomy or terminal renderer on hub")

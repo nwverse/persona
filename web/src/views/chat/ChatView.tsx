@@ -79,7 +79,7 @@ import { Icon } from "../../ui/icons";
 import { subscribe as subscribeLook } from "../../ui/look";
 import { warmMarkdown } from "../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../ui/code-terminal";
-import { useSidebarDerivedNav, workspaceLab } from "../../lib/labs";
+import { useSidebarDerivedNav, useWorkspaceLab, workspaceLab } from "../../lib/labs";
 import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../lib/shell-entry";
 const SessionRelationBar = lazy(() => import("./SessionRelationBar").then((m) => ({ default: m.SessionRelationBar })));
@@ -5608,8 +5608,9 @@ export const Header = memo(function Header({
   // Agent chat Session overview's place (its first tab, D3), in a Persona chat Tasks'; Files, Screen and Terminal are its
   // tabs (⌘J and ⋯ still switch the middle). As ⌘B it closes the panel or brings back the one closed last, else the
   // overview or the tasks.
-  const workspaceAgent = !chrome && Boolean(overview) && workspaceLab();
-  const workspace = workspaceAgent || Boolean(!chrome && assistant && placement && workspaceLab());
+  const workspaceEnabled = useWorkspaceLab();
+  const workspaceAgent = !chrome && Boolean(overview) && workspaceEnabled;
+  const workspace = workspaceAgent || Boolean(!chrome && assistant && placement && workspaceEnabled);
   const toWorkspace = (first: () => void) => ({
     label: t("chat-chatview.workspace"),
     icon: "workspace" as const,

@@ -57,11 +57,8 @@ export interface LabsModule {
 
 const terminal = terminalLabsSource();
 const terminalLocalOutput = terminalLocalOutputLabsSource();
-const kbTopicTree = kbTopicTreeLabsSource();
-const sideWorkspace = workspaceLabsSource();
-const sessionInsights = sessionInsightsLabsSource();
 const graphNarrow = graphNarrowLabsSource();
-const selectionMenu = selectionMenuLabsSource();
+
 function labTocTitle(doc: ConfigurationDocument, group: ConfigurationGroup): string | undefined {
   if (group.title && group.title !== t("settings-labs.trial")) return group.title;
   if (group.fields.length === 1 && group.fields[0].title) return group.fields[0].title;
@@ -362,15 +359,15 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     terminal: form(terminal, { fieldBadge: badge(TERMINAL_LABS_ID, TERMINAL_LABS_FIELD) }),
     terminal_local_output: form(terminalLocalOutput, { fieldBadge: badge(TERMINAL_LOCAL_OUTPUT_LABS_ID, TERMINAL_LOCAL_OUTPUT_FIELD) }),
     sidebar_keep_place: form(sidebarKeepPlaceLabsSource(manager), { fieldBadge: badge("sidebar_keep_place", "keep_place") }),
-    kb_topic_tree: form(kbTopicTree),
+    kb_topic_tree: form(kbTopicTreeLabsSource(manager), { fieldBadge: badge("kb_topic_tree", "topic_tree") }),
     code_projects: form(codeProjectsLabsSource(manager), { fieldBadge: badge("code_projects", "enabled") }),
     sidebar_derived_nav: form(sidebarDerivedNavLabsSource(manager)),
     verify_drawer: anchored("verify-drawer-lab", form(verifyDrawerLabsSource(manager), { fieldBadge: badge("verify_drawer", "enabled") })),
-    side_workspace: anchored("side-workspace-lab", form(sideWorkspace)),
+    side_workspace: anchored("side-workspace-lab", form(workspaceLabsSource(manager), { fieldBadge: badge("side_workspace", "enabled") })),
     review_report: anchored("review-report-lab", form(reviewReportLabsSource(manager), { fieldBadge: badge("review_report") })),
-    session_insights: anchored("session-insights-lab", form(sessionInsights)),
+    session_insights: anchored("session-insights-lab", form(sessionInsightsLabsSource(manager), { fieldBadge: badge("session_insights") })),
     graph_narrow: anchored("graph-narrow-lab", <GraphNarrowLab labCard={labCard} />),
-    selection_menu: anchored("selection-menu-lab", form(selectionMenu)),
+    selection_menu: anchored("selection-menu-lab", form(selectionMenuLabsSource(manager), { fieldBadge: badge("selection_menu", "enabled") })),
   };
 
   if (!labCard) {

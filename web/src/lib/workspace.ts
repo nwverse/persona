@@ -14,7 +14,7 @@
 // chat's to-dos), then Chat, Terminal and Screen, all three that Agent's (its conversation, its pane, the computer it runs
 // on). A task or an Agent opened from the chat makes it the subject and shows its Chat tab; a terminal makes its Agent
 // the subject; the picker (views/WorkspaceTabs.tsx) changes the subject and stays on the tab shown.
-import { useSyncExternalStore } from "react";
+import { workspaceLab } from "./labs";
 import { executionMachineId } from "./mesh";
 import { taskRoute } from "./handoff";
 import { canGoBack, closePanel, getPanel, openPanel, popPanel, subscribePanel, type Panel } from "./panel";
@@ -22,31 +22,7 @@ import { routeAt, type Route } from "./router";
 import { getSession } from "./store";
 import { splitSubagentLink } from "./subagent-link";
 
-// The trial's switch as the side panel reads it; Settings › Labs writes it (lib/labs-workspace.ts spells the same key, a
-// test holds them equal). Neither the chat's first screen nor a module the two lazy parts share carries it: a shared one
-// would be a chunk of its own, whose name the first screen's preload map would list.
-export const WORKSPACE_LAB_KEY = "persona.labs.side_workspace";
-
-export function workspaceLab(): boolean {
-  try {
-    return localStorage.getItem(WORKSPACE_LAB_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function subscribeWorkspaceLab(l: () => void): () => void {
-  const storage = (e: StorageEvent) => {
-    if (e.key === null || e.key === WORKSPACE_LAB_KEY) l();
-  };
-  window.addEventListener("storage", storage);
-  return () => window.removeEventListener("storage", storage);
-}
-
-/** The switch, kept current (the Labs page in this tab, or another tab). */
-export function useWorkspaceLab(): boolean {
-  return useSyncExternalStore(subscribeWorkspaceLab, workspaceLab, () => false);
-}
+export { WORKSPACE_LAB_KEY, workspaceLab, useWorkspaceLab } from "./labs";
 
 export type WorkspaceTab = "tasks" | "chat" | "overview" | "files" | "terminal" | "screen" | "temp";
 
