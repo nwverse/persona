@@ -116,16 +116,48 @@ func evidenceRank(e Evidence) int {
 // split. Summary-only records are unattributed regardless of interval overlap.
 // A session/time match without request-level association evidence is
 // missing_evidence (the interval proves the task window, not this request).
+// bindingIndex narrows the candidate bindings for a record without an O(R*B)
+// scan. Session shards look up by (machine,session); machine-time fallbacks by
+// machine. Bindings stay in input order for deterministic tie handling.
+type bindingIndex struct {
+	bySession map[string][]Binding
+	byMachine map[string][]Binding
+}
+
+func newBindingIndex(bindings []Binding) bindingIndex {
+	idx := bindingIndex{bySession: map[string][]Binding{}, byMachine: map[string][]Binding{}}
+	for _, b := range bindings {
+		mk := string(b.MachineID)
+		idx.byMachine[mk] = append(idx.byMachine[mk], b)
+		if b.SessionID != "" {
+			k := mk + "\x00" + string(b.SessionID)
+			idx.bySession[k] = append(idx.bySession[k], b)
+		}
+	}
+	return idx
+}
+
+func (idx bindingIndex) forRecord(r Record) (sessionHits, machineHits []Binding) {
+	mk := string(r.MachineID)
+	machineHits = idx.byMachine[mk]
+	if r.SessionID != "" {
+		sessionHits = idx.bySession[mk+"\x00"+string(r.SessionID)]
+	}
+	return sessionHits, machineHits
+}
+
 func Attribute(records []Record, bindings []Binding) []Result {
+	idx := newBindingIndex(bindings)
 	out := make([]Result, 0, len(records))
 	for _, r := range records {
-		out = append(out, attributeOne(r, bindings))
+		out = append(out, attributeOne(r, idx))
 	}
 	return out
 }
 
-func attributeOne(r Record, bindings []Binding) Result {
+func attributeOne(r Record, idx bindingIndex) Result {
 	res := Result{Record: r}
+	sessionBindings, machineBindings := idx.forRecord(r)
 
 	if r.SummaryOnly {
 		res.Reason = ReasonSummaryOnly
@@ -151,10 +183,7 @@ func attributeOne(r Record, bindings []Binding) Result {
 	// not claim the whole shard.
 	if r.SessionID != "" {
 		var sessionMatches []Binding
-		for _, b := range bindings {
-			if b.MachineID != r.MachineID || b.SessionID != r.SessionID {
-				continue
-			}
+		for _, b := range sessionBindings {
 			if r.WholeMinute {
 				if b.CoversMinute(r.Start) {
 					sessionMatches = append(sessionMatches, b)
@@ -172,8 +201,8 @@ func attributeOne(r Record, bindings []Binding) Result {
 		// unbound rather than falling through to machine-time guessing.
 		if r.WholeMinute {
 			var machineMatches []Binding
-			for _, b := range bindings {
-				if b.MachineID == r.MachineID && b.CoversMinute(r.Start) {
+			for _, b := range machineBindings {
+				if b.CoversMinute(r.Start) {
 					machineMatches = append(machineMatches, b)
 				}
 			}
@@ -205,8 +234,8 @@ func attributeOne(r Record, bindings []Binding) Result {
 	// attributed. Real attribution requires session/request identity from the
 	// metering source (the collection-point work tracked with this slice).
 	var machineMatches []Binding
-	for _, b := range bindings {
-		if b.MachineID == r.MachineID && b.Contains(r.Start) {
+	for _, b := range machineBindings {
+		if b.Contains(r.Start) {
 			machineMatches = append(machineMatches, b)
 		}
 	}
