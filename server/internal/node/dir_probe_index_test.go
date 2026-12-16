@@ -136,7 +136,7 @@ func TestAgyUsagePathsSkipsBlockedExtraRootAndKeepsHealthy(t *testing.T) {
 
 	done := make(chan []string, 1)
 	go func() {
-		done <- (agyUsage{}).paths(n, time.Now().Add(-time.Hour))
+		done <- testSource(n, agyAgent).Paths(time.Now().Add(-time.Hour))
 	}()
 	select {
 	case got := <-done:

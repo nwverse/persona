@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/codexrewrite"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/usagezst"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 // Codex support: herdr reports Codex panes as agent "codex"; their conversations are rollouts under
@@ -32,7 +33,7 @@ import (
 // and the compatible CLI's guardian, which reviews each tool call before it runs. A pane never shows one: they are skipped when
 // guessing, and a subagent's id maps to the conversation it belongs to (rolloutMeta).
 
-const codexWindow = 14 * 24 * time.Hour
+const codexWindow = usagemeterlocal.CodexWindow
 const rolloutScanInterval = 5 * time.Second
 
 type codexRollout struct {
@@ -409,14 +410,6 @@ func rolloutSegments(home string) []codexRollout {
 		return nil
 	}
 	return slices.Clone(c.completed.segments)
-}
-
-// allRolloutPaths is every rollout file of a home on disk, whenever it was written, archived ones too: what a token
-// usage backfill reaching further back than rollouts' two weeks reads.
-func allRolloutPaths(home string) []string {
-	paths, _ := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*.jsonl*"))
-	archived, _ := filepath.Glob(filepath.Join(home, "archived_sessions", "rollout-*.jsonl*"))
-	return slices.DeleteFunc(append(paths, archived...), func(path string) bool { return rolloutID(path) == "" })
 }
 
 // pruneMetas keeps the session_meta of the rollouts just listed (recent and older), so a deleted or moved rollout
