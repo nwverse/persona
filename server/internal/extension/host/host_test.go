@@ -1017,3 +1017,22 @@ func TestArchiveTimeoutCancelsHandler(t *testing.T) {
 		t.Fatal("process restarted")
 	}
 }
+
+func TestArchiveCancellationWithPageNegotiation(t *testing.T) {
+	for _, pages := range []bool{false, true} {
+		methods := cancelableMethods(pages)
+		for _, method := range []string{"connector.archive.changes", "connector.archive.history", "connector.archive.media"} {
+			if !methods[method] {
+				t.Errorf("missing cancellation for %s with pages=%t", method, pages)
+			}
+		}
+		for _, method := range []string{"ui.page.mount", "ui.page.event", "ui.page.resume"} {
+			if methods[method] != pages {
+				t.Errorf("unexpected cancellation for %s with pages=%t", method, pages)
+			}
+		}
+		if methods["connector.send"] {
+			t.Error("mutation opted into cancellation")
+		}
+	}
+}
