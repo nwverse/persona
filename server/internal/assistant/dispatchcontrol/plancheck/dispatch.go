@@ -75,20 +75,25 @@ func Settled(t *testing.T, start time.Time, digest func(...string) string, read 
 }
 
 type SampleCAS struct {
-	Read  func(context.Context, string, any) (bool, error)
-	Write func(context.Context, string, any) error
+	read  func(context.Context, string, any) (bool, error)
+	write func(context.Context, string, any) error
+}
+
+// NewSampleCAS adapts the supervisor fixture's settings to sequential sample publication.
+func NewSampleCAS(read func(context.Context, string, any) (bool, error), write func(context.Context, string, any) error) SampleCAS {
+	return SampleCAS{read: read, write: write}
 }
 
 func (s SampleCAS) SettingWithRevision(ctx context.Context, k string, v any) (int64, bool, error) {
-	ok, err := s.Read(ctx, k, v)
+	ok, err := s.read(ctx, k, v)
 	return 0, ok, err
 }
 func (s SampleCAS) CompareSettingRevision(ctx context.Context, k string, rev int64, v any) (int64, bool, error) {
 	if !strings.HasPrefix(k, "assistant.dispatch_sample.") {
 		return 0, false, nil
 	}
-	if ok, err := s.Read(ctx, k, new(json.RawMessage)); ok || err != nil {
+	if ok, err := s.read(ctx, k, new(json.RawMessage)); ok || err != nil {
 		return 1, false, err
 	}
-	return 1, true, s.Write(ctx, k, v)
+	return 1, true, s.write(ctx, k, v)
 }

@@ -59,7 +59,7 @@ func (s dispatchReportStore) ReadTodoRun(context.Context, string) (db.TodoRun, e
 func TestDispatchRealSupervisionReports(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
 	m := memStoreOf(map[string][]byte{"assistant.dispatch_mode": []byte(`{"mode":"shadow","provider":"dispatch-policy"}`)})
-	st := dispatchReportStore{m, plancheck.SampleCAS{Read: m.Setting, Write: m.PutSetting}}
+	st := dispatchReportStore{m, plancheck.NewSampleCAS(m.Setting, m.PutSetting)}
 	s.setStore(func() Store { return st })
 	a := todo.Agents[0]
 	start := time.Now().UTC()
