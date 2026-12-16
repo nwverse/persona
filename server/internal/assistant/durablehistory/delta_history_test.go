@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -214,13 +216,50 @@ func deltaStored(t *testing.T, st *pageStore) *db.ConversationHistory {
 
 func waitDelta(t *testing.T, what string, cond func() bool) {
 	t.Helper()
+	if cond() {
+		return
+	}
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
 	deadline := time.Now().Add(3 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
-		time.Sleep(2 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for %s: %v", what, t.Context().Err())
+		}
 	}
+}
+
+func waitDeltaWorkerIdle(t *testing.T, c *Component) {
+	t.Helper()
+	waitDelta(t, "background delta worker pass", func() bool {
+		c.history.mu.Lock()
+		defer c.history.mu.Unlock()
+		return !c.history.deltaWorker && len(c.history.deltaPending) == 0
+	})
+}
+
+func deltaGoroutinesWaitingInCatchUp() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	waiting := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "[select") && strings.Contains(g, "catchUpHistoryDelta") {
+			waiting++
+		}
+	}
+	return waiting
 }
 
 func TestHistoryDeltaAfterSeqServesNewestPageFromPostgres(t *testing.T) {
@@ -542,7 +581,7 @@ func TestHistoryDeltaSingleflightCoalescesConcurrentReaders(t *testing.T) {
 		}(i)
 	}
 	waitDelta(t, "the first delta RPC", func() bool { return len(node.deltaCalls()) == 1 })
-	time.Sleep(50 * time.Millisecond) // let every reader join the single flight while the RPC is held
+	waitDelta(t, "every reader joining the single flight", func() bool { return deltaGoroutinesWaitingInCatchUp() >= readers-1 })
 	if calls := len(node.deltaCalls()); calls != 1 {
 		close(gate)
 		t.Fatalf("concurrent readers stacked %d delta RPCs, want 1", calls)
@@ -651,7 +690,7 @@ func TestHistoryBackgroundDeltaSyncRespectsPressureGuard(t *testing.T) {
 	})
 	host.setSession(proto.Session{SessionID: "s1", Assistant: true, Rev: 101})
 	c.Signal("pc", "sessions.revs", json.RawMessage(`{"revs":{"s1":101}}`))
-	time.Sleep(250 * time.Millisecond)
+	waitDeltaWorkerIdle(t, c)
 	if calls := len(node.deltaCalls()); calls != 0 {
 		t.Fatalf("background delta bypassed pressure hold: %d calls", calls)
 	}
@@ -752,11 +791,12 @@ func TestHistoryBackgroundDeltaSyncFailureRecordsRetryBackoff(t *testing.T) {
 	})
 	c.Signal("pc", "sessions.revs", json.RawMessage(`{"revs":{"s1":101}}`))
 	waitDelta(t, "background failure backoff", func() bool { return Retrying(c, "pc", "s1") })
+	waitDeltaWorkerIdle(t, c)
 	if calls := len(node.deltaCalls()); calls != 1 {
 		t.Fatalf("background failure delta calls = %d, want 1", calls)
 	}
 	c.promptDeltaSync([]searchKey{{machine: "pc", session: "s1"}})
-	time.Sleep(250 * time.Millisecond)
+	waitDeltaWorkerIdle(t, c)
 	if calls := len(node.deltaCalls()); calls != 1 {
 		t.Fatalf("background sync bypassed retry backoff: %d delta calls", calls)
 	}
