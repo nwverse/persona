@@ -223,10 +223,10 @@ function* conjuncts(expr) {
   } else yield expr;
 }
 
-function visibility(node, bannerGates) {
+function visibility(node, bannerGates, split = false) {
   const conditions = [];
   function positive(expr, suffix = "") {
-    for (const term of bannerGates ? conjuncts(expr) : [expr]) {
+    for (const term of split ? conjuncts(expr) : [expr]) {
       conditions.push(compact(term) + suffix);
       if (bannerGates && ts.isPropertyAccessExpression(term) && ref(term.expression) === "chromePlacements")
         bannerGates.push(term.name.text);
@@ -297,6 +297,8 @@ function bannerOwner(node, banners) {
 function discover(source, imports, line, offers, config) {
   const rows = config.rowHosts?.[source.fileName], banners = config.bannerHosts?.[source.fileName];
   const messages = config.messageHosts?.[source.fileName];
+  const actions = config.actionHosts?.[source.fileName];
+  const displays = config.displayHosts?.[source.fileName];
   const entries = [], filters = [];
   const claimedPlacements = new Set();
   const lists = /(?:actions?|tools?|buttons?|filters?|options?|tabs?|shortcuts?|menus?|menuItems|commands?|categories|badges?|features?|toolbar|overflow)$/i;
@@ -309,7 +311,8 @@ function discover(source, imports, line, offers, config) {
       (slot ? ref(opening(slot).tagName) : "");
     const guard = ["visible", "hidden", "when", "show"].find(name => fields[name]);
     const bannerGates = banner ? [] : undefined;
-    const condition = [visibility(node, bannerGates), guard && guard + "=" + compact(fields[guard])].filter(Boolean).join(" && ");
+    const gates = visibility(node, bannerGates, Boolean(banner) || kind === "message action");
+    const condition = [gates, guard && guard + "=" + compact(fields[guard])].filter(Boolean).join(" && ");
     const mark = rows && jsx(node) && (kind === "mount" || kind.endsWith("Badge"))
       ? rowMark(node, rows, condition, claimedPlacements) : undefined;
     entries.push({ kind, id: id || value, owner: supplier || ref(owner?.name), position, condition, mark, banner, bannerGates,
@@ -348,7 +351,61 @@ function discover(source, imports, line, offers, config) {
     }
     return "";
   }
+  // A projected list can be bypassed without adding a button. Keep its source and
+  // compare launches separately so a second call in an existing handler counts too.
+  function messageAction(node) {
+    const owner = ts.findAncestor(node, p => functionNode(p) && actions.includes(ref(p.name)));
+    if (!owner) return;
+    const host = ref(owner.name);
+    if (ts.isCallExpression(node)) {
+      const name = ref(node.expression);
+      if (/(^|\.)(openExport|openExportDialog|openShareImage|openShareMessage|openShareSelection|mountShareImage|startPick)$/.test(name))
+        add(node, "message action", {}, name, "", host);
+      if (host === "useMessageActions" && name === "project" ||
+          /^(useMessageFooter|useMessageActions|useCanPickMessages|messageMoreVisibility|pickActionVisible|selectionMenuEntries)$/.test(name))
+        filters.push(host + ":" + compact(node));
+      if (/^(visible\w*|rows|\w+\.(pinned|more|visible))\.(map|flatMap)$/.test(name))
+        filters.push(host + ":" + name);
+    } else if (ts.isPropertyAccessExpression(node)) {
+      add(node, "message action", {}, ref(node), "", host);
+    } else if (ts.isBinaryExpression(node) || ts.isElementAccessExpression(node)) {
+      filters.push(host + ":" + compact(node));
+    } else if (jsx(node)) {
+      if (!/^(MessageMenu|ReplyBar|TouchReplyBar|SelectionMenu)$/.test(ref(opening(node).tagName))) return;
+      const fields = props(node);
+      for (const prop of ["placements", "rows", "primary"]) {
+        if (fields[prop]) add(node, "feed " + prop, {}, compact(fields[prop]), "", host);
+      }
+    }
+  }
+  // A mode can bypass its placement without mounting a control. Compare only display inputs,
+  // leaving transcript data, the body, styles and labels out of the signature.
+  function displayMode(node) {
+    const name = ts.isCallExpression(node) ? ref(node.expression) : "";
+    const owner = ts.findAncestor(node, p => functionNode(p) && Object.hasOwn(displays, ref(p.name)));
+    if (!owner) return;
+    const host = ref(owner.name);
+    if (name === "chatLines" || name === "projectChatLines") {
+      const options = unwrap(node.arguments[1]);
+      const inputs = options && ts.isObjectLiteralExpression(options)
+        ? options.properties.filter(p => ts.isSpreadAssignment(p) ||
+            /^(background|main|leaderTimelineMode|foldRoutineRelayReplies|pushGrading)$/.test(ref(p.name))).map(compact)
+        : options ? [compact(options)] : [];
+      add(node, "display mode", {}, inputs.join(",") || "legacy", "", host);
+    } else if (/^(projectMessageDisplayMode|useMessageDisplayMode|projectMessageProcessBlocks|useMessageProcessBlocks|showsTurnUsage)$/.test(name)) {
+      // Include the consuming expression so adding an override beside a retained call also fails.
+      filters.push(host + ":" + compact(ts.isBinaryExpression(node.parent) ? node.parent : node));
+    } else if (/^(projectMessageDisplayMode|projectTurnDisplay|showsTurnUsage)$/.test(host) &&
+               (ts.isVariableDeclaration(node) || ts.isReturnStatement(node))) {
+      filters.push(host + ":" + compact(node));
+    }
+  }
   function visit(node) {
+    if (displays && (ts.isCallExpression(node) || ts.isVariableDeclaration(node) || ts.isReturnStatement(node))) displayMode(node);
+    if (actions && (ts.isCallExpression(node) || jsx(node) ||
+        ts.isPropertyAccessExpression(node) && ref(node) === "batch.select" ||
+        ts.isElementAccessExpression(node) && ref(node.expression) === "bindings" ||
+        ts.isBinaryExpression(node) && ts.isStringLiteralLike(node.right) && node.right.text === "hidden")) messageAction(node);
     if (jsx(node)) {
       const local = ref(opening(node).tagName), fields = props(node);
       const imported = imports[local]?.[1];
