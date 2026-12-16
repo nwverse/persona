@@ -6,6 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/agentpick"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
@@ -25,14 +31,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"os"
-	"path/filepath"
-	"slices"
-	"strings"
-	"time"
 )
 
 // ---- the assistant's task_review tool ----
+
 func isFormerMain(cfg Settings, id string) bool {
 	return id != "" && slices.ContainsFunc(cfg.Former, func(f FormerMain) bool { return f.SessionID == id })
 }
@@ -80,6 +82,7 @@ type taskReviewOption struct {
 	DecisionOption
 	FollowUpMessage *compositeBotMessage `json:"follow_up_message,omitempty"`
 }
+
 type taskReviewArgs struct {
 	TodoID                string        `json:"todo_id"`
 	OwnerCancelDecisionID string        `json:"owner_cancel_decision_id"`
@@ -296,6 +299,7 @@ func readTaskReviewArgs(ctx context.Context, args json.RawMessage, modelLed bool
 	return taskReviewCall{args: a, decision: decision, decided: decided, withdraw: withdraw, park: park, deadline: deadline,
 		recommendedHasFollowUp: recommendedHasFollowUp}, nil
 }
+
 func (s *Service) toolTaskReview(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	modelLed := s.modelLedOrchestration(ctx)
 	reworkCap := s.maxReworkRounds(ctx)
@@ -557,11 +561,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !a.UserCheck && t.DoneAt == nil {
-		if t.Supervision != nil && t.Supervision.Investigation != nil {
-			if ferr := s.investigationAggregateError(ctx, t, t.Supervision, a.Checks); ferr != nil {
-				s.recordCloseoutRejection(ctx, t.ID, ferr.Error(), time.Now())
-				return "", ferr
-			}
+		if ferr := s.investigationAggregateError(ctx, t, t.Supervision, a.Checks); ferr != nil {
+			s.recordCloseoutRejection(ctx, t.ID, ferr.Error(), time.Now())
+			return "", ferr
 		}
 		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, gapDisposition); err != nil {
 			return "", err
@@ -1498,6 +1500,7 @@ func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kin
 	}
 	return done
 }
+
 func (s *Service) ReworkRouting(ctx context.Context, id string) (*db.ModelRoutingRow, error) {
 	st, ok := s.store().(models.ModelRoutingLatest)
 	if !ok {
@@ -1505,9 +1508,11 @@ func (s *Service) ReworkRouting(ctx context.Context, id string) (*db.ModelRoutin
 	}
 	return st.LatestModelRouting(ctx, id)
 }
+
 func (s *Service) ReworkProfile(ctx context.Context) (*models.ModelProfile, error) {
 	return s.models().ActiveTiers(ctx)
 }
+
 func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, effort, tier, prompt, _ string, nextIndex, _ int) error {
 	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt}
 	var pick *models.TierPick
@@ -1524,9 +1529,11 @@ func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, eff
 	}
 	return err
 }
+
 func (s *Service) ReworkEmit(ctx context.Context, d map[string]any) {
 	s.workEvent("", "", reworkescalation.ReworkEscalatedEvent, d)
 }
+
 func (s *Service) ReworkOwner(ctx context.Context, id, reason string) error {
 	_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		if v.State == reviewNeedsUser {
@@ -1570,6 +1577,7 @@ func followUpDecisionPiece(s *Service, ctx context.Context, self string, child T
 	}
 	return false
 }
+
 func (t Todo) requireMatterReport(readonly bool) error {
 	return gate.RequireReport(readonly && t.Supervision != nil, false, t.Supervision != nil && t.Supervision.Investigation != nil)
 }
@@ -1676,10 +1684,12 @@ type reviewFeedBody struct {
 func (s *Service) reviewDoneTodo(ctx context.Context, id, reason string, accepted bool) (bool, error) {
 	return s.reviewDoneTodoWithSupervision(ctx, id, reason, accepted, nil, false)
 }
+
 func (s *Service) reviewDoneTodoWithSupervision(ctx context.Context, id, reason string, accepted bool, ledger *Supervision, ownerPass bool) (bool, error) {
 	row, err := s.commitReviewedTodo(ctx, id, &taskReviewClose{reason: reason, accepted: accepted}, ledger, ownerPass)
 	return row != nil, err
 }
+
 func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *taskReviewClose, ledger *Supervision, ownerPass bool) (*db.TodoRow, error) {
 	if close.accepted {
 		if err := s.outboundCompletionError(ctx, id); err != nil {
@@ -1714,6 +1724,7 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *task
 	}
 	return row, err
 }
+
 func (s *Service) reviewInvestigationCloseErrorLocked(ctx context.Context, t Todo, allowStaleCancellation bool, cancelChecked []TodoAgent, cancelGone bool, staleChecked []TodoAgent, staleGone bool) error {
 	if allowStaleCancellation {
 		if t.Supervision == nil || t.Supervision.Investigation == nil || currentInvestigationCancelAllowed(t) || staleInvestigationCancelAllowed(t, cancelChecked, cancelGone) {
@@ -1837,6 +1848,7 @@ func reviewClose(row *db.TodoRow, reason string, accepted bool, at time.Time) {
 		row.DoneBy = db.DoneByCancelled
 	}
 }
+
 func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.TodoRow, accepted bool) {
 	id, reason := row.ID, row.DoneReason
 	s.clearDriftCheck(id)
@@ -1888,6 +1900,7 @@ func (s *Service) sendToTask(ctx context.Context, t Todo, text string) (string, 
 func (s *Service) sendToTaskAs(ctx context.Context, t Todo, text string, wait bool) (string, error) {
 	return s.sendTaskInput(ctx, t, text, wait, nil, false, nil)
 }
+
 func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait bool, event *taskInboxEvent, rework bool, beforeSend func(context.Context) error) (string, error) {
 	agents := s.taskAgents(ctx, t)
 	if len(agents) == 0 {
@@ -1927,6 +1940,7 @@ func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait b
 	}
 	return s.sendTaskInputTo(ctx, t, c, text, wait, event, beforeSend)
 }
+
 func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, text string, wait bool, event *taskInboxEvent, beforeSend func(context.Context) error) (string, error) {
 	if _, ok := s.device(ctx, c.MachineID); !ok {
 		return "", errors.New("its machine is offline")

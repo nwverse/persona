@@ -75,6 +75,17 @@ func (f FollowUp) OpenCovered(parentDone bool, next string) bool {
 	return !containsString(f.after, f.parentID) || parentDone
 }
 
+// StaleResolved reports whether a follow-up resolves a stale confirmed finding:
+// it must be finished and prove the exact next action, unless it was cancelled
+// with a recorded owner abandonment (abandoned is computed by the root via the
+// durable decision store).
+func (f FollowUp) StaleResolved(next string, abandoned bool) bool {
+	if f.doneAt == nil {
+		return false
+	}
+	return f.CompletedMet(next) || f.cancelled && abandoned
+}
+
 // BoundNote returns the note suffix the auto-bind writes when a follow-up
 // lacks the exact next action in its notes. Empty when already bound.
 func BoundNote(existing, next string) string {

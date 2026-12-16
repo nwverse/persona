@@ -35,6 +35,15 @@ func NewRejection(count int, reason string, lastAt, remindedAt time.Time) *Rejec
 	return &Rejection{count: count, lastReason: reason, lastAt: lastAt, remindedAt: remindedAt}
 }
 
+// Clone returns an independent copy (the ledger clone must not alias the record).
+func (r *Rejection) Clone() *Rejection {
+	if r == nil {
+		return nil
+	}
+	c := *r
+	return &c
+}
+
 // Count returns the number of rejections in the current streak.
 func (r *Rejection) Count() int {
 	if r == nil {
