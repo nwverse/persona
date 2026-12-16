@@ -161,7 +161,7 @@ func (e *Engine) collectTiered(ws []string, fileKeeps func(string) bool, filter 
 	}
 	folded := e.foldedMeetingFiles()
 	gen := e.find.begin()
-	o := e.searchFiles()
+	o := e.rankedFiles(kindFilter, messages)
 	now := e.now()
 	entityCap := max(3, limit/8)
 	type bucketKey struct {
