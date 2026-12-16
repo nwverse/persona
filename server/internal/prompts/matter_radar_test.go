@@ -27,3 +27,18 @@ func TestMatterRadarGoldens(t *testing.T) {
 		}
 	}
 }
+
+func TestMatterWakeGoldens(t *testing.T) {
+	for _, tc := range []struct{ lang, notice, main string }{
+		{"English", "This task has no active next step. Check progress and arrange a continuation.", "2 open tasks still have no next step after 30 minutes. Check with their supervisors."},
+		{"", "任务无人接续，请核实进度并安排下一步。", "2 项工作已连续 30 分钟无人接续，请联系主管核实。"},
+		{"日本語", "作業が止まっています。進捗を確認し、次の手順を手配してください。", "30分間引き継がれていない作業が2件あります。担当者と次の手順を確認してください。"},
+	} {
+		if got := RenderMatterWake(tc.lang, 1, false); got != tc.notice {
+			t.Fatal(got)
+		}
+		if got := RenderMatterWake(tc.lang, 2, true); got != tc.main {
+			t.Fatal(got)
+		}
+	}
+}

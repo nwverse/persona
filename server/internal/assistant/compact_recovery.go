@@ -341,7 +341,10 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	if lists == nil {
 		lists = machineSessions{}
 	}
-	refs := map[a2aRef][]string{{h.machine, h.sid}: {h.sid}}
+	refs := map[a2aRef][]string{}
+	if h.machine != "" && h.sid != "" {
+		refs[a2aRef{h.machine, h.sid}] = []string{h.sid}
+	}
 	cfg := s.settings(ctx)
 	s.accept.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
@@ -413,6 +416,15 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 			}
 			p.Plan(plan.ID, related...)
 		}
+	}
+	if len(refs) == 0 {
+		return
+	}
+	if batch, ok := s.store().(truth.ParticipantReader); ok {
+		truth.ReadParticipants(ctx, p, batch, refs, func(r a2aRef) db.A2AParticipant {
+			return db.A2AParticipant{Owner: a2aSessionCaller(r).Owner, Machine: r.Machine, Session: r.Session}
+		})
+		return
 	}
 	st, err := s.a2aStore()
 	if err != nil {

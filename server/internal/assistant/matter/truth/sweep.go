@@ -5,10 +5,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 type MatterWriter interface {
-	ReconcileMatters(context.Context, []string, []string, bool) error
+	ReconcileMatters(context.Context, []string, []string, bool, time.Time, bool) ([]db.MatterTransition, error)
 }
 
 // Sweep keeps positive facts even when another source is unavailable.
@@ -37,9 +38,26 @@ func (s *Sweep) Observe(id string, working bool, until time.Time, w *assistantwi
 		s.live = append(s.live, id)
 	}
 }
-func (s *Sweep) Apply(ctx context.Context, st MatterWriter) error {
+func (s *Sweep) Apply(ctx context.Context, st MatterWriter, main string, emit func(id, kind, key, to string)) error {
 	// An unreachable worker only makes its own tree inconclusive. Other
 	// missing sources (including an unscoped node error) affect every tree.
 	complete := s.waits.Complete() || s.waits.scanned && len(s.waits.unreachable) > 0 && len(s.waits.missing) == 1 && s.waits.missing[0] == "agents"
-	return st.ReconcileMatters(ctx, s.seen, s.live, complete)
+	changes, err := st.ReconcileMatters(ctx, s.seen, s.live, complete, s.now, main != "")
+	if err != nil {
+		return err
+	}
+	var escalation string
+	for _, change := range changes {
+		key := change.At.UTC().Format(time.RFC3339Nano)
+		switch change.State {
+		case "violation":
+			emit(change.ID, Unattended, key, change.Supervisor)
+		case "escalated":
+			escalation = key
+		}
+	}
+	if escalation != "" && main != "" {
+		emit("", Escalated, escalation, main)
+	}
+	return nil
 }

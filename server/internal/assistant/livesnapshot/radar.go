@@ -3,6 +3,7 @@ package livesnapshot
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -60,7 +61,7 @@ func AddRadar(snap *prompts.Snapshot, c *prompts.AssistantContext, main string, 
 	r := prompts.MatterRadar{Language: c.Language}
 	byOwner := map[string]health{}
 	for _, row := range snap.MatterHealth {
-		private := hidden == nil || !public[row.Owner] || hidden[row.Destination] || !visibleOwner(hidden, prompts.SnapshotOwner{Supervisor: row.Owner, Origin: row.Origin})
+		private := hidden == nil || !public[row.Owner] || hidden[row.Destination] || row.Destination != "" && !public[row.Destination] || !visibleOwner(hidden, prompts.SnapshotOwner{Supervisor: row.Owner, Origin: row.Origin})
 		h := byOwner[row.Owner]
 		alert := row.State != "ok"
 		switch row.Kind {
@@ -82,7 +83,7 @@ func AddRadar(snap *prompts.Snapshot, c *prompts.AssistantContext, main string, 
 		case "job":
 			r.Jobs++
 			h.jobs++
-			if row.State == "unknown" {
+			if row.State == "unknown" || row.State == "unavailable" {
 				alert = false
 			}
 			if row.State == "ok" {
@@ -103,7 +104,7 @@ func AddRadar(snap *prompts.Snapshot, c *prompts.AssistantContext, main string, 
 		}
 		byOwner[row.Owner] = h
 		if alert && len(r.Items) < 12 {
-			item := prompts.MatterAlert{Kind: row.Kind, ID: row.ID, Title: fmt.Sprintf("%.60s", row.Title), Owner: row.Owner, State: row.State, Reason: row.Reason, Minutes: max(0, int(now.Sub(row.Since).Minutes()))}
+			item := prompts.MatterAlert{Kind: row.Kind, ID: row.ID, Title: radarTitle(row.Title), Owner: row.Owner, State: row.State, Reason: row.Reason, Minutes: max(0, int(now.Sub(row.Since).Minutes()))}
 			if row.Kind == "handoff" {
 				item.Destination = row.Destination
 			}
@@ -123,6 +124,9 @@ func AddRadar(snap *prompts.Snapshot, c *prompts.AssistantContext, main string, 
 
 // Directions keeps the authoritative space row when both directories list a seat.
 func Directions(c *prompts.AssistantContext, ids []string, names map[string]string, main string, hidden map[string]bool) {
+	if hidden == nil {
+		return
+	}
 	seen := map[string]bool{"": true, main: true}
 	for _, seat := range c.SpaceSupervisors {
 		seen[string(seat.ID)] = true
@@ -133,4 +137,9 @@ func Directions(c *prompts.AssistantContext, ids []string, names map[string]stri
 			c.Directions = append(c.Directions, prompts.ContextDirection{ID: id, Name: names[id]})
 		}
 	}
+}
+
+func radarTitle(raw string) string {
+	title := []rune(strings.Join(strings.Fields(raw), " "))
+	return string(title[:min(60, len(title))])
 }

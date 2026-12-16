@@ -44,11 +44,11 @@ func (s *Service) stalledSince(t Todo, c proto.Session, spinning bool) time.Time
 	b := &s.supervise.progress
 	b.mu.Lock()
 	if w := b.m[[2]string{c.MachineID, c.SessionID}]; w != nil {
-		if spinning && w.since.After(at) {
-			at = w.since
+		if spinning && w.Since.After(at) {
+			at = w.Since
 		}
-		if w.progressAt.After(at) {
-			at = w.progressAt
+		if w.ProgressAt.After(at) {
+			at = w.ProgressAt
 		}
 	}
 	b.mu.Unlock()
@@ -90,7 +90,7 @@ func (s *Service) progressAfter(machine, session string, at time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.m[[2]string{machine, session}]
-	return w != nil && w.progressAt.After(at)
+	return w != nil && w.ProgressAt.After(at)
 }
 
 // timeoutActivityAfter reports activity or supervisor handling that should cancel a recovered close. Polling during

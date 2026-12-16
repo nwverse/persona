@@ -90,5 +90,5 @@ func ObserveJourneyRuns(ctx context.Context, in *assistantwire.TodoJourneyInput,
 // CarriesWork rejects an idle binding and an apparently busy session
 // whose activity has stalled or is just a repeated poll.
 func CarriesWork(session proto.Session, progressRecent, spinning bool) bool {
-	return !spinning && progressRecent && SessionActive(session)
+	return !spinning && (session.Starting || progressRecent && SessionActive(session))
 }

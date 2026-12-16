@@ -207,7 +207,7 @@ func TestNoProgressPrePRGitHubResearchIsNeutral(t *testing.T) {
 	s.supervise.progress.mu.Lock()
 	w := s.supervise.progress.m[[2]string{"box", "s1"}]
 	s.supervise.progress.mu.Unlock()
-	if w == nil || w.calls != 0 {
+	if w == nil || w.Calls != 0 {
 		t.Fatalf("pre-PR research entered the polling denominator: %+v", w)
 	}
 	if g, ok := s.noProgressSignal(task, spinning(base, 30, reads[0]), base.Add(30*time.Minute)); ok {
@@ -354,7 +354,7 @@ func TestNoProgressTaskBindingPrecedesObservation(t *testing.T) {
 	s.supervise.progress.mu.Lock()
 	w := s.supervise.progress.m[[2]string{"box", "s1"}]
 	s.supervise.progress.mu.Unlock()
-	if w == nil || w.calls != 1 || w.waits != 1 {
+	if w == nil || w.Calls != 1 || w.Waits != 1 {
 		t.Fatalf("the second task inherited post-PR classification: %+v", w)
 	}
 
@@ -550,7 +550,7 @@ func TestNoProgressSuperviseWatchBindsSharedSessionByTask(t *testing.T) {
 		s.supervise.progress.mu.Unlock()
 		t.Fatal("the first supervision pass did not create the session watch")
 	}
-	beforeLastCall, beforeCalls := before.lastCall, before.calls
+	beforeLastCall, beforeCalls := before.LastCall, before.Calls
 	s.supervise.progress.mu.Unlock()
 
 	// This is a new ActivityAt for the second task. Its neutral read must not inherit the first task's post-PR state.
@@ -560,14 +560,14 @@ func TestNoProgressSuperviseWatchBindsSharedSessionByTask(t *testing.T) {
 	s.supervise.progress.mu.Lock()
 	afterEvent := s.supervise.progress.m[[2]string{"box", "s1"}]
 	s.supervise.progress.mu.Unlock()
-	if afterEvent == nil || !afterEvent.lastCall.Equal(beforeLastCall) {
-		t.Fatalf("SessionsChanged advanced the task's ActivityAt before binding: before=%v after=%v", beforeLastCall, afterEvent.lastCall)
+	if afterEvent == nil || !afterEvent.LastCall.Equal(beforeLastCall) {
+		t.Fatalf("SessionsChanged advanced the task's ActivityAt before binding: before=%v after=%v", beforeLastCall, afterEvent.LastCall)
 	}
 	s.superviseWatch(ctx, base.Add(time.Minute))
 	s.supervise.progress.mu.Lock()
 	w := s.supervise.progress.m[[2]string{"box", "s1"}]
 	s.supervise.progress.mu.Unlock()
-	if w == nil || w.calls != beforeCalls {
+	if w == nil || w.Calls != beforeCalls {
 		t.Fatalf("prepare pass classified the second task's neutral read under the first task: %+v", w)
 	}
 

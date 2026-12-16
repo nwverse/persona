@@ -135,3 +135,35 @@ func (p *Projection) Unreachable(id string) {
 	}
 	p.unreachable[id] = true
 }
+
+type ParticipantReader interface {
+	A2AWaitingParticipants(context.Context, []db.A2AParticipant) ([]db.A2AParticipant, error)
+}
+
+// ReadParticipants takes one consistent cut across every linked session.
+func ReadParticipants[T comparable](ctx context.Context, p *Projection, st ParticipantReader, refs map[T][]string, participant func(T) db.A2AParticipant) {
+	if len(refs) == 0 {
+		return
+	}
+	ids := make(map[db.A2AParticipant][]string, len(refs))
+	keys := make([]db.A2AParticipant, 0, len(refs))
+	for ref, list := range refs {
+		key := participant(ref)
+		if key.Machine == "" || key.Session == "" || key.Owner == "" {
+			p.Missing("a2a")
+			continue
+		}
+		ids[key] = list
+		keys = append(keys, key)
+	}
+	rows, err := st.A2AWaitingParticipants(ctx, keys)
+	if err != nil {
+		p.Missing("a2a")
+		return
+	}
+	for _, row := range rows {
+		for _, id := range ids[row] {
+			p.add(id, "a2a_input")
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -711,4 +712,139 @@ func TestTodoMergeClosesTheSourceAsBefore(t *testing.T) {
 		}
 		check(t, reloaded, from, to, target.ID, source.ID)
 	})
+}
+
+func TestMatterWatchPostgres(t *testing.T) {
+	e, st := topologyPostgres(t)
+	s, ctx, now := e.s, t.Context(), time.Now().UTC()
+	setSettings(t, s, func(v *Settings) { v.Main = ""; v.MachineID = "server"; v.AutoSupervisionMode = supervisionModeAll })
+	s.supervise.mu.Lock()
+	s.supervise.stopped = true // inspect the durable queue before the timer can drain it
+	s.supervise.mu.Unlock()
+	root := createRequestAndPiece(t, s, "lead", "Work", "", "", nil)
+	if _, _, err := s.updateSupervision(ctx, root.ID, func(v *Supervision) bool { v.Supervisor = "lead"; return true }); err != nil {
+		t.Fatal(err)
+	}
+	check := func(at time.Time, want string, lists machineSessions) {
+		t.Helper()
+		putTodo(s, root)
+		s.sweepMatters(ctx, at, lists)
+		if got, _, err := st.MatterContract(ctx, root.ID); err != nil || got != want {
+			t.Fatalf("want %s, got %q %v for %+v", want, got, err, root.Supervision)
+		}
+	}
+	old := now.Add(-time.Hour)
+	root.Supervision = &Supervision{Supervisor: "lead", State: reviewPending, PendingSince: &now}
+	check(now, "ok", nil)
+	root.Supervision = &Supervision{Supervisor: "lead", State: reviewPending, PendingSince: &old, AutoReview: &AutoReview{State: autoRunning}}
+	check(now, "ok", nil)
+	root.Supervision = &Supervision{Supervisor: "lead", State: reviewRework, UpdatedAt: now}
+	check(now, "ok", nil)
+	root.Supervision = &Supervision{Supervisor: "lead", Waits: &OwnerWait{InteractionID: "ask", At: now}}
+	check(now, "ok", nil)
+	root.Supervision = &Supervision{Supervisor: "lead", State: reviewParked, Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkCoveredBy}}}
+	cover := Todo{ID: "cover", Agents: []TodoAgent{{MachineID: "server", SessionID: "new"}}}
+	root.CoveredBy = cover.ID
+	putTodo(s, cover)
+	check(now, "ok", nil)
+	cover.DoneAt = &now
+	putTodo(s, cover)
+	if s.matterReviewActive(root, now) {
+		t.Fatal("closed coverage")
+	}
+	root.Supervision = &Supervision{Supervisor: "lead", State: reviewRework, UpdatedAt: old}
+	root.Agents = cover.Agents
+	check(now, "ok", machineSessions{"server": {list: []proto.Session{{MachineID: "server", SessionID: "new", Starting: true}}}})
+	check(now, "ok", machineSessions{"server": {err: context.DeadlineExceeded}})
+	root.Agents = nil
+	check(now, "violation", nil)
+	pending := func(to string) superviseSignal {
+		t.Helper()
+		s.supervise.mu.Lock()
+		defer s.supervise.mu.Unlock()
+		for _, g := range s.supervise.pending {
+			if g.matterWake() && g.To == to {
+				return g
+			}
+		}
+		t.Fatalf("no wake for %s", to)
+		return superviseSignal{}
+	}
+	g := pending("lead")
+	if entry, ok := s.digestEntry(ctx, g, ""); !ok || entry.ID != root.ID {
+		t.Fatal(entry, g)
+	}
+	setSettings(t, s, func(v *Settings) { v.Main = "main" })
+	check(now.Add(29*time.Minute), "violation", nil)
+	check(now.Add(30*time.Minute), "escalated", nil)
+	main := pending("main")
+	if entry, ok := s.digestEntry(ctx, main, ""); !ok || entry.ID != "" || main.Todo != "" || strings.Contains(entry.Title, root.ID) {
+		t.Fatal(entry, main)
+	}
+	if _, ok := s.digestEntry(ctx, g, ""); ok {
+		t.Fatal("old incident still deliverable")
+	}
+	root.Supervision = &Supervision{Supervisor: "lead", State: reviewPending, PendingSince: &old}
+	check(now.Add(31*time.Minute), "escalated", nil)
+	root.Supervision = &Supervision{Supervisor: "lead", Waits: &OwnerWait{InteractionID: "ask", CardlessToldAt: &now}}
+	check(now.Add(32*time.Minute), "escalated", nil)
+	root.Supervision = &Supervision{Supervisor: "lead", Waits: &OwnerWait{InteractionID: "ask"}}
+	check(now.Add(33*time.Minute), "ok", nil)
+	if _, ok := s.digestEntry(ctx, main, ""); ok {
+		t.Fatal("recovered escalation still deliverable")
+	}
+}
+
+func TestMatterAcceptancePostgres(t *testing.T) {
+	e, st := topologyPostgres(t)
+	s, ctx := e.s, t.Context()
+	root := createRequestAndPiece(t, s, "lead", "Work", "", "", nil)
+	step := createRequestAndPiece(t, s, "lead", "Step", "", root.ID, nil)
+	accept := func() error { return s.acceptMatterStep(ctx, step, acceptanceGapDisposition{}, false, false) }
+	if accept() == nil {
+		t.Fatal("missing continuation")
+	}
+	var id string
+	if err := st.QueryRow(ctx, `INSERT INTO supervised_jobs(id,supervisor_id,todo_id,title,probe_kind,probe_target,dedup_key,observed_state)
+ VALUES ('job','lead',$1,'Sync','builtin','target','key','running') RETURNING id`, root.ID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if err := accept(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.QueryRow(ctx, "UPDATE supervised_jobs SET shadow=true WHERE id=$1 RETURNING id", id).Scan(&id); err != nil || accept() == nil {
+		t.Fatal("shadow job", err)
+	}
+}
+
+func TestMatterContextPostgres(t *testing.T) {
+	e, st := topologyPostgres(t)
+	s, ctx := e.s, t.Context()
+	setSettings(t, s, func(v *Settings) {
+		v.Main = "main"
+		v.MachineID = "server"
+		v.PromptDirect = ptr(true)
+		v.AutoSupervisionMode = supervisionModeAll
+	})
+	spaceSupervised(s, "workspace", "lead")
+	var id string
+	if err := st.QueryRow(ctx, `INSERT INTO supervised_jobs(id,supervisor_id,title,probe_kind,probe_target,dedup_key,observed_state,alert_state,reason_code)
+ VALUES ('job','lead','RestrictedTitle','builtin','target','key','failed','failed','RestrictedReason') RETURNING id`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	s.takeSnapshot(make(chan struct{}))
+	render := func() string { return s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main"}).Text }
+	if text := render(); !strings.Contains(text, "RestrictedTitle") {
+		t.Fatal(text)
+	}
+	s.trackReg.mu.Lock()
+	for i := range s.trackReg.list {
+		if s.trackReg.list[i].Slug == "workspace" {
+			s.trackReg.list[i].Config.SpacePrivacy = true
+		}
+	}
+	s.trackReg.mu.Unlock()
+	if text := render(); strings.Contains(text, "RestrictedTitle") || strings.Contains(text, "RestrictedReason") || !strings.Contains(text, "alerts=1") {
+		t.Fatal(text)
+	}
 }

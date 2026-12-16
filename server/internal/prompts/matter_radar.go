@@ -33,3 +33,11 @@ func RenderMatterRadar(r MatterRadar, direct bool) string {
 		r.Items = r.Items[:len(r.Items)-1]
 	}
 }
+
+func RenderMatterWake(language string, count int, escalated bool) string {
+	return strings.TrimSpace(render("assistant/matter_wake", struct {
+		Language  string
+		Count     int
+		Escalated bool
+	}{language, count, escalated}))
+}

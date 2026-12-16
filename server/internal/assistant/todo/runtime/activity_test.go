@@ -86,3 +86,9 @@ func TestCarriesWork(t *testing.T) {
 		t.Fatal("worker must be active and making progress")
 	}
 }
+
+func TestStartingWithoutProgressTimestamp(t *testing.T) {
+	if !todoruntime.CarriesWork(proto.Session{Starting: true}, false, false) {
+		t.Fatal("launch lost before first activity")
+	}
+}

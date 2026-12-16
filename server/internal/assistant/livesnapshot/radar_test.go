@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -57,6 +58,56 @@ func TestCachedHealthChecksCurrentPrivacy(t *testing.T) {
 		}
 		if Visible(snap, hidden, nil).MatterHealth != nil {
 			t.Fatal("unfiltered inventory")
+		}
+	}
+}
+
+func TestRadarBoundaries(t *testing.T) {
+	now := time.Now()
+	c := prompts.AssistantContext{Main: true, Direct: true, Language: "English"}
+	Directions(&c, []string{"hidden"}, nil, "main", nil)
+	if len(c.Directions) > 0 {
+		t.Fatal(c.Directions)
+	}
+	snap := prompts.Snapshot{MatterHealth: []prompts.MatterObservation{{Kind: "job", Owner: "main", State: "unavailable"}}}
+	render := func() string { return AddRadar(&snap, &c, "main", map[string]bool{}, now) }
+	if text := render(); text != "" {
+		t.Fatal(text)
+	}
+	snap.MatterHealth = append(snap.MatterHealth, prompts.MatterObservation{Kind: "handoff", Owner: "main", Destination: "unknown-seat", Title: "sensitive", State: "overdue"})
+	if text := render(); strings.Contains(text, "unknown-seat") || strings.Contains(text, "sensitive") || !strings.Contains(text, "overdue=1") {
+		t.Fatal(text)
+	}
+	for _, word := range []string{"进度", "進捗"} {
+		raw := " A\n  " + strings.Repeat(word, 41) + "\xff"
+		want := "A " + strings.Repeat(word, 29)
+		if got := radarTitle(raw); got != want || !utf8.ValidString(radarTitle("\xff"+raw)) {
+			t.Fatal(got)
+		}
+		snap.MatterHealth = nil
+		for range 16 {
+			snap.MatterHealth = append(snap.MatterHealth, prompts.MatterObservation{Kind: "job", Owner: "main", Title: raw, State: "stalled", Since: now})
+		}
+		for _, direct := range []bool{true, false} {
+			c.Direct = direct
+			if text := render(); !strings.Contains(text, want) || !strings.Contains(text, "alerts 16") || !utf8.ValidString(text) || len(text) > 1200 || strings.Count(text, "- job") > 12 {
+				t.Fatal(text)
+			}
+		}
+	}
+}
+
+func TestRadarLimitsShortAlerts(t *testing.T) {
+	now := time.Now()
+	snap := prompts.Snapshot{}
+	for range 15 {
+		snap.MatterHealth = append(snap.MatterHealth, prompts.MatterObservation{Kind: "job", Owner: "main", State: "paused", Since: now})
+	}
+	for _, direct := range []bool{false, true} {
+		c := prompts.AssistantContext{Main: true, Direct: direct, Language: "English"}
+		text := AddRadar(&snap, &c, "main", map[string]bool{}, now)
+		if strings.Count(text, "- job") != 12 || !strings.Contains(text, "alerts 15") {
+			t.Fatal(text)
 		}
 	}
 }
