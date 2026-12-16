@@ -57,10 +57,11 @@ vi.mock("../../lib/store", () => ({
     sel({ assistant: { usage_task_outcomes: hub.enabled } }),
 }));
 
-// Placement projection is unrelated to the contract assertions here: no projection
-// store means the binding falls back to its bundled visible defaults.
+// Placement projection is driven by a mutable snapshot so the real layout states
+// (pre-load / initialized hidden baseline / explicit override) can be exercised.
+const placement = vi.hoisted(() => ({ snapshot: undefined as unknown }));
 vi.mock("../../lib/ui-placements-client", () => ({
-  usePublicUIPlacements: () => undefined,
+  usePublicUIPlacements: () => placement.snapshot,
 }));
 
 import { TaskOutcomesSection } from "./TaskOutcomesSection";
@@ -146,6 +147,7 @@ beforeEach(() => {
   hub.forbidden = false;
   hub.armed = false;
   hub.gates = [];
+  placement.snapshot = undefined;
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -280,5 +282,95 @@ describe("TaskOutcomesSection on", () => {
     await act(async () => {});
     expect(host.querySelector("[data-task-row=t_today]")).not.toBeNull();
     expect(host.querySelector("[data-task-row=t_1]")).toBeNull();
+  });
+});
+
+// Real placement-layout states (mirror uiplacementsadapt.Initialize / owner overrides).
+const PO_IDS = [
+  "core/usage.task-outcomes.filter-all",
+  "core/usage.task-outcomes.filter-upgraded",
+  "core/usage.task-outcomes.filter-unknown",
+  "core/usage.task-outcomes.filter-open",
+  "core/usage.task-outcomes.nature-filter",
+  "core/usage.task-outcomes.type-filter",
+  "core/usage.task-outcomes.open-detail",
+];
+function hiddenBaselineSnapshot() {
+  return {
+    layout: {
+      owner: { kind: "hub-public", hub_scope: "h", manager_id: "carrier" },
+      revision: "r1",
+      baseline: [{ scope: "global", region_id: "core/usage.task-outcomes", entries:
+        PO_IDS.map((id) => ({ id, visibility: "hidden", binding: { hosts: ["web"] } })) }],
+      overrides: [],
+    },
+    recommendation: { digest: "d1", baseline: [] },
+  };
+}
+function overrideSnapshot(entries: { id: string; visibility: string }[], scope = "global") {
+  const base = hiddenBaselineSnapshot();
+  return { ...base, layout: { ...base.layout, overrides: [{ scope, region_id: "core/usage.task-outcomes", entries }] } };
+}
+
+describe("TaskOutcomesSection placement layout states", () => {
+  it("switch off issues no request even with a loaded hidden-baseline snapshot", async () => {
+    hub.enabled = false;
+    placement.snapshot = hiddenBaselineSnapshot();
+    await show(<TaskOutcomesSection range={2} />);
+    expect(host.querySelector("[data-task-outcomes]")).toBeNull();
+    expect(hub.calls).toEqual([]);
+  });
+
+  it("enabled + not-yet-loaded snapshot keeps filters and the detail entry reachable", async () => {
+    placement.snapshot = undefined;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    expect(host.querySelector('[data-filter="all"]')).not.toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/usage.task-outcomes.open-detail"]')).not.toBeNull();
+  });
+
+  it("enabled + real initialized all-hidden factory baseline still reaches filters and detail", async () => {
+    placement.snapshot = hiddenBaselineSnapshot();
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    // The factory hidden baseline is not an owner choice; every entry stays reachable.
+    expect(host.querySelector('[data-filter="open"]')).not.toBeNull();
+    const row = host.querySelector<HTMLButtonElement>("[data-task-row=t_1]")!;
+    expect(row.getAttribute("data-ui-placement")).toBe("core/usage.task-outcomes.open-detail");
+    await act(async () => row.click());
+    await vi.waitFor(() => expect(document.querySelector("[role=dialog] [data-task-detail]")).not.toBeNull());
+  });
+
+  it("old hub layout missing the region keeps the entries reachable", async () => {
+    placement.snapshot = {
+      layout: { owner: { kind: "hub-public" }, revision: "old", baseline: [], overrides: [] },
+      recommendation: { digest: "old", baseline: [] },
+    };
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    expect(host.querySelector('[data-ui-placement="core/usage.task-outcomes.filter-all"]')).not.toBeNull();
+  });
+
+  it("explicit owner hidden override removes only that entry and keeps the rest reachable", async () => {
+    placement.snapshot = overrideSnapshot([
+      { id: "core/usage.task-outcomes.filter-open", visibility: "hidden" },
+      { id: "core/usage.task-outcomes.open-detail", visibility: "hidden" },
+    ]);
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    expect(host.querySelector('[data-filter="open"]')).toBeNull();
+    expect(host.querySelector('[data-filter="all"]')).not.toBeNull();
+    // The row renders its non-button placeholder when open-detail is explicitly hidden.
+    const row = host.querySelector("[data-task-row=t_1]")!;
+    expect(row.tagName).toBe("DIV");
+    expect(row.getAttribute("data-ui-placement")).toBeNull();
+  });
+
+  it("explicit pinned override keeps the entry reachable", async () => {
+    placement.snapshot = overrideSnapshot([
+      { id: "core/usage.task-outcomes.filter-open", visibility: "pinned" },
+    ]);
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector('[data-filter="open"]')).not.toBeNull());
   });
 });
