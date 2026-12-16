@@ -507,4 +507,38 @@ describe("FeishuGroupAccess", () => {
       setToken("");
     }
   });
+
+  it("keeps Retry disabled during post-failure refresh and clears busy after a synchronous save throw", async () => {
+    let rejectSave!: (error: unknown) => void;
+    let resolveReload!: (value: GroupAccess) => void;
+    api.get
+      .mockResolvedValueOnce(access({ revision: 3, policy: policy({ per_chat_hourly: 20 }) }))
+      .mockImplementationOnce(() => new Promise<GroupAccess>((resolve) => { resolveReload = resolve; }));
+    api.put
+      .mockImplementationOnce(() => new Promise<GroupAccess>((_resolve, reject) => { rejectSave = reject; }))
+      .mockImplementationOnce(() => { throw new Error("sync boom"); });
+
+    const clientSync = bindScopedAssistant(ownedAssistant("sync-busy"), { kind: "service", id: "feishu-bot" });
+    act(() => root.render(<FeishuGroupAccess status={paired()} saving={false} client={clientSync} />));
+    await flush();
+    choose(select(t("settings-feishubot.group_access_per_hour")), "5");
+
+    // Remount while PUT is pending, then reject it; while the recovery GET is pending, Retry must be disabled.
+    act(() => root.render(<div />));
+    act(() => root.render(<FeishuGroupAccess status={paired()} saving={false} client={clientSync} />));
+    await flush();
+    rejectSave(new ApiError(500, "save failed", { error: "save failed" }));
+    await flush();
+    expect(button(t("sidebar.retry")).disabled).toBe(true);
+
+    resolveReload(access({ revision: 3, policy: policy({ per_chat_hourly: 20 }) }));
+    await flush();
+    expect(select(t("settings-feishubot.group_access_per_hour")).disabled).toBe(false);
+
+    // Synchronous throw inside updateGroupAccess must still clear busy via finally.
+    choose(select(t("settings-feishubot.group_access_per_hour")), "10");
+    await flush();
+    expect(select(t("settings-feishubot.group_access_per_hour")).disabled).toBe(false);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("sync boom");
+  });
 });

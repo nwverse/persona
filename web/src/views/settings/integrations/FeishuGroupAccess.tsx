@@ -136,17 +136,22 @@ export function FeishuGroupAccess({ status, saving, client }: { status: FeishuBo
           },
         );
       } else {
+        l.busy = false;
+        setBusy(false);
         void pending.promise.then(() => undefined, () => undefined).then(() => {
           if (currentRead()) runRead(true);
         });
       }
     } else {
+      l.busy = false;
+      setBusy(false);
       runRead(attempt > 0);
     }
 
     return () => {
       l.live = false;
       l.reqSeq += 1;
+      l.busy = false;
     };
   }, [client, paired, pairedAt, attempt]);
 
@@ -184,10 +189,11 @@ export function FeishuGroupAccess({ status, saving, client }: { status: FeishuBo
     const stillCurrent = () => l.live && l.scopeSeq === scopeSeq;
     l.busy = true;
     setBusy(true);
-    const promise = updateGroupAccess(access.revision, usableTools(change(access.policy), access.available_tools), targetClient);
-    const entry: PendingGroupSave = { pairedAt, promise, scope };
-    pendingSaves.set(key, entry);
+    let entry: PendingGroupSave | undefined;
     try {
+      const promise = updateGroupAccess(access.revision, usableTools(change(access.policy), access.available_tools), targetClient);
+      entry = { pairedAt, promise, scope };
+      pendingSaves.set(key, entry);
       const next = await promise;
       if (pendingSaves.get(key) === entry) pendingSaves.delete(key);
       if (!stillCurrent() || l.reqSeq !== reqSeq) return false;
@@ -196,7 +202,7 @@ export function FeishuGroupAccess({ status, saving, client }: { status: FeishuBo
       setErrorScope("main");
       return true;
     } catch (e) {
-      if (pendingSaves.get(key) === entry) pendingSaves.delete(key);
+      if (entry && pendingSaves.get(key) === entry) pendingSaves.delete(key);
       if (!stillCurrent()) return false;
       const msg = isGroupAccessConflict(e)
         ? t("settings-feishubot.group_access_conflict")
@@ -207,7 +213,7 @@ export function FeishuGroupAccess({ status, saving, client }: { status: FeishuBo
       if (isGroupAccessConflict(e)) await reload(scopeSeq, targetClient);
       return false;
     } finally {
-      if (pendingSaves.get(key) === entry) pendingSaves.delete(key);
+      if (entry && pendingSaves.get(key) === entry) pendingSaves.delete(key);
       if (stillCurrent()) {
         l.busy = false;
         setBusy(false);
@@ -217,7 +223,7 @@ export function FeishuGroupAccess({ status, saving, client }: { status: FeishuBo
 
   if (!paired || !access?.paired) {
     return paired && error ? (
-      <IntegrationReadProblem title={t("settings-feishubot.group_access_title")} text={error} busy={retrying} retry={() => {
+      <IntegrationReadProblem title={t("settings-feishubot.group_access_title")} text={error} busy={retrying || busy} retry={() => {
         setRetrying(true);
         setAttempt((next) => next + 1);
       }} />
