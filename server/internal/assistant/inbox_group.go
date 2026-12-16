@@ -165,10 +165,9 @@ func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, 
 		return
 	}
 	events := s.groupEventsWithVisibility(c.ID, t.Thread, "", fullCfg.Visibility)
-	var plan *groupPlan
-	var why string
+	plan, why := (*groupPlan)(nil), "grouping by the model is switched off in Settings › Models"
 	scoped, off := s.externalGroupingConfigured(ctx, c, t), s.models().PurposeDisabled(ctx, assistantwire.PurposeInboxTriageGroup)
-	if why = "grouping by the model is switched off in Settings › Models"; scoped {
+	if scoped {
 		why = "scoped external routing uses structural grouping"
 	} else if !off {
 		plan, why = s.askGroup(ctx, c, t, events)
