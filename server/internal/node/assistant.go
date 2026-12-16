@@ -2509,13 +2509,11 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			if steerrest.InterruptedResult(ev.Result) {
 				// Prefer the transcript row time the TUI bridge attached; the read
 				// time can misattribute a late previous-turn result (#33624 R2-Q3).
-				at := time.Now()
-				if ev.InterruptAt != "" {
-					if parsed, err := time.Parse(time.RFC3339Nano, ev.InterruptAt); err == nil {
-						at = parsed
-					}
+				if at, ok := steerrest.ParseInterruptAt(ev.InterruptAt); ok {
+					p.interruptedAt = at
+				} else {
+					p.interruptedAt = time.Now()
 				}
-				p.interruptedAt = at
 			}
 			p.manual, p.releaseCompaction = false, false
 			p.compactLang, p.compactCanceled = "", false

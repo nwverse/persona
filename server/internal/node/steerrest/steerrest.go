@@ -98,6 +98,33 @@ func InterruptEvidenceFresh(evidenceAt, issuedAt time.Time) bool {
 	return !evidenceAt.IsZero() && !evidenceAt.Before(issuedAt)
 }
 
+// ParseInterruptAt parses the RFC3339Nano transcript time a TUI bridge attached
+// to a result event. A missing or malformed value yields false so the caller
+// keeps its read-time fallback (#33624 R2-Q3).
+func ParseInterruptAt(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(time.RFC3339Nano, raw)
+	return at, err == nil
+}
+
+// BindResultInterrupt stamps a screen/transcript result event with the attempt
+// time so the node accepts it only as the matching turn's settlement.
+func BindResultInterrupt(ev map[string]any, at time.Time) {
+	if at.IsZero() || ev == nil || ev["type"] != "result" {
+		return
+	}
+	ev["interrupt_at"] = at.UTC().Format(time.RFC3339Nano)
+}
+
+// BindSettleEvents stamps every result event in a screen-only idle settle.
+func BindSettleEvents(events []map[string]any, at time.Time) {
+	for _, ev := range events {
+		BindResultInterrupt(ev, at)
+	}
+}
+
 // AnswerAgainExecutionTool reports whether a tool is an execution or write tool
 // that the guarded missing-reply answer-again follow-up must not run: the
 // follow-up only asks the model to supply the omitted answer text, so it must
