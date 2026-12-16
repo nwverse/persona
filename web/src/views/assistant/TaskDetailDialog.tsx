@@ -1,7 +1,7 @@
 // Task detail drill-down (#33451, usage-contract.md §4): one task's attempts/runs with requested vs served evidence,
 // request samples and decision/rework events. It is a Dialog with the same 760px/phone-sheet behavior as
 // ProjectDialog. Missing evidence stays null and is labelled unknown; this view never matches records itself.
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { t } from "../../i18n";
 import { isAbort } from "../../lib/api";
 import { formatTokens, USAGE_COLOR, type UsageKind } from "../../lib/tokens";
@@ -20,7 +20,7 @@ import {
   evidenceState,
   taskTypeLabel,
 } from "../../lib/dispatch-usage-view";
-import { Dialog, IconButton, Loading } from "../../ui/atoms";
+import { Button, Dialog, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { EvidencePill } from "./TaskEvidencePill";
 
@@ -167,11 +167,12 @@ export function TaskDetailBody({ todoId, days, cutoffAt }: { todoId: string; day
     return () => c.abort();
   }, [todoId, days, cutoffAt, tick]);
 
+  const retry = useCallback(() => setTick((n) => n + 1), []);
   if (failed) {
     return (
       <div className="flex flex-col items-center gap-2 py-8 text-ink-3">
         <span className="text-meta">{t("dispatch.detail.load_failed")}</span>
-        <IconButton icon="refresh" label={t("tokencalendar.retry")} onClick={() => setTick((n) => n + 1)} />
+        <Button size="sm" tone="quiet" icon="retry" onClick={retry}>{t("tokencalendar.retry")}</Button>
       </div>
     );
   }
