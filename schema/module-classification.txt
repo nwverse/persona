@@ -662,6 +662,7 @@ go server/internal/herdrcore core
 go server/internal/hooks core
 go server/internal/hooks/hookreceipt core
 go server/internal/hooks/hookwire core
+go server/internal/hooks/readonlyguard core
 go server/internal/host core
 go server/internal/hub core
 go server/internal/hub/clientop core
@@ -776,7 +777,6 @@ go server/internal/node/orcahost core
 go server/internal/node/orcahost/orcaisotest core
 go server/internal/node/peerrelaytest core
 go server/internal/node/planstarttest core
-go server/internal/node/readonlyguard core
 go server/internal/node/runtimeextras core
 go server/internal/node/screenport core
 go server/internal/node/sessionsearch core
