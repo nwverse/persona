@@ -131,6 +131,14 @@ func newDriftTestLeaderServiceOn(t *testing.T, st Store, now time.Time) (*Servic
 func TestDriftCheckContinueIsSilentAndReadOnlyOverHTTP(t *testing.T) {
 	now := time.Now().UTC()
 	s, f, todo := newDriftTestLeaderService(t, now)
+	// This comparison is research. The shared repair fixture otherwise
+	// retains an execution brief that takes precedence over the general stage.
+	b := &s.tbriefs
+	b.mu.Lock()
+	if brief := b.briefs[b.links[todo.ID].Brief]; brief != nil {
+		brief.rec.WorkMode = assistantwire.WorkModeResearch
+	}
+	b.mu.Unlock()
 	ctx := t.Context()
 
 	var (

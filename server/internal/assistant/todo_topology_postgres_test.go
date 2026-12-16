@@ -823,13 +823,9 @@ func TestMatterAcceptancePostgres(t *testing.T) {
 		t.Fatal("missing continuation")
 	}
 	var id string
-	if err := st.QueryRow(ctx, `INSERT INTO supervised_jobs(id,supervisor_id,todo_id,title,probe_kind,probe_target,dedup_key,observed_state)
- VALUES ('job','lead',$1,'Sync','builtin','target','key','running') RETURNING id`, root.ID).Scan(&id); err != nil {
-		t.Fatal(err)
-	}
-	if err := accept(); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, st.QueryRow(ctx, `INSERT INTO supervised_jobs(id,supervisor_id,todo_id,title,probe_kind,probe_target,dedup_key,observed_state)
+ VALUES ('job','lead',$1,'Sync','builtin','target','key','running') RETURNING id`, root.ID).Scan(&id))
+	mustDo(t, accept())
 	if err := st.QueryRow(ctx, "UPDATE supervised_jobs SET shadow=true WHERE id=$1 RETURNING id", id).Scan(&id); err != nil || accept() == nil {
 		t.Fatal("shadow job", err)
 	}
@@ -841,27 +837,24 @@ func TestMatterContextPostgres(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.Main = "main"
 		v.MachineID = "server"
-		v.PromptDirect = ptr(true)
+		v.OrchestrationPolicy, v.PromptDirect = orchestrationAutonomous, ptr(true)
 		v.AutoSupervisionMode = supervisionModeAll
 	})
-	spaceSupervised(s, "workspace", "lead")
+	e.f.setSessions("server", proto.Session{SessionID: "main", MachineID: "server", Assistant: true}, proto.Session{SessionID: "lead", MachineID: "server", Assistant: true, Space: "space-alpha"})
+	s.originSet(ctx, "server", "lead", OriginUser, "", "")
+	mustDo(t, st.InsertTrack(ctx, db.Track{Slug: "space-alpha", Title: "Alpha", Kind: trackKindSpace, Template: trackTemplateSpace}))
+	mustDo(t, st.NoteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: "lead", Space: "space-alpha"}}))
+	mustDo(t, s.supervisors(ctx).SetSpaceSupervisor(ctx, "space-alpha", "lead", nil))
 	var id string
-	if err := st.QueryRow(ctx, `INSERT INTO supervised_jobs(id,supervisor_id,title,probe_kind,probe_target,dedup_key,observed_state,alert_state,reason_code)
- VALUES ('job','lead','RestrictedTitle','builtin','target','key','failed','failed','RestrictedReason') RETURNING id`).Scan(&id); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, st.QueryRow(ctx, `INSERT INTO supervised_jobs(id,supervisor_id,title,probe_kind,probe_target,dedup_key,observed_state,alert_state,reason_code)
+ VALUES ('job','lead','RestrictedTitle','builtin','target','key','failed','failed','RestrictedReason') RETURNING id`).Scan(&id))
 	s.takeSnapshot(make(chan struct{}))
 	render := func() string { return s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main"}).Text }
 	if text := render(); !strings.Contains(text, "RestrictedTitle") {
 		t.Fatal(text)
 	}
-	s.trackReg.mu.Lock()
-	for i := range s.trackReg.list {
-		if s.trackReg.list[i].Slug == "workspace" {
-			s.trackReg.list[i].Config.SpacePrivacy = true
-		}
-	}
-	s.trackReg.mu.Unlock()
+	mustDo(t, st.QueryRow(ctx, `UPDATE assistant_tracks SET config_override='{"space_privacy":true}' WHERE slug='space-alpha' RETURNING slug`).Scan(&id))
+	s.tracksChanged()
 	if text := render(); strings.Contains(text, "RestrictedTitle") || strings.Contains(text, "RestrictedReason") || !strings.Contains(text, "alerts=1") {
 		t.Fatal(text)
 	}
