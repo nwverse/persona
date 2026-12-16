@@ -108,6 +108,17 @@ func (r *Rejection) MarkReminded(now time.Time) {
 	r.remindedAt = now.UTC()
 }
 
+// MarkRemindedIfCurrent records the reminder only when the ledger still holds
+// the rejection round the sweep observed (lastAt match). It returns false when
+// a newer rejection replaced the round, so the sweep must not mark it.
+func (r *Rejection) MarkRemindedIfCurrent(lastAt, now time.Time) bool {
+	if r == nil || !r.lastAt.Equal(lastAt) {
+		return false
+	}
+	r.MarkReminded(now)
+	return true
+}
+
 // DueForReminder reports whether the round's one reminder is due at now: at
 // least ReminderDelay elapsed since the last rejection with no newer
 // disposition, and the round has not been reminded.
@@ -122,6 +133,15 @@ func (r *Rejection) DueForReminder(now time.Time) bool {
 		return false
 	}
 	return !now.Before(r.lastAt.Add(ReminderDelay))
+}
+
+// ReminderSignal returns the dedup key/copy for the due nudge. The ok result
+// is false when the round is not due at now.
+func (r *Rejection) ReminderSignal(now time.Time) (ReminderSignal, bool) {
+	if !r.DueForReminder(now) {
+		return ReminderSignal{}, false
+	}
+	return NewReminderSignal(r.count, r.lastAt), true
 }
 
 type rejectionWire struct {

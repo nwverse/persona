@@ -36,8 +36,7 @@ type findingDisposition struct {
 	Done       string   `json:"done_evidence,omitempty"`
 	Drop       string   `json:"owner_drop_decision_id,omitempty"`
 	NeedsUser  string   `json:"needs_user_todo_id,omitempty"`
-	// DoneScoped marks done_evidence bound to the finding itself because the
-	// six-entry done_when cap left no room for the exact next action (#33522).
+	// DoneScoped binds evidence to the finding when done_when hits its cap (#33522).
 	DoneScoped bool `json:"done_scoped,omitempty"`
 }
 type findingReview struct {
@@ -423,12 +422,6 @@ func followUpFact(parent, target Todo) closeoutgate.FollowUp {
 	return closeoutgate.NewFollowUp(target.ID, parent.ID, target.PartOf, target.Title, target.Notes, target.DoneBy,
 		target.StartError, doneWhen, criteria, target.After, target.DoneAt, target.Cancelled(), target.isConcern(), supervised)
 }
-func completedFollowUpActionMet(parent, target Todo, next string) bool {
-	return followUpFact(parent, target).CompletedMet(next)
-}
-func findingHandoffBound(parent, target Todo, next string) bool {
-	return followUpFact(parent, target).HandoffBound(next)
-}
 func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding) bool {
 	ids := f.Disposition.followUpIDs()
 	if len(ids) == 0 {
@@ -443,36 +436,6 @@ func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f
 	}
 	return true
 }
-func (s *Service) investigationFollowUpDone(parent Todo, f recordedFinding) bool {
-	ids := f.Disposition.followUpIDs()
-	if len(ids) == 0 {
-		return false
-	}
-	for _, id := range ids {
-		target, ok := s.todoNow(id)
-		if !ok || !followUpFact(parent, target).CompletedMet(f.Next) {
-			return false
-		}
-	}
-	return true
-}
-func (s *Service) investigationFollowUpResolved(ctx context.Context, parent Todo, f recordedFinding) bool {
-	ids := f.Disposition.followUpIDs()
-	if len(ids) == 0 {
-		return false
-	}
-	for _, id := range ids {
-		target, ok := s.todoNow(id)
-		if !ok || target.DoneAt == nil {
-			return false
-		}
-		fu := followUpFact(parent, target)
-		if !fu.CompletedMet(f.Next) && !(target.Cancelled() && s.ownerAbandonedFollowUp(ctx, target, f)) {
-			return false
-		}
-	}
-	return true
-}
 
 // A pending finding can open a decision on a linked piece without starting another Agent.
 func (s *Service) investigationDecisionPiece(ctx context.Context, self string, child Todo, question string) bool {
@@ -480,17 +443,6 @@ func (s *Service) investigationDecisionPiece(ctx context.Context, self string, c
 	return ok && parent.DoneAt == nil && parent.Supervision != nil && parent.Supervision.Investigation != nil &&
 		s.canReviewLedger(ctx, self, parent, parent.Supervision) &&
 		slices.ContainsFunc(parent.Supervision.Investigation.Items, func(f recordedFinding) bool { return f.Next == question })
-}
-
-// A separate to-do owns the card so accepting the investigation cannot retire it.
-func (s *Service) investigationDecisionCovers(ctx context.Context, parent Todo, f recordedFinding) bool {
-	return s.investigationDecisionMatches(ctx, parent, f, true)
-}
-
-// investigationDecisionResolved requires the child owner decision to be durably
-// answered (not merely still open in reviewNeedsUser).
-func (s *Service) investigationDecisionResolved(ctx context.Context, parent Todo, f recordedFinding) bool {
-	return s.investigationDecisionMatches(ctx, parent, f, false)
 }
 func (s *Service) investigationDecisionMatches(ctx context.Context, parent Todo, f recordedFinding, allowOpen bool) bool {
 	target, ok := s.todoNow(f.Disposition.NeedsUser)
@@ -526,7 +478,7 @@ func (s *Service) findingDoneCovered(parent Todo, v *Supervision, next string) b
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	for _, target := range s.todos.todos {
-		if target != nil && completedFollowUpActionMet(parent, *target, next) {
+		if target != nil && followUpFact(parent, *target).CompletedMet(next) {
 			return true
 		}
 	}
@@ -590,10 +542,25 @@ func (s *Service) confirmedStaleFindingsCoveredLocked(ctx context.Context, t Tod
 	}
 	for _, f := range r.Items {
 		d := f.Disposition
+		resolved := true
+		if ids := d.followUpIDs(); len(ids) > 0 {
+			for _, id := range ids {
+				target, ok := s.todoNow(id)
+				if !ok || target.DoneAt == nil {
+					resolved = false
+					break
+				}
+				fu := followUpFact(t, target)
+				if !fu.CompletedMet(f.Next) && !(target.Cancelled() && s.ownerAbandonedFollowUp(ctx, target, f)) {
+					resolved = false
+					break
+				}
+			}
+		}
 		switch {
 		case d.Done != "" && s.findingDoneCovered(t, v, f.Next):
-		case len(d.followUpIDs()) > 0 && s.investigationFollowUpResolved(ctx, t, f):
-		case d.NeedsUser != "" && s.investigationDecisionResolved(ctx, t, f):
+		case len(d.followUpIDs()) > 0 && resolved:
+		case d.NeedsUser != "" && s.investigationDecisionMatches(ctx, t, f, false):
 		case d.Drop != "" && s.investigationDropRecorded(ctx, t.ID, f):
 		default:
 			return false
@@ -627,7 +594,7 @@ func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t T
 			continue
 		case len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f):
 			continue
-		case d.NeedsUser != "" && s.investigationDecisionCovers(ctx, t, f):
+		case d.NeedsUser != "" && s.investigationDecisionMatches(ctx, t, f, true):
 			continue
 		case d.Drop != "" && s.investigationDropRecorded(ctx, t.ID, f):
 			continue
@@ -657,9 +624,7 @@ func (s *Service) investigationAggregateError(ctx context.Context, t Todo, v *Su
 		return nil
 	}
 	r := v.Investigation
-	// Stale/unconfirmed reports keep the existing write-boundary transition
-	// (including the dead-worker recovery exemption); the aggregate front gate
-	// only owns the current, confirmed report's concrete finding gaps.
+	// Stale/unconfirmed reports keep the write-boundary transition; this front gate owns current confirmed gaps only.
 	if !r.current(t, v) || r.Confirmed != r.Version {
 		return nil
 	}
@@ -691,12 +656,12 @@ func (s *Service) findingCloseoutFacts(ctx context.Context, t Todo, v *Supervisi
 				b.FollowUp(id, false, false, false, false, false, false)
 				continue
 			}
-			met := completedFollowUpActionMet(t, target, f.Next)
+			fu := followUpFact(t, target)
 			b.FollowUp(id, true, target.DoneAt == nil, target.Supervision != nil && target.Supervision.Supervisor != "",
-				gate.Linked(t.ID, t.PartOf, target.PartOf, target.After), findingHandoffBound(t, target, f.Next), met)
+				gate.Linked(t.ID, t.PartOf, target.PartOf, target.After), fu.HandoffBound(f.Next), fu.CompletedMet(f.Next))
 		}
 	case d.NeedsUser != "":
-		b.Decision(s.investigationDecisionCovers(ctx, t, f))
+		b.Decision(s.investigationDecisionMatches(ctx, t, f, true))
 	case d.Drop != "":
 		b.Drop(s.investigationDropRecorded(ctx, t.ID, f))
 	}
@@ -824,8 +789,7 @@ func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t
 
 const reviewFindings = "findings"
 
-// autoBindFindingFollowUps attaches explicit follow_up_todo_id targets (#33522);
-// runs outside the ledger lock.
+// autoBindFindingFollowUps repairs explicit follow_up_todo_id targets (#33522), outside the ledger lock.
 func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in *findingReview) {
 	if in == nil || parent.Supervision == nil || parent.Supervision.Investigation == nil {
 		return
@@ -839,10 +803,11 @@ func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in 
 		next := report.Items[idx].Next
 		for _, id := range d.followUpIDs() {
 			target, ok := s.todoNow(id)
-			if !ok || target.DoneAt != nil || target.Supervision == nil || target.Supervision.Supervisor == "" {
+			if !ok {
 				continue
 			}
-			if target.PartOf != parent.ID {
+			plan := followUpFact(parent, target).BindPlanFor(next)
+			if plan.SetPartOf() {
 				pid := parent.ID
 				if _, err := s.editTodo(ctx, id, db.TodoEdit{PartOf: &pid}); err != nil {
 					s.logf("closeout gate: auto-bind follow-up %s to %s: %v", id, parent.ID, err)
@@ -850,11 +815,9 @@ func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in 
 				}
 				target, _ = s.todoNow(id)
 			}
-			if target.Supervision != nil && !taskapp.FindingDoneWhenHas(target.Supervision.DoneWhen, next) {
-				if notes := closeoutgate.BoundNote(target.Notes, next); notes != "" {
-					if _, err := s.editTodo(ctx, id, db.TodoEdit{Notes: &notes}); err != nil {
-						s.logf("closeout gate: write next action into follow-up %s: %v", id, err)
-					}
+			if notes := plan.Note(); notes != "" {
+				if _, err := s.editTodo(ctx, id, db.TodoEdit{Notes: &notes}); err != nil {
+					s.logf("closeout gate: write next action into follow-up %s: %v", id, err)
 				}
 			}
 		}
@@ -863,10 +826,9 @@ func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in 
 
 // recordCloseoutRejection counts one refusal for the health line/reminder.
 func (s *Service) recordCloseoutRejection(ctx context.Context, id, reason string, now time.Time) {
-	if strings.TrimSpace(reason) == "" {
+	if reason = clipOneLine(reason, 500); reason == "" {
 		reason = "closeout check failed"
 	}
-	reason = clip(oneLine(reason), 500)
 	_, _, err := s.updateSupervisionAt(ctx, id, now, func(v *Supervision) bool {
 		if v.Investigation == nil {
 			v.Investigation = &investigationFindings{}
@@ -1019,8 +981,8 @@ func (s *Service) receivedFindingsTransitionError(ctx context.Context, t Todo, c
 		}) {
 			continue
 		}
-		if len(checks) > 0 && reviewChecksHaveEvidence(checks) &&
-			findingHandoffBound(Todo{ID: received.ParentID}, t, f.Next) &&
+		if len(checks) > 0 && taskapp.ReviewChecksHaveEvidence(checks) &&
+			followUpFact(Todo{ID: received.ParentID}, t).HandoffBound(f.Next) &&
 			(len(t.Supervision.DoneWhen) == 0 || taskapp.CompleteReviewCriteriaError(t.Supervision.DoneWhen, checks) == nil) {
 			continue
 		}
@@ -1028,21 +990,26 @@ func (s *Service) receivedFindingsTransitionError(ctx context.Context, t Todo, c
 	}
 	return nil
 }
-func reviewChecksHaveEvidence(checks []ReviewCheck) bool {
-	return taskapp.ReviewChecksHaveEvidence(checks)
-}
 func (s *Service) investigationParentDeleteError(t Todo) error {
 	if t.Supervision == nil || t.Supervision.Investigation == nil {
 		return nil
 	}
 	for _, f := range t.Supervision.Investigation.Items {
-		if len(f.Disposition.followUpIDs()) == 0 {
+		ids := f.Disposition.followUpIDs()
+		if len(ids) == 0 {
 			continue
 		}
-		if s.investigationFollowUpDone(t, f) {
-			continue
+		done := true
+		for _, id := range ids {
+			target, ok := s.todoNow(id)
+			if !ok || !followUpFact(t, target).CompletedMet(f.Next) {
+				done = false
+				break
+			}
 		}
-		return i18n.ErrEnglish("assistant-tasks.investigation_parent_handoff_open", i18n.Args{"finding": f.Summary})
+		if !done {
+			return i18n.ErrEnglish("assistant-tasks.investigation_parent_handoff_open", i18n.Args{"finding": f.Summary})
+		}
 	}
 	return nil
 }
@@ -1152,28 +1119,21 @@ func (s *Service) notifySupervisorInvestigationReviewBlocked(ctx context.Context
 	b.mu.Unlock()
 }
 
-// sweepCloseoutRejectionReminders nudges the supervisor once ten minutes after
-// a closeout refusal when no new disposition arrived (#33522). The durable
-// Rejections.RemindedAt makes the one-shot survive restarts; an in-memory
-// sweep throttle bounds the full inventory scan.
+// sweepCloseoutRejectionReminders sends the one-shot ten-minute nudge per refusal round (#33522).
 func (s *Service) sweepCloseoutRejectionReminders(ctx context.Context, now time.Time) {
-	s.supervise.closeoutRejectMu.Lock()
-	if !s.supervise.lastCloseoutRejectSweep.IsZero() && now.Sub(s.supervise.lastCloseoutRejectSweep) < closeoutRejectSweepEvery {
-		s.supervise.closeoutRejectMu.Unlock()
+	if !s.supervise.closeoutRejectSweep.Allow(now, closeoutRejectSweepEvery) {
 		return
 	}
-	s.supervise.lastCloseoutRejectSweep = now
-	s.supervise.closeoutRejectMu.Unlock()
 	for _, t := range s.staleOpenTodos() {
 		v := t.Supervision
 		if v == nil || v.Investigation == nil || v.Investigation.Rejections == nil {
 			continue
 		}
 		rj := v.Investigation.Rejections
-		if !rj.DueForReminder(now) {
+		rs, due := rj.ReminderSignal(now)
+		if !due {
 			continue
 		}
-		rs := closeoutgate.NewReminderSignal(rj.Count(), rj.LastAt())
 		sig := superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true, Key: rs.Key(), Detail: rs.Detail(),
 			To: s.todoReadySupervisor(ctx, s.settings(ctx), t)}
 		if !s.signalReplacing(nil, sig) {
@@ -1181,11 +1141,7 @@ func (s *Service) sweepCloseoutRejectionReminders(ctx context.Context, now time.
 		}
 		lastAt := rj.LastAt()
 		_, _, _ = s.updateSupervisionAt(ctx, t.ID, now, func(cur *Supervision) bool {
-			if cur.Investigation == nil || cur.Investigation.Rejections == nil || !cur.Investigation.Rejections.LastAt().Equal(lastAt) {
-				return false
-			}
-			cur.Investigation.Rejections.MarkReminded(now)
-			return true
+			return cur.Investigation != nil && cur.Investigation.Rejections.MarkRemindedIfCurrent(lastAt, now)
 		})
 	}
 }

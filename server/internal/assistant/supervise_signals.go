@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
+	"github.com/nwverse/persona/server/internal/assistant/closeoutgate"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
@@ -521,9 +522,8 @@ type superviseBook struct {
 	inboxReminders inboxReminderReader
 	// investigationWakes bounds repeated supervisor wakes when owner Pass/Close/Delete
 	// hits the same unconfirmed or stale investigation findings version. Protected by mu.
-	investigationWakes      map[string]investigationWakeRecord
-	closeoutRejectMu        sync.Mutex
-	lastCloseoutRejectSweep time.Time
+	investigationWakes  map[string]investigationWakeRecord
+	closeoutRejectSweep closeoutgate.SweepThrottle
 }
 
 const closeoutRejectSweepEvery = time.Minute
