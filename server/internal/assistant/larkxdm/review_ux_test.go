@@ -83,17 +83,74 @@ func TestHoldNoticeUsesCustomCopy(t *testing.T) {
 }
 
 func TestHoldNoticeLanguageFollowsQuestionScript(t *testing.T) {
-	zh := holdNoticeText(&testHost{}, context.Background(), "项目进展如何？", "")
+	zh := holdNoticeText(&testHost{}, context.Background(), "项目进展如何？", "", "possible_credential")
 	if !strings.Contains(zh, "问题已收到") {
 		t.Fatalf("zh notice = %q", zh)
 	}
-	ja := holdNoticeText(&testHost{}, context.Background(), "プロジェクトの進捗は？", "")
+	ja := holdNoticeText(&testHost{}, context.Background(), "プロジェクトの進捗は？", "", "possible_credential")
 	if !strings.Contains(ja, "メッセージを受け取りました") {
 		t.Fatalf("ja notice = %q", ja)
 	}
-	en := holdNoticeText(&testHost{}, context.Background(), "What is the project status?", "")
+	en := holdNoticeText(&testHost{}, context.Background(), "What is the project status?", "", "possible_credential")
 	if !strings.Contains(en, "Thanks for your message") {
 		t.Fatalf("en notice = %q", en)
+	}
+}
+
+// all_confirm holds a clean draft with no finding: the built-in line must stay neutral and must not claim the
+// message contained sensitive information, in every shipped language.
+func TestHoldNoticeAllConfirmUsesNeutralCopy(t *testing.T) {
+	cases := []struct {
+		question string
+		want     string
+	}{
+		{"项目进展如何？", "已收到，本人确认后"},
+		{"プロジェクトの進捗は？", "本人の確認後"},
+		{"What is the project status?", "queued for the owner's confirmation"},
+	}
+	for _, tc := range cases {
+		got := holdNoticeText(&testHost{}, context.Background(), tc.question, "", "manual_approval_required")
+		if !strings.Contains(got, tc.want) {
+			t.Fatalf("neutral notice for %q = %q, want substring %q", tc.question, got, tc.want)
+		}
+	}
+	for _, sensitive := range []string{"需要本人确认的信息", "needs the owner's confirmation, so", "確認が必要な情報を含む"} {
+		got := holdNoticeText(&testHost{}, context.Background(), "project status", "", "manual_approval_required")
+		if strings.Contains(got, sensitive) {
+			t.Fatalf("neutral notice must not claim a sensitive finding, got %q", got)
+		}
+	}
+	// A custom notice still wins over the reason-specific built-in line.
+	if got := holdNoticeText(&testHost{}, context.Background(), "项目", "Custom wait.", "manual_approval_required"); got != "Custom wait." {
+		t.Fatalf("custom copy must win: %q", got)
+	}
+}
+
+// End-to-end wiring: an all_confirm hold of an otherwise clean draft passes manual_approval_required and the
+// visitor receives the neutral built-in line, not the wording that assumes a sensitive finding.
+func TestAllConfirmHoldSendsNeutralBuiltInNotice(t *testing.T) {
+	s, h, rec := newTestService("all_confirm")
+	if res := call(s, rec, "a perfectly ordinary draft"); res.IsError {
+		t.Fatal(res)
+	}
+	notices := h.noticeSends()
+	if len(notices) != 1 {
+		t.Fatalf("notices = %d, want 1: %+v", len(notices), h.sends)
+	}
+	text, _ := notices[0]["text"].(string)
+	if !strings.Contains(text, "已收到，本人确认后") {
+		t.Fatalf("all_confirm notice must use the neutral built-in copy, got %q", text)
+	}
+}
+
+func TestManualApprovalRequiredHasReasonText(t *testing.T) {
+	zh := ReasonText(i18n.ZhHans, "manual_approval_required")
+	if !strings.Contains(zh, "manual_approval_required") || !strings.Contains(zh, "所有访客回复") {
+		t.Fatalf("zh manual reason missing label/code: %q", zh)
+	}
+	en := ReasonText(i18n.En, "manual_approval_required")
+	if !strings.Contains(en, "manual_approval_required") || !strings.Contains(en, "every guest reply") {
+		t.Fatalf("en manual reason missing label/code: %q", en)
 	}
 }
 

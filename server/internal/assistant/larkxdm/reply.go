@@ -233,7 +233,7 @@ func (s *Service) holdDraft(ctx context.Context, k, draft, reason string) proto.
 	// once; the approved draft keeps its own ref and is never collapsed with the placeholder. A transport failure is
 	// audited and does not block the card or the later approved draft.
 	if !noticeAlready {
-		notice := holdNoticeText(h, ctx, noticeQuestion, noticeCustom)
+		notice := holdNoticeText(h, ctx, noticeQuestion, noticeCustom, reason)
 		if err := h.SendAnswer(ctx, chatID, requestID, notice, SendClassHoldNotice); err != nil {
 			h.Logf("larkx dm: hold notice send failed for %s: %v", requestID, err)
 			h.Audit(ctx, "hold_notice_failed", reason, auditTurn(requestID, chatID, senderID), session)

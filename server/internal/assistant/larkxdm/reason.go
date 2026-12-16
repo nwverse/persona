@@ -19,6 +19,7 @@ var reasonLabelKeys = map[string]string{
 	"model_allow":                                            "assistant-feishu.larkx_dm_reason_model_allow",
 	"model_confirm":                                          "assistant-feishu.larkx_dm_reason_model_confirm",
 	"model_block":                                            "assistant-feishu.larkx_dm_reason_model_block",
+	"manual_approval_required":                               "assistant-feishu.larkx_dm_reason_manual_approval_required",
 }
 
 // ReasonText renders one review code as a human-readable explanation followed by the raw code, for owner-facing

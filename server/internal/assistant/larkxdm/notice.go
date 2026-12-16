@@ -11,13 +11,20 @@ import (
 // holdNoticeText returns the one-time placeholder shown to the visitor while a draft awaits the owner. A configured
 // custom notice is used verbatim; otherwise the localized built-in line is chosen from the visitor's question script
 // (Japanese kana, Chinese Han, anything else English), falling back to the owner's hub language when the question
-// carries no script signal. The larkx extension appends the mandatory AI-reply marker on every guest send.
-func holdNoticeText(h Host, ctx context.Context, question, custom string) string {
+// carries no script signal. A generic all-confirm hold (reason manual_approval_required: no specific rule or model
+// finding) uses a neutral line that does not claim the message contained sensitive information; every other hold
+// reason uses the wording that references information needing confirmation. The larkx extension appends the
+// mandatory AI-reply marker on every guest send.
+func holdNoticeText(h Host, ctx context.Context, question, custom, reason string) string {
 	if custom = strings.TrimSpace(custom); custom != "" {
 		return clipRunes(custom, 500)
 	}
 	lang := noticeLangFromQuestion(question, h.Lang(ctx))
-	return i18n.T(lang, "assistant-feishu.larkx_dm_hold_notice")
+	key := "assistant-feishu.larkx_dm_hold_notice"
+	if reason == "manual_approval_required" {
+		key = "assistant-feishu.larkx_dm_hold_notice_all_confirm"
+	}
+	return i18n.T(lang, key)
 }
 
 // noticeLangFromQuestion picks ja for kana, zh-Hans for Han, and en for any other script; a question with no script
