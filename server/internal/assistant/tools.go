@@ -1263,7 +1263,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// Resolve a failed default on the actual destination before confirmation.
 		// Never use the failed pair itself when no suitable machine was found.
 		note := ""
-		if failed := models.HealthBlockedLauncher(err); failed != "" && a.Pool == "" && !dispatch.spaceWorkspace() {
+		if failed := models.HealthBlockedLauncher(err); failed != "" && draftIn.Launcher == "" && a.Pool == "" && !dispatch.spaceWorkspace() {
 			admCfg := s.admissionSettings(ctx)
 			if alt, why, moved := s.models().HealthDetour(ctx, am, failed, func(cand Device) bool {
 				if key, args, err := admissionline.CheckTaskDedicatedMachine(firstNonEmpty(cand.Name, cand.ID), admCfg, cand.ID, s.canonical, nil); err != nil {

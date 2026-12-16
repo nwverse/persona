@@ -409,7 +409,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		resolved, tierPickRes, fit, _, err = s.resolvePlanTask(ctx, t, launchadapt.DraftFromTaskPlan, keep)
 	}
 	if err != nil {
-		return "", "", err
+		return "", "", s.models().FixedQuotaRefusal(ctx, t.Machine, t.MachinePolicy == machineFixed, err)
 	}
 	s.models().ApplyResolvedToParams(ctx, resolved, params)
 	t.Dispatch, t.tierChoice = nil, tierPickRes

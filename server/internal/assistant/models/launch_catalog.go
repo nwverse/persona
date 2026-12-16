@@ -636,6 +636,16 @@ func (c *Component) resolvedStartAgent(ctx context.Context, machine string, list
 	return StartAgent{Agent: r.Runtime, Snapshot: snap}
 }
 
+// FixedQuotaRefusal keeps the fixed task diagnostic after a failed quota probe.
+func (c *Component) FixedQuotaRefusal(ctx context.Context, machine string, fixed bool, err error) error {
+	if name := HealthBlockedLauncher(err); fixed && name != "" {
+		if r, bad := c.LauncherUnusable(ctx, machine, name); bad && r.Kind == ErrKindUsageLimit {
+			return i18n.Err("assistant-tasks.fixed_launcher_unhealthy", i18n.Args{"machine": machine, "launcher": name, "reason": r.Error})
+		}
+	}
+	return err
+}
+
 // HealthBlockedLauncher identifies a failed launcher eligible for placement recovery.
 // The original refusal remains authoritative until a fresh resolution succeeds.
 func HealthBlockedLauncher(err error) string {
@@ -1051,8 +1061,8 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		})
 		// A pinned channel or preset never authorizes a different launch. A flexible
 		// task may still run the very same named launcher on another computer.
-		canPlace := req.EntryPoint == "task_plan" || req.EntryPoint == "agent_start" && req.Draft.Launcher == ""
-		if canPlace && hasTargetDev && req.Draft.Channel == "" && req.Draft.Runtime == "" && req.Draft.Preset == "" && presetInput == nil && !req.RequireLauncher {
+		canProbe := req.EntryPoint == "task_plan" || req.EntryPoint == "agent_start"
+		if canProbe && hasTargetDev && req.Draft.Channel == "" && req.Draft.Runtime == "" && req.Draft.Preset == "" && presetInput == nil && !req.RequireLauncher {
 			detail := launchadapt.InspectFailure(rf)
 			if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && detail.Code == assistantwire.LaunchFailChannelUnavailable && (detail.BlockReason == "unhealthy" || detail.BlockReason == "not_logged_in") {
 				name := sel.launcher()
