@@ -248,13 +248,16 @@ func (r *runnerProcess) attach(c *noderunner.Client, meta runnerproto.Metadata, 
 // cursor the next process re-dials with, and false when there is nothing to hand over: the CLI already ended, or the
 // control connection is gone. The process ends right after (a hot update's exec); nothing of this runner is used again.
 func (r *runnerProcess) handOff(within time.Duration) (uint64, bool) {
-	if r.client == nil || r.childFinished() || r.handedOff.Swap(true) {
+	if r.client == nil || r.childFinished() {
 		return 0, false
 	}
 	select {
 	case <-r.done:
 		return 0, false // the event reader had already ended: the runner is gone or failed
 	default:
+	}
+	if r.handedOff.Swap(true) {
+		return 0, false
 	}
 	deadline := time.Now().Add(within)
 	_ = r.client.Close()

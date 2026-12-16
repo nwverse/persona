@@ -271,7 +271,7 @@ func (r codexRunner) spawn(n *Node, id, cwd, launcher string, resume, spare bool
 	return n.spawnAssistantAppServer(r.agent, id, cwd, launcher, resume, spare, mode, options...)
 }
 
-func (r codexRunner) handOff(_ string, p *assistantProc, cursor uint64, gp *gateProxy) ([]byte, error) {
+func (r codexRunner) handOff(_ string, p *assistantProc, cursor uint64, gp runnerLeases) ([]byte, error) {
 	c := p.cx
 	if c == nil || p.runner == nil {
 		return nil, errors.New("not an app-server conversation")

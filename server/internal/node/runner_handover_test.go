@@ -855,3 +855,30 @@ func TestSessionHostReportsAnEmptyHandover(t *testing.T) {
 		t.Fatalf("an idle update is not confirmable: %v", err)
 	}
 }
+
+type failedAdoption struct {
+	sessionhost.Host
+	closed, released int
+}
+
+func (f *failedAdoption) Release(context.Context, sessionhost.Ref, string) error {
+	f.released++
+	return nil
+}
+
+type failedStream struct {
+	sessionhost.Stream
+	owner *failedAdoption
+}
+
+func (s failedStream) Close() error { s.owner.closed++; return nil }
+
+func TestRunnerHandoverFailedRestoreReleasesExactlyOnce(t *testing.T) {
+	n, _ := testNode(t)
+	n.keeper = newAssistantKeeper()
+	h := &failedAdoption{}
+	e := sessionhost.Hosted{Conv: "missing", Runtime: "unsupported", HostImpl: sessionhost.ImplNodeRunner}
+	if n.restoreRunner(t.Context(), h, e, failedStream{owner: h}) || h.closed != 1 || h.released != 1 || len(n.keeper.procs) != 0 {
+		t.Fatalf("closed %d, released %d, kept %d", h.closed, h.released, len(n.keeper.procs))
+	}
+}
