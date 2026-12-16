@@ -824,9 +824,6 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		preloaded = []assistantwire.Device{targetDev}
 	}
 	d := c.ExecDeclOf(ctx, true, "", preloaded)
-	if req.DeferUnhealthyCheck || deferUnhealthy(ctx) {
-		d.unhealthyPairs = nil
-	}
 	wantModel := cmp.Or(selModel, spaceDefs.Model, modelDefs.Model)
 	wantRO := draftIn.ReadonlyWork || draftIn.Capability == "readonly" || draftIn.LegacyPermissionMode == "plan" ||
 		presetPerm == "plan" || presetPerm == "readonly" || spaceDefs.Capability == "plan" || spaceDefs.Capability == "readonly" ||
@@ -1027,6 +1024,7 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		snap.SignedInStandIn = standIn
 		snap.EffectiveHost, snap.DeferNoModeExplicitEffort = cmp.Or(strings.TrimSpace(draftIn.Host), defaultHost), personStart(ctx)
 		snap.RequireCompatibleEffort = requireCompatibleEffort
+		snap.DeferUnhealthyRefusal = req.DeferUnhealthyCheck || deferUnhealthy(ctx)
 		snap.Preset, snap.SpaceDefaults, snap.ModelDefaults, snap.Caller = presetInput, spaceDefs, modelDefs, caller
 		return kitoutcome.Unpack(launchadapt.ResolveDraft(req.DraftFn, assistantwire.LaunchResolveInput{
 			Draft: draftIn, Facts: snap, SwapNotes: swapNotes, PresetPerm: presetPerm,

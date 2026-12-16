@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -25,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testhome"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Orca as the machine's engine (hostorca.go, engine.go), driven through the node's requests against a fake Orca
@@ -219,7 +219,7 @@ func nodeTestMain(m *testing.M) int {
 	// state directory of a test's node is the one under its own home. A PERSONA_HOME, or its former name, left in the
 	// environment won over it, and the health uploads' tests wrote their fake reports into the user's real health
 	// space. A test that wants one sets its own.
-	for _, k := range []string{"PERSONA_HOME", legacyEnv("PERSONA_HOME"), "ANTHROPIC_BASE_URL", "PERSONA_MANAGED_LAUNCHER_SETTINGS", "PERSONA_MANAGED_LAUNCHER_CONFIG"} {
+	for _, k := range []string{"PERSONA_HOME", legacyEnv("PERSONA_HOME"), "ANTHROPIC_BASE_URL", "PERSONA_MANAGED_LAUNCHER_SETTINGS", "PERSONA_MANAGED_LAUNCHER_CONFIG", "CODEX_HOME", "XDG_CONFIG_HOME", "ZDOTDIR"} {
 		os.Unsetenv(k)
 	}
 	// Nor the user's herdr or herdr-core: their sockets point nowhere, and no session named in the environment picks
@@ -1255,7 +1255,7 @@ func TestOrcaPollingCost(t *testing.T) {
 func TestOrcaHookPaneBinding(t *testing.T) {
 	n, _, _ := herdrNode(t)
 	_, _ = hubPipe(t, n), 0
-	in, _ := json.Marshal(hookInput{SessionID: hookwire.HookSessionID(sidA), HookEventName: "Notification"})
+	in, _ := json.Marshal(hookInput{SessionID: wireids.SessionID(sidA), HookEventName: "Notification"})
 	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: "orca:tab1:leaf1"})
 	n.mu.Lock()
 	_, bound := n.panes["orca:tab1:leaf1"]

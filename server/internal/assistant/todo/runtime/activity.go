@@ -125,3 +125,38 @@ func RecentlyActive(session proto.Session, now time.Time, grace time.Duration) b
 	}
 	return !latest.IsZero() && now.Sub(latest) < grace
 }
+
+// SilentRow reports that c stopped on the hub's own word that its turn had no output (#10187):
+// not finished, and the owner's to continue.
+func SilentRow(c proto.Session) bool {
+	return c.TurnError != "" && proto.SilentTurnKind(c.TurnErrorKind) && (c.State == proto.StateUnread || c.State == proto.StateIdle)
+}
+
+// UpstreamRow reports that c stopped on an exhausted upstream account pool or consecutive
+// no-work upstream 5xx turns (#13372).
+func UpstreamRow(c proto.Session) bool {
+	return c.TurnError != "" && c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable &&
+		(c.State == proto.StateUnread || c.State == proto.StateIdle)
+}
+
+// AgyTerminalSession reports a terminal-hosted Antigravity session.
+func AgyTerminalSession(c proto.Session) bool {
+	return c.Agent == "agy" && c.PaneID != "" && c.SourceKind != "runtime"
+}
+
+// UnverifiedAgyTurn reports a terminal-hosted Antigravity session whose active turn is not yet natively verified.
+func UnverifiedAgyTurn(c proto.Session) bool {
+	return AgyTerminalSession(c) && !c.NativeTurnVerified && (c.State == proto.StateWorking || c.State == proto.StateUnread)
+}
+
+// AgentsListState is c's state as agents_list filters and sorts it: a silentRow or upstreamRow is
+// needs_you, never "done, not seen" or hidden under idle.
+func AgentsListState(c proto.Session) string {
+	if SilentRow(c) || UpstreamRow(c) {
+		return proto.StateNeedsYou
+	}
+	if UnverifiedAgyTurn(c) {
+		return proto.StateUnknown
+	}
+	return c.State
+}

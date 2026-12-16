@@ -3497,9 +3497,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		if t.StateRunKey != "" && hasSession {
 			cancelVerify()
 			failedSession, settlement = c.finishTaskStateRun(baseCtx, &window, t, run, m.ID, failedSession)
-			verifyCtx, cancelAfter := context.WithTimeout(baseCtx, runWatchVerifyTimeout)
-			defer cancelAfter()
-			ctx = verifyCtx
+			ctx, cancelVerify = context.WithTimeout(baseCtx, runWatchVerifyTimeout)
 			c.logWatchSettlement(run, t.StateRunKey, settlement)
 		} else {
 			c.logWatchSettlement(run, t.StateRunKey, watchSettlement{exitReason: "turn_ended", promptStatus: promptStatusNotRead})

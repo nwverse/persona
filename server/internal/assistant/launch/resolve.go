@@ -1039,6 +1039,11 @@ func resolveRuntimeChannel(
 				return fbRT, fbCH, SourceLauncherDefault(), merged.channel.src, switchNotice(fbNotice), nil
 			}
 		}
+		if facts.unhealthyPolicy == UnhealthyPolicyPrefer() && isNonLoginUnhealthyBlock(blockFail) {
+			if rtDecl, chDecl, ok := validatePairAllowingUnhealthy(machine, rtName, chName, finalCap, merged.launcher, facts); ok {
+				return rtDecl, chDecl, merged.runtime.src, merged.channel.src, noNotice, nil
+			}
+		}
 		return RuntimeDecl{}, ChannelDecl{}, Source{}, Source{}, noNotice, blockFail
 	}
 
@@ -1095,6 +1100,24 @@ func resolveRuntimeChannel(
 				})
 			}
 			return altRT, altCH, SourceLauncherDefault(), SourceLauncherDefault(), notice, nil
+		}
+	}
+	if facts.unhealthyPolicy == UnhealthyPolicyPrefer() {
+		if fbRT, fbCH, ok := selectBestUnhealthyFallbackPair(machine, pairRequest{
+			runtime:    merged.runtime.val,
+			channel:    merged.channel.val,
+			model:      merged.model.val,
+			capability: finalCap,
+		}, facts); ok {
+			rtSrc := merged.runtime.src
+			if rtSrc == (Source{}) {
+				rtSrc = SourceLauncherDefault()
+			}
+			chSrc := merged.channel.src
+			if chSrc == (Source{}) {
+				chSrc = SourceLauncherDefault()
+			}
+			return fbRT, fbCH, rtSrc, chSrc, noNotice, nil
 		}
 	}
 
@@ -1212,6 +1235,94 @@ func validatePairOnMachine(
 		}
 	}
 	return rtDecl, chDecl, nil
+}
+
+func isNonLoginUnhealthyBlock(f Fail) bool {
+	cu, ok := f.(channelUnavailableFailure)
+	return ok && cu.reason == ChannelBlockUnhealthy()
+}
+
+func validatePairAllowingUnhealthy(
+	machine MachineFact,
+	rtName RuntimeName,
+	chName ChannelName,
+	finalCap Capability,
+	launcher sourcedLauncher,
+	facts LaunchFacts,
+) (RuntimeDecl, ChannelDecl, bool) {
+	rtDecl, okRT := facts.findRuntime(rtName)
+	chDecl, okCH := facts.findChannel(chName)
+	if !okRT || !okCH || !pairCompatible(rtDecl, chDecl) {
+		return RuntimeDecl{}, ChannelDecl{}, false
+	}
+	if machine.readiness == ReadinessKnown() && !machine.hasRuntime(rtName) {
+		return RuntimeDecl{}, ChannelDecl{}, false
+	}
+	if !channelReadyOnMachine(machine, chDecl) {
+		return RuntimeDecl{}, ChannelDecl{}, false
+	}
+	if launcherForPair(machine, rtDecl, chDecl, launcher, finalCap, facts).blocksReadonly() {
+		return RuntimeDecl{}, ChannelDecl{}, false
+	}
+	return rtDecl, chDecl, true
+}
+
+func selectBestUnhealthyFallbackPair(
+	machine MachineFact,
+	req pairRequest,
+	facts LaunchFacts,
+) (RuntimeDecl, ChannelDecl, bool) {
+	var candidates []pairCandidate
+	for _, ch := range facts.channels.channelDeclList {
+		if !req.channel.IsNone() && unwrapChannelName(req.channel) != ch.name {
+			continue
+		}
+		if !channelReadyOnMachine(machine, ch) {
+			continue
+		}
+		for _, rt := range facts.runtimes.runtimeDeclList {
+			if !req.runtime.IsNone() && unwrapRuntimeName(req.runtime) != rt.name {
+				continue
+			}
+			if machine.readiness == ReadinessKnown() && !machine.hasRuntime(rt.name) {
+				continue
+			}
+			if !pairCompatible(rt, ch) || !machine.isPairUnhealthy(rt.name, ch.name) {
+				continue
+			}
+			if !runtimeSupportsCapability(rt, req.capability, facts.caller.promptReadonly) {
+				continue
+			}
+			if launcherForPair(machine, rt, ch, sourcedLauncher{}, req.capability, facts).blocksReadonly() {
+				continue
+			}
+			score := pairTierRank(machine, rt, ch)
+			tier := EdgeTierNative()
+			if !req.model.IsNone() {
+				q := unwrapModelQuery(req.model)
+				mc := buildPairCandidatesNoAlts(machine, rt, ch)
+				matched, mErr := outcome.Unpack(MatchModel(q, opt.None[Effort](), mc))
+				if mErr == nil {
+					tier = matched.tier
+					score = matched.tier.rank()
+					if matched.verification != VerificationVerified() {
+						score += 5
+					}
+				} else {
+					score += 20
+				}
+			}
+			candidates = append(candidates, pairCandidate{runtime: rt.name, channel: ch.name, tier: tier, rank: Count{count: score}})
+		}
+	}
+	if len(candidates) == 0 {
+		return RuntimeDecl{}, ChannelDecl{}, false
+	}
+	slices.SortStableFunc(candidates, comparePairCandidate)
+	best := candidates[0]
+	rtDecl, okRT := facts.findRuntime(best.runtime)
+	chDecl, okCH := facts.findChannel(best.channel)
+	return rtDecl, chDecl, okRT && okCH
 }
 
 func pairCompatible(rt RuntimeDecl, ch ChannelDecl) bool {

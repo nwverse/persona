@@ -664,6 +664,36 @@ func (p EffortPolicy) Accept(v EffortPolicyVisitor) {
 	}
 }
 
+// UnhealthyPolicy controls how non-login channel health records affect resolution.
+// The zero UnhealthyPolicy is unset; NewLaunchFactsBuilder defaults to UnhealthyPolicyRefuse.
+type UnhealthyPolicy struct{ unhealthyPolicy uint8 }
+
+// UnhealthyPolicyRefuse skips unhealthy pairs for unpinned requests and refuses pinned unhealthy pairs.
+func UnhealthyPolicyRefuse() UnhealthyPolicy { return UnhealthyPolicy{unhealthyPolicy: 1} }
+
+// UnhealthyPolicyPrefer still prefers healthy alternatives for unpinned requests (emitting
+// pair_switched_unhealthy), but does not refuse non-login unhealthy pairs when pinned or when no
+// healthy alternative exists on the machine. Native sign-in failures still refuse.
+func UnhealthyPolicyPrefer() UnhealthyPolicy { return UnhealthyPolicy{unhealthyPolicy: 2} }
+
+// UnhealthyPolicyVisitor is told which unhealthy-pair policy p holds.
+type UnhealthyPolicyVisitor interface {
+	VisitUnhealthyPolicyRefuse()
+	VisitUnhealthyPolicyPrefer()
+}
+
+// Accept tells v which UnhealthyPolicy p holds; the zero UnhealthyPolicy is a defect.
+func (p UnhealthyPolicy) Accept(v UnhealthyPolicyVisitor) {
+	switch p.unhealthyPolicy {
+	case 1:
+		v.VisitUnhealthyPolicyRefuse()
+	case 2:
+		v.VisitUnhealthyPolicyPrefer()
+	default:
+		defect.Raise("launch.UnhealthyPolicy.Accept", "the zero UnhealthyPolicy")
+	}
+}
+
 // ChannelKind is how a channel reaches its upstream. The zero ChannelKind is unset.
 type ChannelKind struct{ channelKind uint8 }
 

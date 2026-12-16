@@ -33,6 +33,7 @@ type Facts struct {
 	modelDefaults       launch.DefaultsLayer
 	caller              launch.CallerAuthority
 	hasCaller           bool
+	preferHealthy       bool
 }
 
 // AddRuntime adds one runtime capability declaration with default host/policy context.
@@ -396,6 +397,9 @@ func (f *Facts) Build() outcome.Of[launch.LaunchFacts, launch.Fail] {
 		WithDefaults(f.spaceDefaults, f.modelDefaults)
 	if f.hasCaller {
 		fb = fb.WithCaller(f.caller)
+	}
+	if f.preferHealthy {
+		fb = fb.WithUnhealthyPolicy(launch.UnhealthyPolicyPrefer())
 	}
 	return fb.Build()
 }

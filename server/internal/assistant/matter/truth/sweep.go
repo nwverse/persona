@@ -61,3 +61,20 @@ func (s *Sweep) Apply(ctx context.Context, st MatterWriter, main string, emit fu
 	}
 	return nil
 }
+
+// ParkDueActive reports whether a parked task still has a pending or in-window parked_due wake.
+// Parks that never emit parked_due (handoff parks, todo-wait parks, or exhausted resends) return
+// false once past Until so unattended-matter sweeps report them as gaps.
+func ParkDueActive(dueSignal bool, dueAt, until, deliveredAt time.Time, dueResends, maxResends int, resendAfter time.Duration, now time.Time) bool {
+	if dueSignal {
+		return true
+	}
+	if dueAt.IsZero() || !deliveredAt.IsZero() || dueResends >= maxResends {
+		return false
+	}
+	later := dueAt
+	if until.After(later) {
+		later = until
+	}
+	return now.Before(later.Add(resendAfter))
+}

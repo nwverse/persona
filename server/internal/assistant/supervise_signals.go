@@ -1972,7 +1972,7 @@ func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machine
 	pendingWake := map[string]bool{}
 	s.supervise.mu.Lock()
 	for _, g := range s.supervise.pending {
-		if g.Todo != "" && !g.matterWake() {
+		if g.Todo != "" && !g.matterWake() && g.level() != supervisionInfo {
 			pendingWake[g.Todo] = true
 		}
 	}
@@ -1993,23 +1993,25 @@ taskLoop:
 			}
 		}
 		for _, c := range s.taskAgentsIn(ctx, t, lists) {
-			if working {
-				break
-			}
 			c.State = c.FoldedState()
 			if silentRow(c) || upstreamRow(c) || unverifiedAgyTurn(c) {
 				continue
 			}
 			if todoruntime.CleanlyStopped(c) {
-				if working = todoruntime.RecentlyActive(c, now, superviseAllStoppedAfter); working {
+				if todoruntime.RecentlyActive(c, now, superviseAllStoppedAfter) {
+					working = true
 					break
 				}
 				continue
 			}
 			_, spin := s.noProgressSignal(t, c, now)
 			moved := taskprojection.LastSessionProgress(c)
-			fresh := !moved.IsZero() && (now.Sub(moved) < stallAfter(0) && t.Supervision == nil || t.Supervision != nil && t.Supervision.activeTimeSince(moved, now) < stallAfter(t.Supervision.ExpectMinutes))
-			if working = todoruntime.CarriesWork(c, fresh || taskprojection.AliveBackgroundWork(c, now), spin); working {
+			fresh := !moved.IsZero() && now.Sub(moved) < stallAfter(0)
+			if v := t.Supervision; v != nil {
+				fresh = !moved.IsZero() && v.activeTimeSince(moved, now) < stallAfter(v.ExpectMinutes)
+			}
+			if todoruntime.CarriesWork(c, fresh || taskprojection.AliveBackgroundWork(c, now), spin) {
+				working = true
 				break
 			}
 		}
@@ -2027,7 +2029,16 @@ func (s *Service) matterReviewActive(t Todo, now time.Time) bool {
 	if v == nil {
 		return false
 	}
-	if v.AutoReviewRunning || (v.Waits != nil && v.Waits.CardlessToldAt == nil && (v.Waits.InteractionID != "" || now.Sub(v.Waits.At) < cardlessSettle)) || (v.decidedPark() != nil && v.decidedPark().DecidedTold.IsZero()) || (v.legacyOwnerPriorityReview() != nil && v.legacyOwnerPriorityReview().Decided == "" && v.legacyOwnerPriorityReview().RestateAt.IsZero()) {
+	if v.AutoReviewRunning {
+		return true
+	}
+	if w := v.Waits; w != nil && w.CardlessToldAt == nil && (w.InteractionID != "" || now.Sub(w.At) < cardlessSettle) {
+		return true
+	}
+	if r := v.decidedPark(); r != nil && r.DecidedTold.IsZero() {
+		return true
+	}
+	if r := v.legacyOwnerPriorityReview(); r != nil && r.Decided == "" && r.RestateAt.IsZero() {
 		return true
 	}
 	switch v.state(t) {
@@ -2041,7 +2052,8 @@ func (s *Service) matterReviewActive(t Todo, now time.Time) bool {
 				_, err := s.validateCoveredByTarget(t.ID, t.CoveredBy)
 				return err == nil
 			}
-			return !p.Until.IsZero() && p.DueDeliveredAt.IsZero()
+			_, due := parkedDueSignal(t, now)
+			return truth.ParkDueActive(due, p.DueAt, p.Until, p.DueDeliveredAt, p.DueResends, maxParkedDueResends, parkedDueResendAfter, now)
 		}
 	}
 	return false

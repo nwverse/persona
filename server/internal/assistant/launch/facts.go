@@ -617,14 +617,15 @@ func NewCallerAuthority(
 // defaults, and caller authority needed for pure, IO-free resolution and catalog projection.
 // The zero LaunchFacts is empty and has no caller authority.
 type LaunchFacts struct {
-	runtimes      RuntimeDeclList
-	channels      ChannelDeclList
-	launchers     LauncherBindingList
-	machines      MachineFactList
-	presets       PresetDeclList
-	spaceDefaults DefaultsLayer
-	modelDefaults DefaultsLayer
-	caller        CallerAuthority
+	runtimes        RuntimeDeclList
+	channels        ChannelDeclList
+	launchers       LauncherBindingList
+	machines        MachineFactList
+	presets         PresetDeclList
+	spaceDefaults   DefaultsLayer
+	modelDefaults   DefaultsLayer
+	caller          CallerAuthority
+	unhealthyPolicy UnhealthyPolicy
 }
 
 // LaunchFactsBuilder constructs a LaunchFacts snapshot. The zero LaunchFactsBuilder is an incomplete builder without caller authority.
@@ -639,6 +640,7 @@ func NewLaunchFactsBuilder() LaunchFactsBuilder {
 				outbound:       OutboundDenied(),
 				promptReadonly: PromptReadonlyDenied(),
 			},
+			unhealthyPolicy: UnhealthyPolicyRefuse(),
 		},
 	}
 }
@@ -682,6 +684,13 @@ func (b LaunchFactsBuilder) WithDefaults(spaceDefaults, modelDefaults DefaultsLa
 func (b LaunchFactsBuilder) WithCaller(caller CallerAuthority) LaunchFactsBuilder {
 	f := b.launchFactsBuilder
 	f.caller = caller
+	return LaunchFactsBuilder{launchFactsBuilder: f}
+}
+
+// WithUnhealthyPolicy controls whether non-login unhealthy pairs refuse or act as a preference only.
+func (b LaunchFactsBuilder) WithUnhealthyPolicy(policy UnhealthyPolicy) LaunchFactsBuilder {
+	f := b.launchFactsBuilder
+	f.unhealthyPolicy = policy
 	return LaunchFactsBuilder{launchFactsBuilder: f}
 }
 

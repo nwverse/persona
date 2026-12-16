@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,12 +29,33 @@ import (
 
 func TestMain(m *testing.M) {
 	_, legacyHome := compat.EnvNames("PERSONA_HOME")
-	for _, k := range []string{
-		"PERSONA_HOME", legacyHome, "PERSONA_AGENT",
-		"HERDR_SOCKET_PATH", "HERDR_SESSION", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_AGENT", "HERDR_ENV", "HERDR_BIN_PATH",
-		"CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "PERSONA_MANAGED_LAUNCHER_SETTINGS", "PERSONA_MANAGED_LAUNCHER_CONFIG",
-	} {
-		_ = os.Unsetenv(k)
+	strip := map[string]bool{
+		"PERSONA_HOME": true, legacyHome: true, "PERSONA_AGENT": true,
+		"HERDR_SOCKET_PATH": true, "HERDR_SESSION": true, "HERDR_PANE_ID": true, "HERDR_TAB_ID": true,
+		"HERDR_WORKSPACE_ID": true, "HERDR_AGENT": true, "HERDR_ENV": true, "HERDR_BIN_PATH": true,
+		"CLAUDE_CONFIG_DIR": true, "CODEX_HOME": true, "ANTHROPIC_BASE_URL": true,
+		"PERSONA_MANAGED_LAUNCHER_SETTINGS": true, "PERSONA_MANAGED_LAUNCHER_CONFIG": true,
+		"XDG_CONFIG_HOME": true, "ZDOTDIR": true,
+	}
+	var clean []string
+	dirty := false
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strip[k] {
+			dirty = true
+			continue
+		}
+		clean = append(clean, kv)
+	}
+	if dirty {
+		// Re-exec with a clean environment so /proc/<pid>/environ (read by the node for the
+		// test's own PID acting as an outside Claude process) never carries host herdr vars.
+		if exe, err := os.Executable(); err == nil {
+			_ = syscall.Exec(exe, os.Args, clean)
+		}
+		for k := range strip {
+			_ = os.Unsetenv(k)
+		}
 	}
 	os.Exit(m.Run())
 }

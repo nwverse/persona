@@ -960,3 +960,75 @@ func TestPreflightInboxAgentEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestAutoRetrySwapsDefaultPairOffUnhealthyWithNotice(t *testing.T) {
+	t.Run("swaps to healthy pair on same machine with pair_switched_unhealthy", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t,
+			proto.Launcher{Name: "claude", Agent: "claude", Source: "path"},
+			proto.Launcher{Name: "gw-claude", Agent: "claude", Source: "zshrc"},
+		)
+		h.settings.collaborationRoles = false
+		h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+			if method == assistantwire.DeviceLaunchersList {
+				return map[string]any{"launchers": []proto.Launcher{
+					{Name: "claude", Agent: "claude", Source: "path"},
+					{Name: "gw-claude", Agent: "claude", Source: "zshrc"},
+				}}, nil
+			}
+			return nil, assistantwire.ErrNoDevice
+		})
+		// Default agent.new points to native claude; simulate a start failure making claude unhealthy.
+		c.RecordStartFailure(t.Context(), "box", "claude", errors.New("session.start: context deadline exceeded"))
+
+		resolved, _, err := c.ResolveLaunch(WithDeferUnhealthyWhen(t.Context(), true), LaunchResolveReq{
+			Draft:        assistantwire.LaunchDraftInput{Machine: "box"},
+			DraftFn:      launchadapt.DraftFromTaskPlan,
+			EntryPoint:   "task_plan",
+			TaskDispatch: true,
+			Caller:       assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		})
+		if err != nil {
+			t.Fatalf("auto-retry ResolveLaunch failed: %v", err)
+		}
+		if resolved.Channel != "shell:gw-claude" {
+			t.Fatalf("expected auto-retry to swap to healthy shell:gw-claude, got %+v", resolved)
+		}
+		if !slices.ContainsFunc(resolved.Notices, func(n assistantwire.LaunchNoticeWire) bool {
+			return n.Kind == assistantwire.LaunchNoticePairSwitchedUnhealthy
+		}) {
+			t.Fatalf("expected pair_switched_unhealthy notice, got %+v", resolved.Notices)
+		}
+	})
+
+	t.Run("falls back to sole unhealthy default when no healthy pair exists", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t,
+			proto.Launcher{Name: "claude", Agent: "claude", Source: "path"},
+		)
+		h.settings.collaborationRoles = false
+		h.SetDevices(assistantwire.Device{ID: "box", Name: "Box", Online: true, Reachable: true, ClaudeVersion: "2.1.300"})
+		h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+			if method == assistantwire.DeviceLaunchersList {
+				return map[string]any{"launchers": []proto.Launcher{
+					{Name: "claude", Agent: "claude", Source: "path"},
+				}}, nil
+			}
+			return nil, assistantwire.ErrNoDevice
+		})
+		c.RecordStartFailure(t.Context(), "box", "claude", errors.New("session.start: context deadline exceeded"))
+		c.RecordStartFailure(t.Context(), "box", "codex", errors.New("session.start: context deadline exceeded"))
+
+		resolved, _, err := c.ResolveLaunch(WithDeferUnhealthyWhen(t.Context(), true), LaunchResolveReq{
+			Draft:        assistantwire.LaunchDraftInput{Machine: "box"},
+			DraftFn:      launchadapt.DraftFromTaskPlan,
+			EntryPoint:   "task_plan",
+			TaskDispatch: true,
+			Caller:       assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		})
+		if err != nil {
+			t.Fatalf("sole unhealthy auto-retry ResolveLaunch failed: %v", err)
+		}
+		if resolved.Channel != "native:claude" {
+			t.Fatalf("expected fallback to native:claude, got %+v", resolved)
+		}
+	})
+}
