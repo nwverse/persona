@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/compactliveness"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // compactTestHost is a host whose Read returns one scripted screen or error for every pane.
@@ -106,6 +107,19 @@ func TestCompactTurnCollisionFromRollout(t *testing.T) {
 	}
 	if n.compactTurnCollisionNow(context.Background(), "s1", "") {
 		t.Fatal("a stale open turn without working signs must not collide")
+	}
+}
+
+// compactLocked must refuse to type /compact when the session is already in a working turn (a goal resume can start
+// in the same wake instant): it returns errCompactTurnActive before any send, so the caller holds the message instead
+// of forcing the command into the turn and later misreading the missing record as a quit (#33691).
+func TestCompactLockedDefersActiveTurnWithoutTyping(t *testing.T) {
+	h := &compactTestHost{bareHost: bareHost{kind: host.Herdr}, screen: cxReady}
+	n := newCompactTestNode(h)
+	n.agents["s1"] = host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusWorking}
+	err := n.compactLocked(context.Background(), "s1")
+	if !errors.Is(err, errCompactTurnActive) {
+		t.Fatalf("compactLocked with an active turn = %v, want errCompactTurnActive", err)
 	}
 }
 
