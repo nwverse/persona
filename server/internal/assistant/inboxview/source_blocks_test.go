@@ -16,11 +16,11 @@ import (
 // of another kind and extras that do not decode. A field added to a block and left out of sameDoc & co. fails here.
 func TestBlocksDifferAsJSON(t *testing.T) {
 	enc := func(it *SourceBlocks) []byte {
-		b, _ := json.Marshal([]any{it.Lark, it.Doc, it.Moment})
+		b, _ := json.Marshal([]any{it.lark, it.doc, it.moment})
 		return b
 	}
 	jsonDiffer := func(it *SourceBlocks, x *connector.ThingExtra) bool { // Compare the encoded blocks directly.
-		c := it.Decode(x)
+		c := NewSourceBlocks(DecodeSourceBlocks(it.lark, x))
 		return !bytes.Equal(enc(it), enc(&c))
 	}
 	extraOf := func(it *SourceBlocks) *connector.ThingExtra {
@@ -29,7 +29,7 @@ func TestBlocksDifferAsJSON(t *testing.T) {
 			to  *json.RawMessage
 			set bool
 			v   any
-		}{{&x.Lark, it.Lark != nil, it.Lark}, {&x.Doc, it.Doc != nil, it.Doc}, {&x.Moment, it.Moment != nil, it.Moment}} {
+		}{{&x.Lark, it.lark != nil, it.lark}, {&x.Doc, it.doc != nil, it.doc}, {&x.Moment, it.moment != nil, it.moment}} {
 			if b.set {
 				*b.to, _ = json.Marshal(b.v)
 			}
@@ -37,15 +37,17 @@ func TestBlocksDifferAsJSON(t *testing.T) {
 		return x
 	}
 	var items, bases []*SourceBlocks
-	for _, field := range []string{"Lark", "Doc", "Moment"} {
-		typ := reflect.TypeFor[SourceBlocks]()
-		f, _ := typ.FieldByName(field)
+	for _, field := range []func(*SourceBlocks) reflect.Value{
+		func(b *SourceBlocks) reflect.Value { return reflect.ValueOf(&b.lark).Elem() },
+		func(b *SourceBlocks) reflect.Value { return reflect.ValueOf(&b.doc).Elem() },
+		func(b *SourceBlocks) reflect.Value { return reflect.ValueOf(&b.moment).Elem() },
+	} {
 		for at := -1; ; at++ { // -1: the base, every field set
 			fill := blockFill{at: at}
 			for fill.edit = range 4 {
 				it := &SourceBlocks{}
 				fill.n = 0
-				fill.value(reflect.ValueOf(it).Elem().FieldByIndex(f.Index))
+				fill.value(field(it))
 				items = append(items, it)
 				if at < 0 {
 					bases = append(bases, it)
@@ -78,7 +80,7 @@ func TestBlocksDifferAsJSON(t *testing.T) {
 	// The same values encode alike, whatever both sides hold (not only what a thing's JSON decodes to).
 	for _, a := range items {
 		for _, b := range items {
-			if sameLark(a.Lark, b.Lark) && sameDoc(a.Doc, b.Doc) && sameMoment(a.Moment, b.Moment) && !bytes.Equal(enc(a), enc(b)) {
+			if sameLark(a.lark, b.lark) && sameDoc(a.doc, b.doc) && sameMoment(a.moment, b.moment) && !bytes.Equal(enc(a), enc(b)) {
 				t.Fatalf("the same blocks, other JSON:\n%s\n%s", enc(a), enc(b))
 			}
 		}
@@ -92,12 +94,12 @@ func TestMigratedThreadKeys(t *testing.T) {
 		blocks SourceBlocks
 		want   string
 	}{
-		{"lark", SourceBlocks{Lark: &assistantwire.InboxLark{FeedID: "f"}}, "chat:f"},
-		{"lark", SourceBlocks{Lark: &assistantwire.InboxLark{AccountID: 1, FeedID: "f"}}, "chat:f"},
-		{"lark", SourceBlocks{Lark: &assistantwire.InboxLark{AccountID: 12, FeedID: "f"}}, "chat:12:f"},
-		{"lark", SourceBlocks{Lark: &assistantwire.InboxLark{AccountID: 2}, Doc: &assistantwire.InboxDoc{NoticeID: "n"}}, "chat:2:"},
-		{"feishu", SourceBlocks{Doc: &assistantwire.InboxDoc{NoticeID: "n"}}, "doc:n"},
-		{"lark", SourceBlocks{Moment: &assistantwire.InboxMoment{PostID: "p"}}, "moment:p"},
+		{"lark", NewSourceBlocks(&assistantwire.InboxLark{FeedID: "f"}, nil, nil), "chat:f"},
+		{"lark", NewSourceBlocks(&assistantwire.InboxLark{AccountID: 1, FeedID: "f"}, nil, nil), "chat:f"},
+		{"lark", NewSourceBlocks(&assistantwire.InboxLark{AccountID: 12, FeedID: "f"}, nil, nil), "chat:12:f"},
+		{"lark", NewSourceBlocks(&assistantwire.InboxLark{AccountID: 2}, &assistantwire.InboxDoc{NoticeID: "n"}, nil), "chat:2:"},
+		{"feishu", NewSourceBlocks(nil, &assistantwire.InboxDoc{NoticeID: "n"}, nil), "doc:n"},
+		{"lark", NewSourceBlocks(nil, nil, &assistantwire.InboxMoment{PostID: "p"}), "moment:p"},
 		{"mail", SourceBlocks{}, ""},
 	} {
 		if got := string(c.blocks.AppendThread(nil, "")); got != c.want {

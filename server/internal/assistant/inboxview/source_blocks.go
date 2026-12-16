@@ -12,35 +12,39 @@ import (
 
 // SourceBlocks are the stored source-specific records a migrated connector can refresh.
 type SourceBlocks struct {
-	Lark   *assistantwire.InboxLark
-	Doc    *assistantwire.InboxDoc
-	Moment *assistantwire.InboxMoment
+	lark   *assistantwire.InboxLark
+	doc    *assistantwire.InboxDoc
+	moment *assistantwire.InboxMoment
 }
 
-// Decode reads the blocks in an incoming thing, keeping the stored chat's start position.
-func (old SourceBlocks) Decode(x *connector.ThingExtra) SourceBlocks {
-	var next SourceBlocks
-	if len(x.Lark) > 0 && json.Unmarshal(x.Lark, &next.Lark) == nil && next.Lark != nil && old.Lark != nil && old.Lark.StartPosition != "" {
-		next.Lark.StartPosition = old.Lark.StartPosition
+// NewSourceBlocks groups the stored blocks for comparison and thread key construction.
+func NewSourceBlocks(lark *assistantwire.InboxLark, doc *assistantwire.InboxDoc, moment *assistantwire.InboxMoment) SourceBlocks {
+	return SourceBlocks{lark: lark, doc: doc, moment: moment}
+}
+
+// DecodeSourceBlocks reads the blocks in an incoming thing, keeping the stored chat's start position.
+func DecodeSourceBlocks(oldLark *assistantwire.InboxLark, x *connector.ThingExtra) (lark *assistantwire.InboxLark, doc *assistantwire.InboxDoc, moment *assistantwire.InboxMoment) {
+	if len(x.Lark) > 0 && json.Unmarshal(x.Lark, &lark) == nil && lark != nil && oldLark != nil && oldLark.StartPosition != "" {
+		lark.StartPosition = oldLark.StartPosition
 	}
 	if len(x.Doc) > 0 {
-		_ = json.Unmarshal(x.Doc, &next.Doc)
+		_ = json.Unmarshal(x.Doc, &doc)
 	}
 	if len(x.Moment) > 0 {
-		_ = json.Unmarshal(x.Moment, &next.Moment)
+		_ = json.Unmarshal(x.Moment, &moment)
 	}
-	return next
+	return lark, doc, moment
 }
 
 // Differs compares the incoming blocks with the stored ones as their JSON would.
 // The common case of unchanged fields skips encoding.
 func (old SourceBlocks) Differs(x *connector.ThingExtra) bool {
-	next := old.Decode(x)
-	if sameLark(old.Lark, next.Lark) && sameDoc(old.Doc, next.Doc) && sameMoment(old.Moment, next.Moment) {
+	next := NewSourceBlocks(DecodeSourceBlocks(old.lark, x))
+	if sameLark(old.lark, next.lark) && sameDoc(old.doc, next.doc) && sameMoment(old.moment, next.moment) {
 		return false
 	}
 	enc := func(b SourceBlocks) []byte {
-		raw, _ := json.Marshal([]any{b.Lark, b.Doc, b.Moment})
+		raw, _ := json.Marshal([]any{b.lark, b.doc, b.moment})
 		return raw
 	}
 	return !bytes.Equal(enc(old), enc(next))
@@ -50,16 +54,16 @@ func (old SourceBlocks) Differs(x *connector.ThingExtra) bool {
 func (s SourceBlocks) AppendThread(b []byte, itemID string) []byte {
 	var larkAcc, docAcc int
 	var larkFeed, docNotice, momentPost string
-	if s.Lark != nil {
-		larkAcc, larkFeed = s.Lark.AccountID, s.Lark.FeedID
+	if s.lark != nil {
+		larkAcc, larkFeed = s.lark.AccountID, s.lark.FeedID
 	}
-	if s.Doc != nil {
-		docAcc, docNotice = s.Doc.AccountID, s.Doc.NoticeID
+	if s.doc != nil {
+		docAcc, docNotice = s.doc.AccountID, s.doc.NoticeID
 	}
-	if s.Moment != nil {
-		momentPost = s.Moment.PostID
+	if s.moment != nil {
+		momentPost = s.moment.PostID
 	}
-	return AppendMigratedThread(b, s.Lark != nil, larkAcc, larkFeed, s.Doc != nil, docAcc, docNotice, itemID, s.Moment != nil, momentPost)
+	return AppendMigratedThread(b, s.lark != nil, larkAcc, larkFeed, s.doc != nil, docAcc, docNotice, itemID, s.moment != nil, momentPost)
 }
 
 // AppendKey appends the source-qualified thread key used to index migrated rows.

@@ -358,12 +358,11 @@ func whereOf(tags []connector.Tag) string {
 }
 
 func sourceBlocks(it *InboxItem) inboxview.SourceBlocks {
-	return inboxview.SourceBlocks{Lark: it.Lark, Doc: it.Doc, Moment: it.Moment}
+	return inboxview.NewSourceBlocks(it.Lark, it.Doc, it.Moment)
 }
 
 func setBlocks(it *InboxItem, x *connector.ThingExtra) {
-	blocks := sourceBlocks(it).Decode(x)
-	it.Lark, it.Doc, it.Moment = blocks.Lark, blocks.Doc, blocks.Moment
+	it.Lark, it.Doc, it.Moment = inboxview.DecodeSourceBlocks(it.Lark, x)
 }
 
 func sameTime(a, b *time.Time) bool { return inboxview.SameJSONTime(a, b) }
