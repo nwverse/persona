@@ -740,17 +740,6 @@ func (s *Service) investigationAggregateError(ctx context.Context, t Todo, v *Su
 	return errors.New(closeoutgate.Aggregate(closeoutgate.Gap{}, gaps, nil))
 }
 
-func (s *Service) investigationSupervisorLabel(ctx context.Context, v *Supervision) string {
-	name := s.investigationSupervisorName(ctx, v)
-	if msg, ok := name.(i18n.Message); ok {
-		return i18n.Localize(&msg, s.lang(ctx))
-	}
-	if str, ok := name.(string); ok {
-		return str
-	}
-	return ""
-}
-
 // investigationFindingGaps evaluates every finding and returns ALL of its
 // closeout gaps in one pass.
 func (s *Service) investigationFindingGaps(ctx context.Context, t Todo, v *Supervision, r *investigationFindings, checks []ReviewCheck) []closeoutgate.Gap {
