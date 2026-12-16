@@ -369,7 +369,7 @@ func (s *Service) a2aProcessQueued(ctx context.Context, st a2aStore, cfg assista
 	}
 	sess = s.a2aDecorated(sess)
 	now := s.a2aWakes.clock()
-	if sess.Assistant && s.a2aOwnerTurnActive(t.TargetSession, now) && !relaypriority.CanPreemptOwnerTurn(t.OwnerAuthorized) {
+	if sess.Assistant && s.a2aOwnerTurnActive(t.TargetSession, now) && !s.ownerTurnPreemptAllowed(ctx, t.TargetSession, t.OwnerAuthorized) {
 		return nil
 	}
 	rows, err := st.A2AList(ctx, "", t.TargetMachine, t.TargetSession, "", a2aWorking, "", true, nil, 5)
@@ -459,7 +459,7 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, cfg assistantwire
 	now := s.a2aWakes.clock()
 	urgent := relaypriority.IsUrgent(t.Priority, t.OwnerAuthorized)
 	allowBusy, canInterrupt := relaypriority.A2ABusyEligible(e.Kind == "message", cfg.PriorityQueueEnabled(), cfg.UrgentInterruptEnabled(), t.Interrupt, urgent, sess.Assistant, sess.Agent, sess.Status, sess.Starting)
-	if sess.Assistant && s.a2aOwnerTurnActive(to.Session, now) && !(canInterrupt && relaypriority.CanPreemptOwnerTurn(t.OwnerAuthorized)) {
+	if sess.Assistant && s.a2aOwnerTurnActive(to.Session, now) && !(canInterrupt && s.ownerTurnPreemptAllowed(ctx, to.Session, t.OwnerAuthorized)) {
 		s.a2aHoldInTurn(ctx, t, i, to, from, sess) // the parent sees a child's report at its next tool call (a2a_inturn.go)
 		if _, err := s.a2aSetWaitingReason(ctx, st, t, i, a2aOwnerTurnWaitingReason); err != nil {
 			return false, err

@@ -2016,12 +2016,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			return "", externalAdapterError(ctx, ctx.Err())
 		}
 		if attempt == 1 && interject && !background && p.midTurn() {
-			if err := interruptForSteer(ctx, func(ctx context.Context) (bool, error) {
+			if err := interruptForSteerTimeout(ctx, assistantSteerSettleWait, func(ctx context.Context) (bool, error) {
 				return false, p.control(ctx, map[string]any{"subtype": "interrupt"})
 			}, func(context.Context) bool {
-				p.mu.Lock()
-				defer p.mu.Unlock()
-				return !p.busy
+				return n.assistantSteerSettled(id, p)
 			}); err != nil {
 				return "", err
 			}

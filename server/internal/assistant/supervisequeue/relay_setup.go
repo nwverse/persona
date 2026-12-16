@@ -39,6 +39,9 @@ var RelayBusyCodes = []string{
 	assistantwire.CodeConversationBusy, "adapter_busy", assistantwire.CodeConversationCompacting,
 	"runtime_away", "assistant_control_failed", "adapter_timeout", "adapter_unavailable",
 	"adapter_revision_mismatch", "handover", "node_restarting", devicewire.CodeDeadline,
+	// steer_timeout means the interrupt was issued but settlement was not observed within the wait; the message was
+	// never written (refusal carries delivered:"none"). It must retry at the turn boundary, not be dropped for good.
+	"steer_timeout",
 }
 
 // RelayAdapterSetupCodes are external launcher adapter refusals resolved by fixing the connection setup.

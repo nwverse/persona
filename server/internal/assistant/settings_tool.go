@@ -572,6 +572,9 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.urgent_relay", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.settings(ctx).UrgentRelay), nil },
 			set: s.setUrgentRelay},
+		{Setting: settings.ManagerEntry("assistant.relay_no_interrupt_owner_turn", getSet),
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.relayNoInterruptOwnerTurn(ctx)), nil },
+			set: s.setRelayNoInterruptOwnerTurn},
 		{Setting: settings.ManagerEntry("assistant.relay_queue_alert_minutes", getSet),
 			get: func(ctx context.Context) (string, error) {
 				return fmt.Sprint(relayQueueAlertMinutesOf(s.settings(ctx))), nil
@@ -2302,6 +2305,21 @@ func (s *Service) setUrgentRelay(ctx context.Context, v json.RawMessage) (*ownCh
 			return i18n.T(l, "assistant-settings_tool.change_urgent_relay", i18n.Args{"before": before, "after": after})
 		}, func(v Settings) any { return v.UrgentRelay }, func(v *Settings, on bool) { v.UrgentRelay = on },
 		"assistant.urgent_relay is %v from the next conversation_send on.")
+}
+
+// relayNoInterruptOwnerTurn reports whether machine-generated relay/supervision deliveries must queue behind an
+// active owner turn instead of interrupting it. Off by default: the legacy urgent-interject policy.
+func (s *Service) relayNoInterruptOwnerTurn(ctx context.Context) bool {
+	v := s.settings(ctx).RelayNoInterruptOwnerTurn
+	return v != nil && *v
+}
+
+func (s *Service) setRelayNoInterruptOwnerTurn(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSettingWith(ctx, v, func(ctx context.Context) bool { return s.relayNoInterruptOwnerTurn(ctx) },
+		"assistant.relay_no_interrupt_owner_turn is unchanged", func(l i18n.Lang, before, after string) string {
+			return i18n.T(l, "assistant-settings_tool.change_relay_no_interrupt_owner_turn", i18n.Args{"before": before, "after": after})
+		}, func(v Settings) any { return v.RelayNoInterruptOwnerTurn }, func(v *Settings, on bool) { v.RelayNoInterruptOwnerTurn = &on },
+		"assistant.relay_no_interrupt_owner_turn is %v from the next relay delivery.")
 }
 
 func (s *Service) setRelayQueueAlertMinutes(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
