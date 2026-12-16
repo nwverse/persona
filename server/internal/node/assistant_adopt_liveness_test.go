@@ -46,7 +46,7 @@ func TestAdoptLeavesOutAProcessThatExitedAsItWasInstalled(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			n := assistantNode(t)
-			n.processes.ByKey = map[string]*assistantProc{}
+
 			p := fakeAssistantProc("conv-1", 4001, "", c.dead, c.reaped)
 			p.cx = &codexConn{p: p, key: "codex-key"}
 			r := &assistantTurnRecovery{}
@@ -59,7 +59,7 @@ func TestAdoptLeavesOutAProcessThatExitedAsItWasInstalled(t *testing.T) {
 			if p.owner.Load() != n {
 				t.Fatal("the owner is not the adopting Node: an exit after this would look in the old one's tables")
 			}
-			inTables := n.processes.BySession["conv-1"] == p || n.processes.ByKey["codex-key"] == p || n.recoveries["conv-1"] == r
+			inTables := n.processes.Session("conv-1") == p || n.processes.Provisional("codex-key") == p || n.recoveries["conv-1"] == r
 			if inTables != c.installed {
 				t.Fatalf("in the new Node's tables: %v, want %v", inTables, c.installed)
 			}
@@ -75,12 +75,11 @@ func TestAdoptRacingAnExitNeverOrphansTheProcess(t *testing.T) {
 	for i := range 200 {
 		k := newAssistantKeeper()
 		a.keeper, b.keeper = k, k
-		a.processes.ByKey, b.processes.ByKey = map[string]*assistantProc{}, map[string]*assistantProc{}
-		a.processes.BySession, b.processes.BySession = map[string]*assistantProc{}, map[string]*assistantProc{}
+
 		p := fakeAssistantProc(id, 4100+i, "", false, false)
 		p.cx = &codexConn{p: p, key: key}
 		p.owner.Bind(a)
-		a.processes.BySession[id], a.processes.ByKey[key] = p, p
+		a.processes.Register(id, key, p)
 		a.handOverAssistants()
 		if k.procs[id] != p {
 			t.Fatal("the running process was not kept")
@@ -94,7 +93,7 @@ func TestAdoptRacingAnExitNeverOrphansTheProcess(t *testing.T) {
 			close(p.exited)
 		}()
 		wg.Wait()
-		if b.processes.BySession[id] == p || b.processes.ByKey[key] == p || a.processes.BySession[id] == p || a.processes.ByKey[key] == p || k.procs[id] == p {
+		if b.processes.Session(id) == p || b.processes.Provisional(key) == p || a.processes.Session(id) == p || a.processes.Provisional(key) == p || k.procs[id] == p {
 			t.Fatalf("round %d: the exited process stayed in a table", i)
 		}
 	}
@@ -104,16 +103,16 @@ func TestAdoptRacingAnExitNeverOrphansTheProcess(t *testing.T) {
 // one whose Wait returned (its pid is free), not a pid the system has since given to another process.
 func TestLocalAssistantRootsLeaveOutDeadAndReusedPIDs(t *testing.T) {
 	n := assistantNode(t)
-	n.processes.ByKey = map[string]*assistantProc{}
+
 	stubStartMarks(t, map[int]string{101: "s101", 104: "someone-else", 106: "s106"})
-	n.processes.BySession["live"] = fakeAssistantProc("live", 101, "s101", false, false)
-	n.processes.BySession["exited"] = fakeAssistantProc("exited", 102, "s102", true, true)
-	n.processes.BySession["reaped"] = fakeAssistantProc("reaped", 103, "s103", false, true)
-	n.processes.BySession["reused"] = fakeAssistantProc("reused", 104, "s104", false, false)
-	n.processes.BySession["unmarked"] = fakeAssistantProc("unmarked", 105, "", false, false) // the system tells no start here
+	n.processes.Register("live", "", fakeAssistantProc("live", 101, "s101", false, false))
+	n.processes.Register("exited", "", fakeAssistantProc("exited", 102, "s102", true, true))
+	n.processes.Register("reaped", "", fakeAssistantProc("reaped", 103, "s103", false, true))
+	n.processes.Register("reused", "", fakeAssistantProc("reused", 104, "s104", false, false))
+	n.processes.Register("unmarked", "", fakeAssistantProc("unmarked", 105, "", false, false)) // the system tells no start here
 	codex := fakeAssistantProc("", 107, "s107", true, true)
 	codex.cx = &codexConn{p: codex, key: "codex-dead"}
-	n.processes.ByKey["codex-dead"] = codex
+	n.processes.Register("", "codex-dead", codex)
 	n.spare = fakeAssistantProc("spare", 106, "s106", false, false)
 
 	roots := n.localAssistantRoots()
@@ -145,14 +144,14 @@ func TestLocalAssistantRootsLeaveOutDeadAndReusedPIDs(t *testing.T) {
 // its Codex key; a stop takes the key with the process.
 func TestSweepAssistantsDropsExitedProcessesAndTheirKeys(t *testing.T) {
 	n := assistantNode(t)
-	n.processes.ByKey = map[string]*assistantProc{}
+
 	dead := fakeAssistantProc("conv-dead", 4201, "", true, true)
 	dead.busy = true
 	dead.cx = &codexConn{p: dead, key: "codex-dead"}
-	n.processes.BySession["conv-dead"], n.processes.ByKey["codex-dead"] = dead, dead
+	n.processes.Register("conv-dead", "codex-dead", dead)
 	n.sweepAssistants()
 	n.mu.Lock()
-	left, key := n.processes.BySession["conv-dead"], n.processes.ByKey["codex-dead"]
+	left, key := n.processes.Session("conv-dead"), n.processes.Provisional("codex-dead")
 	n.mu.Unlock()
 	if left != nil || key != nil {
 		t.Fatalf("the exited process stayed: proc %v, key %v", left != nil, key != nil)
@@ -160,8 +159,8 @@ func TestSweepAssistantsDropsExitedProcessesAndTheirKeys(t *testing.T) {
 
 	held := fakeAssistantProc("conv-held", 4202, "", true, true)
 	held.cx = &codexConn{p: held, key: "codex-held"}
-	n.processes.BySession["conv-held"], n.processes.ByKey["codex-held"] = held, held
-	if n.takeAssistant("conv-held") != held || n.processes.ByKey["codex-held"] != nil {
+	n.processes.Register("conv-held", "codex-held", held)
+	if n.takeAssistant("conv-held") != held || n.processes.Provisional("codex-held") != nil {
 		t.Fatal("takeAssistant left the Codex key naming the conversation")
 	}
 }

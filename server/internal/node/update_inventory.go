@@ -218,10 +218,10 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 func (n *Node) updateAssistantSet() ([]*assistantProc, string) {
 	set := map[*assistantProc]bool{}
 	n.mu.Lock()
-	for _, p := range n.processes.BySession {
+	for _, p := range n.processes.Active() {
 		set[p] = true
 	}
-	for _, p := range n.processes.ByKey {
+	for _, p := range n.processes.Keys() {
 		set[p] = true
 	}
 	if n.spare != nil {

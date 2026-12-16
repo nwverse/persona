@@ -70,7 +70,7 @@ func TestSweepAssistantsDoesNotReapAfterConcurrentActivity(t *testing.T) {
 				replacement, replIn := reapTestProc(idleID, 0)
 				replacement.busy = true
 				n.mu.Lock()
-				n.processes.BySession[idleID] = replacement
+				n.processes.Register(idleID, "", replacement)
 				n.mu.Unlock()
 				return replacement, replIn, func() {}
 			},
@@ -111,8 +111,8 @@ func TestSweepAssistantsDoesNotReapAfterConcurrentActivity(t *testing.T) {
 			}
 
 			n.mu.Lock()
-			n.processes.BySession[compactID] = pCompact
-			n.processes.BySession[idleID] = pIdle
+			n.processes.Register(compactID, "", pCompact)
+			n.processes.Register(idleID, "", pIdle)
 			n.mu.Unlock()
 
 			n.sweepAssistants()
@@ -124,10 +124,10 @@ func TestSweepAssistantsDoesNotReapAfterConcurrentActivity(t *testing.T) {
 			}
 
 			n.mu.Lock()
-			got := n.processes.BySession[idleID]
+			got := n.processes.Session(idleID)
 			n.mu.Unlock()
 			if got != wantProc {
-				t.Fatalf("n.processes.BySession[%s] = %p, want %p", idleID, got, wantProc)
+				t.Fatalf("the process directory[%s] = %p, want %p", idleID, got, wantProc)
 			}
 			if closes, _ := wantIn.counts(); closes != 0 {
 				t.Fatalf("active/replaced process was stopped (closes=%d)", closes)
@@ -191,14 +191,14 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 		n := assistantNode(t)
 		p, in := reapTestProc(sid, assistantIdleTimeout+time.Minute)
 		n.mu.Lock()
-		n.processes.BySession[sid] = p
+		n.processes.Register(sid, "", p)
 		n.recoveries = map[string]*assistantTurnRecovery{sid: {proc: p}}
 		n.mu.Unlock()
 
 		n.sweepAssistants()
 
 		n.mu.Lock()
-		got := n.processes.BySession[sid]
+		got := n.processes.Session(sid)
 		rec := n.recoveries[sid]
 		n.mu.Unlock()
 		if got != p || rec == nil {
@@ -213,7 +213,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 		n := assistantNode(t)
 		p, in := reapTestProc(sid, assistantIdleTimeout+time.Minute)
 		n.mu.Lock()
-		n.processes.BySession[sid] = p
+		n.processes.Register(sid, "", p)
 		n.mu.Unlock()
 		leave := n.hookFlights.enter(sid)
 		defer leave()
@@ -221,7 +221,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 		n.sweepAssistants()
 
 		n.mu.Lock()
-		got := n.processes.BySession[sid]
+		got := n.processes.Session(sid)
 		n.mu.Unlock()
 		if got != p {
 			t.Fatal("process dropped while hook flight was active")
@@ -263,7 +263,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 			p.context = 100000
 			p.compactIdleAt = 100000
 			n.mu.Lock()
-			n.processes.BySession[sid] = p
+			n.processes.Register(sid, "", p)
 			n.mu.Unlock()
 			cleanup := tc.set(n, p)
 			defer cleanup()

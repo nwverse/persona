@@ -371,7 +371,7 @@ func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (assistant 
 		}()
 	}
 	n.mu.Lock()
-	_, ok := n.processes.BySession[id]
+	ok := n.processes.Has(id)
 	a := n.agents[id]
 	knownPath := n.paths[id]
 	n.mu.Unlock()
@@ -438,7 +438,7 @@ func (n *Node) assistantResumable(id string) bool {
 		return false
 	}
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	return (p != nil && p.alive()) || n.transcriptPath(id) != ""
 }
@@ -695,7 +695,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	timing.mark("typing_locked", true)
 	n.mu.Lock()
-	runningProc := n.processes.BySession[id]
+	runningProc := n.processes.Session(id)
 	n.mu.Unlock()
 	if err := n.checkLiveAssistantDir(runningProc); err != nil {
 		return "", err
@@ -720,7 +720,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.mu.Lock()
 		valid := n.recoveries[id] == recovery
 		recoverySwitched = valid && recovery.switched
-		p := n.processes.BySession[id]
+		p := n.processes.Session(id)
 		n.mu.Unlock()
 		if !valid {
 			return "", errAssistantRecoveryCancelled
@@ -898,7 +898,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		runtimeAgent := ""
 		if resume {
 			n.mu.Lock()
-			p := n.processes.BySession[id]
+			p := n.processes.Session(id)
 			running = p != nil && p.alive()
 			n.mu.Unlock()
 			if row, h, ok := n.runtimes.rowOf(id); ok {
@@ -950,7 +950,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		keepCurrent := false
 		if resume && alreadyInbox {
 			n.mu.Lock()
-			p := n.processes.BySession[id]
+			p := n.processes.Session(id)
 			keepCurrent = p != nil && p.alive()
 			n.mu.Unlock()
 			if !keepCurrent {
@@ -1210,7 +1210,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	var existing *assistantProc
 	if proto.IsExternalLauncher(launcher) {
 		n.mu.Lock()
-		existing = n.processes.BySession[id]
+		existing = n.processes.Session(id)
 		n.mu.Unlock()
 	}
 	if execution.Model != "" && !sameExternalProcessModel(existing, launcher, execution.Model) {
@@ -1393,7 +1393,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	defer n.execution().Life.Take(lockedID)()
 	timing.mark("lifecycle_locked", true)
 	n.mu.Lock()
-	p = n.processes.BySession[id]
+	p = n.processes.Session(id)
 	n.mu.Unlock()
 	var why nodekit.RestartWhy // why this send starts the conversation's process instead of writing into the live one
 	if resume {
@@ -2684,7 +2684,7 @@ func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text
 		}
 		tasks := st.Tasks
 		n.mu.Lock()
-		_, running := n.processes.BySession[id]
+		running := n.processes.Has(id)
 		n.mu.Unlock()
 		if running {
 			continue
@@ -2763,14 +2763,14 @@ func (n *Node) assistantSessions() []proto.Session {
 
 func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 	n.mu.Lock()
-	procs := make([]*assistantProc, 0, len(n.processes.BySession))
-	for _, p := range n.processes.BySession {
+	procs := make([]*assistantProc, 0, n.processes.Count())
+	for _, p := range n.processes.Active() {
 		procs = append(procs, p)
 	}
 	recovering := make(map[string]bool, len(n.recoveries))
 	for id, r := range n.recoveries {
 		recovering[id] = true
-		if _, running := n.processes.BySession[id]; !running && r.running && r.proc != nil {
+		if running := n.processes.Has(id); !running && r.running && r.proc != nil {
 			// A model switch has already stopped the old process and not registered its replacement yet. Keep the turn
 			// working: an offline row here can fail and rerun a scheduled task while its fallback is still starting.
 			procs = append(procs, r.proc)

@@ -76,7 +76,7 @@ func (n *Node) assistantInterrupt(id string) error {
 		return n.assistantInterruptRuntime(context.Background(), id)
 	}
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	codexStop := p != nil && p.cx != nil
 	if codexStop {
 		p.mu.Lock()
@@ -98,7 +98,7 @@ func (c *codexConn) finishInterrupt(err error) {
 	p := c.p
 	c.updateTaskInventory(func(n *Node, current, kept bool) bool {
 		p.taskStopPending = false
-		if !current && !kept && (n.processes.BySession[p.id] != nil || n.recoveryClosed) {
+		if !current && !kept && (n.processes.Session(p.id) != nil || n.recoveryClosed) {
 			return false
 		}
 		p.turnInterrupted = true
@@ -159,7 +159,7 @@ func (n *Node) takeAssistant(id string) *assistantProc {
 }
 
 func (n *Node) takeAssistantLocked(id string) *assistantProc {
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	if p != nil && p.runner != nil {
 		p.runner.beginRetire()
 	}
@@ -195,7 +195,7 @@ func (n *Node) stopAtConnectionEnd(ids []string, spare *assistantProc) {
 	}
 	add(spare)
 	// Retired processes (timed-out startup attempts, interrupted turns, replaced spares) have already been removed
-	// from n.processes.BySession / n.spare, but remain in liveAssistants until their process group has exited and been swept.
+	// from the process directory / n.spare, but remain in liveAssistants until their process group has exited and been swept.
 	liveAssistants.Range(func(k, _ any) bool {
 		if p := k.(*assistantProc); p.owner.Load() == n {
 			add(p)
@@ -211,8 +211,8 @@ func (n *Node) stopAtConnectionEnd(ids []string, spare *assistantProc) {
 // have exited.
 func (n *Node) stopAllAssistants() {
 	n.mu.Lock()
-	ids := make([]string, 0, len(n.processes.BySession))
-	for id := range n.processes.BySession {
+	ids := make([]string, 0, n.processes.Count())
+	for id := range n.processes.Active() {
 		ids = append(ids, id)
 	}
 	spare := n.spare
@@ -369,7 +369,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 	defer unlock()
 	subagentActive := p.agent == "claude" && n.hasRunningSubagent(p.id)
 	n.mu.Lock()
-	same := n.processes.BySession[p.id] == p && n.recoveries[p.id] == nil && !n.hookFlights.active(p.id)
+	same := n.processes.Session(p.id) == p && n.recoveries[p.id] == nil && !n.hookFlights.active(p.id)
 	n.mu.Unlock()
 	p.mu.Lock()
 	idle := !p.workingLocked() && !subagentActive && len(p.controls) == 0
@@ -388,7 +388,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 		return
 	}
 	n.mu.Lock()
-	if n.processes.BySession[p.id] != p || n.recoveries[p.id] != nil || n.hookFlights.active(p.id) {
+	if n.processes.Session(p.id) != p || n.recoveries[p.id] != nil || n.hookFlights.active(p.id) {
 		n.mu.Unlock()
 		return
 	}
@@ -440,8 +440,8 @@ func (n *Node) reapAssistants(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			n.mu.Lock()
-			ids := make([]string, 0, len(n.processes.BySession))
-			for id := range n.processes.BySession {
+			ids := make([]string, 0, n.processes.Count())
+			for id := range n.processes.Active() {
 				ids = append(ids, id)
 			}
 			spare := n.spare
@@ -469,8 +469,8 @@ func (n *Node) reapAssistants(ctx context.Context) {
 // (idleCompactable) and lets the other idle ones go (reapable).
 func (n *Node) sweepAssistants() {
 	n.mu.Lock()
-	ids := make([]string, 0, len(n.processes.BySession))
-	for id := range n.processes.BySession {
+	ids := make([]string, 0, n.processes.Count())
+	for id := range n.processes.Active() {
 		ids = append(ids, id)
 	}
 	n.mu.Unlock()
@@ -490,7 +490,7 @@ func (n *Node) sweepAssistants() {
 	var idle []idleCandidate
 	var compact []*assistantProc
 	var timedOut []string
-	for id, p := range n.processes.BySession {
+	for id, p := range n.processes.Active() {
 		hookActive := n.hookFlights.active(id)
 		recovering := n.recoveries[id] != nil
 		p.mu.Lock()
@@ -541,7 +541,7 @@ func (n *Node) reapIdleProcess(id string, p *assistantProc) {
 	now := time.Now()
 	subActive := p.agent == "claude" && n.hasRunningSubagent(id)
 	n.mu.Lock()
-	if n.processes.BySession[id] != p {
+	if n.processes.Session(id) != p {
 		n.mu.Unlock()
 		return
 	}

@@ -338,7 +338,7 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 //
 // The process may exit at any point of adopt. Its exit (detachReaped) marks it reaped before it reads its owner, and
 // this reads reaped after storing the owner: either this sees it reaped and leaves it out, or the exit sees n and takes
-// it out of n's tables once n.mu is free. A dead process never stays in n.processes.BySession or n.processes.ByKey, where its pid, once the
+// it out of n's tables once n.mu is free. A dead process never stays in the process directory or the provisional index, where its pid, once the
 // system gives it to another process, would name the conversation (localAssistantRoots).
 func (n *Node) installAdoptedLocked(id string, p *assistantProc, r *assistantTurnRecovery) bool {
 	p.mu.Lock()
@@ -477,7 +477,7 @@ func (n *Node) clearKeptStopTaskInventories() {
 	stopped := k.stoppedTasks
 	k.stoppedTasks = nil
 	for id, p := range stopped {
-		if n.processes.BySession[id] != nil && n.processes.BySession[id] != p {
+		if n.processes.Session(id) != nil && n.processes.Session(id) != p {
 			delete(stopped, id)
 		}
 	}

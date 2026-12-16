@@ -112,7 +112,7 @@ func TestCodexUnsetPermissionsDeferToLauncher(t *testing.T) {
 		}
 		n.paths[testThread] = rollout
 		n.state.put(testThread, sessionState{Launcher: "cx_test", Cwd: cwd})
-		n.processes.BySession[testThread] = p
+		n.processes.Register(testThread, "", p)
 		if mode, _ := n.modesOf(testThread); mode != "auto" {
 			t.Fatalf("effective configured policy was not read: %q", mode)
 		}
@@ -151,7 +151,7 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 	untouched, _ := n.state.get(other)
 	p, c, f := newFakeCodex(t, n, cwd)
 	p.id, c.threadID, c.turnID = testThread, testThread, "active-turn"
-	n.processes.BySession[testThread] = p
+	n.processes.Register(testThread, "", p)
 	var saved []byte
 	n.state.persist = func(id string, st sessionState) {
 		if id != testThread {

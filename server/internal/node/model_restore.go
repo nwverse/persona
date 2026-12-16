@@ -160,14 +160,14 @@ func (h *hookFlights) active(id string) bool {
 
 // stopIdleAssistant closes id's process only if it is still p and idle (no turn, background task, compaction,
 // queued or unacknowledged input, control request waiting for its answer, active turn recovery, or hook call in
-// progress), checked and taken out of n.processes.BySession under n.mu then p.mu (the reaper's order): a process a send started or
+// progress), checked and taken out of the process directory under n.mu then p.mu (the reaper's order): a process a send started or
 // made busy meanwhile stays.
 func (n *Node) stopIdleAssistant(id string, p *assistantProc) bool {
 	if p != nil && p.agent == "claude" && n.hasRunningSubagent(id) {
 		return false
 	}
 	n.mu.Lock()
-	if n.processes.BySession[id] != p || n.recoveries[id] != nil {
+	if n.processes.Session(id) != p || n.recoveries[id] != nil {
 		n.mu.Unlock()
 		return false
 	}
@@ -254,7 +254,7 @@ func (n *Node) restoreModel(ctx context.Context, id string) (map[string]any, err
 		return nil, err
 	}
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	recovering := n.recoveries[id] != nil
 	n.mu.Unlock()
 	if recovering || n.hookFlights.active(id) {

@@ -298,7 +298,7 @@ func TestTraeAssistantSetModesAcceptsMinimalAndUltraWhenLiveAndStopped(t *testin
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	n.processes.BySession[testThread] = p
+	n.processes.Register(testThread, "", p)
 	n.mu.Unlock()
 	n.state.put(testThread, sessionState{
 		Launcher:         traexAgent,
@@ -345,7 +345,7 @@ func TestTraeAssistantSetModesAcceptsMinimalAndUltraWhenLiveAndStopped(t *testin
 
 	// Stopped TRAE assistant keeps the same behavior.
 	n.mu.Lock()
-	delete(n.processes.BySession, testThread)
+	n.processes.Forget(testThread, "", n.processes.Session(testThread))
 	n.mu.Unlock()
 	if err := n.setModes(context.Background(), testThread, "", "ultra"); err != nil {
 		t.Fatalf("stopped TRAE setModes(ultra): %v", err)

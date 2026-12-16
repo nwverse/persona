@@ -192,7 +192,7 @@ func (n *Node) validAssistantSessionModes(ctx context.Context, id, mode, effort 
 		return validModes(mode, effort)
 	}
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p != nil && p.alive() {
 		if p.agent == "codex" || p.agent == traexAgent {
@@ -638,7 +638,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 			return fmt.Errorf("Antigravity Inbox does not support %s mode", mode)
 		}
 		n.mu.Lock()
-		p := n.processes.BySession[id]
+		p := n.processes.Session(id)
 		n.mu.Unlock()
 		if p != nil && p.alive() && p.agent == "claude" {
 			p.settingsMu.Lock()
@@ -1650,12 +1650,12 @@ func (n *Node) syncAssistantModes(ctx context.Context, p *assistantProc) error {
 }
 
 // stopIdleForModeRestart stops p only if no operation holds assistantLife and p is still the registered, idle process
-// for id. It reports whether p was stopped and whether n.processes.BySession[id] already moved on from p.
+// for id. It reports whether p was stopped and whether the process directory[id] already moved on from p.
 func (n *Node) stopIdleForModeRestart(id string, p *assistantProc) (stopped, replaced bool) {
 	unlock, ok := n.execution().Life.TryTake(id)
 	if !ok {
 		n.mu.Lock()
-		replaced = n.processes.BySession[id] != p
+		replaced = n.processes.Session(id) != p
 		n.mu.Unlock()
 		return false, replaced
 	}
@@ -1665,7 +1665,7 @@ func (n *Node) stopIdleForModeRestart(id string, p *assistantProc) (stopped, rep
 		return true, false
 	}
 	n.mu.Lock()
-	replaced = n.processes.BySession[id] != p
+	replaced = n.processes.Session(id) != p
 	n.mu.Unlock()
 	return false, replaced
 }

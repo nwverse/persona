@@ -46,7 +46,7 @@ type assistantBackgroundTask = proto.BackgroundTask
 // rememberTasks preserves the inventory for the next node connection.
 func (n *Node) rememberTasks(id string, tasks []string) {
 	n.mu.Lock()
-	process := n.processes.BySession[id]
+	process := n.processes.Session(id)
 	n.mu.Unlock()
 	n.state.update(id, backgroundTaskState(process, tasks))
 }
@@ -87,7 +87,7 @@ func (c *codexConn) updateTaskInventory(change func(*Node, bool, bool) bool) {
 		n := p.ownerOr(c.n)
 		n.state.persistMu.Lock()
 		n.mu.Lock()
-		current := n.processes.BySession[p.id] == p
+		current := n.processes.Session(p.id) == p
 		keeper := n.keeper
 		if keeper != nil {
 			keeper.mu.Lock()
@@ -371,7 +371,7 @@ func (n *Node) assistantStopBackgroundTasks(ctx context.Context, id string) ([]s
 	defer n.execution().Input.Take(id)()
 	defer n.execution().Life.Take(id)()
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p == nil || !p.alive() {
 		if row, h, ok := n.runtimes.rowOf(id); ok && h != nil && h.agent() == agyAgent {

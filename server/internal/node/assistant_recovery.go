@@ -255,7 +255,7 @@ func (n *Node) clearAssistantRecovery(p *assistantProc, answered bool) {
 	launcher, model := p.launcher, p.model
 	p.mu.Unlock()
 	n.mu.Lock()
-	if n.recoveryClosed && n.processes.BySession[p.id] != p {
+	if n.recoveryClosed && n.processes.Session(p.id) != p {
 		if r := n.recoveries[p.id]; r != nil && (r.proc == nil || r.proc == p) {
 			r.finished = true // the result handler may clear busy only after adopt has inspected it
 		}
@@ -268,7 +268,7 @@ func (n *Node) clearAssistantRecovery(p *assistantProc, answered bool) {
 	}
 	needPersist := false
 	var completed *assistantTurnRecovery
-	if n.processes.BySession[p.id] == p { // a replaced process's late result cannot clear its replacement's recovery
+	if n.processes.Session(p.id) == p { // a replaced process's late result cannot clear its replacement's recovery
 		r := n.recoveries[p.id]
 		completed = r
 		if answered && r != nil && r.switched && r.launcher == launcher {
@@ -308,7 +308,7 @@ func (n *Node) cancelAssistantRecovery(id string) {
 	n.mu.Lock()
 	r := n.recoveries[id]
 	held := r != nil && (r.running || r.pending != nil)
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	if r != nil && p != nil {
 		p.mu.Lock()
 		p.turnRecovery = r // cancellation of the map entry does not rewrite this process's busy turn
@@ -405,7 +405,7 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 			}
 			// A turn's first failure in the gap: start its budget here, for the keeper to carry it (#3495). Only while the
 			// next adopt will see it: the process is not handed to the keeper yet, or the keeper still holds it.
-			if expected != nil || n.processes.BySession[p.id] != p && (n.keeper == nil || !n.keeper.carryRecovery(p, n)) {
+			if expected != nil || n.processes.Session(p.id) != p && (n.keeper == nil || !n.keeper.carryRecovery(p, n)) {
 				n.mu.Unlock()
 				return false
 			}
@@ -432,7 +432,7 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 		p.mu.Unlock()
 		return true
 	}
-	if n.processes.BySession[p.id] != p || (expected != nil && r != expected) {
+	if n.processes.Session(p.id) != p || (expected != nil && r != expected) {
 		n.mu.Unlock()
 		return false
 	}
@@ -706,7 +706,7 @@ func (n *Node) runAssistantRecovery(p *assistantProc, r *assistantTurnRecovery, 
 	if n.recoveries[p.id] == r {
 		r.running = false
 		pending, r.pending = r.pending, nil
-		currentProc = n.processes.BySession[p.id]
+		currentProc = n.processes.Session(p.id)
 	}
 	n.mu.Unlock()
 	if err == nil {
@@ -735,7 +735,7 @@ func (n *Node) runAssistantRecovery(p *assistantProc, r *assistantTurnRecovery, 
 func (n *Node) finishAssistantRecoveryOnExit(p *assistantProc, r *assistantTurnRecovery) {
 	defer n.execution().Input.Take(p.id)()
 	n.mu.Lock()
-	current := n.processes.BySession[p.id]
+	current := n.processes.Session(p.id)
 	valid := n.recoveries[p.id] == r
 	n.mu.Unlock()
 	if valid && current == nil {
@@ -755,7 +755,7 @@ func (n *Node) finishAssistantRecovery(p *assistantProc, r *assistantTurnRecover
 		return
 	}
 	r.running = false
-	current := n.processes.BySession[p.id] == p
+	current := n.processes.Session(p.id) == p
 	delete(n.recoveries, p.id) // an exhausted chain leaves no per-conversation bookkeeping behind
 	n.mu.Unlock()
 	// The failure card needs the exhausted marker so it can offer Retry with the cause and reset time. A chain that

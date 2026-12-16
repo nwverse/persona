@@ -133,11 +133,11 @@ func TestNodeA2AWakeIdleReleasedAssistantConversation(t *testing.T) {
 		// Live busy headless assistant must not be interrupted.
 		p := &assistantProc{id: id, cwd: cwd, agent: "claude", busy: true, exited: make(chan struct{})}
 		n.mu.Lock()
-		n.processes.BySession[id] = p
+		n.processes.Register(id, "", p)
 		n.mu.Unlock()
 		defer func() {
 			n.mu.Lock()
-			delete(n.processes.BySession, id)
+			n.processes.Forget(id, "", n.processes.Session(id))
 			n.mu.Unlock()
 		}()
 		if n.a2aIdleSession(context.Background(), id, true, false) {

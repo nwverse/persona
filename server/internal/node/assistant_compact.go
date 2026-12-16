@@ -44,7 +44,7 @@ func (n *Node) takeWarmOverflowHeal(id string, p *assistantProc) (*assistantProc
 	defer n.mu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if n.processes.BySession[id] != p || !p.alive() || p.workingLocked() {
+	if n.processes.Session(id) != p || !p.alive() || p.workingLocked() {
 		return nil, false
 	}
 	return n.takeAssistantLocked(id), true
@@ -74,7 +74,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		}
 	}()
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if err := n.checkLiveAssistantDir(p); err != nil {
 		return err
@@ -569,7 +569,7 @@ func (n *Node) sweepCompactions() {
 		}
 		recordStart := st.Compaction.StartedAt
 		n.mu.Lock()
-		p := n.processes.BySession[id]
+		p := n.processes.Session(id)
 		n.mu.Unlock()
 		switch {
 		case p == nil || !p.alive():

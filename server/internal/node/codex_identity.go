@@ -10,7 +10,7 @@ import (
 
 func (n *Node) ownedAssistantSource(id string) bool {
 	n.mu.Lock()
-	_, own := n.processes.BySession[id]
+	own := n.processes.Has(id)
 	path := n.paths[id]
 	n.mu.Unlock()
 	if own || compat.IsAssistantTranscript(path) {

@@ -692,7 +692,7 @@ func claudeForkTurnClosed(e map[string]json.RawMessage) bool {
 // assistantBusy: id is an assistant conversation answering right now.
 func (n *Node) assistantBusy(id string) bool {
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p == nil || !p.alive() {
 		return false

@@ -154,7 +154,7 @@ func TestOwnerMessageToARoundProcessGetsEveryTool(t *testing.T) {
 func roundProc(n *Node) *assistantProc {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.processes.BySession[roundConversation]
+	return n.processes.Session(roundConversation)
 }
 
 // feedAssistant hands p lines as if its claude printed them (readAssistant), and returns once they are read.

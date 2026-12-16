@@ -59,12 +59,6 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-type assistantProcesses = assistant.Processes[*assistantProc]
-
-func newAssistantProcesses() assistantProcesses {
-	return assistantProcesses{BySession: map[string]*assistantProc{}, ByKey: map[string]*assistantProc{}}
-}
-
 type Node struct {
 	logical                  *sessionexec.Binding[context.Context]
 	readonlyReports          map[string]readonlyReportGrant
@@ -287,7 +281,7 @@ type Node struct {
 	panes               map[string]string       // pane id -> session id (learned from hooks)
 	idAlias             map[string]paneAlias    // fallback row id -> the session the pane turned out to run (pifamily.go)
 	layouts             map[string]layout       // host kind -> space / slot names from its last snapshot
-	processes           assistantProcesses
+	processes           assistant.Processes[*assistantProc]
 	exitErrors          map[string]assistantExitError     // unexpected mid-turn assistant exits (assistant_turn_failure.go)
 	assistantCategories map[string]sessionCategoriesState // session id -> last manager-attested categories (categories_env.go)
 	titles              map[string]string                 // session id -> title given before its transcript existed (rename.go retitle)
@@ -676,30 +670,30 @@ func New(version string, bindings ...func(*Methods, string, string, *log.Logger)
 		return nil, err
 	}
 	n := &Node{
-		Version:   version,
-		bootAt:    time.Now().UTC(), // sessions started before this were the previous herdr server's (interrupted.go)
-		home:      home,
-		dir:       dir,
-		exe:       exe,
-		bin:       bin,
-		logger:    log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
-		files:     map[string]*transcript.File{},
-		paths:     map[string]string{},
-		watches:   map[string]*watch{},
-		agents:    map[string]host.Agent{},
-		panes:     map[string]string{},
-		processes: newAssistantProcesses(),
-		metas:     map[string]quickMeta{},
-		bgScans:   map[string]*bgScan{},
-		panePIDs:  map[string]panePID{},
-		modes:     map[string]sessionModes{},
-		driving:   map[string]bool{},
-		events:    newHerdrEvents(),
-		cdirs:     newClaudeDirs(),
-		hooks:     newHookTurns(),
-		codices:   newCodexRegistry(),
-		runtimes:  newRuntimeRegistry(),
-		screens:   newScreenLogins(),
+		Version: version,
+		bootAt:  time.Now().UTC(), // sessions started before this were the previous herdr server's (interrupted.go)
+		home:    home,
+		dir:     dir,
+		exe:     exe,
+		bin:     bin,
+		logger:  log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
+		files:   map[string]*transcript.File{},
+		paths:   map[string]string{},
+		watches: map[string]*watch{},
+		agents:  map[string]host.Agent{},
+		panes:   map[string]string{},
+
+		metas:    map[string]quickMeta{},
+		bgScans:  map[string]*bgScan{},
+		panePIDs: map[string]panePID{},
+		modes:    map[string]sessionModes{},
+		driving:  map[string]bool{},
+		events:   newHerdrEvents(),
+		cdirs:    newClaudeDirs(),
+		hooks:    newHookTurns(),
+		codices:  newCodexRegistry(),
+		runtimes: newRuntimeRegistry(),
+		screens:  newScreenLogins(),
 	}
 	for _, bind := range bindings {
 		bind(n.methods(), home, dir, n.logger)
@@ -4251,7 +4245,7 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 // latest directory. Not where the model's last `cd` left the shell (#2368).
 func (n *Node) assistantCwd(id, path, latest string) string {
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p != nil && p.cwd != "" {
 		return p.cwd

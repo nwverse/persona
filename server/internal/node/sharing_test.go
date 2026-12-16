@@ -108,11 +108,8 @@ func TestShareProjectionRefusesAssistantSessions(t *testing.T) {
 			assistantDirSID:   dirPath,
 			assistantStateSID: statePath,
 		},
-		processes: assistantProcesses{BySession: map[string]*assistantProc{
-			assistantProcSID: {},
-		},
-		},
 	}
+	n.processes.Register(assistantProcSID, "", &assistantProc{})
 	n.state.put(assistantStateSID, sessionState{RuntimeAssistant: true, Cwd: filepath.Join(home, ".persona", "assistant")})
 
 	project := func(sid string) devicewire.ShareProjection {

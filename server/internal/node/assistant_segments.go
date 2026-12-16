@@ -298,7 +298,7 @@ func (n *Node) assistantSegmentRetire(ctx context.Context, id string, epoch, sup
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "assistant-conversation_segments.busy"), nil)
 	}
 	n.mu.Lock()
-	process := n.processes.BySession[id]
+	process := n.processes.Session(id)
 	n.mu.Unlock()
 	if process != nil {
 		process.refreshCodexTasksForRetire(ctx)
@@ -337,7 +337,7 @@ func (n *Node) markAssistantSegmentRetired(ctx context.Context, id string, epoch
 func (n *Node) retireIdleSegmentState(ctx context.Context, id string, epoch int64, process *assistantProc) (sessionState, func(string, sessionState), error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	idle := n.processes.BySession[id] == process
+	idle := n.processes.Session(id) == process
 	if idle && process != nil {
 		process.mu.Lock()
 		defer process.mu.Unlock()

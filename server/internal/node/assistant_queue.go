@@ -127,7 +127,7 @@ type assistantQueueEdit = proto.QueueEdit
 // assistantQueueProc is the claude running conversation id, or a refusal saying why its queue can't be changed.
 func (n *Node) assistantQueueProc(id string) (*assistantProc, error) {
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p == nil || !p.alive() {
 		return nil, refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
@@ -291,7 +291,7 @@ func (n *Node) assistantCancelSupervision(ctx context.Context, id string) (int, 
 	defer n.execution().Input.Take(id)() // not while a message is on its way in
 	defer n.execution().Life.Take(id)()
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p == nil || !p.alive() || p.agent != "claude" {
 		return 0, nil

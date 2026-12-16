@@ -188,8 +188,8 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.mu.Lock()
-	delete(a.processes.BySession, p.id)
-	delete(a.processes.ByKey, key)
+	a.processes.Forget(p.id, "", a.processes.Session(p.id))
+	a.processes.Forget(key, "", a.processes.Session(key))
 	a.mu.Unlock()
 	liveAssistants.Delete(p) // nothing of A speaks for it any more, as runnerExitHost.List leaves it
 	var h codexHandover

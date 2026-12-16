@@ -142,7 +142,7 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 
 func (n *Node) assistantConversationAgent(ctx context.Context, id string, st sessionState) string {
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p != nil && p.agent != "" {
 		return p.agent
@@ -162,7 +162,7 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 	defer n.execution().Life.Take(id)()
 
 	n.mu.Lock()
-	p := n.processes.BySession[id]
+	p := n.processes.Session(id)
 	_, recovering := n.recoveries[id]
 	n.mu.Unlock()
 	if recovering {
@@ -398,7 +398,7 @@ func (n *Node) claudeAssistantRewindSupported(id, cwd string, st sessionState, p
 	}
 	version := ""
 	n.mu.Lock()
-	if p := n.processes.BySession[id]; p != nil && p.alive() {
+	if p := n.processes.Session(id); p != nil && p.alive() {
 		p.mu.Lock()
 		if p.agent == "claude" {
 			version = p.claudeVersion

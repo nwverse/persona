@@ -107,14 +107,14 @@ func (e *rsEnv) appendLines(t *testing.T, lines ...string) {
 
 func (e *rsEnv) setProc(p *assistantProc) {
 	e.n.mu.Lock()
-	e.n.processes.BySession[rsID] = p
+	e.n.processes.Register(rsID, "", p)
 	e.n.mu.Unlock()
 }
 
 func (e *rsEnv) proc() *assistantProc {
 	e.n.mu.Lock()
 	defer e.n.mu.Unlock()
-	return e.n.processes.BySession[rsID]
+	return e.n.processes.Session(rsID)
 }
 
 // view is the session as a list shows it, from a fresh read of the transcript.
@@ -637,7 +637,7 @@ func TestRestoreModelReadsAgain(t *testing.T) {
 }
 
 // Active bounded turn recovery refuses restore_model as busy both when a process is registered and while a model
-// switch temporarily leaves n.processes.BySession[id] nil; once recovery clears, restore proceeds and releases the switched marker.
+// switch temporarily leaves the process directory[id] nil; once recovery clears, restore proceeds and releases the switched marker.
 func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
