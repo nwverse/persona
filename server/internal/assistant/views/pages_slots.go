@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/jsonsubset"
 )
@@ -117,7 +116,7 @@ func (slots pageSlots) read(ctx context.Context, store PageStore, page *db.Assis
 		}
 		out["watch"], out["readings"] = page.Watch, readings
 	}
-	return assistantwire.ToolJSON(out)
+	return pageSnapshotJSON(page, out)
 }
 
 func (slots pageSlots) allows(in pageToolInput) bool {

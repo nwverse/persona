@@ -275,6 +275,26 @@ caller is the conversation of the routine's latest run within 2 hours of that ru
 with a sentence (`not_current_run`, `no_grant`). A routine run is listed `page` with `get` and `patch` of its own page
 only; every other action, and every other page, is refused as in phase 1.
 
+### Verifying a page read
+
+Agents comparing two `page get` responses can use `snapshot_digest` even when a reading alone leaves `version`
+unchanged. The page and its newest-first reading history share one database snapshot. A routine reads under the
+existing page and grant locks. Recent taps, pinning and other presentation metadata are outside the digests.
+
+Each digest is lowercase SHA-256 hex over compact Go `encoding/json` output with recursively sorted object keys,
+default string escaping, original JSON number tokens and array order preserved.
+
+- `items_digest` covers an object keyed by detail page name, with `""` for the root. Each value is the array of
+  section `items` arrays in display order. Omit layouts without sections. A routine hashes only its returned `items` map.
+- `readings_digest` covers `[watch, readings]` exactly as returned, using `null` for each absent field.
+- `snapshot_digest` covers `[id, version, items_digest, readings_digest, verifiable]`.
+
+Require `verifiable` to be true before comparing. The page must be active and unpaused. A watch requires visible,
+nonempty readings valid for its definition. Missing and denied reads retain their error codes and report
+`verifiable=false` without page contents. Older servers omit these fields. A digest establishes the state visible at
+read time. Separate writes can leave an earlier reading alongside newer items. Send both in one `patch` to commit
+them together, or compare both content digests against the intended result.
+
 ### The routine: `schedule_routine.page_id`
 
 `schedule_routine` takes `page_id`: the routine refreshes that page. Only a conversation that writes the page may

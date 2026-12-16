@@ -241,10 +241,17 @@ func (in *pageToolInput) decode(args json.RawMessage) error {
 }
 
 // ToolPage runs the page tool for conversation self on machine.
-func (s *Component) ToolPage(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
+func (s *Component) ToolPage(ctx context.Context, machine, self string, args json.RawMessage) (result string, err error) {
 	var in pageToolInput
 	if err := in.decode(args); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	if in.Action == "get" {
+		defer func() {
+			if err != nil {
+				result, err = "", fmt.Errorf("%w (verifiable=false)", err)
+			}
+		}()
 	}
 	if len(in.FromView) != 0 && in.Action != "create" {
 		return "", errors.New("from_view: only page create accepts a source card")
@@ -526,7 +533,7 @@ func (s *Component) pageGet(ctx context.Context, st PageStore, c PageCaller, in 
 	if !PageIDPattern.MatchString(in.ID) {
 		return "", errors.New("id: the pg_ id page create or page list gave")
 	}
-	p, err := st.AssistantPage(ctx, in.ID)
+	p, rows, err := st.AssistantPageSnapshot(ctx, in.ID)
 	if err != nil {
 		return "", PageWriteError(err)
 	}
@@ -535,10 +542,10 @@ func (s *Component) pageGet(ctx context.Context, st PageStore, c PageCaller, in 
 	if !writes && !(c.main && p.Status == db.AssistantPageActive && !s.pageOwnerSpaceHidden(ctx, c.space, p)) {
 		return "", errors.New("forbidden: another conversation keeps this page")
 	}
-	return s.pageGetResponse(ctx, st, p, !writes)
+	return s.pageGetResponse(ctx, st, p, rows, !writes)
 }
 
-func (c *Component) pageGetResponse(ctx context.Context, st PageStore, p *db.AssistantPageRow, readOnly bool) (string, error) {
+func (c *Component) pageGetResponse(ctx context.Context, st PageStore, p *db.AssistantPageRow, rows []db.AssistantPageReadingRow, readOnly bool) (string, error) {
 	taps, err := st.AssistantPageActions(ctx, p.ID, pageRecentTaps)
 	if err != nil {
 		return "", err
@@ -558,10 +565,6 @@ func (c *Component) pageGetResponse(ctx context.Context, st PageStore, p *db.Ass
 	}
 	if HasNonNullJSON(p.Watch) {
 		out["watch"] = p.Watch
-		rows, err := st.AssistantPageReadings(ctx, p.ID, 0)
-		if err != nil {
-			return "", err
-		}
 		readings := make([]pageReadingEntry, 0, len(rows))
 		for _, r := range rows {
 			readings = append(readings, pageReadingEntry{
@@ -577,7 +580,7 @@ func (c *Component) pageGetResponse(ctx context.Context, st PageStore, p *db.Ass
 	if readOnly {
 		out["read_only"] = true
 	}
-	return assistantwire.ToolJSON(out)
+	return pageSnapshotJSON(p, out)
 }
 
 // pageEntry is one page as page list gives it.
