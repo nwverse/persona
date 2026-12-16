@@ -50,9 +50,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
+	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
+	"github.com/nwverse/persona/server/internal/assistant/phonetools"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck/promisecheckadapt"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
@@ -269,9 +271,10 @@ type Service struct {
 	todoCategoriesComponent atomic.Pointer[categories.Component]
 	// Background components are shared by their loops, routes and recovery, including on a zero-value Service.
 	backgroundComponents struct {
-		briefing    *briefingadapt.Runner
-		schedule    atomic.Pointer[schedule.Component]
-		memoryDream atomic.Pointer[memorydream.Component]
+		briefing        *briefingadapt.Runner
+		schedule        atomic.Pointer[schedule.Component]
+		memoryDream     atomic.Pointer[memorydream.Component]
+		outboundCompose atomic.Pointer[outboundcomposeadapt.Component]
 	}
 	// refs is the provider extensions' values for launcher keys that are references (launcher_secrets.go); nil: none.
 	refs models.LauncherSecrets
@@ -402,7 +405,7 @@ type Service struct {
 
 	titles           titleBook                     // titles.go
 	extEvents        extEventBook                  // extension_event.go
-	phoneKept        keptPhoneTools                // fleet_tools.go: the phone's tools as the hub last listed them
+	phoneKept        phonetools.Cache              // fleet_tools.go: the phone's tools as the hub last listed them
 	agentNames       agentNamingRef                // agentnaming_wire.go: the naming component, made at its first use
 	taskActivity     taskActivityBook              // task_close_activity.go: owner input/view activity, not read receipts
 	taskCloseStops   taskCloseStopBook             // tasks_close_stops.go: stopped Agents of completed tasks
@@ -909,8 +912,11 @@ func (s *Service) owner(ctx context.Context) string {
 	return "用户"
 }
 
-// hello is the hub's answer to manager.hello (Hub.Hello); an error leaves it empty.
+// hello is the hub's answer to manager.hello (Hub.Hello); an error or nil hub leaves it empty.
 func (s *Service) hello(ctx context.Context) Hello {
+	if s.hub == nil {
+		return Hello{}
+	}
 	h, err := s.hub.Hello(ctx)
 	if err != nil {
 		s.logf("assistant: hello: %v", err)

@@ -97,6 +97,10 @@ nonisolated enum ModelSwitchAllLogic {
         skip.code == .pinnedDirection || skip.code == .pinnedConversation
     }
 
+    static func isBackgroundKeptSkip(_ skip: ModelSwitchSkipped) -> Bool {
+        skip.code == .backgroundKept
+    }
+
     static func roleLabel(_ role: ModelConversationRole) -> String? {
         switch role {
         case .main: String(localized: "Main conversation [Switch All]")
@@ -252,6 +256,7 @@ nonisolated enum ModelSwitchAllLogic {
     private(set) var groupedSources: [SourceGroupSection] = []
     private(set) var pinSources: [ModelSwitchSource] = []
     private(set) var balancedSupported = false
+    private(set) var backgroundOptInSupported = false
     /// True when the Hub/Manager answers 404 for switch-sources so the entry hides cleanly.
     private(set) var unavailable = false
     private(set) var loadingSources = false
@@ -263,6 +268,7 @@ nonisolated enum ModelSwitchAllLogic {
     private(set) var balancedPicks: [BalancedPick] = []
 
     /// All options start off by default (`model-switch-all`).
+    private(set) var includeBackground = false
     private(set) var includeOverrides = false
     private(set) var includeTiers = false
     private(set) var replaceBalancedTiers = false
@@ -287,6 +293,7 @@ nonisolated enum ModelSwitchAllLogic {
     private(set) var previewReplacesBalanced = false
     private(set) var previewChangeRows: [PreviewChangeRow] = []
     private(set) var previewConversationRows: [PreviewConversationRow] = []
+    private(set) var previewBackgroundSkips: [PreviewSkipRow] = []
     private(set) var previewPinnedSkips: [PreviewSkipRow] = []
     private(set) var previewOtherSkips: [PreviewSkipRow] = []
 
@@ -414,12 +421,19 @@ nonisolated enum ModelSwitchAllLogic {
             if !balancedSupported && mode == .balanced {
                 mode = .single
             }
+            backgroundOptInSupported = reply.backgroundOptIn == true
+            if !backgroundOptInSupported && includeBackground {
+                includeBackground = false
+            }
             error = nil
             rebuildSourceGroups()
             rebuildPinState()
         } catch let apiError as APIError where apiError.status == 404 {
             unavailable = true
             sources = nil
+            balancedSupported = false
+            backgroundOptInSupported = false
+            includeBackground = false
             groupedSources = []
             pinSources = []
             error = nil
@@ -447,6 +461,7 @@ nonisolated enum ModelSwitchAllLogic {
         previewReplacesBalanced = false
         previewChangeRows = []
         previewConversationRows = []
+        previewBackgroundSkips = []
         previewPinnedSkips = []
         previewOtherSkips = []
         error = nil
@@ -493,6 +508,13 @@ nonisolated enum ModelSwitchAllLogic {
     func pickBalancedModel(provider targetProvider: String, model nextModel: String) {
         guard let idx = balancedPicks.firstIndex(where: { $0.provider == targetProvider }) else { return }
         balancedPicks[idx].model = nextModel
+        invalidatePreview()
+    }
+
+    func setIncludeBackground(_ on: Bool) {
+        guard !on || backgroundOptInSupported else { return }
+        guard includeBackground != on else { return }
+        includeBackground = on
         invalidatePreview()
     }
 
@@ -627,10 +649,14 @@ nonisolated enum ModelSwitchAllLogic {
     // MARK: Request builder, Preview, Apply, Undo
 
     func buildRequest(dryRun: Bool, revision: String) -> ModelSwitchAllRequest {
+        // Omit include_background (nil) unless the selected Manager advertised background_opt_in and the user opted in,
+        // so older Managers decoding strictly (RejectUnknownMembers) accept requests during rolling upgrades.
+        let includeBackgroundParam: Bool? = (backgroundOptInSupported && includeBackground) ? true : nil
         if isBalanced, !balancedPicks.isEmpty {
             return ModelSwitchAllRequest(
                 provider: balancedPicks[0].provider,
                 sources: balancedPicks.map { ModelSwitchSourceTarget(provider: $0.provider, model: $0.model.isEmpty ? nil : $0.model) },
+                includeBackground: includeBackgroundParam,
                 includeOverrides: includeOverrides,
                 includeTiers: true,
                 tiersMode: nil,
@@ -644,6 +670,7 @@ nonisolated enum ModelSwitchAllLogic {
             provider: provider,
             model: model.isEmpty ? nil : model,
             effort: effort.isEmpty ? nil : effort,
+            includeBackground: includeBackgroundParam,
             includeOverrides: includeOverrides,
             includeTiers: includeTiers,
             tiersMode: includeTiers ? (replaceBalancedTiers ? .allValue : .keepBalanced) : nil,
@@ -780,6 +807,7 @@ nonisolated enum ModelSwitchAllLogic {
         guard let preview else {
             previewChangeRows = []
             previewConversationRows = []
+            previewBackgroundSkips = []
             previewPinnedSkips = []
             previewOtherSkips = []
             return
@@ -849,7 +877,9 @@ nonisolated enum ModelSwitchAllLogic {
                 reason: skip.reason
             )
         }
+        let nonPinnedSkips = preview.skipped.filter { !ModelSwitchAllLogic.isPinnedSkip($0) }
+        previewBackgroundSkips = nonPinnedSkips.filter(ModelSwitchAllLogic.isBackgroundKeptSkip).map(toSkipRow)
         previewPinnedSkips = preview.skipped.filter(ModelSwitchAllLogic.isPinnedSkip).map(toSkipRow)
-        previewOtherSkips = preview.skipped.filter { !ModelSwitchAllLogic.isPinnedSkip($0) }.map(toSkipRow)
+        previewOtherSkips = nonPinnedSkips.filter { !ModelSwitchAllLogic.isBackgroundKeptSkip($0) }.map(toSkipRow)
     }
 }
