@@ -322,3 +322,122 @@ func GeminiOfProc(args, env []byte) string {
 	}
 	return filepath.Join(filepath.Clean(string(m[1])), ".gemini")
 }
+
+// Outcome is what one quota read gave.
+type Outcome int
+
+const (
+	// Failed: no quota; the read is tried again on the source.
+	Failed Outcome = iota
+	// Answered: a quota.
+	Answered
+	// OutOfTime: the read ran out of time or was cancelled; it is not tried again.
+	OutOfTime
+)
+
+// Read runs read on the usage-only directory for source under root (read's gemini is that directory), or on the
+// source itself (gemini "") when root or source is "", when the source's token is due for renewal, or when the
+// directory can't be made. A usage-only read that gives no quota is read again on the source. fellBack reports that
+// the usage-only read failed while the source read answered: the caller then reads on the source alone for a while.
+// The links are placed again right after the usage-only read, since agy renews a token by replacing its link.
+func Read(root, source string, now time.Time, read func(gemini string) Outcome) (fellBack bool) {
+	if root == "" || source == "" || TokenDue(filepath.Join(source, "antigravity-cli"), now) {
+		read("")
+		return false
+	}
+	mu := Lock(Path(root, filepath.Clean(source)))
+	mu.Lock()
+	own := Prepare(root, source)
+	if own == "" {
+		mu.Unlock()
+		read("")
+		return false
+	}
+	got := read(own)
+	Prepare(root, source)
+	mu.Unlock()
+	return got == Failed && read("") == Answered
+}
+
+// Memory is what the quota reads remember per launcher between rounds: the ~/.gemini its agy was seen with, and until
+// when it is read on its source alone. The zero Memory is empty and ready.
+type Memory struct {
+	mu       sync.Mutex
+	geminis  map[string]string
+	offUntil map[string]time.Time
+}
+
+// Learn records the ~/.gemini key's agy was seen with; "" forgets it.
+func (m *Memory) Learn(key, gemini string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if gemini == "" {
+		delete(m.geminis, key)
+		return
+	}
+	if m.geminis == nil {
+		m.geminis = map[string]string{}
+	}
+	m.geminis[key] = gemini
+}
+
+// Gemini is the ~/.gemini key's agy was last seen with, "" when unknown.
+func (m *Memory) Gemini(key string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.geminis[key]
+}
+
+// SourceOnly records that key is read on its source alone until until.
+func (m *Memory) SourceOnly(key string, until time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.offUntil == nil {
+		m.offUntil = map[string]time.Time{}
+	}
+	m.offUntil[key] = until
+}
+
+// UsageOnly says whether key may be read on a usage-only directory at now.
+func (m *Memory) UsageOnly(key string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !now.Before(m.offUntil[key])
+}
+
+// Reset forgets everything.
+func (m *Memory) Reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.geminis, m.offUntil = nil, nil
+}
+
+// GeminiBelow is the ~/.gemini the processes named agy at or below pid use (GeminiOfProc), walking at most max
+// processes of the table parents/names. "" when there is none, when they disagree or when one can't be told.
+func GeminiBelow(pid int, parents map[int]int, names map[int]string, args, env func(int) []byte, max int) string {
+	children := map[int][]int{}
+	for p, parent := range parents {
+		if parent > 0 && parent != p {
+			children[parent] = append(children[parent], p)
+		}
+	}
+	seen := map[int]bool{}
+	gemini := ""
+	for queue := []int{pid}; len(queue) > 0 && len(seen) < max; queue = queue[1:] {
+		p := queue[0]
+		if seen[p] || p <= 0 {
+			continue
+		}
+		seen[p] = true
+		queue = append(queue, children[p]...)
+		if name := strings.ToLower(filepath.Base(strings.TrimSpace(names[p]))); name != "agy" && name != "agy.exe" {
+			continue
+		}
+		g := GeminiOfProc(args(p), env(p))
+		if g == "" || gemini != "" && g != gemini {
+			return ""
+		}
+		gemini = g
+	}
+	return gemini
+}

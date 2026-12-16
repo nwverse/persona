@@ -11,7 +11,6 @@ import (
 	"errors"
 	"io"
 	"maps"
-	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -27,6 +26,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agyquota"
 	"github.com/nwverse/persona/server/internal/node/agyusagedir"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -55,7 +55,6 @@ const (
 
 var (
 	agyNativeHTTPPortRE = lazyre.New(`(?m)random port at (\d+) for HTTP(?:\r?\n|$)`)
-	agyQuotaDurationRE  = lazyre.New(`^(\d+(?:\.\d+)?)([smhdw])$`)
 	agyLocalUserStatus  = probeLocalAgyUserStatus
 	agyUsageProbeFunc   = probeAgyWrapperUsage
 	agyUsageCLIProbe    = probeAgyWrapperUsageCLI
@@ -623,7 +622,7 @@ func probeAgyWrapperUsage(ctx context.Context, launcher agyUsageLauncher) proto.
 	key := agyWrapperStateKey(launcher)
 	id, idFresh := agyWrapperState.identity(key, agyUsageNow())
 	if launcher.gemini == "" {
-		launcher.gemini = agyWrapperState.learnedGemini(key)
+		launcher.gemini = agyWrapperState.dirs.Gemini(key)
 	}
 	cli := agyWrapperState.cliSupported(key, agyUsageNow())
 	if cli && idFresh {
@@ -715,11 +714,7 @@ type agyWrapperMemory struct {
 	mu                  sync.Mutex
 	ids                 map[string]agyWrapperIdentityEntry
 	cliUnsupportedUntil map[string]time.Time
-	// gemini is the ~/.gemini a wrapper's agy process was seen with in its last ACP probe; it goes with the identity.
-	gemini map[string]string
-	// usageOnlyOffUntil: a launcher whose usage-only read gave no quota while its source read did is read on the source
-	// until then.
-	usageOnlyOffUntil map[string]time.Time
+	dirs                agyusagedir.Memory // a wrapper's ~/.gemini goes with its identity
 }
 
 // identity returns the cached account and whether it is still fresh. A failed read is fresh for
@@ -755,42 +750,7 @@ func (m *agyWrapperMemory) invalidateIdentity(key string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.ids, key)
-	delete(m.gemini, key)
-}
-
-// storeGemini records the ~/.gemini a wrapper's ACP probe saw its agy use ("" forgets it).
-func (m *agyWrapperMemory) storeGemini(key, gemini string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if gemini == "" {
-		delete(m.gemini, key)
-		return
-	}
-	if m.gemini == nil {
-		m.gemini = map[string]string{}
-	}
-	m.gemini[key] = gemini
-}
-
-func (m *agyWrapperMemory) learnedGemini(key string) string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.gemini[key]
-}
-
-func (m *agyWrapperMemory) usageOnlyAllowed(key string, now time.Time) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return !now.Before(m.usageOnlyOffUntil[key])
-}
-
-func (m *agyWrapperMemory) markUsageOnlyOff(key string, now time.Time) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.usageOnlyOffUntil == nil {
-		m.usageOnlyOffUntil = map[string]time.Time{}
-	}
-	m.usageOnlyOffUntil[key] = now.Add(agyUsageCLIRetry)
+	m.dirs.Learn(key, "")
 }
 
 func (m *agyWrapperMemory) cliSupported(key string, now time.Time) bool {
@@ -811,92 +771,63 @@ func (m *agyWrapperMemory) markCLIUnsupported(key string, now time.Time) {
 func (m *agyWrapperMemory) reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.ids, m.cliUnsupportedUntil, m.gemini, m.usageOnlyOffUntil = nil, nil, nil, nil
+	m.ids, m.cliUnsupportedUntil = nil, nil
+	m.dirs.Reset()
 }
 
 // probeAgyWrapperUsageCLI runs `<wrapper> usage --json` in a private directory with the same environment as the ACP
-// worker, in a session of its own whose whole group is killed on timeout or cancel. Where the launcher's ~/.gemini is
-// known it reads on that ~/.gemini's usage-only directory first (agyusagedir), and on the launcher's own data
-// directory when that gives no quota, unless the first read ran out of time. A token due for renewal is read on the
-// source, where agy renews it, and the links are placed again right after a read: agy renews by replacing the link.
-func probeAgyWrapperUsageCLI(ctx context.Context, launcher agyUsageLauncher) (proto.UsageNodeAccount, agyUsageCLIResult) {
-	key := agyWrapperStateKey(launcher)
-	if launcher.usageRoot != "" && launcher.gemini != "" && agyWrapperState.usageOnlyAllowed(key, agyUsageNow()) &&
-		!agyusagedir.TokenDue(filepath.Join(launcher.gemini, "antigravity-cli"), agyUsageNow()) {
-		mu := agyusagedir.Lock(agyusagedir.Path(launcher.usageRoot, filepath.Clean(launcher.gemini)))
-		mu.Lock()
-		if own := agyusagedir.Prepare(launcher.usageRoot, launcher.gemini); own != "" {
-			account, result, timedOut := runAgyUsageCLI(ctx, launcher, own)
-			_ = agyusagedir.Prepare(launcher.usageRoot, launcher.gemini)
-			mu.Unlock()
-			if result == agyUsageCLIRead && len(account.Windows) > 0 {
-				return account, result
-			}
-			if timedOut || ctx.Err() != nil {
-				return proto.UsageNodeAccount{}, agyUsageCLIFailed
-			}
-			account, result, _ = runAgyUsageCLI(ctx, launcher, "")
-			if result == agyUsageCLIRead && len(account.Windows) > 0 {
-				agyWrapperState.markUsageOnlyOff(key, agyUsageNow())
-			}
-			return account, result
-		}
-		mu.Unlock()
+// worker, in a session of its own whose whole group is killed on timeout or cancel; where the launcher's ~/.gemini is
+// known, on its usage-only directory first (agyusagedir.Read).
+func probeAgyWrapperUsageCLI(ctx context.Context, launcher agyUsageLauncher) (account proto.UsageNodeAccount, result agyUsageCLIResult) {
+	key, source := agyWrapperStateKey(launcher), ""
+	if agyWrapperState.dirs.UsageOnly(key, agyUsageNow()) {
+		source = launcher.gemini
 	}
-	account, result, _ := runAgyUsageCLI(ctx, launcher, "")
+	if agyusagedir.Read(launcher.usageRoot, source, agyUsageNow(), func(gemini string) agyusagedir.Outcome {
+		started := time.Now()
+		account, result = runAgyUsageCLI(ctx, launcher, gemini)
+		if result == agyUsageCLIRead && len(account.Windows) > 0 {
+			return agyusagedir.Answered
+		} else if ctx.Err() != nil || time.Since(started) >= agyUsageCLITimeout {
+			return agyusagedir.OutOfTime
+		}
+		return agyusagedir.Failed
+	}) {
+		agyWrapperState.dirs.SourceOnly(key, agyUsageNow().Add(agyUsageCLIRetry))
+	}
 	return account, result
 }
 
-// readAgyWrapperGemini is the ~/.gemini the agy processes below pid (a wrapper's ACP probe) use, read from their
-// command line and environment (agyusagedir.GeminiOfProc); "" when there is no agy below pid, when they disagree or
-// when one can't be told (Windows has no environment reader).
+// readAgyWrapperGemini is the ~/.gemini the agy processes below pid (a wrapper's ACP probe) use
+// (agyusagedir.GeminiBelow); "" where it can't be told (Windows has no environment reader).
 func readAgyWrapperGemini(ctx context.Context, pid int) string {
 	procs, err := listProcs(ctx)
 	if err != nil {
 		return ""
 	}
-	children := procChildren(procs)
-	seen := map[int]bool{}
-	queue := []int{pid}
-	gemini := ""
-	for len(queue) > 0 && len(seen) < agyRootsMaxProcs && ctx.Err() == nil {
-		p := queue[0]
-		queue = queue[1:]
-		if seen[p] || p <= 0 {
-			continue
-		}
-		seen[p] = true
-		queue = append(queue, children[p]...)
-		if name := strings.ToLower(filepath.Base(strings.TrimSpace(procs[p].cmd))); name != agyAgent && name != agyAgent+".exe" {
-			continue
-		}
-		var args []byte
-		if runtime.GOOS == "linux" {
-			args, _ = os.ReadFile(filepath.Join("/proc", strconv.Itoa(p), "cmdline"))
-		}
-		g := agyusagedir.GeminiOfProc(args, procEnvBytes(p))
-		if g == "" || gemini != "" && g != gemini {
-			return ""
-		}
-		gemini = g
+	parents, names := map[int]int{}, map[int]string{}
+	for p, info := range procs {
+		parents[p], names[p] = info.ppid, info.cmd
 	}
-	return gemini
+	args := func(p int) []byte {
+		raw, _ := os.ReadFile(filepath.Join("/proc", strconv.Itoa(p), "cmdline")) // macOS: procEnvBytes starts with it
+		return raw
+	}
+	return agyusagedir.GeminiBelow(pid, parents, names, args, procEnvBytes, agyRootsMaxProcs)
 }
 
 // runAgyUsageCLI runs one `usage --json` read, with --gemini_dir gemini before the subcommand when gemini is set.
-// timedOut reports that the read ran out of agyUsageCLITimeout.
-func runAgyUsageCLI(ctx context.Context, launcher agyUsageLauncher, gemini string) (proto.UsageNodeAccount, agyUsageCLIResult, bool) {
+func runAgyUsageCLI(ctx context.Context, launcher agyUsageLauncher, gemini string) (proto.UsageNodeAccount, agyUsageCLIResult) {
 	var empty proto.UsageNodeAccount
 	dir, err := os.MkdirTemp("", "persona-usage-agy-")
 	if err != nil {
-		return empty, agyUsageCLIFailed, false
+		return empty, agyUsageCLIFailed
 	}
 	defer os.RemoveAll(dir)
 	dir, err = filepath.Abs(dir)
 	if err != nil {
-		return empty, agyUsageCLIFailed, false
+		return empty, agyUsageCLIFailed
 	}
-	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, agyUsageCLITimeout)
 	defer cancel()
 	args, shellArgs := []string{"usage", "--json"}, "usage --json"
@@ -912,23 +843,23 @@ func runAgyUsageCLI(ctx context.Context, launcher agyUsageLauncher, gemini strin
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	runErr := cmd.Run()
 	if ctx.Err() != nil {
-		return empty, agyUsageCLIFailed, parent.Err() == nil
+		return empty, agyUsageCLIFailed
 	}
 	var exit *exec.ExitError
 	if runErr != nil && !errors.As(runErr, &exit) {
-		return empty, agyUsageCLIFailed, false
+		return empty, agyUsageCLIFailed
 	}
 	if runErr == nil && stdout.dropped > 0 {
-		return empty, agyUsageCLIFailed, false
+		return empty, agyUsageCLIFailed
 	}
 	sampledAt := agyUsageNow().UTC()
 	windows, result := parseAgyUsageCLI(stdout.buf, stderr.buf, runErr == nil, sampledAt)
 	if result != agyUsageCLIRead {
-		return empty, result, false
+		return empty, result
 	}
 	return proto.UsageNodeAccount{UsageAccount: proto.UsageAccount{
 		Provider: agyAgent, Name: "Antigravity", SampledAt: sampledAt, Windows: windows,
-	}}, agyUsageCLIRead, false
+	}}, agyUsageCLIRead
 }
 
 // parseAgyUsageCLI reads `agy usage --json`: {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name",
@@ -953,7 +884,7 @@ func parseAgyUsageCLI(stdout, stderr []byte, exited bool, now time.Time) ([]prot
 	}
 	var env cliUsageEnv
 	decoded := false
-	for line := range agyJSONCandidates(stdout) {
+	for line := range agyquota.Candidates(stdout) {
 		var cand cliUsageEnv
 		if json.Unmarshal(line, &cand) == nil && cand.Command != nil && cand.Command.Name == "usage" {
 			env = cand
@@ -975,50 +906,6 @@ func parseAgyUsageCLI(stdout, stderr []byte, exited bool, now time.Time) ([]prot
 		groups = append(groups, agyQuotaGroup{name: cmp.Or(g.Name, g.DisplayName), buckets: g.Buckets})
 	}
 	return agyQuotaWindows(groups, decodeAgyCLIBucket, now), agyUsageCLIRead
-}
-
-// agyJSONCandidates yields the whole output, each line that starts an object from the last one up,
-// and finally multi-line column-0 JSON objects (e.g. pretty-printed JSON preceded by shell startup output).
-func agyJSONCandidates(out []byte) func(func([]byte) bool) {
-	return func(yield func([]byte) bool) {
-		out = bytes.TrimSpace(out)
-		if len(out) == 0 || !yield(out) {
-			return
-		}
-		lines := bytes.Split(out, []byte("\n"))
-		for i := len(lines) - 1; i >= 0; i-- {
-			if line := bytes.TrimSpace(lines[i]); bytes.HasPrefix(line, []byte("{")) && !yield(line) {
-				return
-			}
-		}
-		lineStarts := make([]int, len(lines))
-		off := 0
-		for i, l := range lines {
-			lineStarts[i] = off
-			off += len(l) + 1
-		}
-		for i := len(lines) - 1; i >= 0; i-- {
-			if !bytes.HasPrefix(lines[i], []byte("{")) || bytes.HasSuffix(bytes.TrimSpace(lines[i]), []byte("}")) {
-				continue
-			}
-			start := lineStarts[i]
-			var obj json.RawMessage
-			dec := json.NewDecoder(bytes.NewReader(out[start:]))
-			if dec.Decode(&obj) != nil {
-				continue
-			}
-			end := start + int(dec.InputOffset())
-			if end > len(out) {
-				continue
-			}
-			rest := bytes.TrimLeft(out[end:], " \t\r")
-			if len(rest) == 0 || rest[0] == '\n' {
-				if !yield(obj) {
-					return
-				}
-			}
-		}
-	}
 }
 
 func decodeAgyCLIBucket(raw json.RawMessage) (agyQuotaBucket, bool) {
@@ -1127,7 +1014,7 @@ func probeAgyWrapperUsageACP(ctx context.Context, launcher agyUsageLauncher) (pr
 		return empty, none, false
 	}
 	if launcher.profileEnv == nil {
-		agyWrapperState.storeGemini(agyWrapperStateKey(launcher), gemini)
+		agyWrapperState.dirs.Learn(agyWrapperStateKey(launcher), gemini)
 	}
 	return proto.UsageNodeAccount{
 		UsageAccount: proto.UsageAccount{
@@ -1314,7 +1201,7 @@ func agyQuotaWindows(groups []agyQuotaGroup, decode func(json.RawMessage) (agyQu
 				continue
 			}
 			window, _ := bucket.Window.(string)
-			minutes := agyQuotaMinutes(window, bucket.ID)
+			minutes := agyquota.Minutes(window, bucket.ID)
 			model := cleanAgyText(cmp.Or(bucket.ModelID, group.name), 256)
 			key := windowKey{minutes, model}
 			if minutes == 0 || seen[key] {
@@ -1338,35 +1225,6 @@ func agyQuotaWindows(groups []agyQuotaGroup, decode func(json.RawMessage) (agyQu
 		}
 	}
 	return liveWindows(windows, now)
-}
-
-func agyQuotaMinutes(window, bucketID string) int {
-	window = strings.ToLower(strings.TrimSpace(window))
-	switch window {
-	case "daily":
-		return 1440
-	case "weekly":
-		return 10080
-	}
-	if parts := agyQuotaDurationRE.FindStringSubmatch(window); parts != nil {
-		value, err := strconv.ParseFloat(parts[1], 64)
-		factors := map[string]float64{"s": 1.0 / 60, "m": 1, "h": 60, "d": 1440, "w": 10080}
-		minutes := value * factors[parts[2]]
-		if err == nil && minutes > 0 && minutes <= min(float64(math.MaxInt), 1<<53-1) && minutes == math.Trunc(minutes) {
-			return int(minutes)
-		}
-	}
-	id := strings.ReplaceAll(strings.ToLower(bucketID), "_", "-")
-	compact := strings.ReplaceAll(id, "-", "")
-	words := "-" + id + "-"
-	switch {
-	case strings.Contains(compact, "fivehour") || strings.Contains(words, "-5h-"):
-		return 300
-	case strings.Contains(compact, "weekly") || strings.Contains(words, "-week-") || strings.Contains(words, "-7d-"):
-		return 10080
-	default:
-		return 0
-	}
 }
 
 type agyUserIdentity struct {

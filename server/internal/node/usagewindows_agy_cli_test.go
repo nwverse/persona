@@ -2,14 +2,9 @@ package node
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -435,40 +430,6 @@ func TestProbeAgyWrapperUsageInvalidatesIdentityOnEmptyOrFailure(t *testing.T) {
 	})
 }
 
-func TestParseAgyUsageCLICandidateIsolationAndMultiline(t *testing.T) {
-	now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
-
-	t.Run("trailing error-status JSON line does not leak into usage envelope", func(t *testing.T) {
-		stdout := `{"command":{"name":"usage","data":{"buckets":[{"id":"a-5h","window":"5h","remaining_fraction":0.5}]}}}` + "\n" +
-			`{"status":"ERROR","event":"telemetry"}` + "\n"
-		windows, result := parseAgyUsageCLI([]byte(stdout), nil, true, now)
-		if result != agyUsageCLIRead {
-			t.Fatalf("result = %v, want %v", result, agyUsageCLIRead)
-		}
-		if got := agyWindowSummary(windows); len(got) != 1 || got[0] != "5h||50.000|open" {
-			t.Fatalf("windows = %q, want [5h||50.000|open]", got)
-		}
-	})
-
-	t.Run("shell banner before pretty-printed multiline JSON", func(t *testing.T) {
-		stdout := "welcome to zsh\n{\n  \"status\": \"SUCCESS\",\n  \"command\": {\n    \"name\": \"usage\",\n    \"data\": {\n      \"buckets\": [\n        {\"id\": \"a-5h\", \"window\": \"5h\", \"remaining_fraction\": 0.25}\n      ]\n    }\n  }\n}\ngoodbye\n"
-		windows, result := parseAgyUsageCLI([]byte(stdout), nil, true, now)
-		if result != agyUsageCLIRead {
-			t.Fatalf("result = %v, want %v", result, agyUsageCLIRead)
-		}
-		if got := agyWindowSummary(windows); len(got) != 1 || got[0] != "5h||75.000|open" {
-			t.Fatalf("windows = %q, want [5h||75.000|open]", got)
-		}
-	})
-
-	t.Run("multiline JSON with same-line trailing garbage stays rejected", func(t *testing.T) {
-		stdout := "welcome to zsh\n{\n  \"status\": \"SUCCESS\",\n  \"command\": {\n    \"name\": \"usage\",\n    \"data\": {\"buckets\": []}\n  }\n}garbage\n"
-		if _, result := parseAgyUsageCLI([]byte(stdout), nil, true, now); result != agyUsageCLIFailed {
-			t.Fatalf("result = %v, want %v", result, agyUsageCLIFailed)
-		}
-	})
-}
-
 func TestProbeAgyWrapperUsageCLITruncatedOutputNotMarkedUnsupported(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell fixture")
@@ -520,269 +481,39 @@ func TestCachedAgyUserStatusRefreshesOnBackwardClockStep(t *testing.T) {
 	}
 }
 
-// agyUsageSourceFixture is a ~/.gemini as agy 1.5.31 leaves it, with a conversation a quota read must not see.
-func agyUsageSourceFixture(t *testing.T, expiry time.Time) string {
-	t.Helper()
-	gemini := filepath.Join(t.TempDir(), ".gemini")
-	data := filepath.Join(gemini, "antigravity-cli")
-	writeAgyProfileFixture(t, filepath.Join(data, agyLegacyTokenFile),
-		fmt.Sprintf(`{"token":{"refresh_token":"r","expiry":%q}}`, expiry.UTC().Format(time.RFC3339Nano)))
-	writeAgyProfileFixture(t, filepath.Join(data, "conversations", "c.db"), "conversation")
-	return gemini
-}
-
-func skipWithoutAgyLinks(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("file links need a privilege on Windows")
-	}
-}
-
-func assertAgyUsageLink(t *testing.T, at, target string) {
-	t.Helper()
-	if got, err := os.Readlink(at); err != nil || got != target {
-		t.Fatalf("%s links to %q (%v), want %q", at, got, err, target)
-	}
-}
-
-func assertAgyUsageMissing(t *testing.T, at string) {
-	t.Helper()
-	if _, err := os.Lstat(at); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("%s should not exist: %v", at, err)
-	}
-}
-
-// The wrapper fixture answers only on the usage-only directory, records each call, and with AGY_TEST_FAIL_ON_DIR set
-// refuses --gemini_dir as an agy that doesn't take it would.
-const agyUsageOnlyWrapper = `#!/bin/sh
-echo "$*" >> "$AGY_TEST_CALLS"
-if [ "$1" = --gemini_dir ]; then
-  [ -n "$AGY_TEST_FAIL_ON_DIR" ] && { echo 'error: unknown flag --gemini_dir' >&2; exit 2; }
-  [ -L "$2/antigravity-cli/antigravity-oauth-token" ] || exit 7
-  [ -e "$2/antigravity-cli/conversations" ] && exit 6
-  # agy renews by writing a new file over the link.
-  rm "$2/antigravity-cli/antigravity-oauth-token"
-  echo '{"token":{"access_token":"renewed"}}' > "$2/antigravity-cli/antigravity-oauth-token"
-  shift 2
-fi
-[ "$1 $2" = "usage --json" ] || exit 9
-cat "$PERSONA_TEST_AGY_SAMPLE"
-`
-
+// A usage-only read relinks the token agy replaced; an agy refusing --gemini_dir is read on its source, then only there.
 func TestProbeAgyWrapperUsageCLIReadsOnTheUsageOnlyDirectory(t *testing.T) {
-	skipWithoutAgyLinks(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fixture and links")
+	}
 	oldNow := agyUsageNow
 	t.Cleanup(func() { agyUsageNow = oldNow; agyWrapperState.reset() })
 	agyWrapperState.reset()
-	now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC) // agyUsageCLISample's windows are open then
-	agyUsageNow = func() time.Time { return now }
-	dir := t.TempDir()
-	sample := filepath.Join(dir, "sample.json")
-	writeFile(t, sample, agyUsageCLISample+"\n")
-	t.Setenv("PERSONA_TEST_AGY_SAMPLE", sample)
-	calls := filepath.Join(dir, "calls")
+	agyUsageNow = func() time.Time { return time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC) }
+	dir, source := t.TempDir(), filepath.Join(t.TempDir(), ".gemini")
+	token, calls := filepath.Join(source, "antigravity-cli", agyLegacyTokenFile), filepath.Join(dir, "calls")
+	writeFile(t, token, `{"token":{"expiry":"2026-12-04T09:00:00Z"}}`)
 	t.Setenv("AGY_TEST_CALLS", calls)
-	launcherPath := writeExecutable(t, filepath.Join(dir, "agy-work"), agyUsageOnlyWrapper)
-	root := filepath.Join(t.TempDir(), agyusagedir.Folder)
-	readCalls := func() []string {
-		t.Helper()
-		raw, _ := os.ReadFile(calls)
+	launcher := agyUsageLauncher{name: "agy-work", usageRoot: filepath.Join(dir, "agy-usage"), gemini: source,
+		path: writeExecutable(t, filepath.Join(dir, "agy-work"), `#!/bin/sh
+echo "$1" >> "$AGY_TEST_CALLS"
+if [ "$1" = --gemini_dir ]; then
+  [ -n "$AGY_TEST_REFUSE" ] && exit 2
+  rm "$2/antigravity-cli/antigravity-oauth-token" && echo renewed > "$2/antigravity-cli/antigravity-oauth-token"
+fi
+echo '`+agyUsageCLISample+`'
+`)}
+	for _, want := range []string{"--gemini_dir", "--gemini_dir usage", "usage"} {
+		if want == "--gemini_dir usage" {
+			t.Setenv("AGY_TEST_REFUSE", "1")
+		}
+		account, result := probeAgyWrapperUsageCLI(t.Context(), launcher)
+		got, _ := os.ReadFile(calls)
+		link, err := os.Readlink(filepath.Join(agyusagedir.Path(launcher.usageRoot, source), "antigravity-cli", agyLegacyTokenFile))
+		if result != agyUsageCLIRead || len(account.Windows) == 0 || strings.Join(strings.Fields(string(got)), " ") != want ||
+			err != nil || link != token {
+			t.Fatalf("%s: result %v, calls %q, token link %q (%v)", want, result, got, link, err)
+		}
 		_ = os.Remove(calls)
-		return strings.Fields(strings.ReplaceAll(strings.TrimSpace(string(raw)), "\n", " |"))
-	}
-	probe := func(l agyUsageLauncher) agyUsageCLIResult {
-		t.Helper()
-		account, result := probeAgyWrapperUsageCLI(t.Context(), l)
-		if result == agyUsageCLIRead && len(account.Windows) == 0 {
-			t.Fatalf("windows = %+v", account.Windows)
-		}
-		return result
-	}
-
-	source := agyUsageSourceFixture(t, now.Add(time.Hour))
-	l := agyUsageLauncher{name: "agy-work", path: launcherPath, usageRoot: root, gemini: source}
-	own := agyusagedir.Path(root, source)
-	if probe(l) != agyUsageCLIRead {
-		t.Fatal("the usage-only read failed")
-	}
-	if got := readCalls(); !slices.Equal(got, []string{"--gemini_dir", own, "usage", "--json"}) {
-		t.Fatalf("calls = %q", got)
-	}
-	// The renewed token agy left in the link's place is gone right after the read.
-	assertAgyUsageLink(t, filepath.Join(own, "antigravity-cli", agyLegacyTokenFile),
-		filepath.Join(source, "antigravity-cli", agyLegacyTokenFile))
-
-	// A token due for renewal is read on the source, where agy renews it.
-	due := agyUsageSourceFixture(t, now.Add(5*time.Minute))
-	if probe(agyUsageLauncher{name: "agy-due", path: launcherPath, usageRoot: root, gemini: due}) != agyUsageCLIRead {
-		t.Fatal("the source read failed")
-	}
-	if got := readCalls(); !slices.Equal(got, []string{"usage", "--json"}) {
-		t.Fatalf("due token calls = %q", got)
-	}
-	assertAgyUsageMissing(t, agyusagedir.Path(root, due))
-
-	// No usage root or no known source: read as before.
-	for _, l := range []agyUsageLauncher{{name: "agy-a", path: launcherPath, gemini: source}, {name: "agy-b", path: launcherPath, usageRoot: root}} {
-		if probe(l) != agyUsageCLIRead {
-			t.Fatalf("%s failed", l.name)
-		}
-		if got := readCalls(); !slices.Equal(got, []string{"usage", "--json"}) {
-			t.Fatalf("%s calls = %q", l.name, got)
-		}
-	}
-
-	// An agy that refuses the flag is read on its source in the same round, and on the source alone afterwards.
-	t.Setenv("AGY_TEST_FAIL_ON_DIR", "1")
-	if probe(l) != agyUsageCLIRead {
-		t.Fatal("no fallback read")
-	}
-	if got := readCalls(); !slices.Equal(got, []string{"--gemini_dir", own, "usage", "--json", "|usage", "--json"}) {
-		t.Fatalf("fallback calls = %q", got)
-	}
-	if probe(l) != agyUsageCLIRead {
-		t.Fatal("source read failed")
-	}
-	if got := readCalls(); !slices.Equal(got, []string{"usage", "--json"}) {
-		t.Fatalf("calls after the fallback = %q", got)
-	}
-	now = now.Add(agyUsageCLIRetry)
-	writeAgyProfileFixture(t, filepath.Join(source, "antigravity-cli", agyLegacyTokenFile),
-		fmt.Sprintf(`{"token":{"expiry":%q}}`, now.Add(time.Hour).Format(time.RFC3339)))
-	_ = probe(l)
-	if got := readCalls(); len(got) == 0 || got[0] != "--gemini_dir" {
-		t.Fatalf("calls a day later = %q", got)
-	}
-}
-
-func TestProbeAgyWrapperUsageUsesTheGeminiItsACPProbeSaw(t *testing.T) {
-	oldCLI, oldACP, oldNow := agyUsageCLIProbe, agyUsageACPProbe, agyUsageNow
-	t.Cleanup(func() {
-		agyUsageCLIProbe, agyUsageACPProbe, agyUsageNow = oldCLI, oldACP, oldNow
-		agyWrapperState.reset()
-	})
-	agyWrapperState.reset()
-	now := time.Now()
-	agyUsageNow = func() time.Time { return now }
-	l := agyUsageLauncher{name: "agy-work", path: "/bin/agy-work", usageRoot: "/state/agy-usage"}
-	key := agyWrapperStateKey(l)
-	var seen []string
-	window := []proto.UsageWindow{{Label: "5h", WindowMinutes: 300}}
-	agyUsageCLIProbe = func(_ context.Context, got agyUsageLauncher) (proto.UsageNodeAccount, agyUsageCLIResult) {
-		seen = append(seen, got.gemini)
-		return proto.UsageNodeAccount{UsageAccount: proto.UsageAccount{Windows: window}}, agyUsageCLIRead
-	}
-	agyUsageACPProbe = func(_ context.Context, got agyUsageLauncher) (proto.UsageNodeAccount, agyUserIdentity, bool) {
-		agyWrapperState.storeGemini(agyWrapperStateKey(got), "/home/work/.gemini")
-		return proto.UsageNodeAccount{UsageAccount: proto.UsageAccount{Windows: window}}, agyUserIdentity{name: "work"}, true
-	}
-	probeAgyWrapperUsage(t.Context(), l) // ACP: identity and the ~/.gemini its agy used
-	probeAgyWrapperUsage(t.Context(), l) // CLI with both
-	if !slices.Equal(seen, []string{"/home/work/.gemini"}) {
-		t.Fatalf("CLI reads saw %q", seen)
-	}
-	agyWrapperState.invalidateIdentity(key)
-	if got := agyWrapperState.learnedGemini(key); got != "" {
-		t.Fatalf("an invalidated identity kept its ~/.gemini %q", got)
-	}
-}
-
-func TestProbeAgyProfileUsageReadsOnItsUsageOnlyDirectory(t *testing.T) {
-	skipWithoutAgyLinks(t)
-	oldNow, oldFind := agyUsageNow, findAgyExecutable
-	t.Cleanup(func() { agyUsageNow, findAgyExecutable = oldNow, oldFind; agyWrapperState.reset() })
-	agyWrapperState.reset()
-	now := time.Now().UTC()
-	agyUsageNow = func() time.Time { return now }
-	home := t.TempDir()
-	addAgyProfileFixture(t, home, "work")
-	virtual := agyProfileHome(home, "work")
-	data := agyProfileData(virtual)
-	writeAgyProfileFixture(t, filepath.Join(data, agyProfileToken),
-		fmt.Sprintf(`{"token":{"refresh_token":"fixture-work","expiry":%q}}`, now.Add(time.Hour).Format(time.RFC3339Nano)))
-	writeAgyProfileFixture(t, filepath.Join(data, "conversations", "c.db"), "conversation")
-	dir := t.TempDir()
-	calls := filepath.Join(dir, "calls")
-	t.Setenv("AGY_TEST_CALLS", calls)
-	bin := writeExecutable(t, filepath.Join(dir, "agy"), `#!/bin/sh
-echo "$*" >> "$AGY_TEST_CALLS"
-[ "$1" = --gemini_dir ] || exit 5
-[ "$HOME" = "`+virtual+`" ] || exit 4
-grep -q fixture-work "$2/antigravity-cli/antigravity-oauth-token" || exit 3
-[ -e "$2/antigravity-cli/conversations" ] && exit 6
-printf '{"status":"SUCCESS","command":{"name":"usage","data":{"buckets":[{"window":"5h","remaining_fraction":0.5}]}}}\n'
-`)
-	findAgyExecutable = func() string { return bin }
-	n := &Node{home: home, dir: t.TempDir()}
-	root := filepath.Join(n.dir, agyusagedir.Folder)
-	account := n.probeAgyProfileUsage(t.Context(), agyUsageLauncher{name: "agy@work", profileID: "work", usageRoot: root})
-	if len(account.Windows) != 1 || account.AccountKey == "" {
-		t.Fatalf("profile account = %+v", account)
-	}
-	raw, _ := os.ReadFile(calls)
-	own := agyusagedir.Path(root, filepath.Join(virtual, ".gemini"))
-	if got := strings.TrimSpace(string(raw)); got != "--gemini_dir "+own+" usage --json" {
-		t.Fatalf("calls = %q", got)
-	}
-	// The profile's own data directory gains no link.
-	if err := checkAgyProfilePrivateDataAt(t, data); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func checkAgyProfilePrivateDataAt(t *testing.T, data string) error {
-	t.Helper()
-	root, err := os.OpenRoot(data)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return checkAgyProfilePrivateData(root)
-}
-
-// A wrapper that moves HOME and starts agy: the probe learns the moved HOME's .gemini from the agy process, not the
-// wrapper's own environment.
-func TestReadAgyWrapperGeminiFromTheAgyProcess(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("reads /proc")
-	}
-	// A program the kernel names agy: sleep under that name.
-	sleep, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Skip("no sleep")
-	}
-	raw, err := os.ReadFile(sleep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	agy := filepath.Join(t.TempDir(), "agy")
-	if err := os.WriteFile(agy, raw, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	home := filepath.Join(t.TempDir(), "work-home")
-	for _, c := range []struct {
-		name, wrapper, want string
-	}{
-		{"moved HOME", "HOME=" + home + " " + agy + " 30 & wait", filepath.Join(home, ".gemini")},
-		{"exec", "export HOME=" + home + "; exec " + agy + " 30", filepath.Join(home, ".gemini")},
-		{"its own data directory", "HOME=" + home + " " + agy + " 30 --gemini_dir /elsewhere & wait", ""},
-		{"two agy processes that disagree", "HOME=" + home + " " + agy + " 30 & HOME=/other " + agy + " 30 & wait", ""},
-		{"no agy", "exec " + sleep + " 30", ""},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			cmd := exec.Command("/bin/sh", "-c", c.wrapper)
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-			if c.want != "" {
-				waitFor(t, "the agy process", func() bool { return readAgyWrapperGemini(t.Context(), cmd.Process.Pid) == c.want })
-				return
-			}
-			time.Sleep(200 * time.Millisecond)
-			if got := readAgyWrapperGemini(t.Context(), cmd.Process.Pid); got != "" {
-				t.Fatalf("gemini = %q, want none", got)
-			}
-		})
 	}
 }

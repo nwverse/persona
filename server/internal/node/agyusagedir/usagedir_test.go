@@ -360,3 +360,99 @@ func TestPrepareKeepsTheNewestLogs(t *testing.T) {
 		t.Fatalf("logs = %v, want %v", got, want)
 	}
 }
+
+func TestReadRunsOnTheUsageOnlyDirectoryAndFallsBack(t *testing.T) {
+	skipWithoutSymlinks(t)
+	now := time.Now()
+	source := sourceFixture(t, now.Add(time.Hour))
+	root := filepath.Join(t.TempDir(), Folder)
+	own := Path(root, source)
+	token := filepath.Join(own, "antigravity-cli", legacyToken)
+	var calls []string
+	reader := func(outcomes ...Outcome) func(string) Outcome {
+		calls = nil
+		return func(gemini string) Outcome {
+			calls = append(calls, gemini)
+			if gemini != "" { // agy renews by replacing the link
+				_ = os.Remove(token)
+				writeFixture(t, token, "renewed")
+			}
+			got := outcomes[0]
+			outcomes = outcomes[1:]
+			return got
+		}
+	}
+	for _, c := range []struct {
+		name       string
+		root, src  string
+		outcomes   []Outcome
+		want       []string
+		wantFellBk bool
+	}{
+		{"answered on the usage-only directory", root, source, []Outcome{Answered}, []string{own}, false},
+		{"failed there, answered on the source", root, source, []Outcome{Failed, Answered}, []string{own, ""}, true},
+		{"failed on both", root, source, []Outcome{Failed, Failed}, []string{own, ""}, false},
+		{"out of time is not read again", root, source, []Outcome{OutOfTime}, []string{own}, false},
+		{"no root", "", source, []Outcome{Answered}, []string{""}, false},
+		{"no known source", root, "", []Outcome{Answered}, []string{""}, false},
+	} {
+		if got := Read(c.root, c.src, now, reader(c.outcomes...)); got != c.wantFellBk || strings.Join(calls, "|") != strings.Join(c.want, "|") {
+			t.Fatalf("%s: fellBack %v, calls %q", c.name, got, calls)
+		}
+		if c.root != "" && c.src != "" {
+			assertLink(t, token, filepath.Join(source, "antigravity-cli", legacyToken))
+		}
+	}
+	due := sourceFixture(t, now.Add(5*time.Minute))
+	if Read(root, due, now, reader(Answered)); strings.Join(calls, "|") != "" {
+		t.Fatalf("a token due for renewal was read on %q", calls)
+	}
+	assertMissing(t, Path(root, due))
+}
+
+func TestMemory(t *testing.T) {
+	var m Memory
+	now := time.Now()
+	if m.Gemini("a") != "" || !m.UsageOnly("a", now) {
+		t.Fatal("the zero Memory is not empty")
+	}
+	m.Learn("a", "/home/a/.gemini")
+	m.SourceOnly("a", now.Add(time.Hour))
+	if m.Gemini("a") != "/home/a/.gemini" || m.Gemini("b") != "" || m.UsageOnly("a", now) || !m.UsageOnly("a", now.Add(time.Hour)) {
+		t.Fatal("Memory did not keep what it learned")
+	}
+	m.Learn("a", "")
+	if m.Gemini("a") != "" {
+		t.Fatal("an empty Learn kept the ~/.gemini")
+	}
+	m.Learn("a", "/x")
+	m.Reset()
+	if m.Gemini("a") != "" || !m.UsageOnly("a", now) {
+		t.Fatal("Reset kept state")
+	}
+}
+
+func TestGeminiBelow(t *testing.T) {
+	env := map[int]string{2: "HOME=/home/work", 3: "HOME=/home/work", 4: "HOME=/home/other", 5: "HOME=/home/work"}
+	args := map[int]string{5: "agy\x00--gemini_dir\x00/x"}
+	read := func(m map[int]string) func(int) []byte { return func(p int) []byte { return []byte(m[p]) } }
+	parents := map[int]int{1: 0, 2: 1, 3: 2, 4: 1, 5: 1, 6: 1}
+	names := map[int]string{1: "sh", 2: "agy", 3: "agy", 4: "agy", 5: "agy", 6: "sleep"}
+	for _, c := range []struct {
+		pid  int
+		want string
+	}{
+		{2, "/home/work/.gemini"}, // agy and its own agy child agree
+		{1, ""},                   // agy processes on two HOMEs, and one naming its directory by flag
+		{4, "/home/other/.gemini"},
+		{5, ""},
+		{6, ""}, // no agy
+	} {
+		if got := GeminiBelow(c.pid, parents, names, read(args), read(env), 64); got != c.want {
+			t.Errorf("below %d = %q, want %q", c.pid, got, c.want)
+		}
+	}
+	if got := GeminiBelow(2, parents, names, read(args), read(env), 0); got != "" {
+		t.Errorf("max 0 walked %q", got)
+	}
+}
