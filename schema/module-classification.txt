@@ -100,6 +100,7 @@ go server/cmd/volc volc
 go server/cmd/web-publishing web-publishing
 go server/cmd/weekly-review weekly-review
 go server/internal/acceptloop core
+go server/internal/agentexec core
 go server/internal/agentprompt core
 go server/internal/agentref core
 go server/internal/agentref/agentrefadapt core
@@ -694,6 +695,7 @@ go server/internal/lcuconfirm core
 go server/internal/link core
 go server/internal/linktray core
 go server/internal/linkwire core
+go server/internal/localpath core
 go server/internal/machineops core
 go server/internal/machineops/probe core
 go server/internal/mailwire core
@@ -769,7 +771,6 @@ go server/internal/node/transcriptindex core
 go server/internal/node/transcripttail core
 go server/internal/node/tuisubmit core
 go server/internal/node/usagezst core
-go server/internal/node/usagezst/usageintegration core
 go server/internal/node/usagezst/zsttest core
 go server/internal/node/vizguard core
 go server/internal/nodeclient core
@@ -840,6 +841,7 @@ go server/internal/shellcmd core
 go server/internal/shellread core
 go server/internal/slowlinksoak core
 go server/internal/spendcap core
+go server/internal/sqlitecli core
 go server/internal/startdir core
 go server/internal/startdir/settle core
 go server/internal/streams core
@@ -871,6 +873,7 @@ go server/internal/update/updatetest core
 go server/internal/updatelayers core
 go server/internal/upgrade core
 go server/internal/usagemeter core
+go server/internal/usagemeter/local core
 go server/internal/usagesource core
 go server/internal/visiblewrite core
 go server/internal/voicelint core
