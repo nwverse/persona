@@ -5,7 +5,9 @@ package gate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -134,4 +136,20 @@ func Park(ctx context.Context, st Decisions, id, waitingOn, target string, now, 
 
 func OwnerSource(source string) bool {
 	return source == db.DecisionManual || source == db.DecisionCard || source == db.DecisionThread
+}
+
+// StreakExceeded shows the evidence for the current streak, without
+// replaying the history of unrelated waits into the next conversation.
+func StreakExceeded[T any](count int, proposed *T, n int, at func(int) (time.Time, *T)) error {
+	var readings []string
+	for i := n - 1; i >= 0 && len(readings) < count-1; i-- {
+		when, r := at(i)
+		if r != nil {
+			data, _ := json.Marshal(r)
+			readings = append(readings, when.Format(time.RFC3339)+": "+string(data))
+		}
+	}
+	slices.Reverse(readings)
+	data, _ := json.Marshal(proposed)
+	return autonomy.Refuse("park_streak_exceeded", true, fmt.Sprintf("Use verdict=needs_user with Change approach / Keep waiting, why_owner, reason, recommend, options and cost_of_waiting. No progress after %d consecutive identical results. Readings: %s; proposed: %s", count, strings.Join(readings, "; "), data))
 }

@@ -1414,7 +1414,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		return "", supervisequeue.NewReportRateLimitError(reportLimit, reportWindow, supervisequeue.RetryAfterSeconds(retryAfter))
 	}
 	reserved = true
-	if a.Findings != nil {
+	// A blocked update may add findings, but cannot declare a clean completion.
+	if a.Findings != nil && (a.Kind == upReportDone || len(findings) != 0) {
 		version, err := s.recordInvestigationFindings(ctx, t, SessionRef{MachineID: machine, SessionID: session}, findings, now)
 		if err != nil {
 			return "", err

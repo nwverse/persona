@@ -33,15 +33,7 @@ import (
 // ---- the assistant's task_review tool ----
 
 func isFormerMain(cfg Settings, id string) bool {
-	if id == "" {
-		return false
-	}
-	for _, f := range cfg.Former {
-		if f.SessionID == id {
-			return true
-		}
-	}
-	return false
+	return id != "" && slices.ContainsFunc(cfg.Former, func(f FormerMain) bool { return f.SessionID == id })
 }
 
 // canReviewLedger reports whether conversation self is the single conversation currently allowed to review task t
@@ -1569,10 +1561,32 @@ func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, readonly bool,
 	if root.DoneAt != nil || root.Cancelled() || root.isConcern() || isAskTodo(root.ID) || effectiveTodoItemType(root, false) == db.ItemTypePersonal {
 		return nil
 	}
-	active := func(t Todo) bool {
-		return !ancestors[t.ID] && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && !t.isConcern() && !isAskTodo(t.ID) && t.ItemType != db.ItemTypePersonal
+	open := func(t Todo) bool {
+		return !ancestors[t.ID] && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && !t.isConcern() && !isAskTodo(t.ID) && !isOutsideDecisionTodo(t.ID) && t.ItemType != db.ItemTypePersonal
 	}
-	carried := covered || disposition.followUpKnown && active(disposition.followUp) || todoHasActiveAgent(root) || slices.ContainsFunc(s.realPartOfChildren(root), active)
+	// A named follow-up is a deliberate commitment. An unnamed sibling
+	// needs evidence of work, a bounded wait or a real pending decision.
+	active := func(t Todo) bool {
+		if !open(t) {
+			return false
+		}
+		if p := t.Supervision.parking(); p != nil {
+			if p.WaitingOn == parkCoveredBy {
+				_, err := s.validateCoveredByTarget(t.ID, t.CoveredBy)
+				return err == nil && t.CoveredBy != cur.ID
+			}
+			return p.Until.After(time.Now())
+		}
+		if state := t.Supervision.state(t); state == reviewNeedsUser || state == reviewUserCheck {
+			a, ok := s.askCopy(t.ID)
+			return cardlessPendingAsk(t, a, ok) && a.RecheckAt.IsZero() && !ownerDecisionReturned(t.Supervision) && !acceptAskEnded(&a, t)
+		}
+		return todoHasActiveAgent(t) || t.PlanID != "" || t.Supervision != nil && t.Supervision.Supervisor != "" && taskapp.IsActiveSupervisionState(t.Supervision.state(t))
+	}
+	carried := covered || disposition.followUpKnown && open(disposition.followUp) || root.StartError == "" && todoHasActiveAgent(root)
+	for id := range ancestors {
+		carried = carried || slices.ContainsFunc(s.realPartOfChildren(Todo{ID: id}), active)
+	}
 	host, _ := s.store().(gate.Host)
 	return gate.Accept(ctx, host, root.ID, carried, leader)
 }

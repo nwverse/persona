@@ -2,12 +2,12 @@ package assistant
 
 import (
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -86,16 +86,9 @@ func (v *Supervision) nextParkReading(p Parked, checks []ReviewCheck) (*parkWait
 		return reading, nil
 	}
 	if reading.Count >= 3 {
-		var readings []string
-		for _, r := range v.Reviews {
-			if r.WaitReading == nil {
-				continue
-			}
-			data, _ := json.Marshal(r.WaitReading)
-			readings = append(readings, r.At.Format("2006-01-02T15:04:05Z07:00")+": "+string(data))
-		}
-		data, _ := json.Marshal(reading)
-		return nil, autonomy.Refuse("park_streak_exceeded", true, fmt.Sprintf("Use verdict=needs_user with Change approach / Keep waiting, why_owner, reason, recommend, options and cost_of_waiting. No progress after %d consecutive identical results. Readings: %s; proposed: %s", reading.Count, strings.Join(readings, "; "), data))
+		return nil, gate.StreakExceeded(reading.Count, reading, len(v.Reviews), func(i int) (time.Time, *parkWaitReading) {
+			return v.Reviews[i].At, v.Reviews[i].WaitReading
+		})
 	}
 	if strings.TrimSpace(p.Reason) == strings.TrimSpace(prev.Reason) {
 		return nil, fmt.Errorf("parked refused: no progress: %d consecutive identical results; change approach recommended. This task_review parked reason must differ from the previous reason %q; another Agent turn does not reset the reading", reading.Count, prev.Reason)
@@ -107,8 +100,5 @@ func parkProgressWarning(r *TaskReview) string {
 	if r.WaitReading == nil || r.WaitReading.Count < 2 {
 		return ""
 	}
-	if reminderOnlyPark(r.Evidence) {
-		return fmt.Sprintf("; No progress: %d consecutive identical results; change approach recommended. External event wait: reminder only, no hard re-park limit.", r.WaitReading.Count)
-	}
-	return fmt.Sprintf("; No progress: %d consecutive identical results; change approach recommended. This task_review parked reason must differ from the previous reason. Agent turns do not reset this count.", r.WaitReading.Count)
+	return parkwatch.ProgressWarning(r.WaitReading.Count, reminderOnlyPark(r.Evidence))
 }

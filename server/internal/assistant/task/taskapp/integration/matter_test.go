@@ -21,7 +21,7 @@ func matterReview(t *testing.T, svc *assistant.Service, args string, want string
 	return res.Content[0].Text
 }
 
-func matterSiblings(t *testing.T) (*assistant.Service, *db.DB) {
+func matterSiblings(t *testing.T, inert bool) (*assistant.Service, *db.DB) {
 	t.Helper()
 	database, store := openTerminalTestDB(t)
 	ctx, now := t.Context(), time.Now().UTC()
@@ -32,6 +32,9 @@ func matterSiblings(t *testing.T) (*assistant.Service, *db.DB) {
 			row.PartOf = "root"
 		}
 		mustSeedSetting(t, database.CreateTodo(ctx, row))
+		if inert && id == "second" {
+			continue
+		}
 		mustSeedSetting(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: id, Supervisor: "owner", State: "pending_review", UpdatedAt: now}))
 	}
 	svc := assistant.New(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store }})
@@ -39,7 +42,7 @@ func matterSiblings(t *testing.T) (*assistant.Service, *db.DB) {
 }
 
 func TestMatterLastStepAndSibling(t *testing.T) {
-	svc, database := matterSiblings(t)
+	svc, database := matterSiblings(t, false)
 	ctx := t.Context()
 	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Reviewed the first step","deferred_scope":"Verify the release","follow_up_todo_id":"second"}`, "")
 	result := matterReview(t, svc, `{"todo_id":"second","verdict":"accepted","note":"Reviewed the second step"}`, "continuation_required")
@@ -54,8 +57,14 @@ func TestMatterLastStepAndSibling(t *testing.T) {
 	}
 }
 
+func TestMatterInertSiblingNeedsExplicitCommitment(t *testing.T) {
+	svc, _ := matterSiblings(t, true)
+	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Checked delivery"}`, "continuation_required")
+	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Checked delivery","deferred_scope":"Finish verification","follow_up_todo_id":"second"}`, "")
+}
+
 func TestMatterConcurrentLastSteps(t *testing.T) {
-	svc, database := matterSiblings(t)
+	svc, database := matterSiblings(t, false)
 	ctx := t.Context()
 	start := make(chan struct{})
 	replies := make(chan proto.ToolResult, 2)
@@ -122,6 +131,9 @@ func TestMatterReadonlyReport(t *testing.T) {
 		svc := assistant.New(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store }})
 		report := func(fields string) proto.ToolResult {
 			return callAgentTool(t, svc, "dev-box", "worker", "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"Sample size zero. No discrepancies."`+fields+`}`))
+		}
+		if r := callAgentTool(t, svc, "dev-box", "worker", "report_to_supervisor", json.RawMessage(`{"kind":"blocked","text":"Awaiting access","findings":[]}`)); r.IsError {
+			t.Fatalf("blocked update: %+v", r)
 		}
 		matterReview(t, svc, `{"todo_id":"audit","verdict":"accepted","note":"No issues found"}`, "findings_required")
 		if r := report(""); !r.IsError || !strings.Contains(r.Content[0].Text, "findings_required") {

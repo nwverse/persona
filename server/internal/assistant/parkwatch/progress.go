@@ -1,6 +1,7 @@
 package parkwatch
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -61,4 +62,12 @@ func ReadProgress(text string, evidence, artifacts []string) (string, []string) 
 	}
 
 	return blocker, artifacts
+}
+
+// ProgressWarning distinguishes event reminders from repeated identical waits.
+func ProgressWarning(count int, reminder bool) string {
+	if reminder {
+		return fmt.Sprintf("; No progress: %d consecutive identical results; change approach recommended. External event wait: reminder only, no hard re-park limit.", count)
+	}
+	return fmt.Sprintf("; No progress: %d consecutive identical results; change approach recommended. This task_review parked reason must differ from the previous reason. Agent turns do not reset this count.", count)
 }
