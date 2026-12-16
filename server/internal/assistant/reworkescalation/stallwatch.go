@@ -100,6 +100,7 @@ type StallEvent struct {
 	result    string
 	delivered bool
 	eventID   string
+	roundID   string
 }
 
 // NewStallEvent builds one observation. kind is conclusion/action/promise; text is
@@ -109,6 +110,16 @@ type StallEvent struct {
 func NewStallEvent(kind, text, action, result string, delivered bool, eventID string) StallEvent {
 	return StallEvent{kind: kind, text: text, action: action, result: result, delivered: delivered, eventID: eventID}
 }
+
+// WithRound attaches the independent message/round id. Multiple tool calls in one
+// assistant message are parallel work and must not count as cross-round repeats.
+func (e StallEvent) WithRound(roundID string) StallEvent {
+	e.roundID = roundID
+	return e
+}
+
+// RoundID returns the independent round/message id ("" when the hub did not supply one).
+func (e StallEvent) RoundID() string { return e.roundID }
 
 // Kind returns the event kind.
 func (e StallEvent) Kind() string { return e.kind }
@@ -140,54 +151,72 @@ func (m StallMark) EventIDs() []string { return slicesClone(m.eventIDs) }
 // is deterministic and does not consult wall clock, token or call totals.
 func MarkStalls(events []StallEvent) []StallMark {
 	type cluster struct {
-		typ string
-		key string
-		ids []string
+		typ    string
+		key    string
+		ids    []string
+		rounds map[string]bool
+		count  int // occurrences: distinct rounds when round ids exist, else events
 	}
-	var marks []StallMark
+	var marks []*cluster
 	index := map[string]int{}
-	add := func(typ, key, id string) {
+	add := func(typ, key, id, roundID string) {
 		if key == "" {
 			return // unreadable/empty evidence cannot mark a stall
 		}
 		ck := typ + "\x00" + key
 		if i, ok := index[ck]; ok {
-			m := &marks[i]
-			m.occurrences++
-			if id != "" && !containsString(m.eventIDs, id) {
-				m.eventIDs = append(m.eventIDs, id)
+			c := marks[i]
+			// Parallel tool calls inside one assistant message are one round: count
+			// the round once even when several tool_use ids share the fingerprint.
+			if roundID != "" {
+				if c.rounds[roundID] {
+					if id != "" && !containsString(c.ids, id) {
+						c.ids = append(c.ids, id)
+					}
+					return
+				}
+				c.rounds[roundID] = true
+			}
+			c.count++
+			if id != "" && !containsString(c.ids, id) {
+				c.ids = append(c.ids, id)
 			}
 			return
 		}
+		c := &cluster{typ: typ, key: key, ids: idList(id), rounds: map[string]bool{}}
+		if roundID != "" {
+			c.rounds[roundID] = true
+		}
+		c.count = 1
 		index[ck] = len(marks)
-		marks = append(marks, StallMark{typ: typ, key: key, occurrences: 1, eventIDs: idList(id)})
+		marks = append(marks, c)
 	}
 	for _, ev := range events {
 		switch ev.kind {
 		case EventConclusion:
-			add(MarkRepeatedConclusion, NormalizeSemantic(ev.text), ev.eventID)
+			add(MarkRepeatedConclusion, NormalizeSemantic(ev.text), ev.eventID, ev.roundID)
 		case EventAction:
 			action := NormalizeSemantic(ev.action)
 			if action == "" {
 				action = NormalizeSemantic(ev.text)
 			}
 			result := NormalizeResult(ev.result)
-			// Same operation and the same (normalized) result across events. An empty
+			// Same operation and the same (normalized) result across rounds. An empty
 			// result is missing evidence, not "unchanged": it must not mark.
 			if action != "" && result != "" {
-				add(MarkSameActionSameResult, action+" => "+result, ev.eventID)
+				add(MarkSameActionSameResult, action+" => "+result, ev.eventID, ev.roundID)
 			}
 		case EventPromise:
 			if ev.delivered {
 				continue // a fulfilled promise is real progress, never a mark
 			}
-			add(MarkRepeatedPromiseUnfulfilled, NormalizeSemantic(ev.text), ev.eventID)
+			add(MarkRepeatedPromiseUnfulfilled, NormalizeSemantic(ev.text), ev.eventID, ev.roundID)
 		}
 	}
 	out := make([]StallMark, 0, len(marks))
-	for _, m := range marks {
-		if m.occurrences >= 2 {
-			out = append(out, m)
+	for _, c := range marks {
+		if c.count >= 2 {
+			out = append(out, StallMark{typ: c.typ, key: c.key, occurrences: c.count, eventIDs: slicesClone(c.ids)})
 		}
 	}
 	return out
