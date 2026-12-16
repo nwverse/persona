@@ -316,15 +316,16 @@ func tlsClient(cfg *tls.Config, dial func(context.Context, string, string) (net.
 	}
 }
 
+// directDialAddr rewrites a direct dial address before net.Dialer dials it (identity in production;
+// tests override it in TestMain to resolve RFC 6761 test hostnames without depending on external DNS).
+var directDialAddr = func(addr string) string { return addr }
+
 // directDial dials the hub straight; onConn sees each new connection.
 func directDial(onConn func(net.Conn)) func(context.Context, string, string) (net.Conn, error) {
 	d := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
-	if onConn == nil {
-		return d.DialContext
-	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		raw, err := d.DialContext(ctx, network, addr)
-		if err == nil {
+		raw, err := d.DialContext(ctx, network, directDialAddr(addr))
+		if err == nil && onConn != nil {
 			onConn(raw)
 		}
 		return raw, err

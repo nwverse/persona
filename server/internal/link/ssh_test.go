@@ -45,6 +45,13 @@ func TestMain(m *testing.M) {
 	for _, name := range proxyEnv {
 		_ = os.Unsetenv(name)
 	}
+	// Resolve the synthetic RFC 6761 test host directly to 127.0.0.1 so proxy tests never depend on external DNS.
+	directDialAddr = func(addr string) string {
+		if host, port, err := net.SplitHostPort(addr); err == nil && host == proxyableTestHost {
+			return net.JoinHostPort("127.0.0.1", port)
+		}
+		return addr
+	}
 	os.Exit(m.Run())
 }
 
