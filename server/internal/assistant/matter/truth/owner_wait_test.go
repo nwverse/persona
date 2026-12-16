@@ -121,7 +121,7 @@ func TestPlanLinksAndDeduplication(t *testing.T) {
 }
 
 func TestWaitClaims(t *testing.T) {
-	for _, s := range []string{"Waiting for the user: none", "Not waiting on user approval", "Waiting on owner:\n- None", "等用户：待核实", "ユーザー待ち：なし", "用户待确认：无", "等用户", "We were waiting for user approval."} {
+	for _, s := range []string{"Waiting for the user: none", "Not waiting on user approval", "Waiting on owner:\n- None", "等用户：待核实", "等用户确认：无", "Waiting for user input: none", "~~~\nWaiting for the user: approval\n~~~", "ユーザー待ち：なし", "用户待确认：无", "等用户", "We were waiting for user approval."} {
 		if ClaimsWait(s) {
 			t.Error(s)
 		}

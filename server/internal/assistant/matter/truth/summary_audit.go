@@ -8,14 +8,24 @@ import (
 
 var unsupported atomic.Uint64
 var ownerClaim = regexp.MustCompile(`(?i)^(?:#{1,6}\s*|[-*0-9. )]+)?(?:\*\*)?(?:waiting (?:on|for) (?:the )?(?:user|owner)\b|等(?:待)?用户|用户待确认|ユーザー待ち)(?:\*\*)?[\s:：]*(.*)$`) // i18n-ignore: multilingual summary headings
-var empty = regexp.MustCompile(`(?i)^(?:none\b|no\b|n/a|unknown|unverified|nothing\b|无|暂无|没有|待核实|不确定|未确认|なし|ありません|未確認|0\b)`)                                                // i18n-ignore: negative or uncertain waits
+var empty = regexp.MustCompile(`(?i)(?:^|[:：]\s*|[（(])(?:none\b|no\b|n/a|unknown|unverified|not waiting|nothing\b|无|暂无|没有|待核实|不确定|未确认|无需|无须|なし|ありません|未確認|0\b)`)             // i18n-ignore: negative or uncertain waits
 
-// ClaimsWait requires a positive entry in the wait section. A bare
+// WaitClaim returns the first positive entry in the wait section. A bare
 // heading, a quotation, or an empty or uncertain section proves nothing.
-func ClaimsWait(summary string) bool {
+func WaitClaim(summary string) string {
+	fenced := false
 	heading := false
 	for _, line := range strings.Split(summary, "\n") {
 		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fenced = !fenced
+			heading = false
+			continue
+		}
+		if fenced || strings.HasPrefix(line, ">") {
+			heading = false
+			continue
+		}
 		if line == "" {
 			continue
 		}
@@ -30,13 +40,14 @@ func ClaimsWait(summary string) bool {
 			continue
 		}
 		heading = false
-		value := strings.Trim(line, " -*\t：:") // i18n-ignore: punctuation
-		if value != "" && !empty.MatchString(value) && !strings.ContainsAny(value, "?？") {
-			return true
-		} // i18n-ignore: punctuation
+		value := strings.Trim(line, " -*\t：:")                                             // i18n-ignore: punctuation
+		if value != "" && !empty.MatchString(value) && !strings.ContainsAny(value, "?？") { // i18n-ignore: punctuation
+			return strings.ToLower(strings.Join(strings.Fields(value), " "))
+		}
 	}
-	return false
+	return ""
 }
+func ClaimsWait(summary string) bool { return WaitClaim(summary) != "" }
 
 func (p Projection) Unsupported(summary string) bool {
 	return p.Complete() && len(p.cards) == 0 && ClaimsWait(summary)

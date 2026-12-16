@@ -2,6 +2,7 @@ package prompts
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -39,6 +40,19 @@ func TestFollowUpGoldens(t *testing.T) {
 			t.Error(got)
 		}
 		if got := RenderWaitCorrection(tc.lang); got != tc.wake {
+			t.Error(got)
+		}
+	}
+}
+
+func TestPromiseRecoveryLabelGoldens(t *testing.T) {
+	for _, tc := range []struct{ lang, want string }{
+		{"en", "- a daily check\n- b weekly check\n- c recurring check\n- d follow-up\nOnly the first 4 references are shown."},
+		{"ja", "- a 毎日確認\n- b 毎週確認\n- c 定期確認\n- d フォロー\n先頭の4件のみ表示。"},
+		{"zh-Hans", "- a 每日核查\n- b 每周核查\n- c 定期核查\n- d 跟进\n仅列前 4 条指纹。"},
+	} {
+		got := RenderPromiseRecovery(tc.lang, 5, []string{"a", "b", "c", "d"}, []string{"daily check", "weekly check", "recurring check", "follow-up"})
+		if !strings.HasSuffix(got, tc.want) {
 			t.Error(got)
 		}
 	}

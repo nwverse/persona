@@ -4,7 +4,9 @@ package assistant
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"html"
 	"os"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -463,5 +466,22 @@ func TestCompactRecoveryRetiresHistoricalCardlessReview(t *testing.T) {
 	ask.MessageID = "card"
 	if !acceptRoundWaits(&ask, todo, false, "guided") {
 		t.Fatal("live card lost")
+	}
+}
+
+func TestCompactRecoveryLiveReceipts(t *testing.T) {
+	ctx, st := t.Context(), repositorystore.New(todoTestDB(t))
+	s := newTodoEnv(t, st).s
+	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main", "server" })
+	prepareRecovery(t, s, "server", "main", compactRecoveryData{})
+	scope := fmt.Sprintf("%x", sha256.Sum256([]byte("server/main")))
+	if err := st.ApplyPromiseReceipts(ctx, scope, "main", map[string]string{strings.Repeat("a", 64): "weekly check"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	p := ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "latest", RecoveryOnly: true}
+	for _, got := range []string{s.compactRecoveryContext(ctx, p).Recovery, s.handoffOpenTodos(ctx, "main")} {
+		if !strings.Contains(got, "aaaaaaaaaaaa") {
+			t.Fatalf("missing live receipt: %s", got)
+		}
 	}
 }

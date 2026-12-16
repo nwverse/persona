@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,6 +22,13 @@ type probeHost struct {
 	*fakeHost
 	summary string
 	result  chan string
+}
+
+func (h *probeHost) AuditConversation(context.Context, string, string) (*db.LogicalConversation, error) {
+	return nil, nil
+}
+func (h *probeHost) AuditRead(ctx context.Context, device, method string, params, out any) error {
+	return h.Call(ctx, device, method, params, out)
 }
 
 func (h *probeHost) Call(ctx context.Context, device, method string, params, out any) error {
@@ -33,7 +42,7 @@ func (h *probeHost) AuditWaits(ctx context.Context, mid, sid, text string) { h.r
 
 func TestBoundaryProbe(t *testing.T) {
 	now := time.Now()
-	h := &probeHost{&fakeHost{}, "Waiting for the user: approval", make(chan string, 1)}
+	h := &probeHost{&fakeHost{hasSession: true}, "Waiting for the user: approval", make(chan string, 1)}
 	c := New(h, &maincompact.Book{})
 	ref := maincompact.NewRef("box", "main")
 	for _, items := range [][]proto.Item{nil, {{Kind: proto.KindText, Text: h.summary}}, {{Kind: proto.KindNotice, Compact: &proto.Compact{}, TS: now.Add(-time.Hour)}}} {
@@ -44,6 +53,15 @@ func TestBoundaryProbe(t *testing.T) {
 		}
 	}
 	h.items = []proto.Item{{Kind: proto.KindNotice, Compact: &proto.Compact{}, TS: now}}
+	h.questions = []proto.Interaction{{SessionID: "main"}}
+	c.audit(t.Context(), ref, h, now)
+	h.questions = nil
+	h.hasSession = false
+	c.audit(t.Context(), ref, h, now)
+	if len(h.result) != 0 {
+		t.Fatal("pending interaction or unknown session")
+	}
+	h.hasSession = true
 	observe := func(state string) {
 		c.ObserveSessions(t.Context(), "box", []string{"main"}, []proto.Session{{SessionID: "main", Compaction: &proto.Compaction{State: state, StartedAt: now}}})
 	}
@@ -111,5 +129,31 @@ func TestCorrectOnlyCompleteAndOnce(t *testing.T) {
 	wg.Wait()
 	if calls.Load() != 2 || strings.Contains(string(st.raw), "private-marker") {
 		t.Fatal(calls.Load(), string(st.raw))
+	}
+}
+
+type rotatingProbe struct {
+	*probeHost
+	current *db.LogicalConversation
+}
+
+func (h *rotatingProbe) AuditConversation(context.Context, string, string) (*db.LogicalConversation, error) {
+	return h.current, nil
+}
+func (h *rotatingProbe) AuditRead(ctx context.Context, device, method string, params, out any) error {
+	if device != "physical" || params.(map[string]any)["session_id"] != "active" {
+		return errors.New("stale source")
+	}
+	if method == assistantwire.DeviceAssistantHandoff {
+		h.current.Epoch++
+	}
+	return h.probeHost.AuditRead(ctx, device, method, params, out)
+}
+func TestAuditRejectsRotation(t *testing.T) {
+	now := time.Now()
+	h := &rotatingProbe{&probeHost{&fakeHost{hasSession: true, items: []proto.Item{{Kind: proto.KindNotice, Compact: &proto.Compact{}, TS: now}}}, "Waiting for user approval", make(chan string, 1)}, &db.LogicalConversation{MachineID: "box", SessionID: "main", Epoch: 2, Segments: []logwire.Segment{{MachineID: "physical", SessionID: "active", State: "active"}}}}
+	New(h, &maincompact.Book{}).audit(t.Context(), maincompact.NewRef("box", "main"), h, now)
+	if h.current.Epoch != 3 || len(h.result) != 0 {
+		t.Fatal("audit used a stale or unpinned source")
 	}
 }
