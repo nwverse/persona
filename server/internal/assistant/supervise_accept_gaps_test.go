@@ -46,9 +46,7 @@ func TestAcceptanceGapsRefuseBareAccepted(t *testing.T) {
 			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
 				"verdict": reviewAccepted, "note": "All work is finished", "checks": tc.checks,
 			}))
-			if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
-				t.Fatalf("bare acceptance must refuse an explicit gap: %v", err)
-			}
+			failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap"), "bare acceptance must refuse an explicit gap: %v", err)
 			current := todoNow(s, todo.ID)
 			if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
 				t.Fatalf("refusal mutated task: %+v", current.Supervision)
@@ -81,16 +79,12 @@ func TestAcceptanceGapsDispositions(t *testing.T) {
 			}
 			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields))
 			refuse := disposition == "unrelated decision" || disposition == "invalid follow-up" || disposition == "unrelated scope"
-			if (err != nil) != refuse {
-				t.Fatalf("disposition=%s err=%v", disposition, err)
-			}
+			failSupervisionIf(t, (err != nil) != refuse, "disposition=%s err=%v", disposition, err)
 			current := todoNow(s, todo.ID)
 			if (current.DoneAt == nil) != refuse {
 				t.Fatalf("wrong completion: %+v", current.Supervision)
 			}
-			if !refuse && disposition == "no follow-up" && triageLatestReview(current.Supervision).Note != fields["note"] {
-				t.Fatal("decision not persisted")
-			}
+			failSupervisionIf(t, !refuse && disposition == "no follow-up" && triageLatestReview(current.Supervision).Note != fields["note"], "decision not persisted")
 		})
 	}
 }
@@ -98,9 +92,7 @@ func TestAcceptanceGapsDispositions(t *testing.T) {
 func TestAcceptanceGapsDeferredScopeAliases(t *testing.T) {
 	const criterion = "PR 合并到 master"
 	longEvidence := strings.Repeat("The local observations and detailed evidence remain available. ", 6) + "production sign-off pending"
-	if len(longEvidence) <= 300 {
-		t.Fatal("test evidence must exceed the error's clipped preview")
-	}
+	failSupervisionIf(t, len(longEvidence) <= 300, "test evidence must exceed the error's clipped preview")
 	for _, policy := range []string{orchestrationGuided, orchestrationAutonomous} {
 		for _, scenario := range []string{"long evidence by criterion", "unmet by criterion", "closeout by title", "closeout by notes"} {
 			t.Run(policy+"/"+scenario, func(t *testing.T) {
@@ -128,9 +120,7 @@ func TestAcceptanceGapsDeferredScopeAliases(t *testing.T) {
 					"verdict": reviewAccepted, "checks": checks, "note": "Remaining work transferred to the linked follow-up.",
 					"deferred_scope": scope, "follow_up_todo_id": next.ID,
 				}))
-				if err != nil {
-					t.Fatalf("explicit criterion/follow-up disposition refused: %v", err)
-				}
+				failSupervisionIf(t, err != nil, "explicit criterion/follow-up disposition refused: %v", err)
 				if cur := todoNow(s, todo.ID); cur.DoneAt == nil || cur.Supervision.State != reviewAccepted {
 					t.Fatalf("valid disposition did not accept: %+v", cur.Supervision)
 				}
@@ -166,12 +156,8 @@ func TestAcceptanceGapsDeferredScopeAliasRejectsWrongHandoff(t *testing.T) {
 				if err == nil || todoNow(s, todo.ID).DoneAt != nil || len(todoNow(s, todo.ID).Supervision.Reviews) != before {
 					t.Fatalf("%s follow-up incorrectly covered the gap: err=%v", route, err)
 				}
-				if route == "semantically unrelated" && !strings.Contains(err.Error(), "outstanding acceptance gap") {
-					t.Fatalf("unrelated hand-off failed for the wrong reason: %v", err)
-				}
-				if route != "semantically unrelated" && !strings.Contains(err.Error(), "must be open and linked") {
-					t.Fatalf("%s follow-up failed for the wrong reason: %v", route, err)
-				}
+				failSupervisionIf(t, route == "semantically unrelated" && !strings.Contains(err.Error(), "outstanding acceptance gap"), "unrelated hand-off failed for the wrong reason: %v", err)
+				failSupervisionIf(t, route != "semantically unrelated" && !strings.Contains(err.Error(), "must be open and linked"), "%s follow-up failed for the wrong reason: %v", route, err)
 			})
 		}
 	}
@@ -194,9 +180,7 @@ func TestAcceptanceGapsCriterionAliasDoesNotCoverAnotherCheck(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") || todoNow(s, todo.ID).DoneAt != nil {
 				t.Fatalf("another criterion covered this evidence gap: err=%v", err)
 			}
-			if len(todoNow(s, todo.ID).Supervision.Reviews) != before {
-				t.Fatal("refusal wrote a review")
-			}
+			failSupervisionIf(t, len(todoNow(s, todo.ID).Supervision.Reviews) != before, "refusal wrote a review")
 		})
 	}
 }
@@ -232,9 +216,7 @@ func TestAcceptanceGapsReadFullClippedReport(t *testing.T) {
 	_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
 		"verdict": reviewAccepted, "note": "Verified result", "checks": metChecks(),
 	}))
-	if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
-		t.Fatalf("a Missing line only in the re-fetched full report must gate acceptance: %v", err)
-	}
+	failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap"), "a Missing line only in the re-fetched full report must gate acceptance: %v", err)
 	if cur := todoNow(s, todo.ID); cur.DoneAt != nil || len(cur.Supervision.Reviews) != before {
 		t.Fatal("refusal mutated task or audit")
 	}
@@ -268,19 +250,11 @@ func TestAcceptanceGapsIgnoreTurnsFromOtherRequests(t *testing.T) {
 			}))
 			current := todoNow(s, todo.ID)
 			if tc.wantGap {
-				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
-					t.Fatalf("this task's own Missing report must still gate acceptance: %v", err)
-				}
-				if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
-					t.Fatal("refusal mutated task or audit")
-				}
+				failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap"), "this task's own Missing report must still gate acceptance: %v", err)
+				failSupervisionIf(t, current.DoneAt != nil || len(current.Supervision.Reviews) != before, "refusal mutated task or audit")
 			} else {
-				if err != nil {
-					t.Fatalf("an unrelated turn's Missing report blocked acceptance: %v", err)
-				}
-				if current.DoneAt == nil {
-					t.Fatal("acceptance did not close despite the gap belonging to another request")
-				}
+				failSupervisionIf(t, err != nil, "an unrelated turn's Missing report blocked acceptance: %v", err)
+				failSupervisionIf(t, current.DoneAt == nil, "acceptance did not close despite the gap belonging to another request")
 			}
 		})
 	}
@@ -310,12 +284,8 @@ func TestAcceptanceGapsARKGenericPendingAndJoins(t *testing.T) {
 			}))
 			current := todoNow(s, todo.ID)
 			if tc.gap {
-				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
-					t.Fatalf("gap evidence was accepted: %v", err)
-				}
-				if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
-					t.Fatal("refusal mutated task or audit")
-				}
+				failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap"), "gap evidence was accepted: %v", err)
+				failSupervisionIf(t, current.DoneAt != nil || len(current.Supervision.Reviews) != before, "refusal mutated task or audit")
 			} else if err != nil || current.DoneAt == nil {
 				t.Fatalf("negated pending should accept and close: err=%v done=%v", err, current.DoneAt != nil)
 			}
@@ -347,19 +317,11 @@ func TestAcceptanceGapsARKNegationClauseAndCopulaLessCompletion(t *testing.T) {
 			}))
 			current := todoNow(s, todo.ID)
 			if tc.gap {
-				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
-					t.Fatalf("contrast-clause gap was accepted: %v", err)
-				}
-				if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
-					t.Fatal("refusal mutated task or audit")
-				}
+				failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap"), "contrast-clause gap was accepted: %v", err)
+				failSupervisionIf(t, current.DoneAt != nil || len(current.Supervision.Reviews) != before, "refusal mutated task or audit")
 			} else {
-				if err != nil {
-					t.Fatalf("copula-less completion refused: %v", err)
-				}
-				if current.DoneAt == nil {
-					t.Fatal("completion evidence did not close the task")
-				}
+				failSupervisionIf(t, err != nil, "copula-less completion refused: %v", err)
+				failSupervisionIf(t, current.DoneAt == nil, "completion evidence did not close the task")
 			}
 		})
 	}
@@ -381,9 +343,7 @@ func TestAcceptanceGapsWaitingLineDispositions(t *testing.T) {
 			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields)); err != nil {
 				t.Fatalf("valid %s disposition for a Waiting line refused: %v", disposition, err)
 			}
-			if todoNow(s, todo.ID).DoneAt == nil {
-				t.Fatalf("%s disposition did not close the task", disposition)
-			}
+			failSupervisionIf(t, todoNow(s, todo.ID).DoneAt == nil, "%s disposition did not close the task", disposition)
 		})
 	}
 }
@@ -398,9 +358,7 @@ func TestAcceptanceGapsOnlyCurrentReport(t *testing.T) {
 		t.Run(reply, func(t *testing.T) {
 			s, _, todo := acceptanceGapTask(t, reply)
 			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks()}))
-			if err != nil {
-				t.Fatalf("historical or settled report blocked: %v", err)
-			}
+			failSupervisionIf(t, err != nil, "historical or settled report blocked: %v", err)
 		})
 	}
 }
@@ -420,13 +378,9 @@ func TestAcceptanceGapsPreserveUnmetCheckAudit(t *testing.T) {
 					fields["note"] = "Remaining criterion transferred to the linked task."
 				}
 				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields))
-				if err != nil {
-					t.Fatal(err)
-				}
+				requireSupervisionOK(t, err)
 				saved := triageLatestReview(todoNow(s, todo.ID).Supervision)
-				if len(saved.Checks) != 2 || saved.Checks[0].Met {
-					t.Fatalf("unmet audit lost: %+v", saved)
-				}
+				failSupervisionIf(t, len(saved.Checks) != 2 || saved.Checks[0].Met, "unmet audit lost: %+v", saved)
 			})
 		}
 	}
@@ -468,9 +422,7 @@ func TestAcceptanceGapsCompletionWordingIsNotGap(t *testing.T) {
 			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks})); err != nil {
 				t.Fatal(err)
 			}
-			if todoNow(s, todo.ID).DoneAt == nil {
-				t.Fatal("completed work was not accepted")
-			}
+			failSupervisionIf(t, todoNow(s, todo.ID).DoneAt == nil, "completed work was not accepted")
 		})
 	}
 }
@@ -485,13 +437,9 @@ func TestAcceptanceGapsPendingStatesRejectMetCheck(t *testing.T) {
 				checks[0].Evidence = evidence
 				before := len(todoNow(s, todo.ID).Supervision.Reviews)
 				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks, "note": "All work is finished"}))
-				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
-					t.Fatalf("unfinished evidence was accepted: %q: %v", evidence, err)
-				}
+				failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap"), "unfinished evidence was accepted: %q: %v", evidence, err)
 				cur := todoNow(s, todo.ID)
-				if cur.DoneAt != nil || len(cur.Supervision.Reviews) != before {
-					t.Fatal("refused acceptance mutated task or audit")
-				}
+				failSupervisionIf(t, cur.DoneAt != nil || len(cur.Supervision.Reviews) != before, "refused acceptance mutated task or audit")
 			})
 		}
 	}
@@ -508,22 +456,16 @@ func TestAcceptanceGapsDeclineRequiresRationale(t *testing.T) {
 			for _, ending := range []string{"", ".", ".   ", ";   ", "; Reason:   "} {
 				note := "No follow-up: " + checks[0].Criterion + ending
 				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks, "note": note}))
-				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
-					t.Fatalf("reason-free decline accepted: %q: %v", note, err)
-				}
+				failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap"), "reason-free decline accepted: %q: %v", note, err)
 				cur := todoNow(s, todo.ID)
-				if cur.DoneAt != nil || len(cur.Supervision.Reviews) != before {
-					t.Fatal("refused decline changed the task or audit")
-				}
+				failSupervisionIf(t, cur.DoneAt != nil || len(cur.Supervision.Reviews) != before, "refused decline changed the task or audit")
 			}
 			note := "No follow-up: " + checks[0].Criterion + ". Reason: The experiment was retired."
 			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks, "note": note})); err != nil {
 				t.Fatal(err)
 			}
 			saved := triageLatestReview(todoNow(s, todo.ID).Supervision)
-			if len(saved.Checks) != 2 || saved.Checks[0].Met || saved.Checks[0].Evidence != "Not run" {
-				t.Fatalf("unmet audit changed: %+v", saved)
-			}
+			failSupervisionIf(t, len(saved.Checks) != 2 || saved.Checks[0].Met || saved.Checks[0].Evidence != "Not run", "unmet audit changed: %+v", saved)
 		})
 	}
 }
@@ -546,18 +488,14 @@ func TestAcceptLandingGuardsWired(t *testing.T) {
 	}
 	s0, _, t0 := acceptanceGapTask(t, "done.") // default off: goal-only task closes as before
 	setBriefGoal(t, s0, t0.ID, "merge upstream")
-	if err := review(s0, t0.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks()}); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, review(s0, t0.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks()}))
 	s, _, todo := acceptanceGapTask(t, "local commit.") // G1 on, goal demands merge, no PR
 	setSettings(t, s, func(v *Settings) { v.AcceptGoalLandingCheck = ptr(true) })
 	setBriefGoal(t, s, todo.ID, "可合入上游")
 	if err := review(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": "local", "checks": metChecks()}); err == nil || !strings.Contains(err.Error(), "goal landing not evidenced") {
 		t.Fatalf("G1 refusal: %v", err)
 	}
-	if todoNow(s, todo.ID).DoneAt != nil {
-		t.Fatal("refusal closed task")
-	}
+	failSupervisionIf(t, todoNow(s, todo.ID).DoneAt != nil, "refusal closed task")
 	next := createRequestAndPiece(t, s, "conv1", "Push and PR", "", todo.ID, nil) // follow-up remedy passes
 	if err := review(s, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks(), "deferred_scope": "Push and PR", "follow_up_todo_id": next.ID}); err != nil {
 		t.Fatal(err)
@@ -580,9 +518,7 @@ func multiScopeReviewTask(t *testing.T, title, prompt string, doneWhen []string,
 		"expect_minutes": 30,
 	}
 	raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{taskSpec}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	if _, err := s.toolTaskPlan(context.Background(), "conv1", raw); err != nil {
 		t.Fatal(err)
 	}
