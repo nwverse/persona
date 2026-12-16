@@ -37,6 +37,11 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "why"
         ],
         "properties": {
+          "task_type": {
+            "type": "string",
+            "enum": ["architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"],
+            "description": "Current deliverable only, independent of tier. Distinguish ordinary research from a complex cross-system plan. Reassess at each stage. Omit if uncertain."
+          },
           "title": {
             "type": "string",
             "description": "{{if eq .Lang "en"}}English card title, under 20 chars.{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese card title, <20 chars.{{end}}"

@@ -53,6 +53,7 @@ type PlanReroute struct {
 
 // PlanTask is one task of a plan, as the assistant proposed it and the user may have edited it.
 type PlanTask struct {
+	TaskType     string             `json:"task_type,omitempty"`
 	run          *db.TodoRun        // observed before dispatch; late results must belong to this attempt
 	ModelAliases proto.ModelAliases `json:"model_aliases,omitempty"`
 	Placement    *placement         `json:"placement,omitempty"`
