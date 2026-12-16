@@ -5,9 +5,9 @@
 package model
 
 import (
-	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -32,16 +32,66 @@ type Text struct{ text string }
 
 func (t Text) Wire() string { return t.text }
 
-// Match a value or a recognizable credential, not a reason such as
-// token_expired or the last letters of a word such as disk-full.
-var credential = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:` +
-	`(?:authorization|(?:access|refresh|id)?token|(?:client)?secret|password|passwd|(?:api|access)?key|cookie|credentials?|signature|pwd|auth|session)["']?\s*[:=]\s*\S|` +
-	`(?:bearer|basic|ssh-rsa)\s+\S|(?:begin\s+)?(?:[a-z]+ )?private key\b|` +
-	`(?:sk-|gh[pso]_|github_pat_|glpat-|xox[a-z]-)[a-z0-9_-]{6,}|akia[a-z0-9]{16}|eyj[a-z0-9_-]{5,}\.[a-z0-9_-]+\.[a-z0-9_-]+)`)
+// Only inspect word starts. In particular, the tail of "disk-full" is
+// not a key prefix and "token_expired" does not carry a token value.
+func hasCredential(raw string) bool {
+	lower := strings.ToLower(raw)
+	boundary := true
+	for i, r := range lower {
+		if boundary && unicode.IsLetter(r) && credentialAt(lower[i:]) {
+			return true
+		}
+		boundary = !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}
+	return false
+}
+
+func credentialAt(s string) bool {
+	for _, key := range []string{"authorization", "token", "accesstoken", "refreshtoken", "idtoken", "secret", "clientsecret", "password", "passwd", "apikey", "accesskey", "cookie", "credential", "credentials", "signature", "pwd", "key", "auth", "session"} {
+		if tail, ok := strings.CutPrefix(s, key); ok {
+			tail = strings.TrimLeft(tail, "\"' ")
+			if len(tail) > 1 && (tail[0] == '=' || tail[0] == ':') && strings.TrimSpace(tail[1:]) != "" {
+				return true
+			}
+		}
+	}
+	for _, prefix := range []string{"bearer ", "basic ", "ssh-rsa ", "private key"} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	for _, prefix := range []string{"sk-", "ghp_", "ghs_", "gho_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-"} {
+		if tail, ok := strings.CutPrefix(s, prefix); ok && payloadLength(tail) >= 6 {
+			return true
+		}
+	}
+	if strings.HasPrefix(s, "akia") && payloadLength(s[4:]) >= 16 {
+		return true
+	}
+	if strings.HasPrefix(s, "eyj") {
+		// All three JWT components must be present.
+		n := payloadLength(s)
+		if n >= 8 && n < len(s) && s[n] == '.' {
+			rest := s[n+1:]
+			m := payloadLength(rest)
+			return m > 0 && m < len(rest) && rest[m] == '.' && payloadLength(rest[m+1:]) > 0
+		}
+	}
+	return false
+}
+
+func payloadLength(s string) int {
+	for i, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return i
+		}
+	}
+	return len(s)
+}
 
 func ParseText(raw string) Text {
 	raw = strings.Join(strings.Fields(strings.ToValidUTF8(strings.ReplaceAll(raw, "\x00", ""), "")), " ")
-	if credential.MatchString(raw) {
+	if hasCredential(raw) {
 		return Text{"[redacted]"}
 	}
 	if strings.Contains(raw, "://") && strings.Contains(raw, "@") {
