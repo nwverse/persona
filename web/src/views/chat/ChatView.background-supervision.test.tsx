@@ -4,13 +4,18 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item, Session } from "../../lib/types";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
+import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope } from "../../lib/ui-placements-wire";
+import { NARROW } from "../../lib/viewport";
 import { initI18n, t } from "../../i18n";
+import { CONVERSATION_CHROME_REGION, CONVERSATION_RUNNING_STATUS_BAR } from "./conversation-chrome-placements";
 
 await initI18n("zh-Hans");
 
+const media = vi.hoisted(() => new Set<string>());
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
-  g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  g.matchMedia = (query: string) => ({ get matches() { return media.has(query); }, addEventListener() {}, removeEventListener() {} });
   g.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   g.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
 });
@@ -18,9 +23,14 @@ vi.hoisted(() => {
 const captured = vi.hoisted(() => ({
   session: { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle", state: "idle" } as Session,
   conn: "online" as "online" | "connecting" | "offline",
+  placements: undefined as PublicPlacements | undefined,
 }));
 const transcript = vi.hoisted(() => ({ items: [] as Item[], loading: false, error: "", hasMore: false, streaming: "", streamEnded: false, streamEndedThrough: undefined as number | undefined }));
 vi.mock("./useTranscript", () => ({ useTranscript: () => transcript }));
+vi.mock("../../lib/ui-placements-client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/ui-placements-client")>()),
+  usePublicUIPlacements: () => captured.placements,
+}));
 vi.mock("../../lib/store", async (importOriginal) => {
   const store = await importOriginal<typeof import("../../lib/store")>();
   return {
@@ -44,7 +54,10 @@ const flush = async () => {
   for (let i = 0; i < 6; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
 beforeEach(async () => {
+  media.clear();
   localStorage.clear();
+  captured.conn = "online";
+  captured.placements = undefined;
   captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle", state: "idle" } as Session;
   const { setOutbox } = await import("../../lib/store");
   for (const key of Object.keys((await import("../../lib/store")).getState().outbox)) setOutbox(key, []);
@@ -253,4 +266,173 @@ describe("Assistant background supervision composer (#21177)", () => {
     expect(bar?.querySelector('[data-testid="reply-translate"]'), "translate button").not.toBeNull();
   });
 
+});
+
+function hideRunningStatusBarPlacements(): PublicPlacements {
+  const region_id = uIPlacementRegionID(CONVERSATION_CHROME_REGION);
+  const baselineEntries = [
+    { id: uIPlacementID(CONVERSATION_RUNNING_STATUS_BAR), visibility: "pinned" as const, binding: { hosts: ["web" as const] } },
+  ];
+  const hiddenEntries = [{ id: uIPlacementID(CONVERSATION_RUNNING_STATUS_BAR), visibility: "hidden" as const }];
+  return {
+    layout: {
+      owner: { kind: "hub_public", hub_scope: "test-hub", manager_id: uIPlacementManagerID("assistant") },
+      revision: uIPlacementRevision("rev-hide-running-bar"),
+      baseline: [{ scope: uIPlacementScope("global"), region_id, entries: baselineEntries }],
+      overrides: [
+        { scope: uIPlacementScope("web:regular"), region_id, entries: hiddenEntries },
+        { scope: uIPlacementScope("web:compact"), region_id, entries: hiddenEntries },
+      ],
+    },
+    recommendation: {
+      digest: "digest-hide-running-bar",
+      baseline: [{ scope: uIPlacementScope("global"), region_id, entries: baselineEntries }],
+    },
+  };
+}
+
+describe("host-protected background Stop fallback (#33413)", () => {
+  const fallbackWrap = () => host.querySelector<HTMLElement>("[data-background-stop-fallback]");
+  const fallbackStop = () => host.querySelector<HTMLButtonElement>('[data-background-stop-fallback] [data-testid="composer-stop"]');
+  const dockInterrupt = () => host.querySelector<HTMLButtonElement>(`[data-running-status] button[aria-label="${t("chat-runningstatusbar.interrupt")}"]`);
+  const visible = (el: Element | null) => el !== null && !el.closest('[hidden], [aria-hidden="true"]');
+
+  it("keeps Stop clickable in an embedded conversation when RunningStatusBar is hidden, then hides it on settle or missing permission", async () => {
+    let resolveInterrupt!: (res: Response) => void;
+    const fetchMock = vi.fn((url: string | URL | Request, _init?: RequestInit) => String(url).endsWith("/interrupt")
+      ? new Promise<Response>((resolve) => { resolveInterrupt = resolve; })
+      : Promise.resolve(new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })));
+    vi.stubGlobal("fetch", fetchMock);
+    captured.placements = hideRunningStatusBarPlacements();
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
+      status: "working", state: "working", assistant: true,
+      capabilities: { send: true, interrupt: true },
+    } as Session;
+    transcript.items = [
+      { id: "bg#0", seq: 1, role: "user", kind: "text", text: "Check the report.", source: { kind: "supervision" } },
+    ];
+    transcript.streaming = "Checking report status...";
+    const render = () => act(() => root.render(<ChatView mid="hub" sid="c1" embedded />));
+    render();
+    await flush();
+
+    expect(host.querySelector("[data-running-status]")).toBeNull();
+    expect(visible(fallbackStop())).toBe(true);
+    expect(host.querySelectorAll('[data-testid="composer-stop"]')).toHaveLength(1);
+
+    act(() => fallbackStop()!.click());
+    // A second click while the interrupt request is in flight cannot send a duplicate POST.
+    act(() => fallbackStop()?.click());
+    await flush();
+    const stops = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/v1/sessions/hub/c1/interrupt"));
+    expect(stops()).toHaveLength(1);
+    expect(stops()[0][1]?.method).toBe("POST");
+
+    await act(async () => resolveInterrupt(new Response('{"settled":true}', { status: 200, headers: { "Content-Type": "application/json" } })));
+    await flush();
+
+    // Disappears when the background round settles.
+    transcript.streaming = "";
+    transcript.streamEnded = true;
+    captured.session = { ...captured.session, status: "idle", state: "idle" };
+    render();
+    await flush();
+    expect(fallbackStop()).toBeNull();
+
+    // Reappears only when active again, and disappears when interrupt capability is revoked.
+    transcript.streaming = "Checking report status again...";
+    transcript.streamEnded = false;
+    captured.session = { ...captured.session, status: "working", state: "working", capabilities: { send: true, interrupt: true } };
+    render();
+    await flush();
+    expect(visible(fallbackStop())).toBe(true);
+
+    captured.session = { ...captured.session, capabilities: { send: true, interrupt: false } };
+    render();
+    await flush();
+    expect(fallbackStop()).toBeNull();
+  });
+
+  it("keeps Stop clickable outside a collapsed narrow composer during streaming/status lag when RunningStatusBar is hidden", async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      new Response('{"settled":true}', { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    media.add(NARROW);
+    captured.placements = hideRunningStatusBarPlacements();
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
+      status: "idle", state: "idle", assistant: true, background_working: true,
+      capabilities: { send: true, interrupt: true },
+    } as Session;
+    transcript.items = [
+      { id: "bg#0", seq: 1, role: "user", kind: "text", text: "Check the report.", source: { kind: "supervision" } },
+    ];
+    transcript.streaming = "Streaming while session row still reports idle...";
+
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+
+    expect(host.querySelector("[data-composer-collapsed-bar]")).not.toBeNull();
+    expect(host.querySelector("[data-running-status]")).toBeNull();
+    expect(visible(fallbackStop())).toBe(true);
+    expect(fallbackWrap()?.closest("[data-collapsible-composer]")).toBeNull();
+
+    act(() => fallbackStop()!.click());
+    await flush();
+    const stops = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/v1/sessions/hub/c1/interrupt"));
+    expect(stops).toHaveLength(1);
+    expect(stops[0][1]?.method).toBe("POST");
+  });
+
+  it("keeps Stop clickable when RunningStatusBar is visible but returns WaitingView during an active background round", async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      new Response('{"settled":true}', { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    captured.placements = undefined;
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
+      status: "working", state: "working", state_since: "2026-11-13T01:00:00Z", assistant: true,
+      background_working: true, background_waiting: true,
+      background: [{ id: "m1", kind: "monitor", description: "Waiting for checks", started_at: "2026-11-13T01:00:00Z" }],
+      capabilities: { send: true, interrupt: true },
+    } as Session;
+    transcript.items = [
+      { id: "bg#0", seq: 1, role: "user", kind: "text", text: "Check the report.", source: { kind: "supervision" } },
+    ];
+    transcript.streaming = "Streaming while monitor wait line is present...";
+
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+
+    expect(host.querySelector('[data-running-status="on"][data-running-background="waiting"]')).not.toBeNull();
+    expect(dockInterrupt()).toBeNull();
+    expect(visible(fallbackStop())).toBe(true);
+
+    act(() => fallbackStop()!.click());
+    await flush();
+    const stops = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/v1/sessions/hub/c1/interrupt"));
+    expect(stops).toHaveLength(1);
+    expect(stops[0][1]?.method).toBe("POST");
+  });
+
+  it("does not render a duplicate fallback StopButton when RunningStatusBar is visible and not in WaitingView", async () => {
+    captured.placements = undefined;
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
+      status: "working", state: "working", assistant: true,
+      capabilities: { send: true, interrupt: true },
+    } as Session;
+    transcript.items = [
+      { id: "bg#0", seq: 1, role: "user", kind: "text", text: "Check the report.", source: { kind: "supervision" } },
+    ];
+    transcript.streaming = "Checking report status...";
+
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+
+    expect(dockInterrupt()).not.toBeNull();
+    expect(fallbackWrap()).toBeNull();
+    expect(host.querySelector('[data-testid="composer-stop"]')).toBeNull();
+  });
 });
