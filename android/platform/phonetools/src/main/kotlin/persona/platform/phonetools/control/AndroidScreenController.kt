@@ -347,6 +347,113 @@ internal class AndroidScreenController(
         }
     }
 
+    override suspend fun pasteVerified(
+        ref: String?,
+        snapshotId: String?,
+        expectedSha256: String,
+        expectedNonce: String?,
+        authorize: (ActionRiskContext) -> Boolean,
+    ): ActionOutcome = withContext(Dispatchers.IO) {
+        val failed = ActionOutcome.Failed("Verified paste unavailable; hand to user")
+        if (!SafePaste.validHash(expectedSha256)) return@withContext ActionOutcome.Failed("invalid_params")
+        val a11y = requireA11y()
+        // Hard provenance gate: the write ledger must contain this exact
+        // digest/nonce from a Persona clipboard write in this process.
+        if (!ClipboardProvenanceLedger.shared.verify(expectedSha256, expectedNonce)) {
+            return@withContext ActionOutcome.Failed("clipboard_not_written_by_persona")
+        }
+        // Best-effort live-clip check. Android 10+ may deny clipboard reads while
+        // the app is backgrounded/virtual-display; in that case the post-paste
+        // field readback below is the authoritative integrity check. A readable
+        // clip that already mismatches fails immediately.
+        val liveHash = withContext(Dispatchers.Main.immediate) {
+            SafePaste.currentClipSha256(context)
+        }
+        if (liveHash != null && !liveHash.equals(expectedSha256.trim().lowercase(), ignoreCase = true)) {
+            return@withContext ActionOutcome.Failed("clipboard_hash_mismatch")
+        }
+        val entry = ref?.takeIf { it.isNotBlank() && snapshotId != null }
+            ?.let { resolveNode(it, snapshotId!!) }
+        val root = entry?.node ?: resolveEditableNode(null, snapshotId)
+        val target = SafePaste.pasteTargetNode(root, ::findEditableDescendant)
+            ?: return@withContext ActionOutcome.Failed("No paste-capable focused field found")
+        if (!target.isEnabled || !target.isVisibleToUser || target.isSensitiveField()) {
+            return@withContext ActionOutcome.Failed("Paste target is not a safe non-sensitive field")
+        }
+        val label = target.targetLabel()
+        val risk = ActionRiskContext(
+            "paste", label, target.viewIdResourceName.orEmpty(),
+            target.packageName?.toString().orEmpty(), emptyList(),
+        )
+        if (!authorize(risk)) return@withContext ActionOutcome.Failed("paste refused by safety gate")
+        try {
+            // The outer catch turns a focus failure into the closed failure outcome.
+            if (!target.isFocused) {
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            }
+            val pasted = if (SafePaste.supportsPaste(target)) {
+                target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            } else {
+                pasteViaSystemMenu(a11y, target)
+            }
+            if (!pasted) return@withContext ActionOutcome.Failed("ACTION_PASTE was not accepted")
+            delay(TEXT_SETTLE_MS)
+            // End-to-end integrity check: the text now in the field must hash to
+            // the proof. A mismatch means the clip changed or the wrong field got
+            // the paste; report failure without repeating.
+            val readback = runCatching {
+                target.refresh()
+                target.text?.toString()
+            }.getOrNull()
+            if (readback != null) {
+                val actual = ClipboardProvenanceLedger.sha256Hex(readback.toByteArray(Charsets.UTF_8))
+                if (!actual.equals(expectedSha256.trim().lowercase(), ignoreCase = true)) {
+                    return@withContext ActionOutcome.Failed("paste_readback_hash_mismatch")
+                }
+            }
+            ActionOutcome.Ok("Pasted verified text")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: RuntimeException) {
+            failed
+        }
+    }
+
+    /**
+     * Fallback for custom fields without ACTION_PASTE: long-press the field and
+     * activate the system Paste menu node. Only the system menu item is used;
+     * IME clipboard candidates/keys are never tapped.
+     */
+    private suspend fun pasteViaSystemMenu(a11y: PhoneControlAccessibilityService, target: AccessibilityNodeInfo): Boolean {
+        val ok = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) }.getOrDefault(false)
+        if (!ok) return false
+        delay(LONG_PRESS_SETTLE_MS)
+        val menuNode = collectWindowNodes(a11y)
+            .firstOrNull { SafePaste.isPasteMenuNode(it) }
+            ?: return false
+        val clicked = runCatching { menuNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        if (clicked) delay(TEXT_SETTLE_MS)
+        return clicked
+    }
+
+    private fun collectWindowNodes(a11y: PhoneControlAccessibilityService): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        runCatching { a11y.rootInActiveWindow }?.getOrNull()?.let { roots.add(it) }
+        runCatching { a11y.windowsOnDisplay(activeDisplayId) }.getOrNull()
+            ?.forEach { w -> runCatching { w.root }.getOrNull()?.let { roots.add(it) } }
+        val out = mutableListOf<AccessibilityNodeInfo>()
+        val queue = ArrayDeque(roots)
+        var visited = 0
+        while (queue.isNotEmpty() && visited++ < 400) {
+            val node = queue.removeFirst()
+            out.add(node)
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return out
+    }
+
     override suspend fun fillVerificationCode(
         ref: String?,
         snapshotId: String?,

@@ -529,6 +529,7 @@ class PhoneControlRuntime(
             "session",
             "otp_consume",
             "fill_verification_code",
+            "safe_paste",
         )
     }
 }
