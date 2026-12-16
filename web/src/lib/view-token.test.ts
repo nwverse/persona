@@ -105,12 +105,23 @@ describe("temporary read-only view tokens", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(openLinkedToken("jv_expired_link")).rejects.toMatchObject({ status: 401 });
+    await openLinkedToken("jv_expired_link");
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(getToken()).toBe("jd_valid_now");
     expect(isTemporaryViewSession()).toBe(false);
     expect(getTemporaryViewToken()).toBe("");
+  });
+
+  it("reports an expired view link after a transient check without signing out", async () => {
+    setPairedToken("jd_saved", "dev_saved");
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(jsonResp(500, { error: "busy" }))
+      .mockResolvedValueOnce(jsonResp(401, { error: "invalid token" })));
+    await expect(openLinkedToken("jv_expired_link")).rejects.toMatchObject({ status: 401 });
+    expect(getToken()).toBe("jd_saved");
+    expect(localStorage.getItem("persona.tokenId")).toBe("dev_saved");
+    expect(localStorage.getItem("persona.lastSignOut")).toBeNull();
   });
 
   it("keeps the persistent credential when both checks fail with a non-auth server error", async () => {

@@ -77,7 +77,7 @@ export async function pair(input: string): Promise<void> {
   if (t.startsWith("jd_")) {
     // Resolve the caller on the same hub. Never exchange an existing device for a new one.
     const replaces = storedCredentials().tokenId || unrevokedTokenId();
-    type Devices = { current?: string; tokens?: { id: string; kind: string }[] };
+    type Devices = { current?: string; tokens?: { id: string; kind: string; revoked_at?: string }[] };
     const devices = await api<Devices>("/auth/tokens", { token: t }).catch((err): Devices => {
       // Older hubs and restricted devices may not expose the device list.
       if (err instanceof ApiError && (err.status === 404 || err.status === 403)) return {};
@@ -86,8 +86,9 @@ export async function pair(input: string): Promise<void> {
     const current = devices.current;
     setPairedToken(t, current || undefined);
     if (!current) return;
-    const web = (id: string) => devices.tokens?.some(d => d.id === id && d.kind === "web");
-    if (replaces && replaces !== current && web(current) && web(replaces)) {
+    const web = (id: string) => devices.tokens?.some(d => d.id === id && d.kind === "web" && !d.revoked_at);
+    if (replaces && replaces !== current && web(replaces)) {
+      if (!web(current)) return;
       // Retire only the previous browser, after the new credential is safely stored.
       if (storedCredentials().token !== t) return;
       try {
@@ -145,12 +146,9 @@ export async function openLinkedToken(token: string): Promise<void> {
     }
   };
   let state = await check();
-  if (!viewLink) {
-    if (state !== "valid") await pair(token);
-    return;
-  }
+  if (state === "valid") return;
+  if (!viewLink) return pair(token);
 
-  // Validate the link separately, even when the signed-in browser can open the destination.
   // A link rejection says nothing about the persistent credential.
   const clearRejected = () => {
     if (storedCredentials().token === persistent) setToken("", undefined, "linked_token_auth_failed");

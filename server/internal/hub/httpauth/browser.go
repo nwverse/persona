@@ -95,15 +95,16 @@ func BrowserWriteReason(err error) string {
 
 // Headers are untrusted and can contain secrets. Emit only their relationship to Host.
 func BrowserRefusal(r *http.Request, reason string) string {
-	relation := func(value string) string {
-		if value == "" {
+	relation := func(raw, value string) string {
+		if raw == "" {
 			return "absent"
 		}
-		if strings.EqualFold(value, r.Host) {
+		if value != "" && strings.EqualFold(value, r.Host) {
 			return "match"
 		}
 		return "different"
 	}
+	rawOrigin, forwarded := r.Header.Get("Origin"), r.Header.Get("X-Forwarded-Host")
 	return fmt.Sprintf("browser sign-in refused reason=%s host_present=%t origin=%s forwarded_host=%s",
-		reason, r.Host != "", relation(originHost(r.Header.Get("Origin"))), relation(r.Header.Get("X-Forwarded-Host")))
+		reason, r.Host != "", relation(rawOrigin, originHost(rawOrigin)), relation(forwarded, forwarded))
 }

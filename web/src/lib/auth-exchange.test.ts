@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, handleUnauthorized, HubUnreachableError } from "./api";
-import { pair } from "./auth";
+import { keepUnrevoked, pair, unrevokedTokenId } from "./auth";
 import { storeCredentials, storedCredentials } from "./compatibility";
 
 // Exercise the real REST client and credential writer: a successful /machines check does not mean the
@@ -113,4 +113,15 @@ it.each([
   expect(storedCredentials()).toEqual({ token: "jd_browser", tokenId: "current" });
   expect(fetcher).toHaveBeenCalledTimes(revoke ? 3 : 2);
   if (revoke) expect(fetcher.mock.calls[2]).toMatchObject(["/api/v1/auth/tokens/old", { method: "DELETE" }]);
+});
+
+it.each(["phone", "revoked"])("skips unnecessary revocation for %s", async scenario => {
+  keepUnrevoked("old");
+  fetcher.mockResolvedValueOnce(Response.json({ current: "current", tokens: [
+    { id: "current", kind: scenario === "phone" ? "phone" : "web" },
+    { id: "old", kind: "web", revoked_at: scenario === "revoked" ? "2026-01-01T00:00:00Z" : null },
+  ] }));
+  await pair("jd_browser");
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(unrevokedTokenId()).toBe(scenario === "phone" ? "old" : "");
 });

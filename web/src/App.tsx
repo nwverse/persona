@@ -255,9 +255,10 @@ export function App() {
     } catch (err) {
       const msg = errorText(err);
       const invalid = (err instanceof ApiError && (err.status === 401 || err.status === 403)) || msg === "invalid token";
-      if (viewLink && invalid && getToken()) toast(t("app.view_link_expired"), "error");
-      setLinkError(invalid ? t(viewLink ? "app.view_link_expired" : "app.link_token_invalid") : msg);
-      setAuthed(Boolean(getToken())); // still signed in from before: stay in
+      const signedIn = Boolean(getToken());
+      if (signedIn && viewLink && invalid) toast(t("app.view_link_expired"), "error");
+      if (!signedIn) setLinkError(invalid ? t(viewLink ? "app.view_link_expired" : "app.link_token_invalid") : msg);
+      setAuthed(signedIn);
     } finally {
       joinInFlight.current = false;
       setJoining(false);

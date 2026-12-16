@@ -13,6 +13,7 @@ func TestBrowserLoginOriginDiagnostics(t *testing.T) {
 	}{
 		{"https://example.com:8443", "", "same-origin", "application/json", ""},
 		{"https://example.com:8443", "example.com:8443", "same-origin", "application/json", ""},
+		{"https://", "other.example", "same-origin", "application/json", "origin_mismatch"},
 		{"https://other.example", "other.example", "same-origin", "application/json", "origin_mismatch"},
 		{"https://example.com:8443", "other.example", "cross-site", "application/json", "fetch_site"},
 		{"chrome-extension://abcdefghijklmnopabcdefghijklmnop", "other.example", "cross-site", "text/plain", "content_type"},
@@ -35,7 +36,7 @@ func TestBrowserLoginOriginDiagnostics(t *testing.T) {
 			t.Fatalf("expected %s, got %s: %v", tc.reason, code, err)
 		}
 		got := BrowserRefusal(r, BrowserWriteReason(err))
-		if !strings.Contains(got, "forwarded_host=different") || strings.Contains(got, "example") || strings.Contains(got, "private-marker") {
+		if strings.Contains(got, "origin=absent") || !strings.Contains(got, "forwarded_host=different") || strings.Contains(got, "example") || strings.Contains(got, "private-marker") {
 			t.Fatalf("unexpected refusal: %q", got)
 		}
 	}
