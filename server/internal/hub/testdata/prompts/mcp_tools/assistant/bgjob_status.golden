@@ -1,0 +1,16 @@
+{
+  "name": "bgjob_status",
+  "description": "Read your job’s last observation and incident.",
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "job_id"
+    ],
+    "properties": {
+      "job_id": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  }
+}

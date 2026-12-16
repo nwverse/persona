@@ -104,3 +104,9 @@ type Job struct {
 }
 
 type TodoID string
+
+// Caller carries the verified conversation and trust verdicts for one tool call.
+type Caller struct {
+	Session                               SupervisorID
+	Main, Leader, Guest, Trusted, Tainted bool
+}

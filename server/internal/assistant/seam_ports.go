@@ -1,6 +1,9 @@
 package assistant
 
 import (
+	"context"
+	"github.com/nwverse/persona/server/internal/assistant/bgjob"
+	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"net/http"
 	"runtime/debug"
 
@@ -42,4 +45,39 @@ type seamDefects struct{ s *Service }
 
 func (d seamDefects) Report(r *http.Request, err defect.Defect) {
 	d.s.logf("assistant: defect on %s: %v\n%s", r.Pattern, err, debug.Stack())
+}
+
+func (s *Service) JobStore() bgjob.Store {
+	st, _ := s.store().(bgjob.Store)
+	return st
+}
+func (s *Service) JobReady(ctx context.Context) bool {
+	return s.knowledge != nil && s.knowledge.Connected() && !s.hello(ctx).Assistant.Standby
+}
+func (s *Service) JobCaller(ctx context.Context) bgjobwire.Caller {
+	c, _ := ctx.Value(toolCallerKey{}).(toolCaller)
+	if c.machine == "" || c.conversation == "" {
+		return bgjobwire.Caller{}
+	}
+	role := s.supervisionRoleOf(ctx, c.conversation)
+	r := s.callerRestrictions(ctx, s.canonical(c.machine), c.conversation)
+	return bgjobwire.Caller{Session: bgjobwire.SupervisorID(c.conversation), Main: role.IsMain(), Leader: role.IsLeader(),
+		Guest: r.guest || r.failed, Tainted: r.tainted || r.external || r.waking, Trusted: s.autonomousCaller(ctx, c.machine, c.conversation).Trusted()}
+}
+func (s *Service) JobRoute(ctx context.Context, id string) (main, parent string, private bool) {
+	main = s.settings(ctx).Main
+	if id == main {
+		return
+	}
+	if chain := s.supervisionChainAbove(ctx, id); len(chain) > 0 {
+		parent = chain[0]
+	}
+	private = s.privateSeats(ctx, main)[id]
+	return
+}
+func (s *Service) JobSignal(kind, to string, wake bgjobwire.Wake) bool {
+	return s.signalReplacing(nil, superviseSignal{Kind: kind, Key: "bgjob:" + string(wake.JobID), To: to, BgJob: &wake})
+}
+func (s *Service) JobLink(_ context.Context, web, id string) string {
+	return sessionLink(web, "", id, true)
 }

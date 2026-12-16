@@ -3,6 +3,8 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/bgjob"
+	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"maps"
 	"slices"
 	"strings"
@@ -23,29 +25,30 @@ import (
 // ---- signals ----
 
 const (
-	sigReview        = "review"         // the work looks finished: review it
-	sigIdle          = "idle"           // its agents stopped, and the work is not finished
-	sigUnjudged      = "unjudged"       // its agents stopped, and the judge could not say whether the work is finished
-	sigNeedsYou      = "needs_you"      // an agent waits for an answer
-	sigTimedOut      = "timed_out"      // terminal agents stopped after unattended lack of progress
-	sigStalled       = "stalled"        // working, but nothing moved for long
-	sigLoopNoop      = "loop_noop"      // repeated no-change results from an Agent native schedule
-	sigNoProgress    = "no_progress"    // working, its session moves, but only waits and repeats: no real progress (supervise_progress.go)
-	sigAllStopped    = "all_stopped"    // every current participant stopped with nothing scheduled to resume it
-	sigInterrupted   = "interrupted"    // the model service cut its turn off
-	sigAdmissionWait = "admission_wait" // a pinned task is still queued after consecutive resource refusals
-	sigFailed        = "failed"         // its agent did not start
-	sigStarted       = "started"        // its agent started after the supervisor's retry (start_remedy.go)
-	sigPRConflict    = "pr_conflict"    // a followed open delivery PR of the task has merge conflicts at this head
-	sigDraftPR       = "draft_pr"       // an own linked PR is still draft, not waiting for upstream review
-	sigPREvent       = "pr_event"       // a PR CI failure, review, or discussion comment fell back from direct Agent routing
-	sigReport        = "report"         // its agent reported to the supervisor (report_to_supervisor, agent_control.go)
-	sigEscalated     = "escalated"      // its leader conversation judged it needs the user (supervise_leader.go): told the main one
-	sigOrphaned      = "orphaned"       // nobody works on it: its agents are closed or offline and nothing brings one back (tasks_orphan.go)
-	sigRecovered     = "recovered"      // a node reconnected after an outage or reboot and left affected work unresumable (node_recovery.go, #14781)
-	sigAsk           = "ask"            // its agent's card came to the supervisor before the user (ask_route.go)
-	sigDecide        = "decide"         // a task leader's worker needs a decision its leader cannot make: told the conversation above the leader (task_leader.go)
-	sigDecisionReply = "decision_reply" // the owner wrote in a task's Agent chat; its pending decision needs confirmation
+	sigBgJobAlert, sigBgJobEscalated, sigBgJobCompleted = bgjob.Alert, bgjob.Escalated, bgjob.Completed
+	sigReview                                           = "review"         // the work looks finished: review it
+	sigIdle                                             = "idle"           // its agents stopped, and the work is not finished
+	sigUnjudged                                         = "unjudged"       // its agents stopped, and the judge could not say whether the work is finished
+	sigNeedsYou                                         = "needs_you"      // an agent waits for an answer
+	sigTimedOut                                         = "timed_out"      // terminal agents stopped after unattended lack of progress
+	sigStalled                                          = "stalled"        // working, but nothing moved for long
+	sigLoopNoop                                         = "loop_noop"      // repeated no-change results from an Agent native schedule
+	sigNoProgress                                       = "no_progress"    // working, its session moves, but only waits and repeats: no real progress (supervise_progress.go)
+	sigAllStopped                                       = "all_stopped"    // every current participant stopped with nothing scheduled to resume it
+	sigInterrupted                                      = "interrupted"    // the model service cut its turn off
+	sigAdmissionWait                                    = "admission_wait" // a pinned task is still queued after consecutive resource refusals
+	sigFailed                                           = "failed"         // its agent did not start
+	sigStarted                                          = "started"        // its agent started after the supervisor's retry (start_remedy.go)
+	sigPRConflict                                       = "pr_conflict"    // a followed open delivery PR of the task has merge conflicts at this head
+	sigDraftPR                                          = "draft_pr"       // an own linked PR is still draft, not waiting for upstream review
+	sigPREvent                                          = "pr_event"       // a PR CI failure, review, or discussion comment fell back from direct Agent routing
+	sigReport                                           = "report"         // its agent reported to the supervisor (report_to_supervisor, agent_control.go)
+	sigEscalated                                        = "escalated"      // its leader conversation judged it needs the user (supervise_leader.go): told the main one
+	sigOrphaned                                         = "orphaned"       // nobody works on it: its agents are closed or offline and nothing brings one back (tasks_orphan.go)
+	sigRecovered                                        = "recovered"      // a node reconnected after an outage or reboot and left affected work unresumable (node_recovery.go, #14781)
+	sigAsk                                              = "ask"            // its agent's card came to the supervisor before the user (ask_route.go)
+	sigDecide                                           = "decide"         // a task leader's worker needs a decision its leader cannot make: told the conversation above the leader (task_leader.go)
+	sigDecisionReply                                    = "decision_reply" // the owner wrote in a task's Agent chat; its pending decision needs confirmation
 	// sigStuck: the stuck watch found it stuck (did not start, stopped, or no progress for long) and wakes its own
 	// supervisor; sigStuckEscalated tells main when the incident remains open past stuckEscalateAfter.
 	sigStuck          = "stuck"
@@ -137,6 +140,7 @@ type agentSendWakeTarget struct {
 // superviseSignal is one thing about one task the supervisor should know. Key names the stretch of state it is about:
 // the same signal with the same key is told once.
 type superviseSignal struct {
+	BgJob           *bgjobwire.Wake    `json:"bg_job,omitempty"`
 	RaisedBy        string             `json:"raised_by,omitempty"`
 	SpaceSlug       string             `json:"space_slug,omitempty"`
 	WakeDelivery    *stuckWakeDelivery `json:"wake_delivery,omitempty"`
@@ -337,7 +341,7 @@ func (g superviseSignal) id() string {
 	if g.Kind == sigPRConflict && g.PRURL != "" {
 		return g.Todo + "|" + g.Kind + "@" + g.PRURL
 	}
-	if g.Kind == sigRecovered && hasTodoDelivery(g) || g.Kind == sigOwnerWords {
+	if g.Kind == sigRecovered && hasTodoDelivery(g) || g.Kind == sigOwnerWords || g.Kind == sigBgJobAlert || g.Kind == sigBgJobEscalated || g.Kind == sigBgJobCompleted {
 		return g.Todo + "|" + g.Kind + "@" + g.Key
 	}
 	if g.Kind == sigPRMerged {
@@ -411,7 +415,7 @@ func (g superviseSignal) custodyClass() custody.Class {
 	case sigNeedsYou, sigAsk, sigEscalated, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck,
 		sigUndecidable, sigDeliveryHold, sigAdmissionWait, sigCardlessWait, sigStuck, sigStuckEscalated, sigParkedDue,
 		sigParkContactDue, sigParkPRReviewDue, sigTodoReady, sigNeedsUserExternalInfo, sigOutageRecovery, sigOwnerPresent,
-		sigTopicFollowup, sigPRConflict, sigEstimateDue, sigOwnerWords:
+		sigTopicFollowup, sigPRConflict, sigEstimateDue, sigOwnerWords, sigBgJobAlert, sigBgJobEscalated, sigBgJobCompleted:
 		return custody.ClassDecision()
 	}
 	switch {
@@ -680,7 +684,7 @@ func (s *Service) supervisePendingDurably(list []superviseSignal) bool {
 		return false
 	}
 	for _, g := range list {
-		if cur, ok := r.st.SupervisePending[g.id()]; !ok || cur.Key != g.Key {
+		if cur, ok := r.st.SupervisePending[g.id()]; !ok || cur.Key != g.Key || !sameJobWake(cur, g) {
 			return false
 		}
 	}
@@ -691,7 +695,7 @@ func (s *Service) supervisePendingDurably(list []superviseSignal) bool {
 func ackSupervisePendingLocked(pending map[string]superviseSignal, list []superviseSignal) {
 	for _, g := range list {
 		if cur, ok := pending[g.id()]; ok {
-			if cur.Key == g.Key {
+			if cur.Key == g.Key && sameJobWake(cur, g) {
 				delete(pending, g.id())
 				continue
 			}
@@ -1346,7 +1350,7 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 	}
 	// Source-backed events need a durable receipt. Their fingerprints deduplicate delivery even
 	// after the digest has dequeued the signal and the source retries its cursor write.
-	sourceBacked := g.Kind == sigAcceptanceRecheck || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.PREventID != "" || g.inboxForwardFailed()
+	sourceBacked := g.BgJob != nil || g.Kind == sigAcceptanceRecheck || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.PREventID != "" || g.inboxForwardFailed()
 	if (b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key) && !sourceBacked && g.Key != "" {
 		b.mu.Unlock()
 		return false // told, or being told by the digest that took it (#17838)
@@ -1922,4 +1926,10 @@ func SetSuperviseTimings(gather, every, urgent time.Duration) (restore func()) {
 	g, e, u := superviseGather, superviseEvery, superviseUrgentEvery
 	superviseGather, superviseEvery, superviseUrgentEvery = gather, every, urgent
 	return func() { superviseGather, superviseEvery, superviseUrgentEvery = g, e, u }
+}
+
+// The outbox slot is stable across reminders. An older in-flight digest
+// must never acknowledge a replacement in that slot.
+func sameJobWake(a, b superviseSignal) bool {
+	return a.BgJob == b.BgJob || a.BgJob != nil && b.BgJob != nil && *a.BgJob == *b.BgJob
 }
