@@ -1,4 +1,4 @@
-package node
+package hooks
 
 import (
 	"bufio"
@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/nodeclient"
+
 	"github.com/nwverse/persona/server/internal/identity"
 )
 
@@ -22,37 +24,37 @@ import (
 // a manager. Everything else on the socket (MCP, launchers, CLI calls) is answered "away", which clients take for "no
 // node", exactly as before (docs/protocol/protocol.md "When the manager is away").
 
-// spoolFile is the spool's name in the data dir: one JSON entry per line, oldest first.
-const spoolFile = "node-spool.jsonl"
+// SpoolFile is the spool's name in the data dir: one JSON entry per line, oldest first.
+const SpoolFile = "node-spool.jsonl"
 
-// Bounds of the spool: the oldest entries go first when either is reached. An entry older than spoolMaxAge is dropped
+// Bounds of the spool: the oldest entries go first when either is reached. An entry older than SpoolMaxAge is dropped
 // at replay: a day-old "done" is no news.
 var (
 	spoolMost      = 500
 	spoolBytesMost = 1 << 20
-	spoolMaxAge    = 24 * time.Hour
+	SpoolMaxAge    = 24 * time.Hour
 )
 
-// spoolTriesMost: a notification refused (or not answered) this often is dropped: it would hold the spool forever.
+// SpoolTriesMost: a notification refused (or not answered) this often is dropped: it would hold the spool forever.
 // Only real refusals count, not "not now" (nodeproto.ErrSpoolBusy, ErrHubAway); with the retries on the same
-// connection (replayRetryAfter) this is about 7 minutes of them.
-const spoolTriesMost = 5
+// connection (ReplayRetryAfter) this is about 7 minutes of them.
+const SpoolTriesMost = 5
 
 // SpoolPath is where a resident node keeps what it took while its manager was away.
-func SpoolPath() string { return filepath.Join(identity.HomeDir(), spoolFile) }
+func SpoolPath() string { return filepath.Join(identity.HomeDir(), SpoolFile) }
 
 // spoolEntry is one thing taken in standby. ID goes with it to the manager (spool_id), which drops a repeat.
 type spoolEntry struct {
-	ID      string      `json:"id"`
-	At      time.Time   `json:"at"`
-	Kind    string      `json:"kind"` // "hook" or "notify"
-	Request sockRequest `json:"request"`
-	Tries   int         `json:"tries,omitempty"` // replays that failed
+	ID      string             `json:"id"`
+	At      time.Time          `json:"at"`
+	Kind    string             `json:"kind"` // "hook" or "notify"
+	Request nodeclient.Request `json:"request"`
+	Tries   int                `json:"tries,omitempty"` // replays that failed
 }
 
 // spool is the file of entries. Only the resident node's process uses it (Attach): its standby writes it and its
 // connections' Nodes replay it, one at a time (replayMu).
-type spool struct {
+type Spool struct {
 	path     string
 	replayMu sync.Mutex
 	logf     func(string, ...any)
@@ -61,16 +63,16 @@ type spool struct {
 
 var spoolMu sync.Mutex // one spool file per process
 
-func openSpool(path string) *spool { return &spool{path: path} }
+func OpenSpool(path string) *Spool { return &Spool{path: path} }
 
-func (s *spool) log(format string, args ...any) {
+func (s *Spool) log(format string, args ...any) {
 	if s.logf != nil {
 		s.logf(format, args...)
 	}
 }
 
 // load reads the entries; a line that does not parse is skipped.
-func (s *spool) load() []spoolEntry {
+func (s *Spool) Load() []spoolEntry {
 	spoolMu.Lock()
 	defer spoolMu.Unlock()
 	entries, _, err := s.loadLocked()
@@ -82,7 +84,7 @@ func (s *spool) load() []spoolEntry {
 
 // loadLocked reads the entries and, for each, its line in the file: a rewrite keeps those bytes instead of encoding
 // every entry again.
-func (s *spool) loadLocked() (entries []spoolEntry, lines [][]byte, err error) {
+func (s *Spool) loadLocked() (entries []spoolEntry, lines [][]byte, err error) {
 	b, err := os.ReadFile(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -117,7 +119,7 @@ func (s *spool) loadLocked() (entries []spoolEntry, lines [][]byte, err error) {
 }
 
 // add appends e, dropping the oldest entries past the bounds. dropped is how many went.
-func (s *spool) add(e spoolEntry) (dropped int, err error) {
+func (s *Spool) Add(e spoolEntry) (dropped int, err error) {
 	spoolMu.Lock()
 	defer spoolMu.Unlock()
 	line, err := json.Marshal(e)
@@ -150,7 +152,7 @@ func (s *spool) add(e spoolEntry) (dropped int, err error) {
 // appendLocked adds line at the end of the file when that stays within the bounds (counting every line, bad ones too)
 // and the file ends with a whole line. ok false: add rewrites the file instead (there is none yet, a bound is reached,
 // or a torn last line from a crash is to go).
-func (s *spool) appendLocked(line []byte) (ok bool, err error) {
+func (s *Spool) appendLocked(line []byte) (ok bool, err error) {
 	f, err := os.OpenFile(s.path, os.O_RDWR|os.O_APPEND, 0)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -186,7 +188,7 @@ func (s *spool) appendLocked(line []byte) (ok bool, err error) {
 }
 
 // failed counts a failed replay of id and says whether it is to be dropped now.
-func (s *spool) failed(id string) (drop bool, err error) {
+func (s *Spool) failed(id string) (drop bool, err error) {
 	spoolMu.Lock()
 	defer spoolMu.Unlock()
 	entries, lines, err := s.loadLocked()
@@ -199,7 +201,7 @@ func (s *spool) failed(id string) (drop bool, err error) {
 			kept = append(kept, lines[i])
 			continue
 		}
-		if x.Tries++; x.Tries >= spoolTriesMost {
+		if x.Tries++; x.Tries >= SpoolTriesMost {
 			drop = true
 			continue
 		}
@@ -213,7 +215,7 @@ func (s *spool) failed(id string) (drop bool, err error) {
 }
 
 // remove takes the entries ids out (delivered, or dropped), in one rewrite; none of them there writes nothing.
-func (s *spool) remove(ids ...string) error {
+func (s *Spool) remove(ids ...string) error {
 	spoolMu.Lock()
 	defer spoolMu.Unlock()
 	gone := make(map[string]bool, len(ids))
@@ -236,20 +238,20 @@ func (s *spool) remove(ids ...string) error {
 	return s.writeLocked(kept)
 }
 
-// spoolRemoveEvery bounds how far the file lags behind a replay: what it handed over leaves the file in one rewrite,
+// SpoolRemoveEvery bounds how far the file lags behind a replay: what it handed over leaves the file in one rewrite,
 // once this many are due and when the pass ends. A node stopped in between sends at most these again, and the manager
 // drops the repeats by spool_id.
-const spoolRemoveEvery = 64
+const SpoolRemoveEvery = 64
 
-// spoolRemovals collects the entries a replay pass is done with (sp.remove once spoolRemoveEvery are due, and at flush).
+// spoolRemovals collects the entries a replay pass is done with (sp.remove once SpoolRemoveEvery are due, and at flush).
 type spoolRemovals struct {
-	sp   *spool
+	sp   *Spool
 	logf func(string, ...any)
 	ids  []string
 }
 
 func (r *spoolRemovals) add(id string) {
-	if r.ids = append(r.ids, id); len(r.ids) >= spoolRemoveEvery {
+	if r.ids = append(r.ids, id); len(r.ids) >= SpoolRemoveEvery {
 		r.flush()
 	}
 }
@@ -265,7 +267,7 @@ func (r *spoolRemovals) flush() {
 }
 
 // writeLocked replaces the file with lines (atomically: a crash leaves the old file or the new one); none removes it.
-func (s *spool) writeLocked(lines [][]byte) error {
+func (s *Spool) writeLocked(lines [][]byte) error {
 	s.rewrites++
 	if len(lines) == 0 {
 		if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
@@ -299,4 +301,9 @@ func (s *spool) writeLocked(lines [][]byte) error {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+func (s *Spool) SetLogger(logf func(string, ...any)) { s.logf = logf }
+func NewEntry(id string, at time.Time, kind string, req nodeclient.Request) spoolEntry {
+	return spoolEntry{ID: id, At: at, Kind: kind, Request: req}
 }

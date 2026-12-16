@@ -1,4 +1,4 @@
-package node
+package localrpc
 
 import (
 	"fmt"
@@ -8,8 +8,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// peerPID is the process at the other end of a unix socket connection (SO_PEERCRED).
-func peerPID(c net.Conn) (int, error) {
+// PeerPID is the process at the other end of a unix socket connection (SO_PEERCRED).
+func PeerPID(c net.Conn) (int, error) {
 	cred, err := peerUcred(c)
 	if err != nil {
 		return 0, err
@@ -22,8 +22,8 @@ func terminalOutputPeerOwner(c net.Conn) bool {
 	return err == nil && cred.Uid == uint32(os.Geteuid())
 }
 
-// peerSameUser: the process at the other end of a unix socket connection runs as this process's user.
-func peerSameUser(c net.Conn) bool { return terminalOutputPeerOwner(c) }
+// SameUser: the process at the other end of a unix socket connection runs as this process's user.
+func SameUser(c net.Conn) bool { return terminalOutputPeerOwner(c) }
 
 func peerUcred(c net.Conn) (*unix.Ucred, error) {
 	uc, ok := c.(*net.UnixConn)

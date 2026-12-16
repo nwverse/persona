@@ -3,6 +3,8 @@ package node
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,10 +25,10 @@ func (n *Node) restoreQuestionFromTranscript(in hookInput, attempt string, now t
 	}
 	recovered := n.questionFromTranscript(in)
 	if recovered.ambiguous {
-		return n.questions.handBack(in, attempt, recovered.outstanding, now)
+		return n.questions.HandBack(in, attempt, recovered.outstanding, now)
 	}
 	if recovered.id != "" {
-		n.questions.restore(in, attempt, recovered.id, recovered.completed, now)
+		n.questions.Restore(in, attempt, recovered.id, recovered.completed, now)
 	}
 	return false
 }
@@ -45,7 +47,7 @@ func (n *Node) questionFromTranscript(in hookInput) transcriptQuestion {
 			results[it.ToolUseID] = true
 		}
 	}
-	key := permissionKey(in)
+	key := hooks.PermissionKey(in)
 	var calls []proto.Item
 	for _, it := range items {
 		if it.Role != "assistant" || it.Kind != proto.KindToolUse || it.ToolName != "AskUserQuestion" || it.ToolUseID == "" {
@@ -53,7 +55,7 @@ func (n *Node) questionFromTranscript(in hookInput) transcriptQuestion {
 		}
 		candidate := in
 		candidate.ToolInput = it.ToolInput
-		if permissionKey(candidate) == key {
+		if hooks.PermissionKey(candidate) == key {
 			calls = append(calls, it)
 		}
 	}

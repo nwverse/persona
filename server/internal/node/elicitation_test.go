@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks"
+
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -114,7 +116,7 @@ func TestElicitationHook(t *testing.T) {
 		t.Fatal("omitted mode must mean form")
 	}
 	in.ToolUseID = "call-example"
-	if interactionID(in, "one") == interactionID(in, "two") {
+	if hooks.InteractionID(in, "one") == hooks.InteractionID(in, "two") {
 		t.Fatal("multiple elicitations in one tool call must stay distinct")
 	}
 }

@@ -1,4 +1,4 @@
-package nodekit
+package hooks
 
 import "testing"
 

@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks"
+
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -54,7 +56,7 @@ func TestReportOnlyAfterSessionStartWithSourceKeepsReporting(t *testing.T) {
 	for _, source := range []string{"startup", "resume"} {
 		t.Run(source, func(t *testing.T) {
 			n, _ := testNode(t)
-			n.hooks = &hookTurns{}
+			n.hooks = newHookTurns()
 			rec := hookHub(t, n)
 			puts := recordPuts(n.state)
 			report := func(event, reply string) {
@@ -73,11 +75,11 @@ func TestReportOnlyAfterSessionStartWithSourceKeepsReporting(t *testing.T) {
 			}
 			report("SessionStart", "")
 			report("UserPromptSubmit", "")
-			if tr, _ := n.hooks.get(reportSession); !tr.open() {
+			if tr, _ := n.hooks.Get(reportSession); !tr.Open() {
 				t.Fatalf("the prompt after SessionStart(%s) did not open a turn: %+v", source, tr)
 			}
 			report("Stop", "all done")
-			if tr, _ := n.hooks.get(reportSession); tr.open() || !tr.stopped {
+			if tr, _ := n.hooks.Get(reportSession); tr.Open() || !tr.Stopped() {
 				t.Fatalf("the Stop did not close the turn: %+v", tr)
 			}
 			waitFor(t, "three reports", func() bool { return len(rec.all()) == 3 })
@@ -418,8 +420,8 @@ func TestUltracodeStateLoadsFromTheHub(t *testing.T) {
 // its stored observation is read in again: what is written next is the stored one, its Since, LostAt and
 // LostDismissed kept, not the empty one read in before.
 func TestUltracodeStoredObservationSurvivesALateLoad(t *testing.T) {
-	defer func(d []time.Duration) { replayRetryAfter = d }(replayRetryAfter)
-	replayRetryAfter = []time.Duration{10 * time.Millisecond}
+	defer func(d []time.Duration) { hooks.ReplayRetryAfter = d }(hooks.ReplayRetryAfter)
+	hooks.ReplayRetryAfter = []time.Duration{10 * time.Millisecond}
 	old := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
 	boundary := old.Add(time.Hour)
 	recent := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)

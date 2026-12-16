@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/hooks"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -57,7 +59,7 @@ func TestDelegatedResultContext(t *testing.T) {
 		{"AskUserQuestion", `{"questions":[{"question":"Which?"}]}`},
 	} {
 		in := hookInput{SessionID: decidedSession, HookEventName: "PermissionRequest", ToolName: tc.tool, ToolInput: json.RawMessage(tc.input)}
-		want := tc.tool + " " + interactionID(in, tc.input)
+		want := tc.tool + " " + hooks.InteractionID(in, tc.input)
 		for _, event := range []string{"PermissionRequest", "PostToolUse"} {
 			if event == "PostToolUse" && tc.tool == "Bash" {
 				for _, boundary := range []struct {
@@ -81,7 +83,14 @@ func TestDelegatedResultContext(t *testing.T) {
 			if err != nil || out == nil {
 				t.Fatalf("%s %s: %v %v", tc.tool, event, out, err)
 			}
-			result := out.(map[string]any)["hookSpecificOutput"].(map[string]any)
+			encoded, _ := json.Marshal(out)
+			var wire struct {
+				Result map[string]any `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal(encoded, &wire); err != nil {
+				t.Fatal(err)
+			}
+			result := wire.Result
 			if event == "PostToolUse" {
 				if result["additionalContext"] != want {
 					t.Fatalf("wrong receipt: %v, want %s", out, want)

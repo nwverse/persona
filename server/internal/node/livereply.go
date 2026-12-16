@@ -466,8 +466,8 @@ func (l *liveReplies) idle(id string) bool {
 
 // liveAgentGone: the claude the session's hooks run under is gone (hookturn.go keeps which it is).
 func (n *Node) liveAgentGone(id string) bool {
-	t, ok := n.hooks.get(id)
-	return ok && t.pid > 0 && !processAlive(t.pid, t.start)
+	t, ok := n.hooks.Get(id)
+	return ok && t.Gone(processAlive)
 }
 
 // watchedFile is the session's transcript while the hub watches it, nil otherwise.

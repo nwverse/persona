@@ -1,11 +1,14 @@
-package node
+package hooks
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/hookreceipt"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
+
+	"github.com/nwverse/persona/server/internal/hooks/hookreceipt"
 )
 
 // Another PermissionRequest hook's answer (#2648). Claude Code runs every PermissionRequest hook at once and goes
@@ -14,49 +17,54 @@ import (
 // node over the socket (kind hook.decided, with the PermissionRequest input Claude Code gave it, the same one Persona's
 // hook got): a card not shown yet is not shown, one shown is withdrawn.
 //
-// A card waits permissionGrace before it is shown, so that the other hook's word, a few milliseconds behind, keeps it
+// A card waits PermissionGrace before it is shown, so that the other hook's word, a few milliseconds behind, keeps it
 // off the phone altogether; only on a machine where some hook has said hook.decided since the node started.
 
-// permissionGrace is how long a tool card waits for another hook's answer, once any hook here has given one.
-var permissionGrace = time.Second
+// PermissionGrace is how long a tool card waits for another hook's answer, once any hook here has given one.
+var PermissionGrace = time.Second
 
 // decidedKeep is how long an answer no card was waiting for is kept for the next card that asks after it.
 const decidedKeep = 2 * time.Minute
 
 // One hook.decided stands for one call (#4646): it goes to the earliest card waiting for that call, or, when none
 // waits, to the first that asks after it, and is used up. A later call with the same input is a new call and asks.
-type decisions struct {
+type Authorizer struct {
 	mu      sync.Mutex
 	seen    bool                         // some hook said hook.decided since the node started
-	unused  map[string][]time.Time       // answers no card took yet, by permissionKey, oldest first
-	waiting map[string][]*decisionWaiter // cards waiting, by permissionKey, in the order they asked
+	unused  map[string][]decisionReceipt // answers no card took yet, by PermissionKey, oldest first
+	waiting map[string][]*decisionWaiter // cards waiting, by PermissionKey, in the order they asked
 }
 
-// decisionWaiter is one card watching for another hook's answer.
+type decisionReceipt struct {
+	call string
+	at   time.Time
+}
+
 type decisionWaiter struct {
 	cancel   context.CancelFunc
 	answered bool
+	call     string
 }
 
-func permissionScope(in hookInput) string {
+func PermissionScope(in hookwire.Input) string {
 	return in.SessionID + "\x00" + in.AgentID + "\x00" + in.ToolName + "\x00"
 }
 
-// permissionKey groups tool calls by scope and canonical input. For AskUserQuestion, only the questions identify
+// PermissionKey groups tool calls by scope and canonical input. For AskUserQuestion, only the questions identify
 // the original input. Claude can add answers, annotations and other fields when it reports the result.
-func permissionKey(in hookInput) string {
-	return permissionScope(in) + hookreceipt.Input(in.ToolInput, in.ToolName == askTool)
+func PermissionKey(in hookwire.Input) string {
+	return PermissionScope(in) + hookreceipt.Input(in.ToolInput, in.ToolName == "AskUserQuestion")
 }
 
 // decide records that another hook answered one call in: the earliest card waiting for it is withdrawn, or, with
 // none waiting, the answer is kept for the next card that asks.
-func (d *decisions) decide(in hookInput, now time.Time) {
-	key := permissionKey(in)
+func (d *Authorizer) Decide(in hookwire.Input, now time.Time) {
+	key := PermissionKey(in)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.seen = true
 	for _, w := range d.waiting[key] {
-		if !w.answered {
+		if !w.answered && (in.ToolUseID == "" || w.call == "" || in.ToolUseID == w.call) {
 			w.answered = true
 			w.cancel()
 			return
@@ -64,16 +72,16 @@ func (d *decisions) decide(in hookInput, now time.Time) {
 	}
 	d.forget(now)
 	if d.unused == nil {
-		d.unused = map[string][]time.Time{}
+		d.unused = map[string][]decisionReceipt{}
 	}
-	d.unused[key] = append(d.unused[key], now)
+	d.unused[key] = append(d.unused[key], decisionReceipt{in.ToolUseID, now})
 }
 
 // forget drops answers kept longer than decidedKeep. d.mu is held.
-func (d *decisions) forget(now time.Time) {
+func (d *Authorizer) forget(now time.Time) {
 	for k, ats := range d.unused {
 		i := 0
-		for i < len(ats) && now.Sub(ats[i]) > decidedKeep {
+		for i < len(ats) && now.Sub(ats[i].at) > decidedKeep {
 			i++
 		}
 		if i == len(ats) {
@@ -86,16 +94,32 @@ func (d *decisions) forget(now time.Time) {
 
 // watch returns a context that ends when another hook answers this call (or ctx ends), a function saying whether it
 // did, and the function that stops watching. An answer kept for key is taken now.
-func (d *decisions) watch(ctx context.Context, key string) (context.Context, func() bool, func()) {
+func (d *Authorizer) Watch(ctx context.Context, in hookwire.Input) (context.Context, func() bool, func()) {
 	ctx, cancel := context.WithCancel(ctx)
-	w := &decisionWaiter{cancel: cancel}
+	key := PermissionKey(in)
+	w := &decisionWaiter{cancel: cancel, call: in.ToolUseID}
 	d.mu.Lock()
+	// Socket and plugin can overlap during handover. Only a tool-use
+	// identity proves these are the same call. Identical inputs alone
+	// continue to take separate FIFO slots.
+	for _, live := range d.waiting[key] {
+		if w.call != "" && live.call == w.call {
+			d.mu.Unlock()
+			cancel()
+			return ctx, func() bool { return true }, func() {}
+		}
+	}
 	d.forget(time.Now())
-	if len(d.unused[key]) > 0 {
+	for i, r := range d.unused[key] {
+		if r.call != "" && w.call != "" && w.call != r.call {
+			continue
+		}
 		w.answered = true
-		if d.unused[key] = d.unused[key][1:]; len(d.unused[key]) == 0 {
+		d.unused[key] = slices.Delete(d.unused[key], i, i+1)
+		if len(d.unused[key]) == 0 {
 			delete(d.unused, key)
 		}
+		break
 	}
 	d.waiting = addHookWaiter(d.waiting, key, w)
 	answered := w.answered
@@ -115,14 +139,14 @@ func (d *decisions) watch(ctx context.Context, key string) (context.Context, fun
 		}
 }
 
-// grace waits permissionGrace on a machine where hooks say hook.decided, and says whether the call was answered by
+// grace waits PermissionGrace on a machine where hooks say hook.decided, and says whether the call was answered by
 // then (ctx and answered are a watch's).
-func (d *decisions) grace(ctx context.Context, answered func() bool) bool {
+func (d *Authorizer) Grace(ctx context.Context, answered func() bool) bool {
 	d.mu.Lock()
 	seen := d.seen
 	d.mu.Unlock()
 	if seen {
-		t := time.NewTimer(permissionGrace)
+		t := time.NewTimer(PermissionGrace)
 		defer t.Stop()
 		select {
 		case <-ctx.Done():

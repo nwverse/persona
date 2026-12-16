@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks"
+
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -65,8 +67,8 @@ func TestHubAskUnavailable(t *testing.T) {
 		{name: "ordinary failure", err: errors.New("decode failed"), want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := hubAskUnavailable(tc.err); got != tc.want {
-				t.Fatalf("hubAskUnavailable(%v) = %v, want %v", tc.err, got, tc.want)
+			if got := hooks.Unavailable(tc.err); got != tc.want {
+				t.Fatalf("hooks.Unavailable(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}

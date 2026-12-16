@@ -10,50 +10,21 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/hooks"
 )
 
 // benchSpoolEntries are spoolMost hook events of about 2 KB each: a full spool (about 1 MiB).
-func benchSpoolEntries() []spoolEntry {
-	out := make([]spoolEntry, spoolMost)
-	for i := range out {
+func benchSpoolEntries() []byte {
+	var out []byte
+	for range 500 {
 		in, _ := json.Marshal(map[string]any{"hook_event_name": "PostToolUse", "session_id": reportSession, "tool_name": "Read",
 			"cwd": "/work/project", "tool_response": strings.Repeat("x", 1900)})
-		out[i] = spoolEntry{ID: newUUID(), At: time.Now(), Kind: "hook", Request: sockRequest{Kind: "hook", Input: in}}
+		e := hooks.NewEntry(newUUID(), time.Now(), "hook", sockRequest{Kind: "hook", Input: in})
+		line, _ := json.Marshal(e)
+		out = append(append(out, line...), '\n')
 	}
 	return out
-}
-
-// Standby filling the spool, one hook at a time.
-func BenchmarkSpoolFill(b *testing.B) {
-	entries := benchSpoolEntries()
-	for b.Loop() {
-		b.StopTimer()
-		sp := openSpool(filepath.Join(b.TempDir(), spoolFile))
-		b.StartTimer()
-		for _, e := range entries {
-			if _, err := sp.add(e); err != nil {
-				b.Fatal(err)
-			}
-		}
-	}
-}
-
-// Standby keeping a hook while the spool is full: the oldest entry goes.
-func BenchmarkSpoolAddFull(b *testing.B) {
-	entries := benchSpoolEntries()
-	sp := openSpool(filepath.Join(b.TempDir(), spoolFile))
-	for _, e := range entries {
-		if _, err := sp.add(e); err != nil {
-			b.Fatal(err)
-		}
-	}
-	for i := 0; b.Loop(); i++ {
-		e := entries[i%len(entries)]
-		e.ID = newUUID()
-		if dropped, err := sp.add(e); err != nil || dropped == 0 {
-			b.Fatal(dropped, err)
-		}
-	}
 }
 
 // A connection replaying a full spool.
@@ -70,16 +41,16 @@ func BenchmarkSpoolReplay(b *testing.B) {
 	newReplayHub(b, n)
 	for b.Loop() {
 		b.StopTimer()
-		path := filepath.Join(b.TempDir(), spoolFile)
+		path := filepath.Join(b.TempDir(), hooks.SpoolFile)
 		if err := os.WriteFile(path, file, 0o600); err != nil {
 			b.Fatal(err)
 		}
-		sp := openSpool(path)
-		n.replayed, n.stateReady, n.ahead = make(chan struct{}), make(chan struct{}), replayAhead{}
+		sp := hooks.OpenSpool(path)
+		n.replayed, n.stateReady, n.ahead = make(chan struct{}), make(chan struct{}), hooks.ReplayAhead{}
 		close(n.stateReady)
 		b.StartTimer()
 		n.replaySpool(context.Background(), sp)
-		if left := sp.load(); len(left) != 0 {
+		if left := sp.Load(); len(left) != 0 {
 			b.Fatalf("%d left", len(left))
 		}
 	}

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/writeboundary"
@@ -54,8 +56,7 @@ func protectedHook(ctx context.Context) bool {
 	if vouched, _ := ctx.Value(writeBoundaryVouchedKey{}).(bool); vouched {
 		return true
 	}
-	hc := hookCallOf(ctx)
-	return hc != nil && hc.sent.WriteBoundary
+	return hooks.Protected(ctx)
 }
 
 type writeBoundaryVouchedKey struct{}

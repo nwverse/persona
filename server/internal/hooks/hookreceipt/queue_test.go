@@ -23,8 +23,8 @@ func TestConsecutivePermissionResults(t *testing.T) {
 	}
 	for _, tc := range []struct{ event, key, want string }{{"PostToolUse", "two", "Bash second"}, {"PostToolUseFailure", "one", "Bash first"}} {
 		out := q.Result(tc.event, "s/Bash", "", tc.key)
-		result := out.(map[string]any)["hookSpecificOutput"].(map[string]any)
-		if result["hookEventName"] != tc.event || result["additionalContext"] != tc.want {
+		result := out.(result).Output
+		if result.Event != tc.event || result.Text != tc.want {
 			t.Fatalf("misattributed result: %v", out)
 		}
 		if q.Result(tc.event, "s/Bash", "", tc.key) != nil {

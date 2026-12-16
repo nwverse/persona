@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks"
+
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -395,7 +397,7 @@ func (n *Node) ccPluginPermission(ctx context.Context, pid int, claude claudePro
 	}
 	var permKey string
 	if event == "PermissionRequest" {
-		permKey = permissionKey(in)
+		permKey = hooks.PermissionKey(in)
 	}
 
 	entry, isNew, alreadyDone := n.ccPlugins.getOrCreatePerm(req, pid, permKey)
@@ -487,7 +489,7 @@ func (r *ccPluginRegistry) prunePermsLocked(now time.Time) {
 	}
 }
 
-// ccPluginPermAttempt scopes the interactionID fallback attempt salt to (pid, reqID) so two concurrent
+// ccPluginPermAttempt scopes the hooks.InteractionID fallback attempt salt to (pid, reqID) so two concurrent
 // Claude processes sharing a session never generate the same Hub card ID when tool_use_id is absent,
 // while renewals from the same process remain deterministic.
 func ccPluginPermAttempt(pid int, reqID string) string {
@@ -510,7 +512,7 @@ func (n *Node) runCCPluginPermission(entry *ccPluginPerm, claude claudeProc, in 
 	defer stopWatch()
 
 	ix := proto.Interaction{
-		ID:              interactionID(in, ccPluginPermAttempt(entry.pid, entry.reqID)),
+		ID:              hooks.InteractionID(in, ccPluginPermAttempt(entry.pid, entry.reqID)),
 		SessionID:       in.SessionID,
 		Agent:           "claude",
 		Cwd:             in.Cwd,
@@ -576,9 +578,9 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 		}
 		_ = json.Unmarshal(in.ToolInput, &p)
 		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.planThen(in.SessionID)
-		ctx, answered, stop := n.decided.watch(ctx, permissionKey(in))
+		ctx, answered, stop := n.decided.Watch(ctx, in)
 		defer stop()
-		if n.decided.grace(ctx, answered) {
+		if n.decided.Grace(ctx, answered) {
 			return nil, false
 		}
 		res, ok, err := n.ask(ctx, ix)
@@ -624,9 +626,9 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 		if proto.HasDuplicateQuestionText(ix.Questions) {
 			return map[string]any{"behavior": "deny", "message": duplicateQuestionReason}, false
 		}
-		ctx, answered, stop := n.decided.watch(ctx, permissionKey(in))
+		ctx, answered, stop := n.decided.Watch(ctx, in)
 		defer stop()
-		if n.decided.grace(ctx, answered) {
+		if n.decided.Grace(ctx, answered) {
 			return nil, false
 		}
 		// If a fallback clq_ card is already published for this session, withdraw it synchronously before
@@ -665,9 +667,9 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 
 	default:
 		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, in.ToolInput)
-		ctx, answered, stop := n.decided.watch(ctx, permissionKey(in))
+		ctx, answered, stop := n.decided.Watch(ctx, in)
 		defer stop()
-		if n.decided.grace(ctx, answered) {
+		if n.decided.Grace(ctx, answered) {
 			return nil, false
 		}
 		res, ok, err := n.ask(ctx, ix)
@@ -795,7 +797,7 @@ func (r *ccPluginRegistry) completePerm(req ccPluginPermDoneRequest, pid int) []
 		}
 	}
 	if len(matched) == 0 && req.ToolName != "" && req.ReqID == "" && len(req.ReqIDs) == 0 {
-		key := permissionKey(hookInput{
+		key := hooks.PermissionKey(hookInput{
 			SessionID: req.SessionID,
 			AgentID:   req.AgentID,
 			ToolName:  req.ToolName,

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks"
+
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -270,8 +272,7 @@ func TestClaudeQuestionStandbyReplayKeepsTerminalAnswer(t *testing.T) {
 		ToolUseID: "toolu_spooled", ToolInput: postInput})
 	at := time.Now().Add(-5 * time.Minute) // standby may hold a reconnecting hook for ten minutes
 	for i, raw := range []json.RawMessage{pre, permission, post} {
-		if err := n.replayHook(spoolEntry{ID: string(rune('a' + i)), At: at.Add(time.Duration(i) * time.Second), Kind: "hook",
-			Request: sockRequest{Kind: "hook", Input: raw, Attempt: "a1"}}); err != nil {
+		if err := n.replay().ReplayHook(hooks.NewEntry(string(rune('a'+i)), at.Add(time.Duration(i)*time.Second), "hook", sockRequest{Kind: "hook", Input: raw, Attempt: "a1"})); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -299,15 +300,14 @@ func TestClaudeQuestionReplayAheadStillKeepsTerminalAnswer(t *testing.T) {
 	postInput, _ := json.Marshal(map[string]any{"questions": questions, "answers": map[string]string{"Which?": "A"}})
 	post, _ := json.Marshal(hookInput{HookEventName: "PostToolUse", SessionID: decidedSession, ToolName: "AskUserQuestion",
 		ToolUseID: "toolu_ahead", ToolInput: postInput})
-	sp := openSpool(filepath.Join(t.TempDir(), spoolFile))
+	sp := hooks.OpenSpool(filepath.Join(t.TempDir(), hooks.SpoolFile))
 	for i, raw := range []json.RawMessage{pre, permission, post} {
-		if _, err := sp.add(spoolEntry{ID: string(rune('a' + i)), At: time.Now(), Kind: "hook",
-			Request: sockRequest{Kind: "hook", Input: raw, Attempt: "a1"}}); err != nil {
+		if _, err := sp.Add(hooks.NewEntry(string(rune('a'+i)), time.Now(), "hook", sockRequest{Kind: "hook", Input: raw, Attempt: "a1"})); err != nil {
 			t.Fatal(err)
 		}
 	}
 	stop, _ := json.Marshal(hookInput{HookEventName: "Stop", SessionID: decidedSession})
-	n.ahead.note(sockRequest{Kind: "hook", Input: stop}) // a newer live Stop makes every kept event "behind"
+	n.ahead.Note(sockRequest{Kind: "hook", Input: stop}) // a newer live Stop makes every kept event "behind"
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
 	close(n.stateReady)
 	n.replaySpool(context.Background(), sp)
@@ -331,10 +331,9 @@ func TestClaudeQuestionReplayDoesNotTakeLivePendingID(t *testing.T) {
 	oldPermission := questionHookInput("PermissionRequest", input, "", "")
 	postInput, _ := json.Marshal(map[string]any{"questions": questions, "answers": map[string]string{"Which?": "A"}})
 	oldPost := questionHookInput("PostToolUse", postInput, "toolu_old", "")
-	sp := openSpool(filepath.Join(t.TempDir(), spoolFile))
+	sp := hooks.OpenSpool(filepath.Join(t.TempDir(), hooks.SpoolFile))
 	for i, raw := range []json.RawMessage{oldPre, oldPermission, oldPost} {
-		if _, err := sp.add(spoolEntry{ID: string(rune('a' + i)), At: time.Now().Add(-time.Minute), Kind: "hook",
-			Request: sockRequest{Kind: "hook", Input: raw, Attempt: "a1"}}); err != nil {
+		if _, err := sp.Add(hooks.NewEntry(string(rune('a'+i)), time.Now().Add(-time.Minute), "hook", sockRequest{Kind: "hook", Input: raw, Attempt: "a1"})); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -342,7 +341,7 @@ func TestClaudeQuestionReplayDoesNotTakeLivePendingID(t *testing.T) {
 	if _, err := n.handleHook(context.Background(), sockRequest{Input: livePre}); err != nil {
 		t.Fatal(err)
 	}
-	n.ahead.note(sockRequest{Kind: "hook", Input: livePre})
+	n.ahead.Note(sockRequest{Kind: "hook", Input: livePre})
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
 	close(n.stateReady)
 	n.replaySpool(context.Background(), sp)

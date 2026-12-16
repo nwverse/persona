@@ -72,6 +72,14 @@ func (q *Queue) Boundary(event, session, agent string, resume bool) {
 	})
 }
 
+type contextText struct {
+	Event string `json:"hookEventName"`
+	Text  string `json:"additionalContext"`
+}
+type result struct {
+	Output contextText `json:"hookSpecificOutput"`
+}
+
 // Result returns context next to the result, before the next model request.
 // An exact question ID survives a changed or omitted question payload.
 func (q *Queue) Result(event, scope, call, key string) any {
@@ -86,7 +94,7 @@ func (q *Queue) Result(event, scope, call, key string) any {
 			continue
 		}
 		q.pending = slices.Delete(q.pending, i, i+1)
-		return map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": event, "additionalContext": e.text}}
+		return result{contextText{event, e.text}}
 	}
 	return nil
 }
@@ -97,17 +105,20 @@ func Input(raw json.RawMessage, question bool) string {
 		return "{}\n"
 	}
 	input := string(raw)
+	if question {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) == nil {
+			q, ok := fields["questions"]
+			if !ok {
+				return "{}\n"
+			}
+			raw = append(append([]byte(`{"questions":`), q...), '}')
+		}
+	}
 	var v any
 	if json.Unmarshal(raw, &v) == nil {
 		if v == nil {
 			return "{}\n"
-		}
-		if fields, ok := v.(map[string]any); ok && question {
-			questions, hasQuestions := fields["questions"]
-			clear(fields)
-			if hasQuestions {
-				fields["questions"] = questions
-			}
 		}
 		var b bytes.Buffer
 		enc := json.NewEncoder(&b)

@@ -1,4 +1,4 @@
-package node
+package hooks
 
 import (
 	"context"
@@ -7,19 +7,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
+
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
-// questionCalls is the AskUserQuestion lifecycle across PreToolUse, PermissionRequest and PostToolUse. PermissionRequest
+// Questions is the AskUserQuestion lifecycle across PreToolUse, PermissionRequest and PostToolUse. PermissionRequest
 // omits tool_use_id, so PreToolUse supplies it and attempt keeps it across reconnects. PostToolUse completes only the
 // same id: a late receipt for one identical question can never cancel the next (#2382).
-type questionCalls struct {
+type Questions struct {
 	mu            sync.Mutex
-	pending       map[string][]questionID      // PreToolUse ids awaiting PermissionRequest, by permissionKey
-	attempts      map[string]questionID        // assigned ids, by permissionKey + hook attempt
+	pending       map[string][]questionID      // PreToolUse ids awaiting PermissionRequest, by PermissionKey
+	attempts      map[string]questionID        // assigned ids, by PermissionKey + hook attempt
 	waiting       map[string][]*questionWaiter // live PermissionRequests, by permission scope
 	completed     map[questionCallID]time.Time
-	handedBack    map[string]time.Time // ambiguous attempts handed to the terminal, by permissionKey + attempt
+	handedBack    map[string]time.Time // ambiguous attempts handed to the terminal, by PermissionKey + attempt
 	handedBackIDs map[questionCallID]handedBackQuestion
 }
 
@@ -66,7 +68,7 @@ func freshQuestionIDs(ids []questionID, now time.Time) []questionID {
 }
 
 // forget expires state older than a hook's reconnect window. q.mu is held.
-func (q *questionCalls) forget(now time.Time) {
+func (q *Questions) forget(now time.Time) {
 	for key, ids := range q.pending {
 		if ids = freshQuestionIDs(ids, now); len(ids) == 0 {
 			delete(q.pending, key)
@@ -97,11 +99,11 @@ func (q *questionCalls) forget(now time.Time) {
 }
 
 // before remembers a PreToolUse id. Duplicate reports of the same call share one entry.
-func (q *questionCalls) before(in hookInput, now time.Time) {
+func (q *Questions) Before(in hookwire.Input, now time.Time) {
 	if in.ToolUseID == "" {
 		return
 	}
-	key := permissionKey(in)
+	key := PermissionKey(in)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.forget(now)
@@ -110,7 +112,7 @@ func (q *questionCalls) before(in hookInput, now time.Time) {
 			return
 		}
 	}
-	scope := permissionScope(in)
+	scope := PermissionScope(in)
 	for attemptKey, id := range q.attempts {
 		if id.id == in.ToolUseID && strings.HasPrefix(attemptKey, scope) {
 			return
@@ -125,7 +127,7 @@ func (q *questionCalls) before(in hookInput, now time.Time) {
 }
 
 // handingBackLocked reports whether an ambiguous call of this input still needs its terminal answer. q.mu is held.
-func (q *questionCalls) handingBackLocked(key string) bool {
+func (q *Questions) handingBackLocked(key string) bool {
 	for _, handedBack := range q.handedBackIDs {
 		if handedBack.key == key {
 			return true
@@ -134,7 +136,7 @@ func (q *questionCalls) handingBackLocked(key string) bool {
 	return false
 }
 
-func (q *questionCalls) markHandBackLocked(attemptKey string, now time.Time) {
+func (q *Questions) markHandBackLocked(attemptKey string, now time.Time) {
 	if attemptKey == "" {
 		return
 	}
@@ -146,9 +148,9 @@ func (q *questionCalls) markHandBackLocked(attemptKey string, now time.Time) {
 
 // pair returns this PermissionRequest's id. A resumed attempt reuses its assignment and never consumes the next
 // question's pending id. Spool replay calls pair too, rebuilding the assignment without creating a waiter.
-func (q *questionCalls) pair(in hookInput, attempt string, resume bool, now time.Time) string {
-	key := permissionKey(in)
-	scope := permissionScope(in)
+func (q *Questions) Pair(in hookwire.Input, attempt string, resume bool, now time.Time) string {
+	key := PermissionKey(in)
+	scope := PermissionScope(in)
 	attemptKey := questionAttemptKey(key, attempt)
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -194,7 +196,7 @@ func (q *questionCalls) pair(in hookInput, attempt string, resume bool, now time
 }
 
 // assignLocked publishes an attempt's id and binds a resumed waiter that happened to arrive first. q.mu is held.
-func (q *questionCalls) assignLocked(attemptKey string, call questionCallID, now time.Time) {
+func (q *Questions) assignLocked(attemptKey string, call questionCallID, now time.Time) {
 	if q.attempts == nil {
 		q.attempts = map[string]questionID{}
 	}
@@ -213,9 +215,9 @@ func (q *questionCalls) assignLocked(attemptKey string, call questionCallID, now
 
 // handBack atomically decides an ambiguous attempt. An original pair that won the race keeps its card; otherwise the
 // decision is remembered so the original request cannot create a phone wait after the resumed one handed back.
-func (q *questionCalls) handBack(in hookInput, attempt string, outstanding []string, now time.Time) bool {
-	key := permissionKey(in)
-	scope := permissionScope(in)
+func (q *Questions) HandBack(in hookwire.Input, attempt string, outstanding []string, now time.Time) bool {
+	key := PermissionKey(in)
+	scope := PermissionScope(in)
 	attemptKey := questionAttemptKey(key, attempt)
 	if attemptKey == "" {
 		return false
@@ -261,9 +263,9 @@ func (q *questionCalls) handBack(in hookInput, attempt string, outstanding []str
 }
 
 // restore installs a pairing recovered from the transcript after the Node that saw PreToolUse was replaced.
-func (q *questionCalls) restore(in hookInput, attempt, id string, completed bool, now time.Time) {
-	key := permissionKey(in)
-	call := questionCallID{permissionScope(in), id}
+func (q *Questions) Restore(in hookwire.Input, attempt, id string, completed bool, now time.Time) {
+	key := PermissionKey(in)
+	call := questionCallID{PermissionScope(in), id}
 	attemptKey := questionAttemptKey(key, attempt)
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -289,11 +291,11 @@ func (q *questionCalls) restore(in hookInput, attempt, id string, completed bool
 
 // watch waits for a phone answer or PostToolUse. A completion that arrived before PermissionRequest is observed here,
 // before any card is created.
-func (q *questionCalls) watch(ctx context.Context, in hookInput, attempt string, resume bool) (context.Context, func() bool, func(), string) {
-	key := permissionKey(in)
-	scope := permissionScope(in)
+func (q *Questions) Watch(ctx context.Context, in hookwire.Input, attempt string, resume bool) (context.Context, func() bool, func(), string) {
+	key := PermissionKey(in)
+	scope := PermissionScope(in)
 	attemptKey := questionAttemptKey(key, attempt)
-	id := q.pair(in, attempt, resume, time.Now())
+	id := q.Pair(in, attempt, resume, time.Now())
 	ctx, cancel := context.WithCancel(ctx)
 	w := &questionWaiter{id: id, attemptKey: attemptKey, cancel: cancel}
 	q.mu.Lock()
@@ -331,18 +333,18 @@ func (q *questionCalls) watch(ctx context.Context, in hookInput, attempt string,
 
 // complete records PostToolUse for live and future waiters. Claude can change or omit the question input in this
 // event, so once a call has an id, the id and permission scope are enough to identify it.
-func (q *questionCalls) complete(in hookInput, now time.Time) {
+func (q *Questions) Complete(in hookwire.Input, now time.Time) {
 	if in.ToolUseID == "" {
 		return // no id is never evidence about an unpaired waiter
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.forget(now)
-	q.completeLocked(questionCallID{permissionScope(in), in.ToolUseID}, now)
+	q.completeLocked(questionCallID{PermissionScope(in), in.ToolUseID}, now)
 }
 
 // completeLocked records one exact completion and releases all of its overlapping waiters. q.mu is held.
-func (q *questionCalls) completeLocked(call questionCallID, now time.Time) {
+func (q *Questions) completeLocked(call questionCallID, now time.Time) {
 	for _, w := range q.waiting[call.scope] {
 		if !w.answered && w.id == call.id {
 			w.answered = true

@@ -1,8 +1,12 @@
-package node
+package hooks
 
 import (
+	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,15 +39,15 @@ func TestHookEventPromptSource(t *testing.T) {
 		`<persona-context kind="side-conversation">separate request</persona-context>do that first`:    proto.SourceSideConversation,
 		`<persona-side-conversation />plain side request`:                                              proto.SourceSideConversation,
 	} {
-		p := hookEventParams(hookInput{HookEventName: "UserPromptSubmit", SessionID: "s1", Prompt: prompt}, "", false)
-		if p["prompt_source"] != want {
-			t.Errorf("%q: prompt_source %v, want %s", prompt, p["prompt_source"], want)
+		p := hookEventParams(hookwire.Input{HookEventName: "UserPromptSubmit", SessionID: "s1", Prompt: prompt}, "", false)
+		if p.PromptSource != want {
+			t.Errorf("%q: prompt_source %v, want %s", prompt, p.PromptSource, want)
 		}
-		if _, ok := p["prompt"]; ok {
+		if raw, _ := json.Marshal(p); bytes.Contains(raw, []byte(`"prompt":`)) {
 			t.Fatal("the prompt went out with the event")
 		}
 	}
-	if p := hookEventParams(hookInput{HookEventName: "Stop", SessionID: "s1", Prompt: "x"}, "", false); p["prompt_source"] != nil {
+	if p := hookEventParams(hookwire.Input{HookEventName: "Stop", SessionID: "s1", Prompt: "x"}, "", false); p.PromptSource != "" {
 		t.Fatalf("a Stop says a prompt source: %v", p)
 	}
 }

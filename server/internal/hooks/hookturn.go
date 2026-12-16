@@ -1,11 +1,11 @@
-package node
+package hooks
 
 import (
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
 // Turn state from Persona's own hooks (docs/protocol/agent-states.md "Hook turn signals").
@@ -18,6 +18,7 @@ import (
 
 // Tunables of the judgement.
 const (
+	ClaudeFresh = 45 * time.Second
 	// hookStopGrace: how long after a Stop the transcript may still be written by the turn that Stop ended (the closing
 	// lines are flushed around the hook); only a write later than this is a new turn the hooks did not announce.
 	hookStopGrace = 5 * time.Second
@@ -26,7 +27,7 @@ const (
 	hookQuietWaiting = 8 * time.Second
 	// hookQuietUnknown: the same without a title to tell (an older Claude, a title the user set): longer, since a tool
 	// call can be silent for a while.
-	hookQuietUnknown = 2 * claudeFresh
+	hookQuietUnknown = 2 * ClaudeFresh
 )
 
 // hookTurn is what a session's hooks have told the node since it started.
@@ -46,13 +47,16 @@ type hookTurn struct {
 func (t hookTurn) seen() bool { return t.prompts > 0 || t.stopped }
 
 // open: a prompt came that no Stop has answered.
-func (t hookTurn) open() bool { return t.prompts > t.completed }
+func (t hookTurn) Open() bool { return t.prompts > t.completed }
 
-// hookTurns keeps hookTurn per session. The zero value and a nil pointer are both usable (a node built without it
+// Turns keeps hookTurn per session. The zero value and a nil pointer are both usable (a node built without it
 // has no hook state).
-type hookTurns struct {
-	mu sync.Mutex
-	m  map[string]*hookTurn
+func NewTurns(canBypass func(int, string) bool) *Turns { return &Turns{check: canBypass} }
+
+type Turns struct {
+	check func(int, string) bool
+	mu    sync.Mutex
+	m     map[string]*hookTurn
 }
 
 // maxHookTurns: when this many sessions are tracked, the ones quiet for hookTurnStale are dropped on the next insert.
@@ -63,7 +67,7 @@ const maxHookTurns = 512
 const hookTurnStale = 7 * 24 * time.Hour
 
 // entry returns the session's record; callers hold h.mu.
-func (h *hookTurns) entry(id string, now time.Time) *hookTurn {
+func (h *Turns) entry(id string, now time.Time) *hookTurn {
 	if h.m == nil {
 		h.m = map[string]*hookTurn{}
 	}
@@ -85,7 +89,7 @@ func (h *hookTurns) entry(id string, now time.Time) *hookTurn {
 
 // agent records the claude process the hooks run under. A different process than before is a new run of the
 // session (a resume): what the old one counted says nothing about it.
-func (h *hookTurns) agent(id string, pid int, start string, now time.Time) {
+func (h *Turns) Agent(id string, pid int, start string, now time.Time) {
 	if h == nil || pid <= 0 {
 		return
 	}
@@ -96,13 +100,13 @@ func (h *hookTurns) agent(id string, pid int, start string, now time.Time) {
 		*t = hookTurn{touched: now}
 	}
 	if t.pid == 0 {
-		t.bypass = start != "" && processAlive(pid, start) && claudeCanBypass(pid)
+		t.bypass = start != "" && h.check != nil && h.check(pid, start)
 	}
 	t.pid, t.start = pid, start
 }
 
 // process is the claude process the session's hooks last ran under (pid, its start mark), 0 when they have not said.
-func (h *hookTurns) process(id string) (pid int, start string) {
+func (h *Turns) Process(id string) (pid int, start string) {
 	if h == nil {
 		return 0, ""
 	}
@@ -115,7 +119,7 @@ func (h *hookTurns) process(id string) (pid int, start string) {
 }
 
 // canBypass: the session's claude was started so that Allow All is in its shift+tab cycle (#1379).
-func (h *hookTurns) canBypass(id string) bool {
+func (h *Turns) CanBypass(id string) bool {
 	if h == nil {
 		return false
 	}
@@ -126,7 +130,7 @@ func (h *hookTurns) canBypass(id string) bool {
 }
 
 // prompt counts a UserPromptSubmit.
-func (h *hookTurns) prompt(id string, now time.Time) {
+func (h *Turns) Prompt(id string, now time.Time) {
 	if h == nil {
 		return
 	}
@@ -139,7 +143,7 @@ func (h *hookTurns) prompt(id string, now time.Time) {
 
 // stop counts a Stop: every prompt so far is answered. A Stop first seen after a node restart (nothing counted) still
 // says the turn is over.
-func (h *hookTurns) stop(id string, now time.Time) {
+func (h *Turns) Stop(id string, now time.Time) {
 	if h == nil {
 		return
 	}
@@ -152,7 +156,7 @@ func (h *hookTurns) stop(id string, now time.Time) {
 }
 
 // get is a copy of the session's record.
-func (h *hookTurns) get(id string) (hookTurn, bool) {
+func (h *Turns) Get(id string) (hookTurn, bool) {
 	if h == nil {
 		return hookTurn{}, false
 	}
@@ -166,7 +170,7 @@ func (h *hookTurns) get(id string) (hookTurn, bool) {
 }
 
 // forget drops the session's record: the process that reported it is gone.
-func (h *hookTurns) forget(id string) {
+func (h *Turns) Forget(id string) {
 	if h == nil {
 		return
 	}
@@ -188,12 +192,12 @@ type hookSignals struct {
 }
 
 // hookVerdict is what the hooks make of the session.
-type hookVerdict int
+type hookVerdict = int
 
 const (
-	hookSilent  hookVerdict = iota // the hooks have no say: the heuristics decide
-	hookWorking                    // a turn is running
-	hookResting                    // no turn is running: the host's word stands, nothing upgrades it to working
+	hookSilent hookVerdict = iota // the hooks have no say: the heuristics decide
+	Working                       // a turn is running
+	Resting                       // no turn is running: the host's word stands, nothing upgrades it to working
 )
 
 // judgeHookTurn decides from the hooks' counters, with the transcript and title only to catch what the hooks cannot
@@ -213,12 +217,12 @@ func judgeHookTurn(s hookSignals) hookVerdict {
 	if !t.seen() {
 		return hookSilent
 	}
-	if t.open() {
+	if t.Open() {
 		if s.hasFile && s.turnClosed && !s.fileMod.Before(t.promptAt) {
-			return hookResting // the turn closed in the transcript after the prompt: finished or interrupted
+			return Resting // the turn closed in the transcript after the prompt: finished or interrupted
 		}
 		if s.spinner {
-			return hookWorking
+			return Working
 		}
 		last := t.promptAt
 		if s.hasFile && s.fileMod.After(last) {
@@ -229,61 +233,40 @@ func judgeHookTurn(s hookSignals) hookVerdict {
 			limit = hookQuietWaiting
 		}
 		if s.now.Sub(last) >= limit {
-			return hookResting
+			return Resting
 		}
-		return hookWorking
+		return Working
 	}
 	if !t.stopped {
 		return hookSilent
 	}
 	if s.hasFile && s.turnOpen && s.fileMod.After(t.stopAt.Add(hookStopGrace)) &&
-		(s.spinner || s.now.Sub(s.fileMod) < claudeFresh) {
-		return hookWorking
+		(s.spinner || s.now.Sub(s.fileMod) < ClaudeFresh) {
+		return Working
 	}
-	return hookResting
+	return Resting
 }
 
-// stopSignature identifies the reply a Stop ended the turn with ("" for none): the hub does not push the same
-// completion twice (hub/machine.go, stopSig). Only a hash leaves the hook handler for it; the text itself goes
-// as the snippet it always did.
-var stopSignature = nodekit.StopSignature
-
-// sameProcess says whether pid is still the process that was seen with that start. Where the start is known it is the
-// check against a reused pid (a different program with the old number); otherwise only whether the pid is alive.
-func sameProcess(pid int, start string) bool {
-	if pid <= 0 {
-		return false
+// recordHookTurn feeds the session's turn counters (hookturn.go) from a hook event and returns the signature of the
+// reply a Stop ended the turn with. A subagent's events and a reconnecting hook's repeat do not count: they are not
+// the main agent's turns.
+func (h *Turns) Record(req nodeclient.Request, in hookwire.Input, now time.Time) (stopSig string) {
+	if req.Resume || in.AgentID != "" || !nodeclient.ValidSessionID(in.SessionID) {
+		return ""
 	}
-	if start != "" {
-		if cur := procStartMark(pid); cur != "" || strings.HasPrefix(start, "linux:") || strings.HasPrefix(start, "windows:") || strings.HasPrefix(start, "darwin:") {
-			return cur == start
-		}
+	h.Agent(in.SessionID, req.AgentPID, req.AgentStart, now) // before counting: a new process starts from zero
+	switch in.HookEventName {
+	case "UserPromptSubmit":
+		h.Prompt(in.SessionID, now)
+	case "Stop":
+		h.Stop(in.SessionID, now)
+		return StopSignature(in.LastAssistantMessage)
 	}
-	return alive(pid)
+	return ""
 }
 
-// processAliveFn is sameProcess; guarded by processAliveMu so tests swapping it in cleanup never race with
-// background notifySessions goroutines reading it.
-var (
-	processAliveMu sync.RWMutex
-	processAliveFn = sameProcess
-)
-
-func processAlive(pid int, start string) bool {
-	processAliveMu.RLock()
-	fn := processAliveFn
-	processAliveMu.RUnlock()
-	return fn(pid, start)
-}
-
-func swapProcessAlive(fn func(int, string) bool) func() {
-	processAliveMu.Lock()
-	was := processAliveFn
-	processAliveFn = fn
-	processAliveMu.Unlock()
-	return func() {
-		processAliveMu.Lock()
-		processAliveFn = was
-		processAliveMu.Unlock()
-	}
+func (t hookTurn) Gone(alive func(int, string) bool) bool { return t.pid > 0 && !alive(t.pid, t.start) }
+func (t hookTurn) Stopped() bool                          { return t.stopped }
+func (t hookTurn) Judge(spinner, waiting, hasFile bool, fileMod time.Time, turnOpen, turnClosed bool, now time.Time) hookVerdict {
+	return judgeHookTurn(hookSignals{t, spinner, waiting, hasFile, fileMod, turnOpen, turnClosed, now})
 }

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -44,7 +46,7 @@ func TestStandbyKeepsTheWriteBoundaryClosed(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = l.Close() })
-			sp := openSpool(filepath.Join(dir, spoolFile))
+			sp := hooks.OpenSpool(filepath.Join(dir, hooks.SpoolFile))
 			sb := newStandby(sp, t.Logf)
 			sb.healthy = time.Now().Add(-time.Hour) // away for longer than the hold: nothing is told to retry
 			go func() {
@@ -62,8 +64,8 @@ func TestStandbyKeepsTheWriteBoundaryClosed(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			out := nodeclient.Hook(ctx, in, "w1:p1")
-			if tc.session == reportSession && len(sp.load()) != 1 {
-				t.Fatalf("standby kept %d hook events, want the one it answered", len(sp.load()))
+			if tc.session == reportSession && len(sp.Load()) != 1 {
+				t.Fatalf("standby kept %d hook events, want the one it answered", len(sp.Load()))
 			}
 			if !tc.deny {
 				if out != nil {

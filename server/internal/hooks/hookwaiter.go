@@ -1,4 +1,4 @@
-package node
+package hooks
 
 // addHookWaiter tracks one blocking hook under its call key, initializing the set on first use.
 func addHookWaiter[T comparable](waiting map[string][]T, key string, waiter T) map[string][]T {
