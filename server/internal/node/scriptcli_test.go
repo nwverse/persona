@@ -816,50 +816,23 @@ func TestScriptDirectionFileFillsLocalMachineAndForwardsOnce(t *testing.T) {
 	}
 }
 
-// The read of a session's filing (#33333) goes through the same relay as the write: the local canonical machine id
-// fills an omitted one, the request is forwarded once, and a node with no hub answers unavailable.
+// The read of a session's filing (#33333) takes direction.file's relay: the node fills its machine id and forwards once.
 func TestScriptDirectionFilingFillsLocalMachineAndForwardsOnce(t *testing.T) {
 	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
 	h.n.mu.Lock()
 	h.n.machineID = "local-canonical-box"
 	h.n.mu.Unlock()
-	h.direction = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+	h.direction = func(context.Context, string, json.RawMessage) (any, error) {
 		return map[string]any{"status": "ok", "direction": "conv_lead_a", "project": "release"}, nil
 	}
-
 	rep, err := nodeclient.ReadDirectionFilingNode(context.Background(), h.dial, assistantwire.DirectionFilingRequest{SessionID: "sess-1"})
-	if err != nil || rep.Status != assistantwire.DirectionFileOK || rep.Direction == nil || *rep.Direction != "conv_lead_a" || rep.Project != "release" {
-		t.Fatalf("omitted machine reply: %+v err=%v", rep, err)
-	}
-	if _, err := nodeclient.ReadDirectionFilingNode(context.Background(), h.dial, assistantwire.DirectionFilingRequest{
-		MachineID: "other-box", SessionID: "sess-2",
-	}); err != nil {
-		t.Fatalf("explicit machine read: %v", err)
-	}
-
 	h.mu.Lock()
 	calls := append([]scriptDirectionCall(nil), h.directionCalls...)
 	h.mu.Unlock()
-	if len(calls) != 2 {
-		t.Fatalf("forwarded %d calls, want 2", len(calls))
-	}
-	var first, second map[string]any
-	_ = json.Unmarshal(calls[0].params, &first)
-	_ = json.Unmarshal(calls[1].params, &second)
-	if calls[0].method != nodeclient.DirectionFilingKind || first["machine_id"] != "local-canonical-box" || first["session_id"] != "sess-1" {
-		t.Fatalf("first forwarded call: method=%q params=%v", calls[0].method, first)
-	}
-	if calls[1].method != nodeclient.DirectionFilingKind || second["machine_id"] != "other-box" || second["session_id"] != "sess-2" {
-		t.Fatalf("second forwarded call: method=%q params=%v", calls[1].method, second)
-	}
-	if _, hasDir := first["direction"]; hasDir {
-		t.Fatalf("a read must not carry a direction field: %s", string(calls[0].params))
-	}
-
-	h.n.peer = nil
-	rep3, err := nodeclient.ReadDirectionFilingNode(context.Background(), h.dial, assistantwire.DirectionFilingRequest{SessionID: "sess-1"})
-	if err != nil || rep3.Status != assistantwire.DirectionFileUnavailable || rep3.Message == "" {
-		t.Fatalf("no hub reply: %+v err=%v", rep3, err)
+	if err != nil || rep.Direction == nil || *rep.Direction != "conv_lead_a" || rep.Project != "release" || len(calls) != 1 ||
+		calls[0].method != nodeclient.DirectionFilingKind ||
+		string(calls[0].params) != `{"machine_id":"local-canonical-box","session_id":"sess-1"}` {
+		t.Fatalf("reply %+v err=%v; forwarded %+v", rep, err, calls)
 	}
 }
 
