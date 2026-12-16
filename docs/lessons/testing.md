@@ -1759,3 +1759,10 @@ that comparison lie:
 - **A test already red on base can hide a new failure in its own body.** Compare its failure lines too, ignoring
   numbers (line numbers move, counts and timestamps change) but counting repeats, and only trust a line the merged
   tree prints twice and a base run of the same package never prints.
+
+## Display-only conversation marks (#33332)
+
+Adding a click handler in a test only proves that action discovery works. A mark can expose a feature
+without a handler, and a row can switch its existing icon based on membership without adding a view.
+Exercise both changes on the shipped row builders. Keep a style-only edit in the same test so that a
+broader detector cannot pass by flagging every icon change.
