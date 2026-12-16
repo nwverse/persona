@@ -415,12 +415,12 @@ func staleInvestigationCancelAllowed(cur Todo, checked []TodoAgent, workersGone 
 func followUpFact(parent, target Todo) closeoutgate.FollowUp {
 	var doneWhen []string
 	var criteria []db.TodoCriterion
-	supervised := target.Supervision != nil && target.Supervision.Supervisor != ""
 	if target.Supervision != nil {
 		doneWhen, criteria = target.Supervision.DoneWhen, target.Supervision.Criteria
 	}
 	return closeoutgate.NewFollowUp(target.ID, parent.ID, target.PartOf, target.Title, target.Notes, target.DoneBy,
-		target.StartError, doneWhen, criteria, target.After, target.DoneAt, target.Cancelled(), target.isConcern(), supervised)
+		target.StartError, doneWhen, criteria, target.After, target.DoneAt, target.Cancelled(), target.isConcern(),
+		target.Supervision != nil && target.Supervision.Supervisor != "")
 }
 func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding) bool {
 	ids := f.Disposition.followUpIDs()
@@ -618,14 +618,13 @@ func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t T
 	return i18n.ErrEnglish("assistant-tasks.investigation_findings_open", i18n.Args{"findings": findings})
 }
 
-// investigationAggregateError is the one-pass task_review closeout report.
+// investigationAggregateError returns the one-pass task_review closeout gap report.
 func (s *Service) investigationAggregateError(ctx context.Context, t Todo, v *Supervision, checks []ReviewCheck) error {
 	if v == nil || v.Investigation == nil {
 		return nil
 	}
 	r := v.Investigation
-	// Stale/unconfirmed reports keep the write-boundary transition; this front gate owns current confirmed gaps only.
-	if !r.current(t, v) || r.Confirmed != r.Version {
+	if !r.current(t, v) || r.Confirmed != r.Version { // stale/unconfirmed keep the write-boundary transition
 		return nil
 	}
 	gaps := s.investigationFindingGaps(ctx, t, v, r.Items, checks)
