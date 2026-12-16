@@ -43,13 +43,14 @@ type frame struct {
 
 // peer is one side of the JSON-lines protocol: requests both ways, answers, one-way events.
 type peer struct {
-	w       io.Writer
-	wmu     sync.Mutex
-	next    atomic.Int64
-	mu      sync.Mutex
-	pending map[string]chan frame
-	closed  chan struct{}
-	once    sync.Once
+	w        io.Writer
+	wmu      sync.Mutex
+	next     atomic.Int64
+	mu       sync.Mutex
+	pending  map[string]chan frame
+	inflight sync.Map // incoming request ID to context.CancelFunc
+	closed   chan struct{}
+	once     sync.Once
 
 	// onRead, if set, sees each request in the order requests are read, before it is handled (each in its own
 	// goroutine), and gives the context it is handled with.
@@ -65,7 +66,6 @@ func newPeer(w io.Writer) *peer {
 func (p *peer) serve(ctx context.Context, r io.Reader) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	var inflight sync.Map // request ID to context.CancelFunc
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for sc.Scan() {
@@ -80,7 +80,7 @@ func (p *peer) serve(ctx context.Context, r io.Reader) error {
 			}
 			// Register before reading another frame, including an immediate cancellation.
 			rctx, cancel := context.WithCancel(ctx)
-			if _, duplicate := inflight.LoadOrStore(f.ID, cancel); duplicate {
+			if _, duplicate := p.inflight.LoadOrStore(f.ID, cancel); duplicate {
 				cancel()
 				continue
 			}
@@ -89,7 +89,6 @@ func (p *peer) serve(ctx context.Context, r io.Reader) error {
 			}
 			go func() {
 				defer cancel()
-				defer inflight.Delete(f.ID)
 				p.handle(rctx, f)
 			}()
 		case f.Event == "rpc.cancel":
@@ -97,7 +96,7 @@ func (p *peer) serve(ctx context.Context, r io.Reader) error {
 				ID string `json:"id"`
 			}
 			if json.Unmarshal(f.Params, &target) == nil {
-				if cancel, ok := inflight.Load(target.ID); ok {
+				if cancel, ok := p.inflight.Load(target.ID); ok {
 					cancel.(context.CancelFunc)()
 				}
 			}
@@ -125,6 +124,9 @@ func (p *peer) serve(ctx context.Context, r io.Reader) error {
 
 func (p *peer) handle(ctx context.Context, f frame) {
 	res, err := p.onRequest(ctx, f.Method, f.Params)
+	// A peer can reuse the ID as soon as it sees the reply, even before
+	// our write returns. Retire the handler before publishing any bytes.
+	p.inflight.Delete(f.ID)
 	out := frame{ID: f.ID}
 	if err != nil {
 		out.Error = wireError(err)

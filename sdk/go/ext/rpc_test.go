@@ -406,3 +406,43 @@ func TestRequestCancellationIsScoped(t *testing.T) {
 		t.Fatalf("sibling: %+v", f)
 	}
 }
+
+func TestRequestIDReuseDuringReply(t *testing.T) {
+	in, send := io.Pipe()
+	defer send.Close()
+	writing := make(chan struct{}, 2)
+	release := make(chan struct{})
+	defer close(release)
+	p := newPeer(rpcWriter(func(b []byte) (int, error) {
+		writing <- struct{}{}
+		<-release
+		return len(b), nil
+	}))
+	calls := make(chan string, 2)
+	p.onRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+		calls <- method
+		return nil, nil
+	}
+	go p.serve(t.Context(), in)
+	call := func(method string) {
+		t.Helper()
+		if err := json.NewEncoder(send).Encode(frame{ID: "same", Method: method}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-calls:
+			if got != method {
+				t.Fatalf("unexpected call %s", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("reused request ID dropped")
+		}
+	}
+	call("demo.first")
+	select {
+	case <-writing:
+	case <-time.After(time.Second):
+		t.Fatal("no reply")
+	}
+	call("demo.second")
+}
