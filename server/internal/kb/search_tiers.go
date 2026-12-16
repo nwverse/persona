@@ -159,7 +159,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 	var kept [2]int
 	bothFull := func() bool {
 		if coverage != nil {
-			return false
+			return coverage.full()
 		}
 		if kindFilter != "" && kindFilter != KindProject && kindFilter != KindTopic {
 			return kept[layerOriginal] >= perLayerCap
@@ -183,7 +183,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 			return
 		}
 		layer := searchLayerOf(rel)
-		if coverage == nil && kept[layer] >= perLayerCap {
+		if coverage.full() || coverage == nil && kept[layer] >= perLayerCap {
 			return
 		}
 		t, _, ok := e.searchText(p, gen, recording)
@@ -200,7 +200,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 		if proximityMode {
 			rem := perLayerCap - kept[layer]
 			if coverage != nil {
-				rem = len(t.raw) + 1
+				rem = coverage.maxCount - coverage.total
 			}
 			for _, snippet := range proximitySnippets(t, ws, skips, rem) {
 				coverage.match(rel)
@@ -221,7 +221,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 		if needRankMeta {
 			lines := nonEmptyLines(t, skips)
 			for i, ln := range lines {
-				if coverage == nil && kept[layer] >= perLayerCap {
+				if coverage.full() || coverage == nil && kept[layer] >= perLayerCap {
 					return
 				}
 				if !hasAny(ln.folded, ws) {
@@ -243,7 +243,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 			return
 		}
 		for _, l := range strings.Split(t.raw, "\n") {
-			if coverage == nil && kept[layer] >= perLayerCap {
+			if coverage.full() || coverage == nil && kept[layer] >= perLayerCap {
 				return
 			}
 			if !match(l) || lineSkipped(l, skips) {
@@ -300,7 +300,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 					skipMask[i] = true
 					return
 				}
-				if coverage == nil && kept[searchLayerOf(d.rel)] >= perLayerCap {
+				if coverage.full() || coverage == nil && kept[searchLayerOf(d.rel)] >= perLayerCap {
 					skipMask[i] = true
 					return
 				}

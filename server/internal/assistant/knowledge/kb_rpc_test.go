@@ -458,3 +458,28 @@ func TestKBRPCBodyStateBeforePaging(t *testing.T) {
 		t.Fatal(page)
 	}
 }
+
+func TestKBRPCBodyValidation(t *testing.T) {
+	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), nil)
+	ctx := context.Background()
+	bad := func(err error) {
+		t.Helper()
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != bus.CodeInvalidParams {
+			t.Fatalf("expected invalid params, got %v", err)
+		}
+	}
+	for _, input := range []string{`{"body_state":"FULL"}`, `{"body_bytes":-5}`, `{"body_state":"complete","content":""}`} {
+		var p assistantwire.KBItemsPutParams
+		if err := json.Unmarshal([]byte(`{"items":[`+input+`]}`), &p); err != nil {
+			t.Fatal(err)
+		}
+		_, err := s.PutItems(ctx, p)
+		bad(err)
+	}
+	_, _, err := s.Request(ctx, assistantwire.MethodKBList, json.RawMessage(`{"kind":"docs","body_state":["invalid"]}`))
+	bad(err)
+	if _, _, err := s.Request(ctx, assistantwire.MethodKBList, json.RawMessage(`{"kind":"docs","body_state":[""]}`)); err != nil {
+		t.Fatal(err)
+	}
+}

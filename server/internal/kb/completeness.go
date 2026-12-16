@@ -7,9 +7,13 @@ import (
 )
 
 func (it *Item) normalizeBody() {
+	if !kbwire.ValidBodyState(it.BodyState) || it.BodyState == kbwire.BodyComplete && it.Content == "" {
+		it.BodyState = ""
+	}
+	it.BodyBytes = max(0, it.BodyBytes)
 	if it.Content != "" {
 		if it.BodyState == "" {
-			it.BodyState = "complete"
+			it.BodyState = kbwire.BodyComplete
 		}
 		if it.BodyBytes == 0 {
 			it.BodyBytes = len(it.Content)
@@ -29,7 +33,7 @@ func (it Item) Stale() bool {
 }
 
 func (it Item) MetadataOnly() bool {
-	return (kbwire.Item{Kind: it.Kind, Content: it.Content, BodyState: it.BodyState}).MetadataOnly()
+	return (kbwire.Item{Kind: it.Kind, Content: it.Content, BodyState: it.BodyState, BodyBytes: it.BodyBytes}).MetadataOnly()
 }
 
 func (it *Item) copyBody(src *Item) {
@@ -62,6 +66,10 @@ func (it *Item) inheritBody(old *Item) {
 	}
 }
 
+func (it Item) taggingChanged(old *Item) bool {
+	return it.Title != old.Title || it.Content != old.Content || it.BodyState != old.BodyState || !it.At.Equal(old.At)
+}
+
 func (it Item) bodyChanged(old *Item) bool {
 	it.inheritBody(old)
 	return it.Content != old.Content || it.BodyState != old.BodyState || it.BodyBytes != old.BodyBytes ||
@@ -70,35 +78,43 @@ func (it Item) bodyChanged(old *Item) bool {
 
 // searchCoverage counts visible matches before ranking without retaining unbounded snippets.
 type searchCoverage struct {
-	store *Store
-	total int
-	ids   []string
-	seen  map[string]bool
+	store    *Store
+	total    int
+	maxCount int
+	ids      []string
+	seen     map[string]bool
 }
+
+const maxBodylessIDs = 50
+
+func (c *searchCoverage) full() bool { return c != nil && c.total >= c.maxCount }
 
 func (c *searchCoverage) match(rel string) {
 	if c == nil {
 		return
 	}
 	c.total++
+	if len(c.ids) >= maxBodylessIDs {
+		return
+	}
 	kind, id, ok := entryOf(rel)
 	if !ok || (kind != KindDoc && kind != KindMeeting && kind != KindEvent) || c.seen[rel] {
 		return
 	}
 	c.seen[rel] = true
-	if it, ok := c.store.Item(kind, id); ok && it.Content == "" {
+	if it, ok := c.store.Item(kind, id); ok && it.MetadataOnly() {
 		c.ids = append(c.ids, it.ID)
 	}
 }
 
 func (e *Engine) SearchCoverageText(query, kind string, messages bool, limit int, skipPath func(string) bool, skip ...func(string) bool) (string, int, []string, bool) {
-	c := &searchCoverage{store: e.Store, ids: []string{}, seen: map[string]bool{}}
+	c := &searchCoverage{store: e.Store, maxCount: max(10*limit, 500), ids: []string{}, seen: map[string]bool{}}
 	if kind != "" {
 		hits := e.searchKindCovered(c, query, kind, messages, limit, skipPath, skip...)
 		if len(hits) > 0 {
-			return FormatSearchHits(hits), c.total, c.ids, c.total > len(hits)
+			return FormatSearchHits(hits), c.total, c.ids, c.full() || c.total > len(hits)
 		}
 	}
 	report := e.searchTieredCovered(c, query, kind, messages, limit, skipPath, skip...)
-	return FormatSearchReport(report), c.total, c.ids, c.total > len(report.Hits)
+	return FormatSearchReport(report), c.total, c.ids, c.full() || c.total > len(report.Hits)
 }

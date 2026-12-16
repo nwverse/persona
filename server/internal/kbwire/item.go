@@ -62,7 +62,7 @@ func (it Item) Stale() bool {
 
 func (it Item) MetadataOnly() bool {
 	if it.BodyState != "" {
-		return it.BodyState != "complete"
+		return it.BodyState != BodyComplete || it.Content == "" && it.BodyBytes == 0
 	}
 	return it.Content == "" && (it.Kind == "docs" || it.Kind == "meetings")
 }

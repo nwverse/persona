@@ -151,8 +151,8 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 	next.Sources = larksyncwire.MergeSources(have, it.Sources)
 	changed := len(next.Sources) != len(old.Sources)
 	decision := larksyncwire.Decide(larksyncwire.IndexRecord{Revision: old.Revision, BodyHash: old.BodyHash}, true, it.Revision, it.BodyHash)
-	if decision == larksyncwire.DecideSame && (old.Content == "" && old.BodyHash == "" || owner == source && old.MetadataOnly() && !it.MetadataOnly()) && it.Content != "" {
-		// A first body or an owner completing a partial body can arrive at the same revision.
+	if decision == larksyncwire.DecideSame && (old.Content == "" && old.BodyHash == "" || old.MetadataOnly() && !it.MetadataOnly()) && it.Content != "" {
+		// A first body or a source completing a partial body can arrive at the same revision.
 		decision = larksyncwire.DecideNewer
 	}
 	if decision != larksyncwire.DecideStale {
@@ -163,17 +163,20 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 			next.Signals, changed = signals, true
 		}
 	}
-	if decision == larksyncwire.DecideSame && owner == source && it.bodyChanged(old) && (it.Content == "" || old.Content == it.Content) {
+	statusOnly := old.Content == "" && it.Content == "" && it.BodyState != ""
+	if decision == larksyncwire.DecideSame && (owner == source || statusOnly) && it.bodyChanged(old) && (it.Content == "" || old.Content == it.Content) {
 		it.inheritBody(old)
 		next.copyBody(it)
 		next.Content, next.BodyHash = it.Content, it.BodyHash
-		next.TaggedAt = time.Time{}
+		if next.taggingChanged(old) {
+			next.TaggedAt = time.Time{}
+		}
 		changed = true
 	}
 	if decision == larksyncwire.DecideNewer {
 		it.inheritBody(old)
 		next.copyBody(it)
-		retag := it.Title != "" && it.Title != old.Title || it.Content != old.Content || it.BodyState != old.BodyState
+
 		if it.Title != "" {
 			next.Title = it.Title
 		}
@@ -195,7 +198,7 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 		}
 		next.Content, next.Revision, next.BodyHash, next.CanonicalKey = it.Content, it.Revision, it.BodyHash, it.CanonicalKey
 		next.Aliases = mergeAliases(old.ID, old.Aliases, append([]string{it.ID}, it.Aliases...))
-		if retag {
+		if next.taggingChanged(old) {
 			next.TaggedAt = time.Time{}
 		}
 		changed = true

@@ -360,7 +360,7 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 			}
 			key := it.Kind + "/" + it.ID
 			cur, exists := e.Store.Item(it.Kind, it.ID)
-			if !exists || cur.MetadataOnly() || cur.Locked || cur.bodyChanged(it) || cur.Title != it.Title {
+			if !exists || !cur.awaitingTagsFor(it) {
 				continue
 			}
 			it = cur
@@ -385,7 +385,7 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 			if tagged[key] {
 				continue
 			}
-			if _, exists := e.Store.Item(it.Kind, it.ID); exists {
+			if cur, exists := e.Store.Item(it.Kind, it.ID); exists && cur.awaitingTagsFor(it) {
 				skipped = append(skipped, it)
 				skippedKeys[key] = true
 			}
@@ -411,9 +411,13 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 	return len(todo) > 0, nil // the run ended with some not tried
 }
 
+func (cur *Item) awaitingTagsFor(sent *Item) bool {
+	return !cur.Locked && cur.TaggedAt.IsZero() && !cur.MetadataOnly() && !cur.taggingChanged(sent) && itemAbout(cur) == itemAbout(sent)
+}
+
 // itemAbout is what the model reads of an item to tag it: an item changed since a failure is tried at once.
 func itemAbout(it *Item) string {
-	return it.Title + "\x00" + it.At.UTC().Format(time.RFC3339) + "\x00" + it.Where + "\x00" + it.Pinned
+	return it.Title + "\x00" + it.At.UTC().Format(time.RFC3339) + "\x00" + it.Where + "\x00" + it.Pinned + "\x00" + it.BodyState + "\x00" + it.BodyHash
 }
 
 // --- reading ---
@@ -682,7 +686,9 @@ func (s *searcher) scanAll(l []*dirEnt, keep ...func(*dirEnt) bool) {
 	}
 }
 
-func (s *searcher) full() bool { return s.coverage == nil && len(s.hits) >= s.limit }
+func (s *searcher) full() bool {
+	return s.coverage.full() || s.coverage == nil && len(s.hits) >= s.limit
+}
 
 // scan adds the lines of file p that match, until the limit.
 func (s *searcher) scan(p string) {
@@ -932,5 +938,7 @@ func digestEntry(x Entry) prompts.KBDigestEntry {
 func carryOver(it, old *Item) {
 	it.inheritBody(old)
 	it.Tagging, it.Projects, it.Note, it.Seen = old.Tagging, old.Projects, old.Note, old.Seen
-	it.Tagging.TaggedAt = time.Time{}
+	if it.taggingChanged(old) {
+		it.Tagging.TaggedAt = time.Time{}
+	}
 }
