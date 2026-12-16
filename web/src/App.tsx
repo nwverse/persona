@@ -285,7 +285,7 @@ export function App() {
   }, [joinToken]);
 
   useEffect(() => {
-    handleUnauthorized((reason) => {
+    handleUnauthorized((reason = "http_401") => {
       const wasTemporary = isTemporaryViewSession();
       setToken("", undefined, reason);
       reset();

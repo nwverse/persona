@@ -240,7 +240,7 @@ export function sessionHistoryNotFound(e: unknown): e is ApiError {
     (typeof e.body.reason === "string" || typeof e.body.detail === "string");
 }
 
-type UnauthorizedHandler = (reason: "http_401" | "ws_4001") => void;
+type UnauthorizedHandler = (reason?: "http_401" | "ws_4001") => void;
 let onUnauthorized: UnauthorizedHandler = () => {};
 /** What a 401 does from now on; returns what it did before, for a caller that sets it only for a while. */
 export function handleUnauthorized(fn: UnauthorizedHandler): UnauthorizedHandler {
