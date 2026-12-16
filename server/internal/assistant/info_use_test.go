@@ -517,7 +517,7 @@ func TestInfoTagTurnStartTagsBeforeTheFollowUp(t *testing.T) {
 	}
 
 	f.sessions["qa-machine"] = []proto.Session{{SessionID: "qa-main", Cwd: "/home/me/.persona/assistant", Assistant: true, Agent: "claude", Status: proto.StatusWorking}}
-	s.infoTagTurnEnded(ctx, "qa-main") // inside the debounce window: it waits, as unknown as an untagged turn
+	s.infoTagTurnEnded(ctx, "qa-main") // behind a turn at work: it waits, as unknown as an untagged turn
 	s.infoTagTurnStart(ctx, "qa-machine", "qa-main")
 	join("qa-main")
 	s.putConversationCategories(ctx, "qa-machine", "qa-main", p)

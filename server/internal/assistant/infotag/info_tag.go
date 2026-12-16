@@ -105,87 +105,115 @@ func (c *Component) tagConversation(ctx context.Context, sid string, cats []stri
 	return st.AddInfoCategories(wctx, db.InfoCategoryConversation, sid, cats, by, model)
 }
 
-// TurnStart starts tagging the turn of assistant conversation machine/sid that just ended, in the background and
-// within the turn's budget, when the conversation waits for that (Host.Waiting); a send joins the run. At most one
-// such start per conversation per debounce window (throttle): turns that end inside it share the call at its end.
+// TurnStart starts tagging the turns of assistant conversation machine/sid that wait, now that one ended, in the
+// background and within the turn's budget, when the conversation waits for that (Host.Waiting); a send joins the run.
+// The turn end is counted in the store first (TurnStore), so it still waits after a restart. At most one such start
+// per conversation per debounce window (throttle): turns that end inside it share the call at its end.
 func (c *Component) TurnStart(ctx context.Context, machine, sid string) {
-	c.host.Waiting().Debounce(ctx, sid, c.throttleNow(ctx).debounce, c.Latest(machine, sid, turnTimeout))
+	waiting := c.host.Waiting()
+	if !waiting.Has(sid) {
+		return
+	}
+	c.noteTurnEnded(ctx, machine, sid)
+	waiting.Debounce(ctx, sid, c.throttleNow(ctx).debounce, c.latest(machine, sid, turnTimeout, true))
 }
 
-// TurnSettled tags the turn of assistant conversation machine/sid that just ended, unless a send or the run its end
-// started (TurnStart) already tagged it (Latest, shared through infotagwait); a meeting's batch is no turn here (the
-// root's turnEnded).
+// TurnSettled tags the turns of assistant conversation machine/sid that still wait once the turn that ended has
+// settled, unless a send or the run its end started (TurnStart) already tagged them (shared through infotagwait), or a
+// tagging of them is set to start on its own (its debounce window's end, the merged call of held background turns):
+// the settle delay does not cut either short. A meeting's batch is no turn here (the root's turnEnded).
 func (c *Component) TurnSettled(ctx context.Context, machine, sid string) {
-	c.host.Waiting().Resolve(ctx, sid, turnTimeout+StoreTimeout, c.Latest(machine, sid, turnTimeout))
+	waiting := c.host.Waiting()
+	if waiting.Scheduled(sid) {
+		return
+	}
+	waiting.Resolve(ctx, sid, turnTimeout+StoreTimeout, c.latest(machine, sid, turnTimeout, true))
 }
 
-// Latest tags the turns of assistant conversation machine/sid that ended since a tagging last covered them
-// (infotagwait's Turns) within timeout: of each, what the user said and the reply, its first TurnText characters, all
-// in one call (at most mergeTurns a call). It reports whether nothing is left to tag; a turn that cannot be read or
-// tagged, or a newer one at work, leaves the conversation's categories as they were and the conversation waiting.
-//
-// It asks no model when the answer cannot change anything: when the conversation already carries every category, or
-// the user took away what it lacks (covers), it is tagged as it is. When every waiting turn is a background turn
-// (background) and the owner did not turn that off (throttle), the turns are settled with the conversation's
-// categories as they are and deferred (infotagwait's Defer) until its next tagging, which covers their text: the
-// next turn's, or a merged one when the first of them has waited background_minutes or mergeTurns of them wait.
+// Latest tags the turns of assistant conversation machine/sid that no tagging covered yet within timeout, for a caller
+// that needs its categories now (a send): it holds nothing back. It reports whether nothing is left to tag; a turn
+// that cannot be read or tagged, or a newer one at work, leaves the conversation's categories as they were and the
+// conversation waiting.
 func (c *Component) Latest(machine, sid string, timeout time.Duration) func(context.Context) bool {
+	return c.latest(machine, sid, timeout, false)
+}
+
+// latest is Latest; hold lets it hold background turns back for one merged call.
+//
+// It reads every item after the seq the last tagging covered (turns.go) and tags the turns, of each what the user
+// said and the reply, its first TurnText characters, mergeTurns of them a call, recording how far it got after each.
+// It asks no model when the answer cannot change anything: when the conversation already carries every category, or
+// the user took away what it lacks (covers); the track's default categories it carries then become its own, so it
+// keeps them if they shrink. With hold, when every turn read is a background turn (background) and the owner turned
+// that on (throttle), it tags nothing and holds them back (infotagwait's Defer): the conversation keeps waiting for
+// every use, and its next tagging covers them: a send's, the next turn's, or one merged call once the first of them
+// has waited background_minutes or mergeTurns of them wait.
+func (c *Component) latest(machine, sid string, timeout time.Duration, hold bool) func(context.Context) bool {
 	return func(ctx context.Context) bool {
 		if _, durable := c.host.Store().(CategoryStore); !durable {
 			return true
 		}
+		waiting := c.host.Waiting()
 		sess, ok := c.host.DecoratedSession(machine, sid)
 		if !ok {
 			sess, ok = c.host.Session(ctx, machine, sid)
 		}
-		if !ok || !sess.Assistant || sess.Starting {
-			return !(ok && sess.Assistant) // a conversation still starting is tagged at its turn's end
-		}
-		if sess.Status == proto.StatusWorking {
+		switch {
+		case !ok && c.keptWaiting(ctx, sid):
+			return false // its turns wait in the store: it stays waiting until its computer answers for it
+		case !ok || !sess.Assistant:
+			waiting.Forget(sid) // a conversation that is not tagged keeps nothing here
+			return true
+		case sess.Starting:
+			return false // a conversation still starting is tagged at its turn's end
+		case sess.Status == proto.StatusWorking:
 			return false // a newer turn: tagged when it ends
 		}
-		waiting := c.host.Waiting()
-		n := waiting.Turns(sid)
-		covered, tagged := c.covers(ctx, sid)
-		if covered {
-			if err := c.markTagged(ctx, sid, tagged); err != nil {
-				c.host.Logf("info categories: tag %s: %v", sid, err)
-				return false
-			}
-			waiting.Covered(sid, n)
-			return true
-		}
-		turns, err := turnread.LastTurns(ctx, c.host, machine, sid, min(n, readTurns))
+		rows, err := c.rows(ctx, sid)
 		if err != nil {
 			return false
 		}
-		if t := c.throttleNow(ctx); t.skipBackground && n < mergeTurns && background(turns) &&
-			!waiting.Defer(ctx, sid, t.background, c.Latest(machine, sid, turnTimeout)) {
-			if err := c.markTagged(ctx, sid, tagged); err != nil {
+		pos, err := c.position(ctx, sid, len(rows) > 0)
+		if err != nil {
+			return false
+		}
+		if floor, ok := c.covers(ctx, sid, rows); ok {
+			if err := c.keepFloor(ctx, sid, floor, rows); err != nil {
 				c.host.Logf("info categories: tag %s: %v", sid, err)
 				return false
 			}
-			return true
+			through, _ := turnread.LastSeq(ctx, c.host, machine, sid)
+			return c.covered(ctx, sid, max(through, pos.through), pos, true)
 		}
-		var items []proto.Item
-		var texts []string
-		for _, turn := range turns {
-			items = append(items, turn...)
-			ask, answer := turnread.Exchange(turn)
-			if text := infotagcap.TurnText(ask, answer, TurnText); text != "" {
-				texts = append(texts, text)
-			}
+		turns, through, more, known, err := c.read(ctx, machine, sid, pos)
+		if err != nil {
+			return false
 		}
-		// Native transcript close only: a pre-read session status must not invent a turn identity.
-		turnID, _ := transcript.LastTurnEnd(items)
+		if t := c.throttleNow(ctx); hold && t.skipBackground && known && !more && len(turns) < mergeTurns &&
+			background(turns) && !waiting.Defer(ctx, sid, t.background, c.latest(machine, sid, turnTimeout, true)) {
+			return false // held back: waiting for every use, and a send tags them now
+		}
 		focus := c.Focus(ctx, spaceOf(sess))
-		for chunk := range slices.Chunk(texts, mergeTurns) {
-			if !c.tagTurns(ctx, sid, strings.Join(chunk, turnsSeparator), focus, timeout, turnID) {
+		for chunk := range slices.Chunk(turns, mergeTurns) {
+			var items []proto.Item
+			var texts []string
+			for _, turn := range chunk {
+				items = append(items, turn...)
+				ask, answer := turnread.Exchange(turn)
+				if text := infotagcap.TurnText(ask, answer, TurnText); text != "" {
+					texts = append(texts, text)
+				}
+			}
+			// Native transcript close only: a pre-read session status must not invent a turn identity.
+			turnID, _ := transcript.LastTurnEnd(items)
+			if len(texts) > 0 && !c.tagTurns(ctx, sid, strings.Join(texts, turnsSeparator), focus, timeout, turnID) {
+				return false
+			}
+			if seq := lastSeq(items); known && seq > 0 && !c.covered(ctx, sid, seq, pos, false) {
 				return false
 			}
 		}
-		waiting.Covered(sid, n)
-		return true
+		return c.covered(ctx, sid, through, pos, !more) && !more
 	}
 }
 
@@ -209,7 +237,7 @@ func (c *Component) tagTurns(ctx context.Context, sid, text string, focus []stri
 			}
 			return true // consume a successful local answer even if this sid was capped
 		}
-		now := time.Now()
+		now := c.host.Waiting().Now()
 		allowed := false
 		if timeout < turnTimeout {
 			allowed = answers.BeforeShort(sid, fp, capKey, now)
@@ -247,7 +275,7 @@ func (c *Component) tagTurns(ctx context.Context, sid, text string, focus []stri
 			if timeout < turnTimeout {
 				record = answers.RecordShortFailure
 			}
-			if record(sid, fp, capKey, turnID, time.Now()) {
+			if record(sid, fp, capKey, turnID, c.host.Waiting().Now()) {
 				c.host.Logf("info tag %s: consecutive failure cap reached across turns", sid)
 				return true // the cap-reaching failure itself settles the waiter with the track floor
 			}
@@ -267,44 +295,51 @@ func (c *Component) tagTurns(ctx context.Context, sid, text string, focus []stri
 	return true
 }
 
-// covers reports whether a tagging of conversation sid could add nothing: every category the manager knows is
-// already its track's default, already tagged, or taken away by the user, which no tagger but the user adds back.
-// tagged is whether the conversation was ever tagged. A conversation whose track cannot be told, a track the registry
-// does not know, or categories that cannot be read, cover nothing.
-func (c *Component) covers(ctx context.Context, sid string) (covered, tagged bool) {
-	st, durable := c.host.Store().(CategoryStore)
+// rows are conversation sid's category rows, removed ones included.
+func (c *Component) rows(ctx context.Context, sid string) ([]db.InfoCategory, error) {
+	st, _ := c.host.Store().(CategoryStore)
+	rctx, cancel := context.WithTimeout(ctx, StoreTimeout)
+	defer cancel()
+	rows, err := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{sid})
+	return rows[sid], err
+}
+
+// covers reports whether a tagging of conversation sid, of rows, could add nothing: every category the manager knows
+// is its track's default (floor), already tagged, or taken away by the user, which no tagger but the user adds back.
+// A conversation whose track cannot be told, or a track the registry does not know, covers nothing.
+func (c *Component) covers(ctx context.Context, sid string, rows []db.InfoCategory) (floor []string, covered bool) {
 	space, placed := c.host.ConversationSpace(ctx, sid)
 	floor, registered := c.host.TrackFloor(ctx, space)
-	if !durable || !placed || !registered || sid == "" {
-		return false, false
-	}
-	rctx, cancel := context.WithTimeout(ctx, StoreTimeout)
-	rows, err := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{sid})
-	cancel()
-	if err != nil {
-		return false, false
+	if !placed || !registered || sid == "" {
+		return nil, false
 	}
 	have := slices.Clone(floor)
-	for _, r := range rows[sid] {
-		tagged = true
+	for _, r := range rows {
 		have = append(have, r.Category)
 	}
 	known, _ := c.host.Categories()
 	for _, cat := range known {
 		if !slices.Contains(have, cat) {
-			return false, tagged
+			return nil, false
 		}
 	}
-	return true, tagged
+	return floor, true
 }
 
-// markTagged records that conversation sid's turns are settled with the categories it has: once, the marker that it
-// was tagged (NoneTagged), so it no longer reads as never tagged. Nothing is added or taken away.
-func (c *Component) markTagged(ctx context.Context, sid string, tagged bool) error {
-	if tagged {
+// keepFloor keeps the track's default categories (floor) a covered conversation sid carries as its own rows, the ones
+// it does not have yet: what tagging could have found stays then if the track's defaults shrink or the conversation
+// moves to another track. With none to add, a conversation never tagged gets the marker that it was (NoneTagged).
+func (c *Component) keepFloor(ctx context.Context, sid string, floor []string, rows []db.InfoCategory) error {
+	var add []string
+	for _, cat := range floor {
+		if !slices.ContainsFunc(rows, func(r db.InfoCategory) bool { return r.Category == cat }) {
+			add = append(add, cat)
+		}
+	}
+	if len(add) == 0 && len(rows) > 0 {
 		return nil
 	}
-	return c.keepTurnTags(ctx, sid, nil)
+	return c.keepTurnTags(ctx, sid, add)
 }
 
 // keepTurnTags keeps what the model tagged of a turn of conversation sid: its categories, or that it was tagged with

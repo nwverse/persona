@@ -229,71 +229,100 @@ func TestStartBeginsTheRunASendJoins(t *testing.T) {
 
 var clockStart = time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
 
-// Each turn end adds a turn the next tagging reads (Turns, at least the latest one); a tagging takes off the turns it
-// covered, and one that ended meanwhile stays for the next.
-func TestTurnsCountsTheTurnsUntilATaggingCoversThem(t *testing.T) {
+// Cover keeps the seq a conversation's taggings covered through, never going back; Forget lets go of everything kept
+// of a conversation that is not tagged at all, and Set off of what it held back.
+func TestThroughAndForget(t *testing.T) {
 	var b Book
-	if n := b.Turns("qa-1"); n != 1 {
-		t.Fatalf("Turns with no backlog = %d, want the latest turn", n)
+	if _, known := b.Through("qa-1"); known || b.Keeps("qa-1") {
+		t.Fatal("a conversation never tagged has a seq")
 	}
-	for range 3 {
-		b.Set("qa-1", true)
+	b.Cover("qa-1", 12)
+	b.Cover("qa-1", 7)
+	if seq, known := b.Through("qa-1"); !known || seq != 12 {
+		t.Fatalf("Through = %d %v, want 12", seq, known)
 	}
-	if n := b.Turns("qa-1"); n != 3 {
-		t.Fatalf("Turns = %d, want 3", n)
+	b.Set("qa-1", true)
+	b.Defer(context.Background(), "qa-1", time.Minute, func(context.Context) bool { return true })
+	b.Forget("qa-1")
+	if b.Keeps("qa-1") || b.Has("qa-1") {
+		t.Fatal("Forget kept something")
 	}
-	b.Covered("qa-1", 2)
-	if n := b.Turns("qa-1"); n != 1 {
-		t.Fatalf("after covering 2 of 3, Turns = %d", n)
+	b.Set("qa-2", true)
+	b.Defer(context.Background(), "qa-2", time.Minute, func(context.Context) bool { return true })
+	b.Set("qa-2", false)
+	if b.Keeps("qa-2") {
+		t.Fatal("Set off kept the held turns")
 	}
-	b.Covered("qa-1", 5)
-	if n := b.Turns("qa-1"); n != 1 || b.backlog["qa-1"] != nil {
-		t.Fatalf("a covered backlog stays: %d, %+v", n, b.backlog["qa-1"])
-	}
+	b.Stop()
 }
 
-// Background turns settled without a call (Defer) let a send through with the categories as they are (Resolve settles),
-// while Has keeps the conversation waiting for every other use; at the latest after the background window one run tags
-// them, and once covered nothing waits. A tagging that covers them first stops that run.
-func TestDeferredTurnsWaitForScenesUntilCovered(t *testing.T) {
+// Background turns held back (Defer) keep the conversation waiting for every use, a send included: a Resolve that
+// joins the run that held them back tags them itself. At the latest after the background window one run tags them;
+// a tagging that covers them first stops it, and a shorter window moves it earlier.
+func TestHeldTurnsWaitForEveryUseUntilCovered(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := callwindowtest.New(clockStart)
 		var b Book
 		b.SetClock(clk)
-		var runs atomic.Int32
-		var tag func(context.Context) bool
-		tag = func(ctx context.Context) bool {
-			runs.Add(1)
-			if !b.Defer(ctx, "qa-1", 10*time.Minute, tag) {
-				return true // settled by inheritance, kept for a later call
+		var held, tagged atomic.Int32
+		var window atomic.Int64
+		window.Store(int64(10 * time.Minute))
+		var hold func(context.Context) bool
+		hold = func(ctx context.Context) bool { // a turn end's tagging: holds background turns back until due
+			if !b.Defer(ctx, "qa-1", time.Duration(window.Load()), hold) {
+				held.Add(1)
+				return false
 			}
-			b.Covered("qa-1", b.Turns("qa-1")) // due: the merged call
+			tagged.Add(1)
+			b.Covered("qa-1")
 			return true
 		}
+		send := func(context.Context) bool { tagged.Add(1); b.Covered("qa-1"); return true } // a send never holds back
+
 		b.Set("qa-1", true)
-		if !b.Resolve(context.Background(), "qa-1", time.Second, tag) {
-			t.Fatal("a send must find deferred background turns settled")
-		}
-		if !b.Has("qa-1") || clk.Pending() != 1 {
-			t.Fatalf("a deferred turn must still wait for scene uses (has %v) with its backstop set (%d)", b.Has("qa-1"), clk.Pending())
-		}
-		clk.Advance(5 * time.Minute)
-		b.Set("qa-1", true) // a second background turn
-		b.Resolve(context.Background(), "qa-1", time.Second, tag)
-		if n := b.Turns("qa-1"); n != 2 || !b.Has("qa-1") || clk.Pending() != 1 {
-			t.Fatalf("second deferred turn: turns %d, has %v, timers %d", n, b.Has("qa-1"), clk.Pending())
-		}
-		clk.Advance(5 * time.Minute) // ten minutes after the first: the backstop runs the call
+		b.Start(context.Background(), "qa-1", hold)
 		synctest.Wait()
-		if runs.Load() != 3 || b.Has("qa-1") || b.Turns("qa-1") != 1 {
-			t.Fatalf("backstop: runs %d, has %v, turns %d", runs.Load(), b.Has("qa-1"), b.Turns("qa-1"))
+		if !b.Has("qa-1") || !b.Scheduled("qa-1") || held.Load() != 1 || tagged.Load() != 0 {
+			t.Fatalf("held: waiting %v, scheduled %v, held %d, tagged %d", b.Has("qa-1"), b.Scheduled("qa-1"), held.Load(), tagged.Load())
+		}
+		if !b.Resolve(context.Background(), "qa-1", time.Second, send) || b.Has("qa-1") || b.Scheduled("qa-1") || tagged.Load() != 1 {
+			t.Fatalf("a send must tag held turns: waiting %v, scheduled %v, tagged %d", b.Has("qa-1"), b.Scheduled("qa-1"), tagged.Load())
 		}
 
-		b.Set("qa-2", true)
-		b.Resolve(context.Background(), "qa-2", time.Second, func(ctx context.Context) bool { return !b.Defer(ctx, "qa-2", time.Minute, tag) })
-		b.Covered("qa-2", 1) // the next turn's tagging covered it
-		if b.Has("qa-2") || clk.Pending() != 0 {
-			t.Fatalf("covered: has %v, timers %d", b.Has("qa-2"), clk.Pending())
+		// A send that joins the run holding the turns back runs its own tagging after it.
+		b.Set("qa-1", true)
+		gate := make(chan struct{})
+		b.Start(context.Background(), "qa-1", func(ctx context.Context) bool { <-gate; return hold(ctx) })
+		resolved := make(chan bool)
+		go func() { resolved <- b.Resolve(context.Background(), "qa-1", time.Minute, send) }()
+		synctest.Wait()
+		close(gate)
+		if !<-resolved || b.Has("qa-1") || tagged.Load() != 2 {
+			t.Fatalf("a send joining a holding run: waiting %v, tagged %d", b.Has("qa-1"), tagged.Load())
+		}
+
+		// Left alone, the backstop tags them once the window is over; a shorter window moves it earlier.
+		b.Set("qa-1", true)
+		b.Start(context.Background(), "qa-1", hold)
+		synctest.Wait()
+		clk.Advance(2 * time.Minute)
+		window.Store(int64(5 * time.Minute)) // the owner shortened it
+		b.Defer(context.Background(), "qa-1", 5*time.Minute, hold)
+		clk.Advance(3 * time.Minute)
+		synctest.Wait()
+		if b.Has("qa-1") || tagged.Load() != 3 || clk.Pending() != 0 {
+			t.Fatalf("backstop: waiting %v, tagged %d, timers %d", b.Has("qa-1"), tagged.Load(), clk.Pending())
+		}
+
+		// A manager that restarts holds them back again, from when they were first held.
+		b.Restore(context.Background(), "qa-2", clk.Now().Add(-time.Hour), time.Minute, func(context.Context) bool { tagged.Add(1); return true })
+		if !b.Has("qa-2") || !b.Scheduled("qa-2") {
+			t.Fatal("restored turns must wait with their backstop set")
+		}
+		clk.Advance(time.Minute)
+		synctest.Wait()
+		if b.Has("qa-2") || tagged.Load() != 4 {
+			t.Fatalf("restored: waiting %v, tagged %d", b.Has("qa-2"), tagged.Load())
 		}
 	})
 }
@@ -307,13 +336,14 @@ func TestDebounceTagsOncePerWindow(t *testing.T) {
 		b.SetClock(clk)
 		var calls atomic.Int32
 		var read []int
+		ends := 0
 		tag := func(context.Context) bool {
 			calls.Add(1)
-			read = append(read, b.Turns("qa-1"))
-			b.Covered("qa-1", b.Turns("qa-1"))
+			read = append(read, ends)
+			ends = 0
 			return true
 		}
-		end := func() { b.Set("qa-1", true); b.Debounce(context.Background(), "qa-1", 30*time.Second, tag) }
+		end := func() { ends++; b.Set("qa-1", true); b.Debounce(context.Background(), "qa-1", 30*time.Second, tag) }
 
 		b.Debounce(context.Background(), "qa-1", 30*time.Second, tag) // nothing waits: nothing starts, no window
 		end()

@@ -158,7 +158,7 @@ func TestClean(t *testing.T) {
 	}
 }
 
-// The setting: its defaults, a sparse change merged over them, the range checks, and an unchanged value.
+// The setting: its defaults, a sparse change merged over them, the range and shape checks, and an unchanged value.
 func TestSetting(t *testing.T) {
 	p := newPaced(t)
 	ctx := t.Context()
@@ -181,7 +181,8 @@ func TestSetting(t *testing.T) {
 	if summary, card, _, err := Set(ctx, p.store, json.RawMessage(`{"enabled":false}`)); err != nil || card != nil || !strings.Contains(summary, "unchanged") {
 		t.Fatalf("an unchanged value: %q %v", summary, err)
 	}
-	for _, bad := range []string{`{"debounce_seconds":-1}`, `{"debounce_seconds":3601}`, `{"other":true}`, `"on"`} {
+	for _, bad := range []string{`{"debounce_seconds":-1}`, `{"debounce_seconds":3601}`, `{"debounce_seconds":36028797018963968}`,
+		`{"other":true}`, `"on"`, `null`, `[]`, `{"enabled":true} {}`} {
 		if _, _, _, err := Set(ctx, p.store, json.RawMessage(bad)); err == nil {
 			t.Errorf("%s was accepted", bad)
 		}

@@ -386,12 +386,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		InfoTagThrottleKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_info_tag_throttle"),
 			About: "How often what a conversation says is tagged with its information categories (health, finance…) by a " +
-				"model. skip_background (default true): turns Persona started itself (supervision, scheduled tasks, " +
-				"notices) ask no model when they end; their text is tagged with the conversation's next turn, or in one " +
-				"call after background_minutes, and until then the conversation is treated as not yet tagged everywhere " +
-				"but its own messages. debounce_seconds (default 30, 0-600; 0 tags every turn at its end): at most one " +
-				"tagging per conversation per window, the turns inside it sharing one call. background_minutes " +
-				"(default 10, 1-60). A conversation that already carries every category asks no model",
+				"model. A turn waiting to be tagged is treated as not yet tagged everywhere, the next message to the " +
+				"conversation included, which tags it first; so both switches only move a call later, often into that " +
+				"message, and are off by default. skip_background (default false): turns Persona started itself " +
+				"(supervision, scheduled tasks, its notices) ask no model when they end; their text is tagged with the " +
+				"conversation's next message or turn, or in one call after background_minutes. debounce_seconds (default " +
+				"0, 0-600): at most one tagging per conversation per window, the turns inside it sharing one call. " +
+				"background_minutes (default 10, 1-60). Always: a conversation that already carries every category asks " +
+				"no model, and turns that end while the next one runs share its call",
 			Value: `{"skip_background":bool,"debounce_seconds":0-600,"background_minutes":1-60}; omitted fields keep the current value`,
 		},
 		ReportLinesKey: {

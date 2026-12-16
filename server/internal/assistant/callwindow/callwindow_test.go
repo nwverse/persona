@@ -17,7 +17,9 @@ func TestWindowRunsAtOnceThenCoalesces(t *testing.T) {
 	var w callwindow.Window
 	w.SetClock(clk)
 	var ran []string
-	run := func(key, what string) bool { return w.Run(key, time.Minute, func() { ran = append(ran, what) }) }
+	run := func(key, what string) bool {
+		return w.Run(key, time.Minute, func() bool { ran = append(ran, what); return true })
+	}
 
 	if !run("a", "a1") || len(ran) != 1 {
 		t.Fatalf("the first call did not run at once: %q", ran)
@@ -59,14 +61,14 @@ func TestWindowZeroAndStop(t *testing.T) {
 	w.SetClock(clk)
 	calls := 0
 	for range 3 {
-		if !w.Run("k", 0, func() { calls++ }) {
+		if !w.Run("k", 0, func() bool { calls++; return true }) {
 			t.Fatal("a zero window waited")
 		}
 	}
 	if calls != 3 {
 		t.Fatalf("%d calls, want 3", calls)
 	}
-	w.Run("k", time.Minute, func() { calls++ })
+	w.Run("k", time.Minute, func() bool { calls++; return true })
 	if calls != 3 || clk.Pending() != 1 {
 		t.Fatalf("calls %d, timers %d", calls, clk.Pending())
 	}
@@ -74,12 +76,30 @@ func TestWindowZeroAndStop(t *testing.T) {
 	if clk.Pending() != 0 || w.Waiting("k") {
 		t.Fatal("Stop left a call waiting")
 	}
-	w.Run("k", time.Minute, func() { calls++ })
+	w.Run("k", time.Minute, func() bool { calls++; return true })
 	clk.Advance(time.Hour)
 	if calls != 3 {
 		t.Fatalf("a call ran after Stop: %d", calls)
 	}
-	if !w.Run("other", time.Minute, func() { calls++ }) || calls != 4 {
+	if !w.Run("other", time.Minute, func() bool { calls++; return true }) || calls != 4 {
 		t.Fatal("after Stop a call due at once did not run")
+	}
+}
+
+// A waiting call that finds nothing left to do when its window ends (something else did it) starts no new window: the
+// next call runs at once.
+func TestWindowCallThatDidNothingStartsNoWindow(t *testing.T) {
+	clk := callwindowtest.New(start)
+	var w callwindow.Window
+	w.SetClock(clk)
+	calls := 0
+	call := func() bool { calls++; return true }
+	w.Run("k", time.Minute, call)
+	clk.Advance(5 * time.Second)
+	w.Run("k", time.Minute, func() bool { return false }) // by the window's end a send already tagged it
+	clk.Advance(55 * time.Second)
+	clk.Advance(5 * time.Second)
+	if !w.Run("k", time.Minute, call) || calls != 2 {
+		t.Fatalf("a call after an empty window end waited: %d calls", calls)
 	}
 }

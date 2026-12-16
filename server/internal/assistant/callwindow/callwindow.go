@@ -41,9 +41,9 @@ type Window struct {
 }
 
 type slot struct {
-	last  time.Time // when the last call ran
-	timer Timer     // the call waiting for the window to end; nil when none
-	f     func()    // what that call runs: the latest asker's
+	last  time.Time   // when the last call ran
+	timer Timer       // the call waiting for the window to end; nil when none
+	f     func() bool // what that call runs: the latest asker's; it reports whether it made a call
 }
 
 // SetClock makes w read c; nil goes back to the machine's clock. Set it before the first Run.
@@ -77,9 +77,10 @@ func (w *Window) clockLocked() Clock {
 
 // Run runs f for key now when key's last call is at least window ago (or there was none, or window is not positive),
 // and reports true. Otherwise f waits for the window to end and Run reports false: a call already waiting takes f in
-// place of what it had, so every Run inside one window comes down to one call, the latest's. Keys that stay quiet for
-// a whole window are forgotten.
-func (w *Window) Run(key string, window time.Duration, f func()) bool {
+// place of what it had, so every Run inside one window comes down to one call, the latest's. f reports whether it
+// made a call: one that found nothing left to do when its window ended does not start a new window. Keys that stay
+// quiet for a whole window are forgotten.
+func (w *Window) Run(key string, window time.Duration, f func() bool) bool {
 	w.mu.Lock()
 	c := w.clockLocked()
 	now := c.Now()
@@ -97,9 +98,12 @@ func (w *Window) Run(key string, window time.Duration, f func()) bool {
 			s.timer.Stop()
 			s.timer, s.f = nil, nil
 		}
+		before := s.last
 		s.last = now
 		w.mu.Unlock()
-		f()
+		if !f() {
+			w.unmark(key, s, now, before)
+		}
 		return true
 	}
 	if w.stopped {
@@ -123,9 +127,21 @@ func (w *Window) fire(key string, s *slot) {
 	}
 	f := s.f
 	s.timer, s.f = nil, nil
-	s.last = w.clockLocked().Now()
+	before, now := s.last, w.clockLocked().Now()
+	s.last = now
 	w.mu.Unlock()
-	f()
+	if !f() {
+		w.unmark(key, s, now, before)
+	}
+}
+
+// unmark puts s's last call back to before when the call marked at now made none, unless a newer one marked it since.
+func (w *Window) unmark(key string, s *slot, now, before time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.keys[key] == s && s.last.Equal(now) {
+		s.last = before
+	}
 }
 
 // Stop drops every call waiting for its window to end, and every one asked for later: from now on Run runs only the

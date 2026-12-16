@@ -13,7 +13,9 @@ package reportline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -34,8 +36,8 @@ const (
 	// Key is the owner's setting: {"enabled": bool, "debounce_seconds": int}, every field optional.
 	Key = "assistant.report_lines"
 
-	defaultDebounce = 60 * time.Second
-	maxDebounce     = time.Hour
+	defaultDebounce    = 60 * time.Second
+	maxDebounceSeconds = 3600
 )
 
 // Lines paces the lines by task. The zero Lines is ready and reads the machine's clock.
@@ -53,13 +55,21 @@ func (l *Lines) Stop() { l.window.Stop() }
 // Report asks for the line of task's latest report: write writes it (it calls the model; its caller made it for
 // that report, so a newer one replaces it). With report lines off nothing is written. Otherwise write runs at once
 // when no line of the task was asked for in the last window, or else once when the window ends, as the latest
-// report's write: the reports in between get no line of their own. st holds the setting (nil: the defaults).
+// report's write, unless report lines were turned off meanwhile: the reports in between get no line of their own. st
+// holds the setting (nil: the defaults).
 func (l *Lines) Report(ctx context.Context, st platform.Store, task string, write func()) {
 	p := settingNow(ctx, st)
 	if !p.enabled {
 		return
 	}
-	l.window.Run(task, p.debounce, write)
+	ctx = context.WithoutCancel(ctx)
+	l.window.Run(task, p.debounce, func() bool {
+		if !settingNow(ctx, st).enabled {
+			return false
+		}
+		write()
+		return true
+	})
 }
 
 // Paraphrase is m's line for a report of kind of task title, text as kept for the supervisor (at most 2000
@@ -118,16 +128,16 @@ type pacing struct {
 	debounce time.Duration
 }
 
+// merged is p with what doc sets, each field checked before it becomes a duration: an invalid one is an error.
 func (p pacing) merged(doc setting) (pacing, error) {
 	if doc.Enabled != nil {
 		p.enabled = *doc.Enabled
 	}
-	if doc.DebounceSeconds != nil {
-		d := time.Duration(*doc.DebounceSeconds) * time.Second
-		if d < 0 || d > maxDebounce {
-			return p, fmt.Errorf("%s debounce_seconds must be between 0 and %d", Key, int(maxDebounce/time.Second))
+	if n := doc.DebounceSeconds; n != nil {
+		if *n < 0 || *n > maxDebounceSeconds {
+			return p, fmt.Errorf("%s debounce_seconds must be between 0 and %d", Key, maxDebounceSeconds)
 		}
-		p.debounce = d
+		p.debounce = time.Duration(*n) * time.Second
 	}
 	return p, nil
 }
@@ -166,9 +176,7 @@ func Document(ctx context.Context, st platform.Store) (string, error) {
 func Set(ctx context.Context, st platform.Store, raw json.RawMessage) (summary string, card func(i18n.Lang) string,
 	apply func(context.Context) (string, error), err error) {
 	var doc setting
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&doc); err != nil {
+	if err := decodeObject(raw, &doc); err != nil {
 		return "", nil, nil, fmt.Errorf("%s must be a JSON object with enabled or debounce_seconds: %w", Key, err)
 	}
 	before := settingNow(ctx, st)
@@ -194,4 +202,20 @@ func Set(ctx context.Context, st platform.Store, raw json.RawMessage) (summary s
 		return Key + " saved; it applies from the next report", nil
 	}
 	return "", card, apply, nil
+}
+
+// decodeObject decodes raw, one JSON object with no field out lacks and nothing after it, into out.
+func decodeObject(raw json.RawMessage, out any) error {
+	if t := strings.TrimSpace(string(raw)); !strings.HasPrefix(t, "{") {
+		return errors.New("not an object")
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("more after the object")
+	}
+	return nil
 }
