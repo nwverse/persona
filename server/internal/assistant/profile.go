@@ -329,7 +329,8 @@ type Settings struct {
 	// HealthStrengthAtlas enables the experimental exercise reference and muscle maps. Nil is off.
 	HealthStrengthAtlas *bool `json:"health_strength_atlas,omitempty"`
 	// SidebarDerivedNav enables the 3-tab Assistant sidebar and derived work navigation across clients (#25221). nil is off (the default).
-	SidebarDerivedNav *bool `json:"sidebar_derived_nav,omitempty"`
+	SidebarDerivedNav     *bool `json:"sidebar_derived_nav,omitempty"`
+	VisualEvidenceAnyPath *bool `json:"visual_evidence_any_path,omitempty"` // owner-gated arbitrary host image paths; default off
 	// Preserve all four historical choices for peers that read this setting.
 	// The rendered section has an independent hard cap of 4096 bytes.
 	MemoryExtensionStandingBytes *int `json:"memory_extension_standing_bytes,omitempty"`
