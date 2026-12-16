@@ -128,16 +128,13 @@ func TestNodeRPCPanicsOnARefusedName(t *testing.T) {
 
 // The methods that moved from handleMethod's switch into the table answer through Node.handle as the switch had them
 // answer: the same result and the same error, for params they take and params they refuse. before is the switch's
-// case as it was; for machine.ports and machine.processes, which decoded their params themselves, it includes that
-// decode. Calls with effects (a kill, a service action, a secret, a model request) use params refused before anything
+// case as it was. Calls with effects (a kill, a service action, a secret, a model request) use params refused before anything
 // runs. clipboard.get is only looked up: answering it reads this computer's clipboard.
 func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 	moved := []methodName{"sessions.history", "workspace.naming.resolve", "node.doctor", "node.doctor.fix",
-		proto.MethodMachineNetwork, proto.MethodRoutineCheck, proto.MethodSecretRun, proto.MethodSecretStage,
-		proto.MethodModelHTTP, proto.MethodModelRun, methodClipboardGet, methodClipboardSet, proto.MethodMachinePorts,
-		proto.MethodMachineProcesses, proto.MethodMachineProcessKill, proto.MethodMachineServices,
-		proto.MethodMachineServiceLogs, proto.MethodMachineServiceAction, proto.MethodMachineStorage,
-		proto.MethodMachineStorageHotspots, proto.MethodMachineToolchain}
+		proto.MethodRoutineCheck, proto.MethodSecretRun, proto.MethodSecretStage,
+		proto.MethodModelHTTP, proto.MethodModelRun, methodClipboardGet, methodClipboardSet,
+		proto.MethodMachineProcessKill, proto.MethodMachineServiceAction}
 	for _, m := range moved {
 		if nodeBindings[m] == nil {
 			t.Errorf("%s is not in the method table", m)
@@ -145,30 +142,6 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 	}
 
 	type handler = func(*Node, context.Context, json.RawMessage) (any, error)
-	decoded := func(method string, call func(n *Node, ctx context.Context, raw json.RawMessage) (any, error, bool)) handler {
-		return func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
-			if out, err, ok := call(n, ctx, raw); ok {
-				return out, err
-			}
-			return nil, errors.New("bad " + method + " params")
-		}
-	}
-	ports := decoded(proto.MethodMachinePorts, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error, bool) {
-		var p proto.MachinePortsParams
-		if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
-			return nil, nil, false
-		}
-		out, err := n.machinePorts(ctx, p)
-		return out, err, true
-	})
-	processes := decoded(proto.MethodMachineProcesses, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error, bool) {
-		var p proto.MachineProcessesParams
-		if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
-			return nil, nil, false
-		}
-		out, err := n.machineProcesses(ctx, p)
-		return out, err, true
-	})
 	plain := func() *Node { return &Node{} }
 
 	for _, tc := range []struct {
@@ -190,9 +163,6 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 		{"node.doctor.fix", `{"fix":"yes"}`, plain,
 			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.doctor(ctx, p, true) },
 			"bad node.doctor params"},
-		{proto.MethodMachineNetwork, `{"unknown_field":true}`, plain,
-			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.machineNetwork(ctx, p) },
-			"bad machine.network params"},
 		{proto.MethodRoutineCheck, `{"command":"","timeout":1}`, plain,
 			func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return routineCheck(ctx, p) },
 			"invalid routine check command or timeout"},
@@ -205,17 +175,9 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 		{proto.MethodModelRun, `{"launcher":`, plain, (*Node).modelRun, "model.run: bad params"},
 		{methodClipboardSet, `{"mime":`, plain,
 			func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return clipshare.Set(ctx, p) }, ""},
-		{proto.MethodMachinePorts, `[1]`, plain, ports, "bad machine.ports params"},
-		{proto.MethodMachinePorts, `{"protocol":"icmp"}`, plain, ports, `invalid protocol "icmp": expected tcp or udp`},
-		{proto.MethodMachineProcesses, `{"sort":7}`, plain, processes, "bad machine.processes params"},
-		{proto.MethodMachineProcesses, `{"sort":"size"}`, plain, processes,
-			`invalid sort "size": expected cpu, memory, or uptime`},
 		{proto.MethodMachineProcessKill, ``, plain, (*Node).machineProcessKill, "bad machine.process.kill params"},
 		{proto.MethodMachineProcessKill, `{"pid":1,"signal":"SIGTERM"}`, plain, (*Node).machineProcessKill,
 			"refusing to signal system or invalid PID"},
-		{proto.MethodMachineServiceLogs, `{`, plain, func(n *Node, ctx context.Context, p json.RawMessage) (any, error) {
-			return n.machineServiceLogs(ctx, p)
-		}, "invalid machine.service_logs params"},
 		{proto.MethodMachineServiceAction, `{"kind":"systemd"}`, plain, (*Node).machineServiceAction, ""},
 	} {
 		t.Run(string(tc.method)+" "+tc.params, func(t *testing.T) {

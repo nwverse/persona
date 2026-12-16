@@ -32,7 +32,6 @@ import (
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localpath"
-	machineprobe "github.com/nwverse/persona/server/internal/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/claudediscovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
@@ -645,8 +644,6 @@ type Node struct {
 	phones      *phoneScreens
 	methodsOnce sync.Once
 	rpcMethods  Methods
-	probeOnce   sync.Once
-	probe       *machineprobe.Local
 }
 
 // nodeRPC adapts domains that still live on Node. Each connection binds its
@@ -672,7 +669,9 @@ func (n *Node) methods() *Methods {
 	return &n.rpcMethods
 }
 
-func New(version string) (*Node, error) {
+// New assembles a fresh method table for each connection, using the same paths
+// and logger as the local services.
+func New(version string, bindings ...func(*Methods, string, string, *log.Logger)) (*Node, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -727,6 +726,9 @@ func New(version string) (*Node, error) {
 		codices:  newCodexRegistry(),
 		runtimes: newRuntimeRegistry(),
 		screens:  newScreenLogins(),
+	}
+	for _, bind := range bindings {
+		bind(n.methods(), home, dir, n.logger)
 	}
 	n.sessionScope = scope
 	n.codices.index.logf = n.logf
