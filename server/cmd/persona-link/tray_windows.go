@@ -196,6 +196,10 @@ func (h trayHost) SetMode(mode string) error {
 	return err
 }
 
+func (h trayHost) SetShowBrowserInMenu(on bool) error {
+	return link.SetShowBrowserInMenu(h.e.configPath(), on)
+}
+
 func (h trayHost) AddAddress(raw string) error {
 	_, err := link.AddAddress(h.e.configPath(), raw)
 	return err

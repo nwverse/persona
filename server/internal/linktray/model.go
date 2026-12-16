@@ -478,7 +478,7 @@ func actions(l i18n.Lang, s Snapshot, look Look) []Action {
 		out = append(out, Action{ID: ActReconnect, Label: i18n.T(l, "link-tray.action_reconnect"), Icon: "refresh",
 			Disabled: s.live() == nil || look == LookUnpaired})
 	}
-	if BrowserURL(s) != "" {
+	if s.Config != nil && s.Config.ShowBrowserInMenu && BrowserURL(s) != "" {
 		out = append(out, Action{ID: ActBrowser, Label: i18n.T(l, "link-tray.action_browser"), Icon: "globe"})
 	}
 	pair := Action{ID: ActPair, Label: i18n.T(l, "link-tray.action_pair_change"), Icon: "link"}

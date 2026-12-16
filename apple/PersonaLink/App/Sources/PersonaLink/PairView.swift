@@ -66,6 +66,8 @@ struct PairView: View {
                 Divider()
                 addresses
             }
+            Divider()
+            PersonaLinkMenuSetting(model: model, placement: .openBrowser)
         }
         .padding(20)
         .frame(width: 480)

@@ -417,6 +417,10 @@ enum LinkText {
 
     /// The hub address to open in the browser, or nil when no safe URL is known.
     private(set) var browserURL: URL?
+    /// Explicit local opt-in for the optional browser shortcut in the menu bar and Windows tray.
+    private(set) var showBrowserInMenu = false
+    private(set) var menuSettingsBusy = false
+    private(set) var menuSettingsNote: String?
 
     /// Default SSH tunnel target (`127.0.0.1:<TLS port>`) from saved endpoints, or the hub's usual TLS port.
     var defaultSSHTarget: String {
@@ -528,7 +532,8 @@ enum LinkText {
     /// Used by the snapshots and tests: a state without reading any file.
     func show(_ status: LinkStatus?, running: Bool = true, serviceInstalled: Bool = true, endpoints: [LinkEndpoint] = [],
               machine: String? = nil, mode: String? = nil, passive: PassivePairing? = nil, node: NodeService? = nil,
-              ssh: SSHConfig? = nil, serviceSnapshot: ServiceManager.Snapshot? = nil) {
+              ssh: SSHConfig? = nil, serviceSnapshot: ServiceManager.Snapshot? = nil,
+              showBrowserInMenu: Bool = false) {
         self.status = status
         self.running = running && status != nil
         self.loaded = true
@@ -547,6 +552,9 @@ enum LinkText {
         self.configMode = mode ?? status?.mode
         self.passivePairing = passive
         self.nodeService = node
+        self.showBrowserInMenu = showBrowserInMenu
+        self.menuSettingsBusy = false
+        self.menuSettingsNote = nil
         updateBrowserURL()
     }
 
@@ -567,10 +575,28 @@ enum LinkText {
         var ssh: SSHConfig?
         var mode: String?
         var passive: PassivePairing?
+        var showBrowserInMenu = false
+
+        enum CodingKeys: String, CodingKey {
+            case machine, token, endpoints, ssh, mode, passive
+            case showBrowserInMenu = "show_browser_in_menu"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            machine = try c.decodeIfPresent(String.self, forKey: .machine)
+            token = try c.decodeIfPresent(String.self, forKey: .token)
+            endpoints = try c.decodeIfPresent([LinkEndpoint].self, forKey: .endpoints)
+            ssh = try c.decodeIfPresent(SSHConfig.self, forKey: .ssh)
+            mode = try c.decodeIfPresent(String.self, forKey: .mode)
+            passive = try c.decodeIfPresent(PassivePairing.self, forKey: .passive)
+            showBrowserInMenu = try c.decodeIfPresent(Bool.self, forKey: .showBrowserInMenu) ?? false
+        }
 
         static func == (a: Config, b: Config) -> Bool {
             a.machine == b.machine && (a.token ?? "").isEmpty == (b.token ?? "").isEmpty && a.endpoints == b.endpoints
                 && a.ssh == b.ssh && a.mode == b.mode && a.passive == b.passive
+                && a.showBrowserInMenu == b.showBrowserInMenu
         }
     }
 
@@ -603,6 +629,8 @@ enum LinkText {
         if pairedMachine != machine { pairedMachine = machine }
         if configMode != c?.mode { configMode = c?.mode }
         if passivePairing != c?.passive { passivePairing = c?.passive }
+        let nextShowBrowserInMenu = c?.showBrowserInMenu ?? false
+        if showBrowserInMenu != nextShowBrowserInMenu { showBrowserInMenu = nextShowBrowserInMenu }
         updateBrowserURL()
     }
 
@@ -627,6 +655,31 @@ enum LinkText {
             _ = await Self.runHelper(["reconnect"], stdin: nil)
             refresh()
         }
+    }
+
+    /// Saves only the explicit menu placement choice through the shared local CLI; it never reconnects, restarts a
+    /// service, or changes connection settings. Failures restore the previous toggle state.
+    func setShowBrowserInMenu(_ on: Bool) {
+        guard paired, !menuSettingsBusy, showBrowserInMenu != on else { return }
+        let previous = showBrowserInMenu
+        showBrowserInMenu = on
+        menuSettingsNote = nil
+        menuSettingsBusy = true
+        Task {
+            let result = await Self.runHelper(Self.browserMenuArguments(on), stdin: nil)
+            menuSettingsBusy = false
+            if result.ok {
+                updateBrowserURL()
+                refresh()
+            } else {
+                showBrowserInMenu = previous
+                menuSettingsNote = result.message
+            }
+        }
+    }
+
+    nonisolated static func browserMenuArguments(_ on: Bool) -> [String] {
+        ["browser-menu", on ? "on" : "off"]
     }
 
     func setLaunchAtLogin(_ on: Bool) {

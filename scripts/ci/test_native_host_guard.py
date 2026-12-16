@@ -405,6 +405,92 @@ class NativeHosts(unittest.TestCase):
         self.assertEqual(guard.compare(before, after), [])
         self.assertTrue(guard.compare(after, {**after, CHROME: after[CHROME] + app_bar('IconButton(onClick = run) {}')}))
 
+    def test_persona_link_browser_entry_requires_hidden_placement_opt_in_and_url(self):
+        placement = '''enum PersonaLinkMenuVisibility { case hidden; case shown }
+enum PersonaLinkMenuPlacement: String, CaseIterable {
+    case openBrowser = "persona-link.menu.open-browser"
+    static let defaultVisibility: PersonaLinkMenuVisibility = .hidden
+}
+struct PersonaLinkMenuSetting: View {
+    let model: LinkModel
+    let placement: PersonaLinkMenuPlacement
+    var body: some View {
+        Toggle(isOn: Binding(
+            get: { model.showsMenuPlacement(placement) },
+            set: { on in model.setMenuPlacement(placement, on) }
+        )) { Text("Show browser action") }
+        .accessibilityIdentifier(placement.rawValue)
+    }
+}'''
+        menu = '''struct MenuView: View {
+    var body: some View {
+        if model.showsMenuPlacement(.openBrowser), model.browserURL != nil {
+            MenuRow(title: title, symbol: "globe", placement: .openBrowser) { model.openBrowser() }
+        }
+    }
+}'''
+        pair = '''struct PairView: View {
+    var body: some View {
+        PersonaLinkMenuSetting(model: model, placement: .openBrowser)
+    }
+}'''
+        sources = {
+            guard.PERSONA_LINK_MENU_PLACEMENTS: placement,
+            guard.PERSONA_LINK_MENU_VIEW: menu,
+            guard.PERSONA_LINK_PAIR_VIEW: pair,
+        }
+        self.assertEqual(guard.compare({}, sources), [])
+
+        for old, new, expected in (
+            ('if model.showsMenuPlacement(.openBrowser), model.browserURL != nil {',
+             'if model.browserURL != nil {', 'MenuRow'),
+            ('if model.showsMenuPlacement(.openBrowser), model.browserURL != nil {',
+             'if model.showsMenuPlacement(.openBrowser), model.browserURL != nil || true {', 'MenuRow'),
+            ('if model.showsMenuPlacement(.openBrowser), model.browserURL != nil {',
+             'if model.showsMenuPlacement(.openBrowser), model.browserURL != nil && true {', 'MenuRow'),
+            ('{ model.openBrowser() }', '{ model.quit() }', 'MenuRow'),
+            ('{ model.openBrowser() }', '{ model.openBrowser(); model.quit() }', 'MenuRow'),
+            ('static let defaultVisibility: PersonaLinkMenuVisibility = .hidden',
+             'static let defaultVisibility: PersonaLinkMenuVisibility = .shown', 'default must be hidden'),
+            ('model.showsMenuPlacement(placement)', 'false', 'unbound Toggle'),
+            ('PersonaLinkMenuSetting(model: model, placement: .openBrowser)', '', 'missing'),
+        ):
+            with self.subTest(old=old, expected=expected):
+                changed = dict(sources)
+                key = (guard.PERSONA_LINK_MENU_VIEW if 'MenuRow' in expected or 'browserURL' in old or
+                       'model.quit' in new else guard.PERSONA_LINK_MENU_PLACEMENTS
+                       if 'defaultVisibility' in old or 'showsMenuPlacement(placement)' in old
+                       else guard.PERSONA_LINK_PAIR_VIEW)
+                self.assertIn(old, changed[key])
+                changed[key] = changed[key].replace(old, new, 1)
+                failures = guard.compare({}, changed)
+                self.assertTrue(failures, changed)
+                self.assertIn(expected, '\n'.join(failures))
+
+        duplicated = dict(sources)
+        duplicated[guard.PERSONA_LINK_PAIR_VIEW] = pair.replace(
+            'PersonaLinkMenuSetting(model: model, placement: .openBrowser)',
+            'PersonaLinkMenuSetting(model: model, placement: .openBrowser)\n' * 2)
+        self.assertIn('duplicate', '\n'.join(guard.compare({}, duplicated)))
+
+        unbound = dict(sources)
+        unbound[guard.PERSONA_LINK_PAIR_VIEW] = pair.replace('.openBrowser', '.unknown')
+        self.assertIn('unbound', '\n'.join(guard.compare({}, unbound)))
+
+        no_pair = dict(sources)
+        no_pair.pop(guard.PERSONA_LINK_PAIR_VIEW)
+        self.assertIn('missing', '\n'.join(guard.compare({}, no_pair)))
+
+        duplicate_id = placement.replace('static let defaultVisibility',
+                                         'case another = "persona-link.menu.open-browser"\n    static let defaultVisibility')
+        with self.assertRaisesRegex(ValueError, 'stable raw value'):
+            guard.compare({}, {**sources, guard.PERSONA_LINK_MENU_PLACEMENTS: duplicate_id})
+
+        missing_identifier = placement.replace('.accessibilityIdentifier(placement.rawValue)', '')
+        self.assertIn('unbound Toggle', '\n'.join(guard.compare({}, {
+            **sources, guard.PERSONA_LINK_MENU_PLACEMENTS: missing_identifier,
+        })))
+
     def test_changed_blobs_use_merged_sources_and_recheck_unchanged_consumers(self):
         change = Mock(touched=['unrelated.kt'])
         self.assertEqual(guard.check(change, CATALOG), [])

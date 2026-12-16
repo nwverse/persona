@@ -60,6 +60,9 @@ func Labels(l i18n.Lang) map[string]string {
 		"link-tray.ssh_save",
 		"link-tray.ssh_saving",
 		"link-tray.ssh_remove",
+		"link-tray.browser_menu_label",
+		"link-tray.browser_menu_hint",
+		"link-tray.browser_menu_unpaired",
 	}
 	out := make(map[string]string, len(keys))
 	for _, k := range keys {

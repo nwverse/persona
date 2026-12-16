@@ -106,6 +106,7 @@ func TestBrowserActionMatchesMacAndIsLocalized(t *testing.T) {
 		State: "connected", Mode: link.ModeActive,
 		Attention: &link.Attention{WebURL: "https://hub.example.com/persona/"},
 	})
+	s.Config.ShowBrowserInMenu = true
 	want := map[i18n.Lang]string{
 		i18n.En:     "Open Persona in Browser",
 		i18n.ZhHans: "在浏览器中打开 Persona",
@@ -126,5 +127,23 @@ func TestBrowserActionMatchesMacAndIsLocalized(t *testing.T) {
 	}
 	if action(Build(i18n.En, Snapshot{Now: now}), ActBrowser).ID != "" {
 		t.Fatal("browser action shown without a URL")
+	}
+}
+
+func TestBrowserActionRequiresExplicitEnablement(t *testing.T) {
+	s := running(link.Status{State: "connected", Mode: link.ModeActive,
+		Attention: &link.Attention{WebURL: "https://hub.example.com/persona/"}})
+	if got := action(Build(i18n.En, s), ActBrowser); got.ID != "" {
+		t.Fatalf("browser action shown before opt-in: %+v", got)
+	}
+	s.Config.ShowBrowserInMenu = true
+	if got := action(Build(i18n.En, s), ActBrowser); got.ID != ActBrowser {
+		t.Fatalf("browser action hidden after opt-in: %+v", got)
+	}
+	s.Config.Endpoints = nil
+	s.Config.ShowBrowserInMenu = true
+	s.Status = &link.SavedStatus{Status: link.Status{State: "unpaired", Mode: link.ModeActive}}
+	if got := action(Build(i18n.En, s), ActBrowser); got.ID != "" {
+		t.Fatalf("browser action shown while unpaired: %+v", got)
 	}
 }

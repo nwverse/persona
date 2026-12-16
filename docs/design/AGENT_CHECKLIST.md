@@ -22,7 +22,7 @@ Read this before changing a UI, interaction, setting or default. The product pri
   of buttons goes into a menu.
 - **Persona Link stands alone**: Persona Link (`persona-link`, the connector's CLI/service) is installed only on computers whose Agents the
   hub should reach; it owns node connectivity and the Persona Screen and Input helpers. Its Mac menu bar App (`apple/PersonaLink/App`) and
-  Windows tray (`server/internal/linktray`) match item for item and pair the computer, keep its connection and open the Persona server in the default browser
+  Windows tray (`server/internal/linktray`) match item for item and pair the computer, keep its connection and offer an optional, hidden-by-default Open Persona in Browser action after explicit enablement in the pairing window
   without changing the link, with the Persona helper as their icon: no notifications, no Needs you, no session actions. No other desktop program installs, starts, stops or manages Link,
   and Link never depends on one (`docs/operations/link.md`, "Tray and menu bar App").
 

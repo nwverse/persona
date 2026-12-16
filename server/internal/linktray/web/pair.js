@@ -17,7 +17,7 @@
     sshTargetTouched: Boolean(state.ssh), sshAlways: initAlways, sshAlwaysTouched: Boolean(state.ssh),
     sshDirtyUser: false, sshTesting: false, sshSaving: false, sshNotice: null,
     listen: state.listen, invitation: null, passiveError: "", generating: false, newAddress: "", addressError: "",
-    copied: "" };
+    copied: "", browserMenuSaving: false, browserMenuError: "" };
 
   function tabs() {
     const make = (id, text) => el("button", {
@@ -33,6 +33,35 @@
     if (!text) return null;
     return infobar("info", "info", el("span", { text }),
       el("div", {}, el("button", { class: "button", onclick: () => setMode(mode) }, L.switch_button)));
+  }
+
+  async function setBrowserMenu(on) {
+    if (form.browserMenuSaving) return;
+    form.browserMenuSaving = true;
+    form.browserMenuError = "";
+    draw();
+    try {
+      await send("browser_menu_set", { on });
+      state.show_browser_in_menu = on;
+    } catch (err) {
+      form.browserMenuError = err.message;
+    }
+    form.browserMenuSaving = false;
+    draw();
+  }
+
+  function browserMenu() {
+    const on = Boolean(state.show_browser_in_menu);
+    const toggle = el("button", {
+      class: "row", role: "switch", "aria-checked": String(on),
+      disabled: form.browserMenuSaving || !state.can_change_menu,
+      onclick: () => setBrowserMenu(!on),
+    }, el("span", { class: "label", text: L.browser_menu_label }), el("span", { class: "switch" }));
+    return el("div", { class: "group" },
+      toggle,
+      el("div", { class: "caption secondary", text: L.browser_menu_hint }),
+      !state.can_change_menu ? el("div", { class: "caption tertiary", text: L.browser_menu_unpaired }) : null,
+      form.browserMenuError ? infobar("danger", "octagon", el("span", { class: "selectable", text: form.browserMenuError })) : null);
   }
 
   async function setMode(mode) {
@@ -248,6 +277,7 @@
         : infobar("danger", "octagon", el("span", { class: "selectable", text: form.result.text })));
     }
     nodes.push(addresses());
+    nodes.push(browserMenu());
     const focusedId = document.activeElement ? document.activeElement.id : "";
     const focusedLink = document.activeElement && document.activeElement.classList.contains("code") && !focusedId;
     $("active").replaceChildren(...nodes.filter(Boolean));
@@ -357,6 +387,7 @@
           form.generating ? L.generating : L.generate)),
       form.passiveError ? infobar("danger", "octagon", el("span", { class: "selectable", text: form.passiveError })) : null,
     ];
+    nodes.push(browserMenu());
     if (inv) {
       nodes.push(el("div", { class: "card" }, el("div", { class: "stack" },
         el("div", { text: L.code_intro }),

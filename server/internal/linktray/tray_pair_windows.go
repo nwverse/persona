@@ -91,6 +91,7 @@ func (a *app) pairMessage(r request) {
 	var args struct {
 		Raw, Machine, Listen, Mode, URL string
 		SSH                             *link.SSH
+		On                              bool
 	}
 	_ = json.Unmarshal(r.Args, &args)
 	reply := func(data any, err error) {
@@ -148,6 +149,8 @@ func (a *app) pairMessage(r request) {
 		})
 	case "set_mode":
 		background(a, func() (struct{}, error) { return struct{}{}, a.host.SetMode(args.Mode) }, func(_ struct{}, err error) { reply(nil, err) })
+	case "browser_menu_set":
+		background(a, func() (struct{}, error) { return struct{}{}, a.host.SetShowBrowserInMenu(args.On) }, func(_ struct{}, err error) { reply(nil, err) })
 	case "address_add":
 		background(a, func() (struct{}, error) { return struct{}{}, a.host.AddAddress(args.Raw) }, func(_ struct{}, err error) { reply(nil, err) })
 	case "address_remove":

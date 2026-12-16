@@ -76,6 +76,8 @@ func main() {
 		err = pairCmd(e, args)
 	case "mode":
 		err = modeCmd(e, args)
+	case "browser-menu":
+		err = browserMenuCmd(e, args)
 	case "node":
 		err = nodeCmd(e, args)
 	case "discover":
@@ -165,7 +167,7 @@ var errUsage = errors.New("usage")
 // helpTopics are the subcommands `<sub> -h` answers for (supervise is not for people: its -h shows the whole usage).
 var helpTopics = map[string]bool{"pair": true, "mode": true, "node": true, "discover": true, "install": true,
 	"uninstall": true, "status": true, "reconnect": true, "logs": true, "log": true, "run": true, "supervise": true, "ssh": true,
-	"address": true, "name": true, "plugin": true, "proxy": true, "tray": true, "version": true}
+	"address": true, "name": true, "plugin": true, "proxy": true, "tray": true, "version": true, "browser-menu": true}
 
 // wantsHelp says whether args ask for help (-h, -help or --help anywhere).
 func wantsHelp(args []string) bool {

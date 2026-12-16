@@ -20,8 +20,8 @@ struct MenuView: View {
                 if !model.passive { // passive mode: the hub dials, there is nothing to dial again from here
                     MenuRow(title: linkText("Reconnect Now"), symbol: "arrow.clockwise", disabled: !canReconnect) { model.reconnect() }
                 }
-                if model.browserURL != nil {
-                    MenuRow(title: linkText("Open Persona in Browser"), symbol: "globe") { model.openBrowser() }
+                if model.showsMenuPlacement(.openBrowser), model.browserURL != nil {
+                    MenuRow(title: linkText("Open Persona in Browser"), symbol: "globe", placement: .openBrowser) { model.openBrowser() }
                 }
                 MenuRow(title: model.look == .unpaired ? linkText("Paste Pairing Link…") : linkText("Pair / Change Connection…"), symbol: "link") {
                     openWindow(id: "pair")
@@ -368,6 +368,7 @@ struct MenuRow: View {
     let symbol: String
     var shortcut: String? = nil
     var disabled = false
+    var placement: PersonaLinkMenuPlacement? = nil
     let action: () -> Void
 
     var body: some View {

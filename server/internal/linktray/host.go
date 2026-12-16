@@ -33,6 +33,8 @@ type Host interface {
 	// PairListen makes a passive-mode pairing link for the hub's admin page.
 	PairListen(listen string) (Invitation, error)
 	SetMode(mode string) error
+	// SetShowBrowserInMenu saves the explicit local opt-in for the optional browser menu entry. It does not reconnect.
+	SetShowBrowserInMenu(on bool) error
 	AddAddress(raw string) error
 	RemoveAddress(url string) error
 	// Rename asks the hub, through the running persona-link, to call this computer name ("": its id again), and says

@@ -35,6 +35,14 @@ final class BrowserURLTests: XCTestCase {
         XCTAssertEqual(url?.absoluteString, "https://hub.example.com/persona/")
     }
 
+    func testConfigDefaultsBrowserMenuOffAndDecodesExplicitChoice() throws {
+        let old = try JSONDecoder().decode(LinkModel.Config.self, from: Data("{\"machine\":\"macbook\"}".utf8))
+        XCTAssertFalse(old.showBrowserInMenu)
+        let enabled = try JSONDecoder().decode(LinkModel.Config.self,
+                                              from: Data("{\"machine\":\"macbook\",\"show_browser_in_menu\":true}".utf8))
+        XCTAssertTrue(enabled.showBrowserInMenu)
+    }
+
     func testConnectedAddressIsUsedWhenLiveMetadataHasNoURL() {
         let live = status(address: "https://user:secret@hub.example.com:8443/persona/?token=pair#credential")
         let url = LinkModel.browserURL(status: live, paired: true, endpoints: [], passive: false)
@@ -50,9 +58,11 @@ final class BrowserURLTests: XCTestCase {
                 LinkEndpoint(url: "https://name.example.com/wrong", kind: "name"),
                 LinkEndpoint(url: "https://user:secret@192.0.2.10:8443/persona/?token=pair#credential", kind: "lan", manual: true),
             ],
-            machine: "macbook"
+            machine: "macbook",
+            showBrowserInMenu: true
         )
         XCTAssertEqual(model.browserURL?.absoluteString, "https://192.0.2.10:8443/persona/")
+        XCTAssertTrue(model.showsMenuPlacement(.openBrowser) && model.browserURL != nil)
     }
 
     func testConnectedSSHAddressFallsBackToSavedWebURL() {
@@ -89,6 +99,33 @@ final class BrowserURLTests: XCTestCase {
                                           paired: false, endpoints: [], passive: false))
         XCTAssertNil(LinkModel.browserURL(status: status("connected", address: "user@example.com"),
                                           paired: false, endpoints: [], passive: false))
+    }
+
+    func testBrowserMenuActionRequiresExplicitEnablementAndKnownURLAcrossStates() {
+        let model = LinkModel()
+        let live = status(address: "https://192.0.2.10:8443/persona/", webURL: "https://hub.example.com/reverse-proxy/")
+        model.show(live, endpoints: [], machine: "macbook")
+        XCTAssertFalse(model.showsMenuPlacement(.openBrowser))
+        XCTAssertNotNil(model.browserURL)
+
+        model.show(live, endpoints: [], machine: "macbook", showBrowserInMenu: true)
+        XCTAssertTrue(model.showsMenuPlacement(.openBrowser) && model.browserURL != nil)
+
+        model.show(status("listening", mode: "passive"), endpoints: [], machine: nil,
+                   passive: PassivePairing(paired: true), showBrowserInMenu: true)
+        XCTAssertTrue(model.showBrowserInMenu)
+        XCTAssertNil(model.browserURL)
+        XCTAssertFalse(model.showsMenuPlacement(.openBrowser) && model.browserURL != nil)
+
+        model.show(LinkStatus(state: "unpaired"), endpoints: [], machine: nil, showBrowserInMenu: true)
+        XCTAssertFalse(model.paired)
+        XCTAssertNil(model.browserURL)
+    }
+
+    func testBrowserMenuArgumentsOnlyChangeTheLocalPreference() {
+        XCTAssertEqual(LinkModel.browserMenuArguments(true), ["browser-menu", "on"])
+        XCTAssertEqual(LinkModel.browserMenuArguments(false), ["browser-menu", "off"])
+        XCTAssertFalse(LinkModel.browserMenuArguments(true).contains("reconnect"))
     }
 
     func testSanitizerRejectsAmbiguousURLsAndRemovesSecrets() {

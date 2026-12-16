@@ -15,6 +15,9 @@ from .lexical import closing_tokens, literal
 
 VIEWS = 'apple/Persona/Views/'
 STATUS_MENU = 'apple/Mac/Sources/PersonaMac/StatusMenu.swift'
+PERSONA_LINK_MENU_PLACEMENTS = 'apple/PersonaLink/App/Sources/PersonaLink/PersonaLinkMenuPlacement.swift'
+PERSONA_LINK_MENU_VIEW = 'apple/PersonaLink/App/Sources/PersonaLink/MenuView.swift'
+PERSONA_LINK_PAIR_VIEW = 'apple/PersonaLink/App/Sources/PersonaLink/PairView.swift'
 INDEX = 'harmony/entry/src/main/ets/pages/Index.ets'
 CONVERSATION = 'harmony/entry/src/main/ets/components/Conversation.ets'
 COMPOSER = 'harmony/entry/src/main/ets/components/ConversationComposerTools.ets'
@@ -319,6 +322,149 @@ def control(source, index):
     return after, ' '.join(filter(None, (name, action)))
 
 
+def persona_link_menu_placements(source):
+    """Yield (case, stable ID, hidden by default) for Persona Link's native menu placement catalog."""
+    words = source.words
+    try:
+        start = words.index('PersonaLinkMenuPlacement')
+    except ValueError as error:
+        raise ValueError('missing PersonaLinkMenuPlacement declaration') from error
+    if start == 0 or words[start - 1] != 'enum':
+        raise ValueError('PersonaLinkMenuPlacement must be an enum')
+    body = source.body(start)
+    if body is None:
+        raise ValueError('missing PersonaLinkMenuPlacement body')
+    direct = list(source.direct(body))
+    declaration = next((position for position in direct if words[position] == 'defaultVisibility'), None)
+    if declaration is None:
+        raise ValueError('missing PersonaLinkMenuPlacement defaultVisibility')
+    tail = words[declaration + 1:min(source.ends[body], declaration + 12)]
+    visibility = next((tail[position + 1] for position in range(len(tail) - 1)
+                       if tail[position] == '.' and tail[position + 1] in ('hidden', 'shown')), None)
+    if visibility is None:
+        raise ValueError('PersonaLinkMenuPlacement defaultVisibility must be hidden or shown')
+    found = False
+    bindings = set()
+    for position in direct:
+        if words[position] != 'case':
+            continue
+        found = True
+        if position + 3 >= source.ends[body] or words[position + 2] != '=':
+            raise ValueError('Persona Link menu placement needs a stable raw value')
+        wire = literal(words[position + 3:position + 4])
+        if not wire or wire in bindings:
+            raise ValueError('Persona Link menu placement needs a stable raw value')
+        bindings.add(wire)
+        yield words[position + 1], wire, visibility == 'hidden'
+    if not found:
+        raise ValueError('PersonaLinkMenuPlacement has no cases')
+
+
+def persona_link_menu_setting_valid(source):
+    """The explicit enablement must be one switch bound to the placement's getter and setter."""
+    words = source.words
+    declaration = next((i for i in range(len(words) - 1)
+                        if words[i] == 'struct' and words[i + 1] == 'PersonaLinkMenuSetting'), None)
+    if declaration is None:
+        return False
+    body = source.body(declaration + 1)
+    if body is None:
+        return False
+    toggles = [i for i in range(body + 1, source.ends[body]) if words[i] == 'Toggle']
+    if len(toggles) != 1:
+        return False
+    toggle = toggles[0]
+    if words[toggle + 1:toggle + 2] != ['('] or toggle + 1 not in source.ends:
+        return False
+    args = words[toggle + 1:source.ends[toggle + 1] + 1]
+
+    def contains(sequence):
+        return any(args[i:i + len(sequence)] == sequence for i in range(len(args) - len(sequence) + 1))
+
+    if 'Binding' not in args or not contains(['showsMenuPlacement', '(', 'placement', ')']):
+        return False
+    if not contains(['setMenuPlacement', '(', 'placement', ',']):
+        return False
+    tail = words[source.ends[toggle + 1] + 1:source.ends[body]]
+    return any(tail[i:i + 6] == ['accessibilityIdentifier', '(', 'placement', '.', 'rawValue', ')']
+               for i in range(len(tail) - 5))
+
+
+def persona_link_menu_actions(source, hidden_placements):
+    """MenuRow indices opted in by a hidden placement and guarded by both the preference and a known URL."""
+    words = source.words
+    allowed = set()
+
+    def clauses(condition):
+        depth = 0
+        start = 0
+        for index, word in enumerate(condition):
+            if word in ('(', '[', '{'):
+                depth += 1
+            elif word in (')', ']', '}'):
+                depth -= 1
+            elif word == ',' and depth == 0:
+                yield condition[start:index]
+                start = index + 1
+        yield condition[start:]
+
+    def placement_guard(condition):
+        parts = list(clauses(condition))
+        if len(parts) != 2:
+            return None
+        placement = None
+        has_url = False
+        for part in parts:
+            if part == ['model', '.', 'browserURL', '!=', 'nil']:
+                has_url = True
+            elif (len(part) == 7 and part[:5] == ['model', '.', 'showsMenuPlacement', '(', '.'] and
+                  part[6] == ')' and part[5] in hidden_placements):
+                placement = part[5]
+            else:
+                return None
+        return placement if has_url else None
+
+    for start, word in enumerate(words):
+        if word != 'if':
+            continue
+        body = source.body(start)
+        if body is None:
+            continue
+        condition = list(words[start + 1:body])
+        placement = placement_guard(condition)
+        if placement is None:
+            continue
+        for index in source.direct(body):
+            if words[index] != 'MenuRow' or words[index + 1:index + 2] != ['(']:
+                continue
+            declared = identity(source.fields(index + 1).get('placement', [])).removeprefix('.')
+            if declared != placement:
+                continue
+            tail = source.ends[index + 1] + 1
+            if words[tail:tail + 1] != ['{'] or tail not in source.ends:
+                continue
+            action = words[tail + 1:source.ends[tail]]
+            if action == ['model', '.', 'openBrowser', '(', ')']:
+                allowed.add(index)
+    return allowed
+
+
+def persona_link_menu_mounts(source):
+    """Explicit-enablement mounts in the pairing window and malformed mounts."""
+    words = source.words
+    mounts = Counter()
+    invalid = 0
+    for index, word in enumerate(words[:-1]):
+        if word != 'PersonaLinkMenuSetting' or words[index + 1] != '(':
+            continue
+        placement = identity(source.fields(index + 1).get('placement', [])).removeprefix('.')
+        if placement:
+            mounts[placement] += 1
+        else:
+            invalid += 1
+    return mounts, invalid
+
+
 CONTROLS = {
     'Button', 'NavigationLink', 'Tab', 'ShellCircleButton', 'ShellPersonaButton', 'IconButton', 'IconToggleButton',
     'JIconButton', 'JButton', 'TextButton', 'CompactSidebarIconButton', 'DropdownMenuItem', 'JAction', 'NavItem',
@@ -336,10 +482,13 @@ HOST_CONTROLS = {'MenuRow', 'SidebarPageEntry', 'SidebarPageRow', 'SidebarMoreTo
                  'selectable', 'AssistPickerChip', 'startActivityAndCollapse', 'setContentIntent', 'addAction'}
 
 
-def actions(path, source, start, end, scope, binding=''):
+def actions(path, source, start, end, scope, binding='', skipped=()):
     words = source.words
     index = start
     while index < end:
+        if index in skipped:
+            index += 1
+            continue
         word = words[index]
         if word == '{' and path.endswith('.ts'):
             fields = source.fields(index)
@@ -727,6 +876,15 @@ def snapshot(files, catalog, parse, discover):
     entries = Counter()
     hidden = set()
     offered = set()
+    menu_placements = {}
+    if PERSONA_LINK_MENU_PLACEMENTS in files:
+        source = parse(files[PERSONA_LINK_MENU_PLACEMENTS], 'swift')
+        for name, wire, is_hidden in persona_link_menu_placements(source):
+            menu_placements[name] = wire, is_hidden
+            if is_hidden:
+                hidden.add(('persona-link', name))
+            else:
+                entries[PERSONA_LINK_MENU_PLACEMENTS, 'default must be hidden', name, wire, ''] += 1
     builders = catalog.builders
     consumers = {client: catalog.consumers(client) | {path} for client, path in catalog.placements.items()}
     paths = (catalog.native_paths | discover).intersection(files)
@@ -740,6 +898,17 @@ def snapshot(files, catalog, parse, discover):
             if source.language == 'loom':
                 for kind, name in loom.actions(source):
                     entries[path, 'macos/screen/loom', kind, name, ''] += 1
+                continue
+            if path == PERSONA_LINK_MENU_PLACEMENTS:
+                valid_toggle = persona_link_menu_setting_valid(source)
+                skipped_toggle = False
+                for surface, kind, name, binding in page_actions(source, set()):
+                    if valid_toggle and kind == 'Toggle' and not skipped_toggle:
+                        skipped_toggle = True
+                        continue
+                    entries[path, surface, kind, name, binding] += 1
+                if not valid_toggle:
+                    entries[path, 'explicit enablement', 'unbound Toggle', 'PersonaLinkMenuSetting', ''] += 1
                 continue
             if path in catalog.placements.values():
                 for name, wire, is_hidden in placements(path, source):
@@ -760,12 +929,16 @@ def snapshot(files, catalog, parse, discover):
                     entries[path, 'display', kind, name, ''] += 1
             covered = 0
             inspected = set()
+            skipped = set()
+            if path == PERSONA_LINK_MENU_VIEW and menu_placements:
+                skipped = persona_link_menu_actions(
+                    source, {name for name, (_, is_hidden) in menu_placements.items() if is_hidden})
             for start, end, scope in regions(path, source, builders.get(path, set())):
                 if start < covered:
                     continue
                 covered = end
                 inspected.update(range(start, end))
-                for surface, kind, name, binding in actions(path, source, start, end, scope):
+                for surface, kind, name, binding in actions(path, source, start, end, scope, skipped=skipped):
                     offer = ('harmony', 'overflow', binding) if surface in FILTERED else (path, surface, binding)
                     if (platform, binding) in hidden and offer not in offered:
                         offered.add(offer)
@@ -777,6 +950,20 @@ def snapshot(files, catalog, parse, discover):
                     entries[path, surface, kind, name, binding] += 1
         except (IndexError, KeyError, ValueError, StopIteration) as error:
             raise ValueError(f'{path}: cannot verify native host: {error}') from error
+    if menu_placements:
+        if PERSONA_LINK_PAIR_VIEW in files:
+            source = parse(files[PERSONA_LINK_PAIR_VIEW], 'swift')
+            mounts, invalid = persona_link_menu_mounts(source)
+        else:
+            mounts, invalid = Counter(), 0
+        for name, (wire, is_hidden) in menu_placements.items():
+            if is_hidden and mounts[name] != 1:
+                problem = 'missing' if mounts[name] == 0 else 'duplicate'
+                entries[PERSONA_LINK_PAIR_VIEW, 'explicit enablement', problem, name, wire] += mounts[name] or 1
+        for name in set(mounts) - set(menu_placements):
+            entries[PERSONA_LINK_PAIR_VIEW, 'explicit enablement', 'unbound', name, ''] += mounts[name]
+        if invalid:
+            entries[PERSONA_LINK_PAIR_VIEW, 'explicit enablement', 'unbound mount', 'missing placement', ''] += invalid
     return entries
 
 
@@ -847,6 +1034,9 @@ def check(change, catalog, discover=(), *, moved=()):
     if not touched:
         return []
     paths = set(touched)
+    persona_link = {PERSONA_LINK_MENU_PLACEMENTS, PERSONA_LINK_MENU_VIEW, PERSONA_LINK_PAIR_VIEW}
+    if touched & persona_link:
+        paths.update(persona_link)
     for platform, placement in catalog.placements.items():
         consumers = catalog.consumers(platform)
         if placement in touched:

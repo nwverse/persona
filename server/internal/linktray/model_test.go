@@ -227,11 +227,12 @@ func TestTextHelpers(t *testing.T) {
 
 func TestBuildPair(t *testing.T) {
 	c := paired()
+	c.ShowBrowserInMenu = true
 	c.Passive = &link.Passive{TokenSHA256: "h", HubName: "nas"}
 	s := running(link.Status{State: "connected", Address: "https://hub.example.com"})
 	s.Config = c
 	p := BuildPair(i18n.En, s)
-	if !p.ActivePaired || p.Machine != "desk" || !p.PassivePaired || p.SwitchToPassive == "" || p.SwitchToActive != "" ||
+	if !p.ActivePaired || !p.ShowBrowserInMenu || !p.CanChangeMenu || p.Machine != "desk" || !p.PassivePaired || p.SwitchToPassive == "" || p.SwitchToActive != "" ||
 		!strings.Contains(p.PassiveText, "“nas”") || p.Listen != link.DefaultListen {
 		t.Fatalf("pair %+v", p)
 	}
@@ -254,7 +255,7 @@ func TestBuildPair(t *testing.T) {
 		t.Fatalf("addresses %+v", p.Addresses)
 	}
 	empty := BuildPair(i18n.En, Snapshot{Now: now})
-	if empty.ActivePaired || empty.PassivePaired || empty.Addresses == nil || empty.Mode != link.ModeActive {
+	if empty.ActivePaired || empty.PassivePaired || empty.CanChangeMenu || empty.ShowBrowserInMenu || empty.Addresses == nil || empty.Mode != link.ModeActive {
 		t.Fatalf("empty %+v", empty)
 	}
 }

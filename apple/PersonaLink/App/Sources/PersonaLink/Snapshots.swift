@@ -93,6 +93,9 @@ import SwiftUI
                        passive: s?.passive == true && s?.state != "unpaired" ? pairedPassive : nil, node: nodeInstalled)
                 png(MenuView(model: m, now: now), dark: dark, to: dir.appendingPathComponent("menu-\(name)-\(mode).png"))
             }
+            let browserMenu = LinkModel()
+            browserMenu.show(menus[0].1, endpoints: endpoints, machine: "macbook", node: nodeInstalled, showBrowserInMenu: true)
+            png(MenuView(model: browserMenu, now: now), dark: dark, to: dir.appendingPathComponent("menu-browser-enabled-\(mode).png"))
             // No persona-link runs: the background service stopped, or was never installed (paired, and not yet).
             let stopped = LinkModel()
             stopped.show(menus[0].1, running: false, endpoints: endpoints, machine: "macbook", node: nodeInstalled)
@@ -117,6 +120,9 @@ import SwiftUI
             // i18n-ignore: persona-link's own output, kept as it is
             png(PairView(model: paired, result: (true, "配对好了：这台是 hub 上的「macbook」，凭据存在 ~/.persona/link.json。")),
                 dark: dark, to: dir.appendingPathComponent("pair-paired-\(mode).png"))
+            let browserSetting = LinkModel()
+            browserSetting.show(menus[0].1, endpoints: endpoints, machine: "macbook", showBrowserInMenu: true)
+            png(PairView(model: browserSetting), dark: dark, to: dir.appendingPathComponent("pair-browser-enabled-\(mode).png"))
             let fresh = LinkModel()
             fresh.show(LinkStatus(state: "unpaired"))
             png(PairView(model: fresh, link: "persona://link?url=http%3A%2F%2F192.0.2.10%3A18660&tls=18662&machine=macbook&token=jp_…",
