@@ -195,7 +195,7 @@ func TestReconcileClosesExactly(t *testing.T) {
 func TestRatesZeroDenominatorAndLayers(t *testing.T) {
 	tasks := []TaskFacts{
 		{WindowDelivered: true, FirstAcceptanceExists: true, FirstPassed: true, Tokens: Tokens{In: 100, CacheWrite: 20, CacheRead: 880}},
-		{WindowDelivered: true, FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 1, Handoffs: 1, UpgradeResolutionKnown: true, UpgradeResolved: true},
+		{WindowDelivered: true, FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 1, UpgradeHandoffs: 1, UpgradeConcluded: 1, UpgradeFirstPassed: 1},
 		{WindowDelivered: true, FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 2},
 		// Window consumption without an in-window delivery stays out of the
 		// outcome denominators but still carries cache consumption.

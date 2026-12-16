@@ -37,6 +37,9 @@ type usageTaskStore interface {
 	ListTodos(ctx context.Context) ([]db.TodoRow, error)
 	ListTodoSupervision(ctx context.Context) ([]db.TodoSupervisionRow, error)
 	WorkEventsBetween(ctx context.Context, since, until time.Time, kinds []string) ([]db.WorkEvent, error)
+	// FirstActiveDispatches returns the true earliest active dispatch for the
+	// candidate todos, independent of the query window.
+	FirstActiveDispatches(ctx context.Context, todoIDs []string) (map[string]time.Time, error)
 }
 
 // usageTaskQuery is the parsed, validated request parameters.

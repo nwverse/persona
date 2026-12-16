@@ -11,12 +11,13 @@ import (
 	"github.com/nwverse/persona/server/internal/usageattribwire"
 )
 
-// taskEventKinds are the durable event kinds the outcome rates read. They are
-// the same vocabulary the availability and handoff packages use; this package
-// only reads them, it does not emit.
+// taskEventKinds are the durable event kinds the outcome rates read. Only
+// events that carry a real todo correlation are included: handoff_taken /
+// handoff_dropped are message-delivery latency events whose detail has no todo
+// (handoffstats.Detail writes only kind/handed_at), so they are not task
+// quality hand-offs and are excluded. This package only reads, never emits.
 var taskEventKinds = []string{
 	"task_reviewed", "rework_escalated", "todo_reopened",
-	"handoff_taken", "handoff_dropped",
 }
 
 // loadAttributionInputs reads the usage universe and the todo↔session binding

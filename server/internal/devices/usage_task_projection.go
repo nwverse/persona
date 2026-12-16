@@ -14,16 +14,17 @@ import (
 // one request. It is built BEFORE any task_id projection so a filtered parent
 // still receives its descendants' tokens and matches the unfiltered row.
 type taskProjection struct {
-	records     []usageattrib.Record
-	bindings    []usageattrib.Binding
-	results     []usageattrib.Result
-	recon       usageattrib.Reconciliation
-	dedup       usageattrib.DedupStats
-	factsBundle taskFactsBundle
-	aggs        map[string]*taskUsageAgg
-	family      map[string]usageattrib.Tokens
-	taskFacts   []usageattrib.TaskFacts
-	taskWires   []devicewire.UsageTask
+	records         []usageattrib.Record
+	bindings        []usageattrib.Binding
+	results         []usageattrib.Result
+	recon           usageattrib.Reconciliation
+	dedup           usageattrib.DedupStats
+	factsBundle     taskFactsBundle
+	aggs            map[string]*taskUsageAgg
+	family          map[string]usageattrib.Tokens
+	firstDispatches map[string]time.Time
+	taskFacts       []usageattrib.TaskFacts
+	taskWires       []devicewire.UsageTask
 }
 
 // buildTaskProjection loads the shared usage universe once, attributes every
@@ -125,16 +126,23 @@ func (d *Devices) buildTaskProjection(ctx context.Context, q usageTaskQuery, fro
 		walkFamily(id)
 	}
 
+	candidateIDs := make([]string, 0, len(aggs))
+	for id := range aggs {
+		candidateIDs = append(candidateIDs, id)
+	}
+	firstDispatches := d.loadFirstDispatches(ctx, st, candidateIDs)
+
 	proj := &taskProjection{
 		records: records, bindings: bindings, results: results,
 		recon: recon, dedup: dedup, factsBundle: factsBundle,
-		aggs: aggs, family: family,
+		aggs: aggs, family: family, firstDispatches: firstDispatches,
 	}
 	for todoID, agg := range aggs {
 		if n := len(attemptSet[todoID]); n > 0 {
 			agg.attempts = n
 		}
-		f := buildTaskFacts(todoID, *agg, factsBundle, from, to)
+		fd, hasFD := firstDispatches[todoID]
+		f := buildTaskFacts(todoID, *agg, factsBundle, from, to, fd, hasFD)
 		f.FamilyTokens = family[todoID]
 		proj.taskFacts = append(proj.taskFacts, f)
 		tw := d.taskWireFromFacts(f, agg, factsBundle)

@@ -54,6 +54,10 @@ func (c *countingTaskStore) WorkEventsBetween(ctx context.Context, f, t time.Tim
 	c.count("WorkEventsBetween")
 	return c.fakeTaskStore.WorkEventsBetween(ctx, f, t, k)
 }
+func (c *countingTaskStore) FirstActiveDispatches(ctx context.Context, ids []string) (map[string]time.Time, error) {
+	c.count("FirstActiveDispatches")
+	return c.fakeTaskStore.FirstActiveDispatches(ctx, ids)
+}
 
 // buildScaleFixture synthesizes an organization-scale, fully conserved dataset:
 // nTasks tasks, each with minutesPerTask minute buckets and one session shard
@@ -158,7 +162,9 @@ func TestUsageTaskScaleReconcilesEveryTokenType(t *testing.T) {
 // performs a bounded constant number of Store reads regardless of task count
 // (no per-task query / N+1). The bound includes the gate Setting read.
 func TestUsageTaskRequestReadCallBound(t *testing.T) {
-	const maxReads = 8 // Setting + buckets + shards + agents + todos + supervision + events (+dir resolution worst case)
+	// Setting + buckets + shards + agents + todos + supervision + events +
+	// batched first-active-dispatches (+dir resolution worst case).
+	const maxReads = 9
 	for _, n := range []int{10, 2000} {
 		st := buildScaleFixture(n, 10, time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC))
 		cs := &countingTaskStore{fakeTaskStore: st, calls: map[string]int{}}
@@ -194,8 +200,8 @@ func TestUsageTaskDetailAndCoverageReadBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	detailReads := sumCalls(cs.calls)
-	if detailReads > 8 {
-		t.Fatalf("detail reads=%d > 8: %+v", detailReads, cs.calls)
+	if detailReads > 9 {
+		t.Fatalf("detail reads=%d > 9: %+v", detailReads, cs.calls)
 	}
 	cs.calls = map[string]int{}
 	if _, err := d.buildCoverageGaps(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC); err != nil {

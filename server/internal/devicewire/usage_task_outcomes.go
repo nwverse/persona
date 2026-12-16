@@ -93,16 +93,28 @@ type UsageTaskModel struct {
 	Tokens          UsageTokens `json:"tokens"`
 }
 
-// UsageTaskOutcome counts the task's delivery events.
+// UsageTaskOutcome counts the task's delivery events. Upgrade/handoff counts
+// are per independent quality hand-off (rework_escalated success events),
+// never message-delivery handoff_taken events.
 type UsageTaskOutcome struct {
-	FirstPass       bool   `json:"first_pass"`
-	QualityReworks  int    `json:"quality_reworks"`
-	Retries         int    `json:"retries"`
-	Upgrades        int    `json:"upgrades"`
-	Handoffs        int    `json:"handoffs"`
-	UpgradeResolved *bool  `json:"upgrade_resolved"`
-	AcceptanceState string `json:"acceptance_state"`
-	AcceptanceCount int    `json:"acceptance_count"`
+	FirstPass      bool `json:"first_pass"`
+	QualityReworks int  `json:"quality_reworks"`
+	// Retries counts proven same-route retries; lifecycle reopens are not
+	// retries, so this stays 0 until a dedicated retry source exists.
+	Retries int `json:"retries"`
+	// Upgrades/Handoffs both count executed quality-model hand-offs; the
+	// escalation ladder is the only persisted quality hand-off source.
+	Upgrades int `json:"upgrades"`
+	Handoffs int `json:"handoffs"`
+	// UpgradeConcluded is the number of hand-offs with a unique first
+	// re-verification review; UpgradeFirstPassed counts those whose first
+	// review was accepted. Unresolved/ambiguous hand-offs are excluded from
+	// the rate denominator and counted separately.
+	UpgradeConcluded   int    `json:"upgrade_concluded"`
+	UpgradeFirstPassed int    `json:"upgrade_first_passed"`
+	UpgradeUnresolved  int    `json:"upgrade_unresolved"`
+	AcceptanceState    string `json:"acceptance_state"`
+	AcceptanceCount    int    `json:"acceptance_count"`
 }
 
 // UsageTaskMissingFields counts missing evidence fields for one task.

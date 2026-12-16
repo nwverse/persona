@@ -14,13 +14,14 @@ import (
 )
 
 type fakeTaskStore struct {
-	enabled bool
-	buckets []db.UsageBucketRow
-	shards  []db.UsageSessionShardRow
-	agents  []db.TodoAgentRow
-	todos   []db.TodoRow
-	sup     []db.TodoSupervisionRow
-	events  []db.WorkEvent
+	enabled         bool
+	buckets         []db.UsageBucketRow
+	shards          []db.UsageSessionShardRow
+	agents          []db.TodoAgentRow
+	todos           []db.TodoRow
+	sup             []db.TodoSupervisionRow
+	events          []db.WorkEvent
+	firstDispatches map[string]time.Time
 }
 
 func (f *fakeTaskStore) Setting(_ context.Context, key string, out any) (bool, error) {
@@ -65,6 +66,16 @@ func (f *fakeTaskStore) ListTodoSupervision(context.Context) ([]db.TodoSupervisi
 }
 func (f *fakeTaskStore) WorkEventsBetween(context.Context, time.Time, time.Time, []string) ([]db.WorkEvent, error) {
 	return f.events, nil
+}
+
+func (f *fakeTaskStore) FirstActiveDispatches(_ context.Context, ids []string) (map[string]time.Time, error) {
+	out := map[string]time.Time{}
+	for _, id := range ids {
+		if t, ok := f.firstDispatches[id]; ok {
+			out[id] = t
+		}
+	}
+	return out, nil
 }
 
 func newTaskTestDevices(st *fakeTaskStore) *Devices {

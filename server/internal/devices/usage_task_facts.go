@@ -3,6 +3,7 @@ package devices
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -19,6 +20,14 @@ type taskReviewLite struct {
 	Round         int       `json:"round"`
 	ReworkKind    string    `json:"rework_kind"`
 	QualityDefect bool      `json:"quality_defect"`
+}
+
+// handoffResolution is the per-hand-off first re-verification outcome.
+type handoffResolution struct {
+	At        time.Time
+	Concluded bool
+	FirstPass bool
+	Ambiguous bool
 }
 
 // taskFactsBundle holds the durable task evidence the outcome rates are built
@@ -51,6 +60,20 @@ func (d *Devices) loadTaskFacts(ctx context.Context, st usageTaskStore, from, to
 	}
 	b.events = events
 	return b, nil
+}
+
+// loadFirstDispatches issues exactly one batched indexed aggregate query for
+// the candidate tasks. Missing rows mean "no proven dispatch", never a
+// fallback to created_at or an in-window second dispatch.
+func (d *Devices) loadFirstDispatches(ctx context.Context, st usageTaskStore, ids []string) map[string]time.Time {
+	if len(ids) == 0 {
+		return map[string]time.Time{}
+	}
+	m, err := st.FirstActiveDispatches(ctx, ids)
+	if err != nil || m == nil {
+		return map[string]time.Time{}
+	}
+	return m
 }
 
 // reviewFacts derives acceptance/rework counts and the accepted-review time for
@@ -141,36 +164,142 @@ func isQualityRework(rv taskReviewLite) bool {
 	}
 }
 
-// eventFacts counts the window-scoped escalation/handoff/reopen evidence the
-// review ledger does not store. upgradeResolved is true when an accepted
-// review follows an escalation for the same todo.
-func (b taskFactsBundle) eventFacts(todoID string) (retries, upgrades, handoffs int, upgradeKnown, upgradeResolved bool) {
-	var escalations, taken int
-	var acceptedAfterEscalation bool
+// handoffFacts is the per-task independent hand-off accounting.
+type handoffFacts struct {
+	// Total is the number of actually executed quality-model hand-offs
+	// (rework_escalated events the writer emits only after a successful
+	// continuation). Message-delivery handoff_taken events are unrelated and
+	// carry no todo, so they never enter here.
+	Total int
+	// Concluded counts hand-offs with exactly one identifiable first
+	// re-verification review inside the hand-off's exclusive interval.
+	Concluded int
+	// FirstPassed counts concluded hand-offs whose first re-verification
+	// verdict was accepted (a rework first verdict is a failure even if a
+	// later review accepts).
+	FirstPassed int
+	// Unresolved counts hand-offs with no identifiable first review before the
+	// next hand-off / window end; they are known hand-offs but stay OUT of the
+	// resolution denominator.
+	Unresolved int
+	// Ambiguous counts hand-offs whose pairing is not unique; also excluded.
+	Ambiguous int
+}
+
+// handoffFactsFor matches each quality hand-off to its own first
+// re-verification using task + round anchor and the append-only review ledger
+// order with explicit time bounds.
+//
+// An escalation event anchors the triggering rework round in detail.round
+// (the writer emits it after the continuation succeeds). Accepted ledger
+// reviews do not carry a Round (only rework verdicts set it), so round is used
+// as the anchor identity while the unique pairing is resolved by ordered
+// reviews between this hand-off and the next one. A review after the next
+// hand-off belongs to that later hand-off; a hand-off with no review in its
+// interval was taken over or never re-verified and is unknown, never guessed
+// from the nearest later acceptance.
+func (b taskFactsBundle) handoffFactsFor(todoID string) handoffFacts {
+	var hfs []db.WorkEvent
 	for _, e := range b.events {
-		if eventTodo(e) != todoID {
+		if e.Kind == "rework_escalated" && eventTodo(e) == todoID && !e.At.IsZero() {
+			hfs = append(hfs, e)
+		}
+	}
+	if len(hfs) == 0 {
+		return handoffFacts{}
+	}
+	sort.SliceStable(hfs, func(i, j int) bool { return hfs[i].At.Before(hfs[j].At) })
+
+	s, ok := b.supervision[todoID]
+	var reviews []taskReviewLite
+	if ok && len(s.Reviews) > 0 {
+		_ = json.Unmarshal(s.Reviews, &reviews)
+	}
+	type timedReview struct {
+		at      time.Time
+		verdict string
+	}
+	rs := make([]timedReview, 0, len(reviews))
+	for _, rv := range reviews {
+		if rv.At.IsZero() {
 			continue
 		}
-		switch e.Kind {
-		case "rework_escalated":
-			escalations++
-			upgrades++
-		case "handoff_taken":
-			taken++
-			handoffs++
-		case "todo_reopened":
-			retries++
-		case "task_reviewed":
-			if v, _ := e.Detail["verdict"].(string); v == "accepted" && escalations > 0 {
-				acceptedAfterEscalation = true
-			}
+		switch rv.Verdict {
+		case "accepted", "rework":
+			rs = append(rs, timedReview{rv.At, rv.Verdict})
 		}
 	}
-	if taken > 0 || escalations > 0 {
-		upgradeKnown = true
-		upgradeResolved = acceptedAfterEscalation
+	sort.SliceStable(rs, func(i, j int) bool { return rs[i].at.Before(rs[j].at) })
+
+	// Lifecycle reopen starts a fresh review round (the ledger resets its
+	// round counter), so it is another explicit right boundary for an open
+	// hand-off interval: a review after the reopen belongs to the new cycle.
+	var reopens []time.Time
+	for _, e := range b.events {
+		if e.Kind == "todo_reopened" && eventTodo(e) == todoID && !e.At.IsZero() {
+			reopens = append(reopens, e.At)
+		}
 	}
-	return
+	sort.SliceStable(reopens, func(i, j int) bool { return reopens[i].Before(reopens[j]) })
+	nextBoundary := func(from time.Time) time.Time {
+		var right time.Time
+		for _, h := range hfs {
+			if h.At.After(from) && (right.IsZero() || h.At.Before(right)) {
+				right = h.At
+			}
+		}
+		for _, rt := range reopens {
+			if rt.After(from) && (right.IsZero() || rt.Before(right)) {
+				right = rt
+			}
+		}
+		return right
+	}
+
+	out := handoffFacts{Total: len(hfs)}
+	type match struct {
+		reviewIdx int // -1 when no review in the interval
+	}
+	matches := make([]match, len(hfs))
+	claimed := map[int]int{} // review index -> number of hand-offs claiming it
+	for i, h := range hfs {
+		right := nextBoundary(h.At)
+		idx := -1
+		for j := range rs {
+			r := &rs[j]
+			if !r.at.After(h.At) {
+				continue
+			}
+			if !right.IsZero() && !r.at.Before(right) {
+				break
+			}
+			idx = j
+			break // ledger order: earliest review in the interval
+		}
+		matches[i] = match{reviewIdx: idx}
+		if idx >= 0 {
+			claimed[idx]++
+		}
+	}
+	for i := range hfs {
+		idx := matches[i].reviewIdx
+		if idx < 0 {
+			out.Unresolved++
+			continue
+		}
+		// A review claimed by more than one hand-off is an ambiguous pairing
+		// (e.g. same-timestamp escalations): stay unknown and out of the
+		// denominator rather than assigning it by nearest time.
+		if claimed[idx] > 1 {
+			out.Ambiguous++
+			continue
+		}
+		out.Concluded++
+		if rs[idx].verdict == "accepted" {
+			out.FirstPassed++
+		}
+	}
+	return out
 }
 
 // eventTodo extracts the todo id from a work event's detail.
@@ -181,14 +310,33 @@ func eventTodo(e db.WorkEvent) string {
 	return ""
 }
 
+// reopenCount counts lifecycle reopen events for the task. Reopen is NOT a
+// same-route retry (the detail records judge/done_by/after and the ladder's
+// action=retry emits no event), so callers must not add it to the retry rate.
+func (b taskFactsBundle) reopenCount(todoID string) int {
+	n := 0
+	for _, e := range b.events {
+		if e.Kind == "todo_reopened" && eventTodo(e) == todoID {
+			n++
+		}
+	}
+	return n
+}
+
 // buildTaskFacts turns per-task aggregated attribution plus durable evidence
 // into the core TaskFacts used for rates. The window [from,to) decides grouping:
 // a task is "window delivered" only when its durable first-delivery time falls
 // in the window. Window consumption is still aggregated independently.
-func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle, from, to time.Time) usageattrib.TaskFacts {
+//
+// firstDispatch is the batch-loaded true earliest active model_routing time
+// (window independent); ok=false means no durable dispatch proof, in which case
+// dispatch time and cycle duration stay null rather than falling back to
+// created_at or an in-window second dispatch.
+func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle, from, to time.Time, firstDispatch time.Time, hasDispatch bool) usageattrib.TaskFacts {
 	t := b.todos[todoID]
 	firstExists, firstPassed, qr, acceptanceCount, _, firstAcceptedAt := b.reviewFacts(todoID)
-	retries, upgrades, handoffs, upKnown, upResolved := b.eventFacts(todoID)
+	hf := b.handoffFactsFor(todoID)
+	reopens := b.reopenCount(todoID)
 	deliveredAt := deliveryTime(t, firstAcceptedAt)
 
 	f := usageattrib.TaskFacts{
@@ -198,10 +346,20 @@ func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle, from, to
 		Tokens: agg.tokens, FamilyTokens: agg.familyTokens,
 		FirstAcceptanceExists: firstExists, FirstPassed: firstPassed,
 		AcceptanceCount: acceptanceCount,
-		QualityReworks:  qr, Retries: retries, Upgrades: upgrades, Handoffs: handoffs,
-		UpgradeResolutionKnown: upKnown, UpgradeResolved: upResolved,
+		QualityReworks:  qr,
+		// Lifecycle reopen is not a proven same-route retry; do not fabricate
+		// a retry count from it. Retries remain 0 until a dedicated source.
+		Retries:            0,
+		UpgradeHandoffs:    hf.Total,
+		UpgradeConcluded:   hf.Concluded,
+		UpgradeFirstPassed: hf.FirstPassed,
 	}
-	if !t.CreatedAt.IsZero() {
+	_ = reopens
+	if hasDispatch && !firstDispatch.IsZero() {
+		f.DispatchedAt = firstDispatch.Unix()
+	} else if !t.CreatedAt.IsZero() {
+		// created_at is task creation, not dispatch; expose it only as the
+		// best available task start but never use it as the duration start.
 		f.DispatchedAt = t.CreatedAt.Unix()
 	}
 	if !deliveredAt.IsZero() {
@@ -211,11 +369,10 @@ func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle, from, to
 	if !firstAcceptedAt.IsZero() {
 		f.AcceptedAt = firstAcceptedAt.Unix()
 	}
-	// Cycle duration is dispatch→first durable delivery (accepted review or
-	// review/auto completion). Manual closes and bare rework verdicts do not
-	// produce one.
-	if !t.CreatedAt.IsZero() && !deliveredAt.IsZero() && !deliveredAt.Before(t.CreatedAt) {
-		f.DurationSeconds = int64(deliveredAt.Sub(t.CreatedAt).Seconds())
+	// Cycle duration needs a proven dispatch AND a durable delivery. Creation
+	// time and auto/manual completion are not measured dispatch endpoints.
+	if hasDispatch && !firstDispatch.IsZero() && !deliveredAt.IsZero() && !deliveredAt.Before(firstDispatch) {
+		f.DurationSeconds = int64(deliveredAt.Sub(firstDispatch).Seconds())
 	}
 	return f
 }

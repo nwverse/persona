@@ -276,25 +276,32 @@ type TaskFacts struct {
 	// the request window. Tasks with window consumption but no in-window
 	// delivery are grouped as open; the window's rate denominator is the
 	// in-window-delivered set.
-	WindowDelivered        bool
-	AcceptedAt             int64
-	DurationSeconds        int64
-	ActiveSeconds          int64
-	Attempts               int
-	Requests               int
-	Tokens                 Tokens
-	FamilyTokens           Tokens
-	FirstAcceptanceExists  bool
-	FirstPassed            bool
-	AcceptanceCount        int
-	QualityReworks         int
-	Retries                int
-	Upgrades               int
-	Handoffs               int
-	UpgradeResolutionKnown bool
-	UpgradeResolved        bool
-	RouteTargeted          int
-	RouteFulfilled         int
-	RouteUnknown           int
-	Missing                MissingFields
+	WindowDelivered       bool
+	AcceptedAt            int64
+	DurationSeconds       int64
+	ActiveSeconds         int64
+	Attempts              int
+	Requests              int
+	Tokens                Tokens
+	FamilyTokens          Tokens
+	FirstAcceptanceExists bool
+	FirstPassed           bool
+	AcceptanceCount       int
+	QualityReworks        int
+	// Retries counts proven same-route retries only. Lifecycle reopens are not
+	// same-route retries and must not populate it without a dedicated source.
+	Retries int
+	// UpgradeHandoffs is the number of actually executed quality-model
+	// hand-offs (rework_escalated success events), one per independent hand-off.
+	UpgradeHandoffs int
+	// UpgradeConcluded / UpgradeFirstPassed count hand-offs whose first
+	// re-verification review is known. A hand-off with no matching later review
+	// is unresolved and stays out of the denominator; an ambiguous match is
+	// likewise excluded. First-pass means that first review was accepted.
+	UpgradeConcluded   int
+	UpgradeFirstPassed int
+	RouteTargeted      int
+	RouteFulfilled     int
+	RouteUnknown       int
+	Missing            MissingFields
 }

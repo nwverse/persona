@@ -29,7 +29,7 @@ func NewRate(num, den int) Rate {
 func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 	var firstConcluded, firstPass, firstAcceptedTotal int
 	var reworked int
-	var upgradesTotal, upgradesResolved int
+	var upgradesConcluded, upgradesPassed int
 	var targeted, fulfilled, unknown int
 	var cacheRead, cacheDenominator int64
 	var durations []int64
@@ -41,6 +41,11 @@ func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 		targeted += t.RouteTargeted
 		fulfilled += t.RouteFulfilled
 		unknown += t.RouteUnknown
+		// Upgrade resolution is a per-handoff measure and is counted across all
+		// tasks whose hand-offs have a known first re-verification; window
+		// delivery grouping does not drop a concluded hand-off.
+		upgradesConcluded += t.UpgradeConcluded
+		upgradesPassed += t.UpgradeFirstPassed
 		// Outcome rates and duration are grouped by in-window first delivery.
 		if !t.WindowDelivered {
 			continue
@@ -60,12 +65,6 @@ func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 				reworked++
 			}
 		}
-		if t.Handoffs > 0 && t.UpgradeResolutionKnown {
-			upgradesTotal += t.Handoffs
-			if t.UpgradeResolved {
-				upgradesResolved += t.Handoffs
-			}
-		}
 	}
 
 	durationCount := len(durations)
@@ -79,7 +78,7 @@ func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 	return OutcomeRates{
 		FirstPassRate:         NewRate(firstPass, firstConcluded),
 		ReworkRate:            NewRate(reworked, firstAcceptedTotal),
-		UpgradeResolutionRate: NewRate(upgradesResolved, upgradesTotal),
+		UpgradeResolutionRate: NewRate(upgradesPassed, upgradesConcluded),
 		RouteFulfillmentRate:  NewRate(fulfilled, targeted),
 		CacheHitRate:          NewRate(int(cacheRead), int(cacheDenominator)),
 		DurationP50:           p50,

@@ -526,9 +526,17 @@ and report the reconciliation. They are owner-only and are off by default behind
   `done_by=review`/`auto` completion. `done_by=""` owner manual closes, cancellations, reports and bare rework
   verdicts are not deliveries; the agent's progress report is in-memory only. Window consumption without an
   in-window delivery stays in `open_tasks` and out of outcome denominators, while token/cache/cost consumption
-  still covers every attributed window record. Review/rework counts come from the supervision ledger and
-  escalation/handoff/reopen from `session_work_events` (`task_reviewed`, `rework_escalated`, `todo_reopened`,
-  `handoff_taken`); events are retained 30 days, which covers the 1/3/7-day windows.
+  still covers every attributed window record. Quality hand-offs are counted per executed
+  `rework_escalated` event (emitted only after a successful continuation, with `todo`/`round`); each hand-off is
+  matched to the first ordered ledger review in its exclusive interval up to the next escalation/reopen, so a
+  first rework verdict fails that hand-off even if a later review accepts, and a hand-off without a unique
+  first re-verification is unresolved/ambiguous and stays out of the resolution denominator. `handoff_taken`
+  is message-delivery latency with no todo correlation and is not a quality hand-off; `todo_reopened` is a
+  lifecycle reopen, not a proven same-route retry, so retry stays zero until a dedicated source exists.
+  Dispatch duration starts from the batched window-independent earliest active `model_routing` row
+  (`FirstActiveDispatches`); without it dispatch/duration are null rather than using `created_at`.
+  Review/rework counts come from the supervision ledger and the other counters from `session_work_events`;
+  events are retained 30 days, which covers the 1/3/7-day windows.
 - **Model evidence**: the Agent/transcript-reported model is exposed only as `reported_model` for model-dimension
   grouping. Minute buckets and session shards have no request identity, so they are not proof of the gateway-served
   model: `served_model`/`served_effort` stay null and `evidence` is `none` until a same-request receipt exists.

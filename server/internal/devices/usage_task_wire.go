@@ -39,16 +39,16 @@ func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, 
 		FamilyTokens:      tokToWire(f.FamilyTokens),
 		Models:            []devicewire.UsageTaskModel{},
 		Outcome: devicewire.UsageTaskOutcome{
-			FirstPass:      f.FirstPassed,
-			QualityReworks: f.QualityReworks,
-			Retries:        f.Retries,
-			Upgrades:       f.Upgrades,
-			Handoffs:       f.Handoffs,
-			// Acceptance state is evidence about the task, independent of the
-			// window partition: a task delivered/accepted outside the window
-			// still reports "accepted" while sitting in open_tasks for this window.
-			AcceptanceState: acceptanceState(f.FirstAcceptanceExists, f.FirstPassed),
-			AcceptanceCount: f.AcceptanceCount,
+			FirstPass:          f.FirstPassed,
+			QualityReworks:     f.QualityReworks,
+			Retries:            f.Retries,
+			Upgrades:           f.UpgradeHandoffs,
+			Handoffs:           f.UpgradeHandoffs,
+			UpgradeConcluded:   f.UpgradeConcluded,
+			UpgradeFirstPassed: f.UpgradeFirstPassed,
+			UpgradeUnresolved:  f.UpgradeHandoffs - f.UpgradeConcluded,
+			AcceptanceState:    acceptanceState(f.FirstAcceptanceExists, f.FirstPassed),
+			AcceptanceCount:    f.AcceptanceCount,
 		},
 		MissingFields: devicewire.UsageTaskMissingFields{
 			ServedModel: agg.missing.ServedModel, ServedEffort: agg.missing.ServedEffort,
@@ -66,10 +66,6 @@ func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, 
 	if f.ParentTodoID != "" {
 		p := f.ParentTodoID
 		tw.ParentTodoID = &p
-	}
-	if f.UpgradeResolutionKnown {
-		r := f.UpgradeResolved
-		tw.Outcome.UpgradeResolved = &r
 	}
 	modelAggs := make([]*modelAgg, 0, len(agg.models))
 	for _, m := range agg.models {
@@ -157,7 +153,8 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 		}
 		out.Requests = append(out.Requests, bucketToRequest(res))
 	}
-	f := buildTaskFacts(todoID, *agg, proj.factsBundle, from, to)
+	fd, hasFD := proj.firstDispatches[todoID]
+	f := buildTaskFacts(todoID, *agg, proj.factsBundle, from, to, fd, hasFD)
 	f.FamilyTokens = proj.family[todoID]
 	out.Task = d.taskWireFromFacts(f, agg, proj.factsBundle)
 	for _, tw := range proj.taskWires {
