@@ -133,10 +133,10 @@ func TestKBListRecordingsNewestFirst(t *testing.T) {
 	want := "- rec-new · Just now <|0>  2026-12-01 15:30 10min mac minutes-pending\n" +
 		"- rec-day · The day <|0>  2026-12-01 13:30 0min iphone all-day recap-ready\n" +
 		"- rec-ready · Weekly <|0>  2026-12-01 11:30 60min iphone minutes transcript-expired\n"
-	if got != want {
+	if stripRecordingInfo(t, got) != want || !strings.Contains(got, `"body_state":"not_found"`) || !strings.Contains(got, `"minutes":{"body_state":"pending_sync"}`) {
 		t.Fatalf("kb_list recordings:\n%s\nwant:\n%s", got, want)
 	}
-	if got := h.tool(t, context.Background(), "kb_list", `{"kind":"recordings"}`); got != want+"- rec-old · Old one <|0>  2026-12-01 09:30 2min watch minutes-failed\n" {
+	if got := h.tool(t, context.Background(), "kb_list", `{"kind":"recordings"}`); stripRecordingInfo(t, got) != want+"- rec-old · Old one <|0>  2026-12-01 09:30 2min watch minutes-failed\n" {
 		t.Fatalf("kb_list recordings, all of them:\n%s", got)
 	}
 	if asked := h.Asked(); !slices.Equal(asked, slices.Repeat([]string{"rank  0"}, 7)) {
@@ -375,7 +375,7 @@ func TestKBUnderARoomScope(t *testing.T) {
 		t.Fatalf("the owner's search: %q", got)
 	}
 	room := meetingtools.WithRoomScope(ctx)
-	if got := h.tool(t, room, "kb_list", `{"kind":"recordings"}`); got != "- rec-public · Public <|0>  2026-12-02 10:00 1min mac\n" {
+	if got := h.tool(t, room, "kb_list", `{"kind":"recordings"}`); stripRecordingInfo(t, got) != "- rec-public · Public <|0>  2026-12-02 10:00 1min mac\n" {
 		t.Fatalf("a room's recordings: %q", got)
 	}
 	if got := h.tool(t, room, "kb_list", `{"kind":"projects"}`); got != i18n.T(i18n.Default, "assistant-kb_tools.list_empty") {
@@ -648,10 +648,48 @@ func stripRecordingInfo(t *testing.T, s string) string {
 			continue
 		}
 		prefix, info, ok := strings.Cut(line, " {")
-		if !ok || !json.Valid([]byte("{"+info)) || !strings.Contains(info, `"minutes":{"body_state":"no_minutes"}`) {
+		if !ok || !json.Valid([]byte("{"+info)) || !strings.Contains(info, `"minutes":{"body_state":`) || !strings.Contains(info, `"paused":`) || !strings.Contains(info, `"partial":`) || !strings.Contains(info, `"materials_truncated":`) || !strings.Contains(info, `"gaps":`) {
 			t.Fatalf("missing recording info: %q", line)
 		}
 		lines[i] = prefix
 	}
 	return strings.Join(lines, "\n")
+}
+
+func TestRecordingScopeHidesMeetingLinks(t *testing.T) {
+	h := newHost(t)
+	ctx := context.Background()
+	for _, id := range []string{"restricted-one", "restricted-two"} {
+		if err := h.e.Store.PutItem(&kb.Item{Kind: kb.KindMeeting, ID: id, Title: "Calendar", BodyState: "denied_permission"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := kb.Recording{ID: "rec-linked", Name: "Public", Kind: kb.RecordingMeeting, StartedAt: time.Now(), Complete: true, MinutesState: kb.MinutesReady,
+		Meeting:         &recordingwire.MeetingRef{Kind: kb.KindMeeting, ID: "restricted-one"},
+		ImportedMeeting: &recordingwire.MeetingRef{Kind: kb.KindMeeting, ID: "restricted-two"},
+		Items:           []string{"meetings/restricted-one", "meetings/restricted-two"}}
+	putRecording(t, h.e.Store, r, `{"private":false}`)
+	if err := os.WriteFile(h.e.Store.Path(kb.KindRecording, string(r.ID), "minutes.json"), []byte(`{"markdown":"Summary","partial":true,"materials_truncated":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	list := h.tool(t, ctx, "kb_list", `{"kind":"recordings"}`)
+	if !strings.Contains(list, `"partial":true`) || !strings.Contains(list, `"materials_truncated":true`) {
+		t.Fatal(list)
+	}
+	const args = `{"kind":"recordings","id":"rec-linked"}`
+	owner := h.tool(t, ctx, "kb_get", args)
+	head, _, _ := strings.Cut(owner, "\n")
+	if !strings.HasPrefix(head, "{") || !strings.Contains(head, `"meeting":`) || !strings.Contains(head, `"imported_meeting":`) || !strings.Contains(head, "restricted-one") || !strings.Contains(head, "restricted-two") {
+		t.Fatal(head)
+	}
+	for _, reader := range []context.Context{meetingtools.WithRoomScope(ctx), ctx} {
+		h.outward = reader == ctx
+		for _, section := range []string{"all", "compact", "meta", "messages", "summary"} {
+			in := fmt.Sprintf(`{"kind":"recordings","id":"rec-linked","section":%q}`, section)
+			out := h.tool(t, reader, "kb_get", in)
+			if !strings.HasPrefix(out, "{") || strings.Contains(out, "restricted-") || strings.Contains(out, "denied_permission") || strings.Contains(out, `"imported_meeting":`) || strings.Contains(out, `"meeting":`) {
+				t.Fatalf("section %s: %s", section, out)
+			}
+		}
+	}
 }

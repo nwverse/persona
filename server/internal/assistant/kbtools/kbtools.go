@@ -91,7 +91,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			items = meetingtools.FilterRoomKBItems(e, a.Kind, items)
 		}
 		if a.Kind == kb.KindRecording {
-			items = c.recordingLines(ctx, e, items, a.Limit)
+			items = c.recordingLines(ctx, e, items, a.Limit, true)
 		}
 		if len(items) > a.Limit {
 			items = items[:a.Limit]
@@ -117,7 +117,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 				fmt.Fprintf(&b, "- %s · %s %s %s %s%s", x.ID, x.Name, c.host.ListRank(x.Importance, x.Relevance),
 					strings.Join(x.Tags, ","), x.Extra, prefix(" — ", x.OneLine))
 			}
-			b.WriteString(knowledge.BodyInfo(x))
+			b.WriteString(prefix(" ", knowledge.BodyInfo(x)))
 			knowledge.WriteProjectReview(&b, lang, x.ProjectMode, x.Freshness, x.Sources, true)
 			b.WriteByte('\n')
 		}
@@ -135,7 +135,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			Offset      int    `json:"offset"`
 		}
 		_ = json.Unmarshal(args, &a)
-		outward := c.host.OutwardReader(ctx)
+		outward := c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx)
 		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, outward, knowledge.DocSensitive)
 		return knowledge.RenderKBGetTool(
 			e, a.Kind, a.ID, a.Section, a.From, a.To, a.RecentChars,
@@ -212,9 +212,10 @@ func (c *Component) recordingsAt(ctx context.Context, e *kb.Engine, kind, id str
 	}
 	var b strings.Builder
 	b.WriteString("\nRecorded at it (kb_get kind=recordings for the minutes and the transcript):\n")
-	for _, x := range c.recordingLines(ctx, e, at, 10) {
+	format := knowledge.RecordingFormatter(e, c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx))
+	for _, x := range c.recordingLines(ctx, e, at, 10, false) {
 		if d, err := e.Get(kb.KindRecording, x.ID, 0); err == nil {
-			x.Extra += knowledge.RecordingInfo(e, d)
+			x.Extra += " " + format(d)
 		}
 		fmt.Fprintf(&b, "- %s · %s %s\n", x.ID, x.Name, x.Extra)
 	}
@@ -223,7 +224,7 @@ func (c *Component) recordingsAt(ctx context.Context, e *kb.Engine, kind, id str
 
 // recordingLines is kb_list's first limit recordings newest first (what "the meeting just now" asks for), each saying
 // when it started, for how long, and whether it has minutes.
-func (c *Component) recordingLines(ctx context.Context, e *kb.Engine, items []kb.Entry, limit int) []kb.Entry {
+func (c *Component) recordingLines(ctx context.Context, e *kb.Engine, items []kb.Entry, limit int, list bool) []kb.Entry {
 	loc := c.host.Location(ctx)
 	sort.SliceStable(items, func(i, j int) bool { return items[i].Updated.After(items[j].Updated) })
 	items = items[:min(limit, len(items))]
@@ -249,6 +250,9 @@ func (c *Component) recordingLines(ctx context.Context, e *kb.Engine, items []kb
 		}
 		if r.Trimmed() {
 			extra += " transcript-expired"
+		}
+		if list {
+			extra += " " + knowledge.RecordingListInfo(e, r, x.Paused)
 		}
 		items[i].Extra = extra
 	}

@@ -201,14 +201,28 @@ func TestRecordingCompleteness(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	d := &kb.Detail{Paused: "module_off", Meta: []byte(`{"complete":true,"segments":1}`), Minutes: []byte(`{"partial":true,"materials_truncated":true,"references":[{"url":"https://example.org/shared"}]}`), Recap: []byte(`{"gaps":[{"from":1,"to":2,"reason":"paused"}]}`)}
-	got := RecordingInfo(e, d)
+	d := &kb.Detail{Paused: "module_off", Meta: []byte(`{"complete":true,"segments":1}`), Minutes: []byte(`{"markdown":"Notes","partial":true,"materials_truncated":true,"references":[{"url":"https://example.org/shared"}]}`), Recap: []byte(`{"gaps":[{"from":1,"to":2,"reason":"paused"}]}`)}
+	got := RecordingInfo(e, d, false)
 	for _, want := range []string{`"paused":"module_off"`, `"partial":true`, `"materials_truncated":true`, `"minutes":{"body_state":"truncated"}`, `"reason":"paused"`, `"shared":"pending_sync"`} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %s in %s", want, got)
 		}
 	}
 	if strings.Contains(got, "hidden") {
+		t.Fatal(got)
+	}
+}
+
+func TestRecordingCompletenessPrecedence(t *testing.T) {
+	e := newWindowTestEngine(t)
+	d := &kb.Detail{Meta: []byte(`{"trimmed_at":"2026-01-01T00:00:00Z","transcription":{"mode":"hub","gaps":[[1,2]]}}`), Minutes: []byte(`{}`)}
+	got := RecordingInfo(e, d, false)
+	if !strings.HasPrefix(got, `{"body_state":"not_found"`) || !strings.Contains(got, `"transcription_gaps":[[1,2]]`) || !strings.Contains(got, `"minutes":{"body_state":"no_minutes"}`) {
+		t.Fatal(got)
+	}
+	d.Meta = []byte(`{"minutes_state":"failed"}`)
+	d.Minutes = []byte(`{"markdown":"outdated"}`)
+	if got := RecordingInfo(e, d, false); !strings.Contains(got, `"minutes":{"body_state":"no_minutes"}`) {
 		t.Fatal(got)
 	}
 }
