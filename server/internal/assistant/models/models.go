@@ -163,10 +163,11 @@ func AgentsOverride(id string) bool { return id == PurposeAgent }
 
 const PurposeMain = dispatchcap.PurposeMain
 
-// LockModels protects model configuration while the settings tool and the schedule use the Locked methods.
+// LockModels remains for scheduled task grants and orphan task cleanup. Other callers use
+// ReadBinding and conditional edits owned by this component.
 func (c *Component) LockModels() { c.models.Mu.Lock() }
 
-// UnlockModels releases lockModels.
+// UnlockModels releases the scheduled task configuration lock.
 func (c *Component) UnlockModels() { c.models.Mu.Unlock() }
 
 // SetModelsSecret is the key the models seal launcher keys and derive channel key fingerprints with (secret.key).
@@ -229,6 +230,8 @@ const (
 	PurposeReviewCode = "review.code"
 	// PurposeReviewPlan is the opt-in direct-API model purpose for second opinions on plans and decisions.
 	PurposeReviewPlan = "review.plan"
+	// PurposeOutboundCompose is the stateless, tool-free API model purpose for outbound message composition.
+	PurposeOutboundCompose = assistantwire.PurposeOutboundCompose
 )
 
 // inheritedModelPurpose gives a purpose its own record and the legacy grouping used for this model parent.
@@ -302,6 +305,8 @@ var ModelPurposes = []ModelPurpose{
 	inheritedModelPurpose(ModelPurpose{ID: kb.PurposeMeetingMinutes, Group: "group_processing", Kind: "api"}, "kb"),
 	// The next-message suggestion over an empty composer (suggest_next.go, #4644): one short call with no tools after a turn.
 	sharedModelPurpose(ModelPurpose{ID: PurposeSuggestNext, Group: "group_processing", Kind: "api"}, "kb"),
+	// Stateless outbound message composer: Processing's model until it is given its own provider, model, or effort.
+	inheritedModelPurpose(ModelPurpose{ID: PurposeOutboundCompose, Group: "group_processing", Kind: "api"}, "kb"),
 	// Scheduled tasks (the morning briefing…) run in the assistant's directory with its instructions, memory and tools: they are the
 	// assistant's conversations, on the main chat's model, not new Agents (#1544; #697 had them under Agents, plain Claude Code
 	// by default, which is not logged in on every hub machine).

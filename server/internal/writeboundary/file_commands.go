@@ -37,13 +37,13 @@ func fileCommandOptions(command string) (short, valuedShort string, long, valued
 	case "mkdir":
 		return "pv", "m", []string{"--parents", "--verbose"}, []string{"--mode"}
 	case "rm":
-		return "fdiIrRv", "", []string{"--force", "--recursive", "--interactive", "--verbose", "--one-file-system", "--preserve-root"}, nil
+		return "fdiIrRv", "", []string{"--force", "--recursive", "--interactive", "--verbose", "--one-file-system", "--preserve-root", "--dir"}, nil
 	case "rmdir":
 		return "v", "", []string{"--verbose", "--ignore-fail-on-non-empty"}, nil
 	case "cp":
-		return "aPfinprRv", "", []string{"--archive", "--force", "--interactive", "--no-clobber", "--recursive", "--verbose"}, nil
+		return "aPfinprRuv", "", []string{"--archive", "--force", "--interactive", "--no-clobber", "--recursive", "--verbose", "--update", "--no-dereference", "--remove-destination"}, nil
 	case "mv":
-		return "finv", "", []string{"--force", "--interactive", "--no-clobber", "--verbose"}, nil
+		return "finuv", "", []string{"--force", "--interactive", "--no-clobber", "--verbose", "--update"}, nil
 	default:
 		return "", "", nil, nil
 	}
@@ -307,8 +307,15 @@ func (p *sedParser) parseCommand(depth int) bool {
 		return false
 	}
 	switch p.s[p.pos] {
-	case 'p', 'P', 'd', 'D', 'q', 'Q', '=', 'n', 'N', 'h', 'H', 'g', 'G', 'x', 'z':
+	case 'p', 'P', 'd', 'D', '=', 'n', 'N', 'h', 'H', 'g', 'G', 'x', 'z':
 		p.pos++
+		return true
+	case 'q', 'Q':
+		p.pos++
+		p.skipBlanks()
+		for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+			p.pos++
+		}
 		return true
 	case 's':
 		p.pos++

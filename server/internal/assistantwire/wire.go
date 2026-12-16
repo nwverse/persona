@@ -171,9 +171,10 @@ type Placement struct {
 	// WorkMachines is retired; kept only for wire compatibility with older hubs and ignored.
 	WorkMachines []string `json:"work_machines,omitempty"`
 	// Standby: this hub is a member of a mesh group, whose center runs the scheduled tasks (docs/server/mesh.md).
-	Standby           bool                        `json:"standby,omitempty"`
-	MemoryDreaming    bool                        `json:"memory_dreaming,omitempty"`
-	OutboundVoiceGate proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
+	Standby             bool                        `json:"standby,omitempty"`
+	MemoryDreaming      bool                        `json:"memory_dreaming,omitempty"`
+	OutboundVoiceGate   proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
+	OutboundComposeMode string                      `json:"outbound_compose_mode,omitempty"`
 	// CompleteAgentlessTodos lets a supervising conversation complete its own agentless memo without another card.
 	CompleteAgentlessTodos bool `json:"complete_agentless_todos,omitempty"`
 	// AutoApproveReversibleSettings skips confirmation cards only for the exact, restorable Assistant settings allowlist.
@@ -181,7 +182,7 @@ type Placement struct {
 	AutoApproveReversibleSettings bool `json:"auto_approve_reversible_settings,omitempty"`
 	// InternalFleetAutonomy enables audited cardless execution for strictly internal, reversible operations across
 	// the owner's confirmed paired fleet (allowlisted settings, guarded model profile/config edits, confirmed-fleet
-	// task plans, idle agent archive-close, and non-unattended internal schedules/watches without run_if).
+	// task plans, and non-unattended internal schedules/watches without run_if).
 	// It is set only by manager.json (read by assistant/ownconfig and toggled via the owner-only settings route), never
 	// by hub hello payloads or persona_settings; absent is off.
 	InternalFleetAutonomy bool `json:"internal_fleet_autonomy,omitempty"`

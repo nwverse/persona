@@ -1,7 +1,7 @@
 package node
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -16,24 +16,21 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// hookSock serves n's hook socket and returns a call that sends one request and decodes the node's one-line answer.
-func hookSock(t *testing.T, n *Node) func(req map[string]any) map[string]any {
+func hookSocketPath(t *testing.T, n *Node) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "mcpg") // unix socket paths are short on macOS
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	ln, err := net.Listen("unix", filepath.Join(dir, "s"))
+	ln, err := net.Listen("unix", filepath.Join(shortTempDir(t), "s"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	ctx := t.Context()
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -43,16 +40,14 @@ func hookSock(t *testing.T, n *Node) func(req map[string]any) map[string]any {
 			go n.serveSock(ctx, c)
 		}
 	}()
+	return ln.Addr().String()
+}
+
+func hookSock(t *testing.T, n *Node) func(req map[string]any) map[string]any {
+	path := hookSocketPath(t, n)
 	return func(req map[string]any) map[string]any {
 		t.Helper()
-		c, err := net.Dial("unix", ln.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
-		b, _ := json.Marshal(req)
-		_, _ = c.Write(append(b, '\n'))
-		line, err := bufio.NewReader(c).ReadBytes('\n')
+		line, err := nodeclient.DialAt(t.Context(), path, req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -61,6 +56,39 @@ func hookSock(t *testing.T, n *Node) func(req map[string]any) map[string]any {
 			t.Fatalf("%s: %v", line, err)
 		}
 		return out
+	}
+}
+
+func TestCompactDiscussionSocketOwnership(t *testing.T) {
+	n, sid := assistantNode(t), reportSession
+	n.dir = t.TempDir()
+	events, path := hookHub(t, n), hookSocketPath(t, n)
+	proc, _ := reapTestProc(sid, 0)
+	proc.cmd.Process = &os.Process{Pid: os.Getpid()}
+	n.processes.Register(sid, "", proc)
+	n.state.put(sid, sessionState{Launcher: "claude", CompactProfile: compaction.Discussion(), CompactInstructions: "discussion"})
+	n.setPath(sid, writeRefusalTranscript(t, n, sid, `{"type":"user","sessionId":"`+sid+`","message":{"content":"Scope?"}}`))
+	call := func(event string, claimedPID int) any {
+		// Only the parent is registered. The child must authenticate through the kernel peer.
+		req, _ := json.Marshal(map[string]any{"kind": "hook", "agent_pid": claimedPID, "input": map[string]string{"hook_event_name": event, "source": "compact", "session_id": sid}})
+		reply, err := assistantPeerCommand(path, string(req)).Output()
+		var out map[string]any
+		if err != nil || json.NewDecoder(bytes.NewReader(reply)).Decode(&out) != nil {
+			t.Fatalf("hook child: %v, %q", err, reply)
+		}
+		return out["output"]
+	}
+	if text, _ := call("PreCompact", 0).(string); !strings.Contains(text, "Scope?") {
+		t.Fatal("verified socket lost evidence", text)
+	}
+	swap(t, &hookPeerPID, func(net.Conn) (int, error) { return 0, localrpc.ErrNoPeer })
+	n.receipts.Save(proto.Interaction{ID: "card", SessionID: sid, CanAttachReceipt: true}, proto.Resolution{AttachReceipt: true, AnsweredBy: proto.AnsweredByAssistant, ReceiptMessage: "receipt"}, sid, "key")
+	if call("PreCompact", os.Getpid()) != nil || call("SessionStart", os.Getpid()) != nil {
+		t.Fatal("unverified caller received recovery")
+	}
+	waitFor(t, "compact start report", func() bool { return len(events.all()) == 1 })
+	if events.all()[0]["session_id"] != sid || n.receipts.Result("PostToolUse", sid, "", "key") != nil {
+		t.Fatal("session boundary swallowed")
 	}
 }
 
@@ -253,7 +281,7 @@ func TestMCPGateToolsOnTheHookSocketForARuntimesAssistant(t *testing.T) {
 
 	// Claude Code's assistant, a process this node runs: it runs the gated command with Bash, not as a tool.
 	n.mu.Lock()
-	n.procs["s1"] = &assistantProc{id: "s1", cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}}
+	n.processes.Register("s1", "", &assistantProc{id: "s1", cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}})
 	n.mu.Unlock()
 	res = tools(map[string]any{"session_id": "s1"})
 	if res["session"] != "s1" || strings.Contains(strings.Join(toolNames(res), ","), gated) {
@@ -316,6 +344,9 @@ func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule
 	hub.mu.Lock()
 	baseAnswer := hub.answer
 	hub.answer = func(method string, params json.RawMessage) (any, error, bool) {
+		if method == "assistant.gate.delivery_confirmed" {
+			return string(params) == `"card"`, nil, true
+		}
 		if method == proto.MethodLarkSent {
 			var s proto.LarkSent
 			if err := json.Unmarshal(params, &s); err != nil {
@@ -450,11 +481,7 @@ func (r *mcpGateProxyRig) ranCount() int {
 	if err != nil {
 		return 0
 	}
-	trimmed := strings.TrimSpace(string(b))
-	if trimmed == "" {
-		return 0
-	}
-	return len(strings.Split(trimmed, "\n"))
+	return len(strings.Fields(string(b))) // Each invocation appends one RAN line.
 }
 
 func (r *mcpGateProxyRig) sentCount() int {
@@ -757,11 +784,7 @@ func TestMCPGateToolFailClosedEditDenyNotesAndDetachedStates(t *testing.T) {
 		Body:   map[string]any{"text": "blocked"},
 		Action: "deny",
 	}
-	forbidDelete := proto.LarkRule{
-		Method: http.MethodDelete,
-		Path:   "/forbidden",
-		Action: "deny",
-	}
+	forbidDelete := proto.LarkRule{Method: http.MethodDelete, Path: "/forbidden", Action: "deny"}
 	r := newMCPGateProxyRig(t, "/api/v1", denyRule, forbidDelete)
 
 	t.Run("applyLarkProxyEdit failure fails closed without running script or leaking grants", func(t *testing.T) {
@@ -1097,4 +1120,40 @@ func newStatusServer(t *testing.T, status int, body string) *fakeAPI {
 		_, _ = w.Write([]byte(body))
 	})
 	return srv
+}
+
+func TestExactActionBatchViaGateProxy(t *testing.T) {
+	const forbidden = "/conversations/blocked/messages"
+	r := newMCPGateProxyRig(t, "/agent/v1", proto.LarkRule{Method: "POST", Path: forbidden, Action: "deny"})
+	r.n.mu.Lock()
+	r.n.machineID = "machine"
+	r.n.mu.Unlock()
+	r.n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Title = "Lark" })
+	r.setResolve(func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} })
+	b := proto.ActionBatch{MachineID: "machine", SessionID: wireids.SessionID(r.sid), InteractionID: "card", ExpiresAt: time.Now().Add(time.Minute)}
+	for _, path := range []string{"/conversations/A/messages", "/conversations/B/messages"} {
+		b.Items = append(b.Items, proto.ExternalAction{Connector: "lark", Command: "ex", Method: "POST", Path: path, Account: "1", Body: `{"text":"hello"}`})
+	}
+	if _, err := r.n.inspectActionBatch(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.n.approveActionBatch(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	for i, a := range b.Items {
+		if res := r.callMCP(a.Method, a.Path, a.Body); res["is_error"] == true || len(r.askedCards()) != 0 {
+			t.Fatalf("unexpected confirmation: %v", res)
+		}
+		waitFor(t, "batch send", func() bool { return r.sentCount() == i+1 })
+		if got := r.lastSent().LetThrough; got.InteractionID != "card" || got.BatchItem != i+1 {
+			t.Fatal(got)
+		}
+	}
+	if res := r.callMCP("POST", b.Items[0].Path, b.Items[0].Body); res["is_error"] != true || len(r.askedCards()) != 1 || r.ranCount() != 2 {
+		t.Fatalf("replay: %v", res)
+	}
+	b.InteractionID, b.Items[0].Path = "denied", forbidden
+	if _, err := r.n.inspectActionBatch(t.Context(), b); err == nil {
+		t.Fatal("rule denial accepted for approval")
+	}
 }
