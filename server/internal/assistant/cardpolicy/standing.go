@@ -128,18 +128,21 @@ func (t revokedTarget) valid() bool {
 	return t.commonDirHash != "" && (t.repoRel == "" || strings.HasPrefix(t.repoRel, "/"))
 }
 
-// covers reports whether t's physical directory (kept as a path or as its digest) contains the clean
-// absolute path p. A legacy overflowed target has no physical directory and never covers a path.
+// covers reports whether t's physical directory (kept as a path or as its digest) contains the absolute
+// path p, compared once cleaned either way. A legacy overflowed target has no physical directory and never
+// covers a path.
 func (t revokedTarget) covers(p string) bool {
-	switch {
-	case t.overflowed:
-		return false
-	case t.resolvedCwd != "":
-		return standingDirContains(t.resolvedCwd, p)
-	case t.resolvedCwdHash == "" || !path.IsAbs(p):
+	if t.overflowed || !path.IsAbs(p) {
 		return false
 	}
-	for dir := path.Clean(p); ; dir = path.Dir(dir) {
+	p = path.Clean(p)
+	switch {
+	case t.resolvedCwd != "":
+		return standingDirContains(t.resolvedCwd, p)
+	case t.resolvedCwdHash == "":
+		return false
+	}
+	for dir := p; ; dir = path.Dir(dir) {
 		if pathDigest(dir) == t.resolvedCwdHash {
 			return true
 		}
@@ -173,6 +176,22 @@ func physicalContains(broader, narrower revokedTarget) bool {
 	return broader.resolvedCwdHash != "" && broader.resolvedCwdHash == narrower.resolvedCwdHash
 }
 
+// labelPath is how a card names t's physical directory: the path, or once compacted its repository
+// ("repo#") or path digest ("path#") prefix.
+func (t revokedTarget) labelPath() string {
+	switch {
+	case t.overflowed:
+		return ""
+	case t.resolvedCwd != "":
+		return t.resolvedCwd
+	case t.resolvedCwdHash == "":
+		return ""
+	case t.isRepo && t.commonDirHash != "":
+		return "repo#" + t.commonDirHash[:min(8, len(t.commonDirHash))]
+	}
+	return "path#" + t.resolvedCwdHash[:min(8, len(t.resolvedCwdHash))]
+}
+
 // physicalKey is the physical part of a target's Key: the path, or "#" and its digest once compacted.
 func (t revokedTarget) physicalKey() string {
 	switch {
@@ -184,16 +203,22 @@ func (t revokedTarget) physicalKey() string {
 	return t.resolvedCwd
 }
 
-// digestSaving is how many bytes replacing resolvedCwd with its digest saves: an alt target's "c" and
-// "d" keys are the same length, a primary target's "resolved_cwd_hash" key is 5 bytes longer.
+// digestSaving is how many stored bytes replacing resolvedCwd with its digest saves, counting the path as
+// encoded JSON (escaping makes a short path with "<", "&" or quotes long): an alt target's "c" and "d" keys
+// are the same length, a primary target's "resolved_cwd_hash" key is 5 bytes longer.
 func (t revokedTarget) digestSaving(alt bool) int {
 	if t.overflowed || t.resolvedCwd == "" {
 		return 0
 	}
-	if alt {
-		return len(t.resolvedCwd) - pathDigestLen
+	encoded, err := json.Marshal(t.resolvedCwd)
+	if err != nil {
+		return 0
 	}
-	return len(t.resolvedCwd) - pathDigestLen - len("_hash")
+	saving := len(encoded) - len(`""`) - pathDigestLen
+	if !alt {
+		saving -= len("_hash")
+	}
+	return saving
 }
 
 const pathDigestLen = 20
@@ -288,7 +313,7 @@ func (r *RevokedScope) UnmarshalJSON(raw []byte) error {
 		hash = commonDirDigest(w.CommonDir)
 	}
 	rel := w.RepoRel
-	if rel == "" && w.IsRepo && w.Root != "" && w.ResolvedCwd != "" && standingDirContains(w.Root, w.ResolvedCwd) {
+	if rel == "" && w.IsRepo && w.Root != "" && w.ResolvedCwd != "" && belowNonRootDir(w.Root, w.ResolvedCwd) {
 		rel = strings.TrimPrefix(w.ResolvedCwd, w.Root)
 	}
 	var alt *revokedTarget
@@ -405,7 +430,7 @@ func validRepoIdentity(id proto.RepositoryIdentity) bool {
 	}
 	return path.IsAbs(id.Root) && id.Root == path.Clean(id.Root) &&
 		path.IsAbs(id.CommonDir) && id.CommonDir == path.Clean(id.CommonDir) &&
-		standingDirContains(id.Root, id.Cwd)
+		belowNonRootDir(id.Root, id.Cwd)
 }
 
 func (r RevokedScope) validSnapshot() bool {
@@ -431,8 +456,11 @@ func (r RevokedScope) Label() string {
 	}
 	var physical []string
 	for _, t := range []*revokedTarget{new(r.primaryTarget()), r.alt} {
-		if r.hasIdentity && t != nil && !t.overflowed && t.resolvedCwd != "" && (r.identityOnly || t.resolvedCwd != r.directory) && !slices.Contains(physical, t.resolvedCwd) {
-			physical = append(physical, t.resolvedCwd)
+		if !r.hasIdentity || t == nil {
+			continue
+		}
+		if shown := t.labelPath(); shown != "" && (r.identityOnly || !t.names(r.directory)) && !slices.Contains(physical, shown) {
+			physical = append(physical, shown)
 		}
 	}
 	switch {
@@ -470,8 +498,9 @@ func (r RevokedScope) Key() string {
 // UnverifiedTargetKey returns a deterministic key naming one exact target path whose identity could not be
 // verified when the owner saw the card. Owner Start exempts only that exact path while it remains unverified
 // (including skipping identity-less offline_both and overflowed entries while unreadable, never a
-// machine-fallback marker whose current key was not confirmed too, never another path, never a literal revoked
-// directory match, and never a path whose identity later becomes readable inside a revoked scope).
+// machine-fallback marker or a revoked directory containing the path, literal or physical, whose current key
+// was not confirmed too, never another path, and never a path whose identity later becomes readable inside a
+// revoked scope).
 func UnverifiedTargetKey(machine, dir string) string {
 	sum := sha256.Sum256([]byte(machine + "\x00" + dir))
 	return "ut_" + base64.RawURLEncoding.EncodeToString(sum[:12])
@@ -691,6 +720,10 @@ func regrantCoversTarget(grant proto.RepositoryIdentity, target revokedTarget) b
 		return false
 	}
 	if !target.isRepo {
+		if grant.Cwd == "/" {
+			// Approved by name, a grant that resolves to the filesystem root does not clear the whole machine.
+			return target.names("/")
+		}
 		return physicalContains(newRevokedTarget(grant), target)
 	}
 	return grant.IsRepo && commonDirDigest(grant.CommonDir) == target.commonDirHash &&
@@ -1201,16 +1234,28 @@ func ScopeMatchesIdentity(grant, task proto.RepositoryIdentity) bool {
 		return false
 	}
 	if !grant.IsRepo {
-		return standingDirContains(grant.Cwd, task.Cwd)
+		return belowNonRootDir(grant.Cwd, task.Cwd)
 	}
 	if !task.IsRepo || grant.CommonDir != task.CommonDir {
 		return false
 	}
-	return standingDirContains(path.Clean(task.Root+strings.TrimPrefix(grant.Cwd, grant.Root)), task.Cwd)
+	return belowNonRootDir(path.Clean(task.Root+strings.TrimPrefix(grant.Cwd, grant.Root)), task.Cwd)
 }
 
+// standingDirContains reports whether the clean absolute path cwd is scope or lies under it; the
+// filesystem root contains every absolute path.
 func standingDirContains(scope, cwd string) bool {
+	if scope == "/" {
+		return strings.HasPrefix(cwd, "/")
+	}
 	return scope == cwd || strings.HasPrefix(cwd, scope+"/")
+}
+
+// belowNonRootDir is the containment grants and repository roots keep: the filesystem root contains only
+// itself, so a grant approved by name never reaches the whole machine through a link to "/", and a path
+// relative to a repository root always starts with "/".
+func belowNonRootDir(scope, cwd string) bool {
+	return scope == cwd || (scope != "/" && standingDirContains(scope, cwd))
 }
 
 func hasParentSegment(dir string) bool {
@@ -1237,8 +1282,9 @@ func MatchedRevokedScopeKeys(scopes []RevokedScope, machine string, targetPaths 
 // MatchedRevokedScopeKeysWith runs the three-state check against scopes while exempting only exact unverified
 // target paths whose UnverifiedTargetKey appears in confirmed (and remains unreadable/unverified).
 // Note: a confirmed ut_ path skips ScopeUnknown while unreadable, including skipping identity-less
-// (offline_both) and overflowed entries; a machine-fallback marker still needs its own current key, and
-// literal directory matches and newly readable paths resolving into any revoked scope still return ScopeMatch.
+// (offline_both) and overflowed entries; a machine-fallback marker and a revoked directory containing the
+// path still need their own current keys, and literal directory matches and newly readable paths resolving
+// into any revoked scope still return ScopeMatch.
 func MatchedRevokedScopeKeysWith(scopes []RevokedScope, confirmed []string, machine string, targetPaths []string, readIdentity func(dir string) (proto.RepositoryIdentity, bool)) (ScopeMatchState, []string) {
 	return MatchedRevokedScopeKeysWithAliases(scopes, confirmed, machine, targetPaths, nil, readIdentity)
 }
@@ -1288,9 +1334,9 @@ func MatchedRevokedScopeKeysWithAliases(scopes []RevokedScope, confirmed []strin
 	addUnverified := func(dir string) {
 		pk, ak := UnverifiedTargetKey(machine, dir), pathAliases[dir]
 		for _, sc := range onMachine {
-			// A machine-fallback marker cannot show that the path is not one it absorbed, and an engine-created
-			// checkout inside a revoked directory is not the checkout the owner saw: both need their own key.
-			if sc.machineFallback || (ak != "" && scopeContainsPath(sc, dir)) {
+			// A machine-fallback marker cannot show that the path is not one it absorbed, and a path inside a
+			// revoked directory may have been confirmed before that revocation: both need their own key.
+			if sc.machineFallback || scopeContainsPath(sc, dir) {
 				unknown = true
 				addKey(sc)
 			}

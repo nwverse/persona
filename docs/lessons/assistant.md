@@ -682,7 +682,10 @@ fixed-size digest of the path instead and match it against every ancestor of the
 semantics. A marker that stands for many entries must change its key with every entry it absorbs (a seal chained over
 their keys), or a Start card confirmed before a later revocation still matches. A new stored shape also has to read the
 old one: an older history recorded a retargeted grant as two entries, and the first update after upgrade merges them
-rather than counting them against the new cap.
+rather than counting them against the new cap. Size the saving the way the cap measures it: a path counted in raw bytes
+skipped compaction when JSON escaping (`<` becomes six bytes) made it long, and the machine collapsed instead. And a
+key the owner confirmed for one unreadable path was confirmed against the revocations of that moment: a later
+revocation of a directory containing the path needs its own key, or the old card starts inside it.
 
 ## Supervisor assignment must respect the policy channel (#10338)
 

@@ -486,3 +486,152 @@ func TestGuidedLateAdmissionBroadcastsReloadedCardPostgres(t *testing.T) {
 		t.Fatalf("broadcast card is stale: broadcast updated_at=%s keys=%v, stored updated_at=%s keys=%v", last.UpdatedAt, last.Tasks, open[0].UpdatedAt, stored[0].StandingConfirmedScopes)
 	}
 }
+
+// An unreadable path whose Start card was made before a directory containing it was revoked does not
+// launch on that card: the revocation holds it again (under the literal directory or its physical one).
+// A card made after the revocation names both keys and starts once without another card.
+func TestR2PlainUtKeyPreRevocationBypassOnRevokedSubdirPostgres(t *testing.T) {
+	for _, tc := range []struct{ name, targetCwd string }{
+		{"control_exact_revoked_dir", "/code/app"},
+		{"subdir_inside_revoked_dir", "/code/app/sub"},
+		{"physical_subdir_inside_revoked_dir", "/real/app/sub"},
+	} {
+		for _, cardAfter := range []bool{false, true} {
+			name := tc.name
+			if cardAfter {
+				name += "_card_after_revocation"
+			}
+			t.Run(name, func(t *testing.T) { plainUtKeyAcrossRevocation(t, tc.targetCwd, cardAfter) })
+		}
+	}
+}
+
+func plainUtKeyAcrossRevocation(t *testing.T, targetCwd string, cardAfter bool) {
+	st, database := openGuidedPgStore(t)
+	hub := newGuidedPgHub()
+	hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+		switch cwd {
+		case targetCwd:
+			return proto.RepositoryIdentity{}, fmt.Errorf("fatal: detected dubious ownership in repository at '%s'", cwd)
+		case "/code/app", "/real/app":
+			return histRepo("/real/app", "/real/app", "/real/app/.git"), nil
+		}
+		return histRepo(cwd, cwd, cwd+"/.git"), nil
+	}
+	hub.workspaceResFn = func(machine, p string) (proto.Workspace, error) {
+		return proto.Workspace{ID: p, Cwd: p, Available: true}, nil
+	}
+	s := newGuidedPgService(t, st, hub)
+	oldID, appID := histRepo("/code/old", "/code/old", "/code/old/.git"), histRepo("/real/app", "/real/app", "/real/app/.git")
+	oldScope, _ := cardpolicy.NewRevokedScope("box", "/code/old", &oldID)
+	grant := histGrant("sa_app", "/code/app")
+	grant.Identity = &appID
+	if err := st.PutSetting(t.Context(), "assistant.standing_authorizations", assistant.StandingAuthorizations{
+		Revision: 1, Authorizations: []assistant.StandingAuthorization{grant}, RevokedScopes: []cardpolicy.RevokedScope{oldScope},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revoke := func() string {
+		t.Helper()
+		if w := deleteStandingHTTP(t, s, "sa_app"); w.Code != http.StatusOK {
+			t.Fatalf("DELETE sa_app = %d %s", w.Code, w.Body)
+		}
+		history, _ := histStanding(t, st)
+		for _, sc := range history.RevokedScopes {
+			if sc.Label() == "box:/code/app (/real/app)" {
+				return sc.Key()
+			}
+		}
+		t.Fatalf("no /code/app revocation in %d entries", len(history.RevokedScopes))
+		return ""
+	}
+	cardKeys := func(p db.TaskPlanRow) []string {
+		t.Helper()
+		var pts []assistant.PlanTask
+		if err := json.Unmarshal(p.Tasks, &pts); err != nil || len(pts) != 1 {
+			t.Fatalf("card tasks: err=%v tasks=%s", err, p.Tasks)
+		}
+		return pts[0].StandingConfirmedScopes
+	}
+	var appKey string
+	if cardAfter {
+		appKey = revoke()
+	}
+	if _, held, text := histPlan(t, s, "Unreadable target", targetCwd); !held {
+		t.Fatalf("expected a Start card for the unreadable target: %.200s", text)
+	}
+	open := histOpenPlans(t, database, "chat-1")
+	if len(open) != 1 || !slices.Contains(cardKeys(open[0]), cardpolicy.UnverifiedTargetKey("box", targetCwd)) {
+		t.Fatalf("expected one card with the unreadable path's key, got %d", len(open))
+	}
+	if !cardAfter {
+		appKey = revoke()
+	} else if !slices.Contains(cardKeys(open[0]), appKey) {
+		t.Fatalf("a card made after the revocation must name it: keys=%v", cardKeys(open[0]))
+	}
+	if rec := startPlanHTTP(t, s, open[0].ID); rec.Code != http.StatusOK {
+		t.Fatalf("owner Start = %d %s", rec.Code, rec.Body)
+	}
+	pollGuidedUntil(5*time.Second, func() bool {
+		o := histOpenPlans(t, database, "chat-1")
+		return len(hub.starts()) > 0 || (len(o) == 1 && o[0].ID != open[0].ID)
+	})
+	after := histOpenPlans(t, database, "chat-1")
+	if cardAfter {
+		if len(hub.starts()) != 1 || len(after) != 0 {
+			t.Fatalf("card made after the revocation: starts=%d open cards=%d, want one start and no new card", len(hub.starts()), len(after))
+		}
+		return
+	}
+	if len(hub.starts()) != 0 {
+		t.Fatalf("SECURITY: a key confirmed before /code/app was revoked launched into %s (starts=%+v)", targetCwd, hub.starts())
+	}
+	if len(after) != 1 || after[0].ID == open[0].ID || !slices.Contains(cardKeys(after[0]), appKey) {
+		t.Fatalf("expected a new card naming the /code/app revocation %s, got %d open cards", appKey, len(after))
+	}
+}
+
+// Short retargeted paths that JSON escaping makes long are compacted like any other, so revoking 64
+// admitted grants leaves unrelated directories on the machine cardless instead of collapsing it.
+func TestR2RetargetedJsonEscapedShortPathsCollapseToFallbackPostgres(t *testing.T) {
+	st, _ := openGuidedPgStore(t)
+	hub := newGuidedPgHub()
+	var moved atomic.Bool
+	dirOf := func(i int) string { return fmt.Sprintf("/code/dir-%02d-xxxxxxxxxxxx", i) }
+	hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+		if strings.HasPrefix(cwd, "/code/dir-") {
+			if moved.Load() {
+				p := "/a/" + cwd[len("/code/dir-"):len("/code/dir-")+2] + strings.Repeat("<", 15)
+				return histRepo(p, p, p+"/.git"), nil
+			}
+			return histNonRepo(cwd), nil
+		}
+		return histRepo(cwd, cwd, cwd+"/.git"), nil
+	}
+	s := newGuidedPgService(t, st, hub)
+	grants := make([]map[string]any, 0, 64)
+	for i := range 64 {
+		grants = append(grants, map[string]any{"machine_id": "box", "directory": dirOf(i), "actions": []string{"merge"}, "conditions": []string{}, "quote": "Merge", "source": "Main", "reversible": true})
+	}
+	args, _ := json.Marshal(map[string]any{"action": "set", "key": "assistant.standing_authorizations", "value": map[string]any{"revision": 0, "authorizations": grants}})
+	if res, _, saw := runToolWithCardAllow(t, s, hub.fleetTestHub, assistant.ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: args}); res.IsError || !saw {
+		t.Fatalf("approve 64 short grants: saw=%v text=%s", saw, toolText(res))
+	}
+	moved.Store(true)
+	cur, _ := histStanding(t, st)
+	for _, g := range cur.Authorizations {
+		if w := deleteStandingHTTP(t, s, g.ID); w.Code != http.StatusOK {
+			t.Fatalf("DELETE %s = %d %s", g.ID, w.Code, w.Body)
+		}
+	}
+	after, raw := histStanding(t, st)
+	if strings.Contains(raw, "machine_fallback") || len(after.RevokedScopes) != 64 || len(raw) > cardpolicy.MaxRevokedScopesBytes {
+		t.Fatalf("64 revocations retargeted to escaped short paths: count=%d bytes=%d fallback=%v", len(after.RevokedScopes), len(raw), strings.Contains(raw, "machine_fallback"))
+	}
+	if cardless, _, text := histPlan(t, s, "Unrelated", "/code/unrelated"); !cardless {
+		t.Fatalf("OWNER-STUCK: unrelated repository needs a card: %.200s", text)
+	}
+	if _, held, text := histPlan(t, s, "Moved", "/a/07"+strings.Repeat("<", 15)+"/sub"); !held {
+		t.Fatalf("path inside an escaped retargeted target should hold: %.200s", text)
+	}
+}

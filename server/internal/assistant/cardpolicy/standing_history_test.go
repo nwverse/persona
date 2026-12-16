@@ -191,11 +191,17 @@ func TestBaseTwoSlotHistoryMergesBeforeFallback(t *testing.T) {
 // paths just longer than a digest) and then revoked still fit the history without a machine-wide fallback.
 func TestRetargetedGrantsAtCapacityRevokeWithoutFallback(t *testing.T) {
 	for _, pad := range []int{600, 11} {
-		t.Run(fmt.Sprintf("moved_pad_%d", pad), func(t *testing.T) { retargetAllAtCapacity(t, pad) })
+		t.Run(fmt.Sprintf("moved_pad_%d", pad), func(t *testing.T) {
+			retargetAllAtCapacity(t, func(dir string) string { return "/moved/" + strings.Repeat("m", pad) + dir })
+		})
 	}
+	// A 20-byte path whose "<" each take 6 bytes as JSON still gets compacted.
+	t.Run("moved_json_escaped_short", func(t *testing.T) {
+		retargetAllAtCapacity(t, func(dir string) string { return "/a/" + strings.TrimPrefix(dir, "/code/") + strings.Repeat("<", 15) })
+	})
 }
 
-func retargetAllAtCapacity(t *testing.T, pad int) {
+func retargetAllAtCapacity(t *testing.T, movedPath func(dir string) string) {
 	var active []RevokedScope
 	initial := map[string]proto.RepositoryIdentity{}
 	for i := 0; ; i++ {
@@ -215,7 +221,7 @@ func retargetAllAtCapacity(t *testing.T, pad int) {
 	}
 	t.Logf("capacity check admitted %d short grants", len(active))
 	moved := func(dir string) proto.RepositoryIdentity {
-		p := "/moved/" + strings.Repeat("m", pad) + dir
+		p := movedPath(dir)
 		if strings.HasSuffix(dir, "1") {
 			return historyRepo(p, p, p+"/.git")
 		}
@@ -354,5 +360,114 @@ func TestWorktreeKeyDoesNotCoverCheckoutInsideRevokedDirectory(t *testing.T) {
 	outside := map[string]string{"/worktrees/tools-2": wt}
 	if got, _ := MatchedRevokedScopeKeysWithAliases([]RevokedScope{app}, []string{wt}, "box", []string{"/worktrees/tools-2"}, outside, historyRead(nil)); got != ScopeNoMatch {
 		t.Fatalf("fresh checkout outside revoked directories = %v, want ScopeNoMatch", got)
+	}
+}
+
+// An unreadable path confirmed before a directory containing it was revoked holds again until that
+// revocation's key is confirmed too, under the literal directory or its physical one; a card made after the
+// revocation carries both keys and starts.
+func TestUnverifiedPathKeyDoesNotCoverALaterRevokedParent(t *testing.T) {
+	oldID, appID := historyRepo("/code/old", "/code/old", "/code/old/.git"), historyRepo("/real/app", "/real/app", "/real/app/.git")
+	old, _ := NewRevokedScope("box", "/code/old", &oldID)
+	app, _ := NewRevokedScope("box", "/code/app", &appID)
+	scopes := []RevokedScope{old, app}
+	for _, dir := range []string{"/code/app", "/code/app/sub", "/real/app/sub", "/real/app//sub/"} {
+		ut := UnverifiedTargetKey("box", dir)
+		if got, keys := MatchedRevokedScopeKeysWith([]RevokedScope{old}, nil, "box", []string{dir}, historyRead(nil)); got != ScopeUnknown || !slices.Equal(keys, []string{ut}) {
+			t.Fatalf("%s before /code/app was revoked = (%v, %v), want only its own key", dir, got, keys)
+		}
+		if got, keys := MatchedRevokedScopeKeysWith(scopes, []string{ut}, "box", []string{dir}, historyRead(nil)); got == ScopeNoMatch || !slices.Contains(keys, app.Key()) {
+			t.Fatalf("%s with a key confirmed before /code/app was revoked = (%v, %v), want a hold on the revocation key", dir, got, keys)
+		}
+		_, fresh := MatchedRevokedScopeKeysWith(scopes, nil, "box", []string{dir}, historyRead(nil))
+		if !slices.Contains(fresh, app.Key()) || !slices.Contains(fresh, ut) {
+			t.Fatalf("%s card made after the revocation has keys %v, want the revocation and path keys", dir, fresh)
+		}
+		if got, _ := MatchedRevokedScopeKeysWith(FilterRevokedScopes(scopes, fresh), fresh, "box", []string{dir}, historyRead(nil)); got != ScopeNoMatch {
+			t.Fatalf("%s with both keys confirmed = %v, want ScopeNoMatch", dir, got)
+		}
+	}
+	outside := "/code/other/sub"
+	if got, _ := MatchedRevokedScopeKeysWith(scopes, []string{UnverifiedTargetKey("box", outside)}, "box", []string{outside}, historyRead(nil)); got != ScopeNoMatch {
+		t.Fatalf("confirmed unreadable path outside every revoked directory = %v, want ScopeNoMatch", got)
+	}
+}
+
+// A revoked target matches the same paths whether its physical directory is kept as a path or as a digest,
+// an uncleaned checkout path and a target that resolved to the filesystem root included; grants keep their
+// reach: one that resolves to "/" covers and clears only the root itself.
+func TestR2CardpolicyCoversConsistencyAndRootEdge(t *testing.T) {
+	compact := func(sc RevokedScope) RevokedScope {
+		sc.resolvedCwdHash, sc.resolvedCwd = pathDigest(sc.resolvedCwd), ""
+		return sc
+	}
+	t.Run("covers_uncleaned_path_inconsistency", func(t *testing.T) {
+		id := historyNonRepo("/real/app")
+		plain, _ := NewRevokedScope("box", "/code/app", &id)
+		wt := UnverifiedWorktreeKey("box", "/code/tools", "feat/x")
+		for _, dir := range []string{"/real//app/wt", "/real/other/../app/wt"} {
+			aliases := map[string]string{dir: wt}
+			for name, sc := range map[string]RevokedScope{"path": plain, "digest": compact(plain)} {
+				if got, _ := MatchedRevokedScopeKeysWithAliases([]RevokedScope{sc}, []string{wt}, "box", []string{dir}, aliases, historyRead(nil)); got != ScopeUnknown {
+					t.Fatalf("%s target, checkout %q = %v, want ScopeUnknown", name, dir, got)
+				}
+			}
+		}
+	})
+	t.Run("root_symlink_resolved_cwd_slash", func(t *testing.T) {
+		id := historyNonRepo("/")
+		plain, ok := NewRevokedScope("box", "/code/rootlink", &id)
+		if !ok || !plain.validSnapshot() {
+			t.Fatalf("revocation resolved to / is not a valid snapshot: ok=%v", ok)
+		}
+		read := func(dir string) (proto.RepositoryIdentity, bool) { return historyNonRepo(dir), true }
+		for name, sc := range map[string]RevokedScope{"path": plain, "digest": compact(plain)} {
+			if got := MatchRevokedScopes([]RevokedScope{sc}, "box", []string{"/srv/data/secret"}, read); got != ScopeMatch {
+				t.Fatalf("%s target resolved to /: /srv/data/secret = %v, want ScopeMatch", name, got)
+			}
+		}
+	})
+	t.Run("root_contains_every_absolute_path", func(t *testing.T) {
+		for _, p := range []string{"/", "/srv", "/srv/data/secret"} {
+			if !standingDirContains("/", p) {
+				t.Fatalf("standingDirContains(/, %q) = false", p)
+			}
+		}
+	})
+	t.Run("grant_resolved_to_root_keeps_its_reach", func(t *testing.T) {
+		root, secret := historyNonRepo("/"), historyNonRepo("/srv/data/secret")
+		if ScopeMatchesIdentity(root, secret) || !ScopeMatchesIdentity(root, root) {
+			t.Fatal("a grant that resolves to / must cover only / itself")
+		}
+		revoked, _ := NewRevokedScope("box", "/srv/data/secret", &secret)
+		if regrantCoversTarget(root, revoked.primaryTarget()) {
+			t.Fatal("re-approving a grant that resolves to / cleared an unrelated revocation")
+		}
+	})
+}
+
+// When only one target of a retargeted entry was compacted, the card still names both; a compacted
+// physical directory equal to the literal one is not repeated.
+func TestLabelNamesACompactedTarget(t *testing.T) {
+	aID, bID := historyRepo("/real/A", "/real/A", "/real/A/.git"), historyNonRepo("/real/B")
+	sc := UpdateRevokedScopesWithSnapshots(nil, []RevokedScopeInput{NewRevokedScopeInput("box", "/code/app", &aID)}, nil, func(string, string) (proto.RepositoryIdentity, bool) {
+		return bID, true
+	})[0]
+	altOnly := sc
+	altOnly.alt = new(*sc.alt)
+	altOnly.alt.resolvedCwdHash, altOnly.alt.resolvedCwd = pathDigest("/real/B"), ""
+	if got, want := altOnly.Label(), "box:/code/app (/real/A, path#"+pathDigest("/real/B")[:8]+")"; got != want {
+		t.Fatalf("alt compacted: Label() = %q, want %q", got, want)
+	}
+	primaryOnly := sc
+	primaryOnly.resolvedCwdHash, primaryOnly.resolvedCwd = pathDigest("/real/A"), ""
+	if got, want := primaryOnly.Label(), "box:/code/app (repo#"+sc.commonDirHash[:8]+", /real/B)"; got != want {
+		t.Fatalf("primary compacted: Label() = %q, want %q", got, want)
+	}
+	selfID := historyNonRepo("/code/self")
+	self, _ := NewRevokedScope("box", "/code/self", &selfID)
+	self.resolvedCwdHash, self.resolvedCwd = pathDigest("/code/self"), ""
+	if got := self.Label(); got != "box:/code/self" {
+		t.Fatalf("compacted target equal to the directory: Label() = %q", got)
 	}
 }
