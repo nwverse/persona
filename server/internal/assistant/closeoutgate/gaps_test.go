@@ -16,10 +16,10 @@ func TestAggregateReturnsEveryGapWithCopyableFix(t *testing.T) {
 	accept := []AcceptanceGap{NewAcceptanceGap("unmet criterion", "criterion A", "mark it met with evidence")}
 
 	text := Aggregate(review, append(append(f1, f2...), f3...), accept)
-	// 1 review + 1 f1 + 3 f2 (link/supervision/completion) + 1 f3 + 1 acceptance = 7.
+	// 1 review + 1 f1 + 1 f2 (unsupervised closed target) + 1 f3 + 1 acceptance = 5.
 	for _, want := range []string{
-		"7 unresolved item(s)",
-		"7. [acceptance:unmet criterion]",
+		"5 unresolved item(s)",
+		"5. [acceptance:unmet criterion]",
 		"[findings_review_required]",
 		"[finding:f1]",
 		"[finding:f2]",
@@ -46,19 +46,24 @@ func TestForFindingCollectsMultipleProblemsAtOnce(t *testing.T) {
 	// A follow-up that is unknown must report only the unknown-id problem,
 	// while a known-but-unlinked/unsupervised/unbound target reports every
 	// distinct defect in one pass.
+	// Open, supervised but not bound to the exact next action: one unbound gap.
 	got := ForFinding(NewFacts("f9", "Multi", "next nine").
-		FollowUp("todo_9", true, false, false, false, false, false).Build())
+		FollowUp("todo_9", true, true, true, true, false, false).Build())
 	kinds := map[string]bool{}
 	for _, g := range got {
 		kinds[g.Kind()] = true
 	}
-	for _, want := range []string{KindFollowUpUnbound, KindFollowUpUnsupervised} {
-		if !kinds[want] {
-			t.Fatalf("want %s among %v", want, kinds)
-		}
+	if !kinds[KindFollowUpUnbound] {
+		t.Fatalf("want %s among %v", KindFollowUpUnbound, kinds)
 	}
-	if len(got) < 3 {
-		t.Fatalf("expected link/supervision/binding gaps, got %d: %+v", len(got), got)
+	if len(got) != 1 {
+		t.Fatalf("expected exactly one actionable gap, got %d: %+v", len(got), got)
+	}
+	// A known closed-but-unverified target reports the supervision gap.
+	closed := ForFinding(NewFacts("f10", "Closed", "next ten").
+		FollowUp("todo_10", true, false, true, true, false, false).Build())
+	if len(closed) != 1 || closed[0].Kind() != KindFollowUpUnsupervised {
+		t.Fatalf("closed unverified target should be one unsupervised gap, got %+v", closed)
 	}
 }
 

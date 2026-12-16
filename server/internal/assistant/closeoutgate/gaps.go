@@ -173,17 +173,16 @@ func ForFinding(f Facts) []Gap {
 					fmt.Sprintf("follow_up_todo_id %q does not exist. Create the independent follow-up to-do first (todo_create with part_of=<this task>) and pass its id.", fu.id))
 				continue
 			}
-			if !fu.supervised || (!fu.open && !fu.completedMet) {
+			switch {
+			case !fu.supervised:
 				add(KindFollowUpUnsupervised,
-					fmt.Sprintf("Follow-up %q must be open with a supervisor (or completed and supervisor-verified). Supervise it with task_plan/task_review and keep it open until its exact next action is done.", fu.id))
-			}
-			if fu.open && !fu.boundNext && !fu.completedMet {
+					fmt.Sprintf("Follow-up %q must have a supervisor. Supervise it with task_plan/task_review before handing the finding to it.", fu.id))
+			case fu.open && !fu.boundNext:
 				add(KindFollowUpUnbound,
-					fmt.Sprintf("Follow-up %q must carry the exact next action %q in its part_of/done_when/title/notes. The structured disposition auto-appends it to the follow-up notes when it is open and supervised.", fu.id, f.next))
-			}
-			if !fu.open && !fu.completedMet {
+					fmt.Sprintf("Follow-up %q must carry the exact next action %q in its part_of/done_when/title/notes. Retry with the structured follow_up_todo_id disposition and the gate auto-sets part_of and appends the action to its notes.", fu.id, f.next))
+			case !fu.open && !fu.completedMet:
 				add(KindFollowUpUnsupervised,
-					fmt.Sprintf("Completed follow-up %q does not prove the exact next action %q: give it a supervisor-met criterion or a bound completion.", fu.id, f.next))
+					fmt.Sprintf("Follow-up %q is completed but does not prove the exact next action %q: give it a supervisor-met criterion or a bound completion.", fu.id, f.next))
 			}
 		}
 	case f.hasDecision:
