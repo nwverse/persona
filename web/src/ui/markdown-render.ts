@@ -10,19 +10,19 @@ import type { RenderElement, RenderNode, RenderProperty, RenderRoot } from "./ma
 const own = Object.prototype.hasOwnProperty;
 
 // html-url-attributes: the properties react-markdown passes through urlTransform, and the elements each applies to.
-const URL_ATTRIBUTES: Record<string, readonly string[] | null> = {
-  action: ["form"],
-  cite: ["blockquote", "del", "ins", "q"],
-  data: ["object"],
-  formAction: ["button", "input"],
-  href: ["a", "area", "base", "link"],
-  icon: ["menuitem"],
-  itemId: null,
-  manifest: ["html"],
-  ping: ["a", "area"],
-  poster: ["video"],
-  src: ["audio", "embed", "iframe", "img", "input", "script", "source", "track", "video"],
-};
+const URL_ATTRIBUTES = new Map<string, readonly string[] | null>([
+  ["action", ["form"]],
+  ["cite", ["blockquote", "del", "ins", "q"]],
+  ["data", ["object"]],
+  ["formAction", ["button", "input"]],
+  ["href", ["a", "area", "base", "link"]],
+  ["icon", ["menuitem"]],
+  ["itemId", null],
+  ["manifest", ["html"]],
+  ["ping", ["a", "area"]],
+  ["poster", ["video"]],
+  ["src", ["audio", "embed", "iframe", "img", "input", "script", "source", "track", "video"]],
+]);
 
 const TABLE_ELEMENTS = new Set(["table", "tbody", "thead", "tfoot", "tr"]);
 const WHITESPACE = /^[\t\n\f\r ]+$/;
@@ -107,9 +107,9 @@ function elementProps(node: RenderElement, urlTransform: UrlTransform): Record<s
   for (const [property, raw] of Object.entries(node.properties)) {
     if (property === "children") continue;
     let value: RenderProperty = raw;
-    const applies = URL_ATTRIBUTES[property];
-    if (applies !== undefined) {
-      if (applies === null || applies.includes(node.tagName)) value = urlTransform(String(value || ""), property, node as never);
+    if (URL_ATTRIBUTES.has(property)) {
+      const applies = URL_ATTRIBUTES.get(property);
+      if (applies === null || (applies && applies.includes(node.tagName))) value = urlTransform(String(value || ""), property, node as never);
     }
     if (value === null || value === undefined) continue;
     if (typeof value === "number" && Number.isNaN(value)) continue;
@@ -136,19 +136,19 @@ function elementProps(node: RenderElement, urlTransform: UrlTransform): Record<s
 
 function renderChildren(children: RenderNode[], components: Components, urlTransform: UrlTransform, table: boolean): ReactNode[] {
   const counts = new Map<string, number>();
-  const out: ReactNode[] = [];
+  const rendered: ReactNode[] = [];
   for (const child of children) {
     if (child.type === "element") {
       const count = counts.get(child.tagName) ?? 0;
       counts.set(child.tagName, count + 1);
-      out.push(renderElement(child, components, urlTransform, `${child.tagName}-${count}`));
+      rendered.push(renderElement(child, components, urlTransform, `${child.tagName}-${count}`));
     } else if (child.type === "root") {
-      out.push(...renderChildren(child.children, components, urlTransform, table));
+      rendered.push(...renderChildren(child.children, components, urlTransform, table));
     } else {
-      out.push(child.value);
+      rendered.push(child.value);
     }
   }
-  return table ? out.filter((child) => (typeof child === "string" ? !WHITESPACE.test(child) : true)) : out;
+  return table ? rendered.filter((child) => (typeof child === "string" ? !WHITESPACE.test(child) : true)) : rendered;
 }
 
 function renderElement(node: RenderElement, components: Components, urlTransform: UrlTransform, key: string): ReactElement {

@@ -33,19 +33,19 @@ export function wantsLanguage(className: string | undefined): boolean {
 }
 
 function toTokens(nodes: ElementContent[]): HighlightToken[] {
-  const out: HighlightToken[] = [];
+  const tokens: HighlightToken[] = [];
   for (const node of nodes) {
-    if (node.type === "text") out.push(node.value);
+    if (node.type === "text") tokens.push(node.value);
     else if (node.type === "element") {
       const cls = node.properties?.className;
-      out.push({
+      tokens.push({
         tag: node.tagName,
         className: Array.isArray(cls) ? cls.map(String).join(" ") : String(cls ?? ""),
         children: toTokens(node.children as ElementContent[]),
       });
     }
   }
-  return out;
+  return tokens;
 }
 
 /** What rehype-highlight 7 makes of a <code className={className}> holding `text` inside a <pre>. Null: left as it is. */
@@ -54,31 +54,31 @@ export function highlightTree(lowlight: Lowlight, className: string | undefined,
   const classes = className.split(" ");
   const lang = languageOf(classes);
   if (!lang) return null;
-  const out = (classes.includes("hljs") ? classes : ["hljs", ...classes]).join(" ");
+  const highlightClass = (classes.includes("hljs") ? classes : ["hljs", ...classes]).join(" ");
   let tree: Root;
   try {
     tree = lowlight.highlight(lang, text);
   } catch (e) {
     // a language it has no grammar for: the class, the text plain
-    if (e instanceof Error && /Unknown language/.test(e.message)) return { className: out };
+    if (e instanceof Error && /Unknown language/.test(e.message)) return { className: highlightClass };
     throw e;
   }
-  return tree.children.length ? { className: out, children: toTokens(tree.children as ElementContent[]) } : { className: out };
+  return tree.children.length ? { className: highlightClass, children: toTokens(tree.children as ElementContent[]) } : { className: highlightClass };
 }
 
 // ── Chunking a very large result for budgeted delivery ─────
 
 type Run = { text: string; path: { tag: string; className: string }[] };
 
-function flatten(tokens: HighlightToken[], path: Run["path"], out: Run[]): void {
+function flatten(tokens: HighlightToken[], path: Run["path"], runs: Run[]): void {
   for (const token of tokens) {
     if (typeof token === "string") {
       if (!token) continue;
-      const last = out[out.length - 1];
+      const last = runs[runs.length - 1];
       if (last && samePath(last.path, path)) last.text += token;
-      else out.push({ text: token, path });
+      else runs.push({ text: token, path });
     } else {
-      flatten(token.children, [...path, { tag: token.tag, className: token.className }], out);
+      flatten(token.children, [...path, { tag: token.tag, className: token.className }], runs);
     }
   }
 }
@@ -88,20 +88,20 @@ function samePath(a: Run["path"], b: Run["path"]): boolean {
 }
 
 function buildTokens(runs: Run[], depth = 0): HighlightToken[] {
-  const out: HighlightToken[] = [];
+  const tokens: HighlightToken[] = [];
   for (let i = 0; i < runs.length; ) {
     const wrapper = runs[i].path[depth];
     if (!wrapper) {
-      out.push(runs[i].text);
+      tokens.push(runs[i].text);
       i++;
       continue;
     }
     let j = i;
     while (j < runs.length && runs[j].path[depth]?.tag === wrapper.tag && runs[j].path[depth]?.className === wrapper.className) j++;
-    out.push({ tag: wrapper.tag, className: wrapper.className, children: buildTokens(runs.slice(i, j), depth + 1) });
+    tokens.push({ tag: wrapper.tag, className: wrapper.className, children: buildTokens(runs.slice(i, j), depth + 1) });
     i = j;
   }
-  return out;
+  return tokens;
 }
 
 function textLength(tokens: HighlightToken[]): number {

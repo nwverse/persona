@@ -403,9 +403,10 @@ export function MermaidPre({ children }: { children?: React.ReactNode }) {
 // rehype-katex turns those into formulas before they get here.
 const hasClass = (cls: string | undefined, name: string) => (cls ?? "").split(/\s+/).includes(name);
 
-// Mermaid draws in its own isolated frame and needs layout; a huge diagram source stays a plain code block.
+// Mermaid draws in its own isolated frame and needs layout; a huge diagram source stays a plain code block. Code
+// blocks themselves are highlighted at any size now (ui/stream/highlight.ts and the Markdown worker have no cutoff).
 const MAX_MERMAID_SOURCE_BYTES = 60_000;
-function mermaidFits(text: string): boolean {
+function canHighlightCode(text: string): boolean {
   return text.length < MAX_MERMAID_SOURCE_BYTES / 3 ||
     (text.length < MAX_MERMAID_SOURCE_BYTES && new TextEncoder().encode(text).length < MAX_MERMAID_SOURCE_BYTES);
 }
@@ -414,7 +415,7 @@ function renderPre(children: React.ReactNode, pending = false) {
   const code = () => textOf(children).replace(/\n$/, "");
   if (hasClass(codeClass(children), "math-display")) return <div className="whitespace-pre-wrap" data-math-pending="display">{`$$\n${code()}\n$$`}</div>;
   const lang = codeLanguage(children);
-  if (lang === "mermaid" && mermaidFits(textOf(children))) return <MermaidPre>{children}</MermaidPre>;
+  if (lang === "mermaid" && canHighlightCode(textOf(children))) return <MermaidPre>{children}</MermaidPre>;
   // the assistant's cards (#1850): drawn with the extensions' components; a block that does not read stays code
   if (CARD_LANGUAGES.includes(lang)) return <AssistantCard lang={lang} code={textOf(children)} fallback={<CodeBlock lang={lang}>{children}</CodeBlock>} pending={pending} />;
   return <CodeBlock lang={lang}>{children}</CodeBlock>;
