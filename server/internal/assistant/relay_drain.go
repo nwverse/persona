@@ -212,13 +212,14 @@ func (b *relayBook) clearRetryLocked(id string) {
 	delete(b.failedAt, id)
 	delete(b.msgFailedAt, id)
 	delete(b.msgBackoff, id)
+	b.offline.Clear(id)
 }
 
 func (b *relayBook) msgBackoffLocked(to string, msg relayMsg, now time.Time) time.Duration {
 	last, stuck := b.stuck[to]
 	msgID := relayMsgID(to, msg)
 	return supervisequeue.MsgBackoff(
-		b.setup.Remaining(to, now), relayRetryGap, b.msgBackoff[to][msgID],
+		max(b.setup.Remaining(to, now), b.offline.Remaining(to, now)), relayRetryGap, b.msgBackoff[to][msgID],
 		stuck && msg == last, b.failedAt[to], b.msgFailedAt[to][msgID], now,
 	)
 }
@@ -575,6 +576,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		placeholder bool // the receiver's active physical segment was not yet in the node's session list
 	}
 	var due []dueRelay
+	var pending []string
 	held := map[string]time.Duration{}
 	now := b.clock()
 	b.ownerRoundsSeenLocked(list, now)
@@ -595,7 +597,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			continue
 		}
 		placeholder := placeholders[i]
-		if !placeholder && b.placeholderWait[id] {
+		if !placeholder && (b.placeholderWait[id] || (c.Status != proto.StatusOffline && b.offline.Clear(id))) {
 			delete(b.placeholderWait, id)
 			delete(b.failedAt, id)
 			delete(b.msgFailedAt, id)
@@ -611,6 +613,23 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			continue
 		}
 		if c.Status == proto.StatusWorking || c.Starting {
+			// The normal drain owns the single timer for rate-limited relays.
+			ready := false
+			for _, m := range b.st.Queue[id] {
+				if m.readyInTurn(now) {
+					ready = true
+				}
+				if wait := m.Due.Sub(now); m.Tool == "conversation_send" && wait > 0 && (held[id] == 0 || wait < held[id]) {
+					held[id] = wait
+				}
+			}
+			if ready && !s.a2aInTurn.Busy(id) {
+				pending = append(pending, id)
+			}
+			continue
+		}
+		if s.a2aInTurn.Busy(id) {
+			held[id] = time.Second
 			continue
 		}
 		if waiting && sawWork {
@@ -654,6 +673,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		b.startInflight()
 	}
 	b.mu.Unlock()
+	for _, id := range pending {
+		s.signalInTurn(ctx, machine, id)
+	}
 	for id, wait := range held {
 		s.drainAfter(machine, id, wait)
 	}
@@ -838,9 +860,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 							stays, then = s.relayRefused(machine, id, msg, &rpc.Error{Code: permCode, Message: err.Error()})
 						} else if relayRetryGap > 0 {
 							permBackoff = relayRetryGap << (fails - 1)
-							if retry < permBackoff {
-								retry = permBackoff
-							}
+							retry = max(retry, permBackoff)
 						}
 					}
 				}
@@ -904,6 +924,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				delete(b.msgBackoff, id)
 				delete(b.permanentFails, relayMsgID(id, msg))
 				b.setup.Clear(id)
+				b.offline.Clear(id)
 				if next, cleared := supervisequeue.ClearSetupNotice(b.st.SetupNotified, id); cleared {
 					b.st.SetupNotified = next
 					if !leaves {
@@ -911,23 +932,19 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					}
 				}
 			}
+			offlineHandled, offlineLog := false, ""
 			if err != nil && !keep && !leaves && failure != relayFailedInDoubt {
 				now := b.clock()
 				b.failedAt[id] = now
 				b.recordMsgFailedLocked(id, msg, now)
 				if failure == relayFailedSetup {
 					setupWait, notify := s.recordSetupFailureLocked(machine, id, err, now)
-					if retry < setupWait {
-						retry = setupWait
-					}
-					if notify != nil {
-						prevThen := then
-						then = func(ctx context.Context) {
-							if prevThen != nil {
-								prevThen(ctx)
-							}
-							notify(ctx)
-						}
+					retry = max(retry, setupWait)
+					then = supervisequeue.ChainCtxFunc(then, notify)
+				} else if failure == relayFailedNotNow {
+					code, _ := relayErrCode(err)
+					if d, line, ok := b.offline.RecordIfOffline(short(id), id, err, code, CodeMachineOffline, relayRetryGap, now); ok {
+						retry, offlineLog, offlineHandled = max(retry, d), line, true
 					}
 				}
 				if permBackoff > 0 {
@@ -968,6 +985,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 						s.logf("relay to %s: head changed during retirement save; reselecting after %s", short(id), relayWriteBackoff)
 						s.drainAfterLocked(machine, id, relayWriteBackoff)
 					} else {
+						if !stale && (err == nil || landed) && msg.Tool == superviseTool && msg.Signals != "" {
+							b.deliveredSupervise.Record(id, digestSignalKeys(msg.Signals), b.clock())
+						}
 						s.logf("relay to %s: queue head retired and saved", short(id))
 					}
 				} else if len(b.st.Queue[id]) > 0 {
@@ -1028,7 +1048,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					s.drainRelays(machine, list) // a message queued behind the stale, refused, or already-finished turn is due as well
 				}
 			} else if !keep && err != nil && !refused { // relayRefused logged a refusal
-				s.logf("relay to %s: %v", short(id), err)
+				if line := supervisequeue.RelayFailureLog(short(id), err, offlineHandled, offlineLog); line != "" {
+					s.logf("%s", line)
+				}
 			}
 		}(next.id, next.background, next.placeholder)
 	}

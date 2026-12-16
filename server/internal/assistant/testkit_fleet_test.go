@@ -31,7 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
 	"github.com/nwverse/persona/server/internal/assistant/sharedresources"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/chatsearch"
+	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -994,8 +994,8 @@ type fleetTest struct {
 	cancel context.CancelFunc
 }
 
-func (s *Service) snapshot(ctx context.Context) Snapshot {
-	return s.addSnapshotCards(ctx, s.buildSnapshot(ctx))
+func (s *Service) snapshotWithCards(ctx context.Context) Snapshot {
+	return s.addSnapshotCards(ctx, s.snapshot(ctx))
 }
 
 func (s *Service) fleetTakeSnapshot(snap Snapshot) {
@@ -2100,7 +2100,7 @@ func waitAgentTabNaming(t *testing.T, s *Service) {
 // agentTasksOn turns assistant.agent_tasks on.
 func agentTasksOn(t *testing.T, s *Service) {
 	t.Helper()
-	setSettings(t, s, func(v *Settings) { v.AgentTasks = new(true) })
+	setSettings(t, s, func(v *Settings) { v.AgentTasks = ptr(true) })
 }
 
 func closeOnEnd(t *testing.T, s *Service, on bool) {
@@ -2661,15 +2661,7 @@ func (s *failingDeferredWorkStore) PutSessionWork(ctx context.Context, w db.Sess
 	return s.workMemStore.PutSessionWork(ctx, w)
 }
 
-func workEventsOf(s *Service, kind string) []map[string]any {
-	var out []map[string]any
-	for _, e := range testEvents(s) {
-		if e.Kind == kind {
-			out = append(out, e.Detail)
-		}
-	}
-	return out
-}
+func workEventsOf(s *Service, kind string) []map[string]any { return availEvents(s, kind) }
 
 const (
 	recoveryFirstError = "API Error: 529 Overloaded"
@@ -4367,7 +4359,7 @@ func (x *agyTurn) renumber() {
 
 func (x *agyTurn) searchHits(t *testing.T, word string) int {
 	t.Helper()
-	rows, err := x.d.SearchAssistantItems(t.Context(), []string{"server"}, []string{"side-chat"}, chatsearch.Words(word), 10)
+	rows, err := x.d.SearchAssistantItems(t.Context(), []string{"server"}, []string{"side-chat"}, searchtext.Words(word), 10)
 	if err != nil {
 		t.Fatal(err)
 	}

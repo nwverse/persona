@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -55,6 +56,7 @@ func (s *Service) a2aTool(ctx context.Context, ref a2aRef, name string, args jso
 }
 
 type a2aToolArgs struct {
+	ReadScopes json.RawMessage `json:"read_scopes"`
 	a2aRef
 	Task            string `json:"task_id"`
 	ID              string `json:"message_id"`
@@ -152,13 +154,10 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 			return nil, scopeErr
 		}
 		peers := s.a2aDiscover(ctx, cfg, c.Ref, a.Machine)
-		kept, total, truncated := a2adirectory.Filter(peers, callerSpace, scope, a.SessionLimit)
-		kept, _ = a2adirectory.CapToBytes(kept, a2adirectory.MaxPeerJSONBytes)
-		return a2adirectory.SessionsResponse(
-			a.CatalogOnly, a.Presets, scope, kept, total, len(kept), truncated,
+		kept, total, truncated := a2adirectory.Select(peers, callerSpace, scope, a.SessionLimit, a2adirectory.MaxPeerJSONBytes)
+		return a2adirectory.SessionsResponse(a.CatalogOnly, a.Presets, scope, kept, total, len(kept), truncated,
 			s.models().A2AComputers(ctx, cfg, a.Machine, s.a2aMachineAllowed),
-			dispatchlimit.Advertised(s.hello(ctx).Agents.Dispatch.Limit()),
-		), nil
+			dispatchlimit.Advertised(s.hello(ctx).Agents.Dispatch.Limit())), nil
 	case "a2a_read":
 		return s.a2aRead(ctx, cfg, c.Ref, a.a2aRef, a.Turns, a.transcriptReadOptions)
 	case "a2a_get":
@@ -167,6 +166,9 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 		}
 		t, err = s.a2aGet(ctx, st, cfg, c, a.Task)
 	case "a2a_send":
+		if len(a.ReadScopes) > 0 && (a.Task != "" || a.CWD == "" || a.Session != "") {
+			return nil, fmt.Errorf("%w: read_scopes requires a new session", errA2AInvalid)
+		}
 		if a.Task == "" {
 			if a.CWD == "" && (a.a2aRef.Machine == "" || a.a2aRef.Session == "") {
 				return nil, fmt.Errorf("%w: sending to an existing session needs machine_id and session_id; a session_id alone cannot identify its computer", errA2AInvalid)
@@ -182,7 +184,7 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 				if err := s.workerRefusal(ctx, c.Ref.Machine, c.Ref.Session); err != nil {
 					return nil, err
 				}
-				launch = &a2aLaunch{
+				launch = &a2aLaunch{ReadRequest: a.ReadScopes,
 					CWD: a.CWD, Launcher: a.Launcher, Runtime: strings.TrimSpace(a.Runtime), Channel: strings.TrimSpace(a.Channel),
 					Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort), Speed: strings.TrimSpace(a.Speed),
 					Capability: strings.TrimSpace(a.Capability), Tier: strings.TrimSpace(a.Tier), PermissionMode: strings.TrimSpace(a.PermissionMode), Pending: true, Subagent: true,
@@ -201,6 +203,10 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 				where := a.CWD
 				if launch != nil {
 					if err := s.resolveA2ALaunch(ctx, cfg, c.Ref, a.a2aRef, a.Context, launch); err != nil {
+						return nil, err
+					}
+					launch.Resolved.DelegatedReadScopes, err = readAccess(s).Grant(ctx, c.Ref.Machine, c.Ref.Session, toolscope.AssistantCaller(ctx), a.ReadScopes)
+					if err != nil {
 						return nil, err
 					}
 					where = models.LaunchWhere(s.lang(ctx), launch.CWD, launch.Tier, launch.Resolved)
@@ -459,10 +465,10 @@ func (s *Service) a2aInbox(ctx context.Context, st a2aStore, cfg assistantwire.A
 }
 
 func (s *Service) a2aDiscover(ctx context.Context, cfg assistantwire.A2AConfig, self a2aRef, machine string) []assistantwire.A2ASessionPeer {
-	out := []assistantwire.A2ASessionPeer{}
-	machines := cfg.Machines
-	if machines == nil {
-		for _, d := range s.devices(ctx) {
+	out, machines, offline := []assistantwire.A2ASessionPeer{}, cfg.Machines, map[string]bool{}
+	for _, d := range s.devices(ctx) {
+		offline[d.ID] = !d.Online
+		if cfg.Machines == nil {
 			machines = append(machines, d.ID)
 		}
 	}
@@ -476,6 +482,7 @@ func (s *Service) a2aDiscover(ctx context.Context, cfg assistantwire.A2AConfig, 
 				out = append(out, assistantwire.A2ASessionPeer{
 					MachineID: ref.Machine, SessionID: ref.Session, Title: sess.Title, Agent: sess.Agent,
 					Status: assistantwire.A2ASessionStatus(sess.Status), Assistant: sess.Assistant, Space: runSpace(sess),
+					UpdatedAt: sess.UpdatedAt, MachineOffline: offline[mid],
 				})
 			}
 		}

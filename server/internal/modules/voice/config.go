@@ -72,6 +72,7 @@ type Config struct {
 	TTSModel        string `json:"tts_model,omitempty"`
 	TTSDefaultVoice string `json:"tts_default_voice,omitempty"`
 	TTSSampleRate   int    `json:"tts_sample_rate,omitempty"`
+	TTSSendLanguage *bool  `json:"tts_send_language,omitempty"`
 	TTSKey          string `json:"-"`
 	// The avatar stage's settings (#29340, avatar_config.go): empty AvatarURL leaves calls without an avatar. The
 	// service's key and the room's API key and secret come only from extension secrets (never JSON).
@@ -83,6 +84,12 @@ type Config struct {
 	AvatarKey           string `json:"-"`
 	AvatarRoomAPIKey    string `json:"-"`
 	AvatarRoomAPISecret string `json:"-"`
+	// Hybrid listening (#33626, avatar_listen.go): AvatarListen turns on a second, listen-only session on avatar calls
+	// (off by default: it is billed by wall-clock time); it opens only for a model in AvatarListenModels, the models
+	// verified to stay silent as listeners ("<model>" or "<provider>/<model>"; empty: none, so the switch alone opens
+	// nothing). Both are the form's only, as the rest of the avatar's settings.
+	AvatarListen       bool     `json:"avatar_listen,omitempty"`
+	AvatarListenModels []string `json:"avatar_listen_models,omitempty"`
 
 	// DataDir is the extension's own data directory (PERSONA_EXTENSION_DATA, which the host makes for it), where it
 	// keeps what the avatar service last declared across restarts (avatar_controls_kept.go); "" keeps nothing.
@@ -150,12 +157,16 @@ type Form struct {
 	TTSModel        string `json:"tts_model"`
 	TTSDefaultVoice string `json:"tts_default_voice"`
 	TTSSampleRate   int    `json:"tts_sample_rate"`
+	TTSSendLanguage *bool  `json:"tts_send_language,omitempty"`
 	// The avatar stage's settings (#29340, avatar_config.go).
 	AvatarURL     string `json:"avatar_url"`
 	AvatarDialect string `json:"avatar_dialect"`
 	AvatarID      string `json:"avatar_id"`
 	AvatarRoomURL string `json:"avatar_room_url"`
 	AvatarVideo   string `json:"avatar_video"`
+	// Hybrid listening's switch and its verified models (#33626, avatar_listen.go).
+	AvatarListen       bool     `json:"avatar_listen"`
+	AvatarListenModels []string `json:"avatar_listen_models"`
 }
 
 // Sources are where the built-in extension's settings come from (docs/assistant/voice.md "How the extension receives config").
@@ -237,6 +248,10 @@ func Merge(s Sources) (Config, error) {
 	if f.TTSSampleRate != 0 {
 		c.TTSSampleRate = f.TTSSampleRate
 	}
+	if f.TTSSendLanguage != nil {
+		v := *f.TTSSendLanguage
+		c.TTSSendLanguage = &v
+	}
 	// The tts_key secret is bound to the settings form's tts_url origin; only attach it when the form supplies tts_url.
 	if formTTSURL != "" {
 		c.TTSKey = strings.TrimSpace(s.TTSKey)
@@ -245,6 +260,7 @@ func Merge(s Sources) (Config, error) {
 	// The avatar is the form's only: its secrets are the extension's, and nothing of it comes from hub.json.
 	c.AvatarURL, c.AvatarDialect, c.AvatarID, c.AvatarRoomURL, c.AvatarVideo = f.AvatarURL, f.AvatarDialect, f.AvatarID, f.AvatarRoomURL, f.AvatarVideo
 	c.AvatarKey, c.AvatarRoomAPIKey, c.AvatarRoomAPISecret = s.AvatarKey, s.AvatarRoomAPIKey, s.AvatarRoomAPISecret
+	c.AvatarListen, c.AvatarListenModels = f.AvatarListen, f.AvatarListenModels
 	c.validateAvatar()
 	c.attachPipelineEndpoints()
 	fromHubJSON := len(c.Providers) > 0

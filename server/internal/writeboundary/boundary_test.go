@@ -917,3 +917,344 @@ func TestCheckCommandTimeoutSedGitTouchTreeAndStdout(t *testing.T) {
 		})
 	}
 }
+
+func TestShellReadOnlyAwkYqLsofHostname(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"git status --short | awk '{print $2}'",
+		"awk '{print $1}' README.md",
+		"awk -F: '{print $1, $2}' /etc/hosts",
+		"awk -F ',' '{print $1, $NF}' a.csv b.csv",
+		"yq '.version' config.yaml",
+		"yq eval '.items[0].name' a.yaml",
+		"cat config.yaml | yq '.name'",
+		"lsof -nP -iTCP:8080 -sTCP:LISTEN",
+		"lsof -p 1234",
+		"hostname",
+		"hostname -s",
+		"hostname --fqdn",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"awk '{system(\"touch " + f.repo + "/x\")}' README.md",
+		"awk '{print $1 > \"" + f.repo + "/out.txt\"}' README.md",
+		"awk '{print $1}' -i inplace " + f.repo + "/a.txt",
+		"awk -f script.awk README.md",
+		"awk '{print $1}' OFS=x README.md",
+		"yq -i '.version = \"2\"' " + f.repo + "/config.yaml",
+		"yq '.version' -i " + f.repo + "/config.yaml",
+		"lsof " + f.repo + "/a.txt",
+		"hostname newname",
+		"hostname -F /etc/hostname",
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestShellReadOnlyGHApiRunListLsofFdTree(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"gh api repos/nwverse/persona/pulls/123",
+		"gh api -X GET repos/nwverse/persona/issues --jq '.[] | .number'",
+		"gh api --paginate repos/nwverse/persona/releases",
+		"gh run list -w ci.yml",
+		"gh run list -w ci.yml -L 5",
+		"gh run list -w=ci.yml",
+		"lsof -i :8080",
+		"lsof -ti:8080",
+		"lsof -ti :8080",
+		"lsof -nP -i TCP:8080 -s TCP:LISTEN",
+		"lsof -a -p 1234,5678 -i4TCP:8080",
+		"fd --no-hidden --no-ignore-dot --no-require-git --changed-after 1d --and test .",
+		"fdfind --no-follow --no-ignore-global .",
+		"tree --filesfirst --ignore-case --matchdirs -L 2",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"gh api -X POST repos/nwverse/persona/issues",
+		"gh api repos/nwverse/persona/issues -f title=hi",
+		"gh api https://example.com/foo",
+		"gh run list --web",
+		"gh pr view -w 123",
+		"gh issue list -w",
+		"lsof -i /etc/passwd",
+		"lsof -r",
+		"fd --and",
+		"fd -x rm {}",
+		"tree --unknown",
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestShellReadOnlySedRgSortUniqGitRefGHFalsePositives(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"sed 'N;s/\\n/ /' README.md",
+		"sed -n '1,10p;10Q' README.md",
+		"sed -n '1Q2' README.md",
+		"sed -n '1Q 2' README.md",
+		"sed -n '1q2' README.md",
+		"sed -n '1q 2;p' README.md",
+		"sed -n '/foo/{1q 0;}' README.md",
+		"sed -n 'h;g;p' README.md",
+		"sed -n '/foo/{H;x;P;D;}' README.md",
+		"sed -n 'n;z;p' README.md",
+		"rg -ne --pre notes.txt",
+		"rg -g'*.go' -ne --pre notes.txt",
+		"rg -ng'*.go' -- --pre notes.txt",
+		"rg -tgo -e --pre notes.txt",
+		"rg -A2 -- --pre notes.txt",
+		"rg -e--pre -- --pre=cat notes.txt",
+		"rg --line-number -ne --pre notes.txt",
+		"rg -ne foo -e --pre notes.txt",
+		"rg -ie --pre-glob notes.txt",
+		"rg -Sne --engine=pcre2 notes.txt",
+		"sort -C file.txt",
+		"sort -S 50% file.txt",
+		"sort --merge a.txt b.txt",
+		"sort --parallel=4 --buffer-size=1G --batch-size=16 --sort=version file.txt",
+		"uniq --group file.txt",
+		"uniq --group=separate file.txt",
+		"git branch -i --list 'feat/*'",
+		"git branch --ignore-case --list 'feat/*'",
+		"git branch -v --abbrev=7 --no-column",
+		"git branch --list --no-abbrev --column --omit-empty",
+		"git tag -i -l 'v*'",
+		"git tag --ignore-case -l 'v*'",
+		"gh --version",
+		"gh --help",
+		"gh pr --help",
+		"gh api --help",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"sed -n '1,10p;10w " + f.repo + "/out.txt' README.md",
+		"sed -n '1e id' README.md",
+		"sed -n '1q2w " + f.repo + "/out.txt' README.md",
+		"sed -n '1Q -1' README.md",
+		"rg -ge --pre notes.txt",
+		"rg -ng -ne --pre=cat pattern notes.txt",
+		"rg -g -ne --pre=cat pattern notes.txt",
+		"rg -g -e --pre=cat pattern notes.txt",
+		"rg -g -- --pre=cat pattern notes.txt",
+		"rg -Z -e --pre=cat notes.txt",
+		"rg --glob -ne --pre=cat pattern notes.txt",
+		"rg -ne --pre --pre notes.txt",
+		"sort -C -o " + f.repo + "/out.txt file.txt",
+		"sort -T " + f.repo + " file.txt",
+		"sort --compress-program=gzip file.txt",
+		"uniq --group=invalid file.txt",
+		"uniq --group file.txt " + f.repo + "/out.txt",
+		"git branch -i new-branch",
+		"git branch --ignore-case new-branch",
+		"git branch --abbrev=7 new-branch",
+		"git branch -v new-branch",
+		"git branch -v --abbrev=7 new-branch",
+		"git branch --verbose --ignore-case new-branch",
+		"git tag -i v1.0",
+		"git tag --ignore-case v1.0",
+		"gh pr create --title x",
+		"gh pr --web",
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandGitAndGHVersionHelpFalsePositives(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	for _, cmd := range []string{
+		"git version",
+		"git version --build-options",
+		"git --no-pager version",
+		"git --no-advice status",
+		"git -h",
+		"git -P -h",
+		"gh version",
+	} {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	for _, cmd := range []string{
+		"git version extra",
+		"git -h extra",
+		"git --no-advice push",
+		"gh version extra",
+		"gh -V",
+	} {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandGitSubmoduleReflogTagRgSortFalsePositives(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	for _, cmd := range []string{
+		"git --glob-pathspecs status",
+		"git --noglob-pathspecs diff",
+		"git --icase-pathspecs ls-files",
+		"git --bare log -n 5",
+		"git reflog HEAD",
+		"git reflog main -n 5",
+		"git branch -q",
+		"git branch --quiet --list 'feat/*'",
+		"git tag -in5",
+		"git tag -iln10 'v*'",
+		"git tag -lin3 'v*'",
+		"git submodule summary",
+		"git submodule summary --cached",
+		"git submodule summary --files -n 5",
+		"git submodule summary --summary-limit=10 HEAD",
+		"git submodule summary --summary-limit 10 HEAD",
+		"rg --passthru -- --pre=sh README.md",
+		"rg --passthru -e --pre=sh README.md",
+		"sort --ignore-nonprinting README.md",
+	} {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	for _, cmd := range []string{
+		"git --glob-pathspecs push",
+		"git reflog expire --all",
+		"git reflog delete HEAD@{0}",
+		"git reflog drop HEAD@{0}",
+		"git reflog write HEAD",
+		"git tag -q",
+		"git tag --quiet",
+		"git tag -inabc",
+		"git submodule summary --unknown",
+		"git submodule summary -n bad",
+		"git submodule summary --summary-limit=bad",
+		"git submodule summary --summary-limit",
+		"git submodule update --init",
+		"rg --passthru --pre=sh needle README.md",
+		"sort --ignore-nonprinting -o " + f.repo + "/out.txt README.md",
+	} {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandTreeYqLsofFalsePositives(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	for _, cmd := range []string{
+		"tree --inodes --device --nolinks -L 2 .",
+		"yq -o=json '.name' README.md",
+		"yq eval -r -P '.version' README.md",
+		"lsof -wnPl -i TCP@127.0.0.1:8080,8443 -s TCP:LISTEN,ESTABLISHED",
+	} {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	for _, cmd := range []string{
+		"tree --inodes -o " + f.repo + "/out.txt .",
+		"yq -i '.name' README.md",
+		"yq -o=shell '.name' README.md",
+		"lsof -i @example.com:80",
+	} {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandFileFlagsFalsePositives(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	for _, cmd := range []string{
+		"rm --dir empty_dir",
+		"cp -u note.md note.copy",
+		"cp --update --no-dereference note.md note.copy",
+		"cp --remove-destination note.md note.copy",
+		"mv -u note.md note.moved",
+		"mv --update note.md note.moved",
+	} {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.assistant, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	for _, cmd := range []string{
+		"rm --dir " + f.repo + "/dir",
+		"cp -u note.md " + f.repo + "/out",
+		"cp --no-dereference note.md " + f.repo + "/out",
+		"mv -u note.md " + f.repo + "/out",
+	} {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.assistant, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}

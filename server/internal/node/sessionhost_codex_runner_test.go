@@ -150,9 +150,12 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 	fhA.mu.Unlock()
 	t.Cleanup(func() { a.gates().close() })
 
-	p, err := a.spawnAssistantAppServer("codex", "", t.TempDir(), "codex", false, false, "")
+	p, err := a.spawnAssistantAppServer("codex", "", t.TempDir(), "codex", false, false, "", modelExecution{StartupContext: ctx})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if p.model.StartupContext != nil {
+		t.Fatal("resident app-server process model retained StartupContext")
 	}
 	if p.runner == nil || p.runner.runtime != runnerRuntimeCodex {
 		t.Fatalf("not runner-hosted: %+v", p.runner)
@@ -188,8 +191,8 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.mu.Lock()
-	delete(a.procs, p.id)
-	delete(a.akeys, key)
+	a.processes.Forget(p.id, "", a.processes.Session(p.id))
+	a.processes.Forget(key, "", a.processes.Session(key))
 	a.mu.Unlock()
 	liveAssistants.Delete(p) // nothing of A speaks for it any more, as runnerExitHost.List leaves it
 	var h codexHandover

@@ -1,13 +1,15 @@
+import type { MessageActionID } from "./message-action-model";
+import type { ShellHost } from "../../core/ui-contracts";
 import { t } from "../../i18n";
 import { onDemand } from "../../lib/on-demand";
 import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat";
 import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
-import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
+import type { WebUIPlacementEntryID } from "../../lib/ui-placements-registry";
 import type { UIPlacementBucket, UIPlacementLayout, UIPlacementRecommendation, UIPlacementVisibility } from "../../lib/ui-placements-wire";
 import { fixedChatKeys, headerActionsPlacementBinding, headerOverflowPlacementBinding } from "./fixed-chat-placements";
 import type { IconName } from "../../ui/icons";
 
-export const CONVERSATION_HEADER_REGION = "core/conversation.header" satisfies WebUIPlacementRegionID;
+export const CONVERSATION_HEADER_REGION = "core/conversation.header" satisfies Extract<ShellHost, { role: "conversation-frame" }>["region"];
 
 export const CONVERSATION_TASKS = "core/conversation.tasks" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_LOCATE_IN_SIDEBAR = "core/conversation.locate-in-sidebar" satisfies WebUIPlacementEntryID;
@@ -19,7 +21,8 @@ export const CONVERSATION_FIND = "core/conversation.find" satisfies WebUIPlaceme
 export const CONVERSATION_KNOWLEDGE = "core/conversation.knowledge" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_ASK_ON_SIDE = "core/conversation.ask-on-side" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_RENAME = "core/conversation.rename" satisfies WebUIPlacementEntryID;
-export const CONVERSATION_EXPORT = "core/conversation.export" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_AUTO_RENAME = "core/conversation.auto-rename" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_EXPORT = "core/conversation.export" satisfies MessageActionID<"core/conversation.header">;
 export const CONVERSATION_ARCHIVE = "core/conversation.archive" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_TERMINAL = "core/conversation.terminal" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_COMPACT = "core/conversation.compact" satisfies WebUIPlacementEntryID;
@@ -50,6 +53,7 @@ export const conversationHeaderPlacementBinding = {
     [CONVERSATION_KNOWLEDGE]: { label: () => t("assistant-assistantchat.knowledge"), icon: "book" },
     [CONVERSATION_ASK_ON_SIDE]: { label: () => t("chat-chatview.ask_on_side"), icon: "sideSessions" },
     [CONVERSATION_RENAME]: { label: () => t("chat-chatview.rename"), icon: "pencil" },
+    [CONVERSATION_AUTO_RENAME]: { label: () => t("chat-chatview.auto_rename"), icon: "sparkles" },
     [CONVERSATION_EXPORT]: { label: () => t("chat-chatview.export"), icon: "download" },
     [CONVERSATION_ARCHIVE]: { label: () => t("conversation-menu.archive"), icon: "archive" },
     [CONVERSATION_TERMINAL]: { label: () => t("lib-terminals.terminal"), icon: "terminal" },
@@ -98,6 +102,7 @@ const BUNDLED_HEADER_ORDER: readonly PlacementID[] = [
   CONVERSATION_KNOWLEDGE,
   CONVERSATION_ASK_ON_SIDE,
   CONVERSATION_RENAME,
+  CONVERSATION_AUTO_RENAME,
   CONVERSATION_EXPORT,
   CONVERSATION_ARCHIVE,
   CONVERSATION_TERMINAL,
@@ -129,6 +134,7 @@ function bundledHeaderVisibility(id: PlacementID, formFactor: UIPlacementFormFac
   switch (id) {
     case CONVERSATION_DIRECTION_HANDOFF:
     case CONVERSATION_CHAT_WIDTH:
+    case CONVERSATION_AUTO_RENAME:
       return "hidden";
     case CONVERSATION_TASKS:
       return bundledConversationTasks(formFactor);
