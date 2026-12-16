@@ -105,6 +105,55 @@ type captureOf struct {
 
 func (h *captureOf) Capture() recordingwire.Capture { return h.capture }
 
+// With joining on and the owner paired but the bot not connected yet, whose the kept joins are cannot be told: no
+// start, and no call that reads them on its way (a join's status), takes them for read, drops or writes over them, and
+// the provider stays unknown. Once the bot connects, the start restores them as they were.
+func TestNothingTakesTheKeptJoinsForAnotherOwnersWhileTheBotIsNotConnected(t *testing.T) {
+	now := time.Now().UTC()
+	feishu := newJoinFeishu(t)
+	feishu.joinErrCode = 121014 // not started: a wait stays a wait
+	host := newJoinHost(t, feishu.fakeFeishuServer, newFakeCapturePort(true), t.Context())
+	host.keep(t, []keptJoin{{Recording: "r-mine", MeetingNo: "111222333", Owner: "ou_owner", Since: now, GiveUpAt: now.Add(time.Hour)}})
+	host.mu.Lock()
+	host.down = true
+	host.mu.Unlock()
+	svc := joinService(t, host)
+	p := svc.MeetingProvider()
+
+	if _, ok := svc.JoinStatus(t.Context(), "r-mine"); ok {
+		t.Fatal("a join's status was told while the kept joins cannot be read as anyone's")
+	}
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	if svc.WaitRestored(short) {
+		t.Fatal("restored while the bot is not connected")
+	}
+	cancel()
+	if svc.joinsLoaded() {
+		t.Fatal("the kept joins were taken for read while the bot is not connected")
+	}
+	if b, h := p.Binding(), p.Holds(t.Context(), "r-mine"); b.State != meetingwire.BindingUnknown || h != meetingwire.HoldUnknown {
+		t.Fatalf("Binding %+v, Holds %s while the bot is not connected; want unknown", b, h)
+	}
+	if got := host.kept(t); len(got) != 1 || got[0].Recording != "r-mine" {
+		t.Fatalf("kept while the bot is not connected = %+v", got)
+	}
+
+	host.mu.Lock()
+	host.down = false
+	host.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if !svc.WaitRestored(ctx) {
+		t.Fatal("never restored once the bot connected")
+	}
+	if h := p.Holds(t.Context(), "r-mine"); h != meetingwire.HoldWaiting {
+		t.Fatalf("Holds of the wait once connected = %s, want waiting", h)
+	}
+	if got := host.kept(t); len(got) != 1 || got[0].Recording != "r-mine" {
+		t.Fatalf("kept once connected = %+v", got)
+	}
+}
+
 // A restore whose read of the kept joins is slow and then fails, and whose listing of the recordings going on fails too,
 // is unknown to the meetings layer all the while (Binding and Holds), the kept joins read included while the recordings
 // cannot be listed; once both can be read, a join waiting for it (WaitRestored) has it read at once, and the wait kept

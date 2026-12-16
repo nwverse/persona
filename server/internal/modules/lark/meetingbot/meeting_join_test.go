@@ -41,6 +41,7 @@ type joinHost struct {
 	askLink     string
 	owner       string        // when set, the paired owner (else fakeHost's), changed under the lock
 	off         bool          // Join online meetings turned off, under the lock
+	down        bool          // the bot paired but not connected (no client), under the lock
 	putGate     chan struct{} // when set, the next PutSetting waits for it to close (and says so on putEntered)
 	putEntered  chan struct{}
 	asks        int
@@ -101,6 +102,9 @@ func (h *joinHost) BotClient() (meetingClient, string, string, string, bool) {
 	client, owner, chat, bot, ok := h.fakeHost.BotClient()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.down {
+		return nil, "", "", "", false
+	}
 	if h.owner != "" {
 		owner = h.owner
 	}
