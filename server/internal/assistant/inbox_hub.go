@@ -100,18 +100,18 @@ func (s *Service) inboxConfigFresh(ctx context.Context) (assistantwire.InboxConf
 func (s *Service) readInboxConfig(ctx context.Context, cached bool) (assistantwire.InboxConfig, error) {
 	b := &s.inbox
 	b.cfgMu.Lock()
-	at, last := b.cfgAt, b.cfg
+	epoch, at, last := b.cfgEpoch, b.cfgAt, b.cfg
 	b.cfgMu.Unlock()
 	if cached && (ctx.Err() != nil || time.Since(at) < inboxConfigFor) {
 		return last, nil
 	}
 	cfg, err := s.fetchInboxConfig(ctx, cached)
-	if err != nil && ctx.Err() == nil {
-		s.logf("inbox: configuration read failed: %v", err)
+	if err != nil && (!cached || !errors.Is(ctx.Err(), context.Canceled)) {
+		s.logf("inbox: configuration read failed (fresh=%t): %v", !cached, err)
 	}
 	b.cfgMu.Lock()
 	defer b.cfgMu.Unlock()
-	if err == nil && b.cfgAt == at {
+	if err == nil && b.cfgEpoch == epoch && (!cached || b.cfgAt == at) {
 		b.cfg, b.cfgAt = cfg, time.Now()
 	}
 	if cached {

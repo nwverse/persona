@@ -256,7 +256,7 @@ func (s *Service) inboxTwinChangedCall(ctx context.Context, change assistantwire
 	b.cfgMu.Lock()
 	inboxautoagent.ApplyTwinChanged(&b.cfg.Agent, change)
 	cfg := b.cfg.Agent
-	b.cfgAt = time.Now().Add(-inboxConfigFor) // Expire and fence even a cold read already in flight.
+	b.cfgAt, b.cfgEpoch = time.Time{}, b.cfgEpoch+1
 	b.cfgMu.Unlock()
 	if err := s.inboxReady(ctx); err != nil {
 		return assistantwire.InboxAck{}, err

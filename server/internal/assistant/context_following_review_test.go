@@ -219,9 +219,7 @@ func TestSnapshotFollowingSaysNoneWhenTheLastMatterEnds(t *testing.T) {
 	at := time.Date(2026, 11, 14, 3, 30, 0, 0, time.UTC)
 	it := followingReviewItem("lark:f1:1", &InboxFollow{Who: "张工", Next: "再问一次", CheckAt: &at},
 		&InboxHandling{State: HandlingWaiting}, TierAction)
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.putItems(it)
 
 	if text := followingGateSnapshot(t, h); !strings.Contains(text, "- 在跟的事（1 件）：") {
 		t.Fatalf("the followed matter is not in the section:\n%s", text)

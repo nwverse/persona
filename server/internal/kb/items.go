@@ -894,6 +894,10 @@ func (e *Engine) Prompt(projects, chats int) string {
 	return e.PromptContext(context.Background(), projects, chats)
 }
 
+// One slot per store covers the last limits and language. In-process writes
+// replace the generation. External edits become visible after the short TTL.
+func (s *Store) invalidatePrompt() { s.prompt.Store(&promptSnapshot{}) }
+
 type promptSnapshot struct {
 	projects, chats int
 	language, text  string
@@ -964,11 +968,20 @@ func (e *Engine) PromptContext(ctx context.Context, projects, chats int) string 
 
 func (e *Engine) promptProject(ctx context.Context, id string) (Entry, bool) {
 	s := e.Store
-	for !s.metaMu.TryLock() {
-		select {
-		case <-ctx.Done():
-			return Entry{}, false
-		case <-time.After(5 * time.Millisecond):
+	if !s.metaMu.TryLock() {
+		const retry = 5 * time.Millisecond
+		timer := time.NewTimer(retry)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return Entry{}, false
+			case <-timer.C:
+			}
+			if s.metaMu.TryLock() {
+				break
+			}
+			timer.Reset(retry)
 		}
 	}
 	defer s.metaMu.Unlock()

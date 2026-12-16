@@ -27,7 +27,11 @@ type Cache struct{ current atomic.Pointer[snapshot] }
 // Invalidate replaces the generation even on a cold miss so a racing read cannot repopulate it.
 func (c *Cache) Invalidate() { c.current.Store(&snapshot{}) }
 
+// Read is for one fixed store and key set. Treat the returned values as immutable.
 func (c *Cache) Read(ctx context.Context, store Store, keys []string, cached bool) (Values, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if store == nil {
 		return nil, nil
 	}
@@ -55,6 +59,9 @@ func (c *Cache) Read(ctx context.Context, store Store, keys []string, cached boo
 				values[key] = raw
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if cached {
 		c.current.CompareAndSwap(old, &snapshot{values, time.Now().Add(5 * time.Second)})
