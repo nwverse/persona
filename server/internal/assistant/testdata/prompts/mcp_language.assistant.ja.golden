@@ -2292,7 +2292,7 @@
   },
   {
     "name": "kb_update",
-    "description": "Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. remove_* unlinks IDs. User only: parent (\"\" = root), milestones, sources, mode. Omit milestone id to add. Reference-only keeps pointers; full restores details.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. remove_* unlink IDs. User only: parent (\"\" = root), milestones, sources, mode, refresh (rewrite summary now). Omit milestone id to add. Reference-only keeps pointers.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2323,7 +2323,7 @@
         },
         "stable_identity": {
           "type": "array",
-          "description": "required to initialize people",
+          "description": "new people need it",
           "items": {
             "type": "object",
             "required": [
@@ -2353,16 +2353,19 @@
         },
         "ack_timeline_through": {
           "type": "integer",
-          "description": "reviewed project timeline_end; alone with ack_timeline_hash"
+          "description": "reviewed timeline_end; alone with ack_timeline_hash"
         },
         "ack_timeline_hash": {
           "type": "string",
-          "description": "matching freshness.timeline_hash"
+          "description": "freshness.timeline_hash"
         },
         "merge_into": {
           "type": "string"
         },
         "unmerge": {
+          "type": "boolean"
+        },
+        "refresh": {
           "type": "boolean"
         },
         "parent": {
@@ -2463,7 +2466,7 @@
         },
         "log": {
           "type": "string",
-          "description": "append a project timeline entry"
+          "description": "append a timeline entry"
         },
         "aliases": {
           "type": "array",
