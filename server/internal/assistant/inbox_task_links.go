@@ -154,6 +154,12 @@ func inboxTaskLinkInputsOf(it *InboxItem) taskapp.InboxTaskLinkInputs {
 	return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, "", "", nil)
 }
 
+// inboxForeignPR says the Inbox thread at url is a PR task t neither delivers nor came from (another task's business).
+func (s *Service) inboxForeignPR(ctx context.Context, t Todo, item, url string) bool {
+	ref, kind := inboxLinkRef(url)
+	return kind == "pull_request" && t.InboxItem != item && !s.inboxTaskDeliversPR(ctx, t.ID, ref)
+}
+
 func (s *Service) inboxTaskDeliversPR(ctx context.Context, id, ref string) bool {
 	todo, ok := s.todoNow(id)
 	if !ok {
@@ -240,9 +246,15 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 	} else {
 		repositories = s.loadOpenTodoRepositories(ctx, ids)
 	}
+	seen, err := s.linkReceipts(ctx, ids)
+	if err != nil {
+		s.logf("inbox: task link receipts could not be read: %v", err)
+		return
+	}
 	acceptedPRs := idx.IndexLinkTasks(len(tasks), func(i int) (string, *time.Time, []string, taskapp.MatchTask) {
-		t := tasks[i]
-		return t.ID, t.DoneAt, append(slices.Clone(t.PRs), t.PRURL), matchTaskOf(t)
+		t, excluded := tasks[i], repository.ExcludedPRKeys(repositories[tasks[i].ID], seen[tasks[i].ID], normalizePRKey)
+		t.PRURL, t.PRs = "", slices.DeleteFunc(append(slices.Clone(t.PRs), t.PRURL), func(u string) bool { return excluded[normalizePRKey(u)] })
+		return t.ID, t.DoneAt, t.PRs, matchTaskOf(t) // without the PRs it references or removed: the delivering task's
 	}, repositories, triageNormalizePRURL)
 	b, linked, candItems := &s.inbox, map[*InboxItem]bool{}, map[string]*InboxItem{}
 	var (

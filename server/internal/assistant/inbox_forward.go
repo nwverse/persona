@@ -191,9 +191,9 @@ func newInboxForwardTodoIndex() *inboxForwardTodoIndex {
 	}
 }
 
-func (idx *inboxForwardTodoIndex) add(t Todo, repos []repository.TaskRepository) {
+// add indexes open task t; excluded names the PRs it references or removed: they are the delivering task's.
+func (idx *inboxForwardTodoIndex) add(t Todo, repos []repository.TaskRepository, excluded map[string]bool) {
 	idx.open[t.ID] = t
-	excluded := nonDeliveryPRKeys(repos) // a PR the task only references: its events belong to the task delivering it
 	addLink := func(raw string) {
 		if excluded[normalizePRKey(raw)] {
 			return
@@ -231,10 +231,9 @@ func (idx *inboxForwardTodoIndex) add(t Todo, repos []repository.TaskRepository)
 			addLink(link.CanonicalURL)
 		}
 	}
-	if t.Supervision != nil {
-		waited := inboxForwardLink(externalParkPRURL(t.Supervision.parking()))
+	if t.Supervision != nil { // a review's link is what the supervisor looked at: a PR there is not one the task delivers
 		for _, r := range t.Supervision.Reviews {
-			if link := inboxForwardLink(r.Link); link != waited && !excluded[normalizePRKey(r.Link)] {
+			if _, kind, _ := normalizeTaskLinkURL(r.Link); kind != todoForwardMatchPR {
 				addInboxForwardLink(idx.registered, r.Link, t.ID)
 			}
 		}
@@ -352,7 +351,11 @@ func (idx *inboxForwardTodoIndex) matchJudge(it *InboxItem) (todoForwardMatch, b
 	// Unconfirmed judge suggestions live only in task_links and never populate a.TodoID;
 	// DB state is additionally re-verified in forwardInboxToTodos.
 	if a != nil && a.TodoID != "" && a.TaskMatchOf != "" && a.TaskMatchOf == it.Last && a.TaskMatchHigh {
-		if t, ok := idx.open[a.TodoID]; ok {
+		// A PR's thread goes only to a task delivering the PR, or to the task made from this item, whatever was judged.
+		if t, ok := idx.open[a.TodoID]; ok && (t.InboxItem == it.ID || !slices.ContainsFunc(inboxForwardSourceLinks(it), func(link string) bool {
+			_, kind, _ := normalizeTaskLinkURL(link)
+			return kind == todoForwardMatchPR && !slices.Contains(idx.prByURL[link], t.ID)
+		})) {
 			return todoForwardMatch{todo: t, matchKind: todoForwardMatchJudge}, true
 		}
 	}
@@ -845,9 +848,14 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 	}
 
 	reposByTodo := s.loadOpenTodoRepositories(ctx, openIDs)
+	seen, err := s.linkReceipts(ctx, openIDs)
+	if err != nil { // a PR a task removed must not come back to it: a later pass forwards
+		s.logf("inbox: task link receipts could not be read: %v", err)
+		return
+	}
 	idx := newInboxForwardTodoIndex()
 	for _, t := range openTodos {
-		idx.add(t, reposByTodo[t.ID])
+		idx.add(t, reposByTodo[t.ID], repository.ExcludedPRKeys(reposByTodo[t.ID], seen[t.ID], normalizePRKey))
 	}
 	if st, ok := s.store().(chatSentStore); ok {
 		cfg := s.settings(ctx)
@@ -941,6 +949,16 @@ func (s *Service) loadOpenTodoRepositories(ctx context.Context, ids []string) ma
 		}
 	}
 	return out
+}
+
+// linkReceipts reads the link receipts (todoRepositoryLinkReceiptStore) of the named to-dos in one query.
+func (s *Service) linkReceipts(ctx context.Context, ids []string) (map[string][]string, error) {
+	if st, ok := s.store().(interface {
+		ListTodoRepositoryLinkReceipts(context.Context, []string) (map[string][]string, error)
+	}); ok {
+		return st.ListTodoRepositoryLinkReceipts(ctx, ids)
+	}
+	return nil, nil
 }
 
 type todoForwardDelivery struct {

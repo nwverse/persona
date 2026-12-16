@@ -755,7 +755,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 	}
 	isExternalParkPR := externalParkPRURL(held) != "" && externalParkPRURL(held) == triageNormalizePRURL(status.URL)
 	bound, err := s.todoRepositoryBindings(ctx, t.ID)
-	excluded := nonDeliveryPRKeys(bound)
+	excluded := repository.ExcludedPRKeys(bound, nil, normalizePRKey)
 	if err == nil {
 		excluded, err = s.prExclusions(ctx, t.ID, bound)
 	}

@@ -51,53 +51,27 @@ func todoHasActiveAgent(t Todo) bool {
 	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() })
 }
 
-// normalizePRKey returns a canonical comparison key for a PR URL across stage records and repository bindings.
+// normalizePRKey returns a canonical comparison key for a PR URL across stage records, repository bindings and the
+// links Inbox forwarding registers: on a supported code host, a fragment, query or page below the PR names the same PR.
 func normalizePRKey(u string) string {
-	u = strings.TrimSpace(u)
-	if u == "" {
-		return ""
+	if canonical, _, ok := normalizeTaskLinkURL(u); ok {
+		return strings.ToLower(canonical)
 	}
-	if ciPRURL.MatchString(u) {
-		return triageNormalizePRURL(u)
-	}
-	return strings.ToLower(strings.TrimRight(u, "/"))
-}
-
-func nonDeliveryPRKeys(rows []repository.TaskRepository) map[string]bool {
-	_, _, excluded := repository.LinkedDeliveryRefs(rows, normalizePRKey)
-	return excluded
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(u), "/"))
 }
 
 // prExclusions combines explicit non-delivery roles with removal receipts. Receipts and saved URLs use the same
 // normalized comparison so case and trailing slashes cannot turn a retained delivery into a removal. A previously seen
 // URL that is no longer saved must not re-enter through the legacy stage fallback.
 func (s *Service) prExclusions(ctx context.Context, todoID string, bound []repository.TaskRepository) (map[string]bool, error) {
-	excluded := nonDeliveryPRKeys(bound)
-	st, ok := s.store().(todoRepositoryLinkReceiptStore)
-	if !ok {
-		return excluded, nil
-	}
-	seen, err := st.TodoRepositoryLinkReceipts(ctx, todoID)
-	if errors.Is(err, db.ErrTodoNotFound) {
-		return excluded, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	saved := map[string]bool{}
-	for _, row := range bound {
-		for _, link := range row.Links {
-			if key := normalizePRKey(link.CanonicalURL); key != "" {
-				saved[key] = true
-			}
+	var seen []string
+	if st, ok := s.store().(todoRepositoryLinkReceiptStore); ok {
+		var err error
+		if seen, err = st.TodoRepositoryLinkReceipts(ctx, todoID); err != nil && !errors.Is(err, db.ErrTodoNotFound) {
+			return nil, err
 		}
 	}
-	for _, raw := range seen {
-		if key := normalizePRKey(raw); key != "" && !saved[key] {
-			excluded[key] = true
-		}
-	}
-	return excluded, nil
+	return repository.ExcludedPRKeys(bound, seen, normalizePRKey), nil
 }
 
 // todoRepositoryBindings treats absent bindings as legacy data. Other errors must not become delivery evidence.
@@ -153,7 +127,7 @@ func (s *Service) todoPrerequisiteMergedPRs(ctx context.Context, t Todo) ([]stri
 }
 
 func prerequisiteMergedPRs(t Todo, bound []repository.TaskRepository) []string {
-	return prerequisiteMergedPRsExcept(t, bound, nonDeliveryPRKeys(bound))
+	return prerequisiteMergedPRsExcept(t, bound, repository.ExcludedPRKeys(bound, nil, normalizePRKey))
 }
 
 func prerequisiteMergedPRsExcept(t Todo, bound []repository.TaskRepository, excluded map[string]bool) []string {

@@ -1218,15 +1218,33 @@ func prRoleTasks(t *testing.T, sessions ...proto.Session) (*Service, *fakeHub, *
 	return s, f, store, ids
 }
 
-// referencePRs links the PRs to task id as references only.
-func referencePRs(t *testing.T, store *repositorystore.Store, id string, urls ...string) {
+// linkPRs links the PRs to task id in role (delivery or reference).
+func linkPRs(t *testing.T, store *repositorystore.Store, id, role string, urls ...string) {
 	var links []repository.LinkInput
 	for _, u := range urls {
-		links = append(links, repository.LinkInput{URL: u, Role: repository.LinkRoleReference})
+		links = append(links, repository.LinkInput{URL: u, Role: role})
 	}
 	if _, _, err := store.ImportTodoRepositoryLinkDetails(t.Context(), id, links, "explicit"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// forwardInboxNow runs a forwarding pass once any the Inbox started in the background has finished, and keeps others out.
+func forwardInboxNow(s *Service) {
+	s.inbox.forwarding.Lock()
+	defer s.inbox.forwarding.Unlock()
+	s.forwardInboxToTodos(context.Background())
+}
+
+// forwardReceipts are the forwarding receipts of the Inbox items, by kind@id.
+func forwardReceipts(s *Service) map[string]*InboxTodoForward {
+	out := map[string]*InboxTodoForward{}
+	s.inbox.mu.Lock()
+	defer s.inbox.mu.Unlock()
+	for _, it := range s.inbox.items {
+		out[cmp.Or(it.Kind, "?")+"@"+it.ID] = it.TodoForward
+	}
+	return out
 }
 
 // sentBySession is what each Agent session was sent so far.
@@ -1247,7 +1265,7 @@ func TestPREventsRouteOnlyToTheDeliveringTask(t *testing.T) {
 	turnPREventsRouteOn(t, s)
 	ctx := t.Context()
 	s.setTaskStage(ctx, ids["delivery"], "review", externalPRSource)
-	referencePRs(t, store, ids["reference"], externalPRSource)
+	linkPRs(t, store, ids["reference"], repository.LinkRoleReference, externalPRSource)
 	for _, role := range roles {
 		if _, err := reviewErr(s, ids[role], externalPRParkArgs(externalPRSource)); err != nil {
 			t.Fatal(err)
@@ -1301,15 +1319,20 @@ func TestPREventsRouteOnlyToTheDeliveringTask(t *testing.T) {
 }
 
 // With Inbox forwarding and Inbox signals on, a PR's Inbox events reach only the task delivering it (12): not a task
-// that only references a PR (12, 13), nor one that only waits on a PR (14), which its PR event alone wakes.
+// that only references a PR (12, 13 and a merge request its stage names with a fragment), even when a judgement linked
+// its thread to that task; nor one that only waits on a PR (14), which its PR event alone wakes, or whose review linked
+// another PR (15).
 func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 	s, f, store, ids := prRoleTasks(t, prWorker("delivery"), prWorker("reference"), prWorker("waiter"))
 	ctx, pr := t.Context(), func(n int) string { return fmt.Sprintf("https://github.com/example/app/pull/%d", n) }
+	const mergeRequest = "https://gitlab.com/example/app/-/merge_requests/16"
 	forwardInbox(t, s, f, nil)
 	turnInboxSignalsOn(t, s)
 	s.setTaskStage(ctx, ids["delivery"], "review", pr(12))
-	referencePRs(t, store, ids["reference"], pr(12), pr(13))
-	if _, err := reviewErr(s, ids["waiter"], externalPRParkArgs(pr(14))); err != nil {
+	linkPRs(t, store, ids["reference"], repository.LinkRoleReference, pr(12), pr(13), mergeRequest)
+	park := externalPRParkArgs(pr(14))
+	park["link"] = pr(15)
+	if _, err := reviewErr(s, ids["waiter"], park); err != nil {
 		t.Fatal(err)
 	}
 	unreviewed, now := false, time.Now().UTC()
@@ -1322,14 +1345,12 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 		return &InboxItem{ID: fmt.Sprintf("github:pr%d", n), Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer",
 			Last: "c1", UpdatedAt: now, Connector: &InboxConnector{Thread: fmt.Sprintf("example/app#%d", n), URL: pr(n) + "#issuecomment-1"}}
 	}
-	putItems(s, comment(13), comment(14))
-	s.forwardInboxToTodos(ctx)
-	receipts := map[string]*InboxTodoForward{}
-	s.inbox.mu.Lock()
-	for _, it := range s.inbox.items {
-		receipts[cmp.Or(it.Kind, "?")+"@"+it.ID] = it.TodoForward
-	}
-	s.inbox.mu.Unlock()
+	judged, onMR := comment(13), comment(16)
+	judged.Agent, onMR.Connector.URL = &InboxAgent{State: AgentSkipped, TodoID: ids["reference"], TaskMatchOf: "c1", TaskMatchHigh: true}, mergeRequest+"#note_2"
+	s.setTaskStage(ctx, ids["reference"], "review", mergeRequest+"#note_1")
+	putItems(s, judged, comment(14), comment(15), onMR)
+	forwardInboxNow(s)
+	receipts := forwardReceipts(s)
 	t.Run("conflict", func(t *testing.T) {
 		var got []string
 		for key, r := range receipts {
@@ -1342,9 +1363,13 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 		}
 	})
 	t.Run("reference and waited PRs", func(t *testing.T) {
-		r13, r14, sent := receipts[KindMention+"@github:pr13"], receipts[KindMention+"@github:pr14"], sentBySession(f)
-		if r13 != nil || r14 != nil || len(sent["reference"])+len(sent["waiter"]) != 0 {
-			t.Fatalf("a PR the task does not deliver was forwarded: %+v, %+v, sent %q", r13, r14, sent)
+		for n := 13; n <= 16; n++ {
+			if r := receipts[fmt.Sprintf("%s@github:pr%d", KindMention, n)]; r != nil {
+				t.Errorf("a comment on %d, which no task here delivers, was forwarded: %+v", n, r)
+			}
+		}
+		if sent := sentBySession(f); len(sent["reference"])+len(sent["waiter"]) != 0 {
+			t.Errorf("tasks that do not deliver the PRs were sent %q", sent)
 		}
 	})
 	t.Run("thread linked to the waiting task", func(t *testing.T) {
@@ -1386,6 +1411,60 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 			t.Fatalf("an earlier conflict wake reads as a review: %q", got)
 		}
 	})
+}
+
+// A PR a task removed is no longer its own, even when a review of the task linked it or its stage still names it (the
+// cleanup after the removal has not run): no comment on it reaches the task, and its conflict reaches the task that
+// delivers it now.
+func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
+	for i, name := range []string{"removed after a review linked it", "made a reference, then removed", "removed, stage not cleaned yet"} {
+		demote, stale := i == 1, i == 2
+		t.Run(name, func(t *testing.T) {
+			s, f, store, ids := prRoleTasks(t, prWorker("former"), prWorker("delivery"))
+			ctx, pr := t.Context(), "https://github.com/example/app/pull/21"
+			forwardInbox(t, s, f, nil)
+			s.setTaskStage(ctx, ids["former"], "review", pr)
+			linkPRs(t, store, ids["former"], repository.LinkRoleDelivery, pr)
+			if _, err := reviewErr(s, ids["former"], map[string]any{"verdict": "rework", "note": "Answer the review.", "link": pr}); err != nil {
+				t.Fatal(err)
+			}
+			relink := func(links ...repository.LinkInput) {
+				set, err := store.TodoRepositories(ctx, ids["former"])
+				in := repository.LinksInput{ExpectedRevision: &set.Revision, Links: append([]repository.LinkInput{}, links...)}
+				if err == nil && stale {
+					_, err = store.SetTodoRepositoryLinks(ctx, ids["former"], set.Repositories[0].RepoID, in)
+				} else if err == nil {
+					_, err = s.setTodoRepositoryLinks(ctx, ids["former"], set.Repositories[0].RepoID, in)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if demote {
+				relink(repository.LinkInput{URL: pr, Role: repository.LinkRoleReference})
+			}
+			relink()
+			now := time.Now().UTC()
+			putItems(s, &InboxItem{ID: "github:pr21", Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer", Last: "c1",
+				UpdatedAt: now, Connector: &InboxConnector{Thread: "example/app#21", URL: pr + "#issuecomment-1"}})
+			forwardInboxNow(s)
+			s.setTaskStage(ctx, ids["delivery"], "review", pr)
+			linkPRs(t, store, ids["delivery"], repository.LinkRoleDelivery, pr)
+			s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{21: {State: "open", HeadOID: "head", BaseOID: "base", Own: true, Conflicts: true}}}
+			s.sweepPRStatuses(ctx, now)
+			forwardInboxNow(s)
+			conflict, receipts := false, forwardReceipts(s)
+			for key, r := range receipts {
+				if r != nil && r.TodoID == ids["former"] {
+					t.Errorf("%s on the PR the task removed reached it: %+v", key, r)
+				}
+				conflict = conflict || strings.HasPrefix(key, "review_conflict@") && r != nil && r.TodoID == ids["delivery"] && r.Status == TodoForwardSent
+			}
+			if !conflict {
+				t.Errorf("the task delivering the PR now did not get its conflict: %v", receipts)
+			}
+		})
+	}
 }
 
 func TestPRFeedbackInlineReviewsAfterApproval(t *testing.T) {

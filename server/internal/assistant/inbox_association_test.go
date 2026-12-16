@@ -18,11 +18,11 @@ func TestInboxAssociationRegisteredLinkPrecedesWaitingLink(t *testing.T) {
 	idx := newInboxForwardTodoIndex()
 	idx.add(Todo{ID: "registered"}, []repository.TaskRepository{
 		{Links: []repository.TaskLink{{CanonicalURL: source, Kind: "merge_request"}}},
-	})
+	}, nil)
 	now := time.Now()
 	idx.add(Todo{ID: "waiting", Phase: assistantwire.TaskPhaseWaiting, runtimeAt: now.Add(-time.Minute),
 		WaitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
-			Target: assistantwire.TaskWaitTarget{Ref: source}}}, nil)
+			Target: assistantwire.TaskWaitTarget{Ref: source}}}, nil, nil)
 	it := InboxItem{Connector: &InboxConnector{URL: source + "#note-1"}, UpdatedAt: now}
 	if m, ok := idx.match(&it); !ok || m.todo.ID != "registered" {
 		t.Fatalf("registered object should win over the same waiting object: %+v, %v", m, ok)
