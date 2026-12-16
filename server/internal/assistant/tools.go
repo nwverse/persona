@@ -15,7 +15,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/actionbatch"
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
@@ -99,6 +101,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 			tools[i].Description, tools[i].InputSchema = tr.Description, tr.InputSchema
 		}
 	}
+	tools = append(tools, toolsNamed(actionbatchhost.Tools())...)
 	// The history importer's tools are listed while its module is in the build and switched on. The importer's own
 	// readiness is not a listing gate: a module that is on but not started yet still owns these names, and a call
 	// before it starts answers its own module-state refusal.
@@ -225,7 +228,8 @@ func (s *Service) appTool(ctx context.Context, app string, call ToolCall, args j
 	return res
 }
 
-func (s *Service) runTool(ctx context.Context, machine, self, name string, args json.RawMessage) (string, error) {
+func (s *Service) runTool(ctx context.Context, machine, self, name string, args json.RawMessage) (res string, err error) {
+	defer func() { s.tasks.sendFailures.ObserveToolCall(self, name, args, res, err, time.Now()) }()
 	if slices.Contains(healthToolNames, name) && s.agentCallerSpace(ctx, machine, self) != SpaceHealth {
 		return "", errors.New(name + " is only available in a known Health conversation")
 	}
@@ -270,6 +274,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolAskUser(ctx, machine, self, args)
 	case "ask_user_withdraw":
 		return s.toolAskUserWithdraw(ctx, machine, self, args)
+	case actionbatch.Tool:
+		if s.isInboxOrigin(ctx, machine, self, false) {
+			return "", errors.New("Inbox cannot propose external sends")
+		}
+		return s.fleet.batchDelivery.Propose(ctx, s.lang(ctx), machine, self, args, s.devs, s.nodeCall, s.waitInteraction)
 	case ownerActionPrepareTool:
 		return s.toolOwnerActionPrepare(ctx, machine, self, args)
 	case "view_show", "view_update", "view_get":
@@ -714,7 +723,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				if strings.TrimSpace(a.ResumeTodoID) != "" {
 					return "", errors.New("todo_id on agent_send only works with resume: send again with resume true and resume_why")
 				}
-				return "", stoppedRefusal(c)
+				return "", taskapp.StoppedRefusal(agentLabel(c))
 			}
 			resume = cleanWhy(a.ResumeWhy)
 			if resume == "" && s.modelLedOrchestration(ctx) {
