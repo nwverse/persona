@@ -907,19 +907,57 @@ func uniqReadOnlyOperands(args []shellWord) ([]shellWord, bool) {
 	return paths, true
 }
 
+var rgLongBool = map[string]bool{
+	"--line-number": true, "--no-line-number": true, "--with-filename": true, "--no-filename": true,
+	"--ignore-case": true, "--case-sensitive": true, "--smart-case": true, "--fixed-strings": true,
+	"--invert-match": true, "--word-regexp": true, "--line-regexp": true, "--count": true,
+	"--count-matches": true, "--files-with-matches": true, "--files-without-match": true,
+	"--only-matching": true, "--quiet": true, "--no-messages": true, "--hidden": true,
+	"--no-ignore": true, "--no-ignore-vcs": true, "--no-ignore-dot": true, "--no-ignore-global": true,
+	"--no-ignore-parent": true, "--no-require-git": true, "--multiline": true, "--multiline-dotall": true,
+	"--pcre2": true, "--heading": true, "--no-heading": true, "--column": true, "--vimgrep": true,
+	"--json": true, "--stats": true, "--null": true, "--null-data": true, "--trim": true,
+	"--text": true, "--binary": true, "--no-config": true, "--one-file-system": true,
+	"--passthrough": true, "--glob-case-insensitive": true, "--include-zero": true,
+	"--byte-offset": true, "--pretty": true, "--max-columns-preview": true,
+	"--no-context-separator": true, "--line-buffered": true, "--block-buffered": true,
+	"--files": true, "--follow": true, "--search-zip": true, "--unrestricted": true,
+	"--no-unicode": true, "--crlf": true, "--mmap": true, "--no-mmap": true,
+}
+
+// rgArgUnconsumed reports whether args[i] cannot have been consumed as the value of args[i-1].
+func rgArgUnconsumed(args []string, i int, shortBool string) bool {
+	if i == 0 {
+		return true
+	}
+	prev := args[i-1]
+	if !strings.HasPrefix(prev, "-") || prev == "-" {
+		return true
+	}
+	if strings.HasPrefix(prev, "--") {
+		return strings.Contains(prev, "=") || rgLongBool[prev]
+	}
+	return len(prev) > 1 && allShortFlagsIn(prev, shortBool)
+}
+
 func readOnlyGrepArgs(args []string) bool {
 	const rgShortBool = "nNHIisSFvwxcloqUPua0bp.Lhz"
+	prevConsumed := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--" {
+		canParse := prevConsumed || rgArgUnconsumed(args, i, rgShortBool)
+		prevConsumed = false
+		if arg == "--" && canParse {
 			return true
 		}
-		if arg == "-e" || arg == "--regexp" {
+		if (arg == "-e" || arg == "--regexp") && canParse {
 			i++
+			prevConsumed = true
 			continue
 		}
-		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && arg[len(arg)-1] == 'e' && allShortFlagsIn(arg[:len(arg)-1], rgShortBool) {
+		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && arg[len(arg)-1] == 'e' && canParse && allShortFlagsIn(arg[:len(arg)-1], rgShortBool) {
 			i++
+			prevConsumed = true
 			continue
 		}
 		flag, _, inline := strings.Cut(arg, "=")
