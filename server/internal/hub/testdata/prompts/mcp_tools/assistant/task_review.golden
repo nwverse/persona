@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "Replies: evidence.wake_on. persona-work references/task-review.md 方案/建议：开落地子待办或发卡问是否落地。",
+  "description": "evidence.wake_on. persona-work references/task-review.md 方案/建议：开落地子待办或发卡问是否落地。",
   "input_schema": {
     "type": "object",
     "required": [
@@ -23,7 +23,7 @@
             },
             "url": {
               "type": "string",
-              "description": "Public HTTP(S) or absolute .md/.markdown/.txt (file:// OK) under manager scratch, artifact root or owner .scratch only. Private task copy + page. Invalid/missing paths fail."
+              "description": "Public HTTP(S) or absolute .md/.markdown/.txt (file://) under manager scratch/artifact root/owner .scratch only. Private copy+page or fail."
             }
           }
         }
@@ -103,7 +103,7 @@
       },
       "quality_defect": {
         "type": "boolean",
-        "description": "substantive_new: missed existing criterion or worker-caused defect"
+        "description": "substantive_new: missed check/worker fault"
       },
       "checks": {
         "type": "array",
@@ -115,7 +115,7 @@
           "properties": {
             "criterion": {
               "type": "string",
-              "description": "exact/unique prefix… or 1-based done_when index"
+              "description": "exact/unique prefix… or index(1+)"
             },
             "index": {
               "type": "integer",
@@ -172,7 +172,7 @@
       },
       "note": {
         "type": "string",
-        "description": "Rework in Chinese, else note. reason=1 sentence"
+        "description": "Chinese rework. 1-sentence reason"
       },
       "outcome": {
         "type": "string",
@@ -225,15 +225,14 @@
           "external_event",
           "date"
         ],
-        "description": "parked: required. someone_else: prefer wake_on"
+        "description": "parked req. someone_else: prefer wake_on. until max 14d unless date+evidence.target=matching RFC3339 owner decision ID"
       },
       "until": {
-        "type": "string",
-        "description": "14d max unless waiting_on=date + evidence.target=owner decision ID for same RFC3339 date"
+        "type": "string"
       },
       "recheck_url_if_approval_required": {
         "type": "string",
-        "description": "job URL + until"
+        "description": "job URL+until"
       },
       "link": {
         "type": "string"
@@ -243,7 +242,7 @@
       },
       "prior_decision": {
         "type": "string",
-        "description": "owner decision/date or none. new_context=delta"
+        "description": "owner/date or none. new_context=Δ"
       },
       "new_context": {
         "type": "string"
@@ -310,7 +309,7 @@
             }
           }
         },
-        "description": "recommended first. grants_execute=default writes"
+        "description": "best first. grants_execute=default writes"
       },
       "cost_of_waiting": {
         "type": "string",
@@ -324,7 +323,7 @@
       },
       "deadline": {
         "type": "string",
-        "description": "reversible only. can_wait=to briefing"
+        "description": "if reversible. can_wait=briefing"
       },
       "also_done": {
         "type": "array",
@@ -335,20 +334,19 @@
       },
       "withdraw_needs_user": {
         "type": "boolean",
-        "description": "silent close"
+        "description": "silent"
       },
       "delivery_review_key": {
         "type": "string",
-        "description": "changed delivery"
+        "description": "redelivery"
       },
       "user_check": {
-        "type": "boolean",
-        "description": "owner Pass"
+        "type": "boolean"
       },
       "deferred_scope": {
         "type": "string",
         "maxLength": 600,
-        "description": "accepted only"
+        "description": "accepted only. user_check=owner Pass"
       },
       "follow_up_todo_id": {
         "type": "string"
@@ -440,6 +438,16 @@
                 "minimum": 1,
                 "maximum": 120,
                 "default": 30
+              },
+              "max_wait_s": {
+                "type": "integer",
+                "minimum": -1,
+                "maximum": 2592000
+              },
+              "stall_after_s": {
+                "type": "integer",
+                "minimum": -1,
+                "maximum": 2592000
               },
               "trigger": {
                 "type": "string",
@@ -622,7 +630,7 @@
             }
           }
         },
-        "description": "owner: card ID or needs_user. Read-only watch (Go RE2). ready=PR ready. Group wake_on needs from. reply=exact lark-cli IDs"
+        "description": "owner=card ID/needs_user. ready=PR. Group wake_on needs from. reply=exact lark-cli IDs. Read-only RE2 wake: max_wait_s(0=4h)/stall_after_s(same hash,0=90m),-1=off"
       }
     }
   }

@@ -1,4 +1,4 @@
-Replies: evidence.wake_on. persona-work references/task-review.md{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+evidence.wake_on. persona-work references/task-review.md{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -20,7 +20,7 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
           },
           "url": {
             "type": "string",
-            "description": "Public HTTP(S) or absolute .md/.markdown/.txt (file:// OK) under manager scratch, artifact root or owner .scratch only. Private task copy + page. Invalid/missing paths fail."
+            "description": "Public HTTP(S) or absolute .md/.markdown/.txt (file://) under manager scratch/artifact root/owner .scratch only. Private copy+page or fail."
           }
         }
       }
@@ -64,7 +64,7 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
     },
     "quality_defect": {
       "type": "boolean",
-      "description": "substantive_new: missed existing criterion or worker-caused defect"
+      "description": "substantive_new: missed check/worker fault"
     },
     "checks": {
       "type": "array",
@@ -72,7 +72,7 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
         "type": "object",
         "required": ["met"],
         "properties": {
-          "criterion": {"type": "string", "description": "exact/unique prefix… or 1-based done_when index"},
+          "criterion": {"type": "string", "description": "exact/unique prefix… or index(1+)"},
           "index": {"type": "integer", "minimum": 1},
           "met": {"type": "boolean"},
           "evidence": {"type": "string"},
@@ -82,7 +82,7 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
     },
     "note": {
       "type": "string",
-      "description": "{{if eq .Lang "en"}}Rework in English, else note. reason=1 sentence{{else if eq .Lang `ja`}}rework は日本語の指示、他はメモ。reason は1文{{else}}Rework in Chinese, else note. reason=1 sentence{{end}}"
+      "description": "{{if eq .Lang "en"}}English rework. 1-sentence reason{{else if eq .Lang `ja`}}rework は日本語の指示、他はメモ。reason は1文{{else}}Chinese rework. 1-sentence reason{{end}}"
     },
     "outcome": {
       "type": "string",
@@ -110,15 +110,14 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
     "waiting_on": {
       "type": "string",
       "enum": ["someone_else", "external_event", "date"],
-      "description": "parked: required. someone_else: prefer wake_on"
+      "description": "parked req. someone_else: prefer wake_on. until max 14d unless date+evidence.target=matching RFC3339 owner decision ID"
     },
     "until": {
-      "type": "string",
-      "description": "14d max unless waiting_on=date + evidence.target=owner decision ID for same RFC3339 date"
+      "type": "string"
     },
     "recheck_url_if_approval_required": {
       "type": "string",
-      "description": "job URL + until"
+      "description": "job URL+until"
     },
     "link": {
       "type": "string"
@@ -128,7 +127,7 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
     },
     "prior_decision": {
       "type": "string",
-      "description": "owner decision/date or none. new_context=delta"
+      "description": "owner/date or none. new_context=Δ"
     },
     "new_context": {
       "type": "string"
@@ -160,7 +159,7 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
           }
         }
       },
-      "description": "recommended first. grants_execute=default writes"
+      "description": "best first. grants_execute=default writes"
     },
     "cost_of_waiting": {
       "type": "string",
@@ -174,7 +173,7 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
     },
     "deadline": {
       "type": "string",
-      "description": "reversible only. can_wait=to briefing"
+      "description": "if reversible. can_wait=briefing"
     },
     "also_done": {
       "type": "array",
@@ -183,17 +182,16 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
     },
     "withdraw_needs_user": {
       "type": "boolean",
-      "description": "silent close"
+      "description": "silent"
     },
-    "delivery_review_key": { "type":"string", "description":"changed delivery" },
+    "delivery_review_key": { "type":"string", "description":"redelivery" },
     "user_check": {
-      "type": "boolean",
-      "description": "owner Pass"
+      "type": "boolean"
     },
     "deferred_scope": {
       "type": "string",
       "maxLength": 600,
-      "description": "accepted only"
+      "description": "accepted only. user_check=owner Pass"
     },
     "follow_up_todo_id": { "type": "string" },
     "follow_up_mode": {
@@ -232,6 +230,8 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
             "command": {"type": "string", "maxLength": 4096},
             "interval_s": {"type": "integer", "minimum": 60, "default": 300},
             "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
+            "max_wait_s": {"type": "integer", "minimum": -1, "maximum": 2592000},
+            "stall_after_s": {"type": "integer", "minimum": -1, "maximum": 2592000},
             "trigger": {"type": "string", "enum": ["exit_code", "changed", "match", "match_any", "match_regex"]},
             "exit_code": {"type": "integer", "enum": [0, 1]},
             "match": {"type": "string", "maxLength": 2048, "description": "{{template "shared/watch_match" .}}"},
@@ -286,7 +286,7 @@ Replies: evidence.wake_on. persona-work references/task-review.md{{template "sha
           }
         }
       },
-      "description": "owner: card ID or needs_user. Read-only watch (Go RE2). ready=PR ready. Group wake_on needs from. reply=exact lark-cli IDs"
+      "description": "owner=card ID/needs_user. ready=PR. Group wake_on needs from. reply=exact lark-cli IDs. Read-only RE2 wake: max_wait_s(0=4h)/stall_after_s(same hash,0=90m),-1=off"
     }
   }
 }

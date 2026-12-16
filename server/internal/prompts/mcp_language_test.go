@@ -461,9 +461,9 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 	}
 }
 
-// Keep the pre-compression contract independent of localized guidance.
+// Pin the contract including both watch bounds, independent of localized guidance.
 func TestTaskReviewSchemaContract(t *testing.T) {
-	const want = "f2f4834692411934b27f9a7fbdccb0a76026cb1d89e63bc167aef98ae29cdd32"
+	const want = "289f10bd61e6e2502f32cdc5701484d3809aba1537e530a3968dfe4d285ac147"
 	var strip func(any)
 	strip = func(v any) {
 		switch x := v.(type) {
@@ -480,7 +480,18 @@ func TestTaskReviewSchemaContract(t *testing.T) {
 	}
 	for _, lang := range []string{"", "en", "zh-Hans", "ja"} {
 		var schema any
-		if err := json.Unmarshal(Tool("task_review", lang).InputSchema, &schema); err != nil {
+		tool := Tool("task_review", lang)
+		if lang == "" {
+			raw, err := json.Marshal(map[string]any{"name": tool.Name, "description": tool.Description, "input_schema": tool.InputSchema})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("task_review: %d bytes", len(raw))
+			if len(raw) > 7120 {
+				t.Errorf("task_review exceeds 7120 bytes")
+			}
+		}
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
 			t.Fatal(err)
 		}
 		strip(schema)
