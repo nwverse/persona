@@ -689,3 +689,54 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 		t.Fatalf("disabled extension memory.changed notified=%d, want %d", notified, beforeNotified)
 	}
 }
+
+type sceneCaller struct {
+	requests []wire.MemoryEntriesParams
+	reject   error
+}
+
+func (c *sceneCaller) Call(_ context.Context, _ string, params, out any) error {
+	p := params.(wire.MemoryEntriesParams)
+	c.requests = append(c.requests, p)
+	if p.Query != "" && c.reject != nil {
+		return c.reject
+	}
+	*(out.(*json.RawMessage)) = json.RawMessage(`{"entries":[{"id":"a","text":"a","status":"active","speaker_verified":false,"where":{"mode":"limited","places":[{"kind":"project","id":"demo"}]},"layer":"stance","domain":"work","topic":"demo","source_ref":"doc:a","updated_at":"2026-01-01T00:00:00Z"}],"tagged":true,"has_more":false}`)
+	return nil
+}
+func TestMemorySceneStrictFallbackAndRestart(t *testing.T) {
+	for _, err := range []error{&rpc.Error{Code: "invalid", Message: "unsupported"}, errors.New("json: unknown field query")} {
+		gen := uint64(1)
+		tracker := memorySourcesTracker{procGen: func(*hubExtension) uint64 { return gen }}
+		hp := &hubExtension{}
+		c := &sceneCaller{reject: err}
+		p := wire.MemoryEntriesParams{Space: "team", Domain: "work", Projects: []string{"demo"}, Layers: []string{"stance"}, Query: "demo"}
+		read := func() MemorySourceRead {
+			r := MemorySourceRead{Contribution: "memory"}
+			if !tracker.readScene(t.Context(), hp, gen, c, memoryTestBounds(), p, &r) {
+				r.Pages, r.Err = readMemoryPages(t.Context(), c, r.Contribution, memoryTestBounds())
+			}
+			if r.Err != nil || len(r.Pages) != 1 {
+				t.Fatal(r.Err)
+			}
+			return r
+		}
+		read()
+		read()
+		if len(c.requests) != 3 || c.requests[0].Space != "team" || len(c.requests[0].Layers) != 1 || len(c.requests[0].Projects) != 1 || c.requests[0].Domain != "work" {
+			t.Fatal(c.requests)
+		}
+		for _, req := range c.requests[1:] {
+			b, _ := json.Marshal(req)
+			if string(b) != `{"contribution":"memory","limit":200}` {
+				t.Fatal(string(b))
+			}
+		}
+		gen++
+		c.reject = nil
+		e := read().Pages[0].Entries[0]
+		if c.requests[3].Query != "demo" || e.SpeakerVerified == nil || *e.SpeakerVerified || e.Where.Places[0].ID != "demo" || e.Domain != "work" || e.Layer != "stance" || e.Topic != "demo" || e.SourceRef != "doc:a" || e.UpdatedAt == "" {
+			t.Fatal(e)
+		}
+	}
+}

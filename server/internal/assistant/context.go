@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
@@ -34,6 +35,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		return ContextResult{}
 	}
 	firstAfterClear, _ := ctx.Value(directionClearFirstTurnKey{}).(bool)
+	if p.RecoveryOnly || firstAfterClear {
+		s.live.standing.Reset(p.MachineID, p.SessionID)
+	}
 	if p.RecoveryOnly {
 		if firstAfterClear {
 			return ContextResult{}
@@ -179,6 +183,7 @@ type contextState struct {
 	snapping            chan struct{} // closed when the snapshot being taken is in
 	rev                 contextRevisions
 	turnRecall          memrecall.TurnRecallLedger
+	standing            memoryapp.Pins
 	phone               livesnapshot.PhoneActivity
 	profiles            sync.Map // session id → the prompt profile notePromptProfile last logged for it
 }

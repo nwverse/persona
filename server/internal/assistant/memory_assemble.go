@@ -34,14 +34,15 @@ const (
 	memoryExtensionStandingDefault = 4096
 	// Most an extension may state while the owner's choice is below it; a larger choice raises the cap to itself.
 	memoryExtensionStandingMost = 8192
-	// Largest owner tier and stated-budget cap (32768).
-	memoryExtensionStandingCeiling = 32768
+	// Higher saved choices remain readable during rolling upgrades.
+	memoryExtensionStandingCeiling = 4096
 	// Ledger pages read newest first; older entries would not fit before newer ones.
 	memoryAssemblePages = 10
 )
 
 // assembleFor is where entries go.
 type assembleFor struct {
+	Scene             memoryapp.Scene
 	Role              assembleRole
 	Space             string
 	SpaceKnown        bool
@@ -131,7 +132,7 @@ func entryScene(info infoUse, f assembleFor) scene {
 
 // entryCarried: entry e, of info, goes where f says, by usage's rule for its scene.
 func entryCarried(e proto.AssistantEntry, info infoUse, f assembleFor) bool {
-	if !memoryapp.EntryApplicable(e, f.MemoryCheck, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryTodoClosed) {
+	if !f.Scene.Applicable(e, f.Role == assembleStanding, f.MemoryCheck, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryTodoClosed) {
 		return false
 	}
 	switch usage(info, entryScene(info, f), extensionGrant{}) {
@@ -140,7 +141,7 @@ func entryCarried(e proto.AssistantEntry, info infoUse, f assembleFor) bool {
 		return f.Role != assembleInbox || memoryapp.EntryRelevant(e, f.Query)
 	case usageRelevant:
 		return f.Role == assembleRecall || f.Role == assembleHandOffRules ||
-			(f.Role == assembleStanding && e.Scope.Personal) ||
+			(f.Role == assembleStanding && (e.Scope.Personal || strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix) && (f.Scene.Domain != "" || e.Where != nil))) ||
 			(f.Role == assembleHandOff && memoryapp.EntryRelevant(e, f.Query))
 	case usageMinimal: // sensitive, elsewhere: recalled when on topic, never standing
 		return f.Role == assembleRecall && memoryapp.OnTopic(info.Categories, info.Known, f.TopicKnown, f.Topic)
@@ -182,7 +183,7 @@ func (s *Service) assembleMemory(ctx context.Context, f assembleFor, p proto.Ass
 		ext = ext.standingOnly()
 	}
 	f.ExtensionStanding = ext.standingBudget(s.memoryExtensionStandingBytes(ctx))
-	all, info := s.memorySources(ctx, entries, ext)
+	all, info := s.memorySources(ctx, entries, ext, f)
 	if len(all) == 0 {
 		return assembled{}, err
 	}
@@ -211,9 +212,7 @@ func (s *Service) memoryHandoffStandingOn(ctx context.Context) bool {
 
 // checkMemoryApplicability fills place/role/time facts and returns off; space is an optional read value, project overrides for a task.
 func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, session, role, project string, space ...string) {
-	if !s.memoryApplicabilityOn(ctx) {
-		return
-	}
+	check := s.memoryApplicabilityOn(ctx)
 	physical := session
 	if session != "" {
 		session = s.logicalSessionRoot(ctx, session)
@@ -240,10 +239,20 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	if project == "" && role == "leader" && session != "" {
 		project, _ = s.leaderBoundProject(ctx, session)
 	}
-	f.MemoryCheck, f.MemoryMain, f.MemoryRole = true, role == "main", role
+	p := s.spaceProfile(ctx, sp)
+	f.Scene.Space, f.Scene.Domain, f.Scene.Projects, f.Scene.Assembly, f.Scene.Query = sp, p.Domain, p.Projects, p.Assembly, f.Query
+	if project != "" {
+		f.Scene.Projects = []string{project}
+	} else if len(p.Projects) > 0 {
+		project = p.Projects[0]
+	}
+	f.MemoryCheck, f.MemoryMain, f.MemoryRole = check, role == "main", role
 	f.MemoryPlace = memoryapp.CurrentPlace(memoryapp.SystemPersona, sp, project, session)
-	f.MemoryNow = time.Now().In(s.location(ctx))
 	f.MemoryLang = answerLanguage(s.hello(ctx).Locale)
+	if !check {
+		return
+	}
+	f.MemoryNow = time.Now().In(s.location(ctx))
 	f.MemoryTodoClosed = func(ref string) bool {
 		if ref == "" {
 			return false

@@ -15,9 +15,14 @@ var errSupervisor = errors.New(`supervisor: a conversation id ("" for none), wit
 
 // Record is one space profile's configuration data as plain text fields.
 type Record struct {
-	Slug        string
-	DirName     string
-	WorkDirRoot string
+	Domain            string
+	Projects          []string
+	ContextMode       string
+	SupervisionPolicy string
+	Assembly          string
+	Slug              string
+	DirName           string
+	WorkDirRoot       string
 }
 
 // Catalog accumulates state directory names, an optional custom data directory, and registered space profiles before

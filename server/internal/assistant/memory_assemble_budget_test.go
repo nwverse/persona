@@ -113,17 +113,17 @@ func TestMemoryExtensionStandingOverBudget(t *testing.T) {
 	}
 }
 
-// A stated budget holds up to 8192; none or 0 uses the owner default (4096).
+// A stated budget holds up to 4096; none or 0 uses the owner default (4096).
 func TestMemoryExtensionStandingBudgetStated(t *testing.T) {
 	ext := budgetEntries(memoryExtensionIDPrefix+"qa-", 20, 500) // 10000 bytes
 	for _, c := range []struct {
 		stated, kept int
 	}{
-		{0, 8},      // 4096: 8 of 500
-		{1000, 2},   // 1000: 2
-		{6144, 12},  // 6144: 12
-		{8192, 16},  // 8192: 16
-		{20000, 16}, // capped at 8192
+		{0, 8},    // 4096: 8 of 500
+		{1000, 2}, // 1000: 2
+		{6144, 8},
+		{8192, 8},
+		{20000, 8},
 	} {
 		b := memoryExtensionBatch{StandingBytes: c.stated}
 		f := standingMain

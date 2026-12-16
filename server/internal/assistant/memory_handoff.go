@@ -21,10 +21,6 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		s.logf("task %s: memory: %v", t.TodoID, err)
 	}
 	ext := s.memoryExtensionEntries(ctx, personal)
-	all, info := s.memorySources(ctx, entries, ext)
-	if len(all) == 0 {
-		return assembled{}
-	}
 	rulesOn := memoryapp.HandoffRulesOn(s.memoryApplicabilityOn(ctx), s.memoryHandoffStandingOn(ctx))
 	project := t.Project
 	if rulesOn && strings.TrimSpace(project) == "" {
@@ -45,6 +41,10 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	}
 	if t.OwnerStarted && t.Parent == "" && len(t.MemoryTopic) > 0 {
 		f.Topic, f.TopicKnown = t.MemoryTopic, true
+	}
+	all, info := s.memorySources(ctx, entries, ext, f)
+	if len(all) == 0 {
+		return assembled{}
 	}
 	if !rulesOn {
 		a := assembleEntries(all, f, info)

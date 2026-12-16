@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -63,6 +64,9 @@ var sectionCount = lazyre.New(` \d+ 个$`)
 // calendar: no more meetings today", "Following (3):" and "Following: nothing", "Lark unread chats 3 (…)" and
 // "Lark unread chats 4 (…)" (all in Chinese).
 func sectionKey(line string) string {
+	if strings.HasPrefix(line, "- Memory (") {
+		return "- Memory"
+	}
 	if strings.HasPrefix(line, englishTopicsSection+" (") {
 		return englishTopicsSection
 	}
@@ -91,6 +95,9 @@ const (
 // rowIDs identifies rows by their to-do ID, label, knowledge path, rendered topic text, or rendered decision text.
 // TestSnapshotRowIDs exercises the templates that produce the section keys and rows.
 var rowIDs = map[string]func(row string) string{
+	"- 记忆":                         nodekit.MemoryRowID,
+	"- Memory":                     nodekit.MemoryRowID,
+	"- 記憶":                         nodekit.MemoryRowID,
 	"- Agents":                     rowLabel,
 	"- 优先显示的开放任务详情":                rowTodo,
 	"- 这个对话派出或督办的任务":               rowTodo,
@@ -181,40 +188,7 @@ func isLeaderDecisionsSection(key string) bool {
 	return key == chineseLeaderDecisionsSection || key == englishLeaderDecisionsSection || key == japaneseLeaderDecisionsSection
 }
 
-// sectionRows is a section's heading line and its rows: each indented line, with the lines indented deeper under it.
-func sectionRows(text string) (head string, rows []string) {
-	head, rest, _ := strings.Cut(text, "\n")
-	indent := -1
-	for line := range strings.SplitSeq(rest, "\n") {
-		if line == "" {
-			continue
-		}
-		n := len(line) - len(strings.TrimLeft(line, " \t"))
-		if indent < 0 {
-			indent = n
-		}
-		if n > indent && len(rows) > 0 {
-			rows[len(rows)-1] += "\n" + line
-			continue
-		}
-		rows = append(rows, line)
-	}
-	return head, rows
-}
-
-// idsOf are the ids of rows, ok when each has one of its own that a list of ids can hold ("；" separates them).
-func idsOf(rows []string, id func(string) string) (ids []string, ok bool) {
-	taken := make(map[string]bool, len(rows))
-	for _, r := range rows {
-		k := id(r)
-		if k == "" || taken[k] || strings.Contains(k, "；") {
-			return nil, false
-		}
-		taken[k] = true
-		ids = append(ids, k)
-	}
-	return ids, true
-}
+func sectionRows(text string) (string, []string) { return nodekit.SectionRows(text) }
 
 // snapshotRowIDs pairs knowledge items with their group headings and validates the shape of knowledge and topic
 // sections. Omitted sections, empty groups and incomplete or ambiguous lists must be sent whole.
@@ -251,7 +225,7 @@ func snapshotRowIDs(key, text string) (head string, rows, ids []string, ok bool)
 		}
 		rows = grouped
 	}
-	ids, ok = idsOf(rows, id)
+	ids, ok = nodekit.RowIDs(rows, id)
 	if ok && isTopicsSection(key) {
 		trailer := slices.Index(ids, topicTrailerID)
 		ok = len(rows) > 0 && (trailer == -1 || trailer > 0 && trailer == len(rows)-1)
@@ -400,7 +374,7 @@ func changedSection(s snapshotSection, old string) (section prompts.TurnSection,
 		delta, ok = rowDelta(s.key, old, s.text)
 		skip = delta.Text == "" && len(delta.Rows) == 0 && len(delta.Removed) == 0
 	}
-	if ok && (skip || turnSectionLen(delta) < turnSectionLen(whole)) {
+	if ok && (skip || s.key == "- 记忆" || s.key == "- Memory" || s.key == "- 記憶" || turnSectionLen(delta) < turnSectionLen(whole)) {
 		return delta, skip
 	}
 	return whole, false

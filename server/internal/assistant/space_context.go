@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -56,14 +57,31 @@ func (s *Service) contextSpace(ctx context.Context, p ContextParams, background 
 	return "", false, false
 }
 
+func (s *Service) spaceProfile(ctx context.Context, slug string) spaceprofileadapt.Record {
+	e, _ := s.trackEntryOf(ctx, slug)
+	var seat string
+	if slug != "" {
+		if lead, ok := s.supervisors(ctx).SpaceSupervisorOf(ctx, slug); ok {
+			seat = lead.ID
+		}
+	}
+	c := e.Config
+	p, err := spaceprofileadapt.Context(spaceprofileadapt.Record{Slug: slug, Domain: c.Domain, Projects: c.Projects, ContextMode: c.Context, SupervisionPolicy: c.Supervision, Assembly: c.Assembly}, seat)
+	if err != nil {
+		return spaceprofileadapt.Record{Slug: slug, Domain: "general", ContextMode: "none", Assembly: "track"}
+	}
+	return p
+}
+
 // Unknown tracks still get an isolated context named by slug.
 func (s *Service) spaceContext(ctx context.Context, slug, sessionID string) string {
+	profile := s.spaceProfile(ctx, slug)
+	if profile.ContextMode == "none" {
+		return ""
+	}
 	title := slug
 	health := false
 	if e, ok := s.trackEntryOf(ctx, slug); ok {
-		if e.Config.Context == "none" {
-			return ""
-		}
 		title, health = cmp.Or(e.Title, slug), e.Title == "" && slug == SpaceHealth
 	}
 	hello := s.hello(ctx)
