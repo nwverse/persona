@@ -496,7 +496,7 @@ func (p *gateProxy) close() {
 }
 
 func gateAgentToken(g proto.CommandGate) (string, bool) {
-	if g.PathPrefix != "/agent/v1" || g.Auth == nil || !strings.EqualFold(g.Auth.Header, "Authorization") {
+	if execpolicy.GatePathPrefix(g.PathPrefix) != "/agent/v1" || g.Auth == nil || !strings.EqualFold(g.Auth.Header, "Authorization") {
 		return "", false
 	}
 	token, ok := strings.CutPrefix(gateAuthValue(g.Auth.Value, g.Env), "Bearer ")
@@ -568,7 +568,7 @@ func (p *gateProxy) issue(snapshot execpolicy.Snapshot, gate proto.CommandGate, 
 // Rules use the path relative to a gate. The one-use grant covers the
 // complete route that the script is expected to send to the proxy.
 func approvedTarget(gate proto.CommandGate, session string, c larkCall) execpolicy.Target {
-	path := strings.TrimSuffix(gate.PathPrefix, "/") + c.Path
+	path := execpolicy.GatePathPrefix(gate.PathPrefix) + c.Path
 	return execpolicy.NewTarget(gate.Command, session, c.Method, path, c.Query, c.Account)
 }
 
@@ -962,11 +962,8 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The call as larkCheck reads `<command> METHOD PATH`: the path past the base, without the gate's prefix.
-	c := larkCall{Gate: gi, Method: strings.ToUpper(r.Method), Path: strings.TrimPrefix(restPath, g.PathPrefix), Query: r.URL.RawQuery,
+	c := larkCall{Gate: gi, Method: strings.ToUpper(r.Method), Path: execpolicy.GateRelativePath(restPath, g.PathPrefix), Query: r.URL.RawQuery,
 		Account: gateAgentRequestAccount(g, r)}
-	if !strings.HasPrefix(c.Path, "/") {
-		c.Path = "/" + c.Path
-	}
 	var body []byte
 	isJSON := false
 	hasEncoding := hasNonIdentityContentEncoding(r.Header.Values("Content-Encoding"))

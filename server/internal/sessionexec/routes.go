@@ -45,7 +45,7 @@ func (a Admission) Check() error {
 	return a.routes.check(a.session, a.route, a.epoch)
 }
 
-func staleRoute(got, current proto.SessionRouteEpoch, route proto.SessionRouteRef) error {
+func StaleRoute(got, current proto.SessionRouteEpoch, route proto.SessionRouteRef) error {
 	data := struct {
 		Delivered string                  `json:"delivered"`
 		Epoch     proto.SessionRouteEpoch `json:"route_epoch,omitempty"`
@@ -148,7 +148,7 @@ func (f *Routes) Advance(sessionID string, route proto.SessionRouteRef, epoch pr
 func (f *Routes) check(sessionID string, route proto.SessionRouteRef, epoch proto.SessionRouteEpoch) error {
 	prefix, seq, ok := parseRouteEpoch(epoch)
 	if !ok {
-		return staleRoute(epoch, "", route)
+		return StaleRoute(epoch, "", route)
 	}
 
 	f.mu.Lock()
@@ -156,10 +156,10 @@ func (f *Routes) check(sessionID string, route proto.SessionRouteRef, epoch prot
 
 	cur, exists := f.sessions[sessionID]
 	if f.activePrefix != "" && prefix != f.activePrefix {
-		return staleRoute(epoch, cur.epoch(), route)
+		return StaleRoute(epoch, cur.epoch(), route)
 	}
 	if _, retired := f.retiredPrefix[prefix]; retired {
-		return staleRoute(epoch, cur.epoch(), route)
+		return StaleRoute(epoch, cur.epoch(), route)
 	}
 	if sessionID == "" {
 		return nil
@@ -168,10 +168,10 @@ func (f *Routes) check(sessionID string, route proto.SessionRouteRef, epoch prot
 		if cur.prefix == prefix {
 			switch {
 			case seq < cur.seq:
-				return staleRoute(epoch, cur.epoch(), route)
+				return StaleRoute(epoch, cur.epoch(), route)
 			case seq == cur.seq:
 				if cur.closed || (cur.route.Valid() && route.Valid() && cur.route != route) {
-					return staleRoute(epoch, cur.epoch(), route)
+					return StaleRoute(epoch, cur.epoch(), route)
 				}
 				return nil
 			}
