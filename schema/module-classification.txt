@@ -235,6 +235,7 @@ go server/internal/assistant/dictationsocket core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchcontrol core
 go server/internal/assistant/dispatchcontrol/plancheck core
+go server/internal/assistant/dispatchcontrol/waitcheck core
 go server/internal/assistant/dispatchguard core
 go server/internal/assistant/dispatchlimit core
 go server/internal/assistant/dispatchmatch core

@@ -1,4 +1,6 @@
 // Package waitcheck exercises wait registration and delivery through test-supplied Hub adapters.
+//
+//persona:layer testkit
 package waitcheck
 
 import (

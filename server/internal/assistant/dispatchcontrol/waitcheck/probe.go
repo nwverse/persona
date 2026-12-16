@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
@@ -15,29 +14,36 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// probeHistory is the read-only data source for the production bgjob poll. It never writes
+// History is the read-only data source for the production bgjob poll. It never writes
 // supervised_jobs and never calls JobSignal: the production Module.round/poll owns observing the
 // snapshot, persisting the completed state and emitting the Completed notification once. The
 // snapshot slice is swapped under mu because the registered bgjob loop may call JobSnapshots
 // concurrently with the test advancing the fixture.
-type probeHistory struct {
+type History struct {
 	mu    sync.RWMutex
 	snaps []bgjobwire.JobSnapshot
 	wakes chan string
 }
 
-func (h *probeHistory) setSnapshots(snaps []bgjobwire.JobSnapshot) {
+func NewHistory() *History {
+	return &History{
+		snaps: []bgjobwire.JobSnapshot{{JobKey: "logs", State: bgjobwire.StateRunning, Cursor: "c1"}},
+		wakes: make(chan string, 8),
+	}
+}
+
+func (h *History) setSnapshots(snaps []bgjobwire.JobSnapshot) {
 	h.mu.Lock()
 	h.snaps = snaps
 	h.mu.Unlock()
 }
 
-func (h *probeHistory) JobSnapshots(context.Context) []bgjobwire.JobSnapshot {
+func (h *History) JobSnapshots(context.Context) []bgjobwire.JobSnapshot {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return append([]bgjobwire.JobSnapshot(nil), h.snaps...)
 }
-func (h *probeHistory) JobWakes() <-chan string { return h.wakes }
+func (h *History) JobWakes() <-chan string { return h.wakes }
 
 func WriterLease(t *testing.T, database *db.DB) {
 	ctx := t.Context()
@@ -51,18 +57,12 @@ func WriterLease(t *testing.T, database *db.DB) {
 
 // Probe runs the production poll, wait state machine and outbox. The fake Hub
 // proves sends only, never node acceptance, a model turn or a service receipt.
-func Probe(t *testing.T, database *db.DB, todo string, reg *seam.Registry, host bgjob.Host, callerCtx context.Context,
+func Probe(t *testing.T, database *db.DB, todo string, reg *seam.Registry, hist *History, callerCtx context.Context,
 	submit func(json.RawMessage) proto.ToolResult, drain func(), waitFor func(testing.TB, string, func() bool), cleared func() bool,
 	sends func() []map[string]any, modelRequests func() int) {
 	ctx := t.Context()
 	modelBaseline := modelRequests()
 	beforeWakes := len(sends())
-	hist := &probeHistory{
-		snaps: []bgjobwire.JobSnapshot{{JobKey: "logs", State: bgjobwire.StateRunning, Cursor: "c1"}},
-		wakes: make(chan string, 8),
-	}
-	reg.Register(bgjob.New(host, hist))
-	reg.Seal()
 	loopCtx, cancelLoop := context.WithCancel(ctx)
 	defer cancelLoop()
 	reg.StartLoops(loopCtx)

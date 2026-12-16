@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcontrol/waitcheck"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -152,7 +153,10 @@ func TestDispatchBackgroundRealProbePollToAgentSend(t *testing.T) {
 		v.MainMachineID = "server"
 	})
 	reg := seam.NewRegistry(seamRoutes{s}, seamAccess{}, seamBodies{}, seamDefects{s})
-	waitcheck.Probe(t, database, task.ID, reg, s, withToolCaller(t.Context(), "server", "conv1"),
+	history := waitcheck.NewHistory()
+	reg.Register(bgjob.New(s, history))
+	reg.Seal()
+	waitcheck.Probe(t, database, task.ID, reg, history, withToolCaller(t.Context(), "server", "conv1"),
 		waitSubmit(t, s), s.agentWaitWg.Wait, waitFor, func() bool {
 			r := todoNow(s, task.ID).Supervision
 			return r == nil || r.parking() == nil
