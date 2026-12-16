@@ -1,0 +1,75 @@
+// Package taskapp: side-conversation gone confirmation and false-handover restore (#33509).
+//
+// A single stale or incomplete session inventory must never prove a live side conversation
+// gone. The manager confirms absence from two independent fresh-and-complete samples: the
+// assembled sessions list, which must be complete enough for the runtime, and the node's
+// authoritative sessions.exists probe, which answers only from an inventory younger than its
+// freshness bound (a stale or failed probe is unknown and fails closed). A scan-gap/degraded
+// row whose Assistant identity is unconfirmed is unknown, never gone. The restore decision for
+// a false handover is pure here; the root package owns the guarded ledger move.
+package taskapp
+
+import (
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// UnconfirmedSideRow reports whether a listed row for a supervised side id must not be trusted
+// as proof it stopped being an assistant conversation. A Codex home scan-gap row is rebuilt
+// without Assistant and may keep a live pane id; the manager cannot recognise it by directory,
+// so treating it as gone is the #33509 false handover. Explicit deletion stays authoritative.
+func UnconfirmedSideRow(c proto.Session) bool {
+	if c.IsDeleted() {
+		return false
+	}
+	return !c.Assistant
+}
+
+// SideConversationListedStatus is ListedSideStatus with the #33509 scan-gap guard.
+func SideConversationListedStatus(c proto.Session) string {
+	if UnconfirmedSideRow(c) {
+		return ""
+	}
+	return ListedSideStatus(c)
+}
+
+// ConfirmMissingSamples decides whether two independent fresh-and-complete samples both prove
+// the id absent. listReady is the assembled list being complete enough for this runtime;
+// probeMissing is the authoritative node sessions.exists result (false also when the probe was
+// stale/failed, which fails closed). One stale or partial sample therefore never hands work over.
+func ConfirmMissingSamples(listReady, probeMissing bool) bool {
+	return listReady && probeMissing
+}
+
+// Restore verdict codes for returning a falsely handed-over task to its original ordinary side.
+// Untyped constants keep the application-layer domain ratchet unchanged.
+const (
+	// RestoreAllowed: main caller, open task, live ordinary side, still held by main.
+	RestoreAllowed = iota
+	RestoreNotMainCaller
+	RestoreNoTarget
+	RestoreClosed
+	RestoreNotOrdinarySide
+	RestoreTargetOffline
+	RestoreReassigned
+)
+
+// PlanRestore decides whether one task may be returned. The manager supplies established
+// facts; the decision stays independent of the database and locks so it is unit-testable.
+func PlanRestore(callerMain, hasTarget, open, ordinarySide, targetLive, currentMain bool) int {
+	switch {
+	case !callerMain:
+		return RestoreNotMainCaller
+	case !hasTarget:
+		return RestoreNoTarget
+	case !open:
+		return RestoreClosed
+	case !ordinarySide:
+		return RestoreNotOrdinarySide
+	case !targetLive:
+		return RestoreTargetOffline
+	case !currentMain:
+		return RestoreReassigned
+	default:
+		return RestoreAllowed
+	}
+}
