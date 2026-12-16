@@ -1,0 +1,105 @@
+package db
+
+import (
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestMatterContractBackfill(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	// Recreate the pre-migration population, including an unset legacy item type.
+	_, err := d.pool.Exec(ctx, `INSERT INTO todos (id,title,item_type,origin,kind,part_of,due_at) VALUES
+ ('personal','one','personal','chat','','',now()),
+ ('legacy','two',NULL,'','','',now()),
+ ('todo_ask_question','three','task','chat','','',now()),
+ ('concern','four','task','chat','concern','',now()),
+ ('single','five','task','chat','','',now()),
+ ('root','six',NULL,'chat','','',now()),
+ ('step1','seven','task','chat','','root',now()),
+ ('step2','eight','task','chat','','root',now());
+ INSERT INTO task_briefs(id,brief) VALUES('brief','{}');
+ INSERT INTO task_brief_todos(todo_id,brief_id) VALUES('root','brief');
+ DELETE FROM matter_contracts;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("migrations/manager/20261216020755_matter_contracts.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sql, ok := strings.Cut(string(raw), "-- Legacy tasks")
+	if !ok {
+		t.Fatal("backfill not found")
+	}
+	if _, err = d.pool.Exec(ctx, "-- Legacy tasks"+sql); err != nil {
+		t.Fatal(err)
+	}
+	var total, singles, multi int
+	err = d.QueryRow(ctx, `SELECT count(*),
+ count(*) FILTER(WHERE todo_id='single' AND self_contained AND owner_due_at IS NOT NULL),
+ count(*) FILTER(WHERE todo_id='root' AND NOT self_contained AND owner_due_at IS NULL AND jsonb_array_length(slip_log)=1)
+ FROM matter_contracts`).Scan(&total, &singles, &multi)
+	if err != nil || total != 2 || singles != 1 || multi != 1 {
+		t.Fatalf("backfill %d %d %d: %v", total, singles, multi, err)
+	}
+}
+
+func TestMatterContractLifecycleAndWriterEpoch(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	create := func(id, parent string) {
+		t.Helper()
+		if err := d.CreateTodo(ctx, TodoRow{ID: id, Title: id, ItemType: ItemTypeTask, PartOf: parent, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create("root", "")
+	check := func(want string, single bool) {
+		t.Helper()
+		state, one, err := d.MatterContract(ctx, "root")
+		if err != nil || state != want || one != single {
+			t.Fatalf("root: %s %v %v", state, one, err)
+		}
+	}
+	check("ok", true)
+	create("step", "root")
+	check("ok", false)
+	if err := d.RegisterMatterHandoff(ctx, "step", "lead", "receiver"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AckMatterHandoff(ctx, "step", "other", now); !errors.Is(err, ErrTodoNotFound) {
+		t.Fatalf("wrong recipient: %v", err)
+	}
+	if err := d.AckMatterHandoff(ctx, "step", "receiver", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.pool.Exec(ctx, "UPDATE todos SET done_at=now() WHERE id='root'"); err != nil {
+		t.Fatal(err)
+	}
+	check("closed", false)
+	if _, err := d.pool.Exec(ctx, "UPDATE todos SET done_at=NULL WHERE id='root'"); err != nil {
+		t.Fatal(err)
+	}
+	check("ok", false)
+	lease, err := d.AcquireManagerWriterLease(ctx, "writer", time.Minute)
+	if err != nil || lease == nil {
+		t.Fatal(err)
+	}
+	d.SetWriterLease(lease)
+	other := connectTestDB(t)
+	fresh, err := other.TakeoverManagerWriterLease(ctx, "replacement", time.Minute)
+	if err != nil || fresh == nil || fresh.Epoch <= lease.Epoch {
+		t.Fatal(err)
+	}
+	if err := d.RegisterMatterHandoff(ctx, "step", "lead", "new"); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("stale transfer: %v", err)
+	}
+	if err := d.AckMatterHandoff(ctx, "step", "receiver", now); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("stale receipt: %v", err)
+	}
+}

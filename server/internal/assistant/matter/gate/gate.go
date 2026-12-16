@@ -1,0 +1,133 @@
+// Package gate checks supervised step acceptance against the live task graph.
+//
+//persona:layer application
+package gate
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/matter/contract"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/domainkit/instant"
+)
+
+// Host reads the durable root while the caller holds the task writer.
+type Host interface {
+	MatterContract(context.Context, string) (string, bool, error)
+}
+
+// Root resolves the complete ancestry. Missing or circular links must never
+// turn a scoped permission into a conversation-wide grant.
+func Root(id string, parent func(string) (string, bool)) (string, bool) {
+	seen := map[string]bool{}
+	for id != "" && !seen[id] {
+		seen[id] = true
+		next, ok := parent(id)
+		if !ok {
+			return "", false
+		}
+		if next == "" {
+			return id, true
+		}
+		id = next
+	}
+	return "", false
+}
+
+// Linked preserves the existing child and prerequisite forms. Two unrelated
+// roots with empty parent IDs do not constitute siblings.
+func Linked(step, parent, nextParent string, after []string) bool {
+	return nextParent == step || slices.Contains(after, step) || parent != "" && parent == nextParent
+}
+
+// Accept is called for a real child of an open task. The live child link
+// takes precedence over a stale single-step projection after a rolling upgrade.
+func Accept(ctx context.Context, h Host, root string, carried bool) error {
+	state := contract.InvariantStateOk()
+	if h != nil {
+		raw, _, err := h.MatterContract(ctx, root)
+		if err != nil {
+			return err
+		}
+		switch raw {
+		case "", "ok":
+		case "violation":
+			state = contract.InvariantStateViolation()
+		case "escalated":
+			state = contract.InvariantStateEscalated()
+		case "closed":
+			return errors.New("the matter changed during review; reload its tasks")
+		default:
+			return errors.New("unknown matter state; reload its tasks")
+		}
+	}
+	c := contract.ContinuationAbsent()
+	if carried {
+		c = contract.ContinuationActive()
+	}
+	if state.CanAccept(c) {
+		return nil
+	}
+	return autonomy.Refuse("continuation_required", false,
+		"Retry verdict=accepted with deferred_scope and follow_up_todo_id naming an open linked step.",
+		"Use verdict=parked with reason, waiting_on, evidence and until for a bounded wait.",
+		"Use verdict=needs_user with why_owner, reason, recommend, options and cost_of_waiting for an owner decision.")
+}
+
+// RequireReport distinguishes an omitted field (also JSON null) from [].
+func RequireReport(readonly, investigation, declared bool) error {
+	f := contract.FindingsOrdinary()
+	if readonly || investigation {
+		f = contract.FindingsMissing()
+		if declared {
+			f = contract.FindingsClean()
+		}
+	}
+	if !f.CanClose() {
+		return autonomy.Refuse("findings_required", false, "Call report_to_supervisor(kind=done) with findings, using findings: [] for a clean report.")
+	}
+	return nil
+}
+
+// Decisions only lists the decisions still in effect on this task.
+type Decisions interface {
+	ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error)
+}
+
+// Park validates both the binding and the date. A supervisor's reason or a
+// decision on a different task cannot authorize a long wait.
+func Park(ctx context.Context, st Decisions, id, waitingOn, target string, now, until time.Time) (bool, error) {
+	if until.Year() < 1678 || until.Year() > 2261 {
+		return false, errors.New("until is outside the supported date range")
+	}
+	start, end := instant.At(now), instant.At(until)
+	if contract.WaitBounded().Allows(start, end) {
+		return false, nil
+	}
+	if waitingOn == "date" && target != "" && st != nil && contract.WaitOwnerDate().Allows(start, end) {
+		rows, err := st.ListTodoDecisions(ctx, id, false)
+		if err != nil {
+			return false, err
+		}
+		for _, d := range rows {
+			if d.ID != target || d.TodoID != id || d.SupersededBy != "" || !OwnerSource(d.Source) {
+				continue
+			}
+			choice := strings.TrimSpace(d.Choice)
+			at, err := time.Parse(time.RFC3339, choice)
+			if err == nil && at.Equal(until) || choice == until.Format(time.DateOnly) {
+				return true, nil
+			}
+		}
+	}
+	return false, autonomy.Refuse("park_deadline_exceeded", false, "Use until within 14 days, or waiting_on=date with evidence.target naming a current owner decision whose choice is the requested date or RFC 3339 time.", "Use verdict=needs_user to request a date.")
+}
+
+func OwnerSource(source string) bool {
+	return source == db.DecisionManual || source == db.DecisionCard || source == db.DecisionThread
+}
