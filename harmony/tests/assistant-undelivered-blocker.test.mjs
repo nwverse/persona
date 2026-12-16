@@ -282,6 +282,88 @@ test('ClientModel surfaces assistant-kept background-blocked messages, routes ac
     path: '/api/v1/assistant/conversations/conv-42/undelivered/u-bg-1',
     method: 'DELETE'
   });
+
+  // Conversation heldReceipts reconcile cleanly on conversation refresh:
+  // a stale conversation snapshot cannot resurrect a deleted entry, and once the hub removes it the receipt is pruned.
+  const staleConv = ResourceRow.from({
+    id: 'conv-42',
+    session_id: 'conv-42',
+    machine_id: 'mac-1',
+    state: 'idle',
+    capabilities: { can_read: true, can_send: true },
+    undelivered: [{ id: 'u-bg-1', text: 'Continue after build', state: 'waiting', queued: true }]
+  }, 'conversation');
+  client.conversations = [staleConv];
+  client.reconcileHeldReceipts(client, client.scope(), 'conversation');
+  assert.equal(client.heldMessages(staleConv).length, 0, 'stale conversation snapshot must not resurrect canceled message');
+  assert.equal(client.heldReceipts.length, 1, 'receipt stays until hub omits deleted entry');
+
+  const cleanConv = ResourceRow.from({
+    id: 'conv-42',
+    session_id: 'conv-42',
+    machine_id: 'mac-1',
+    state: 'idle',
+    capabilities: { can_read: true, can_send: true },
+    undelivered: []
+  }, 'conversation');
+  client.conversations = [cleanConv];
+  client.reconcileHeldReceipts(client, client.scope(), 'conversation');
+  assert.equal(client.heldReceipts.length, 0, 'conversation cancel receipt must be pruned once hub drops the entry');
+
+  // Read-only conversation viewer must not be offered held actions.
+  const readOnlyConv = ResourceRow.from({
+    id: 'conv-ro',
+    session_id: 'conv-ro',
+    machine_id: 'mac-1',
+    state: 'idle',
+    read_only: true,
+    capabilities: { can_read: true, can_send: false, read_only: true },
+    undelivered: [{ id: 'u-ro-1', text: 'Nope', state: 'failed', error: 'Failed' }]
+  }, 'conversation');
+  client.conversations = [readOnlyConv];
+  client.selected = readOnlyConv;
+  client.publishMessages();
+  assert.equal(client.messages.length, 1);
+  assert.equal(client.offersHeldAction(client.messages[0], true), false, 'read-only viewer must not be offered retry');
+  assert.equal(client.offersHeldAction(client.messages[0], false), false, 'read-only viewer must not be offered cancel');
+
+  // Assistant session row (kind === 'session', assistant === true) with empty computer routes to assistant undelivered path, not /held/.
+  const assistantSession = ResourceRow.from({
+    id: 'conv-sess-9',
+    session_id: 'conv-sess-9',
+    machine_id: 'mac-1',
+    state: 'idle',
+    assistant: true,
+    capabilities: { can_read: true, can_send: true },
+    undelivered: [{ id: 'u-sess-1', text: 'Retry me', state: 'failed', error: 'Timed out' }]
+  }, 'session');
+  client.features = ['agent_message_hold'];
+  client.sessions = [assistantSession];
+  client.selected = assistantSession;
+  client.publishMessages();
+  assert.equal(client.messages.length, 1);
+  assert.equal(client.offersHeldAction(client.messages[0], true), true);
+  await client.actOnHeld(client.messages[0], true);
+  assert.deepEqual(calls[2], {
+    path: '/api/v1/assistant/conversations/conv-sess-9/undelivered/u-sess-1/retry',
+    method: 'POST'
+  });
+
+  // heldBlockerFor must never resurrect a cached blocker once a message becomes unblocked or failed.
+  const unblockedMsg = {
+    held: HeldAgentMessage.from({ id: 'u-bg-1', text: 'Now failed', state: 'failed', blocker: 'background_tasks' })
+  };
+  assert.equal(client.heldBlockerFor(unblockedMsg), undefined);
+
+  // ChatDraftStore.cacheHeldMessage persists conversation held updates under snapshot.conversations (not snapshot.sessions).
+  const { ChatDraftStore } = await import('../entry/src/main/ets/models/ChatDraftStore.ets');
+  const { LocalStore } = await import('aub-stub:local-store');
+  const local = new LocalStore();
+  const store = new ChatDraftStore(local);
+  await store.cacheHeldMessage('scope-1', 'target-conv', convRow, 'u-bg-1', { id: 'u-bg-1', state: 'waiting' }, () => true);
+  const savedSnap = JSON.parse(await local.get('snapshot:scope-1'));
+  assert.equal((savedSnap.conversations || []).length, 1);
+  assert.equal((savedSnap.sessions || []).length, 0);
 });
 
 test('HeldMessagePresentation formats hub blocker error and no-computer fallbacks cleanly across locales', async () => {

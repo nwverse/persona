@@ -1012,7 +1012,36 @@ export class ClientModel {
   private withdrawnRestoreChain: Promise<void> | undefined;
   private messageSideRequests: Map<string, SideRequestExtraction> = new Map<string, SideRequestExtraction>();
   private messageCardReplies: Map<string, CardReplyParsed> = new Map<string, CardReplyParsed>();
-  private heldBlockerCache: Map<string, HeldBlockerMeta> = new Map<string, HeldBlockerMeta>();
+  private cachedHeldReceiptKind(targetKey: string): 'conversation' | 'session' {
+    try {
+      const parts = JSON.parse(targetKey) as Object;
+      if (Array.isArray(parts) && (parts as Object[])[1] === 'conversation') return 'conversation';
+    } catch (_) {}
+    return 'session';
+  }
+  private reconcileHeldReceipts(owner: ClientModel, scope: string, kind: 'session' | 'conversation'): void {
+    if (!owner.heldReceipts.length) return;
+    owner.heldReceipts = owner.heldReceipts.filter((receipt: HeldActionReceipt) => {
+      if (receipt.scope !== scope) return true;
+      if (this.cachedHeldReceiptKind(receipt.target) !== kind) return true;
+      if (receipt.pairing !== this.pairingRevision()) return false;
+      const row = kind === 'conversation'
+        ? this.conversations.find((item: ResourceRow): boolean => this.target(item) === receipt.target)
+        : this.cachedSessionByTarget(receipt.target);
+      // The Hub can omit an entire computer while its manager still holds this operation.
+      if (!row) return true;
+      if (receipt.deleted) {
+        const removed = this.removeHeldMessage(row, receipt.expected.id);
+        if (kind === 'conversation') {
+          const backing = this.sessionRow(row);
+          if (backing !== row) this.removeHeldMessage(backing, receipt.expected.id);
+        }
+        return removed;
+      }
+      // The Hub can return the same cached failure after the manager has already started checking.
+      return !!this.matchingHeldInstruction(receipt.expected, row);
+    });
+  }
   private continuingNewChatTarget: string = '';
   private directoryTask: Promise<void> | undefined;
   private directoryOwner: string = '';
@@ -2982,6 +3011,7 @@ export class ClientModel {
         expected.id = Wire.text(saved, 'id'); if (!target || !expected.id) continue;
         expected.state = Wire.text(saved, 'state'); expected.line = Wire.text(saved, 'line'); expected.deleteOnly = Wire.bool(saved, 'deleteOnly');
         expected.queued = Wire.bool(saved, 'queued') && expected.state !== 'failed';
+        expected.blocker = expected.state === 'failed' ? '' : Wire.text(saved, 'blocker');
         restored.push({ scope: scope, pairing: this.pairingRevision(), target: target, expected: expected, deleted: Wire.bool(saved, 'deleted') });
       }
       owner.heldReceipts = restored;
@@ -3547,16 +3577,7 @@ export class ClientModel {
       }
       this.updateSendFeedbackSessions(sessions);
       this.notifyStatusHooks();
-      if (owner.heldReceipts.length) owner.heldReceipts = owner.heldReceipts.filter((receipt: HeldActionReceipt) => {
-        if (receipt.scope !== scope) return true;
-        const row = this.cachedSessionByTarget(receipt.target);
-        if (receipt.pairing !== this.pairingRevision()) return false;
-        // The Hub can omit an entire computer while its manager still holds this operation.
-        if (!row) return true;
-        if (receipt.deleted) return this.removeHeldMessage(row, receipt.expected.id);
-        // The Hub can return the same cached failure after the manager has already started checking.
-        return !!this.matchingHeldInstruction(receipt.expected, row);
-      });
+      this.reconcileHeldReceipts(owner, scope, 'session');
       this.publishDirectory();
       if (!this.detached) nativeLiveView.syncFromModel(this).catch(() => {});
       const beforeSelection = this.selected, beforeRaw = beforeSelection.raw, beforeState = beforeSelection.state;
@@ -3573,6 +3594,7 @@ export class ClientModel {
       }
       this.landAssistantSnapshot(assistant, false, this.assistantSettingsReadRev === startAssistantRev, membership);
       this.reconcileOptimisticArchiveSnapshot(startArchiveEpoch, liveSessions, this.conversations);
+      this.reconcileHeldReceipts(owner, scope, 'conversation');
       this.indexDirectoryArchive();
       if (this.selected.kind === 'conversation') {
         const current = this.conversationByIdCache.get(this.conversations, this.selected.id, this.selected.machine);
@@ -5431,15 +5453,6 @@ export class ClientModel {
       if (message && !seen.has(message.id)) {
         seen.add(message.id);
         held.push(message);
-        if (message.blocker === 'background_tasks') {
-          this.heldBlockerCache.set(message.id, {
-            blocker: message.blocker,
-            tasks: message.backgroundTasks,
-            totalCount: message.backgroundTasksCount
-          });
-        } else {
-          this.heldBlockerCache.delete(message.id);
-        }
       }
     }
     return held;
@@ -7333,7 +7346,7 @@ export class ClientModel {
       this.echoedMessages.has(expected.id)) return false;
     const selected = this.selected, row = this.heldSourceRow(selected), data = row.data(), capabilities = this.capabilities();
     if (selected.kind === 'conversation') {
-      if (!(selected.session || selected.id) || (selected.group && selected.group !== this.profile.id) ||
+      if (capabilities.readOnly || !(selected.session || selected.id) || (selected.group && selected.group !== this.profile.id) ||
         (selected.manager && selected.manager !== this.profile.manager)) return false;
       if (!this.canCompose() && Wire.bool(data, 'deleted')) return false;
       const held = this.matchingHeldInstruction(expected, selected);
@@ -7365,11 +7378,12 @@ export class ClientModel {
   private cachedHeldAction(receipt: HeldActionReceipt): Record<string, Object> {
     const expected = receipt.expected;
     if (receipt.deleted) return Wire.payload(['target', 'id', 'deleted'], [receipt.target, expected.id, true]);
-    return Wire.payload(['target', 'id', 'state', 'line', 'deleteOnly', 'queued'], [receipt.target, expected.id, expected.state, expected.line, expected.deleteOnly, expected.queued]);
+    return Wire.payload(['target', 'id', 'state', 'line', 'deleteOnly', 'queued', 'blocker'],
+      [receipt.target, expected.id, expected.state, expected.line, expected.deleteOnly, expected.queued, expected.blocker]);
   }
   canActOnHeld(message: ChatMessage, retry: boolean): boolean {
     if (!this.offersHeldAction(message, retry) || !message.held) return false;
-    const path = this.heldActionPath(message.held.id);
+    const path = this.heldActionPath(message.held.id, message.held);
     return !(retry && this.heldRetryPending(message)) && !this.heldActions.includes(JSON.stringify([message.ownerTarget, message.id])) &&
       !this.operationBlocked(path) && !this.operationBlocked(path + '/retry');
   }
@@ -7377,16 +7391,16 @@ export class ClientModel {
     return this.heldOwner().heldReceipts.some((receipt: HeldActionReceipt) => !receipt.deleted && receipt.target === message.ownerTarget &&
       receipt.pairing === this.pairingRevision() && receipt.expected.id === message.held?.id);
   }
-  private heldActionPath(id: string): string {
+  private heldActionPath(id: string, held?: HeldAgentMessage): string {
     const row = this.selected;
-    if (row.kind === 'conversation') {
+    if (row.kind === 'conversation' || (held && !held.computer.trim() && Wire.bool(this.heldSourceRow(row).data(), 'assistant'))) {
       return '/api/v1/assistant/conversations/' + segment(row.session || row.id) + '/undelivered/' + segment(id);
     }
     return '/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/held/' + segment(id);
   }
   async actOnHeld(message: ChatMessage, retry: boolean, admit?: () => boolean): Promise<void> {
     if (admit && !admit() || !this.canActOnHeld(message, retry) || !message.held) return;
-    const row = this.selected, expected = message.held, id = expected.id, path = this.heldActionPath(id);
+    const row = this.selected, expected = message.held, id = expected.id, path = this.heldActionPath(id, expected);
     const repo = this.repo(), scope = this.scope(), generation = this.generation, hub = this.profile.id, pairing = this.pairingRevision();
     const key = JSON.stringify([message.ownerTarget, message.id]);
     const current = (): boolean => (!admit || admit()) && this.owns(generation, scope) && this.pairingRevision() === pairing &&
@@ -8773,15 +8787,12 @@ export class ClientModel {
   }
 
   heldBlockerFor(message: ChatMessage): HeldBlockerMeta | undefined {
-    if (!message.held) return undefined;
-    if (message.held.blocker === 'background_tasks') {
-      return {
-        blocker: message.held.blocker,
-        tasks: message.held.backgroundTasks,
-        totalCount: message.held.backgroundTasksCount
-      };
-    }
-    return this.heldBlockerCache.get(message.held.id);
+    if (!message.held || message.held.blocker !== 'background_tasks') return undefined;
+    return {
+      blocker: message.held.blocker,
+      tasks: message.held.backgroundTasks,
+      totalCount: message.held.backgroundTasksCount
+    };
   }
 
   activeBackgroundBlockedHeld(): ActiveBackgroundBlockedHeld | undefined {
@@ -8857,7 +8868,6 @@ export class ClientModel {
       const changedPrimary = clearSource(primary);
       const changedSecondary = secondary !== primary ? clearSource(secondary) : false;
       if (changedPrimary || changedSecondary) {
-        this.heldBlockerCache.delete(heldId);
         this.publishMessages();
       }
       this.queueRefresh(true);
