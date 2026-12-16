@@ -74,7 +74,7 @@ type Node struct {
 
 	// Only the manager's initial node.info can negotiate source delivery on this connection.
 	managerInfoOnce           sync.Once
-	sourceSend                atomic.Bool
+	sourceSend                atomic.Pointer[bool]
 	managerToolVisibility     atomic.Bool
 	managerNetTunnel          atomic.Bool
 	managerRouteLeases        atomic.Bool
@@ -1228,7 +1228,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	}
 	switch method {
 	case nodeproto.SourceSend:
-		if !n.sourceSend.Load() {
+		if enabled := n.sourceSend.Load(); enabled == nil || !*enabled {
 			return nil, refusal("source_permissions_not_negotiated", "The connected manager did not negotiate source permissions", nil)
 		}
 		method = "session.send"
@@ -1914,9 +1914,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "node.info":
 		var q nodeproto.NodeInfoQuery
 		if json.Unmarshal(params, &q) == nil {
+			// Source evidence is opt-in on the very first handshake. An empty
+			// feature list cannot be upgraded by a subsequent info probe.
+			n.sourceSend.CompareAndSwap(nil, new(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions)))
 			if len(q.ManagerFeatures) > 0 {
 				n.managerInfoOnce.Do(func() {
-					n.sourceSend.Store(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions))
 					n.managerToolVisibility.Store(slices.Contains(q.ManagerFeatures, nodeproto.ToolVisibility))
 					n.managerNetTunnel.Store(slices.Contains(q.ManagerFeatures, nodeproto.NetTunnel))
 					n.managerRouteLeases.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionRouteLeases))

@@ -114,8 +114,10 @@ func (n *Node) processAttestor(pid int, id string) nodekit.Attestor {
 				}
 			}
 			c.mu.Lock()
-			defer c.mu.Unlock()
-			return c.policy, c.threadID, c.turnID, mode, !c.closed && !c.refuseAsks && c.turnID != c.endedTurnID && p.origin != originInbox && p.attributable()
+			policy, thread, turn := c.policy, c.threadID, c.turnID
+			active := !c.closed && !c.refuseAsks && turn != c.endedTurnID
+			c.mu.Unlock()
+			return policy, thread, turn, mode, active && p.origin != originInbox && current()
 		})
 	}
 	return nil

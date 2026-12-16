@@ -37,7 +37,7 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 				f.results["config/read"] = map[string]any{"config": map[string]any{}}
 				c.memDir = filepath.Join(cwd, "memory")
 				f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}, "approvalPolicy": tc.approval, "sandbox": map[string]any{"type": tc.turnSandbox}}
-				f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "active"}}
+				f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "active", "status": "inProgress"}}
 				p.cmd = &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
 				p.pidStart = assistantPIDStart(p.cmd)
 				if err := c.start(context.Background(), testThread, cwd, method == "thread/resume"); err != nil {
@@ -60,9 +60,21 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 					n.mu.Lock()
 					n.procs = map[string]*assistantProc{p.id: p}
 					n.mu.Unlock()
-					proof := n.sourcePermissionIn([]int{os.Getpid()}, p.id, "task_spawn", json.RawMessage(`{}`))
+					read := func() proto.SourcePermission {
+						return n.sourcePermissionIn([]int{os.Getpid()}, p.id, "task_spawn", json.RawMessage(`{}`))
+					}
+					proof := read()
 					if proof.Class != permissionClass(tc.mode) {
 						t.Fatalf("thread and turn proof: %+v", proof)
+					}
+					n.noteModes(p.id, proto.ModePlan, "")
+					if read().Valid() {
+						t.Fatal("stale turn proof survived a mode change")
+					}
+					n.noteModes(p.id, tc.mode, "")
+					c.notification("thread/settings/updated", json.RawMessage(`{"threadId":"`+testThread+`","threadSettings":{"approvalPolicy":"unknown"}}`))
+					if read().Valid() {
+						t.Fatal("unexpected policy change was attested")
 					}
 				}
 				var turn struct {

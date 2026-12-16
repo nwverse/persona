@@ -166,13 +166,15 @@ func ConfirmThread(session, thread, mode, approval, sandbox string, reply json.R
 
 // A turn can override thread policy. Bind only after a successful start with
 // an explicit, matching policy. An unsolicited turn has no matching turn id.
-func (p *CodexPolicy) StartTurn(thread, turn, mode string, params map[string]any) {
+func (p *CodexPolicy) StartTurn(thread, turn, status, mode string, params map[string]any) {
 	p.turn = ""
 	sandbox, _ := params["sandboxPolicy"].(map[string]any)
-	if thread == p.thread && mode == p.mode && params["approvalPolicy"] == p.approval && sandbox["type"] == p.sandbox {
+	if status == "inProgress" && thread == p.thread && mode == p.mode && params["approvalPolicy"] == p.approval && sandbox["type"] == p.sandbox {
 		p.turn = turn
 	}
 }
+
+func (p *CodexPolicy) EndTurn() { p.turn = "" }
 
 func Codex(start string, mark func(int) string, current func() (CodexPolicy, string, string, string, bool)) Attestor {
 	return codex{start, mark, current}

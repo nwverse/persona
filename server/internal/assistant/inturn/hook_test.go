@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -40,6 +39,7 @@ func TestHookClaimExcludesConcurrentToolsAndExpires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var b Book[string]
 		var claimed, committed, restored atomic.Int32
+		expired := make(chan struct{})
 		req := assistantwire.InTurnQuery{SessionID: "chat", Used: 31}
 		take := func(budget int) (string, bool, func(bool)) {
 			if budget != MaxInlineToolResultBytes-31 {
@@ -51,6 +51,7 @@ func TestHookClaimExcludesConcurrentToolsAndExpires(t *testing.T) {
 					committed.Add(1)
 				} else {
 					restored.Add(1)
+					close(expired)
 				}
 			}
 		}
@@ -67,7 +68,7 @@ func TestHookClaimExcludesConcurrentToolsAndExpires(t *testing.T) {
 			t.Fatal("claim lock not session scoped")
 		}
 		b.End("other")
-		time.Sleep(claimTimeout)
+		<-expired
 		synctest.Wait()
 		if restored.Load() != 1 || b.Busy("chat") {
 			t.Fatal("unacknowledged reply not released")

@@ -69,7 +69,11 @@ func TestCodexAttestor(t *testing.T) {
 				}
 			}
 			check(42, "chat", "")
-			policy.StartTurn(thread, turn, mode, params)
+			for _, status := range []string{"", "failed", "completed", "unrecognized"} {
+				policy.StartTurn(thread, turn, status, mode, params)
+				check(42, "chat", "")
+			}
+			policy.StartTurn(thread, turn, "inProgress", mode, params)
 			check(42, "chat", tc.want)
 			check(43, "chat", "")
 			check(42, "other", "")
@@ -85,12 +89,12 @@ func TestCodexAttestor(t *testing.T) {
 			check(42, "chat", "")
 			ok = true
 			params["approvalPolicy"] = "other"
-			policy.StartTurn(thread, turn, mode, params)
+			policy.StartTurn(thread, turn, "inProgress", mode, params)
 			check(42, "chat", "")
 			params["approvalPolicy"] = tc.approval
 			for _, raw := range []json.RawMessage{nil, json.RawMessage(`"other"`), json.RawMessage(`{}`)} {
 				policy = confirm(raw)
-				policy.StartTurn(thread, turn, mode, params)
+				policy.StartTurn(thread, turn, "inProgress", mode, params)
 				check(42, "chat", "")
 			}
 		})

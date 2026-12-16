@@ -240,6 +240,7 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		}
 		if c.turnID == ev.Turn.ID {
 			c.turnID = ""
+			c.policy.EndTurn()
 		}
 		c.mu.Unlock()
 		var failure, failureKind string
