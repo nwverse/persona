@@ -8,8 +8,44 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/hooks/readonlyguard"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/readonlycmd"
 )
+
+func TestReadonlyFailedToolBreaksRefusalRun(t *testing.T) {
+	var turns Turns
+	const session = "abcdef12"
+	now := time.Now()
+	key := readonlyguard.RefusalKey("Edit", readonlycmd.Verdict{Code: "write_denied"}, nil)
+	var messages readonlyguard.ToolMessages
+	for _, agent := range []string{"child", "sibling"} {
+		for _, use := range []string{"one", "two", "three"} {
+			if stop, _ := turns.readonlyDenied(session, agent, use, messages, key, now); stop {
+				t.Fatalf("%s stopped before the retry limit", agent)
+			}
+		}
+	}
+
+	turns.Record(nodeclient.Request{}, hookwire.Input{
+		SessionID: session, AgentID: "child", ToolName: "Read",
+		HookEventName: "PostToolUseFailure", ToolUseID: "failed-read",
+	}, now)
+	if stop, alert := turns.readonlyDenied(session, "child", "four", messages, key, now); stop || alert {
+		t.Fatal("a failed read must break the child's refusal run")
+	}
+	if stop, alert := turns.readonlyDenied(session, "sibling", "four", messages, key, now); !stop || !alert {
+		t.Fatal("the sibling's consecutive refusals must still stop and alert")
+	}
+	for _, use := range []string{"five", "six"} {
+		if stop, _ := turns.readonlyDenied(session, "child", use, messages, key, now); stop {
+			t.Fatal("the child stopped before reaching a new run of four refusals")
+		}
+	}
+	if stop, alert := turns.readonlyDenied(session, "child", "seven", messages, key, now); !stop || alert {
+		t.Fatal("a new run must stop and deduplicate the alert")
+	}
+}
 
 func TestReadonlyDecisionKeepsHookResponseAndReport(t *testing.T) {
 	var turns Turns

@@ -278,7 +278,7 @@ func judgeHookTurn(s hookSignals) int {
 // the main agent's turns.
 func (h *Turns) Record(req nodeclient.Request, in hookwire.Input, now time.Time) (stopSig string) {
 	sid := string(in.SessionID)
-	if !req.Resume && !req.ReportOnly && in.HookEventName == "PostToolUse" {
+	if !req.Resume && !req.ReportOnly && (in.HookEventName == "PostToolUse" || in.HookEventName == "PostToolUseFailure") {
 		defer h.readonlyProgress(sid, string(in.AgentID))
 	}
 	if req.Resume || in.AgentID != "" || !nodeclient.ValidSessionID(sid) {
