@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1671,7 +1672,7 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 	if _, err := validateGateProxyPath(strings.TrimPrefix(route, "/")); err != nil {
 		return larkCall{}, "", false
 	}
-	c := larkCall{Method: method, Path: gateRelativePath(route, g.PathPrefix), Query: query}
+	c := larkCall{Method: method, Path: execpolicy.GateRelativePath(route, g.PathPrefix), Query: query}
 	queryFlagSeen, queryFragment, get, hasData := false, false, false, false
 	accountHeader := gateAgentAccountHeader(g)
 	accountHeaderValue := ""

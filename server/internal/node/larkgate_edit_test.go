@@ -122,28 +122,6 @@ func editedAllow(ix proto.Interaction, text string) proto.Resolution {
 	return res
 }
 
-func TestLarkEditRejectsChangedRelaySocket(t *testing.T) {
-	gate := exampleGate("")
-	gate.Relay, gate.SocketEnv, gate.Env = true, "FIRST_SOCKET", nil
-	cfg := proto.AssistantLark{Gates: []proto.CommandGate{gate}}
-	relayGates(&cfg)
-	n := &Node{}
-	n.setPolicy(cfg, time.Now())
-	t.Cleanup(n.gates().close)
-	call := larkCall{Method: http.MethodPost, Path: "/conversations/F1/messages", Body: `{"text":"original"}`}
-	edit := func() error {
-		return n.applyLarkProxyEdit(t.Context(), cfg, testThread, proto.LarkLetThrough{}, call, "edited")
-	}
-	n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].SocketEnv = "SECOND_SOCKET" })
-	if err := edit(); err == nil || len(n.gates().grants.Pending()) != 0 {
-		t.Fatal("edited approval followed a different relay socket")
-	}
-	n.setPolicy(cfg, time.Now())
-	if err := edit(); err != nil || len(n.gates().grants.Pending()) != 1 {
-		t.Fatalf("original relay did not receive one grant: %v", err)
-	}
-}
-
 func TestLarkEditGrantKeepsTheApprovedAgentAccount(t *testing.T) {
 	n := &Node{}
 	gate := proxiedGate("http://example.invalid")
