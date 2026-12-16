@@ -35,7 +35,7 @@ func (n *Node) checkRouteEpochForCall(sessionID string, params json.RawMessage) 
 // runtime and rewrites `session_id` when the leased runtime knows the session under targetSID.
 func cleanRuntimeRouteParams(params json.RawMessage, targetSID string) json.RawMessage {
 	var m map[string]json.RawMessage
-	if json.Unmarshal(params, &m) != nil {
+	if json.Unmarshal(params, &m) != nil || m == nil {
 		return params
 	}
 	delete(m, "route")

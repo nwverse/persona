@@ -555,6 +555,11 @@ func TestNodeRouteEpochFencingOnResumeWakeAndAlias(t *testing.T) {
 			params: map[string]any{"session_id": canonical, "text": "hi", "route": routeA, "route_epoch": "mgrA:4"},
 		},
 		{
+			name:   "stale aliased A2A send before idle or interrupt checks",
+			method: "session.a2a.send",
+			params: map[string]any{"session_id": alias, "a2a_interrupt": true, "route": routeA, "route_epoch": "mgrA:4"},
+		},
+		{
 			name:   "stale aliased session.send",
 			method: "session.send",
 			params: map[string]any{"session_id": alias, "text": "hi", "route": routeA, "route_epoch": "mgrA:4"},
@@ -617,6 +622,9 @@ func TestRouteDispatchContestedTerminalHosts(t *testing.T) {
 }
 
 func TestRouteEpochCompatibilityAcrossVersions(t *testing.T) {
+	if got := cleanRuntimeRouteParams(json.RawMessage("null"), "old-s"); string(got) != "null" {
+		t.Fatalf("null parameters became %s", got)
+	}
 	n := new(Node)
 	route := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "local"}
 	n.advanceRouteFence("s", route, "mgr:2")

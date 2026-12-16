@@ -1,5 +1,12 @@
 # Lessons: hub / node and networking
 
+## An empty first handshake still decides source delivery (2026-12-16, #33387)
+
+Waiting for a non-empty feature list lets the manager announce session list patches after a probe. Applying that
+rule to source delivery also let a later query enable the reserved send alias on a connection that had never
+negotiated it at handshake. Keep that decision on the first query. Test both features on the same connection in
+`TestSourcePermissionDeliveryRequiresInitialManagerNegotiation`.
+
 ## Recheck the screen module after dialing (#33387)
 
 A connection can finish after the hub has switched screen sharing off. Serialize the final session admission with
