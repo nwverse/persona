@@ -353,6 +353,12 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		for attempt := 0; attempt < 2; attempt++ {
 			blocked, curRev := standingRevocationBlocksAutoStart(ctx, s, p.Tasks)
 			if blocked {
+				if cur, lerr := s.loadPlan(ctx, id); from == planOpen && automatic.replacement == nil && lerr == nil && cur.State == planOpen && len(cur.Tasks) == len(p.Tasks) {
+					for i := range cur.Tasks {
+						cur.Tasks[i].StandingConfirmedScopes = p.Tasks[i].StandingConfirmedScopes
+					}
+					_, _ = s.movePlanVersion(ctx, cur, planOpen, retryVersion)
+				}
 				return nil, planInvalid{errStandingRequiresCard}
 			}
 			p.State = planStarted

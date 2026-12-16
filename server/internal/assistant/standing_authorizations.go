@@ -365,10 +365,9 @@ func (s *Service) applyStandingAuthorizationsChange(ctx context.Context, before,
 		return "", err
 	}
 	save.RevokedScopes = nextRevoked
-	if err := s.saveStandingAuthorizations(ctx, before.Revision, save); err != nil {
-		if errors.Is(err, errStandingConflict) {
-			return "", fmt.Errorf("%w: %w", approvalops.ErrStale, err)
-		}
+	if err := s.saveStandingAuthorizations(ctx, before.Revision, save); errors.Is(err, errStandingConflict) {
+		return "", fmt.Errorf("%w: %w", approvalops.ErrStale, err)
+	} else if err != nil {
 		return "", err
 	}
 	return s.getStandingAuthorizations(ctx)
@@ -448,7 +447,7 @@ func readStandingIdentity(ctx context.Context, s *Service, machine, dir string) 
 }
 func standingTaskPaths(t PlanTask, extra ...string) []string {
 	var repos []string
-	var targetDir string
+	targetDir := ""
 	if t.WorkspaceResolved != nil {
 		targetDir = t.WorkspaceResolved.TargetDir
 		for _, repo := range t.WorkspaceResolved.Repositories {
@@ -461,7 +460,7 @@ func standingRevocationMatchesTaskFromList(ctx context.Context, s *Service, list
 	if len(list.RevokedScopes) == 0 || t.Skipped || t.Machine == "" {
 		return false, nil
 	}
-	state, keys := cardpolicy.MatchedRevokedScopeKeys(cardpolicy.FilterRevokedScopes(list.RevokedScopes, confirmed), t.Machine, standingTaskPaths(t, extra...), func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) })
+	state, keys := cardpolicy.MatchedRevokedScopeKeysWith(cardpolicy.FilterRevokedScopes(list.RevokedScopes, confirmed), confirmed, t.Machine, standingTaskPaths(t, extra...), func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) })
 	return state != cardpolicy.ScopeNoMatch, keys
 }
 func standingRevocationBlocksTask(ctx context.Context, s *Service, t PlanTask, extra ...string) (bool, int64, error) {
@@ -496,9 +495,8 @@ func (e *standingLaunchHoldError) Error() string {
 	return "standing authorization was revoked for the launch directory; owner confirmation is required"
 }
 
-// prepareStandingLaunchAttempt checks standing revocations (exempting only owner-confirmed scope keys on
-// Start cards), freezes the launch prompt from that snapshot, and atomically claims the resolved target
-// against the checked registry revision before every plan-backed launch attempt.
+// prepareStandingLaunchAttempt checks standing revocations (exempting only owner-confirmed scope or
+// unverified-path keys on Start cards), freezes the launch prompt, and claims the target atomically.
 func (s *Service) prepareStandingLaunchAttempt(ctx context.Context, t *PlanTask, sourceCwd, sourceRunDir string, buildPrompt func(StandingAuthorizations) (string, error)) (string, error) {
 	list, err := s.standingAuthorizations(ctx)
 	if err != nil {
@@ -547,14 +545,11 @@ func (s *Service) prepareStandingLaunchAttempt(ctx context.Context, t *PlanTask,
 				return "", fmt.Errorf("read standing authorizations: %w", err)
 			}
 			continue
-		}
-		if errors.Is(err, db.ErrSettingRevisionConflict) {
+		} else if errors.Is(err, db.ErrSettingRevisionConflict) {
 			return "", hold
-		}
-		if err != nil {
+		} else if err != nil {
 			return "", err
-		}
-		if !changed {
+		} else if !changed {
 			return "", errLaunchClaimMismatch
 		}
 		t.LaunchClaimID = claimID

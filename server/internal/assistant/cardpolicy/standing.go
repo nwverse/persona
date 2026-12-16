@@ -35,6 +35,7 @@ type RevokedScope struct {
 	isRepo        bool
 	hasIdentity   bool
 	overflowed    bool
+	identityOnly  bool
 }
 
 type revokedScopeJSON struct {
@@ -48,6 +49,7 @@ type revokedScopeJSON struct {
 	IsRepo        bool   `json:"is_repo,omitempty"`
 	HasIdentity   bool   `json:"has_identity,omitempty"`
 	Overflowed    bool   `json:"overflowed,omitempty"`
+	IdentityOnly  bool   `json:"identity_only,omitempty"`
 }
 
 func commonDirDigest(commonDir string) string {
@@ -74,6 +76,7 @@ func (r RevokedScope) MarshalJSON() ([]byte, error) {
 		IsRepo:        r.isRepo,
 		HasIdentity:   r.hasIdentity,
 		Overflowed:    r.overflowed,
+		IdentityOnly:  r.identityOnly,
 	}
 	if !r.overflowed {
 		w.ResolvedCwd = r.resolvedCwd
@@ -103,6 +106,7 @@ func (r *RevokedScope) UnmarshalJSON(raw []byte) error {
 		isRepo:        w.IsRepo,
 		hasIdentity:   w.HasIdentity,
 		overflowed:    w.Overflowed,
+		identityOnly:  w.IdentityOnly,
 	}
 	return nil
 }
@@ -222,9 +226,17 @@ func (r RevokedScope) Key() string {
 	if r.overflowed {
 		resolved = ""
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%t\x00%t",
-		r.machine, r.directory, resolved, r.repoRel, r.commonDirHash, r.isRepo, r.hasIdentity, r.overflowed)))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%t\x00%t\x00%t",
+		r.machine, r.directory, resolved, r.repoRel, r.commonDirHash, r.isRepo, r.hasIdentity, r.overflowed, r.identityOnly)))
 	return "rs_" + base64.RawURLEncoding.EncodeToString(sum[:12])
+}
+
+// UnverifiedTargetKey returns a deterministic key naming one exact target path whose identity could not be
+// verified when the owner saw the card. Owner Start exempts only that exact path while it remains unverified
+// (never another path, never a revoked scope, and never a path whose identity later becomes readable).
+func UnverifiedTargetKey(machine, dir string) string {
+	sum := sha256.Sum256([]byte(machine + "\x00" + dir))
+	return "ut_" + base64.RawURLEncoding.EncodeToString(sum[:12])
 }
 
 // FilterRevokedScopes returns scopes excluding any entry whose Key appears in confirmedKeys.
@@ -304,7 +316,7 @@ func NewRevokedScope(machine, directory string, id *proto.RepositoryIdentity) (R
 // including physical descendants AND (when narrower is a Git repository) all external linked worktrees
 // sharing narrower's CommonDir. A non-Git parent never subsumes a child Git repository.
 func scopeProvablySubsumes(broader, narrower RevokedScope) bool {
-	if broader.machine != narrower.machine || !broader.validSnapshot() || !narrower.validSnapshot() || broader.overflowed || narrower.overflowed {
+	if broader.machine != narrower.machine || !broader.validSnapshot() || !narrower.validSnapshot() || broader.overflowed || narrower.overflowed || (broader.identityOnly && !narrower.identityOnly) {
 		return false
 	}
 	if !standingDirContains(broader.resolvedCwd, narrower.resolvedCwd) {
@@ -467,6 +479,7 @@ func UpdateRevokedScopesWithSnapshots(base []RevokedScope, removed []RevokedScop
 		if addedExact[pair] {
 			if savedID != nil && curID != nil && !SameVerifiedIdentity(*savedID, *curID) {
 				if sc, ok := NewRevokedScope(rem.machine, rem.directory, savedID); ok {
+					sc.identityOnly = true
 					scopes = AppendRevokedScope(scopes, sc)
 				}
 			}
@@ -664,8 +677,15 @@ func MatchRevokedScopes(scopes []RevokedScope, machine string, targetPaths []str
 }
 
 // MatchedRevokedScopeKeys performs the same three-state check as MatchRevokedScopes and additionally returns
-// the deterministic scope keys of every revoked scope that matched or forced ScopeUnknown for targetPaths.
+// the deterministic scope keys of every revoked scope (and unverified target path) that matched or forced
+// ScopeUnknown for targetPaths.
 func MatchedRevokedScopeKeys(scopes []RevokedScope, machine string, targetPaths []string, readIdentity func(dir string) (proto.RepositoryIdentity, bool)) (ScopeMatchState, []string) {
+	return MatchedRevokedScopeKeysWith(scopes, nil, machine, targetPaths, readIdentity)
+}
+
+// MatchedRevokedScopeKeysWith runs the three-state check against scopes while exempting only exact unverified
+// target paths whose UnverifiedTargetKey appears in confirmed (and remains unreadable/unverified).
+func MatchedRevokedScopeKeysWith(scopes []RevokedScope, confirmed []string, machine string, targetPaths []string, readIdentity func(dir string) (proto.RepositoryIdentity, bool)) (ScopeMatchState, []string) {
 	var onMachine []RevokedScope
 	for _, sc := range scopes {
 		if sc.machine == machine {
@@ -676,7 +696,10 @@ func MatchedRevokedScopeKeys(scopes []RevokedScope, machine string, targetPaths 
 		return ScopeNoMatch, nil
 	}
 	if len(targetPaths) == 0 {
-		return ScopeUnknown, nil
+		if pk := UnverifiedTargetKey(machine, ""); !slices.Contains(confirmed, pk) {
+			return ScopeUnknown, []string{pk}
+		}
+		return ScopeNoMatch, nil
 	}
 	type cachedID struct {
 		id proto.RepositoryIdentity
@@ -697,16 +720,23 @@ func MatchedRevokedScopeKeys(scopes []RevokedScope, machine string, targetPaths 
 	seenPaths := map[string]bool{}
 	seenKeys := map[string]bool{}
 	var matchedKeys []string
-	addKey := func(sc RevokedScope) {
-		if k := sc.Key(); !seenKeys[k] {
+	addKeyStr := func(k string) {
+		if !seenKeys[k] {
 			seenKeys[k] = true
 			matchedKeys = append(matchedKeys, k)
 		}
 	}
+	addKey := func(sc RevokedScope) { addKeyStr(sc.Key()) }
 	matched, unknown := false, false
+	addUnverified := func(dir string) {
+		if pk := UnverifiedTargetKey(machine, dir); !slices.Contains(confirmed, pk) {
+			unknown = true
+			addKeyStr(pk)
+		}
+	}
 	for _, rawDir := range targetPaths {
 		if rawDir == "" {
-			unknown = true
+			addUnverified("")
 			continue
 		}
 		if seenPaths[rawDir] {
@@ -714,13 +744,13 @@ func MatchedRevokedScopeKeys(scopes []RevokedScope, machine string, targetPaths 
 		}
 		seenPaths[rawDir] = true
 		if !path.IsAbs(rawDir) || strings.Contains(rawDir, "\\") {
-			unknown = true
+			addUnverified(rawDir)
 			continue
 		}
 		if !hasParentSegment(rawDir) {
 			cleaned := path.Clean(rawDir)
 			for _, sc := range onMachine {
-				if rawDir == sc.directory || cleaned == sc.directory {
+				if !sc.identityOnly && (rawDir == sc.directory || cleaned == sc.directory) {
 					matched = true
 					addKey(sc)
 				}
@@ -728,7 +758,7 @@ func MatchedRevokedScopeKeys(scopes []RevokedScope, machine string, targetPaths 
 		}
 		taskID, taskOK := lookup(rawDir)
 		if !taskOK || !validRepoIdentity(taskID) {
-			unknown = true
+			addUnverified(rawDir)
 			continue
 		}
 		for _, sc := range onMachine {

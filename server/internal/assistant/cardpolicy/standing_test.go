@@ -158,8 +158,9 @@ func TestRevokedStandingScopesThreeState(t *testing.T) {
 	scOther, _ := NewRevokedScope("box", "/code/other", &otherID)
 	both := []RevokedScope{loaded[0], scOther}
 	state, matchedKeys := MatchedRevokedScopeKeys(both, "box", []string{"/code/app"}, read)
-	if state != ScopeMatch || len(matchedKeys) != 1 || matchedKeys[0] != loaded[0].Key() {
-		t.Fatalf("MatchedRevokedScopeKeys(/code/app) = (%v, %v), want (ScopeMatch, [%s])", state, matchedKeys, loaded[0].Key())
+	wantKeys := []string{loaded[0].Key(), UnverifiedTargetKey("box", "/code/app")}
+	if state != ScopeMatch || len(matchedKeys) != len(wantKeys) || matchedKeys[0] != wantKeys[0] || matchedKeys[1] != wantKeys[1] {
+		t.Fatalf("MatchedRevokedScopeKeys(/code/app) = (%v, %v), want (ScopeMatch, %v)", state, matchedKeys, wantKeys)
 	}
 	filtered := FilterRevokedScopes(both, matchedKeys)
 	if len(filtered) != 1 || filtered[0].Key() != scOther.Key() {
@@ -170,6 +171,45 @@ func TestRevokedStandingScopesThreeState(t *testing.T) {
 	}
 	if got := MatchRevokedScopes(filtered, "box", []string{"/code/other"}, read); got != ScopeMatch {
 		t.Fatalf("unconfirmed revoked repo B after filtering = %v, want ScopeMatch", got)
+	}
+	// Unreadable target paths record exact-path ut_ keys: owner confirmation exempts only that exact
+	// still-unreadable path, never a drifted path and never a path whose identity later becomes readable.
+	unreadableState, unreadableKeys := MatchedRevokedScopeKeysWith(both, nil, "box", []string{"/code/tools"}, read)
+	wantToolKey := UnverifiedTargetKey("box", "/code/tools")
+	if unreadableState != ScopeUnknown || len(unreadableKeys) != 1 || unreadableKeys[0] != wantToolKey {
+		t.Fatalf("unreadable target = (%v, %v), want (ScopeUnknown, [%s])", unreadableState, unreadableKeys, wantToolKey)
+	}
+	if got, _ := MatchedRevokedScopeKeysWith(both, unreadableKeys, "box", []string{"/code/tools"}, read); got != ScopeNoMatch {
+		t.Fatalf("confirmed exact unreadable target = %v, want ScopeNoMatch", got)
+	}
+	if got, keys := MatchedRevokedScopeKeysWith(both, unreadableKeys, "box", []string{"/code/tools2"}, read); got != ScopeUnknown || len(keys) != 1 || keys[0] != UnverifiedTargetKey("box", "/code/tools2") {
+		t.Fatalf("drifted unreadable target = (%v, %v), want ScopeUnknown with new ut_ key", got, keys)
+	}
+	if got, _ := MatchedRevokedScopeKeysWith(both, unreadableKeys, "box", []string{"/code/tools"}, func(string) (proto.RepositoryIdentity, bool) {
+		return appID, true
+	}); got != ScopeMatch {
+		t.Fatalf("previously unreadable path resolving to revoked repo = %v, want ScopeMatch", got)
+	}
+	if got, emptyKeys := MatchedRevokedScopeKeysWith(both, nil, "box", nil, read); got != ScopeUnknown || len(emptyKeys) != 1 || emptyKeys[0] != UnverifiedTargetKey("box", "") {
+		t.Fatalf("empty target paths = (%v, %v), want ScopeUnknown with empty-path ut_ key", got, emptyKeys)
+	} else if got2, _ := MatchedRevokedScopeKeysWith(both, emptyKeys, "box", nil, read); got2 != ScopeNoMatch {
+		t.Fatalf("confirmed empty target paths = %v, want ScopeNoMatch", got2)
+	}
+	// Online same-edit repoint records the previous identity as identity-only so the re-granted alias path
+	// (now pointing to B) does not false-match by directory string while A's identity remains blocked.
+	repointedRevoked := UpdateRevokedScopesWithSnapshots(nil, []RevokedScopeInput{NewRevokedScopeInput("box", "/code/app", &appID)}, [][2]string{{"box", "/code/app"}}, func(string, string) (proto.RepositoryIdentity, bool) {
+		return otherID, true
+	})
+	if len(repointedRevoked) != 1 {
+		t.Fatalf("repointed same-edit revoked = %+v, want 1", repointedRevoked)
+	}
+	if got := MatchRevokedScopes(repointedRevoked, "box", []string{"/code/app"}, func(string) (proto.RepositoryIdentity, bool) {
+		return otherID, true
+	}); got != ScopeNoMatch {
+		t.Fatalf("re-granted alias pointing to B = %v, want ScopeNoMatch", got)
+	}
+	if got := MatchRevokedScopes(repointedRevoked, "box", []string{"/wt/app/sub"}, read); got != ScopeMatch {
+		t.Fatalf("prior repointed repo A worktree = %v, want ScopeMatch", got)
 	}
 	// Same-edit replacement of identical (machine, dir) while offline produces no false revocation even with a saved identity.
 	offlineRead := func(string, string) (proto.RepositoryIdentity, bool) { return proto.RepositoryIdentity{}, false }

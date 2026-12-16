@@ -2111,4 +2111,235 @@ func TestGuidedLegacyNodeNonRepoRevocationScopedToDirectoryPostgres(t *testing.T
 	}
 }
 
+// An unreadable target directory (e.g. dubious ownership / broken git while the node is online) on a machine
+// that has any revoked scope records an exact-path unverified key (ut_...) on the Start card:
+//   - The owner's very first Start launches cleanly instead of looping into endless hold cards.
+//   - If the target later drifts to a different unreadable path or becomes readable and resolves to a revoked
+//     repository, the exemption does NOT apply and a new hold card is created.
+func TestGuidedUnreadableTargetOwnerStartLaunchesOnFirstConfirmPostgres(t *testing.T) {
+	t.Run("first_owner_start_launches_unreadable_target", func(t *testing.T) {
+		st, database := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+			if cwd == "/code/tools" {
+				return proto.RepositoryIdentity{}, errors.New("fatal: detected dubious ownership in repository at '/code/tools'")
+			}
+			return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+		}
+		seedStandingRow(t, st, 1,
+			assistant.StandingAuthorization{ID: "sa_app", MachineID: "box", Directory: "/code/app", Actions: []string{"merge"}, Conditions: []string{}, Quote: "q", Source: "Main", Reversible: true})
+		s := newGuidedPgService(t, st, hub)
+		if w := deleteStandingHTTP(t, s, "sa_app"); w.Code != http.StatusOK {
+			t.Fatalf("DELETE sa_app = %d %s", w.Code, w.Body)
+		}
+		res, text := callTaskPlan(t, s, "chat-1", map[string]any{"title": "Tools fix", "prompt": "Fix", "machine": "box", "cwd": "/code/tools"})
+		if res.IsError || !strings.Contains(text, "needs the user's Start") {
+			t.Fatalf("expected plan-time card for unreadable /code/tools: err=%v text=%s", res.IsError, text)
+		}
+		plans, err := database.TaskPlans(t.Context(), "chat-1")
+		if err != nil || len(plans) != 1 || plans[0].State != "open" {
+			t.Fatalf("plans = %+v err=%v", plans, err)
+		}
+		var pts []assistant.PlanTask
+		if err := json.Unmarshal(plans[0].Tasks, &pts); err != nil || len(pts) != 1 || len(pts[0].StandingConfirmedScopes) != 1 || !strings.HasPrefix(pts[0].StandingConfirmedScopes[0], "ut_") {
+			t.Fatalf("expected ut_ confirmed key on plan-time card, got err=%v tasks=%+v", err, pts)
+		}
+		if rec := startPlanHTTP(t, s, plans[0].ID); rec.Code != http.StatusOK {
+			t.Fatalf("owner Start = %d %s", rec.Code, rec.Body)
+		}
+		waitForStart(t, hub, 1)
+		if got := hub.starts(); len(got) != 1 || got[0].Cwd != "/code/tools" {
+			t.Fatalf("first owner Start did not launch /code/tools: %+v", got)
+		}
+	})
+
+	t.Run("confirmed_unreadable_path_becoming_readable_as_revoked_still_holds", func(t *testing.T) {
+		st, database := openGuidedPgStore(t)
+		hub := newGuidedPgHub()
+		var readable atomic.Bool
+		hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+			if cwd == "/code/tools" {
+				if !readable.Load() {
+					return proto.RepositoryIdentity{}, errors.New("fatal: detected dubious ownership")
+				}
+				return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: "/code/app", Root: "/code/app", CommonDir: "/code/app/.git"}, nil
+			}
+			return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+		}
+		seedStandingRow(t, st, 1,
+			assistant.StandingAuthorization{ID: "sa_app", MachineID: "box", Directory: "/code/app", Actions: []string{"merge"}, Conditions: []string{}, Quote: "q", Source: "Main", Reversible: true})
+		s := newGuidedPgService(t, st, hub)
+		if w := deleteStandingHTTP(t, s, "sa_app"); w.Code != http.StatusOK {
+			t.Fatalf("DELETE sa_app = %d %s", w.Code, w.Body)
+		}
+		res, text := callTaskPlan(t, s, "chat-1", map[string]any{"title": "Tools fix", "prompt": "Fix", "machine": "box", "cwd": "/code/tools"})
+		if res.IsError || !strings.Contains(text, "needs the user's Start") {
+			t.Fatalf("expected plan-time card: err=%v text=%s", res.IsError, text)
+		}
+		plans, _ := database.TaskPlans(t.Context(), "chat-1")
+		origID := plans[0].ID
+		// Before owner Start, /code/tools becomes readable and resolves to revoked /code/app -> must hold!
+		readable.Store(true)
+		if rec := startPlanHTTP(t, s, origID); rec.Code != http.StatusOK {
+			t.Fatalf("owner Start = %d %s", rec.Code, rec.Body)
+		}
+		var holdCard *db.TaskPlanRow
+		pollGuidedUntil(5*time.Second, func() bool {
+			if len(hub.starts()) > 0 {
+				return true
+			}
+			ps, _ := database.TaskPlans(t.Context(), "chat-1")
+			for i := range ps {
+				if ps[i].State == "open" && ps[i].ID != origID {
+					cp := ps[i]
+					holdCard = &cp
+					return true
+				}
+			}
+			return false
+		})
+		if len(hub.starts()) != 0 || holdCard == nil {
+			t.Fatalf("unreadable key exempted newly readable revoked repo: starts=%+v holdCard=%v", hub.starts(), holdCard != nil)
+		}
+	})
+}
+
+// Offline same-edit replacement carries forward saved identity A; when the alias later repoints to B:
+//   - Online DELETE records both A and B (blocking /wt/A, /wt/B, and /code/app while leaving unrelated clean).
+//   - Online same-edit replacement records A as identity-only (blocking /wt/A while letting the newly re-granted
+//     /code/app -> B and /wt/B auto-start cleanly without false directory-string holds).
+func TestGuidedOfflineReplaceThenOnlineRepointPostgres(t *testing.T) {
+	for _, mode := range []string{"online_delete_after_repoint", "online_same_edit_after_repoint", "repoint_before_offline_edit_then_online_delete"} {
+		t.Run(mode, func(t *testing.T) {
+			st, _ := openGuidedPgStore(t)
+			hub := newGuidedPgHub()
+			var offline, moved atomic.Bool
+			hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+				if offline.Load() {
+					return proto.RepositoryIdentity{}, errors.New("node offline")
+				}
+				repo := func(c, root, common string) (proto.RepositoryIdentity, error) {
+					return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: c, Root: root, CommonDir: common}, nil
+				}
+				switch cwd {
+				case "/code/app":
+					if moved.Load() {
+						return repo("/real/B", "/real/B", "/real/B/.git")
+					}
+					return repo("/real/A", "/real/A", "/real/A/.git")
+				case "/wt/A":
+					return repo("/wt/A", "/wt/A", "/real/A/.git")
+				case "/wt/B":
+					return repo("/wt/B", "/wt/B", "/real/B/.git")
+				}
+				return repo(cwd, cwd, cwd+"/.git")
+			}
+			s := newGuidedPgService(t, st, hub)
+			set := func(rev int64, conds []string) {
+				args, _ := json.Marshal(map[string]any{"action": "set", "key": "assistant.standing_authorizations", "value": map[string]any{
+					"revision": rev, "authorizations": []map[string]any{{"machine_id": "box", "directory": "/code/app", "actions": []string{"merge"},
+						"conditions": conds, "quote": "Merge", "source": "Main", "reversible": true}}}})
+				res, _, saw := runToolWithCardAllow(t, s, hub.fleetTestHub, assistant.ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: args})
+				if res.IsError || !saw {
+					t.Fatalf("set %v: saw=%v text=%s", conds, saw, toolText(res))
+				}
+			}
+			readList := func() (cur assistant.StandingAuthorizations) {
+				if _, err := st.Store.Setting(t.Context(), "assistant.standing_authorizations", &cur); err != nil {
+					t.Fatal(err)
+				}
+				return cur
+			}
+			set(0, []string{})
+			g0 := readList()
+			if mode == "repoint_before_offline_edit_then_online_delete" {
+				moved.Store(true)
+			}
+			offline.Store(true)
+			set(g0.Revision, []string{"CI green"})
+			g1 := readList()
+			if len(g1.RevokedScopes) != 0 || len(g1.Authorizations) != 1 || g1.Authorizations[0].Identity == nil || g1.Authorizations[0].Identity.Cwd != "/real/A" {
+				t.Fatalf("offline same-edit lost carried identity /real/A or left revocation: %+v", g1)
+			}
+			offline.Store(false)
+			moved.Store(true)
+			if mode == "online_same_edit_after_repoint" {
+				set(g1.Revision, []string{"CI green", "reviewed"})
+			} else if w := deleteStandingHTTP(t, s, g1.Authorizations[0].ID); w.Code != http.StatusOK {
+				t.Fatalf("DELETE = %d %s", w.Code, w.Body)
+			}
+			want := map[string]bool{"/wt/A": false, "/wt/B": true, "/code/app": true, "/code/unrelated": true}
+			if mode != "online_same_edit_after_repoint" {
+				want["/wt/B"], want["/code/app"] = false, false
+			}
+			for _, dir := range []string{"/wt/A", "/wt/B", "/code/app", "/code/unrelated"} {
+				before := len(hub.starts())
+				res, text := callTaskPlan(t, s, "chat-1", map[string]any{"title": "Work " + dir, "prompt": "Fix", "machine": "box", "cwd": dir})
+				if res.IsError {
+					t.Fatalf("task_plan %s: %s", dir, text)
+				}
+				if want[dir] {
+					if !strings.Contains(text, "without asking") {
+						t.Fatalf("%s: box:%s held unexpectedly: %s", mode, dir, text)
+					}
+					waitForStart(t, hub, before+1)
+				} else if !strings.Contains(text, "needs the user's Start") || len(hub.starts()) != before {
+					t.Fatalf("%s: box:%s bypassed hold: text=%s starts=%d", mode, dir, text, len(hub.starts())-before)
+				}
+			}
+		})
+	}
+}
+
+// Late revocation caught at automatic plan admission (tasks_start.go:354) must persist the matched
+// StandingConfirmedScopes onto the open card so the owner's very first Start launches without an extra card.
+func TestGuidedLateAdmissionRevocationPersistsConfirmedKeysPostgres(t *testing.T) {
+	st, database := openGuidedPgStore(t)
+	hub := newGuidedPgHub()
+	var deleted atomic.Bool
+	var svc *assistant.Service
+	hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
+		return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: cwd, Root: cwd, CommonDir: cwd + "/.git"}, nil
+	}
+	hub.workspaceResFn = func(machine, p string) (proto.Workspace, error) {
+		return proto.Workspace{ID: p, Cwd: p, Available: true}, nil
+	}
+	hub.worktreeStatusFn = func(machine, cwd string) (proto.WorktreeStatus, error) {
+		// Fires during startPlanWithReleaseOptions (after taskPlanFrom's initial check, before line 354's recheck).
+		if cwd == "/code/app" && svc != nil && deleted.CompareAndSwap(false, true) {
+			if w := deleteStandingHTTP(t, svc, "sa_late_adm"); w.Code != http.StatusOK {
+				t.Errorf("DELETE sa_late_adm = %d %s", w.Code, w.Body)
+			}
+		}
+		return proto.WorktreeStatus{Path: cwd, Branch: "main"}, nil
+	}
+	seedStandingRow(t, st, 1,
+		assistant.StandingAuthorization{ID: "sa_late_adm", MachineID: "box", Directory: "/code/app", Actions: []string{"merge"}, Conditions: []string{}, Quote: "q", Source: "Main", Reversible: true})
+	svc = newGuidedPgService(t, st, hub)
+
+	res, text := callTaskPlan(t, svc, "chat-1", map[string]any{"title": "Late admission race", "prompt": "Fix", "machine": "box", "cwd": "/code/app"})
+	if res.IsError || !strings.Contains(text, "needs the user's Start") {
+		t.Fatalf("expected open card after late admission revocation: err=%v text=%s", res.IsError, text)
+	}
+	if !deleted.Load() || len(hub.starts()) != 0 {
+		t.Fatalf("expected deletion during admission and 0 starts: deleted=%v starts=%d", deleted.Load(), len(hub.starts()))
+	}
+	plans, err := database.TaskPlans(t.Context(), "chat-1")
+	if err != nil || len(plans) != 1 || plans[0].State != "open" {
+		t.Fatalf("plans = %+v err=%v", plans, err)
+	}
+	var pts []assistant.PlanTask
+	if err := json.Unmarshal(plans[0].Tasks, &pts); err != nil || len(pts) != 1 || len(pts[0].StandingConfirmedScopes) == 0 {
+		t.Fatalf("late admission hold card missing persisted StandingConfirmedScopes: err=%v tasks=%+v", err, pts)
+	}
+	// Owner's very first Start launches cleanly without creating a second card.
+	if rec := startPlanHTTP(t, svc, plans[0].ID); rec.Code != http.StatusOK {
+		t.Fatalf("owner Start = %d %s", rec.Code, rec.Body)
+	}
+	waitForStart(t, hub, 1)
+	if got := hub.starts(); len(got) != 1 || got[0].Cwd != "/code/app" {
+		t.Fatalf("expected single start on first owner Start, got %+v", got)
+	}
+}
+
 var _ = prompts.MessageSourceText

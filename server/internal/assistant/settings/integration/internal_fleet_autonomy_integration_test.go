@@ -475,19 +475,28 @@ func (d *fleetTestDevices) MachineResources(string) (*proto.Machine, *proto.Metr
 }
 
 func (d *fleetTestDevices) Sessions(id string) ([]proto.Session, bool) {
-	return slices.Clone(d.hub.sessions[id]), d.Has(id)
+	d.hub.mu.Lock()
+	out := slices.Clone(d.hub.sessions[id])
+	d.hub.mu.Unlock()
+	return out, d.Has(id)
 }
 
 func (d *fleetTestDevices) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
-	return append(dst, d.hub.sessions[id]...), d.Has(id)
+	d.hub.mu.Lock()
+	out := append(dst, d.hub.sessions[id]...)
+	d.hub.mu.Unlock()
+	return out, d.Has(id)
 }
 
 func (d *fleetTestDevices) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
 	if !d.Has(id) {
 		return nil, false
 	}
+	d.hub.mu.Lock()
+	sessions := slices.Clone(d.hub.sessions[id])
+	d.hub.mu.Unlock()
 	var out []proto.Session
-	for _, s := range d.hub.sessions[id] {
+	for _, s := range sessions {
 		cp := s
 		if keep(&cp) {
 			out = append(out, cp)
@@ -497,6 +506,8 @@ func (d *fleetTestDevices) SessionsWhere(id string, keep func(*proto.Session) bo
 }
 
 func (d *fleetTestDevices) Session(id, session string) (proto.Session, bool) {
+	d.hub.mu.Lock()
+	defer d.hub.mu.Unlock()
 	for _, s := range d.hub.sessions[id] {
 		if s.SessionID == session {
 			return s, true
