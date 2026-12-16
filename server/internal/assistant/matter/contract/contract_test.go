@@ -110,3 +110,13 @@ func TestWaitAcceptTellsEachWait(t *testing.T) {
 		t.Errorf("Accept told %q, want %q", got.names, want)
 	}
 }
+
+func TestMatterTransitions(t *testing.T) {
+	ok := contract.InvariantStateOk()
+	if ok.AfterAcceptance(contract.ContinuationSingle()) != contract.InvariantStateClosed() || ok.CanAccept(contract.ContinuationAbsent()) || !contract.InvariantStateClosed().CanAccept(contract.ContinuationAbsent()) || contract.InvariantStateViolation().AfterAcceptance(contract.ContinuationActive()) != ok {
+		t.Fatal("invalid acceptance transition")
+	}
+	if contract.FindingsMissing().CanClose() || contract.FindingsUnresolved().CanClose() || !contract.FindingsClean().CanClose() || !contract.FindingsResolved().CanClose() {
+		t.Fatal("invalid report decision")
+	}
+}

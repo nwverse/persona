@@ -2,17 +2,24 @@ package db
 
 import (
 	"errors"
-	"os"
-	"strings"
+
 	"testing"
 	"time"
 )
 
 func TestMatterContractBackfill(t *testing.T) {
-	d := open(t)
 	ctx := t.Context()
+	d, err := Attach(ctx, freshDatabase(t), ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	before := buildOf(t, func(v int64) bool { return v < 20261216020755 }, nil)
+	if err := d.migrateFrom(ctx, before); err != nil {
+		t.Fatal(err)
+	}
 	// Recreate the pre-migration population, including an unset legacy item type.
-	_, err := d.pool.Exec(ctx, `INSERT INTO todos (id,title,item_type,origin,kind,part_of,due_at) VALUES
+	_, err = d.pool.Exec(ctx, `INSERT INTO todos (id,title,item_type,origin,kind,part_of,due_at) VALUES
  ('personal','one','personal','chat','','',now()),
  ('legacy','two',NULL,'','','',now()),
  ('todo_ask_question','three','task','chat','','',now()),
@@ -23,19 +30,11 @@ func TestMatterContractBackfill(t *testing.T) {
  ('step2','eight','task','chat','','root',now());
  INSERT INTO task_briefs(id,brief) VALUES('brief','{}');
  INSERT INTO task_brief_todos(todo_id,brief_id) VALUES('root','brief');
- DELETE FROM matter_contracts;`)
+ `)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile("migrations/manager/20261216020755_matter_contracts.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, sql, ok := strings.Cut(string(raw), "-- Legacy tasks")
-	if !ok {
-		t.Fatal("backfill not found")
-	}
-	if _, err = d.pool.Exec(ctx, "-- Legacy tasks"+sql); err != nil {
+	if err := d.migrateFrom(ctx, migrations); err != nil {
 		t.Fatal(err)
 	}
 	var total, singles, multi int

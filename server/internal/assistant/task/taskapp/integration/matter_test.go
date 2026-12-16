@@ -1,0 +1,114 @@
+package integration_test
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func matterReview(t *testing.T, svc *assistant.Service, args string, want string) string {
+	t.Helper()
+	res := svc.Tool(t.Context(), assistant.ToolCall{Name: "task_review", MachineID: "dev-box", SessionID: "owner", Arguments: json.RawMessage(args)})
+	if res.IsError != (want != "") || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, want) {
+		t.Fatalf("%s: %+v", args, res)
+	}
+	return res.Content[0].Text
+}
+
+func TestMatterLastStepAndSibling(t *testing.T) {
+	database, store := openTerminalTestDB(t)
+	ctx, now := t.Context(), time.Now().UTC()
+	mustSeedSetting(t, store.PutSetting(ctx, "assistant", map[string]any{"main": "owner", "tasks_kernel": true}))
+	for _, id := range []string{"root", "first", "second"} {
+		row := db.TodoRow{ID: id, Title: id, Origin: "owner", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}
+		if id != "root" {
+			row.PartOf = "root"
+		}
+		mustSeedSetting(t, database.CreateTodo(ctx, row))
+		mustSeedSetting(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: id, Supervisor: "owner", State: "pending_review", UpdatedAt: now}))
+	}
+	svc := assistant.New(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store }})
+	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Reviewed the first step","deferred_scope":"Verify the release","follow_up_todo_id":"second"}`, "")
+	result := matterReview(t, svc, `{"todo_id":"second","verdict":"accepted","note":"Reviewed the second step"}`, "continuation_required")
+	if !json.Valid([]byte(result)) || strings.Contains(result, "covered_by_todo_id") {
+		t.Fatal(result)
+	}
+	for _, id := range []string{"first", "second", "root"} {
+		row, err := database.GetTodo(ctx, id)
+		if err != nil || (row.DoneAt != nil) != (id == "first") {
+			t.Fatalf("after review %s: %+v %v", id, row, err)
+		}
+	}
+}
+
+func TestMatterDateDecision(t *testing.T) {
+	database, store := openTerminalTestDB(t)
+	ctx, now := t.Context(), time.Now().UTC()
+	mustSeedSetting(t, store.PutSetting(ctx, "assistant", map[string]any{"main": "owner", "tasks_kernel": true}))
+	mustSeedSetting(t, database.CreateTodo(ctx, db.TodoRow{ID: "release", Title: "Release", Origin: "owner", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}))
+	mustSeedSetting(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "release", Supervisor: "owner", UpdatedAt: now}))
+	until := now.Add(45 * 24 * time.Hour).Format(time.RFC3339)
+	for _, source := range []string{db.DecisionManual, db.DecisionAgent} {
+		if ok, err := database.InsertTodoDecision(ctx, db.TodoDecisionRow{ID: source, TodoID: "release", Source: source, Question: "When should the release resume?", Choice: until, CreatedAt: now}); err != nil || !ok {
+			t.Fatal(err)
+		}
+	}
+	svc := assistant.New(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store }})
+	park := func(source string) string {
+		return `{"todo_id":"release","verdict":"parked","waiting_on":"date","reason":"Wait for the chosen date","until":"` + until + `","evidence":{"kind":"date","next_actor":"external","target":"` + source + `","wake":"The chosen date arrives"}}`
+	}
+	matterReview(t, svc, park(db.DecisionAgent), "park_deadline_exceeded")
+	matterReview(t, svc, park(db.DecisionManual), "")
+	ledger, err := database.ListTodoSupervision(ctx)
+	if err != nil || len(ledger) != 1 || ledger[0].State != "parked" {
+		t.Fatalf("ledger: %+v %v", ledger, err)
+	}
+}
+
+func TestMatterReadonlyReport(t *testing.T) {
+	for _, clean := range []bool{true, false} {
+		database, store := openTerminalTestDB(t)
+		ctx, now := t.Context(), time.Now().UTC()
+		mustSeedSetting(t, store.PutSetting(ctx, "assistant", map[string]any{"main": "owner", "tasks_kernel": true}))
+		mustSeedSetting(t, database.CreateTodo(ctx, db.TodoRow{ID: "audit", Title: "Audit", Origin: "owner", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}))
+		mustSeedSetting(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "audit", Supervisor: "owner", UpdatedAt: now}))
+		_, err := store.LinkTodoAgent(ctx, "audit", "dev-box", "worker", "Worker", "/repo", "claude", "", now)
+		mustSeedSetting(t, err)
+		mustSeedSetting(t, store.PutSetting(ctx, db.TodoStagesKey, map[string]any{"audit": map[string]bool{"readonly": true}}))
+		hub := &handoffTestHub{}
+		hub.setSessions(proto.Session{SessionID: "worker", MachineID: "dev-box", Status: proto.StatusIdle, Agent: "claude"})
+		svc := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }})
+		report := func(fields string) proto.ToolResult {
+			return callAgentTool(t, svc, "dev-box", "worker", "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"Sample size zero. No discrepancies."`+fields+`}`))
+		}
+		if r := report(""); !r.IsError || !strings.Contains(r.Content[0].Text, "findings_required") {
+			t.Fatalf("missing: %+v", r)
+		}
+		findings := `,"findings":[]`
+		if !clean {
+			findings = `,"findings":[{"id":"one","summary":"Missing receipt","next":"Verify delivery","source":"Audit log"}]`
+		}
+		if r := report(findings); r.IsError {
+			t.Fatalf("declared: %+v", r)
+		}
+		if !clean {
+			if r := report(`,"findings":[]`); r.IsError {
+				t.Fatalf("repeat: %+v", r)
+			}
+		}
+		want := ""
+		if !clean {
+			want = "investigation"
+		}
+		matterReview(t, svc, `{"todo_id":"audit","verdict":"accepted","note":"Audit complete"}`, want)
+		row, err := database.GetTodo(ctx, "audit")
+		if err != nil || (row.DoneAt != nil) != clean {
+			t.Fatalf("clean=%v: %+v %v", clean, row, err)
+		}
+	}
+}
