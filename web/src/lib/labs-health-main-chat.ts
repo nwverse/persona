@@ -4,7 +4,7 @@ import { CONFIGURATION_VERSION, ConfigurationError, type ConfigurationSource } f
 import { confirmedDefaultManager } from "./manager-choice";
 import { uiLabFormSource } from "./ui-lab-source";
 
-export const HEALTH_MAIN_CHAT = "health_main_chat";
+const HEALTH_MAIN_CHAT = "health_main_chat";
 
 export function healthMainChatLabsSource(manager: string): ConfigurationSource {
   const field = HEALTH_MAIN_CHAT;

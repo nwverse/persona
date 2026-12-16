@@ -31,7 +31,7 @@ import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights
 import { mainContextMenuLabsSource } from "../../lib/labs-main-context-menu";
 import { hideLeaderViewBarLabsSource } from "../../lib/labs-hide-leader-view-bar";
 import { normalizeVisualAnswersDensity, visualAnswersLabsSource } from "../../lib/labs-visual-answers";
-import { HEALTH_MAIN_CHAT, healthMainChatLabsSource } from "../../lib/labs-health-main-chat";
+import { healthMainChatLabsSource } from "../../lib/labs-health-main-chat";
 import { healthStrengthAtlasLabsSource } from "../../lib/labs-health-strength-atlas";
 import { useChosenManager, useKnownDefault, useShownManager, sameManager } from "../../lib/manager-choice";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
@@ -353,7 +353,7 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     health_strength_atlas: healthManager && form(healthStrengthAtlasLabsSource(healthManager)),
     todo_detail_layout: anchored("todo-detail-layout-lab", form(todoDetailLayoutLabsSource(manager), { fieldBadge: badge("todo_detail_layout", "layout") })),
     health_main_chat: healthManager && anchored("health-main-chat-lab",
-      form(healthMainChatLabsSource(healthManager), { fieldBadge: badge(HEALTH_MAIN_CHAT) })),
+      form(healthMainChatLabsSource(healthManager))),
     health_workspace: anchored("health-workspace-lab", <HealthWorkspaceLab labCard={labCard} />),
     health_dashboard: (
       <div data-settings-group="health-dashboard-lab" className={labCard ? "ml-2 border-l border-line pl-2" : "mb-6 ml-3"}>
