@@ -32,7 +32,8 @@ func (d *DB) BindMatterSteps(ctx context.Context, root string) error {
 		tag, err := tx.Exec(ctx, `INSERT INTO matter_contracts(todo_id,self_contained)
  SELECT t.id,false FROM todos t
  WHERE t.id=$1 AND t.part_of='' AND t.done_at IS NULL AND t.kind<>'concern'
- AND NOT starts_with(t.id,'todo_ask_') AND t.item_type IS DISTINCT FROM 'personal'
+ AND NOT starts_with(t.id,'todo_ask_') AND NOT starts_with(t.id,'todo_od_')
+ AND t.item_type IS DISTINCT FROM 'personal'
  AND EXISTS (SELECT 1 FROM todos c WHERE c.part_of=t.id AND c.done_at IS NULL)
  ON CONFLICT (todo_id) DO UPDATE SET self_contained=false,updated_at=now()
  WHERE matter_contracts.invariant_state<>'closed'`, root)
@@ -93,7 +94,7 @@ func projectMatterTx(ctx context.Context, tx pgx.Tx, t TodoRow, creating bool) e
 			return nil
 		}
 	}
-	if t.PartOf != "" || t.Kind == KindConcern || t.ItemType == ItemTypePersonal || strings.HasPrefix(t.ID, "todo_ask_") || t.DoneAt != nil {
+	if t.PartOf != "" || t.Kind == KindConcern || t.ItemType == ItemTypePersonal || strings.HasPrefix(t.ID, "todo_ask_") || strings.HasPrefix(t.ID, "todo_od_") || t.DoneAt != nil {
 		if creating {
 			return nil
 		}

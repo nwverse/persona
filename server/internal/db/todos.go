@@ -801,7 +801,7 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	if err != nil {
 		return nil, err
 	}
-	if e.PartOf != nil || e.ItemType != nil || e.Origin != nil || e.Done != nil {
+	if e.PartOf != nil || e.ItemType != nil || e.Origin != nil || e.Done != nil || e.After != nil || e.WaitingKind != nil {
 		if err := projectMatterTx(ctx, tx, *cur, false); err != nil {
 			return nil, err
 		}

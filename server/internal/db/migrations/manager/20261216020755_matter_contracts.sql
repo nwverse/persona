@@ -20,18 +20,21 @@ CREATE TABLE matter_handoffs (
 
 CREATE INDEX IF NOT EXISTS todos_matter_children ON todos(part_of) WHERE part_of <> '';
 
--- Legacy tasks with a brief may have been rescheduled by either brief
--- estimation or task_scope. Preserve that observation without asserting intent.
+-- A brief estimate, task_scope or a plan's automatic due date may have
+-- replaced the original deadline. Preserve the observation without inferring intent.
 INSERT INTO matter_contracts (todo_id, self_contained, owner_due_at, slip_log)
 SELECT t.id, NOT EXISTS (SELECT 1 FROM todos c WHERE c.part_of = t.id),
-       CASE WHEN b.todo_id IS NULL THEN t.due_at END,
-       CASE WHEN b.todo_id IS NOT NULL AND t.due_at IS NOT NULL
-            THEN jsonb_build_array(jsonb_build_object('source','legacy_brief','observed_due_at',t.due_at))
+       CASE WHEN b.todo_id IS NULL AND t.plan_id = '' THEN t.due_at END,
+       CASE WHEN (b.todo_id IS NOT NULL OR t.plan_id <> '') AND t.due_at IS NOT NULL
+            THEN jsonb_build_array(jsonb_build_object(
+                'source', CASE WHEN b.todo_id IS NOT NULL THEN 'legacy_brief' ELSE 'legacy_plan' END,
+                'observed_due_at', t.due_at))
             ELSE '[]'::jsonb END
 FROM todos t
 LEFT JOIN task_brief_todos b ON b.todo_id = t.id
 WHERE t.done_at IS NULL AND t.part_of = '' AND t.kind <> 'concern'
-  AND NOT starts_with(t.id, 'todo_ask_') AND t.item_type IS DISTINCT FROM 'personal'
+  AND NOT starts_with(t.id, 'todo_ask_') AND NOT starts_with(t.id, 'todo_od_')
+  AND t.item_type IS DISTINCT FROM 'personal'
   AND (t.item_type = 'task' OR t.origin <> '' OR t.plan_id <> '' OR t.kind = 'task'
        OR cardinality(t.after_ids) > 0 OR t.waiting_kind <> '' OR b.todo_id IS NOT NULL
        OR EXISTS (SELECT 1 FROM todo_agents a WHERE a.todo_id = t.id)

@@ -25,11 +25,13 @@ func TestMatterContractBackfill(t *testing.T) {
  ('personal','one','personal','chat','','',now()),
  ('legacy','two',NULL,'','','',now()),
  ('todo_ask_question','three','task','chat','','',now()),
+ ('todo_od_a1','outside','task','chat','','',now()),
  ('concern','four','task','chat','concern','',now()),
  ('single','five','task','chat','','',now()),
  ('root','six',NULL,'chat','','',now()),
  ('step1','seven','task','chat','','root',now()),
  ('step2','eight','task','chat','','root',now());
+ INSERT INTO todos (id,title,item_type,plan_id,due_at) VALUES ('planned','scheduled','task','plan',now());
  INSERT INTO task_briefs(id,brief) VALUES('brief','{}');
  INSERT INTO task_brief_todos(todo_id,brief_id) VALUES('root','brief');
  `)
@@ -39,13 +41,16 @@ func TestMatterContractBackfill(t *testing.T) {
 	if err := d.migrateFrom(ctx, migrations); err != nil {
 		t.Fatal(err)
 	}
-	var total, singles, multi int
+	var total, singles, multi, plans int
 	err = d.QueryRow(ctx, `SELECT count(*),
  count(*) FILTER(WHERE todo_id='single' AND self_contained AND owner_due_at IS NOT NULL),
- count(*) FILTER(WHERE todo_id='root' AND NOT self_contained AND owner_due_at IS NULL AND jsonb_array_length(slip_log)=1)
- FROM matter_contracts`).Scan(&total, &singles, &multi)
-	if err != nil || total != 2 || singles != 1 || multi != 1 {
-		t.Fatalf("backfill %d %d %d: %v", total, singles, multi, err)
+ count(*) FILTER(WHERE todo_id='root' AND NOT self_contained AND owner_due_at IS NULL AND jsonb_array_length(slip_log)=1
+   AND slip_log->0->>'source'='legacy_brief'),
+ count(*) FILTER(WHERE todo_id='planned' AND owner_due_at IS NULL AND jsonb_array_length(slip_log)=1
+   AND slip_log->0->>'source'='legacy_plan' AND (slip_log->0->>'observed_due_at')::timestamptz=(SELECT due_at FROM todos WHERE id='planned'))
+ FROM matter_contracts`).Scan(&total, &singles, &multi, &plans)
+	if err != nil || total != 3 || singles != 1 || multi != 1 || plans != 1 {
+		t.Fatalf("backfill %d %d %d %d: %v", total, singles, multi, plans, err)
 	}
 }
 
@@ -130,5 +135,36 @@ func TestMatterContractLifecycleAndWriterEpoch(t *testing.T) {
 	}
 	if err := d.AckMatterHandoff(ctx, "step", "receiver", now); !errors.Is(err, ErrWriterLeaseLost) {
 		t.Fatalf("stale receipt: %v", err)
+	}
+}
+
+func TestMatterEditSignalsAndOutsideDecisions(t *testing.T) {
+	d, ctx, now := open(t), t.Context(), time.Now().UTC()
+	for _, id := range []string{"after", "wait", "todo_od_b2", "child"} {
+		row := TodoRow{ID: id, Title: id, CreatedAt: now, UpdatedAt: now}
+		switch id {
+		case "todo_od_b2":
+			row.Origin = "owner"
+		case "child":
+			row.PartOf = "todo_od_b2"
+		}
+		if err := d.CreateTodo(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+		if state, _, err := d.MatterContract(ctx, id); err != nil || state != "" {
+			t.Fatalf("%s: %s %v", id, state, err)
+		}
+	}
+	if err := d.BindMatterSteps(ctx, "todo_od_b2"); !errors.Is(err, ErrTodoStateConflict) {
+		t.Fatal(err)
+	}
+	after, wait, on := []string{"child"}, WaitingKindExternal, "release"
+	for id, e := range map[string]TodoEdit{"after": {After: &after}, "wait": {WaitingKind: &wait, WaitingOn: &on}} {
+		if _, err := d.EditTodo(ctx, id, e, now.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if state, _, err := d.MatterContract(ctx, id); err != nil || state != "ok" {
+			t.Fatalf("%s: %s %v", id, state, err)
+		}
 	}
 }
