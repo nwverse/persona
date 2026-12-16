@@ -219,6 +219,53 @@ func TestInboxGitHubLegacyLastPreservesOrdinaryMoves(t *testing.T) {
 	}
 }
 
+func TestInboxGitHubLegacyLastPreservesFormerSurvivorMoves(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	prAt := now.Add(-10 * time.Minute)
+	old := thing(githubHandoffLast(prAt, "review:201"), prAt)
+	move := old
+	// The notification time matches the member's activity, but the reply came earlier.
+	move.At, move.LegacyLast = now, old.Last
+	move.Last = githubHandoffLast(prAt.Add(5*time.Minute), "review-comment:202")
+	for _, tc := range []struct {
+		name    string
+		remerge bool
+	}{
+		{name: "undo"},
+		{name: "remerge", remerge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &newInboxHub(t).Service.inbox
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			it := b.applyConnector("github", "GitHub", []connector.InboxThing{old}, now)[0]
+			memberAt := prAt.Add(-time.Minute)
+			member := &InboxItem{ID: "member", StartedAt: memberAt, UpdatedAt: memberAt, Count: 1}
+			b.items[member.ID] = member
+			b.merge([]*InboxItem{it, member}, prAt)
+			member.UpdatedAt = now
+			b.followMerged([]*InboxItem{member}, now)
+			if tc.remerge {
+				later := now.Add(time.Second)
+				newSurvivor := &InboxItem{ID: "new-survivor", StartedAt: later, UpdatedAt: later, Count: 1}
+				b.items[newSurvivor.ID] = newSurvivor
+				b.merge([]*InboxItem{it, newSurvivor}, later)
+			} else {
+				b.unmerge(it, now)
+			}
+			if len(it.MergedFrom) != 0 || len(it.VisibilityContentRefs) == 0 || !it.UpdatedAt.Equal(now) || it.Last != old.Last {
+				t.Fatalf("expected a former survivor with its member's timestamp: %+v", it)
+			}
+			it.Read = true
+			count := it.Count
+			changed := b.applyConnector("github", "GitHub", []connector.InboxThing{move}, now)
+			if len(changed) != 1 || changed[0] != it || it.Read || it.Count != count+1 || it.Last != move.Last || it.LastAlias != "" {
+				t.Fatalf("reply did not advance the former survivor: %+v", it)
+			}
+		})
+	}
+}
+
 func TestInboxGitHubLegacyLastMuteRollback(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := t.Context()

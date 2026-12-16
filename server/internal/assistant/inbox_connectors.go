@@ -142,9 +142,10 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		}
 		open, done := index.openFor(t.Thread)
 		// A scoped recovery names exact moves. Only an ordinary read can
-		// change a row whose cursor was not in that selection. A survivor's
-		// timestamp may describe a member's activity rather than its own.
-		if !scoped && open != nil && len(open.MergedFrom) == 0 && t.Done == "" && t.LegacyLast != "" && open.Last == t.LegacyLast &&
+		// change a row whose cursor was not in that selection. A survivor can
+		// keep a member's timestamp after Undo or another merge.
+		if !scoped && open != nil && len(open.MergedFrom) == 0 && len(open.VisibilityContentRefs) == 0 &&
+			t.Done == "" && t.LegacyLast != "" && open.Last == t.LegacyLast &&
 			t.Last != "" && !open.holdsLast(t.Last) && !t.At.IsZero() && !t.At.After(open.UpdatedAt) {
 			b.roundWrite(open)
 			open.LastAlias = t.Last
