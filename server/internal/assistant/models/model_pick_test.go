@@ -249,3 +249,16 @@ func TestModelPickPublishesOutsideTheWriteLock(t *testing.T) {
 		}
 	}
 }
+
+// A conversation that never switched segments keeps its pick in the book. A pick out of the managed private profile its
+// session runs in is refused as a pick of another engine is, for a switch with a handoff, and the book stays as it was.
+func TestModelPickOutOfManagedProfileNeedsHandoff(t *testing.T) {
+	s, _ := pickFixtureM8(t) // main runs on gw, a managed connection signed in by its profile
+	r := appRequestM8(t, s, "PUT", "/api/v1/assistant/conversations/main/model", `{"launcher":"claude"}`, "en")
+	if _, kept := s.ModelPickOf(t.Context(), "server", "main"); r.Code != http.StatusConflict || kept || !strings.Contains(r.Body.String(), `"reason":"explicit_switch_required"`) {
+		t.Fatalf("pick out of the managed profile: %d %s, kept %v", r.Code, r.Body.String(), kept)
+	}
+	if r := appRequestM8(t, s, "PUT", "/api/v1/assistant/conversations/main/model", `{"launcher":"gw","model":"m1"}`, "en"); r.Code != http.StatusOK {
+		t.Fatalf("a pick on its own connection: %d %s", r.Code, r.Body.String())
+	}
+}
