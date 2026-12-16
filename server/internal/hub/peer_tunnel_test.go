@@ -1677,8 +1677,10 @@ func entryHubGroup(t *testing.T, pg *db.DB, centerReachable bool) (center, entry
 	if pg != nil {
 		startPostgresDevicesManager(t, center, pg)
 	}
-	pairPrimaryToEntry(t, center, entry) // the center dials: the entry hub cannot reach it
-	if centerReachable { // then its own address is the one it says, for the computer
+	// The center dials the mesh link, the entry hub being unable to reach it; then it says its own address, for the
+	// computer, when the computer reaches it.
+	pairPrimaryToEntry(t, center, entry)
+	if centerReachable {
 		port, _ := center.h.tlsPin()
 		center.h.public.mu.Lock()
 		center.h.public.endpoints = []Endpoint{{URL: "https://" + center.tlsAddr, Kind: "lan", Port: port, Scheme: "https"}}
