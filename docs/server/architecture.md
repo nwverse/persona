@@ -95,6 +95,12 @@ separate questions.
   `--settings ~/.persona/claude-settings.json`). Global settings are not changed, and claude sessions the user opens themselves are not affected. A plugin is used because `--plugin-dir` stacks,
   while `--settings` only honors the last one and would override the launcher's own (gateway, key, model; `docs/integrations/claude-integration.md` ("Hooks")).
   herdr claude sessions not started by Persona can still be viewed in the app (the transcript is found by the session id herdr reports), sent messages and answered with keys.
+- **Hook delivery and approval**. For people answering Agent requests, a delayed event can restore activity on the screen without reopening an approval.
+  `server/internal/nodecmd/localrpc` reads the local socket and identifies its caller. The socket and plugin share the live `hooks.Authorizer`.
+  The `hooks.Observer` queues typed events. Offline replay can update turn and question state and report events by spool ID. It has no grant store or authorization callback.
+- **Execution policy**. The node fetches the manager's configuration and publishes it to `execpolicy.PolicyStore`. A check takes the rules, verification state and
+  generation together. The proxy consumes a one-use grant only for that generation and the actual request. Reconnecting keeps launch protection.
+  Recovery records carry no writable directories. A protected conversation with an unknown policy can still read while writes stay blocked.
 - **node over SSH stdio**: reuses existing aliases such as `ssh <machine>` from `~/.ssh/config`; no new ports, no new auth surface; the hub reconnects automatically when the connection drops.
   Computers SSH cannot reach (behind NAT, on another LAN) fall back to tailcat hole punching (`docs/server/server.md` ("tailcat hole punching")): SSH first, tailcat if that fails.
 - **An Agent without a terminal is a runtime, not a host**: the host is "where the terminal is open" (herdr / Herdr App / Orca, one engine per machine, `docs/integrations/engines.md`), and the node recognizes sessions from panes and
@@ -1374,6 +1380,24 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
 - A2A sends carry their original parameters into the send path. A wake builds an automatic resume from the
   allowed fields only. Both continue after the same route fence. The outer reload slot stays occupied until
   `rpc.AfterReply` runs after the write, or until the handler returns for a direct call.
+
+### Resident session execution
+
+People sending or stopping a message should be able to reconnect without sending it twice. For maintainers
+adding a runtime adapter, the unit of ordering is the resolved session. Four lifetimes matter here.
+
+- The resident process owns the execution directory, delivery receipts and detached runner inventory.
+- A logical connection holds a generation of `sessionexec.ConnectionRef`. Transport recovery keeps that
+  generation. Full replacement invalidates outstanding admissions. A late release can only retire its own binding.
+- A session owns its input order, route lease and segment state. `sessionexec/assistant` also tracks the
+  provisional process key used before the runtime assigns a public thread ID.
+- Each operation takes a place in that order with its own context. Release state locks before waiting for startup,
+  probing a runtime or writing to it. Recheck the admission after waiting and before committing a side effect.
+  A definite refusal allows a retry. An uncertain write retains its receipt until the echo check permits a retry.
+
+During an update, `sessionhost/handover` writes the next generation with the applied output cursor and the last
+written input sequence. If publication fails, reclaim detached runners. The old owner still stops readers that
+never detached. The adapter supplies the runtime-specific snapshot and restore operations.
 
 ### Prompts
 
