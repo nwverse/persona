@@ -251,12 +251,20 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 			tail = &end
 		}
 		if !generationChanged && p.Tail && p.FromSeq == 0 {
-			// A full tail rewrite proves the current end: retract projection rows beyond it
-			// and rows whose items were removed by the rewrite (rewind or truncation), and stop
-			// claiming coverage past the new end.
+			// A full tail rewrite proves the current end: retract stored item rows and projection
+			// rows beyond it or whose items were removed by the rewrite (rewind or truncation),
+			// and stop claiming coverage past the new end. Both tables and both coverage ranges
+			// must stay consistent so complete reads, projection reads and backfill agree.
 			itemIDs := make([]string, 0, len(prepared))
 			for _, row := range prepared {
 				itemIDs = append(itemIDs, row.id)
+			}
+			deletedItems, err := tx.Exec(ctx, `DELETE FROM conversation_items
+				WHERE machine_id=$1 AND session_id=$2
+				AND (seq > $3 OR (seq <= $3 AND NOT (item_id = ANY($4::text[]))))`,
+				p.MachineID, p.SessionID, p.ThroughSeq, itemIDs)
+			if err != nil {
+				return err
 			}
 			if _, err := tx.Exec(ctx, `DELETE FROM conversation_navigation_items
 				WHERE machine_id=$1 AND session_id=$2 AND history=$3
@@ -264,7 +272,14 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				p.MachineID, p.SessionID, p.History, p.ThroughSeq, itemIDs); err != nil {
 				return err
 			}
+			ranges = trimNavigationRanges(ranges, p.ThroughSeq)
 			navCoverage = trimNavigationRanges(navCoverage, p.ThroughSeq)
+			if deletedItems.RowsAffected() > 0 {
+				if _, err := tx.Exec(ctx, `UPDATE conversation_histories SET summary='',summary_known=false
+					WHERE machine_id=$1 AND session_id=$2`, p.MachineID, p.SessionID); err != nil {
+					return err
+				}
+			}
 		}
 		navCoverage = logread.MergeRanges(navCoverage, logwire.Range{From: p.FromSeq, Through: p.ThroughSeq})
 		b := &pgx.Batch{}
