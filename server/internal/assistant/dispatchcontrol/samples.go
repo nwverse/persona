@@ -122,6 +122,9 @@ func Quality(ctx context.Context, store any, id, project string, n int, read fun
 	if store != nil {
 		won, err = publish(ctx, store, id, project, sample{Trigger: trigger, Failure: failure, Signal: ev.Signal(), Pattern: kind, Count: &count, Evidence: []string{trigger}, Proposal: ev.Action()})
 	}
+	if count == 1 {
+		ctx = context.WithValue(ctx, retryIdentity{}, retryIdentity{id, trigger})
+	}
 	if count == 2 && ev.Action() == r.ActionHandoff {
 		ctx = context.WithValue(ctx, secondQuality{}, id)
 	}

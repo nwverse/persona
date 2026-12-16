@@ -220,6 +220,14 @@ func (d *DB) PutSetting(ctx context.Context, key string, v any) error {
 		return err
 	}
 	if !isHubKey(key) {
+		if w, ok := ctx.Value(dispatchWriter{}).(dispatchWriter); ok && key == TodoStagesKey {
+			return d.Transaction(ctx, func(tx pgx.Tx) error {
+				if err := checkDispatchWriter(ctx, tx, w.todo, w.machine, w.session); err != nil {
+					return err
+				}
+				return put(tx)
+			})
+		}
 		if l := d.writerLease.Load(); l != nil && d.sets != HubSet {
 			if key == ManagerWriterLeaseKey {
 				return ErrWriterLeaseLost

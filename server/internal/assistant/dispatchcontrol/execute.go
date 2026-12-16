@@ -156,3 +156,38 @@ func (s *Executor) Evaluate(ctx context.Context, x Execution, raw string, ordina
 		return Digest(machine, session, q.Attempt), nil
 	})
 }
+
+// Reserve is entered only by the manager's private checked handoff path.
+// No field from a posted owner request enables it.
+func (s *Executor) Reserve(ctx context.Context, h assistantwire.TodoContextHandoff, check func(context.Context) error) (context.Context, error) {
+	st, ok := s.store.(interface {
+		DispatchRequirements(context.Context, string) (string, error)
+		ReserveDispatch(context.Context, string, string, string, string, string, string, db.TodoRun) (context.Context, error)
+	})
+	if !ok || check == nil || h.BriefRevision == "" {
+		return ctx, ErrRejected
+	}
+	todo := string(h.TodoID)
+	run, err := s.readTodoRun(ctx, todo)
+	if err != nil || run == nil {
+		return ctx, ErrRejected
+	}
+	requirements, err := st.DispatchRequirements(ctx, todo)
+	if err != nil {
+		return ctx, err
+	}
+	if err := check(ctx); err != nil {
+		return ctx, err
+	}
+	return st.ReserveDispatch(ctx, todo, string(h.ID), string(h.SourceMachine), string(h.SourceSession), h.BriefRevision, requirements, *run)
+}
+
+func Recover(ctx context.Context, store any, h *assistantwire.TodoContextHandoff) error {
+	st, ok := store.(interface {
+		RecoverDispatch(context.Context, string, string, string, string) error
+	})
+	if !ok {
+		return ErrRejected
+	}
+	return st.RecoverDispatch(ctx, string(h.TodoID), string(h.ID), string(h.TargetMachine), string(h.TargetSession))
+}

@@ -65,7 +65,7 @@ func QualityBinding(t *testing.T, database *db.DB, todo string, enable func(bool
 	}
 	must(initial("late", ""))
 	replay := func() error {
-		return dc.RecordReplacement(ctx, database, todo, string(h.OperationID), h, &dc.Receipt{Model: "different"})
+		return dc.RecordReplacement(ctx, database, todo, string(h.OperationID), h, &dc.Receipt{Model: "different"}, &run)
 	}
 	must(replay())
 	enable(false)

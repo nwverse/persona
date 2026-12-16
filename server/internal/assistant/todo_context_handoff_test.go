@@ -1766,3 +1766,65 @@ func TestQualityObservationDisabledKeepsLadderButWritesNothing(t *testing.T) {
 	database, e, todo, _, replace := qualityHandoffFixture(t)
 	plancheck.ObservationDisabled(t, database, todo.ID, replace, e.f.started)
 }
+
+func TestDispatchControlledHandoffWritesPostgres(t *testing.T) {
+	database := taskRecoveryDatabase(t)
+	e, todo, _ := setupHandoffFixture(t, plancheck.DropConfirmation(database), "claude", "claude", "default", proto.Session{SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle})
+	setCollaborationRoles(t, e.s, true)
+	ctx := t.Context()
+	req := todoHandoffPostRequest{OperationID: "dispatch_op_1", Launcher: "codex", Model: "gpt-5", Prompt: "continue", dispatchCheck: func(context.Context) error { return nil }}
+	service := e.s
+	launch := func() *TodoContextHandoff {
+		h, code, _, err := service.executeOwnerTodoHandoff(ctx, todo.ID, req)
+		if err != nil || code != 200 || h == nil || h.DeliveryStatus != "accepted" {
+			t.Fatalf("transfer status %d err %v handoff %+v", code, err, h)
+		}
+		return h
+	}
+	pending, code, _, err := service.executeOwnerTodoHandoff(ctx, todo.ID, req)
+	if code != http.StatusServiceUnavailable || !errors.Is(err, context.DeadlineExceeded) || pending == nil {
+		t.Fatalf("expected lost confirmation: %d %v", code, err)
+	}
+	service = newServiceOn(t, e.f, database)
+	h := launch()
+	if h.ID != pending.ID {
+		t.Fatal("lost operation identity")
+	}
+	if again := launch(); again.ID != h.ID || len(e.f.started()) != 1 {
+		t.Fatal("restarted operation launched twice")
+	}
+	report := func(mid, sid string) error {
+		return service.appendReportFeed(db.WithDispatchWriter(ctx, todo.ID, mid, sid), "m1", todo.ID, reportBody{Kind: upReportDone, Text: "ready"})
+	}
+	if err := report("box", "agent01"); !errors.Is(err, db.ErrTodoRunChanged) {
+		t.Fatalf("old report: %v", err)
+	}
+	if err := report(string(h.TargetMachine), string(h.TargetSession)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.applyScope(ctx, todoNow(service, todo.ID), scopeChange{By: "owner", Change: "New criterion", Why: "New scope", DoneWhen: []string{"one more requirement"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := report(string(h.TargetMachine), string(h.TargetSession)); !errors.Is(err, db.ErrTodoRunChanged) {
+		t.Fatalf("stale scope report: %v", err)
+	}
+}
+
+func TestDispatchPendingTransferPostgres(t *testing.T) {
+	database, _, todo, brief, _ := qualityHandoffFixture(t)
+	plancheck.PendingTransfer(t, database, todo.ID, handoffBriefRevision(&brief))
+}
+
+func TestDispatchRetryAndReplacementExchangePostgres(t *testing.T) {
+	database := taskRecoveryDatabase(t)
+	e, todo, _ := setupHandoffFixture(t, plancheck.Exchanges(database), "claude", "claude", "default", proto.Session{SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle})
+	setCollaborationRoles(t, e.s, true)
+	on := true
+	setSettings(t, e.s, func(v *Settings) { v.UsageTaskOutcomes = &on })
+	plancheck.RetryExchange(t, database, todo.ID, func(ctx context.Context) error {
+		_, err := e.s.sendTaskInputTo(ctx, todo, proto.Session{MachineID: "box", SessionID: "agent01", Status: proto.StatusIdle}, "retry", true, nil, nil)
+		return err
+	}, func(ctx context.Context) error {
+		return e.s.ReworkHandoff(ctx, todo.ID, "", "codex", "gpt-5", "", "", "continue", "next", 1, 2)
+	})
+}

@@ -183,6 +183,15 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 				return nil, http.StatusServiceUnavailable, "handoff_unavailable", err
 			}
 			if existing != nil {
+				if req.dispatchCheck != nil && claimErr == nil && existing.DeliveryStatus != handoffDeliveryAccepted && existing.TargetSession != "" {
+					if err := dc.Recover(ctx, s.store(), existing); err != nil {
+						return nil, http.StatusConflict, "dispatch_changed", err
+					}
+					existing, err = s.getTodoContextHandoffByOp(ctx, todoID, req.OperationID)
+					if err != nil || existing == nil {
+						return nil, http.StatusServiceUnavailable, "handoff_unavailable", dc.ErrRejected
+					}
+				}
 				return replayOwnerHandoff(*existing, req.Rerun)
 			}
 		}
@@ -250,10 +259,12 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 		s.ensureSupervisor(ctx, todoID)
 	}
 	if req.dispatchCheck != nil {
-		if checkErr := req.dispatchCheck(ctx); checkErr != nil {
-			return s.finishOwnerHandoff(ctx, saved, handoffLaunchResult{status: http.StatusConflict, code: "dispatch_changed", err: checkErr})
+		ctx, err = s.dispatchExecutor().Reserve(ctx, saved, req.dispatchCheck)
+		if err != nil {
+			return s.finishOwnerHandoff(ctx, saved, handoffLaunchResult{status: http.StatusConflict, code: "dispatch_changed", err: err})
 		}
 	}
+	replacementRun := dc.ReplacementRun(ctx, s.store(), todoID, req.qualityNext)
 	stopped, err := s.stopContinuedTaskAgents(ctx, todo)
 	if err != nil {
 		return s.finishOwnerHandoff(ctx, saved, handoffLaunchResult{
@@ -262,7 +273,7 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 	}
 	h, status, code, err := s.finishOwnerHandoff(ctx, saved, s.launchOwnerContinuation(ctx, task, todo, stopped, plan.targetAgent))
 	if err == nil && req.qualityNext {
-		if writeErr := dc.RecordReplacement(ctx, s.store(), todoID, task.HandoffOperationID, h, task.dispatchTarget); writeErr != nil {
+		if writeErr := dc.RecordReplacement(ctx, s.store(), todoID, task.HandoffOperationID, h, task.dispatchTarget, replacementRun); writeErr != nil {
 			s.logf("dispatch handoff evidence unavailable: %T", writeErr)
 		}
 	}

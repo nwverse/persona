@@ -43,6 +43,21 @@ func TestDispatchEvidenceBounds(t *testing.T) {
 	}
 }
 
+func TestDispatchPartialServiceReceipt(t *testing.T) {
+	now := time.Now()
+	a := db.TodoAgentRow{TodoID: "todo", MachineID: "box", SessionID: "sid", LinkedAt: now}
+	want := Receipt{Request: "id", Model: "model", Effort: "high"}
+	for _, reply := range []Receipt{{Request: "id", Model: "model"}, {Request: "id", Effort: "high"}} {
+		row, ok := Evidence(a, "todo", "attempt", "key", now, want, reply, "header")
+		if !ok || row["match"] != "unknown" || (row["served_effort"] != nil) != (reply.Effort != "") || (row["served_model"] != nil) != (reply.Model != "") {
+			t.Fatal("partial response was completed by inference")
+		}
+	}
+	if _, ok := Evidence(a, "other", "attempt", "key", now, want, want, "header"); ok {
+		t.Fatal("wrong binding")
+	}
+}
+
 func TestDispatchInitialPresetBoundaries(t *testing.T) {
 	p := &assistantwire.ModelProfile{ID: "economy", Tiers: map[string]assistantwire.ModelTier{
 		"architecture": {Candidates: []assistantwire.TierCandidate{{Launcher: "agy", Model: "gemini-4-neon-xhigh"}, {Launcher: "codex", Model: "codex/gpt-6.3-astra"}}},

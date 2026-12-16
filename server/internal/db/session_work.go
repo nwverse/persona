@@ -158,8 +158,7 @@ func (d *DB) WorkEvents(ctx context.Context, since time.Time) ([]WorkEvent, erro
 
 // AddDispatchBinding serializes replays on the same todo, then rechecks the
 // run, opt-in and active membership in the transaction that records the fact.
-func (d *DB) AddDispatchBinding(ctx context.Context, todo string, run TodoRun, e WorkEvent) error {
-	key, _ := e.Detail["action_key"].(string)
+func (d *DB) AddDispatchBinding(ctx context.Context, todo string, run TodoRun, e WorkEvent, key string, build func(TodoAgentRow) map[string]any) error {
 	if key == "" || e.Kind != "dispatch_binding" {
 		return nil
 	}
@@ -176,7 +175,13 @@ func (d *DB) AddDispatchBinding(ctx context.Context, todo string, run TodoRun, e
 		if err != nil {
 			return err
 		}
-		e.Detail["machine_id"], e.Detail["session_id"], e.Detail["started_at"] = e.MachineID, e.SessionID, linked.UTC().Format(time.RFC3339Nano)
+		if err := checkDispatchWriter(ctx, tx, todo, e.MachineID, e.SessionID); err != nil {
+			return err
+		}
+		e.Detail = build(TodoAgentRow{TodoID: todo, MachineID: e.MachineID, SessionID: e.SessionID, LinkedAt: linked})
+		if e.Detail == nil || e.Detail["action_key"] != key {
+			return nil
+		}
 		body, err := json.Marshal(e.Detail)
 		if err != nil {
 			return err

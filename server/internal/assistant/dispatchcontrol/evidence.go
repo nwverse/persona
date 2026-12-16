@@ -9,7 +9,7 @@ import (
 // dispatchEvidence joins a validated session binding and one request. No
 // launcher default, selected candidate or session label proves actual service.
 func Evidence(a db.TodoAgentRow, todo, attempt, key string, when time.Time, want, got Receipt, source string) (map[string]any, bool) {
-	if todo == "" || attempt == "" || key == "" || a.SessionID == "" || a.MachineID == "" || a.StartError != "" || a.DismissedAt != nil || a.LinkedAt.IsZero() || when.Before(a.LinkedAt) || a.ReleasedAt != nil && !when.Before(*a.ReleasedAt) {
+	if todo == "" || a.TodoID != "" && a.TodoID != todo || attempt == "" || key == "" || a.SessionID == "" || a.MachineID == "" || a.StartError != "" || a.DismissedAt != nil || a.LinkedAt.IsZero() || when.Before(a.LinkedAt) || a.ReleasedAt != nil && !when.Before(*a.ReleasedAt) {
 		return nil, false
 	}
 	row := bindingDetail(todo, attempt, key, want)
@@ -21,8 +21,10 @@ func Evidence(a db.TodoAgentRow, todo, attempt, key string, when time.Time, want
 		return row, true
 	}
 	row["request_id"] = "r_" + Digest(want.Request)
-	if want.Request == got.Request && got.Model != "" && (source == "header" || source == "usage_event") {
-		row["served_model"] = got.Model
+	if want.Request == got.Request && (got.Model != "" || got.Effort != "") && (source == "header" || source == "usage_event") {
+		if got.Model != "" {
+			row["served_model"] = got.Model
+		}
 		if got.Effort != "" {
 			row["served_effort"] = got.Effort
 		}
