@@ -89,6 +89,10 @@ const PurposeOwnerWordsProgress = "owner_words.progress"
 // Information processing (kb), a mid-tier model, following it until it is given its own.
 const PurposeOwnerWordsProgressRead = "owner_words.progress_read"
 
+// PurposeOutboundCompose rewrites outbound engineering drafts into clear human-facing messages using a stateless,
+// tool-free API call: an API purpose under Processing (kb), following it until it is given its own.
+const PurposeOutboundCompose = "outbound.compose"
+
 // Sorting's operations (docs/assistant/model-config.md "Sorting's operations"): background calls that ran and were
 // counted as Sorting (inbox.triage) itself. Each is an API purpose under Sorting with its own record, so its model can
 // be set apart and its calls are counted on their own; with nothing saved it follows Sorting's model, fallbacks and
