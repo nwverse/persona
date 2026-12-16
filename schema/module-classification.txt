@@ -720,7 +720,6 @@ go server/internal/node/agysubagent core
 go server/internal/node/bgmatch core
 go server/internal/node/checkpointrewind core
 go server/internal/node/claudediscovery core
-go server/internal/node/commandtest core
 go server/internal/node/clipshare core
 go server/internal/node/codexdesktop core
 go server/internal/node/codexrewrite core
