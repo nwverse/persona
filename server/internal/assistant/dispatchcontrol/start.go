@@ -10,16 +10,16 @@ import (
 )
 
 func Advice(ctx context.Context, ext any, c Config, q Snapshot) ([]byte, error) {
-	slot, ok := extmgr.BindInstallation(ctx, ext, c.Provider)
-	if !ok {
+	manager, ok := ext.(*extmgr.Manager)
+	if !ok || c.Provider != "dispatch-policy" {
 		return nil, ErrRejected
 	}
 	raw, err := json.Marshal(q)
 	if err != nil {
 		return nil, err
 	}
-	result := slot.CallReadTool(ctx, "", "", "dispatchpolicy_decide", raw, true)
-	if ctx.Err() != nil || result.IsError || len(result.Content) != 1 || result.Content[0].Type != "text" || !slot.Current(ctx) {
+	result, ok := manager.DispatchPolicyAdvice(ctx, raw)
+	if ctx.Err() != nil || result.IsError || len(result.Content) != 1 || result.Content[0].Type != "text" || !ok {
 		return nil, ErrRejected
 	}
 	return []byte(result.Content[0].Text), nil
