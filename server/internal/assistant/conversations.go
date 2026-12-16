@@ -1142,8 +1142,8 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
 	params := map[string]any{"session_id": to, "text": text, "message_source": source, "resume_only": true, holdPushesParam: hold,
 		"once_id": onceID} // every try of it under one id: the node sends it once (relay_once.go)
-	if msg.Interject {
-		params["interject_background"] = true
+	if iv, set := relaypriority.RelayInterjectParam(msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now())); set {
+		params["interject_background"] = iv
 	}
 	pick, kept, err := s.models().ReadModelPick(ctx, machine, to)
 	if err != nil {
