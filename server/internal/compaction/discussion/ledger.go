@@ -44,13 +44,16 @@ func add(dst *[]string, line string, limit int) {
 		return
 	}
 	line = clip(line, limit)
+	used := len(line)
 	for _, v := range *dst {
+		used += len(v) + 1
 		if v == line {
 			return
 		}
 	}
 	*dst = append(*dst, line)
-	for len(strings.Join(*dst, "\n")) > limit {
+	for used > limit {
+		used -= len((*dst)[0]) + 1
 		*dst = (*dst)[1:]
 	}
 }
@@ -102,13 +105,38 @@ func (l *sections) encode(limit int) []byte {
 const prefix = "<session-evidence>"
 const suffix = "</session-evidence>"
 
+// A profile travels inside the existing checkpoint field. Older readers
+// ignore the extra key. New readers compare it with the live manager role.
+type checkpoint struct {
+	Profile string `json:"profile,omitempty"`
+	sections
+}
+
+func ForRecovery(raw string, p assistantwire.CompactionProfile) string {
+	if !p.Known() || raw == "" {
+		return raw
+	}
+	var c checkpoint
+	if len(raw) > p.Budget() || json.Unmarshal([]byte(raw), &c) != nil {
+		return ""
+	}
+	name, _ := p.MarshalText()
+	c.Profile = string(name)
+	data, _ := json.Marshal(c)
+	return string(data)
+}
+
 func Render(raw string, p assistantwire.CompactionProfile) string {
-	var l sections
+	var l checkpoint
 	if raw == "" || len(raw) > p.Budget() || !utf8.ValidString(raw) || json.Unmarshal([]byte(raw), &l) != nil || len(l.Question) == 0 || strings.TrimSpace(l.Question[0]) == "" {
 		return ""
 	}
+	name, _ := p.MarshalText()
+	if l.Profile != "" && l.Profile != string(name) {
+		return ""
+	}
 	// Marshal again so embedded markup stays escaped even for a peer-supplied checkpoint.
-	b, _ := json.Marshal(l)
+	b, _ := json.Marshal(l.sections)
 	block := prefix + string(b) + suffix
 	if len(block) > p.Budget() {
 		return ""

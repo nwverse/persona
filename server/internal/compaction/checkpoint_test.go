@@ -125,3 +125,35 @@ func TestCompactConcurrentReadWriteAndExpiry(t *testing.T) {
 		t.Fatal("expired snapshot retained", err)
 	}
 }
+
+func TestDiscussionProfileSwitchAndCacheLoss(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "room.jsonl")
+	saved := ""
+	capture := func(line string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if !CaptureSession(t.Context(), dir, "room", path, Discussion(), func() string { return saved }, func(record string) bool { saved = record; return true }) {
+			t.Fatal("failed to capture")
+		}
+	}
+	capture(`{"type":"user","sessionId":"room","message":{"content":"Check guide.md:42?"}}`)
+	capture(`{"type":"assistant","sessionId":"room","message":{"content":"Verified 14 MB in next.md:10"}}`)
+	for _, from := range []string{dir, t.TempDir()} {
+		raw := Recovery(from, "room", Discussion(), saved)
+		block := Restore(raw, Discussion())
+		if len(raw) >= Delivery().Budget() || !strings.Contains(block, "guide.md:42") || !strings.Contains(block, "next.md:10") ||
+			Restore(raw, Delivery()) != "" || Recovery(from, "room", Delivery(), saved) != "" {
+			t.Fatalf("incorrect role isolation: %q", raw)
+		}
+	}
+	cached := Recovery(dir, "room", Discussion(), "")
+	if cached == "" || Restore(cached, Delivery()) != "" || Recovery(dir, "room", Delivery(), "") != "" {
+		t.Fatal("cache crossed profiles")
+	}
+	if Restore(`{"Question":["legacy"]}`, Delivery()) == "" {
+		t.Fatal("legacy delivery checkpoint rejected")
+	}
+}

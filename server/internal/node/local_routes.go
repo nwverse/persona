@@ -20,7 +20,7 @@ import (
 )
 
 // hookPeerPID lets tests model SO_PEERCRED returning zero across sibling PID namespaces.
-var hookPeerPID = peerPID
+var hookPeerPID = ccPluginPeerPID
 
 func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBinding) {
 	if n.restrictReadonlySocket(ctx, c) {
@@ -47,7 +47,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		_ = json.NewEncoder(c).Encode(map[string]bool{"drained": drained})
 		return
 	}
-	localrpc.Identify(c, &req, hookPeerPID, translatePeerPID)
+	hookPID := localrpc.Identify(c, &req, hookPeerPID, translatePeerPID)
 	if strings.HasPrefix(req.Kind, "net.") {
 		n.serveNetSock(ctx, c, r, line)
 		return
@@ -91,7 +91,10 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	// Only a live socket can prove the caller and acknowledge a complete write.
 	live := func(ctx context.Context, req sockRequest) (any, error) {
 		owns := func(session string) bool {
-			id, ok := n.assistantCaller(c)
+			if hookPID <= 0 {
+				return false
+			}
+			id, ok := n.assistantOf(hookPID, parentPID)
 			if !ok || id != session {
 				return false
 			}

@@ -41,19 +41,37 @@ func TestRouteDecisionWithdrawsOnlyMatchingLiveCall(t *testing.T) {
 
 func TestLocalHookIdentityAndRetry(t *testing.T) {
 	req := nodeclient.Request{Kind: "hook", AgentPID: 17, AgentStart: "original"}
-	Identify(nil, &req, func(net.Conn) (int, error) { return 5, nil }, func(peer, claimed int, start string) (int, string) {
+	peer := Identify(nil, &req, func(net.Conn) (int, error) { return 5, nil }, func(peer, claimed int, start string) (int, string) {
 		if peer != 5 || claimed != 17 || start != "original" {
 			t.Fatal("lost kernel or reported identity")
 		}
 		return 42, "verified"
 	})
 	r, handled := RouteHook(t.Context(), req, func(_ context.Context, got nodeclient.Request) (any, error) {
-		if got.AgentPID != 42 || got.AgentStart != "verified" {
+		if peer != 5 || got.AgentPID != 42 || got.AgentStart != "verified" {
 			t.Fatal("untranslated identity reached handler")
 		}
 		return nil, hooks.ErrDisconnected
 	}, nil)
 	if !handled || !r.Retry || r.Output != nil {
 		t.Fatalf("retry response: %+v", r)
+	}
+}
+
+func TestHookIdentityRequiresKernelPeer(t *testing.T) {
+	for _, tc := range []struct {
+		pid int
+		err error
+	}{{0, nil}, {0, ErrNoPeer}, {55, ErrNoPeer}} {
+		req := nodeclient.Request{Kind: "hook", AgentPID: 77, AgentStart: "reported"}
+		pid := Identify(nil, &req, func(net.Conn) (int, error) { return tc.pid, tc.err }, func(int, int, string) (int, string) { t.Fatal("trusted an unverified peer"); return 77, "reported" })
+		if pid != 0 || req.AgentPID != 0 || req.AgentStart != "" {
+			t.Fatal("unverified identity survived")
+		}
+	}
+	req := nodeclient.Request{Kind: "hook", AgentPID: 42}
+	peer := Identify(nil, &req, func(net.Conn) (int, error) { return 9, nil }, func(int, int, string) (int, string) { return 0, "" })
+	if peer != 0 {
+		t.Fatal("unresolved namespace authorized a hook")
 	}
 }

@@ -40,7 +40,14 @@ func (scan *Ledger) Collect(ctx context.Context, raw []byte, id string, seq int,
 	scan.session, scan.profile = id, p
 	unit := (p.Budget() - 256) / 8
 	var body string
-	if json.Unmarshal(e.Message.Content, &body) != nil {
+	if len(e.Message.Content) == 0 {
+		return
+	}
+	if e.Message.Content[0] == '"' {
+		if json.Unmarshal(e.Message.Content, &body) != nil {
+			return
+		}
+	} else {
 		var texts strings.Builder
 		var blocks []struct {
 			Type, Text, Name string
@@ -86,12 +93,13 @@ func (scan *Ledger) Collect(ctx context.Context, raw []byte, id string, seq int,
 	}
 	// Preserve entire short positions, including continuation lines, spacing
 	// and punctuation. For long documents retain only the matching excerpts.
-	wholePosition := discuss && user && len(source)+2+len(body) <= 2*unit
+	correctionsLimit := 2 * unit
+	wholePosition := discuss && user && len(source)+2+len(body) <= correctionsLimit
 	if discuss && user && len(l.Question) == 0 {
 		add(&l.Question, source+": "+body, unit)
 	}
 	if wholePosition && (decision.MatchString(body) || stance.MatchString(body)) {
-		add(&l.Corrections, quote(source, body, 2*unit), 2*unit)
+		add(&l.Corrections, quote(source, body, correctionsLimit), correctionsLimit)
 	}
 	for original := range strings.SplitSeq(body, "\n") {
 		if ctx.Err() != nil {
@@ -113,7 +121,7 @@ func (scan *Ledger) Collect(ctx context.Context, raw []byte, id string, seq int,
 			if position && !wholePosition {
 				if discuss {
 					lineQuote := quote(source, original, unit)
-					add(&l.Corrections, lineQuote, unit)
+					add(&l.Corrections, lineQuote, correctionsLimit)
 				} else {
 					add(&l.Corrections, line, unit)
 				}

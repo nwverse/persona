@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/compaction/discussion"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
@@ -300,7 +301,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			s.storeLocked(id, v)
 		} else {
 			cur.keepLaunchMetadata(v)
-			cur.DiscussionLedger = cmp.Or(cur.DiscussionLedger, v.DiscussionLedger)
+			cur.DiscussionLedger = discussion.Reconcile(id, v.DiscussionLedger, cur.DiscussionLedger)
 			cur.SidePromoted = cur.SidePromoted || v.SidePromoted
 			if cur.SidePromoted {
 				cur.SideOf = ""

@@ -105,3 +105,42 @@ func TestDiscussionCompatibilityAndBounds(t *testing.T) {
 		t.Fatal("invalid scope or empty scan")
 	}
 }
+
+func TestDiscussionMixedCorrectionBudget(t *testing.T) {
+	var scan Ledger
+	prefix := "Correction: preserve both options.\n"
+	whole := prefix + strings.Repeat("a", 1600-len(prefix))
+	input(t, &scan, 1, "user", whole)
+	input(t, &scan, 2, "user", "Correction: also check B.\nCorrection: "+strings.Repeat("b", 3000))
+	got, ok := decode("room", Update("room", "", scan))
+	if !ok || len(got.Corrections) != 3 || got.Corrections[0] != "user L1: "+whole ||
+		got.Corrections[1] != "user L2: Correction: also check B." || got.Corrections[2] != "user L2: …" {
+		t.Fatalf("corrections after a long document: %q", got.Corrections)
+	}
+}
+
+func TestDiscussionAssistantOnlyAndRevision(t *testing.T) {
+	var initial, tail, empty Ledger
+	input(t, &initial, 1, "user", "Original scope")
+	saved := Update("room", "", initial)
+	input(t, &tail, 2, "assistant", "Verified 10 MB in notes.md:27\nRejected X because of size\nVerify Y?")
+	input(t, &empty, 3, "assistant", "Continuing.")
+	if Update("room", "", tail) != "" || Update("room", saved, empty) != "" {
+		t.Fatal("accepted missing question or empty scan")
+	}
+	next := Update("room", saved, tail)
+	got, ok := decode("room", next)
+	if !ok || got.Revision != 2 || len(got.Question) != 1 || got.Question[0] != "user L1: Original scope" ||
+		len(got.Constraints) != 1 || len(got.Evidence) != 1 || len(got.Rejected) != 1 || len(got.Open) != 1 {
+		t.Fatal(got)
+	}
+	if Update("room", next, tail) != next || Reconcile("room", next, saved) != next || Reconcile("room", saved, next) != next {
+		t.Fatal("stale replay or duplicate changed the latest revision")
+	}
+	var parallel Ledger
+	input(t, &parallel, 1, "user", "Correction: local detail")
+	joined, ok := decode("room", Reconcile("room", saved, Update("room", "", parallel)))
+	if !ok || joined.Revision != 2 || joined.Question[0] != got.Question[0] || len(joined.Corrections) != 1 {
+		t.Fatal("concurrent capture displaced history", joined)
+	}
+}

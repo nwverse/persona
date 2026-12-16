@@ -191,10 +191,10 @@ func read(name string) string {
 func Recovery(dir, id string, p CompactionProfile, saved string) string {
 	if p == Discussion() {
 		if raw := discussion.Read(id, saved); raw != "" {
-			return raw
+			return discussion.ForRecovery(raw, p)
 		}
 	}
-	return discussion.Cached(id, load(dir, id), p)
+	return discussion.ForRecovery(discussion.Cached(id, load(dir, id), p), p)
 }
 
 func Load(dir, id string) string {

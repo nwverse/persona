@@ -1,7 +1,9 @@
 package discussion
 
 import (
+	"bytes"
 	"encoding/json"
+	"math"
 	"strings"
 	"unicode/utf8"
 
@@ -15,20 +17,21 @@ const maxBlock = 9900
 // Only the six sections travel in the legacy checkpoint. The version and
 // physical session binding stay in the node's private session record.
 type record struct {
-	Version int    `json:"version"`
-	Session string `json:"session"`
+	Version  int    `json:"version"`
+	Session  string `json:"session"`
+	Revision int64  `json:"revision,omitempty"`
 	sections
 }
 
-func decode(id, saved string) (sections, bool) {
+func decode(id, saved string) (record, bool) {
 	var r record
 	if id == "" || saved == "" || len(saved) > assistantwire.DiscussionProfile().Budget() ||
 		!utf8.ValidString(saved) || json.Unmarshal([]byte(saved), &r) != nil ||
-		r.Version != 1 || r.Session != id ||
+		r.Version != 1 || r.Revision < 0 || r.Session != id ||
 		len(r.Question) == 0 || strings.TrimSpace(r.Question[0]) == "" {
-		return sections{}, false
+		return record{}, false
 	}
-	return r.sections, true
+	return r, true
 }
 
 // Read returns a canonical, escaped checkpoint for the existing recovery
@@ -38,7 +41,7 @@ func Read(id, saved string) string {
 	if !ok {
 		return ""
 	}
-	data, _ := json.Marshal(l)
+	data, _ := json.Marshal(l.sections)
 	if len(data)+len(prefix)+len(suffix) > maxBlock {
 		return ""
 	}
@@ -49,16 +52,44 @@ func Read(id, saved string) string {
 // A rescan has the same source lines, so retrying a capture is idempotent.
 // Open questions describe the latest branch when the transcript supplies one.
 func Update(id, saved string, scan Ledger) string {
-	fresh := scan.entries
-	if id == "" || id != scan.session || scan.profile != assistantwire.DiscussionProfile() || len(fresh.Question) == 0 || strings.TrimSpace(fresh.Question[0]) == "" {
-		return ""
-	}
 	prior, ok := decode(id, saved)
-	if saved != "" && !ok {
-		// Leave a newer writer's record intact on downgrade.
+	fresh := scan.entries
+	if id == "" || id != scan.session || scan.profile != assistantwire.DiscussionProfile() || saved != "" && !ok {
 		return ""
 	}
-	if ok {
+	// An assistant-only tail can enrich an established question. A scan
+	// with no usable lines is never a fresh idle checkpoint.
+	if len(fresh.Question)+len(fresh.Constraints)+len(fresh.Rejected)+len(fresh.Evidence)+len(fresh.Corrections)+len(fresh.Open) == 0 {
+		return ""
+	}
+	return combine(id, prior, fresh)
+}
+
+// Reconcile folds a concurrent local snapshot into the loaded history.
+// A strictly older local copy cannot resurrect a superseded open branch.
+func Reconcile(id, history, local string) string {
+	if history == "" || history == local {
+		return local
+	}
+	prior, ok := decode(id, history)
+	current, valid := decode(id, local)
+	if !ok || !valid || current.Revision < prior.Revision {
+		return history
+	}
+	if current.Revision > prior.Revision && current.Question[0] == prior.Question[0] {
+		return local
+	}
+	prior.Revision = max(prior.Revision, current.Revision)
+	merged := combine(id, prior, current.sections)
+	if merged == "" {
+		return history
+	}
+	return merged
+}
+
+func combine(id string, prior record, fresh sections) string {
+	before, _ := json.Marshal(prior.sections)
+	if prior.Version != 0 {
 		fresh.Question = prior.Question
 		fresh.Constraints = merge(prior.Constraints, fresh.Constraints)
 		fresh.Rejected = merge(prior.Rejected, fresh.Rejected)
@@ -68,10 +99,15 @@ func Update(id, saved string, scan Ledger) string {
 			fresh.Open = prior.Open
 		}
 	}
-	if len(fresh.encode(maxBlock)) == 0 {
+	data := fresh.encode(maxBlock)
+	if len(data) == 0 || prior.Revision == math.MaxInt64 {
 		return ""
 	}
-	encoded, err := json.Marshal(record{1, id, fresh})
+	revision := prior.Revision
+	if revision == 0 || !bytes.Equal(data, before) {
+		revision++
+	}
+	encoded, err := json.Marshal(record{Version: 1, Session: id, Revision: revision, sections: fresh})
 	if err != nil || len(encoded) > assistantwire.DiscussionProfile().Budget() {
 		return ""
 	}

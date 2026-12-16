@@ -92,17 +92,14 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		return decision, nil
 	}
 	if !req.ReportOnly {
-		if in.HookEventName == "SessionStart" && in.Source == "compact" {
-			if st, _ := n.state.get(sid); st.CompactProfile == compaction.Discussion() && (owns == nil || !owns(sid)) {
-				return nil, nil
-			}
-		}
 		switch in.HookEventName {
 		case "PreCompact":
-			if !req.Resume && in.AgentID == "" && validID(sid) && n.isAssistantSession(sid) {
+			scan, cancel := context.WithTimeout(ctx, 1300*time.Millisecond)
+			defer cancel()
+			if !req.Resume && in.AgentID == "" && validID(sid) && n.awaitStateLoaded(scan) == nil && n.isAssistantSession(sid) {
 				st, ok := n.state.get(sid)
 				if guest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); ok && !guest && (st.CompactProfile != compaction.Discussion() || owns != nil && owns(sid)) {
-					return n.preCompact(ctx, sid, st), nil
+					return n.preCompact(scan, sid, st), nil
 				}
 			}
 			return nil, nil
@@ -210,6 +207,11 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 
 	switch {
 	case in.HookEventName == "SessionStart":
+		if in.Source == "compact" {
+			if st, _ := n.state.get(sid); st.CompactProfile == compaction.Discussion() && (owns == nil || !owns(sid)) {
+				return nil, nil
+			}
+		}
 		if recovery := n.compactRecoveryStart(ctx, req, in); recovery != nil {
 			return recovery, nil
 		}

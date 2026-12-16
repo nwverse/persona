@@ -862,3 +862,28 @@ func TestNodeSessionDiscussionLedgerRestart(t *testing.T) {
 		coalesced = next
 	}
 }
+
+func TestNodeSessionDiscussionLedgerOutOfOrder(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const original = `{"version":1,"session":"room","revision":7,"Question":["Original"],"Evidence":["guide.md:3"]}`
+	const updated = `{"version":1,"session":"room","revision":8,"Question":["Original"],"Corrections":["retain both"]}`
+	row := NodeSession{Launcher: "claude", Cwd: "/example", StartedAt: time.Now().UTC()}
+	var pending NodeSession
+	for i, raw := range []string{original, updated, original, `{"version":1,"session":"room","revision":8,"Question":["stale fork"]}`, `{"version":1,"session":"room","Question":["legacy"]}`, ""} {
+		row.DiscussionLedger = raw
+		if err := d.PutNodeSession(ctx, "out-of-order", "room", row); err != nil {
+			t.Fatal(err)
+		}
+		newer := row
+		MergeNodeSession(&newer, pending)
+		pending = newer
+		want := updated
+		if i == 0 {
+			want = original
+		}
+		rows, err := d.NodeSessions(ctx, "out-of-order")
+		if err != nil || rows["room"].DiscussionLedger != want || pending.DiscussionLedger != want {
+			t.Fatalf("stale ledger won at step %d: %v", i, err)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -251,6 +252,32 @@ func TestAssistantManualCompactionDoesNotRequireMain(t *testing.T) {
 	}
 }
 
+func TestCompactDiscussionReload(t *testing.T) {
+	n := assistantNode(t)
+	n.dir = t.TempDir()
+	const id = reportSession
+	st := sessionState{Launcher: "claude", CompactProfile: compaction.Discussion()}
+	n.state.put(id, st)
+	n.setPath(id, writeRefusalTranscript(t, n, id, `{"type":"user","sessionId":"`+id+`","message":{"content":"Tail?"}}`))
+	n.state.beginLoad()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if n.captureCompactEvidence(ctx, id, st) || ctx.Err() == nil || compaction.Load(n.dir, id) != "" {
+		t.Fatal("published before state load")
+	}
+	n.state.update(id, func(v *sessionState) bool {
+		v.DiscussionLedger = `{"version":1,"revision":3,"session":"` + id + `","Question":["Tail"],"Evidence":["local.md:1"]}`
+		return true
+	})
+	st.DiscussionLedger = `{"version":1,"revision":3,"session":"` + id + `","Question":["Original"]}`
+	n.state.merge(map[string]sessionState{id: st})
+	n.state.endLoad()
+	loaded, _ := n.state.get(id)
+	if !strings.Contains(loaded.DiscussionLedger, "local.md:1") || !n.captureCompactEvidence(t.Context(), id, st) || !strings.Contains(compaction.Load(n.dir, id), "Original") {
+		t.Fatal("lost loaded question")
+	}
+}
+
 func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
@@ -273,11 +300,8 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 		t.Fatal("foreign hook accessed discussion")
 	}
 	out, err := n.handleHookWithResult(t.Context(), req, owns, nil)
-	if block, ok := out.(string); err != nil || !ok || !strings.Contains(block, "guide.md:42") {
+	if block, ok := out.(string); err != nil || !ok || !strings.Contains(block, "guide.md:42") || !strings.Contains(compaction.Load(n.dir, id), "guide.md:42") {
 		t.Fatal("missing hook output", out, err)
-	}
-	if !strings.Contains(compaction.Load(n.dir, id), "guide.md:42") {
-		t.Fatal("missing PreCompact evidence")
 	}
 	n.compactIdle(proc)
 	if !strings.Contains(buf.String(), "/compact discussion") {
@@ -306,15 +330,6 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	merged, ok := out.(string)
 	if !ok || err != nil || strings.Count(merged, "guide.md:42") != 2 || !strings.Contains(merged, "next.md:10") {
 		t.Fatal("missing merged discussion", out, err)
-	}
-	st, _ = n.state.get(id)
-	cold := t.TempDir()
-	got := compaction.Recovery(cold, id, st.CompactProfile, st.DiscussionLedger)
-	if !strings.Contains(got, "guide.md:42") || !strings.Contains(got, "next.md:10") || compaction.Recovery(cold, id, compaction.Delivery(), st.DiscussionLedger) != "" {
-		t.Fatal(got)
-	}
-	if compaction.Recovery(n.dir, id, compaction.Delivery(), st.DiscussionLedger) != "" {
-		t.Fatal("cache exposed discussion to task")
 	}
 	n.state.update(id, func(v *sessionState) bool { v.CompactInstructions = ""; return true })
 	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out != nil {

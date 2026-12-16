@@ -8,8 +8,13 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestHookConnVerifiesPIDNamespace(t *testing.T) {
@@ -95,5 +100,31 @@ func TestTranslatedHookPIDChecksReportedStart(t *testing.T) {
 		if h.CanBypass("session") != want || (reads == 1) != want {
 			t.Fatalf("reported start %q: bypass=%v, argv reads=%d", reported, h.CanBypass("session"), reads)
 		}
+	}
+}
+
+func TestCompactDiscussionSocketOwnership(t *testing.T) {
+	n, _ := testNode(t)
+	events, send := hookHub(t, n), hookSock(t, n)
+	const sid = reportSession
+	proc, _ := reapTestProc(sid, 0)
+	proc.cmd.Process = &os.Process{Pid: os.Getpid()}
+	n.processes.Register(sid, "", proc)
+	n.state.put(sid, sessionState{Launcher: "claude", CompactProfile: compaction.Discussion(), CompactInstructions: "discussion"})
+	n.setPath(sid, writeRefusalTranscript(t, n, sid, `{"type":"user","sessionId":"`+sid+`","message":{"content":"Scope?"}}`))
+	call := func(event string) any {
+		return send(map[string]any{"kind": "hook", "agent_pid": os.Getpid(), "input": map[string]string{"hook_event_name": event, "source": "compact", "session_id": sid}})["output"]
+	}
+	if text, _ := call("PreCompact").(string); !strings.Contains(text, "Scope?") {
+		t.Fatal("verified socket lost evidence", text)
+	}
+	swap(t, &hookPeerPID, func(net.Conn) (int, error) { return 0, localrpc.ErrNoPeer })
+	n.receipts.Save(proto.Interaction{ID: "card", SessionID: sid, CanAttachReceipt: true}, proto.Resolution{AttachReceipt: true, AnsweredBy: proto.AnsweredByAssistant, ReceiptMessage: "receipt"}, sid, "key")
+	if call("PreCompact") != nil || call("SessionStart") != nil {
+		t.Fatal("unverified caller received recovery")
+	}
+	waitFor(t, "compact start report", func() bool { return len(events.all()) == 1 })
+	if events.all()[0]["session_id"] != sid || n.receipts.Result("PostToolUse", sid, "", "key") != nil {
+		t.Fatal("session boundary swallowed")
 	}
 }

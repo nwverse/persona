@@ -62,14 +62,21 @@ func (n *Node) compactRecoveryHookDelivered(out *compactRecoveryHookOutput) {
 // Publish only to the session that supplied the transcript. The file stripe
 // serializes hook and idle captures, including the state writer notification.
 func (n *Node) captureCompactEvidence(ctx context.Context, id string, st sessionState) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if n.awaitStateLoaded(ctx) != nil || ctx.Err() != nil {
+		return false
+	}
+	var prior string
 	load := func() string {
 		current, _ := n.state.get(id)
-		return current.DiscussionLedger
+		prior = current.DiscussionLedger
+		return prior
 	}
 	save := func(record string) bool {
 		accepted := false
 		n.state.update(id, func(v *sessionState) bool {
-			accepted = v.CompactProfile == compaction.Discussion() && v.Guest == nil && !v.SegmentRetired && v.Incarnation == st.Incarnation
+			accepted = ctx.Err() == nil && n.state.loading == nil && v.DiscussionLedger == prior && v.CompactProfile == compaction.Discussion() && v.Guest == nil && !v.SegmentRetired && v.Incarnation == st.Incarnation
 			if !accepted || v.DiscussionLedger == record {
 				return false
 			}
