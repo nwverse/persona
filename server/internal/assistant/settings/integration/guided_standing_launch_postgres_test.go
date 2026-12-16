@@ -2579,7 +2579,9 @@ func TestGuidedUnreadableWorktreeUniquePathStartsOncePostgres(t *testing.T) {
 				t.Fatalf("%s: owner Start = %d %s", mode, rec.Code, rec.Body)
 			}
 			if mode == "drifted_to_revoked_repo_still_holds" {
-				if !pollGuidedUntil(5*time.Second, func() bool { return len(openPlans(t, database, "chat-1")) == 1 && openPlans(t, database, "chat-1")[0].ID != holdCard.ID }) {
+				if !pollGuidedUntil(5*time.Second, func() bool {
+					return len(openPlans(t, database, "chat-1")) == 1 && openPlans(t, database, "chat-1")[0].ID != holdCard.ID
+				}) {
 					t.Fatalf("expected second hold card when second checkout resolved into revoked /code/app; starts=%+v", hub.starts())
 				}
 				if len(hub.starts()) != 0 {
