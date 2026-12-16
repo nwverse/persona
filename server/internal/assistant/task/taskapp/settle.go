@@ -471,10 +471,6 @@ func TaskTurnAwaitingAnswer(items []proto.Item) bool {
 		switch it.Kind {
 		case "turn_duration":
 			return false
-		case proto.KindNotice:
-			if it.Text == transcript.InterruptedNotice {
-				return false
-			}
 		case proto.KindText:
 			return it.Role != "assistant"
 		case proto.KindToolUse, proto.KindToolResult, proto.KindThinking:

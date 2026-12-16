@@ -1378,7 +1378,7 @@ func (s *Service) unheardPeersSettled(ctx context.Context, t Todo, agents []prot
 			continue
 		}
 		_, peerStopped := s.stopFor(c.MachineID, c.SessionID, s.taskStretch(t))
-		if !hasCut && taskTurnAwaitingAnswer(peerItems) && quietTurnKind(peerItems, peerStopped) == "" {
+		if !hasCut && !taskapp.TurnEndInterrupted(peerItems) && taskTurnAwaitingAnswer(peerItems) && quietTurnKind(peerItems, peerStopped) == "" {
 			return settleHeld
 		}
 	}

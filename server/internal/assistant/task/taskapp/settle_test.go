@@ -512,7 +512,7 @@ func TestShippedRuntimesClassifiedAndUnheardPeerSettled(t *testing.T) {
 	}
 }
 
-func TestTaskTurnAwaitingAnswerInterruptedNotice(t *testing.T) {
+func TestTurnEndInterruptedCancelledTool(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	toolUse := proto.Item{ID: "t1", Role: "assistant", Kind: proto.KindToolUse, Text: "run_command", TS: now.Add(-4 * time.Second)}
 	cancelled := []proto.Item{
@@ -520,18 +520,14 @@ func TestTaskTurnAwaitingAnswerInterruptedNotice(t *testing.T) {
 		toolUse,
 		{ID: "n1", Role: "system", Kind: proto.KindNotice, Text: "已中断", TS: now.Add(-3 * time.Second)}, // i18n-ignore: transcript.InterruptedNotice
 	}
-	if TaskTurnAwaitingAnswer(cancelled) {
-		t.Fatal("cancelled tool ending with InterruptedNotice must not be treated as awaiting answer")
+	if !TurnEndInterrupted(cancelled) || !NativeTurnEndClosed(proto.Session{Agent: "agy"}, cancelled) {
+		t.Fatal("cancelled tool ending with InterruptedNotice must report TurnEndInterrupted and NativeTurnEndClosed")
 	}
-	if !TaskTurnAwaitingAnswer(cancelled[:2]) {
-		t.Fatal("open tool call without InterruptedNotice must still be treated as awaiting answer")
-	}
-	plainNotice := append(append([]proto.Item(nil), cancelled[:2]...), proto.Item{ID: "n2", Role: "system", Kind: proto.KindNotice, Text: "notice", TS: now})
-	if !TaskTurnAwaitingAnswer(plainNotice) {
-		t.Fatal("non-interrupted notice after open tool call must still be treated as awaiting answer")
+	if TurnEndInterrupted(cancelled[:2]) {
+		t.Fatal("open tool call without InterruptedNotice must not report TurnEndInterrupted")
 	}
 	resumedTool := append(append([]proto.Item(nil), cancelled...), proto.Item{ID: "t2", Role: "assistant", Kind: proto.KindToolUse, Text: "run_command", TS: now})
-	if !TaskTurnAwaitingAnswer(resumedTool) {
-		t.Fatal("new tool call after earlier InterruptedNotice must be treated as awaiting answer")
+	if TurnEndInterrupted(resumedTool) || NativeTurnEndClosed(proto.Session{Agent: "agy"}, resumedTool) {
+		t.Fatal("new tool call after earlier InterruptedNotice must not report closed or interrupted")
 	}
 }

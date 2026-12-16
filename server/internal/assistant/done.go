@@ -122,7 +122,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 		}
 		resolved, sid, listed := s.resolveTaskSession(ctx, m.ID, a.SessionID)
 		earlier, items, read := s.lastTwoTurns(ctx, m.ID, sid)
-		if read && taskTurnAwaitingAnswer(items) {
+		if read && !taskapp.TurnEndInterrupted(items) && taskTurnAwaitingAnswer(items) {
 			return nil, false, nil // one unfinished agent invalidates the whole task's completion evidence
 		}
 		if listed && isUnlinkedAgyPane(resolved, items) {
