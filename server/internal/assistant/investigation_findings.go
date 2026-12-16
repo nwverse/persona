@@ -433,38 +433,27 @@ func staleInvestigationCancelAllowed(cur Todo, checked []TodoAgent, workersGone 
 			sameActiveAgents(activeInvestigationAgents(cur), checked))
 }
 
+func followUpFact(parent, target Todo) closeoutgate.FollowUp {
+	var doneWhen []string
+	var criteria []db.TodoCriterion
+	supervised := target.Supervision != nil && target.Supervision.Supervisor != ""
+	if target.Supervision != nil {
+		doneWhen, criteria = target.Supervision.DoneWhen, target.Supervision.Criteria
+	}
+	return closeoutgate.NewFollowUp(target.ID, parent.ID, target.PartOf, target.Title, target.Notes, target.DoneBy,
+		target.StartError, doneWhen, criteria, target.After, target.DoneAt, target.Cancelled(), target.isConcern(), supervised)
+}
+
 func completedFollowUpActionMet(parent, target Todo, next string) bool {
-	if target.ID == parent.ID || target.DoneAt == nil || target.isConcern() || target.Cancelled() ||
-		target.StartError != "" || target.Supervision == nil || target.Supervision.Supervisor == "" ||
-		!findingHandoffBound(parent, target, next) {
-		return false
-	}
-	if taskapp.FindingDoneWhenHas(target.Supervision.DoneWhen, next) {
-		return taskapp.FindingActionMet(target.Supervision.Criteria, next)
-	}
-	return target.DoneBy == db.DoneByReview && taskapp.FindingCriteriaSupervisorMet(target.Supervision.Criteria)
+	return followUpFact(parent, target).CompletedMet(next)
 }
 
 func findingHandoffBound(parent, target Todo, next string) bool {
-	if target.ID == parent.ID || target.isConcern() || target.Cancelled() || target.StartError != "" ||
-		target.Supervision == nil || target.Supervision.Supervisor == "" {
-		return false
-	}
-	return target.PartOf == parent.ID || taskapp.FindingDoneWhenHas(target.Supervision.DoneWhen, next) ||
-		taskapp.FindingTextBinding(target.Title, next) || taskapp.FindingTextBinding(target.Notes, next)
+	return followUpFact(parent, target).HandoffBound(next)
 }
 
 func (s *Service) findingFollowUpCovered(parent Todo, target Todo, next string) bool {
-	if target.ID == parent.ID || target.isConcern() || target.Cancelled() ||
-		target.StartError != "" || target.Supervision == nil || target.Supervision.Supervisor == "" ||
-		!findingHandoffBound(parent, target, next) {
-		return false
-	}
-	if target.DoneAt != nil {
-		return completedFollowUpActionMet(parent, target, next)
-	}
-	// After this parent would leave the handoff stranded during a park.
-	return !slices.Contains(target.After, parent.ID) || parent.DoneAt != nil
+	return followUpFact(parent, target).OpenCovered(parent.DoneAt != nil, next)
 }
 
 func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding) bool {
