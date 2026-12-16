@@ -266,6 +266,17 @@ func (g *AnswerOnlyGuards) ArmSend(method, session string, now time.Time) {
 	}
 }
 
+// SyncSend arms the reply-only guard for an answer-again RPC and clears any
+// guard left by a lost result when an ordinary send/resume starts a new turn,
+// so a stale TTL guard cannot block the owner's next tool-using turn (#33624 Q5).
+func (g *AnswerOnlyGuards) SyncSend(method, session string, now time.Time) {
+	if method == assistantwire.DeviceAssistantAnswerAgain {
+		g.Arm(session, now)
+		return
+	}
+	g.Disarm(session)
+}
+
 // Disarm clears the guard for session.
 func (g *AnswerOnlyGuards) Disarm(session string) {
 	if g == nil {

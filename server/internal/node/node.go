@@ -2791,7 +2791,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if rerr != nil {
 			return nil, rerr
 		}
-		n.answerOnly.ArmSend(method, p.SessionID, time.Now()) // reply-only turn: block execution tools at hooks (#33624 R2-Q5)
+		n.answerOnly.SyncSend(method, p.SessionID, time.Now()) // answer-again arms; another send clears a lost-result guard (#33624 Q5)
 		if p.NewSessionID != "" {
 			// A start under a given id (a meeting's room, its follow-up: made once, also across a restart). One the
 			// node has already is that conversation: nothing is sent again.

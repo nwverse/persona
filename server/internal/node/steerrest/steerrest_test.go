@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -174,6 +175,20 @@ func TestAnswerOnlyDenyReason(t *testing.T) {
 	}
 	if _, deny := g.Deny("other", "Bash", now); deny {
 		t.Fatal("Deny other session must be false")
+	}
+}
+
+func TestAnswerOnlySyncSendClearsStaleGuard(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var g AnswerOnlyGuards
+	g.Arm("s1", now) // a previous answer-again whose result was lost
+	g.SyncSend(assistantwire.DeviceAssistantSend, "s1", now.Add(time.Second))
+	if g.Blocked("s1", "Bash", now.Add(2*time.Second)) {
+		t.Fatal("an ordinary new send must clear the stale answer-only guard")
+	}
+	g.SyncSend(assistantwire.DeviceAssistantAnswerAgain, "s1", now.Add(time.Second))
+	if !g.Blocked("s1", "Bash", now.Add(2*time.Second)) {
+		t.Fatal("an answer-again send must arm the guard")
 	}
 }
 
