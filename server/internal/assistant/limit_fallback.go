@@ -146,7 +146,6 @@ func (s *Service) tryGatewayFallback(ctx context.Context, machine string, c prot
 
 func (s *Service) limitFallbackStillStopped(ctx context.Context, machine, sid string, c proto.Session, fb convswitch.ConversationSwitchFallback) bool {
 	if fb.FailedTurnAt.IsZero() {
-		// Apply queues a busy conversation while this quota window still holds.
 		reset, known := usageLimitReset(limitOfTurn(c))
 		return known && reset.Equal(fb.ResetsAt) && s.limitFallbackInScope(ctx, machine, sid, c)
 	}
@@ -319,7 +318,7 @@ func (s *Service) limitFallbackStart(ctx context.Context, machine, sid string, n
 	auto := autonomy.LimitFallbacksAuto(v.OrchestrationPolicy, v.LimitFallbacksOff, v.LimitFallbacks)
 	names := s.models().LimitFallbackOrder(ctx, current, limitFallbacksOf(v), limitOfTurn(row).TurnErrorKind == proto.TurnErrorUsageLimit, auto, maxLimitFallbacks, s.launchers)
 	intent := convswitch.LimitIntent(source, names, now, fb)
-	err = sw.SubmitIntent(ctx, &state, intent, func(to models.ConversationExecution) error {
+	err = sw.SubmitIntent(ctx, &state, intent, func(to *models.ConversationExecution) error {
 		if why := s.limitFallbackPassedOver(ctx, to.Machine, to.Launcher, current.Model); why != "" {
 			return errors.New(why)
 		}
