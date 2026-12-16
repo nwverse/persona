@@ -54,6 +54,10 @@ func TestTokenStoreOutageIsNotRevocation(t *testing.T) {
 		}
 	}
 
+	h.store = nil
+	request("jd_phone", 503, codeTokenStoreUnavailable)
+	h.store = s
+
 	// Nothing cached and the database down: device and pairing tokens alike.
 	s.down.Store(true)
 	for range 3 {

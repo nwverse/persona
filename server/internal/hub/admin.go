@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -213,35 +214,13 @@ func adminPath(p string) bool {
 	return p == "/admin" || strings.HasPrefix(p, "/admin/")
 }
 
-var (
-	errWriteContentType = errors.New("writes must be application/json")
-	errWriteFetchSite   = errors.New("cross-site request")
-	errWriteOrigin      = errors.New("cross-origin request")
-)
-
 // adminWriteCheck refuses writes a browser would only send for another site: JSON only (a cross-site form cannot
 // send it without a preflight, which nothing here answers; a plugin upload is application/octet-stream, which needs
 // one too), same-origin fetch metadata, an Origin of this host.
 func adminWriteCheck(r *http.Request) (string, error) {
-	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	p := path.Clean(r.URL.Path)
-	upload := r.Method == http.MethodPost && (p == adminUploadPath || p == legacyAdminUploadPath) && strings.HasPrefix(ct, "application/octet-stream")
-	if !strings.HasPrefix(ct, "application/json") && !upload {
-		return "csrf", errWriteContentType
-	}
-	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
-		return "csrf", errWriteFetchSite
-	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		host := origin
-		if i := strings.Index(host, "://"); i >= 0 {
-			host = host[i+3:]
-		}
-		if !strings.EqualFold(host, r.Host) {
-			return "csrf", errWriteOrigin
-		}
-	}
-	return "", nil
+	upload := r.Method == http.MethodPost && (p == adminUploadPath || p == legacyAdminUploadPath)
+	return httpauth.WriteCheck(r, upload)
 }
 
 // adminPage serves web/admin/ (the admin UI's own page, built from web/admin/index.html): files under it as they are,
