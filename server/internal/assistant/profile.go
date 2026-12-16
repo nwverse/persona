@@ -663,11 +663,6 @@ func (v Settings) normalizedPins() []assistantwire.ConversationPin {
 }
 
 func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error, edit profileEditOptions) (Settings, error) {
-	v, _, err := s.commitProfile(ctx, func(v *Settings, w settings.ProfileEdit, _ *settings.ChangeSet) error { return fn(v, w) }, edit)
-	return v, err
-}
-
-func (s *Service) commitProfile(ctx context.Context, fn func(*Settings, settings.ProfileEdit, *settings.ChangeSet) error, edit profileEditOptions) (Settings, settings.CommitResult, error) {
 	b := &s.prefs
 	b.change.Lock()
 	var gateChanged, notify, migrated bool
@@ -704,7 +699,7 @@ func (s *Service) commitProfile(ctx context.Context, fn func(*Settings, settings
 			migrated, v.PinnedDirectionsMigrated = true, true
 			changes.RequireMigration()
 		}
-		if err := fn(v, write, changes); err != nil {
+		if err := fn(v, write); err != nil {
 			return err
 		}
 		if edit.leaders != nil {
@@ -720,7 +715,7 @@ func (s *Service) commitProfile(ctx context.Context, fn func(*Settings, settings
 	}
 	v, result, err := settings.Update(ctx, &b.profile, s.store(), withProfileDigest, change, edit.check, edit.sideRowOnly, edit.save, errAssistantSettingsUnread, s.logf)
 	if err != nil || result.NoOp() {
-		return v, result, err
+		return v, err
 	}
 	if result.Unpair() {
 		s.tags.Unpair() // still under change, never take the book lock while holding prefs.mu
@@ -738,7 +733,7 @@ func (s *Service) commitProfile(ctx context.Context, fn func(*Settings, settings
 	if before.Changed(mcpSettings(v)) {
 		s.mcpChanges.Notify()
 	}
-	return v, result, nil
+	return v, nil
 }
 
 const (
