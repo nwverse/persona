@@ -983,19 +983,21 @@ func resolveRuntimeChannel(
 			req := pairRequest{model: merged.model.val, capability: finalCap}
 			if machine.isNotLoggedIn(chName) || machine.isPairUnhealthy(rtName, chName) {
 				// Try the picker's stand-in, then the original runtime, before switching families.
-				req.runtime = opt.Some(rtName)
 				req.model = requested
-				if machine.isNotLoggedIn(chName) && !machine.signedInStandIn.IsNone() {
-					req.channel = machine.signedInStandIn
-					if rt, ch, _, ok := selectBestPair(machine, req, facts); ok && (requested.IsNone() || modelMatchesCandidates(unwrapModelQuery(requested), buildPairCandidatesNoAlts(machine, rt, ch))) {
+				local := pairRequest{runtime: opt.Some(rtName), model: requested, capability: finalCap}
+				if machine.isNotLoggedIn(chName) {
+					local.channel = machine.signedInStandIn
+				}
+				for {
+					rt, ch, _, ok := selectBestPair(machine, local, facts)
+					if ok && (requested.IsNone() || modelMatchesCandidates(unwrapModelQuery(requested), buildPairCandidatesNoAlts(machine, rt, ch))) {
 						return rt, ch, SourceLauncherDefault(), SourceLauncherDefault(), switchNotice(noNotice), nil
 					}
-					req.channel = opt.None[ChannelName]()
+					if local.channel.IsNone() {
+						break
+					}
+					local.channel = opt.None[ChannelName]()
 				}
-				if rt, ch, _, ok := selectBestPair(machine, req, facts); ok && (requested.IsNone() || modelMatchesCandidates(unwrapModelQuery(requested), buildPairCandidatesNoAlts(machine, rt, ch))) {
-					return rt, ch, SourceLauncherDefault(), SourceLauncherDefault(), switchNotice(noNotice), nil
-				}
-				req.runtime = opt.None[RuntimeName]()
 			}
 			if rt, ch, notice, ok := selectBestPair(machine, req, facts); ok {
 				return rt, ch, SourceLauncherDefault(), SourceLauncherDefault(), switchNotice(notice), nil

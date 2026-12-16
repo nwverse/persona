@@ -661,7 +661,11 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		// Only a confirmed recovery may replace a refusal. Rebuild facts once after the
 		// throttled probe so concurrent callers see the same health result.
 		if name := HealthBlockedLauncher(err); name != "" {
-			if record, bad := c.LauncherUnusableNow(ctx, req.Draft.Machine, name); !bad && record.State == HealthOK {
+			machine := req.Draft.Machine
+			if req.Target != nil && (machine == "" || strings.EqualFold(machine, req.Target.Name)) {
+				machine = req.Target.ID
+			}
+			if record, bad := c.LauncherUnusableNow(ctx, machine, name); !bad && record.State == HealthOK {
 				wire, pick, err = c.resolveLaunch(ctx, req, allowTierEffortFallback, effortRejectedCount > 0, rejected)
 			}
 		}
@@ -1047,14 +1051,16 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		})
 		// A pinned channel or preset never authorizes a different launch. A flexible
 		// task may still run the very same named launcher on another computer.
-		if targetMachine != "" && req.Draft.Channel == "" && req.Draft.Runtime == "" && req.Draft.Preset == "" && presetInput == nil && !req.RequireLauncher && (req.EntryPoint == "task_plan" || req.EntryPoint == "agent_start" && req.Draft.Launcher == "") {
+		canPlace := req.EntryPoint == "task_plan" || req.EntryPoint == "agent_start" && req.Draft.Launcher == ""
+		if canPlace && hasTargetDev && req.Draft.Channel == "" && req.Draft.Runtime == "" && req.Draft.Preset == "" && presetInput == nil && !req.RequireLauncher {
 			detail := launchadapt.InspectFailure(rf)
-			if detail.Code == assistantwire.LaunchFailChannelUnavailable && (detail.BlockReason == "unhealthy" || detail.BlockReason == "not_logged_in") {
+			if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && detail.Code == assistantwire.LaunchFailChannelUnavailable && (detail.BlockReason == "unhealthy" || detail.BlockReason == "not_logged_in") {
 				name := sel.launcher()
-				if a, ok := d.Alias(name); ok && a.Spec.Channel == detail.Channel {
-					if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok {
-						refusal.Launcher = name
-					}
+				if name == "" {
+					name = d.launcherFor(cmp.Or(spaceDefs.Runtime, modelDefs.Runtime), detail.Channel)
+				}
+				if alias, found := d.Alias(name); found && alias.Spec.Channel == detail.Channel {
+					refusal.Launcher = name
 				}
 			}
 		}

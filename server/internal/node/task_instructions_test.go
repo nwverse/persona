@@ -236,20 +236,21 @@ custom() { claude --append-system-prompt "Existing policy" "$@"; }
 }
 
 func TestTaskInstructionsClaudeStartKeepsFirstMessage(t *testing.T) {
-	shellHome := fakeCLIHome(t)
-	if err := os.WriteFile(filepath.Join(shellHome, ".zshrc"), []byte("forward() { claude \"$@\"; }\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	useSignedInClaudeProbe(t)
 	n, f, home := herdrNode(t)
+	path := filepath.Join(home, "bin", "forward")
+	writeScript(t, path, `#!/bin/sh
+exec claude "$@"`, 0700)
+	withScripts(t, map[string]string{"forward": path})
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	startPane(t, f, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	promptLands(t, f, home, cwd)
 	const rules = "Keep this assignment's scope.\nUse one closeout."
 	_, err := request(t, n, "session.start", map[string]any{"session_id": startID, "workspace_id": "w1", "async": true, "client_msg_id": "rules-echo", "cwd": cwd, "launcher": "forward", "prompt": "fix the build", "task_instructions": rules})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		err = n.starts.wait(t.Context(), startID)
 	}
-	if err := n.starts.wait(t.Context(), startID); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
 	n.firstWait.Wait()
@@ -313,11 +314,12 @@ func TestTaskInstructionsResumeFallbackDoesNotDropPolicy(t *testing.T) {
 }
 
 func TestTaskInstructionsBareResumeRefusesBeforeCreatingATerminal(t *testing.T) {
-	shellHome := fakeCLIHome(t)
-	if err := os.WriteFile(filepath.Join(shellHome, ".zshrc"), []byte("fallback() { claude; }\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	useSignedInClaudeProbe(t)
 	n, f, home := herdrNode(t)
+	path := filepath.Join(home, "bin", "fallback")
+	writeScript(t, path, `#!/bin/sh
+exec claude --append-system-prompt "Existing policy" "$@"`, 0700)
+	withScripts(t, map[string]string{"fallback": path})
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	writeUserLine(t, home, cwd, startID, "Original assignment")
 	n.state.put(startID, sessionState{Launcher: "fallback", Cwd: cwd, TaskInstructions: "Keep the scope", TaskInstructionChannel: "claude"})
