@@ -13,22 +13,25 @@ import (
 )
 
 // How often a conversation's turns are tagged (docs/assistant/health.md "How often turns are tagged"): the owner's
-// setting ThrottleKey, a JSON document whose every field is optional. Whatever it says, a turn waiting to be tagged
-// is as unknown as an untagged one for every use, a send included, which tags it on the spot (infotagwait); so both
-// only ever move a call later, into the next send when one comes first, and are off by default: nearly every turn,
-// a background one included, begins with a send.
+// setting ThrottleKey, a JSON document whose every field is optional. Both switches are off by default, and turning
+// either on does not reduce calls when turns start with a send, which nearly all do (the owner's message, a
+// supervision round, a notice, a scheduled run). Whatever they say, a turn waiting to be tagged is as unknown as an
+// untagged one for every use, a send included, which must tag it first (infotagwait): the call moves from the turn's
+// end, where nobody waits for it, into the send's budget (infoTagExitTimeout, 3 s by default), and a miss there sends
+// categories_unknown, which restarts an idle process.
 //
 //   - skip_background (default false): a background turn (supervision, a scheduled task, Persona's notice:
 //     background) asks no model at its end. Its tagging waits for the conversation's next one: a send's, the next
 //     turn's, or one merged call background_minutes after the first such turn (or once mergeTurns of them wait),
 //     whichever comes first.
 //   - debounce_seconds (default 0, 0 to 600): at most one tagging a turn's end starts per conversation per window.
-//     The first turn after a quiet window is tagged at once, as before; turns that end inside it wait for it to end and
-//     share one call.
+//     The first turn after a quiet window is tagged at once; turns that end inside it wait for it to end and are
+//     tagged together.
 //   - background_minutes (default 10, 1 to 60): how long background turns wait at most for their merged call.
 //
-// Always on: a conversation that carries every category already is tagged without a call (covers), and turns that end
-// while the next one runs are tagged together when it ends (turns.go reads every turn after the last one covered).
+// Always, with no switch: a conversation that carries every category already is tagged without a call (covers), and
+// turns that end while the next one runs are tagged together when it ends (turns.go reads every turn after the last
+// one covered).
 
 // ThrottleKey is the setting.
 const ThrottleKey = "assistant.info_tag_throttle"
