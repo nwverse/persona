@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -224,37 +223,28 @@ func (h settingsHost) TierPermissionModes(ctx context.Context, launcher string) 
 	return h.s.models().PermissionModesForLauncher(ctx, "", launcher, nil)
 }
 
-var _ turnresume.Host = (*Service)(nil)
+func (s *Service) turnResumeHost() turnresume.Host {
+	return turnresume.NewHost(s, turnresume.Edges{
+		ReadOnlyPhysical: func(ctx context.Context, m, method string, p any) (json.RawMessage, error) {
+			return s.logicalPhysical(readOnlyPhysical(ctx), m, method, p)
+		},
+		SameMachine:                 s.physicalSameMachine,
+		PhysicalLogicalConversation: s.physicalLogicalConversation,
+		HistorySession:              s.historySession,
+		IsAssistantRow:              s.isAssistantRow,
+		AdoptOrdinary:               s.adoptLogicalSwitchSource,
+		LogicalChanged:              s.logicalChanged,
+		MainRoute:                   s.mainRouteForResume,
+		DefaultLauncher:             s.assistantDefaultLauncher,
+		LauncherAgent:               func(ctx context.Context, m, l string) string { return s.models().LauncherAgent(ctx, m, l) },
+	})
+}
 
-func (s *Service) turnResumeComponent() *turnresume.Component { return turnresume.New(s) }
-func (s *Service) ReadOnlyPhysical(ctx context.Context, m, method string, p any) (json.RawMessage, error) {
-	return s.logicalPhysical(readOnlyPhysical(ctx), m, method, p)
-}
-func (s *Service) SameMachine(a, b string) bool { return s.physicalSameMachine(a, b) }
-func (s *Service) PhysicalLogicalConversation(ctx context.Context, m, sid string) (*db.LogicalConversation, error) {
-	ls, _ := s.store().(logicalConversationStore)
-	if ls == nil {
-		return nil, nil
-	}
-	return s.physicalLogicalConversation(ctx, ls, m, sid)
-}
-func (s *Service) HistorySession(ctx context.Context, m, sid string) (proto.Session, bool) {
-	return s.historySession(ctx, m, sid)
-}
-func (s *Service) IsAssistantRow(row proto.Session) bool { return s.isAssistantRow(row) }
-func (s *Service) AdoptOrdinary(ctx context.Context, m, id string, row proto.Session) (*db.LogicalConversation, error) {
-	ls, _ := s.store().(logicalConversationStore)
-	if ls == nil {
-		return nil, nil
-	}
-	return s.adoptLogicalSwitchSource(ctx, ls, m, id, row, true, false)
-}
-func (s *Service) LogicalChanged() { s.logicalChanged() }
-func (s *Service) MainRoute(ctx context.Context) (string, string) {
+func (s *Service) mainRouteForResume(ctx context.Context) (string, string) {
 	c := s.settings(ctx)
 	return c.Main, c.mainRouteMachine()
 }
-func (s *Service) DefaultLauncher(ctx context.Context) string { return s.assistantDefaultLauncher(ctx) }
-func (s *Service) LauncherAgent(ctx context.Context, m, l string) string {
-	return s.models().LauncherAgent(ctx, m, l)
+
+func (s *Service) turnResumeComponent() *turnresume.Component {
+	return turnresume.New(s.turnResumeHost())
 }

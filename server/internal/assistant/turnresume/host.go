@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -50,6 +51,53 @@ type Host interface {
 	DefaultLauncher(ctx context.Context) string
 	LauncherAgent(ctx context.Context, machine, launcher string) string
 }
+
+// Edges are the root-only capabilities the recovery needs beyond platform.Base.
+// The root injects existing Service method values directly, so the root package
+// declares one compact constructor rather than one wrapper method per edge.
+type Edges struct {
+	ReadOnlyPhysical            func(ctx context.Context, machine, method string, params any) (json.RawMessage, error)
+	SameMachine                 func(a, b string) bool
+	PhysicalLogicalConversation func(ctx context.Context, st ports.LogicalConversationStore, machine, session string) (*db.LogicalConversation, error)
+	HistorySession              func(ctx context.Context, machine, sid string) (proto.Session, bool)
+	IsAssistantRow              func(row proto.Session) bool
+	AdoptOrdinary               func(ctx context.Context, st ports.LogicalConversationStore, machine, id string, row proto.Session, known, offlineSource bool) (*db.LogicalConversation, error)
+	LogicalChanged              func()
+	MainRoute                   func(ctx context.Context) (mainChat, machine string)
+	DefaultLauncher             func(ctx context.Context) string
+	LauncherAgent               func(ctx context.Context, machine, launcher string) string
+}
+
+type funcHost struct {
+	platform.Base
+	e Edges
+}
+
+func (h funcHost) ReadOnlyPhysical(ctx context.Context, m, method string, p any) (json.RawMessage, error) {
+	return h.e.ReadOnlyPhysical(ctx, m, method, p)
+}
+func (h funcHost) SameMachine(a, b string) bool { return h.e.SameMachine(a, b) }
+func (h funcHost) PhysicalLogicalConversation(ctx context.Context, m, s string) (*db.LogicalConversation, error) {
+	st, _ := h.Store().(ports.LogicalConversationStore)
+	return h.e.PhysicalLogicalConversation(ctx, st, m, s)
+}
+func (h funcHost) HistorySession(ctx context.Context, m, s string) (proto.Session, bool) {
+	return h.e.HistorySession(ctx, m, s)
+}
+func (h funcHost) IsAssistantRow(r proto.Session) bool { return h.e.IsAssistantRow(r) }
+func (h funcHost) AdoptOrdinary(ctx context.Context, m, id string, r proto.Session) (*db.LogicalConversation, error) {
+	st, _ := h.Store().(ports.LogicalConversationStore)
+	return h.e.AdoptOrdinary(ctx, st, m, id, r, true, false)
+}
+func (h funcHost) LogicalChanged()                                { h.e.LogicalChanged() }
+func (h funcHost) MainRoute(ctx context.Context) (string, string) { return h.e.MainRoute(ctx) }
+func (h funcHost) DefaultLauncher(ctx context.Context) string     { return h.e.DefaultLauncher(ctx) }
+func (h funcHost) LauncherAgent(ctx context.Context, m, l string) string {
+	return h.e.LauncherAgent(ctx, m, l)
+}
+
+// NewHost builds a Host from the shared platform base and injected root edges.
+func NewHost(base platform.Base, e Edges) Host { return funcHost{Base: base, e: e} }
 
 // Component is the turn-resume recovery; it holds no mutable state.
 type Component struct{ host Host }
