@@ -460,3 +460,37 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 		}
 	}
 }
+
+// Keep the pre-compression contract independent of localized guidance.
+func TestTaskReviewSchemaContract(t *testing.T) {
+	const want = "f2f4834692411934b27f9a7fbdccb0a76026cb1d89e63bc167aef98ae29cdd32"
+	var strip func(any)
+	strip = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			delete(x, "description")
+			for _, item := range x {
+				strip(item)
+			}
+		case []any:
+			for _, item := range x {
+				strip(item)
+			}
+		}
+	}
+	for _, lang := range []string{"", "en", "zh-Hans", "ja"} {
+		var schema any
+		if err := json.Unmarshal(Tool("task_review", lang).InputSchema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		strip(schema)
+		raw, err := json.Marshal(schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := sha256.Sum256(raw)
+		if hex.EncodeToString(got[:]) != want {
+			t.Errorf("task_review/%s: schema changed beyond descriptions: %x", lang, got)
+		}
+	}
+}

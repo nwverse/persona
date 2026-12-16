@@ -16,18 +16,10 @@ import (
 // The destination owns path resolution: the hub cannot resolve a remote symlink.
 func (n *Node) guardAgentDirectory(ctx context.Context, cwd string) error {
 	cwd = proto.ExpandHome(strings.TrimSpace(cwd), n.home)
-	states := []string{n.dir, identity.DataDir(n.home)}
-	protected := func(path string) bool {
-		return identity.IsAssistantDir(path) || n.guestExtensionCwd(path) || n.roomCwd(path) || managedworkspace.ProtectedSpaceDirectory(path, states...)
+	resolved, states, blocked := managedworkspace.CheckAgentDirectory(cwd, n.dir, identity.DataDir(n.home))
+	for _, path := range []string{cwd, resolved} {
+		blocked = blocked || identity.IsAssistantDir(path) || n.guestExtensionCwd(path) || n.roomCwd(path)
 	}
-	blocked := protected(cwd)
-	for i, state := range states {
-		if real, err := managedworkspace.ResolveAgentDirectory(state); err == nil {
-			states[i] = real
-		}
-	}
-	resolved, err := managedworkspace.ResolveAgentDirectory(cwd)
-	blocked = blocked || err != nil || protected(resolved)
 	cwd = resolved
 	candidate, statErr := os.Stat(cwd)
 	for _, state := range states {

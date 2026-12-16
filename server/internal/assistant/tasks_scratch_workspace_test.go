@@ -381,6 +381,9 @@ func TestSpaceWorkspaceMachineSelection(t *testing.T) {
 				t.Fatalf("got %v, want %s", err, key)
 			}
 		}
+		for _, suffix := range []string{"", "/notes"} {
+			wantError(plan(`"machine":"host-a","cwd":"/home/me/.persona/tracks/example-space`+suffix+`"`), "space_workdir_required")
+		}
 		const target = `"machine":"remote-b","readonly":true,"user_requested":true`
 		wantError(plan(target+`,"workspace":{"none":true}`), "none_requires_cwd")
 		wantError(plan(target), "space_host_required")

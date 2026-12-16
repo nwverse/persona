@@ -26,9 +26,9 @@ func TestAgentDirectoryStateAliases(t *testing.T) {
 	for _, root := range []string{space, filepath.Join(alias, "tracks", "example-space"), project} {
 		for suffix, blocked := range map[string]bool{"": true, "notes/new": true, "work": false, "work/new": false, "work-copy": true} {
 			path := filepath.Join(root, suffix)
-			real, err := ResolveAgentDirectory(path)
-			if err != nil || ProtectedSpaceDirectory(real, state) != blocked {
-				t.Errorf("%s resolved to %s, want blocked=%v, err=%v", path, real, blocked, err)
+			real, _, got := CheckAgentDirectory(path, alias, state)
+			if got != blocked {
+				t.Errorf("%s resolved to %s, want blocked=%v", path, real, blocked)
 			}
 		}
 	}

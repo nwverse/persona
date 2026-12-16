@@ -26,6 +26,14 @@ func TestCatalogJudgeWorkdir(t *testing.T) {
 	cat.Add(spaceprofileadapt.Record{Slug: "qa-notes", DirName: "tracks/qa-notes"})
 	cat.Add(spaceprofileadapt.Record{Slug: "qa-custom", DirName: "tracks/qa-custom", WorkDirRoot: "runners"})
 
+	cat.AddStateDir(".legacy-state")
+	for _, state := range []string{".legacy-state", ".persona"} {
+		path := "/home/me/" + state + "/tracks/qa-custom/runners/job"
+		owner, v := cat.JudgeWorkdirForCaller(path, "qa-custom")
+		if !v.Allows() || owner.Slug != "qa-custom" || cat.OwnerSpaceSlug(path).Slug != owner.Slug {
+			t.Errorf("custom root rejected: %s", path)
+		}
+	}
 	if v := cat.JudgeWorkdir(""); !v.Allows() {
 		t.Fatalf("empty cwd should be allowed, got %v", v)
 	}

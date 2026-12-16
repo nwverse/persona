@@ -97,6 +97,7 @@ func JudgeAgentWorkdir(cwd DirPath, layout HostLayout) WorkdirVerdict {
 }
 
 // WorkdirDecision pairs directory ownership with the admission verdict.
+// The zero WorkdirDecision is invalid and Accept raises a defect on it.
 type WorkdirDecision struct {
 	owner   Slug
 	verdict WorkdirVerdict

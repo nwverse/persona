@@ -1,4 +1,4 @@
-Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Replies: evidence.wake_on. persona-work references/task-review.md{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -20,7 +20,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
           },
           "url": {
             "type": "string",
-            "description": "A public http(s) URL, or an absolute .md/.markdown/.txt report path (or file:// URL) strictly inside the manager scratch directory, the configured artifact root or the owner .scratch directory. The hub copies such a report into task-private storage and turns it into a rendered report page; out-of-root, missing or unsupported paths are rejected instead of dropped."
+            "description": "Public HTTP(S) or absolute .md/.markdown/.txt (file:// OK) under manager scratch, artifact root or owner .scratch only. Private task copy + page. Invalid/missing paths fail."
           }
         }
       }
@@ -64,7 +64,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
     },
     "quality_defect": {
       "type": "boolean",
-      "description": "For substantive_new: unmet existing criterion or worker-caused defect."
+      "description": "substantive_new: missed existing criterion or worker-caused defect"
     },
     "checks": {
       "type": "array",
@@ -72,8 +72,8 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
         "type": "object",
         "required": ["met"],
         "properties": {
-          "criterion": {"type": "string", "description": "exact text or unique prefix…"},
-          "index": {"type": "integer", "minimum": 1, "description": "done_when, 1-based"},
+          "criterion": {"type": "string", "description": "exact/unique prefix… or 1-based done_when index"},
+          "index": {"type": "integer", "minimum": 1},
           "met": {"type": "boolean"},
           "evidence": {"type": "string"},
           "artifacts": {"type":"array","maxItems":8,"items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["pr","file","image","url","deploy"]},"url":{"type":"string"},"machine_id":{"type":"string"},"path":{"type":"string"},"label":{"type":"string"},"head_oid":{"type":"string"},"build":{"type":"string"}}}}
@@ -82,7 +82,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
     },
     "note": {
       "type": "string",
-      "description": "{{if eq .Lang "en"}}Rework instructions in English; else note{{else if eq .Lang `ja`}}rework は日本語の指示、他はメモ{{else}}Rework instructions in Chinese; else note{{end}}"
+      "description": "{{if eq .Lang "en"}}Rework in English, else note. reason=1 sentence{{else if eq .Lang `ja`}}rework は日本語の指示、他はメモ。reason は1文{{else}}Rework in Chinese, else note. reason=1 sentence{{end}}"
     },
     "outcome": {
       "type": "string",
@@ -93,8 +93,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
       "maxLength": 120
     },
     "reason": {
-      "type": "string",
-      "description": "one sentence"
+      "type": "string"
     },
     "evidence_detail": {
       "type": "string",
@@ -111,15 +110,15 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
     "waiting_on": {
       "type": "string",
       "enum": ["someone_else", "external_event", "date"],
-      "description": "parked (req); someone_else: prefer wake_on"
+      "description": "parked: required. someone_else: prefer wake_on"
     },
     "until": {
       "type": "string",
-      "description": "Up to 14 days. For a later date use waiting_on=date and evidence.target with the owner decision ID matching the RFC3339 date."
+      "description": "14d max unless waiting_on=date + evidence.target=owner decision ID for same RFC3339 date"
     },
     "recheck_url_if_approval_required": {
       "type": "string",
-      "description": "job URL; set until"
+      "description": "job URL + until"
     },
     "link": {
       "type": "string"
@@ -129,11 +128,10 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
     },
     "prior_decision": {
       "type": "string",
-      "description": "prior owner decision/date or none"
+      "description": "owner decision/date or none. new_context=delta"
     },
     "new_context": {
-      "type": "string",
-      "description": "what changed since prior decision"
+      "type": "string"
     },
     "why_owner": {
       "type": "string",
@@ -149,7 +147,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
         "properties": {
           "label": {"type": "string"},
           "leads_to": {"type": "string", "maxLength": 80},
-          "grants_execute": {"type": "boolean", "description": "choice allows default writes."},
+          "grants_execute": {"type": "boolean"},
           "follow_up_message": {
             "type": "object",
             "required": ["channel", "identity", "target", "text"],
@@ -162,7 +160,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
           }
         }
       },
-      "description": "recommended first"
+      "description": "recommended first. grants_execute=default writes"
     },
     "cost_of_waiting": {
       "type": "string",
@@ -172,12 +170,11 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
       "type": "string"
     },
     "can_wait": {
-      "type": "boolean",
-      "description": "defer to briefing"
+      "type": "boolean"
     },
     "deadline": {
       "type": "string",
-      "description": "needs reversible"
+      "description": "reversible only. can_wait=to briefing"
     },
     "also_done": {
       "type": "array",
@@ -186,9 +183,9 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
     },
     "withdraw_needs_user": {
       "type": "boolean",
-      "description": "close silently"
+      "description": "silent close"
     },
-    "delivery_review_key": { "type":"string", "description":"changed-delivery key" },
+    "delivery_review_key": { "type":"string", "description":"changed delivery" },
     "user_check": {
       "type": "boolean",
       "description": "owner Pass"
@@ -220,7 +217,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
         },
         "target": {"type": "string", "maxLength": 200},
         "wake": {"type": "string", "maxLength": 600},
-        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "owner: card ID or needs_user"},
+        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"]},
         "url": {"type": "string", "maxLength": 2000},
         "interaction_id": {"type": "string", "maxLength": 200},
         "pr_event": {
@@ -239,9 +236,8 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
             "exit_code": {"type": "integer", "enum": [0, 1]},
             "match": {"type": "string", "maxLength": 2048, "description": "{{template "shared/watch_match" .}}"},
             "match_any": {"type":"array","items":{"type":"string"}},
-            "match_regex": {"type":"string","description":"Go RE2"}
-          },
-          "description": "read-only check"
+            "match_regex": {"type":"string"}
+          }
         },
         "deploy_contains": {
           "type": "object",
@@ -264,7 +260,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
             "status": {"type": "string", "enum": ["sent"]}
           }
         },
-        "ready": {"type": "boolean", "enum": [true], "description": "PR ready"},
+        "ready": {"type": "boolean", "enum": [true]},
         "wake_on": {
           "type": "object",
           "required": ["source", "chat"],
@@ -273,8 +269,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
             "chat": {"type": "string"},
             "thread": {"type": "string"},
             "from": {"type": "array", "items": {"type": "string"}}
-          },
-          "description": "reply wake; from req in groups"
+          }
         },
         "reply": {
           "type": "object",
@@ -288,11 +283,10 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
             "chat_id": {"type": "string"},
             "thread_id": {"type": "string"},
             "request_message_id": {"type": "string"}
-          },
-          "description": "exact lark-cli ids"
+          }
         }
       },
-      "description": "watch, wake_on"
+      "description": "owner: card ID or needs_user. Read-only watch (Go RE2). ready=PR ready. Group wake_on needs from. reply=exact lark-cli IDs"
     }
   }
 }

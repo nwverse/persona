@@ -197,9 +197,8 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 		return bindSpace(t.Workspace)
 	}
 	cat := workdirCatalog(m, s.tracks(ctx))
-	decision := cat.JudgeWorkdirForCaller(identity.NodePath(cwd), caller)
-	owner, verdict := decision.OwnerSlug, decision.Verdict
-	if caller != "" && spaceDir == "" && (t.Cwd == "" || owner == caller) {
+	owner, verdict := cat.JudgeWorkdirForCaller(identity.NodePath(cwd), caller)
+	if caller != "" && spaceDir == "" && (t.Cwd == "" || owner.Slug == caller) {
 		return i18n.Err("assistant-tasks_workspace.space_dir_unknown")
 	}
 	if verdict.Rejected() {
@@ -209,9 +208,9 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 		if verdict == spaceprofile.WorkdirVerdictRejectCrossSpace() {
 			return i18n.Err("assistant-tasks_workspace.space_cross")
 		}
-		return i18n.Err("assistant-tasks_workspace.space_system_path")
+		return i18n.Err("assistant-tasks_workspace.space_workdir_required")
 	}
-	if owner != "" {
+	if owner.Slug != "" {
 		if requested != "" && (!hasMachine || !s.sameMachine(m.ID, hostMachine.ID)) {
 			return i18n.Err("assistant-tasks_workspace.space_host_required")
 		}
@@ -219,7 +218,7 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 	}
 	result := dispatchworkspaceadapt.Resolve(dispatchworkspaceadapt.Record{
 		CallerSpace: caller, SpaceDir: spaceDir, Cwd: cwd, Workspace: workspace,
-		ForeignSpace: owner,
+		ForeignSpace: owner.Slug,
 	})
 	switch result.Failure {
 	case "":

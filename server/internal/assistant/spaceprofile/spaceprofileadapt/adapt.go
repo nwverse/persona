@@ -71,34 +71,34 @@ func (c *Catalog) JudgeWorkdir(cwd string) spaceprofile.WorkdirVerdict {
 	return spaceprofile.JudgeAgentWorkdir(dir, layout)
 }
 
-// Admission carries both the owning slug and the dispatch verdict.
-type Admission struct {
-	OwnerSlug string
-	Verdict   spaceprofile.WorkdirVerdict
+type workdirScan struct {
+	owner   Record
+	verdict spaceprofile.WorkdirVerdict
 }
 
-func (a *Admission) VisitWorkdir(owner spaceprofile.Slug, v spaceprofile.WorkdirVerdict) {
-	a.OwnerSlug, a.Verdict = owner.Wire(), v
+func (a *workdirScan) VisitWorkdir(owner spaceprofile.Slug, v spaceprofile.WorkdirVerdict) {
+	a.owner.Slug, a.verdict = owner.Wire(), v
 }
 
 // JudgeWorkdirForCaller evaluates the requested path against this host's profiles.
-func (c *Catalog) JudgeWorkdirForCaller(cwd, caller string) Admission {
+func (c *Catalog) JudgeWorkdirForCaller(cwd, caller string) (Record, spaceprofile.WorkdirVerdict) {
 	dir, f := outcome.Unpack(spaceprofile.ParseDirPath(cwd))
 	if f != nil {
-		return Admission{Verdict: spaceprofile.WorkdirVerdictAllow()}
+		return Record{}, spaceprofile.WorkdirVerdictAllow()
 	}
 	slug, f := outcome.Unpack(spaceprofile.ParseSlug(caller))
 	if f != nil {
-		return Admission{Verdict: spaceprofile.WorkdirVerdictRejectCrossSpace()}
+		return Record{}, spaceprofile.WorkdirVerdictRejectCrossSpace()
 	}
-	var a Admission
+	var a workdirScan
 	spaceprofile.JudgeAgentWorkdirForCaller(dir, slug, spaceprofile.NewHostLayout(c.dataDir, c.stateDirs, c.profiles)).Accept(&a)
-	return a
+	return a.owner, a.verdict
 }
 
 // OwnerSpaceSlug identifies the space even for protected directories.
 func (c *Catalog) OwnerSpaceSlug(cwd string) Record {
-	return Record{Slug: c.JudgeWorkdirForCaller(cwd, "").OwnerSlug}
+	owner, _ := c.JudgeWorkdirForCaller(cwd, "")
+	return owner
 }
 
 // CheckSupervisorJSON validates the raw JSON value of a track config_override's "supervisor" field: a JSON string that
