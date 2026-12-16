@@ -369,10 +369,11 @@ func readOnlyGit(words []shellWord) (string, bool) {
 		option, _, inline := strings.Cut(args[0], "=")
 		switch {
 		case option == "-P", option == "--no-pager", option == "--no-optional-locks", option == "--no-replace-objects",
-			option == "--literal-pathspecs", option == "--no-literal-pathspecs", option == "--no-lazy-fetch":
+			option == "--literal-pathspecs", option == "--no-literal-pathspecs", option == "--no-lazy-fetch", option == "--no-advice",
+			option == "--glob-pathspecs", option == "--noglob-pathspecs", option == "--icase-pathspecs", option == "--bare":
 			args = args[1:]
-		case option == "--version", option == "--help", option == "-v":
-			return option, len(args) == 1
+		case option == "--version", option == "--help", option == "-v", option == "-h":
+			return option, !inline && len(args) == 1
 		case option == "-C", option == "--git-dir", option == "--work-tree", option == "--namespace":
 			args = args[1:]
 			if !inline && len(args) > 0 {
@@ -418,6 +419,8 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 		}
 	}
 	switch sub {
+	case "version":
+		return len(args) == 0 || (len(args) == 1 && args[0] == "--build-options")
 	case "status", "log", "diff", "diff-tree", "diff-index", "diff-files", "show", "rev-parse", "ls-files", "blame",
 		"merge-base", "describe", "ls-tree", "grep", "rev-list", "shortlog", "show-ref", "name-rev", "for-each-ref", "cherry",
 		"count-objects", "show-branch", "check-ignore", "check-attr", "var", "annotate":
@@ -429,7 +432,7 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 	case "remote":
 		return gitRemoteReadOnly(args)
 	case "reflog":
-		return len(args) == 0 || args[0] == "show" || args[0] == "list" || args[0] == "exists" || strings.HasPrefix(args[0], "-")
+		return len(args) == 0 || (args[0] != "expire" && args[0] != "delete" && args[0] != "drop" && args[0] != "write")
 	case "symbolic-ref":
 		return gitSymbolicRefReadOnly(args)
 	case "submodule":
@@ -437,7 +440,7 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 	case "notes":
 		return gitNotesReadOnly(args)
 	case "branch":
-		return refList(args, "l", "arvi", []string{"--all", "--remotes", "--verbose", "--show-current"}, false)
+		return refList(args, "l", "arviq", []string{"--all", "--remotes", "--verbose", "--show-current", "--quiet"}, false)
 	case "tag":
 		return refList(args, "l", "i", nil, true)
 	case "worktree":
@@ -553,28 +556,73 @@ func gitConfigReadOnly(args []string) bool {
 	}
 }
 
+func isPlainDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func gitSubmoduleReadOnly(args []string) bool {
 	i := 0
 	for i < len(args) && (args[i] == "-q" || args[i] == "--quiet") {
 		i++
 	}
-	if i >= len(args) || args[i] != "status" {
+	if i >= len(args) {
 		return false
 	}
-	for i++; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			return true
-		}
-		if strings.HasPrefix(arg, "-") {
-			switch arg {
-			case "-q", "--quiet", "--cached", "--recursive":
-			default:
-				return false
+	switch args[i] {
+	case "status":
+		for i++; i < len(args); i++ {
+			arg := args[i]
+			if arg == "--" {
+				return true
+			}
+			if strings.HasPrefix(arg, "-") {
+				switch arg {
+				case "-q", "--quiet", "--cached", "--recursive":
+				default:
+					return false
+				}
 			}
 		}
+		return true
+	case "summary":
+		for i++; i < len(args); i++ {
+			arg := args[i]
+			if arg == "--" {
+				return true
+			}
+			if strings.HasPrefix(arg, "-") {
+				switch {
+				case arg == "--cached", arg == "--files":
+				case arg == "-n", arg == "--summary-limit":
+					if i+1 >= len(args) || !isPlainDigits(args[i+1]) {
+						return false
+					}
+					i++
+				case strings.HasPrefix(arg, "-n") && len(arg) > 2:
+					if !isPlainDigits(arg[2:]) {
+						return false
+					}
+				case strings.HasPrefix(arg, "--summary-limit="):
+					if !isPlainDigits(strings.TrimPrefix(arg, "--summary-limit=")) {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+		}
+		return true
+	default:
+		return false
 	}
-	return true
 }
 
 func gitNotesReadOnly(args []string) bool {
@@ -682,7 +730,7 @@ func tagListNFlag(arg string) bool {
 		return false
 	}
 	i := 1
-	for i < len(arg) && arg[i] == 'l' {
+	for i < len(arg) && (arg[i] == 'l' || arg[i] == 'i') {
 		i++
 	}
 	if i >= len(arg) || arg[i] != 'n' {
@@ -761,7 +809,7 @@ func readOnlyGH(words []shellWord) bool {
 		}
 		return shellread.GitHubQuery(args)
 	}
-	if len(args) == 1 && (args[0] == "--version" || args[0] == "--help" || args[0] == "-h") {
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "version" || args[0] == "--help" || args[0] == "-h") {
 		return true
 	}
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
@@ -817,7 +865,7 @@ func readOnlyUtility(command string, args []shellWord) bool {
 	case "sort":
 		_, ok := fileOperandsWithArgs(args, "bCcdfghiMmnRrsuVz", "ktS", []string{
 			"--reverse", "--unique", "--numeric-sort", "--version-sort", "--human-numeric-sort",
-			"--general-numeric-sort", "--ignore-case", "--ignore-leading-blanks", "--dictionary-order",
+			"--general-numeric-sort", "--ignore-case", "--ignore-leading-blanks", "--ignore-nonprinting", "--dictionary-order",
 			"--month-sort", "--stable", "--zero-terminated", "--check", "--merge",
 		}, []string{"--key", "--field-separator", "--parallel", "--buffer-size", "--batch-size", "--sort"})
 		return ok
@@ -926,7 +974,7 @@ var rgLongBool = map[string]bool{
 	"--pcre2": true, "--heading": true, "--no-heading": true, "--column": true, "--vimgrep": true,
 	"--json": true, "--stats": true, "--null": true, "--null-data": true, "--trim": true,
 	"--text": true, "--binary": true, "--no-config": true, "--one-file-system": true,
-	"--passthrough": true, "--glob-case-insensitive": true, "--include-zero": true,
+	"--passthrough": true, "--passthru": true, "--glob-case-insensitive": true, "--include-zero": true,
 	"--byte-offset": true, "--pretty": true, "--max-columns-preview": true,
 	"--no-context-separator": true, "--line-buffered": true, "--block-buffered": true,
 	"--files": true, "--follow": true, "--search-zip": true, "--unrestricted": true,
