@@ -45,7 +45,7 @@ func TestMatterRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		paths := strings.Join(body.Alternatives, " ")
-		for _, option := range []string{"follow_up_todo_id", "deferred_scope", "parked", "until", "needs_user"} {
+		for _, option := range []string{"todo_id=root", "close the root first", "follow_up_todo_id", "deferred_scope", "parked", "until", "needs_user"} {
 			if !strings.Contains(paths, option) {
 				t.Fatal(paths)
 			}
@@ -89,6 +89,19 @@ func TestMatterDateScope(t *testing.T) {
 		edit(&bad)
 		if park(bad, "date", until) == nil {
 			t.Fatal(bad)
+		}
+	}
+}
+
+func TestMatterDateChoiceUsesUTC(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	until := time.Date(2026, 3, 1, 23, 0, 0, 0, time.FixedZone("offset", -12*3600))
+	for _, choice := range []string{"2026-03-01", "2026-03-02", until.Format(time.RFC3339)} {
+		h := fixture{decisions: []db.TodoDecisionRow{{ID: "decision", TodoID: "task", Source: db.DecisionCard, Choice: choice}}}
+		permitted, err := gate.Park(t.Context(), h, "task", "date", "decision", now, until)
+		want := choice != "2026-03-01"
+		if permitted != want || (err == nil) != want {
+			t.Fatalf("choice %q allowed=%v err=%v", choice, permitted, err)
 		}
 	}
 }

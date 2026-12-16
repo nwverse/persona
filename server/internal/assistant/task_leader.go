@@ -898,7 +898,10 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		guard = func(cur Todo) bool {
 			curOpen = cur.DoneAt == nil
 			if curOpen && verdict == reviewAccepted {
-				if findingErr = s.acceptMatterStep(ctx, cur, readonly, acceptanceGapDisposition{}, false, true); findingErr != nil {
+				if findingErr = cur.requireMatterReport(readonly); findingErr != nil {
+					return false
+				}
+				if findingErr = s.acceptMatterStep(ctx, cur, acceptanceGapDisposition{}, false, true); findingErr != nil {
 					return false
 				}
 			}

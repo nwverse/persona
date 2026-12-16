@@ -52,6 +52,9 @@ func (g ScopedGrant) eligible() bool {
 func (g ScopedGrant) extensionID() string {
 	return strings.TrimSuffix(strings.TrimPrefix(g.key, "extension."), ".enabled")
 }
+
+// A root grant spans steps in the same conversation only. A different
+// worker session needs its own approval even when it shares the root.
 func (g ScopedGrant) matches(r grantRecord) bool {
 	return r.Machine == g.caller.MachineID() && r.Conversation == g.caller.SessionID() && r.TodoID == g.todo && r.Installation == g.installation &&
 		slices.Equal(r.AllowedTools, []string{g.tool}) && slices.Equal(r.AllowedKeys, []string{g.key})

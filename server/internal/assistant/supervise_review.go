@@ -537,10 +537,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, gapDisposition); err != nil {
 			return "", err
 		}
-		if !readonly && (t.Supervision == nil || t.Supervision.Investigation == nil) {
-			if err := s.acceptLandingGuards(ctx, t, a, a.Checks); err != nil {
-				return "", err
-			}
+		if err := s.acceptLandingGuards(ctx, t, a, a.Checks, readonly); err != nil {
+			return "", err
 		}
 	}
 	if verdict == reviewAccepted { // delivery_gate: owner wait & criteria first, then PR/issue/deploy gate (supervise_review_delivery.go)
@@ -820,7 +818,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					return false
 				}
 				if verdict == reviewAccepted {
-					findingErr = s.acceptMatterStep(ctx, cur, readonly, gapDisposition, coverReg.targetID != "", false)
+					findingErr = cur.requireMatterReport(readonly)
+					if findingErr == nil && !a.UserCheck {
+						findingErr = s.acceptMatterStep(ctx, cur, gapDisposition, coverReg.targetID != "", false)
+					}
 					if findingErr != nil {
 						return false
 					}
@@ -1060,7 +1061,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", waitProgressErr
 	}
 	if parks > 0 {
-		return "", reparkError(t.ID, parks)
+		return "", taskapp.ReparkError(t.ID, parks)
 	}
 	if coverReg.targetID != "" {
 		// The review ledger/closure is committed; record the forward relation in its own column.
@@ -1537,13 +1538,14 @@ func followUpDecisionPiece(s *Service, ctx context.Context, self string, child T
 	return false
 }
 
+func (t Todo) requireMatterReport(readonly bool) error {
+	return gate.RequireReport(readonly && t.Supervision != nil, false, t.Supervision != nil && t.Supervision.Investigation != nil)
+}
+
 // acceptMatterStep runs under both writers. The two last siblings cannot
 // both observe each other as open. Review jobs only finish their own runs,
 // parent and coverage sweeps enqueue a lookback, and merge has its own target.
-func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, readonly bool, disposition acceptanceGapDisposition, covered, leader bool) error {
-	if err := gate.RequireReport(readonly && cur.Supervision != nil, false, cur.Supervision != nil && cur.Supervision.Investigation != nil); err != nil {
-		return err
-	}
+func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, disposition acceptanceGapDisposition, covered, leader bool) error {
 	if cur.PartOf == "" {
 		return nil
 	}
@@ -1558,7 +1560,7 @@ func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, readonly bool,
 	if !ok {
 		return db.ErrTodoNotFound
 	}
-	if root.DoneAt != nil || root.Cancelled() || root.isConcern() || isAskTodo(root.ID) || effectiveTodoItemType(root, false) == db.ItemTypePersonal {
+	if root.DoneAt != nil || root.Cancelled() || root.isConcern() || isAskTodo(root.ID) || isOutsideDecisionTodo(root.ID) || effectiveTodoItemType(root, false) == db.ItemTypePersonal {
 		return nil
 	}
 	open := func(t Todo) bool {
@@ -1577,11 +1579,12 @@ func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, readonly bool,
 			}
 			return p.Until.After(time.Now())
 		}
-		if state := t.Supervision.state(t); state == reviewNeedsUser || state == reviewUserCheck {
+		state := t.Supervision.state(t)
+		if state == reviewNeedsUser || state == reviewUserCheck {
 			a, ok := s.askCopy(t.ID)
 			return cardlessPendingAsk(t, a, ok) && a.RecheckAt.IsZero() && !ownerDecisionReturned(t.Supervision) && !acceptAskEnded(&a, t)
 		}
-		return todoHasActiveAgent(t) || t.PlanID != "" || t.Supervision != nil && t.Supervision.Supervisor != "" && taskapp.IsActiveSupervisionState(t.Supervision.state(t))
+		return todoHasActiveAgent(t) || t.PlanID != "" || t.Supervision != nil && t.Supervision.Supervisor != "" && (state == "working" || state == reviewPending || state == reviewRework)
 	}
 	carried := covered || disposition.followUpKnown && open(disposition.followUp) || root.StartError == "" && todoHasActiveAgent(root)
 	for id := range ancestors {

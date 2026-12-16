@@ -67,6 +67,7 @@ func Accept(ctx context.Context, h Host, root string, carried, leader bool) erro
 		return autonomy.Refuse("continuation_required", true, "Use verdict=needs_user with reason and recommend so the supervisor can arrange the next step.")
 	}
 	return autonomy.Refuse("continuation_required", false,
+		fmt.Sprintf("If the whole task is complete, verify all root criteria and call task_review with todo_id=%s and verdict=accepted to close the root first. Then retry verdict=accepted on this step.", root),
 		"Retry verdict=accepted with deferred_scope and follow_up_todo_id naming an open linked step.",
 		"Use verdict=parked with reason, waiting_on, evidence and until for a bounded wait.",
 		"Use verdict=needs_user with why_owner, reason, recommend, options, cost_of_waiting, prior_decision and new_context for an owner decision.")
@@ -108,8 +109,9 @@ type Decisions interface {
 // Park validates both the binding and the date. A supervisor's reason or a
 // decision on a different task cannot authorize a long wait.
 func Park(ctx context.Context, st Decisions, id, waitingOn, target string, now, until time.Time) (bool, error) {
+	until = until.UTC()
 	if until.Year() < 1678 || until.Year() > 2261 {
-		return false, errors.New("until is outside the supported date range")
+		return false, ParkDeadlineExceeded()
 	}
 	start, end := instant.At(now), instant.At(until)
 	if contract.WaitBounded().Allows(start, end) {
@@ -131,7 +133,12 @@ func Park(ctx context.Context, st Decisions, id, waitingOn, target string, now, 
 			}
 		}
 	}
-	return false, autonomy.Refuse("park_deadline_exceeded", false, "Use until within 14 days, or waiting_on=date with evidence.target naming a current owner decision whose choice is the requested date or RFC 3339 time.", "Use verdict=needs_user to request a date.")
+	return false, ParkDeadlineExceeded()
+}
+
+// ParkDeadlineExceeded also covers requests without usable decision evidence.
+func ParkDeadlineExceeded() error {
+	return autonomy.Refuse("park_deadline_exceeded", false, "Use until within 14 days, or waiting_on=date with evidence.target naming a current owner decision whose choice is the requested UTC date or RFC 3339 time.", "Use verdict=needs_user to request a date.")
 }
 
 func OwnerSource(source string) bool {

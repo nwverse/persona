@@ -150,11 +150,13 @@ func readParkInput(reason, until, waitingOn string, evidence *ParkEvidence, now 
 		githubParkPRURL(e.URL) == "" && githubIssueURL(e.URL) == "" && strings.TrimSpace(until) == "" {
 		until = unobservedExternalWait.String()
 	}
-	at, err := parseParkUntil(until, now)
-	if err != nil && review && p.WaitingOn == parkDate && e != nil && e.Target != "" {
-		if date, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(until)); parseErr == nil && date.After(now.Add(parkMax)) {
-			at, err = date, nil
-		}
+	parse := parseParkUntil
+	if review {
+		parse = taskapp.ParseReviewParkUntil
+	}
+	at, err := parse(until, now)
+	if review && err == nil && at.After(now.Add(parkMax)) && (p.WaitingOn != parkDate || len(fields) != 0) {
+		return Parked{}, gate.ParkDeadlineExceeded()
 	}
 	if err != nil {
 		missing = append(missing, err.Error())
@@ -165,14 +167,6 @@ func readParkInput(reason, until, waitingOn string, evidence *ParkEvidence, now 
 	}
 	p.Until, p.Evidence = at, e
 	return p, nil
-}
-
-// reparkError refuses parking task id again after it was parked parks times in a row with no agent turn in between.
-func reparkError(id string, parks int) error {
-	return fmt.Errorf("task %s was parked %d times in a row (re-parked %d times) and its agent did not work in between: a "+
-		"task nobody moves is not waiting, it is stuck. It is not parked again. Close it (cancelled, or accepted when what "+
-		"was done is enough), or state the real decision for the user: needs_user with why_owner, reason, recommend, options "+
-		"and cost_of_waiting", id, parks, parks-1)
 }
 
 // parkedAnswer is what task_review answers a park of task id under the guided policy.

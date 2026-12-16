@@ -218,6 +218,11 @@ func TestScopedGrantSurvivesFirstStepOnlyWithinMatter(t *testing.T) {
 	}
 	e.RetireTodo(st, "first")
 	grant.todo = stepRoot("second")
+	other := grant
+	other.caller = EvaluateCallerTrust(NewCallerContext("guided", "machine", "other").WithRoles(true, false, false, false))
+	if _, ok, err := e.ConsumeGrant(ctx, st, other); err != nil || ok {
+		t.Fatalf("another worker inherited the root grant: %v", err)
+	}
 	if _, ok, err := e.ConsumeGrant(ctx, st, grant); err != nil || !ok {
 		t.Fatalf("second step lost the root grant: %v", err)
 	}
