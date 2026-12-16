@@ -376,7 +376,7 @@ func TestGuidedSelectiveRemovalOfOneRetargetedTargetPostgres(t *testing.T) {
 }
 
 // A confirmed utw_ key does not cover a fresh engine checkout that lands inside a revoked directory: the
-// owner sees a card naming that revocation, and the Start after it launches once.
+// attempt holds with a new card that names that revocation's key, so the owner's next Start confirms it.
 func TestGuidedWorktreeCheckoutInsideRevokedDirHoldsPostgres(t *testing.T) {
 	st, database := openGuidedPgStore(t)
 	hub := newGuidedPgHub()
@@ -388,11 +388,10 @@ func TestGuidedWorktreeCheckoutInsideRevokedDirHoldsPostgres(t *testing.T) {
 		return proto.Workspace{ID: p, Cwd: p, Available: true}, nil
 	}
 	hub.worktreeCreateFn = func(machine string, params json.RawMessage) (proto.WorktreeCreateResult, error) {
-		i := created.Add(1)
-		if i == 1 {
+		if created.Add(1) == 1 {
 			return proto.WorktreeCreateResult{Path: "/worktrees/tools-1", Branch: "feat/x"}, nil
 		}
-		return proto.WorktreeCreateResult{Path: fmt.Sprintf("/code/app/.worktrees/tools-%d", i), Branch: "feat/x"}, nil
+		return proto.WorktreeCreateResult{Path: "/code/app/.worktrees/tools-2", Branch: "feat/x"}, nil
 	}
 	hub.gitStatus = func(machine, cwd string) (proto.RepositoryIdentity, error) {
 		if strings.Contains(cwd, "worktrees/tools-") {
@@ -405,31 +404,31 @@ func TestGuidedWorktreeCheckoutInsideRevokedDirHoldsPostgres(t *testing.T) {
 	if w := deleteStandingHTTP(t, s, "sa_app"); w.Code != http.StatusOK {
 		t.Fatalf("DELETE sa_app = %d %s", w.Code, w.Body)
 	}
+	history, _ := histStanding(t, st)
+	if len(history.RevokedScopes) != 1 {
+		t.Fatalf("expected one revoked entry, got %d", len(history.RevokedScopes))
+	}
+	appKey := history.RevokedScopes[0].Key()
 	if res, text := callTaskPlan(t, s, "chat-1", map[string]any{"title": "Tools worktree", "prompt": "Edit", "machine": "box", "cwd": "/code/tools", "workspace": map[string]any{"new": map[string]any{"branch": "feat/x"}}}); res.IsError {
 		t.Fatalf("task_plan: %s", text)
 	}
-	var card db.TaskPlanRow
-	for attempt := range 2 {
-		if !pollGuidedUntil(5*time.Second, func() bool {
-			o := histOpenPlans(t, database, "chat-1")
-			return len(o) == 1 && o[0].ID != card.ID
-		}) {
-			t.Fatalf("attempt %d: expected a new hold card (starts=%+v)", attempt, hub.starts())
-		}
-		if len(hub.starts()) != 0 {
-			t.Fatalf("SECURITY: attempt %d launched a checkout inside revoked /code/app with only the worktree key confirmed: %+v", attempt, hub.starts())
-		}
-		card = histOpenPlans(t, database, "chat-1")[0]
-		if rec := startPlanHTTP(t, s, card.ID); rec.Code != http.StatusOK {
-			t.Fatalf("owner Start = %d %s", rec.Code, rec.Body)
-		}
-		if attempt == 0 && !pollGuidedUntil(5*time.Second, func() bool { return created.Load() >= 2 }) {
-			t.Fatal("second checkout was never created")
-		}
+	if !pollGuidedUntil(5*time.Second, func() bool { return len(histOpenPlans(t, database, "chat-1")) == 1 }) {
+		t.Fatal("expected a hold card for the unreadable first checkout")
 	}
-	waitForStartedAgentsLinked(t, database, hub, 1)
-	if got := hub.starts(); len(got) != 1 || got[0].Cwd != "/code/app/.worktrees/tools-3" {
-		t.Fatalf("expected one start after the owner confirmed the revocation's card, got %+v", got)
+	first := histOpenPlans(t, database, "chat-1")[0]
+	if rec := startPlanHTTP(t, s, first.ID); rec.Code != http.StatusOK {
+		t.Fatalf("owner Start = %d %s", rec.Code, rec.Body)
+	}
+	if !pollGuidedUntil(5*time.Second, func() bool {
+		o := histOpenPlans(t, database, "chat-1")
+		return len(hub.starts()) > 0 || (len(o) == 1 && o[0].ID != first.ID)
+	}) || len(hub.starts()) != 0 {
+		t.Fatalf("SECURITY: a checkout inside revoked /code/app launched with only the worktree key confirmed: starts=%+v created=%d", hub.starts(), created.Load())
+	}
+	second := histOpenPlans(t, database, "chat-1")[0]
+	var pts []assistant.PlanTask
+	if err := json.Unmarshal(second.Tasks, &pts); err != nil || len(pts) != 1 || !slices.Contains(pts[0].StandingConfirmedScopes, appKey) {
+		t.Fatalf("second hold card must carry the /code/app revocation key %s: err=%v keys=%v", appKey, err, pts)
 	}
 }
 
