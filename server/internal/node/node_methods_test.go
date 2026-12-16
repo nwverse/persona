@@ -216,10 +216,10 @@ func TestBindSessionAdmission(t *testing.T) {
 	n.noteRouteEpochPrefix("manager")
 	n.advanceRouteFence("current", proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: "pane"}, "manager:5")
 	type input struct {
-		Value int `json:"value"`
+		Value int64 `json:"value"`
 	}
 	calls := 0
-	BindSession(n.methods(), "session.planted", func(ctx context.Context, a Admission, p input) (int, error) {
+	BindSession(n.methods(), "session.planted", func(ctx context.Context, a Admission, p input) (int64, error) {
 		calls++
 		if a.SessionID() != "current" {
 			t.Errorf("admitted %q", a.SessionID())
@@ -229,7 +229,7 @@ func TestBindSessionAdmission(t *testing.T) {
 		}
 		return p.Value, nil
 	})
-	raw := json.RawMessage(`{"session_id":"old","route":{"kind":"terminal","id":"pane"},"route_epoch":"manager:5","value":7,"future":true}`)
+	raw := json.RawMessage(`{"session_id":"old","route":{"kind":"terminal","id":"pane"},"route_epoch":"manager:5","value":9007199254740993,"future":true}`)
 	if _, _, ok := n.methods().Dispatch(t.Context(), "session.planted", raw); ok {
 		t.Fatal("ordinary dispatch reached a protected handler")
 	}
@@ -244,7 +244,7 @@ func TestBindSessionAdmission(t *testing.T) {
 	}
 	n.codices.config.BlockedIDs = nil
 	got, err := n.handle(t.Context(), "session.planted", raw)
-	if err != nil || got != 7 || calls != 1 {
+	if err != nil || got != int64(9007199254740993) || calls != 1 {
 		t.Fatalf("got %v, %v after %d calls", got, err, calls)
 	}
 }
