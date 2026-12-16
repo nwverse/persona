@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,8 +23,8 @@ func (s *Service) modelGroupOwnSettings() []ownSetting {
 		id := id
 		larkStyle := id == models.PurposeLarkAgent || id == models.PurposeLarkxGuest
 		canFollow := id != "kb"
-		about := "provider for this background model group; get returns the effective provider, model, effort and revision plus valid provider IDs; set waits for phone approval and a provider change clears the old provider's model, effort and permission mode; test makes one bounded connection request and saves no model-group setting"
-		value := "provider ID string from get's purpose.provider_ids (set and test)"
+		about := "provider, model and thinking effort for this background model group; get returns the effective provider, model, effort and revision plus valid provider IDs and their advertised models/efforts; set waits for phone approval, a provider change clears the old provider's model, effort and permission mode, and an object can tune model/effort on the current provider; test makes one bounded connection request and saves no model-group setting"
+		value := "provider ID string from get's purpose.provider_ids (set and test), or " + `{"provider"?: provider ID from purpose.provider_ids, "model"?: model id from the provider's models list, "effort"?: effort supported by that model}` + "; only fields to change; a provider ID string clears that provider's old model/effort/permission mode"
 		if larkStyle {
 			label := models.PurposeName(i18n.En, id)
 			about = "model and thinking effort for " + label + " conversations; get returns the effective binding, override, revision and valid provider IDs; set waits for phone approval and writes the same record as Settings › Model configuration › " + label + "; empty provider/model/effort inherit the conversation defaults; test makes one bounded connection request and saves nothing"
@@ -42,13 +43,20 @@ func (s *Service) modelGroupOwnSettings() []ownSetting {
 			get: func(ctx context.Context) (string, error) { return s.models().ModelGroupSetting(ctx, id) },
 			set: func(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 				if larkStyle {
-					return s.setLarkStyleModel(ctx, id, v)
+					return s.setModelGroupObject(ctx, id, v, false)
 				}
-				if canFollow && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+				trimmed := bytes.TrimSpace(v)
+				if len(trimmed) > 0 && trimmed[0] == '"' {
+					return s.setModelGroupProvider(ctx, id, v)
+				}
+				if bytes.Equal(trimmed, []byte("null")) {
+					if !canFollow {
+						return s.setModelGroupProvider(ctx, id, v)
+					}
 					clear := json.RawMessage("null")
-					return s.setModelGroupPatch(ctx, id, models.ModelPatch{Provider: clear, Model: clear, Effort: clear, Orchestrator: clear})
+					return s.setModelGroupPatch(ctx, id, models.ModelPatch{Provider: clear, Model: clear, Effort: clear, Orchestrator: clear}, false, false)
 				}
-				return s.setModelGroupProvider(ctx, id, v)
+				return s.setModelGroupObject(ctx, id, v, true)
 			},
 			change: func(ctx context.Context, action string, v json.RawMessage) (*ownChange, error) {
 				return s.testModelGroupProvider(ctx, id, action, v)
@@ -111,13 +119,15 @@ func (p modelGroupProviderPreparation) card(l i18n.Lang) string {
 // validation path. The caller holds models.mu so the validated revision and the eventual write cannot drift apart.
 func (s *Service) prepareModelGroupProviderLocked(ctx context.Context, id, providerID string) (modelGroupProviderPreparation, error) {
 	raw, _ := json.Marshal(providerID)
-	return s.prepareModelGroupPatchLocked(ctx, id, models.ModelPatch{Provider: raw}, true)
+	return s.prepareModelGroupPatchLocked(ctx, id, models.ModelPatch{Provider: raw}, true, false)
 }
 
 // prepareModelGroupPatchLocked validates a sparse patch exactly as the HTTP purpose editor does. providerRequired
 // keeps the original persona_settings model-group contract: a set names a compatible provider. Lark's richer object
-// form may change only model or effort, or clear the whole override.
-func (s *Service) prepareModelGroupPatchLocked(ctx context.Context, id string, in models.ModelPatch, providerRequired bool) (modelGroupProviderPreparation, error) {
+// form may change only model or effort, or clear the whole override. strictList additionally requires a named model
+// and effort to be in the selected provider's advertised lists before a card is built (the background groups' object
+// contract); the parser already rejected unknown fields.
+func (s *Service) prepareModelGroupPatchLocked(ctx context.Context, id string, in models.ModelPatch, providerRequired, strictList bool) (modelGroupProviderPreparation, error) {
 	var out modelGroupProviderPreparation
 	if s.store() == nil {
 		return out, i18n.Err("assistant-models.err_no_database")
@@ -133,11 +143,32 @@ func (s *Service) prepareModelGroupPatchLocked(ctx context.Context, id string, i
 			return out, i18n.Err("assistant-models.err_provider_type")
 		}
 	}
+	if strictList && providerID == "" {
+		// A sparse background-group edit may change model/effort while the record inherits its provider; resolve the
+		// effective one so provider metadata, the spend guard and default-model display classify the edit correctly.
+		providerID = p.Effective.Provider
+	}
 	var selected models.ModelProvider
-	if providerRequired {
+	switch {
+	case providerRequired:
 		selected, err = models.ModelGroupProviderChoice(p, providers, providerID)
 		if err != nil {
 			return out, err
+		}
+	case strictList && in.Provider != nil && string(in.Provider) != "null":
+		// An object that names a provider must satisfy the same compatible-provider contract as the string form.
+		selected, err = models.ModelGroupProviderChoice(p, providers, providerID)
+		if err != nil {
+			return out, err
+		}
+	case strictList:
+		// A model/effort-only object keeps the current provider; resolve its metadata so the spend/API guard
+		// classifies the change and the card can show the provider default.
+		for _, candidate := range providers {
+			if candidate.ID == providerID {
+				selected = candidate
+				break
+			}
 		}
 	}
 	out.purpose, out.selectedKind, out.before, out.inheritedBefore = p, selected.Kind, p.Effective, !overriddenBinding(p.Override)
@@ -145,11 +176,24 @@ func (s *Service) prepareModelGroupPatchLocked(ctx context.Context, id string, i
 	if err != nil {
 		return out, err
 	}
+	// An explicitly named model is a local advertised-list choice: reject it before any triage or launcher work and
+	// name the valid models. Effort-only checks wait for the resolved model below, since a provider switch without a
+	// model lands on the new provider's default rather than the old effective model.
+	if strictList && b != (ModelBinding{}) {
+		if err := models.ValidateBackgroundGroupModel(providers, providerID, in.Model); err != nil {
+			return out, err
+		}
+	}
 	effective, err := s.models().ResolveModelEdit(ctx, p, b)
 	if err != nil {
 		return out, err
 	}
 	if b != (ModelBinding{}) {
+		if strictList {
+			if err := models.ValidateBackgroundGroupEffort(providers, in, b, effective); err != nil {
+				return out, err
+			}
+		}
 		if err := s.models().ValidateModel(ctx, p, effective, providers); err != nil {
 			return out, err
 		}
@@ -192,21 +236,21 @@ func (s *Service) setTerminalCooldown(ctx context.Context, raw json.RawMessage) 
 		preview: &settingChangePreview{before: change.Before(), after: change.After()}, apply: change.Apply}, nil
 }
 
-// setLarkStyleModel accepts the same fields as the Web purpose editor for the Lark /agent and private-chat guest
-// research purposes. Unlike the older provider-only model groups, it can set just model/effort and can clear the
-// whole override with null; writes still need the owner's approval. The value parser lives in the models component
-// to keep the assistant root package from growing.
-func (s *Service) setLarkStyleModel(ctx context.Context, id string, v json.RawMessage) (*ownChange, error) {
-	patch, err := models.ParseLarkStyleModelValue(v, models.PurposeName(i18n.En, id))
+// setModelGroupObject accepts the sparse {"provider"?, "model"?, "effort"?} object (and the parser's provider
+// string/null shapes) for the Lark /agent, private-chat guest and background model groups. Writes need the owner's
+// approval. strictList additionally enforces the background groups' advertised model/effort lists. The value parser
+// lives in the models component to keep the assistant root package from growing.
+func (s *Service) setModelGroupObject(ctx context.Context, id string, v json.RawMessage, strictList bool) (*ownChange, error) {
+	patch, err := models.ParseModelGroupValue(v, models.PurposeName(i18n.En, id))
 	if err != nil {
 		return nil, err
 	}
-	return s.setModelGroupPatch(ctx, id, patch)
+	return s.setModelGroupPatch(ctx, id, patch, false, strictList)
 }
 
-func (s *Service) setModelGroupPatch(ctx context.Context, id string, patch models.ModelPatch) (*ownChange, error) {
+func (s *Service) setModelGroupPatch(ctx context.Context, id string, patch models.ModelPatch, providerRequired, strictList bool) (*ownChange, error) {
 	s.models().LockModels()
-	prep, err := s.prepareModelGroupPatchLocked(ctx, id, patch, false)
+	prep, err := s.prepareModelGroupPatchLocked(ctx, id, patch, providerRequired, strictList)
 	s.models().UnlockModels()
 	if err != nil {
 		return nil, err
@@ -217,14 +261,54 @@ func (s *Service) setModelGroupPatch(ctx context.Context, id string, patch model
 	l := s.lang(ctx)
 	approved := prep.card(l)
 	revision := prep.purpose.Revision
-	return &ownChange{
+	applyFn := func(ctx context.Context) (string, error) {
+		return s.applyModelGroupPatch(ctx, id, patch, providerRequired, strictList, revision, l, approved, "binding")
+	}
+	ch := &ownChange{
 		applyChecksProposal: true,
 		revision:            &revision,
 		cardText:            func(lang i18n.Lang) string { return prep.card(lang) },
-		apply: func(ctx context.Context) (string, error) {
-			return s.applyModelGroupPatch(ctx, id, patch, false, revision, l, approved, "binding")
-		},
-	}, nil
+		apply:               applyFn,
+	}
+	if strictList {
+		// The background groups keep the same spend/API-warning guard and exact restore as the provider path. Use
+		// the resolved effective provider so an effort-only edit on an inherited record classifies correctly.
+		providerID := cmp.Or(prep.binding.Provider, prep.after.Provider)
+		warn := prep.apiWarning
+		if warn == "" {
+			warn = s.models().BindingAPIWarning(ctx, "api", prep.after)
+		}
+		kind := prep.selectedKind
+		if kind != "api" && s.models().IsAPIProvider(ctx, providerID) {
+			kind = "api"
+		}
+		verdict := settings.EvaluateModelGroupGuard(kind, warn, prep.after)
+		ch.decisionClass = verdict.DecisionClass()
+		if verdict.ReversibleOK() {
+			// Restore the exact stored override, not just its provider: an object edit can change model/effort only.
+			// Empty fields become explicit nulls so the sparse set clears what the edit added.
+			beforeOverride := prep.purpose.Override
+			orNull := func(v string) any {
+				if v == "" {
+					return nil
+				}
+				return v
+			}
+			restoreValue := map[string]any{
+				"provider": orNull(beforeOverride.Provider),
+				"model":    orNull(beforeOverride.Model),
+				"effort":   orNull(beforeOverride.Effort),
+			}
+			restoreArgs := reversibleSettingJSON(map[string]any{"action": "set", "key": models.ModelKey(id), "value": restoreValue})
+			ch.reversible = &reversibleSetting{
+				before:      reversibleSettingJSON(map[string]any{"revision": revision, "override": prep.purpose.Override, "effective": prep.before, "inherited": prep.inheritedBefore}),
+				after:       reversibleSettingJSON(map[string]any{"revision": revision, "override": prep.binding, "effective": prep.after}),
+				customSave:  applyFn,
+				restoreArgs: restoreArgs,
+			}
+		}
+	}
+	return ch, nil
 }
 
 func (s *Service) setModelGroupProvider(ctx context.Context, id string, v json.RawMessage) (*ownChange, error) {
@@ -290,13 +374,13 @@ func (s *Service) setModelGroupProvider(ctx context.Context, id string, v json.R
 // or approved effective-binding change invalidates the approval instead of rebasing it onto something else.
 func (s *Service) applyModelGroupProvider(ctx context.Context, id, providerID string, revision int64, l i18n.Lang, approved string) (string, error) {
 	raw, _ := json.Marshal(providerID)
-	return s.applyModelGroupPatch(ctx, id, models.ModelPatch{Provider: raw}, true, revision, l, approved, "provider")
+	return s.applyModelGroupPatch(ctx, id, models.ModelPatch{Provider: raw}, true, false, revision, l, approved, "provider")
 }
 
-func (s *Service) applyModelGroupPatch(ctx context.Context, id string, in models.ModelPatch, providerRequired bool, revision int64, l i18n.Lang, approved, what string) (string, error) {
+func (s *Service) applyModelGroupPatch(ctx context.Context, id string, in models.ModelPatch, providerRequired, strictList bool, revision int64, l i18n.Lang, approved, what string) (string, error) {
 	ctx = withoutRequestDeviceMemo(ctx)
 	s.models().LockModels()
-	fresh, err := s.prepareModelGroupPatchLocked(ctx, id, in, providerRequired)
+	fresh, err := s.prepareModelGroupPatchLocked(ctx, id, in, providerRequired, strictList)
 	if err != nil {
 		s.models().UnlockModels()
 		return "", fmt.Errorf("%w: revalidate the approved model-group %s: %v", approvalops.ErrNotApplied, what, err)
