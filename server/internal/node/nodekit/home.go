@@ -4,13 +4,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/nwverse/persona/server/internal/localpath"
 )
 
 // HomeSpelling is p with the home's real path written as home itself when home is a link and p lies under its target.
 func HomeSpelling(p, home string) string {
-	real := localpath.RealHome(home)
+	if home == "" || !filepath.IsAbs(home) || !filepath.IsAbs(p) {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(home)
+	if err != nil || resolved == filepath.Clean(home) {
+		return ""
+	}
+	real := resolved
 	if real == "" || !filepath.IsAbs(p) {
 		return ""
 	}
