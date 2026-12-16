@@ -81,7 +81,7 @@ func TestTaskPlanSchemaStructAndDocParity(t *testing.T) {
 	// role_pipeline and pool: only with collaboration roles and execution pools, respectively).
 	structFields := collectJSONStructFields(reflect.TypeFor[planTaskIn]())
 	hubOwned := map[string]bool{}
-	for _, f := range strings.Fields(`attach_from backend_start_digest brief caller_permission close_tab_on_accept
+	for _, f := range strings.Fields(`attach_from backend_start_digest delegated_read_scopes brief caller_permission close_tab_on_accept
 		confirm_outbound covered_by dispatch due_source error error_args error_code estimate_calibration estimate_evidence
 		estimate_source handoff_id handoff_operation_id inbox_candidates inbox_handoff inbox_match inbox_match_text
 		inbox_notice inbox_opt_out launch_claim_id launcher_default_model memory_topic mentioned owner_delivery owner_requested_verified owner_started parent placement

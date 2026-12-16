@@ -48,6 +48,7 @@ func (s *Service) queuedPlanReceipt(t PlanTask) string {
 // planTaskIn is a task as task_plan's arguments have it. Its todo_id is the todo to run on (PlanTask.ReuseTodo); the
 // plan's own todo_id, the todo a started task became, is the hub's to set, and the shallower field wins in JSON.
 type planTaskIn struct {
+	ReadScopes json.RawMessage `json:"read_scopes"`
 	PlanTask
 	taskContractInput
 	TodoID        string   `json:"todo_id"`
