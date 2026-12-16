@@ -370,7 +370,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		}
 		agents := s.taskAgentsIn(ctx, t, lists)
 		if !cardlessAgentsReachable(t, lists) {
-			p.Missing("agents")
+			p.Unreachable(t.ID)
 		}
 		for _, a := range t.Agents {
 			if a.ReleasedAt == nil && a.DismissedAt == nil {

@@ -1,6 +1,14 @@
 package prompts
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
+
+type MatterObservation struct {
+	Kind, ID, Owner, Origin, Destination, Title, State, Reason string
+	Since                                                      time.Time
+}
 
 type MatterRadar struct {
 	Language                                         string

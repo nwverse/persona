@@ -20,11 +20,12 @@ type Host interface {
 
 // A zero projection is unknown. Only Read can certify a completed scan.
 type Projection struct {
-	cards   []prompts.RecoveryEntry
-	seen    map[prompts.RecoveryEntry]bool
-	ids     map[string]bool
-	missing []string
-	scanned bool
+	cards       []prompts.RecoveryEntry
+	seen        map[prompts.RecoveryEntry]bool
+	ids         map[string]bool
+	missing     []string
+	scanned     bool
+	unreachable map[string]bool
 }
 
 func Read(ctx context.Context, h Host) Projection {
@@ -123,4 +124,14 @@ func (p *Projection) ReadA2A(ctx context.Context, store interface {
 			}
 		}
 	}
+}
+
+// Unreachable retains the global recovery warning and records which
+// task cannot support a negative liveness decision.
+func (p *Projection) Unreachable(id string) {
+	p.Missing("agents")
+	if p.unreachable == nil {
+		p.unreachable = map[string]bool{}
+	}
+	p.unreachable[id] = true
 }

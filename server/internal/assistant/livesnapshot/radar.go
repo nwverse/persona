@@ -26,14 +26,26 @@ func visibleOwner(hidden map[string]bool, o prompts.SnapshotOwner) bool {
 	return !hidden[o.Origin] && !hidden[o.Supervisor]
 }
 
-// AddRadar enriches the existing rows, without adding a second directory.
-// Unknown supervisors are aggregate-only too, including retired seats.
-func AddRadar(ctx context.Context, st HealthReader, c *prompts.AssistantContext, main string, hidden map[string]bool, now time.Time) string {
+// ReadHealth runs with the snapshot deadline, outside the message path.
+func ReadHealth(ctx context.Context, st HealthReader, now time.Time) []prompts.MatterObservation {
 	if st == nil {
-		return ""
+		return nil
 	}
 	rows, err := st.MatterHealth(ctx, now.Add(-30*time.Minute))
 	if err != nil {
+		return nil
+	}
+	out := make([]prompts.MatterObservation, len(rows))
+	for i, row := range rows {
+		out[i] = prompts.MatterObservation(row)
+	}
+	return out
+}
+
+// AddRadar enriches the existing rows without adding another directory.
+// Apply the current policy even to cached rows. Unknown owners are private.
+func AddRadar(snap *prompts.Snapshot, c *prompts.AssistantContext, main string, hidden map[string]bool, now time.Time) string {
+	if !c.Main || snap == nil || snap.MatterHealth == nil {
 		return ""
 	}
 	public := map[string]bool{main: true}
@@ -47,8 +59,8 @@ func AddRadar(ctx context.Context, st HealthReader, c *prompts.AssistantContext,
 	}
 	r := prompts.MatterRadar{Language: c.Language}
 	byOwner := map[string]health{}
-	for _, row := range rows {
-		private := !public[row.Owner] || hidden[row.Destination] || !visibleOwner(hidden, prompts.SnapshotOwner{Supervisor: row.Owner, Origin: row.Origin})
+	for _, row := range snap.MatterHealth {
+		private := hidden == nil || !public[row.Owner] || hidden[row.Destination] || !visibleOwner(hidden, prompts.SnapshotOwner{Supervisor: row.Owner, Origin: row.Origin})
 		h := byOwner[row.Owner]
 		alert := row.State != "ok"
 		switch row.Kind {
@@ -107,4 +119,18 @@ func AddRadar(ctx context.Context, st HealthReader, c *prompts.AssistantContext,
 		}
 	}
 	return prompts.RenderMatterRadar(r, c.Direct)
+}
+
+// Directions keeps the authoritative space row when both directories list a seat.
+func Directions(c *prompts.AssistantContext, ids []string, names map[string]string, main string, hidden map[string]bool) {
+	seen := map[string]bool{"": true, main: true}
+	for _, seat := range c.SpaceSupervisors {
+		seen[string(seat.ID)] = true
+	}
+	for _, id := range ids {
+		if !seen[id] && !hidden[id] {
+			seen[id] = true
+			c.Directions = append(c.Directions, prompts.ContextDirection{ID: id, Name: names[id]})
+		}
+	}
 }

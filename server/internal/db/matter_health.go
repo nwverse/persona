@@ -37,11 +37,11 @@ func (d *DB) ReconcileMatters(ctx context.Context, seen, live []string, complete
  tree(root,id) AS (
  SELECT n.id,n.id FROM nodes n JOIN matter_contracts m ON m.todo_id=n.id
  JOIN todo_supervision s ON s.todo_id=n.id AND s.supervisor<>''
- WHERE n.part_of='' AND m.invariant_state<>'closed' AND n.id=ANY($1::text[])
+ WHERE n.part_of='' AND m.invariant_state<>'closed'
  UNION ALL SELECT p.root,n.id FROM nodes n JOIN tree p ON n.part_of=p.id),
  verdict AS (SELECT root, CASE
  WHEN bool_or(t.id=ANY($2::text[]) OR j.id IS NOT NULL) THEN 'ok'
- WHEN $3 AND bool_and(t.id=ANY($1::text[])) THEN 'violation' END AS state
+ WHEN $3 AND bool_and(t.id=ANY(coalesce($1::text[],ARRAY[]::text[]))) THEN 'violation' END AS state
  FROM tree t LEFT JOIN supervised_jobs j ON j.todo_id=t.id AND `+activeJob+`
  GROUP BY root)
  UPDATE matter_contracts m SET invariant_state=v.state,updated_at=now()

@@ -1970,18 +1970,22 @@ func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machine
 	}
 	for _, t := range tasks {
 		var until time.Time
-		if p := t.Supervision.parking(); p != nil && p.WaitingOn != "" {
+		if p := t.Supervision.parking(); p != nil && slices.Contains(parkWaitingOn, p.WaitingOn) && p.Reason != "" {
 			until = p.Until
 		}
 		working := false
 		for _, c := range s.taskAgentsIn(ctx, t, lists) {
 			c.State = c.FoldedState()
-			if t.Supervision == nil || snapshotAgentGroup(c, now) != snapshotAgentWorking || cleanlyStoppedAgent(c) {
+			if silentRow(c) || upstreamRow(c) || unverifiedAgyTurn(c) || cleanlyStoppedAgent(c) {
 				continue
 			}
 			_, spin := s.noProgressSignal(t, c, now)
 			moved := taskprojection.LastSessionProgress(c)
-			if !spin && (taskprojection.AliveBackgroundWork(c, now) || !moved.IsZero() && t.Supervision.activeTimeSince(moved, now) < stallAfter(t.Supervision.ExpectMinutes)) {
+			fresh := !moved.IsZero() && now.Sub(moved) < stallAfter(0)
+			if v := t.Supervision; v != nil {
+				fresh = !moved.IsZero() && v.activeTimeSince(moved, now) < stallAfter(v.ExpectMinutes)
+			}
+			if todoruntime.CarriesWork(c, fresh || taskprojection.AliveBackgroundWork(c, now), spin) {
 				working = true
 				break
 			}

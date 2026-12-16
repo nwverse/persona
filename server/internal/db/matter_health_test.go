@@ -41,6 +41,9 @@ func TestMatterJobHealth(t *testing.T) {
 		return time.Time{}
 	}
 	check("ok", false)
+	seen = seen[:2]
+	check("ok", true)
+	seen = append(seen, "closing")
 	first := check("violation", true)
 	if !check("violation", true).Equal(first) {
 		t.Fatal("repeated incident")

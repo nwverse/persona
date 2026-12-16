@@ -46,3 +46,17 @@ func TestSweepCarriers(t *testing.T) {
 		}
 	}
 }
+
+func TestNodeFailureIsLocalToItsTree(t *testing.T) {
+	p := Read(t.Context(), scan(func(p *Projection) { p.Unreachable("offline") }))
+	s := NewSweep(p, time.Now())
+	s.Observe("offline", false, time.Time{}, nil)
+	s.Observe("other", false, time.Time{}, nil)
+	if p.Complete() || !slices.Equal(s.seen, []string{"other"}) {
+		t.Fatal(s.seen)
+	}
+	var got capture
+	if err := s.Apply(t.Context(), &got); err != nil || !got.complete {
+		t.Fatal(err)
+	}
+}

@@ -98,17 +98,13 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		c.BackgroundStarted = s.announceBackground(ctx) // until a message carrying it is delivered: its tasks are followed up in the background now (supervise_background.go)
 		names := s.leaderNames(ctx, cfg.Leaders)
 		hidden := s.privateSeats(ctx, cfg.Main)
-		seen := map[string]bool{}
-		for _, id := range cfg.Leaders {
-			if id != "" && id != cfg.Main && !hidden[id] && !seen[id] {
-				seen[id] = true
-				c.Directions = append(c.Directions, prompts.ContextDirection{ID: id, Name: names[id]})
-			}
-		}
 		c.SpaceSupervisors = s.supervisorSummaries(ctx, time.Now(), true)
+		livesnapshot.Directions(&c, cfg.Leaders, names, cfg.Main, hidden)
 		if !cleanRound && !background && s.autoSupervisionOn(ctx) {
-			st, _ := s.store().(livesnapshot.HealthReader)
-			c.Snapshot = appendSnapshotSection(c.Snapshot, livesnapshot.AddRadar(ctx, st, &c, cfg.Main, hidden, time.Now()))
+			s.live.mu.Lock()
+			snap := s.live.snap
+			s.live.mu.Unlock()
+			c.Snapshot = appendSnapshotSection(c.Snapshot, livesnapshot.AddRadar(snap, &c, cfg.Main, hidden, time.Now()))
 		}
 	case c.Leader:
 		c.LeaderName = s.leaderNames(ctx, []string{p.SessionID})[p.SessionID]
@@ -433,6 +429,9 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	snap.Unaccepted, snap.UnacceptedTotal = s.snapshotUnaccepted(ctx, loc)
 	snap.Plans, snap.PlansTotal = s.snapshotPlans(ctx, loc, now)
 	snap.Asked = s.snapshotAsked(ctx)
+	if st, ok := s.store().(livesnapshot.HealthReader); ok && s.autoSupervisionOn(ctx) {
+		snap.MatterHealth = livesnapshot.ReadHealth(ctx, st, now)
+	}
 	if e, err := s.knowledge.Get(ctx); err == nil {
 		snap.KB = e.Prompt(6, 8)
 	}
