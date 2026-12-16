@@ -642,10 +642,34 @@ type Node struct {
 	inputs *screenInputs
 	// phones: Phone Screen (#9314, phonescreen.go): on a Mac, the one live screen whose phone shows a window on a virtual
 	// display, through Persona Input. nil elsewhere: screen.phone answers unavailable.
-	phones *phoneScreens
-	// The local provider shares its on-demand toolchain cache across RPCs.
-	probeOnce sync.Once
-	probe     *machineprobe.Local
+	phones      *phoneScreens
+	methodsOnce sync.Once
+	rpcMethods  Methods
+	probeOnce   sync.Once
+	probe       *machineprobe.Local
+}
+
+// nodeRPC adapts domains that still live on Node. Each connection binds its
+// own receiver, using the same table and name checks as the command's bindings.
+var nodeBindings = map[methodName]func(*Node, *Methods){}
+
+func nodeRPC[P, R any](name methodName, fn func(*Node, context.Context, P) (R, error)) {
+	name.mustAllow(false, fn != nil)
+	register(&nodeBindings, name, func(n *Node, methods *Methods) {
+		Bind(methods, string(name), func(ctx context.Context, p P) (R, error) { return fn(n, ctx, p) })
+	})
+}
+
+func (n *Node) methods() *Methods {
+	n.methodsOnce.Do(func() {
+		for _, bind := range nodeBindings {
+			bind(n, &n.rpcMethods)
+		}
+		BindSession(&n.rpcMethods, "session.side_promote", func(ctx context.Context, a Admission, _ struct{}) (map[string]string, error) {
+			return n.promoteSide(ctx, a.SessionID(), false)
+		})
+	})
+	return &n.rpcMethods
 }
 
 func New(version string) (*Node, error) {
@@ -1243,7 +1267,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if method == "session.send" || method == "codex.answer" {
 		ctx = promptLanguageContext(ctx, params)
 	}
-	if r, err, ok := nodeMethods.answer(n, ctx, methodName(method), params); ok { // registered from its domain's file (node_methods.go)
+	if r, err, ok := n.methods().Dispatch(ctx, method, params); ok {
 		return r, err
 	}
 	switch method {
@@ -1811,8 +1835,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if method == "session.ultracode" {
 		return ok(n.setUltracode(ctx, p.SessionID, p.Ultracode, p.DismissLost))
 	}
-	if method == "session.side_promote" {
-		return n.promoteSide(ctx, p.SessionID, false)
+	admission := Admission{method: methodName(method), sessionID: p.SessionID}
+	if h := n.methods().sessions[admission.method]; h != nil {
+		return h(ctx, admission, params)
 	}
 	if method == "session.fork" && p.Side { // a side chat (fork_side.go): before a runtime is asked to fork
 		if _, _, held := n.agyOpenCall(method, p.SessionID); held { // its native fork would load it in the companion's agy
