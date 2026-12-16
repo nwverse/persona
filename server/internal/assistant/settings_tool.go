@@ -2678,21 +2678,12 @@ func (s *Service) setModelTiers(ctx context.Context, raw json.RawMessage) (*ownC
 	return ch, nil
 }
 
-// compactSetting binds one independent-key compact setting; validation/card logic lives in settings (#32648).
+// compactSetting binds one independent-key compact setting; validation/card/apply live in settings (#32648).
 func (s *Service) compactSetting(key string, get func(prompts.CompactInstructionsConfig) string) ownSetting {
 	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}),
 		get: func(ctx context.Context) (string, error) { return get(settings.ReadCompact(ctx, s.store())), nil },
 		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-			if s.store() == nil {
-				return nil, errors.New("no database on this manager")
-			}
-			summary, card, apply, err := settings.CompactWrite(ctx, s.store(), key, raw, s.lang(ctx), s.settingsChanged)
-			if err != nil {
-				return nil, err
-			}
-			if card == nil {
-				return &ownChange{summary: summary}, nil
-			}
-			return &ownChange{cardText: card, apply: apply}, nil
+			sum, card, apply, err := settings.CompactWrite(ctx, s.store(), key, raw, s.lang(ctx), s.settingsChanged)
+			return &ownChange{summary: sum, cardText: card, apply: apply}, err
 		}}
 }
