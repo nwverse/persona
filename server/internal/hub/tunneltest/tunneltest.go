@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/proxyproto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -125,7 +126,7 @@ func NewCerts(t *testing.T, cn string) Certs {
 // and relays raw TCP bytes to target without terminating TLS. If observer is non-nil, every raw relayed byte is copied to it.
 func ProxyV2Forwarder(t *testing.T, target string, clientIP netip.Addr, observer io.Writer) (addr string, closeFn func()) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := osproc.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +222,7 @@ func ResidentNode(t *testing.T, uid, sessionID, sessionTitle string, transcriptL
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sockPath = filepath.Join(dir, "node-attach.sock")
-	ln, err := net.Listen("unix", sockPath)
+	ln, err := osproc.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
