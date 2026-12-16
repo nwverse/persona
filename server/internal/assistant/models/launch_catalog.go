@@ -30,7 +30,15 @@ func (d ExecDecl) launchFacts() (launch.LaunchFacts, bool) {
 
 // factsSnapshot is the declarations as the launch resolver takes them. asked is the launcher the start names ("" for
 // none, and for a catalog view): on the pair it runs, Claude Code's tier aliases mean what that launcher says.
-func (d ExecDecl) factsSnapshot(asked string) assistantwire.LaunchFactsSnapshot {
+func (d ExecDecl) factsSnapshot(asked string, allowDefer ...func(string) bool) assistantwire.LaunchFactsSnapshot {
+	var deferFn func(string) bool
+	if len(allowDefer) > 0 {
+		deferFn = allowDefer[0]
+	}
+	return d.factsSnapshotWithDefer(asked, deferFn)
+}
+
+func (d ExecDecl) factsSnapshotWithDefer(asked string, allowDefer func(string) bool) assistantwire.LaunchFactsSnapshot {
 	snap := assistantwire.LaunchFactsSnapshot{ReadonlyUnsupported: d.readonlyUnsupported}
 	for _, name := range slices.Sorted(maps.Keys(d.Runtimes)) {
 		snap.Runtimes = append(snap.Runtimes, d.Runtimes[name])
@@ -54,8 +62,14 @@ func (d ExecDecl) factsSnapshot(asked string) assistantwire.LaunchFactsSnapshot 
 				snap.NotLoggedIn = append(snap.NotLoggedIn, assistantwire.LaunchMachineFlagInput{Machine: id, Channel: chName})
 			}
 		}
-		for _, up := range d.unhealthyPairs[id] {
-			snap.Unhealthy = append(snap.Unhealthy, assistantwire.LaunchMachineFlagInput{Machine: id, Runtime: up[0], Channel: up[1]})
+		for i, up := range d.unhealthyPairs[id] {
+			kind := ""
+			if i < len(d.unhealthyPairKinds[id]) {
+				kind = d.unhealthyPairKinds[id][i]
+			}
+			snap.Unhealthy = append(snap.Unhealthy, assistantwire.LaunchMachineFlagInput{
+				Machine: id, Runtime: up[0], Channel: up[1], Deferrable: allowDefer != nil && allowDefer(kind),
+			})
 		}
 		if !mr.Online {
 			continue
@@ -286,6 +300,7 @@ type LaunchResolveReq struct {
 	OutAgent       *StartAgent
 
 	SkipModelDefaults, IgnorePresetPermission, AllowUnlistedMachine, AllowUnlistedExplicitLauncher, AllowManagedAgyReadonly, RequireLauncher, LauncherDefaultEffort, SkipPresenceCheck, DeferUnhealthyCheck bool
+	DeferUnhealthyKinds                                                                                                                                                                                     []string
 	// KeepLegacyDefaults preserves launch defaults for dedicated review, repair, and recovery starts.
 	KeepLegacyDefaults bool
 	// RequireCompatibleEffort applies task effort preflight to dispatch entries that don't use tier quota routing.
@@ -638,18 +653,64 @@ func (c *Component) resolvedStartAgent(ctx context.Context, machine string, list
 
 type deferUnhealthyKey struct{}
 
-// WithDeferUnhealthyWhen defers launcher-health pair refusals in ResolveLaunch when deferCheck is true,
-// keeping native sign-in checks intact for callers with their own post-resolution retry or probe gates.
+type deferUnhealthySpec struct {
+	all   bool
+	kinds []string
+}
+
+func (s deferUnhealthySpec) active() bool { return s.all || len(s.kinds) > 0 }
+func (s deferUnhealthySpec) allows(kind string) bool {
+	return s.all || slices.Contains(s.kinds, kind)
+}
+
+// WithDeferUnhealthyWhen enables UnhealthyPolicyPrefer in ResolveLaunch for retry-deferrable kinds
+// (timeout and not_in_terminal) while keeping native sign-in, auth, usage-limit, and crash failures fail-closed.
 func WithDeferUnhealthyWhen(ctx context.Context, deferCheck bool) context.Context {
 	if !deferCheck {
 		return ctx
 	}
-	return context.WithValue(ctx, deferUnhealthyKey{}, true)
+	return WithDeferUnhealthyKinds(ctx, ErrKindTimeout, ErrKindNotInTerminal)
+}
+
+// WithRetryDeferUnhealthy enables UnhealthyPolicyPrefer for the exact failure kind(s) a manual or automatic retry
+// may re-attempt (not_in_terminal for manual retry, timeout for automatic retry).
+func WithRetryDeferUnhealthy(ctx context.Context, retry, autoRetrying bool) context.Context {
+	switch {
+	case retry && autoRetrying:
+		return WithDeferUnhealthyKinds(ctx, ErrKindNotInTerminal, ErrKindTimeout)
+	case retry:
+		return WithDeferUnhealthyKinds(ctx, ErrKindNotInTerminal)
+	case autoRetrying:
+		return WithDeferUnhealthyKinds(ctx, ErrKindTimeout)
+	default:
+		return ctx
+	}
+}
+
+// WithDeferUnhealthyKinds enables UnhealthyPolicyPrefer for the listed non-login LauncherHealth.Kind values only.
+func WithDeferUnhealthyKinds(ctx context.Context, kinds ...string) context.Context {
+	if len(kinds) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, deferUnhealthyKey{}, deferUnhealthySpec{kinds: slices.Clone(kinds)})
+}
+
+// WithDeferAllUnhealthyForGate enables UnhealthyPolicyPrefer across all non-login failure kinds for non-dispatch
+// previews or callers that run an authoritative LauncherUnusableNow gate immediately afterward.
+func WithDeferAllUnhealthyForGate(ctx context.Context, deferAll bool) context.Context {
+	if !deferAll {
+		return ctx
+	}
+	return context.WithValue(ctx, deferUnhealthyKey{}, deferUnhealthySpec{all: true})
+}
+
+func deferUnhealthyPolicy(ctx context.Context) deferUnhealthySpec {
+	v, _ := ctx.Value(deferUnhealthyKey{}).(deferUnhealthySpec)
+	return v
 }
 
 func deferUnhealthy(ctx context.Context) bool {
-	v, _ := ctx.Value(deferUnhealthyKey{}).(bool)
-	return v
+	return deferUnhealthyPolicy(ctx).active()
 }
 
 // FixedQuotaRefusal keeps the fixed task diagnostic after a failed health probe.
@@ -1020,11 +1081,21 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		}
 	}
 	resolve := func() (assistantwire.ResolvedLaunchWire, launch.Fail) {
-		snap := d.factsSnapshot(cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher))
+		deferSpec := deferUnhealthyPolicy(ctx)
+		if req.DeferUnhealthyCheck {
+			deferSpec.all = true
+		} else if len(req.DeferUnhealthyKinds) > 0 {
+			deferSpec.kinds = append(slices.Clone(deferSpec.kinds), req.DeferUnhealthyKinds...)
+		}
+		var allowDefer func(string) bool
+		if deferSpec.active() {
+			allowDefer = deferSpec.allows
+		}
+		snap := d.factsSnapshot(cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher), allowDefer)
 		snap.SignedInStandIn = standIn
 		snap.EffectiveHost, snap.DeferNoModeExplicitEffort = cmp.Or(strings.TrimSpace(draftIn.Host), defaultHost), personStart(ctx)
 		snap.RequireCompatibleEffort = requireCompatibleEffort
-		snap.DeferUnhealthyRefusal = req.DeferUnhealthyCheck || deferUnhealthy(ctx)
+		snap.DeferUnhealthyRefusal = deferSpec.active()
 		snap.Preset, snap.SpaceDefaults, snap.ModelDefaults, snap.Caller = presetInput, spaceDefs, modelDefs, caller
 		return kitoutcome.Unpack(launchadapt.ResolveDraft(req.DraftFn, assistantwire.LaunchResolveInput{
 			Draft: draftIn, Facts: snap, SwapNotes: swapNotes, PresetPerm: presetPerm,

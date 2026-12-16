@@ -1627,21 +1627,34 @@ func TestUnhealthyPolicyPreferSwapsUnpinnedAndAllowsPinnedOrSolePair(t *testing.
 	})
 
 	t.Run("unpinned default falls back when no healthy pair exists", func(t *testing.T) {
-		facts := buildPrefer([]launch.UnhealthyPair{badNative, badGW})
+		facts := buildPrefer([]launch.UnhealthyPair{badNative.Deferrable(), badGW.Deferrable()})
 		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).Build())
 		got := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(draft, facts)))
-		if got.Runtime != "agy" || got.Channel != "native:agy" {
-			t.Fatalf("expected sole/default unhealthy fallback, got %+v", got)
+		if got.Runtime != "agy" || got.Channel != "native:agy" || len(got.Notices) == 0 || got.Notices[0].Kind != "pair_used_unhealthy" {
+			t.Fatalf("expected sole/default deferrable unhealthy fallback with pair_used_unhealthy notice, got %+v", got)
 		}
 	})
 
-	t.Run("pinned unhealthy pair is allowed through", func(t *testing.T) {
-		facts := buildPrefer([]launch.UnhealthyPair{badNative})
+	t.Run("pinned deferrable unhealthy pair is allowed through with notice", func(t *testing.T) {
+		facts := buildPrefer([]launch.UnhealthyPair{badNative.Deferrable()})
 		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().WithRuntime(rtAgy).WithChannel(chNative).Build())
 		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).WithExecution(exec).Build())
 		got := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(draft, facts)))
-		if got.Runtime != "agy" || got.Channel != "native:agy" {
-			t.Fatalf("expected pinned non-login unhealthy pair allowed, got %+v", got)
+		if got.Runtime != "agy" || got.Channel != "native:agy" || len(got.Notices) == 0 || got.Notices[0].Kind != "pair_used_unhealthy" {
+			t.Fatalf("expected pinned deferrable unhealthy pair allowed with pair_used_unhealthy notice, got %+v", got)
+		}
+	})
+
+	t.Run("non-deferrable unhealthy pair still refuses under UnhealthyPolicyPrefer", func(t *testing.T) {
+		facts := buildPrefer([]launch.UnhealthyPair{badNative, badGW})
+		unpinned := domaintest.Ok(t, launch.NewLaunchDraftBuilder().WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).Build())
+		if code := domaintest.Fails(t, launch.Resolve(unpinned, facts)); code != "refused launch.channel.unhealthy" {
+			t.Fatalf("unpinned non-deferrable unhealthy pair = %q, want refused launch.channel.unhealthy", code)
+		}
+		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().WithRuntime(rtAgy).WithChannel(chNative).Build())
+		pinned := domaintest.Ok(t, launch.NewLaunchDraftBuilder().WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).WithExecution(exec).Build())
+		if code := domaintest.Fails(t, launch.Resolve(pinned, facts)); code != "refused launch.channel.unhealthy" {
+			t.Fatalf("pinned non-deferrable unhealthy pair = %q, want refused launch.channel.unhealthy", code)
 		}
 	})
 

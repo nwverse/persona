@@ -1301,7 +1301,7 @@ func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, purpos
 // missing explicit launchers to structured model_not_offered / launcher_missing rpc.Errors.
 func (c *Component) ResolveAgentLaunch(ctx context.Context, req LaunchResolveReq, own StartPick) (assistantwire.ResolvedLaunchWire, error) {
 	if own.Launcher != "" && req.Draft.Channel == "" && req.Draft.Runtime == "" {
-		req.DeferUnhealthyCheck = true
+		req.DeferUnhealthyKinds = []string{ErrKindNotInTerminal, ErrKindOther}
 	}
 	resolved, _, err := c.ResolveLaunch(WithPersonStart(ctx), req)
 	if err != nil {

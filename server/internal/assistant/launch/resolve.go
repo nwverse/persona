@@ -42,6 +42,9 @@ func NoticeKindPairSwitchedUnhealthy() NoticeKind { return NoticeKind{noticeKind
 // NoticeKindPairSwitchedSignedOut records a missing native sign-in.
 func NoticeKindPairSwitchedSignedOut() NoticeKind { return NoticeKind{noticeKind: 9} }
 
+// NoticeKindPairUsedUnhealthy means resolution proceeded on a deferrable unhealthy pair with no healthy substitute.
+func NoticeKindPairUsedUnhealthy() NoticeKind { return NoticeKind{noticeKind: 10} }
+
 func healthSwitchKind(machine MachineFact, channel ChannelName) NoticeKind {
 	if machine.isNotLoggedIn(channel) {
 		return NoticeKindPairSwitchedSignedOut()
@@ -60,6 +63,7 @@ type NoticeKindVisitor interface {
 	VisitNoticePairSwitchedReadonly()
 	VisitNoticePairSwitchedUnhealthy()
 	VisitNoticePairSwitchedSignedOut()
+	VisitNoticePairUsedUnhealthy()
 }
 
 // Accept tells v which notice kind k holds; the zero NoticeKind is a defect.
@@ -83,6 +87,8 @@ func (k NoticeKind) Accept(v NoticeKindVisitor) {
 		v.VisitNoticePairSwitchedUnhealthy()
 	case 9:
 		v.VisitNoticePairSwitchedSignedOut()
+	case 10:
+		v.VisitNoticePairUsedUnhealthy()
 	default:
 		defect.Raise("launch.NoticeKind.Accept", "the zero NoticeKind")
 	}
@@ -1039,9 +1045,14 @@ func resolveRuntimeChannel(
 				return fbRT, fbCH, SourceLauncherDefault(), merged.channel.src, switchNotice(fbNotice), nil
 			}
 		}
-		if facts.unhealthyPolicy == UnhealthyPolicyPrefer() && isNonLoginUnhealthyBlock(blockFail) {
+		if facts.unhealthyPolicy == UnhealthyPolicyPrefer() && isNonLoginUnhealthyBlock(blockFail) && machine.isPairDeferrable(rtName, chName) {
 			if rtDecl, chDecl, ok := validatePairAllowingUnhealthy(machine, rtName, chName, finalCap, merged.launcher, facts); ok {
-				return rtDecl, chDecl, merged.runtime.src, merged.channel.src, noNotice, nil
+				notice := opt.Some(ResolutionNotice{
+					kind:           NoticeKindPairUsedUnhealthy(),
+					skippedRuntime: opt.Some(rtName),
+					skippedChannel: opt.Some(chName),
+				})
+				return rtDecl, chDecl, merged.runtime.src, merged.channel.src, notice, nil
 			}
 		}
 		return RuntimeDecl{}, ChannelDecl{}, Source{}, Source{}, noNotice, blockFail
@@ -1117,7 +1128,12 @@ func resolveRuntimeChannel(
 			if chSrc == (Source{}) {
 				chSrc = SourceLauncherDefault()
 			}
-			return fbRT, fbCH, rtSrc, chSrc, noNotice, nil
+			notice := opt.Some(ResolutionNotice{
+				kind:           NoticeKindPairUsedUnhealthy(),
+				skippedRuntime: opt.Some(fbRT.name),
+				skippedChannel: opt.Some(fbCH.name),
+			})
+			return fbRT, fbCH, rtSrc, chSrc, notice, nil
 		}
 	}
 
@@ -1287,7 +1303,7 @@ func selectBestUnhealthyFallbackPair(
 			if machine.readiness == ReadinessKnown() && !machine.hasRuntime(rt.name) {
 				continue
 			}
-			if !pairCompatible(rt, ch) || !machine.isPairUnhealthy(rt.name, ch.name) {
+			if !pairCompatible(rt, ch) || !machine.isPairDeferrable(rt.name, ch.name) {
 				continue
 			}
 			if !runtimeSupportsCapability(rt, req.capability, facts.caller.promptReadonly) {

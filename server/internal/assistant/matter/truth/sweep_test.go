@@ -122,7 +122,10 @@ func TestParkDueActive(t *testing.T) {
 		t.Fatal("park with no parked_due signal and zero DueAt (handoff/todo-wait) must not stay active past Until")
 	}
 	if ParkDueActive(false, until, until, time.Time{}, maxResends, maxResends, resendAfter, now) {
-		t.Fatal("exhausted resends must not stay active past Until")
+		t.Fatal("exhausted resends past resend window must not stay active")
+	}
+	if !ParkDueActive(false, now.Add(-time.Hour), until, time.Time{}, maxResends, maxResends, resendAfter, now) {
+		t.Fatal("final resend still inside its resend window must stay active")
 	}
 	if !ParkDueActive(false, now.Add(-time.Hour), until, time.Time{}, 1, maxResends, resendAfter, now) {
 		t.Fatal("in-window undelivered resend must stay active")

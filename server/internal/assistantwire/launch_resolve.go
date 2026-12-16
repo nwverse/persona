@@ -94,6 +94,7 @@ const (
 	LaunchNoticePairSwitchedReadonly   LaunchNoticeKind = "pair_switched_readonly"
 	LaunchNoticePairSwitchedSignedOut  LaunchNoticeKind = "pair_switched_signed_out"
 	LaunchNoticePairSwitchedUnhealthy  LaunchNoticeKind = "pair_switched_unhealthy"
+	LaunchNoticePairUsedUnhealthy      LaunchNoticeKind = "pair_used_unhealthy"
 	LaunchNoticeLauncherSwapped        LaunchNoticeKind = "launcher_swapped"
 	LaunchNoticeNote                   LaunchNoticeKind = "note"
 )
@@ -431,9 +432,10 @@ type LaunchPairCatalogInput struct {
 
 // LaunchMachineFlagInput carries a per-machine channel or pair health flag into launchadapt.
 type LaunchMachineFlagInput struct {
-	Machine string `json:"machine"`
-	Runtime string `json:"runtime,omitempty"`
-	Channel string `json:"channel"`
+	Machine    string `json:"machine"`
+	Runtime    string `json:"runtime,omitempty"`
+	Channel    string `json:"channel"`
+	Deferrable bool   `json:"deferrable,omitempty"`
 }
 
 // LaunchFactsSnapshot carries all hub-gathered execution declarations and health facts into launchadapt.

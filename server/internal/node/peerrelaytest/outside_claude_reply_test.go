@@ -30,12 +30,13 @@ import (
 func TestMain(m *testing.M) {
 	_, legacyHome := compat.EnvNames("PERSONA_HOME")
 	strip := map[string]bool{
-		"PERSONA_HOME": true, legacyHome: true, "PERSONA_AGENT": true,
+		"PERSONA_HOME": true, legacyHome: true, "PERSONA_AGENT": true, "PERSONA_ASSISTANT": true,
+		"PERSONA_CURSOR_HOME": true, "PERSONA_SKILLS_DIR": true, "PERSONA_PLUGIN_SKILLS_DIR": true,
 		"HERDR_SOCKET_PATH": true, "HERDR_SESSION": true, "HERDR_PANE_ID": true, "HERDR_TAB_ID": true,
 		"HERDR_WORKSPACE_ID": true, "HERDR_AGENT": true, "HERDR_ENV": true, "HERDR_BIN_PATH": true,
 		"CLAUDE_CONFIG_DIR": true, "CODEX_HOME": true, "ANTHROPIC_BASE_URL": true,
 		"PERSONA_MANAGED_LAUNCHER_SETTINGS": true, "PERSONA_MANAGED_LAUNCHER_CONFIG": true,
-		"XDG_CONFIG_HOME": true, "ZDOTDIR": true,
+		"XDG_CONFIG_HOME": true, "XDG_DATA_HOME": true, "XDG_CACHE_HOME": true, "ZDOTDIR": true,
 	}
 	var clean []string
 	dirty := false

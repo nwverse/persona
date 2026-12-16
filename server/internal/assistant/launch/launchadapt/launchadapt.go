@@ -202,6 +202,16 @@ func (f *Facts) AddMachinePool(machine, pool string) {
 // MarkUnhealthyPair records an actively failing (optional runtime, channel) pair on machine
 // from the same health source as machines_list failing_launchers.
 func (f *Facts) MarkUnhealthyPair(machine, runtime, channel string) {
+	f.markUnhealthyPair(machine, runtime, channel, false)
+}
+
+// MarkDeferrableUnhealthyPair records an actively failing pair that UnhealthyPolicyPrefer may
+// fall back to when pinned or when no healthy alternative exists on machine.
+func (f *Facts) MarkDeferrableUnhealthyPair(machine, runtime, channel string) {
+	f.markUnhealthyPair(machine, runtime, channel, true)
+}
+
+func (f *Facts) markUnhealthyPair(machine, runtime, channel string, deferrable bool) {
 	ch, cf := outcome.Unpack(launch.ParseChannelName(channel))
 	if cf != nil || strings.TrimSpace(machine) == "" {
 		return
@@ -217,6 +227,9 @@ func (f *Facts) MarkUnhealthyPair(machine, runtime, channel string) {
 	pair, pf := outcome.Unpack(launch.NewUnhealthyPair(rt, ch))
 	if pf != nil {
 		return
+	}
+	if deferrable {
+		pair = pair.Deferrable()
 	}
 	if f.unhealthy == nil {
 		f.unhealthy = map[string][]launch.UnhealthyPair{}

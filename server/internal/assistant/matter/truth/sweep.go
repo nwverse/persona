@@ -69,12 +69,15 @@ func ParkDueActive(dueSignal bool, dueAt, until, deliveredAt time.Time, dueResen
 	if dueSignal {
 		return true
 	}
-	if dueAt.IsZero() || !deliveredAt.IsZero() || dueResends >= maxResends {
+	if dueAt.IsZero() || !deliveredAt.IsZero() {
 		return false
 	}
 	later := dueAt
 	if until.After(later) {
 		later = until
+	}
+	if dueResends >= maxResends && !now.Before(later.Add(resendAfter)) {
+		return false
 	}
 	return now.Before(later.Add(resendAfter))
 }

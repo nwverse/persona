@@ -38,7 +38,11 @@ func BuildLaunchFacts(snap assistantwire.LaunchFactsSnapshot) outcome.Of[launch.
 		f.MarkNotLoggedIn(nl.Machine, nl.Channel)
 	}
 	for _, up := range snap.Unhealthy {
-		f.MarkUnhealthyPair(up.Machine, up.Runtime, up.Channel)
+		if up.Deferrable {
+			f.MarkDeferrableUnhealthyPair(up.Machine, up.Runtime, up.Channel)
+		} else {
+			f.MarkUnhealthyPair(up.Machine, up.Runtime, up.Channel)
+		}
 	}
 	for machine, names := range snap.ReadonlyUnsupported {
 		for _, name := range names {
