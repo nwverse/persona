@@ -58,7 +58,11 @@ export interface TaskOutcome {
   retries: number | null;
   upgrades: number | null;
   handoffs: number | null;
-  upgradeResolved: boolean | null;
+  // Contract #33504: per-handoff upgrade conclusions replace the old task-level
+  // boolean upgrade_resolved. Missing evidence stays null (never coerced to 0).
+  upgradeConcluded: number | null;
+  upgradeFirstPassed: number | null;
+  upgradeUnresolved: number | null;
   acceptanceState: string | null;
   acceptanceCount: number | null;
 }
@@ -231,7 +235,11 @@ function decodeOutcome(v: unknown): TaskOutcome | null {
     retries: int(o.retries),
     upgrades: int(o.upgrades),
     handoffs: int(o.handoffs),
-    upgradeResolved: bool(o.upgrade_resolved),
+    // Per-handoff counters (#33504). int() preserves an explicit 0 and maps an
+    // absent/non-finite wire value to null (missing evidence is never a zero count).
+    upgradeConcluded: int(o.upgrade_concluded),
+    upgradeFirstPassed: int(o.upgrade_first_passed),
+    upgradeUnresolved: int(o.upgrade_unresolved),
     acceptanceState: str(o.acceptance_state),
     acceptanceCount: int(o.acceptance_count),
   };

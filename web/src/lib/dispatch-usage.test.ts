@@ -61,7 +61,11 @@ const sample = {
           tokens: { input: 1000, output: 200 },
         },
       ],
-      outcome: { first_pass: false, quality_reworks: 1, upgrades: 1, handoffs: 1, acceptance_state: "accepted" },
+      outcome: {
+        first_pass: false, quality_reworks: 1, retries: null, upgrades: 1, handoffs: 1,
+        upgrade_concluded: 1, upgrade_first_passed: 1, upgrade_unresolved: 0,
+        acceptance_state: "accepted",
+      },
       missing_fields: { served_model: 1, cost: 23 },
     },
   ],
@@ -83,6 +87,27 @@ describe("decodeOutcomes", () => {
     expect(m.requestedModel).toBe("gemini-4-neon-xhigh");
     expect(m.servedModel).toBeNull();
     expect(m.evidence).toBe("missing");
+  });
+
+  it("decodes the #33504 per-handoff upgrade counters and drops the removed boolean", () => {
+    const o = decodeOutcomes(sample).tasks[0].outcome!;
+    expect(o.upgradeConcluded).toBe(1);
+    expect(o.upgradeFirstPassed).toBe(1);
+    expect(o.upgradeUnresolved).toBe(0);
+    expect("upgradeResolved" in o).toBe(false);
+  });
+
+  it("keeps absent retries/first-pass/upgrade counters null instead of zero", () => {
+    const bare = decodeOutcomes({
+      schema_version: 1,
+      tasks: [{ todo_id: "t_bare", outcome: { first_pass: null } }],
+      open_tasks: [],
+    }).tasks[0].outcome!;
+    expect(bare.retries).toBeNull();
+    expect(bare.firstPass).toBeNull();
+    expect(bare.upgradeConcluded).toBeNull();
+    expect(bare.upgradeFirstPassed).toBeNull();
+    expect(bare.upgradeUnresolved).toBeNull();
   });
 
   it("keeps null evidence and missing counts null instead of zero", () => {
