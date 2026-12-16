@@ -278,9 +278,6 @@
   "assistant-reports.verdict_default_to_agent": [
     "The user did not answer by the deadline, so the recommended option is taken by default (it can be undone; they may still change their mind):\n{option}\n\nGo on with it."
   ],
-  "assistant-reports.decision_chosen_to_agent": [
-    "The user chose this option:\n{option}\n(what it leads to: {leads_to})\n\nGo on with it."
-  ],
   "assistant-reports.verdict_decided_to_agent": [
     "The user's decision (a reply in Lark):\n{decision}\n\nGo on with it."
   ]

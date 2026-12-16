@@ -75,7 +75,7 @@ func relay(l i18n.Lang, kind int, question, choice string, options []assistantwi
 		block += "\n" + i18n.T(l, "assistant-reports.decision_relay_default_line")
 		return i18n.T(l, "assistant-reports.verdict_default_to_agent", i18n.Args{"question": q, "option": block, "boundary": boundary})
 	case kindChosen:
-		return i18n.T(l, "assistant-reports.decision_chosen_to_agent", i18n.Args{"question": q, "option": block, "boundary": boundary})
+		return i18n.T(l, "assistant-reports.decision_card_chosen_to_agent", i18n.Args{"question": q, "option": block, "boundary": boundary})
 	case kindFreeText:
 		// The free-text template carries the fixed non-grant boundary itself.
 		return i18n.T(l, "assistant-reports.verdict_decided_to_agent", i18n.Args{"question": q, "decision": block})

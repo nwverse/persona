@@ -77,7 +77,7 @@ func TestRelayIsReverseMatchableAsRelay(t *testing.T) {
 		}, "assistant-reports.verdict_take_to_agent"},
 		{"chosen", func(l i18n.Lang) string {
 			return RelayChosen(l, "Q", "Approve and close", WhyAcceptance, acceptanceOptions, nil)
-		}, "assistant-reports.decision_chosen_to_agent"},
+		}, "assistant-reports.decision_card_chosen_to_agent"},
 		{"default", func(l i18n.Lang) string {
 			return RelayRecommended(l, "Q", "Approve and close", "", acceptanceOptions, nil, true)
 		}, "assistant-reports.verdict_default_to_agent"},
