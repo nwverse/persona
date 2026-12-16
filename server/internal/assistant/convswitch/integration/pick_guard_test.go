@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -40,8 +42,11 @@ func testAutomaticReturn(t *testing.T, segmented bool, choice string) {
 		}
 	}
 	const machine, id = "server", "chat"
+	must(d.PutSetting(ctx, settings.ProfileKey, assistant.Settings{MachineID: machine, Main: id, LimitFallbacks: []string{"claude"}}))
+	now := time.Now().UTC()
+	reset := now.Add(time.Hour)
 	hub := newHandoffTestHub()
-	row := proto.Session{MachineID: machine, SessionID: id, Assistant: true, Agent: "claude", Launcher: "claude", Model: "model-a", Status: proto.StatusIdle}
+	row := proto.Session{MachineID: machine, SessionID: id, Assistant: true, Agent: "claude", Launcher: "claude", Model: "model-a", Status: proto.StatusIdle, TurnError: "Usage limit reached", TurnErrorKind: proto.TurnErrorUsageLimit, TurnErrorResetsAt: &reset}
 	hub.sessions[[2]string{machine, id}] = row
 	epoch := int64(1)
 	if segmented {
@@ -64,15 +69,22 @@ func testAutomaticReturn(t *testing.T, segmented bool, choice string) {
 	backup := before
 	backup.Model = "model-b"
 	item := convswitch.ConversationSwitchItem{Machine: machine, ConversationID: id, ExpectedEpoch: epoch, Before: before, Target: backup, OperationID: "forward", Outcome: convswitch.Queued, ListedPick: true}
-	now := time.Now().UTC()
-	fb := &convswitch.ConversationSwitchFallback{PickRevision: start + 1, ResetsAt: now.Add(time.Hour), Continued: true, Done: true}
+	fb := &convswitch.ConversationSwitchFallback{PickRevision: start + 1, ResetsAt: reset, Continued: true, Done: true}
 	forward := convswitch.ConversationSwitchBatch{ID: "out", Items: []convswitch.ConversationSwitchItem{item}, FirstTurn: true, Fallback: fb, CreatedAt: now}
 	save := func(b ...convswitch.ConversationSwitchBatch) {
 		t.Helper()
 		must(d.PutSetting(ctx, convswitch.SwitchesKey, convswitch.ConversationSwitchState{Batches: b}))
 	}
+	// Snapshot timers can outlive the restarted manager and this subtest.
+	// Release the store with the test context and keep late logs off testing.T.
+	store := func() assistant.Store {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return d
+	}
 	restart := func() *assistant.Service {
-		return assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return d }, Modules: []modapi.Module{}, Logf: t.Logf})
+		return assistant.New(assistant.Options{Hub: hub, Store: store, Modules: []modapi.Module{}, Logf: log.Printf})
 	}
 	svc := restart()
 	call := func(method, path, body string) []byte {

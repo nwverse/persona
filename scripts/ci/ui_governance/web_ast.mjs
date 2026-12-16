@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import { createRequire } from "node:module";
+import { posix } from "node:path";
 
 const [, , compiler, version] = process.argv;
 const ts = createRequire(import.meta.url)(compiler);
@@ -9,6 +10,11 @@ const jsx = node => ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node);
 const opening = node => node.openingElement ?? node;
 const independent = name => /(?:Dialog|Modal|Form)$|^(form|dialog)$/.test(name);
 const controls = new Set(["Button", "IconButton", "button", "MenuItem", "DropdownMenu.Item", "DropdownMenuItem"]);
+const composerProjections = new Set([
+  "resolveComposerLayout", "shellPlacements", "orderPlacementGroup", "fixedChatKeys",
+  "projectPinnedComposerSavedPrompts", "projectUIPlacements", "useStatusControls", "wants",
+  "projectConversationChrome", "panelActions", "composerPlacements.trailingActions.has", "toolbar.map",
+]);
 const branch = node => ts.isBinaryExpression(node) &&
   [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind);
 
@@ -386,10 +392,10 @@ function* conjuncts(expr) {
   } else yield expr;
 }
 
-function visibility(node, bannerGates) {
+function visibility(node, bannerGates, split = false) {
   const conditions = [];
   function positive(expr, suffix = "") {
-    for (const term of bannerGates ? conjuncts(expr) : [expr]) {
+    for (const term of split ? conjuncts(expr) : [expr]) {
       conditions.push(compact(term) + suffix);
       if (bannerGates && ts.isPropertyAccessExpression(term) && ref(term.expression) === "chromePlacements")
         bannerGates.push(term.name.text);
@@ -458,8 +464,72 @@ function bannerOwner(node, banners) {
 }
 
 function discover(source, imports, line, offers, config, facts = {}) {
+  const root = config.rootHosts?.[source.fileName];
+  const app = config.rootHosts?.["web/src/App.tsx"];
+  const checkRoots = app && source.fileName.startsWith("web/src/");
+  const page = config.pageBodies?.includes(source.fileName) || source.fileName.startsWith("web/src/pages/");
+  const overlays = [];
+  // Keep passive mounts separate from ordinary controls. A page exemption only covers the latter.
+  function overlay(node, name, target = "", owner = "") {
+    overlays.push({ name, owner, source: target, condition: visibility(node), line: line(node) });
+  }
+  function rootEntry(node) {
+    if (jsx(node)) {
+      const local = ref(opening(node).tagName);
+      const name = imports[local]?.[1] ?? local.split(".").at(-1);
+      if (!root) {
+        if (app?.bindings?.includes(name) || app?.builders?.includes(name) ||
+            /^(GlobalOverlay|RootOverlay|SidePanel|AssistantTrayContents|UsagePopover)$/.test(name)) overlay(node, name);
+        return;
+      }
+      const fields = props(node);
+      if (name === "ShellLive") filters.push("live strip " + ref(fields.place) + " " + visibility(node));
+      const mount = /^[A-Z]/.test(local) && !/^(React\.)?(Suspense|Fragment)$/.test(local);
+      const dialog = local === "dialog" || /^(alertdialog|dialog)$/.test(ref(fields.role)) || fields["aria-modal"];
+      if (!mount && !dialog) return;
+      const owner = ts.findAncestor(node, p => (functionNode(p) || ts.isVariableDeclaration(p)) &&
+        root.containers?.includes(ref(p.name)));
+      if (owner) overlay(node, local, imports[local]?.join("#"), ref(owner.name));
+    }
+    if (ts.isObjectLiteralExpression(node) && (root || page)) {
+      const fields = props(node);
+      if (ref(fields.role) === "root-overlay") overlay(node, "root-overlay", ref(fields.region));
+    }
+    if (root && ts.isTypeAliasDeclaration(node) && root.builders?.includes(ref(node.name)) && ts.isTypeLiteralNode(node.type))
+      for (const member of node.type.members) filters.push(ref(node.name) + ":root view " + compact(member));
+    if (root && ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer)) {
+      const load = node.initializer, name = ref(node.name);
+      if (root.builders?.includes(name)) {
+        filters.push(name + ":root loader " + ref(load.expression) + ":" + load.arguments.map(compact).join(","));
+        const type = node.type ?? load.typeArguments?.[0];
+        if (type && compact(type).startsWith("RootOverlay")) filters.push(name + ":" + compact(type));
+      } else if (/^(lazyDialog|lazyOverlay)$/.test(ref(load.expression))) overlay(node, name);
+    }
+    if (ts.isCallExpression(node)) {
+      const local = ref(node.expression);
+      const name = imports[local]?.[1] ?? local.split(".").at(-1);
+      if (/^(register(ContextCommands|SidePanelPreloader|(?:Global|Root|Shell)(?:Overlay|Entry))|useSidePanelHost|createRoot|hydrateRoot)$/.test(name) ||
+          name === "createPortal" && (root || page && ref(node.arguments[1]).startsWith("document.")) ||
+          root && (name === "createElement" || local === "root.render"))
+        overlay(node, name, ref(node.arguments[0]), local === "root.render" ? "root" : "");
+    }
+    // Type-only edges, re-exports and lazy imports are all reverse dependencies.
+    if (!root && ts.isStringLiteralLike(node) && node.text.includes("root-overlays")) {
+      const p = node.parent;
+      if (p.moduleSpecifier !== node && !ts.isExternalModuleReference(p) &&
+          !(ts.isLiteralTypeNode(p) && ts.isImportTypeNode(p.parent)) &&
+          !(ts.isCallExpression(p) && (p.expression.kind === ts.SyntaxKind.ImportKeyword || ref(p.expression) === "require"))) return;
+      const spec = node.text.split(/[?#]/)[0];
+      const path = posix.normalize(spec.startsWith("/src/") ? "web" + spec : posix.join(posix.dirname(source.fileName), spec));
+      if (path.replace(/\.[cm]?[jt]sx?$/, "") === "web/src/views/shell/root-overlays") overlay(node, "root overlay registry");
+    }
+  }
   const rows = config.rowHosts?.[source.fileName], banners = config.bannerHosts?.[source.fileName];
   const messages = config.messageHosts?.[source.fileName];
+  const actions = config.actionHosts?.[source.fileName];
+  const displays = config.displayHosts?.[source.fileName];
+  const composer = config.composerHosts?.[source.fileName];
+  const essential = config.essentialControls?.[source.fileName];
   const entries = [], filters = [];
   const claimedPlacements = new Set();
   const projectionVars = facts.projectionVars || {};
@@ -473,7 +543,8 @@ function discover(source, imports, line, offers, config, facts = {}) {
       (slot ? ref(opening(slot).tagName) : "");
     const guard = ["visible", "hidden", "when", "show"].find(name => fields[name]);
     const bannerGates = banner ? [] : undefined;
-    const condition = [visibility(node, bannerGates), guard && guard + "=" + compact(fields[guard])].filter(Boolean).join(" && ");
+    const gates = visibility(node, bannerGates, Boolean(banner) || kind === "message action");
+    const condition = [gates, guard && guard + "=" + compact(fields[guard])].filter(Boolean).join(" && ");
     const mark = rows && jsx(node) && (kind === "mount" || kind.endsWith("Badge"))
       ? rowMark(node, rows, condition, claimedPlacements) : undefined;
     const entry = { kind, id: id || value, owner: supplier || ref(owner?.name), position, condition, mark, banner, bannerGates,
@@ -599,16 +670,93 @@ function discover(source, imports, line, offers, config, facts = {}) {
     }
     return "";
   }
+  // A projected list can be bypassed without adding a button. Keep its source and
+  // compare launches separately so a second call in an existing handler counts too.
+  function messageAction(node) {
+    const owner = ts.findAncestor(node, p => functionNode(p) && actions.includes(ref(p.name)));
+    if (!owner) return;
+    const host = ref(owner.name);
+    if (ts.isCallExpression(node)) {
+      const name = ref(node.expression);
+      if (/(^|\.)(openExport|openExportDialog|openShareImage|openShareMessage|openShareSelection|mountShareImage|startPick)$/.test(name))
+        add(node, "message action", {}, name, "", host);
+      if (host === "useMessageActions" && name === "project" ||
+          /^(useMessageFooter|useMessageActions|useCanPickMessages|messageMoreVisibility|pickActionVisible|selectionMenuEntries)$/.test(name))
+        filters.push(host + ":" + compact(node));
+      if (/^(visible\w*|rows|\w+\.(pinned|more|visible))\.(map|flatMap)$/.test(name))
+        filters.push(host + ":" + name);
+    } else if (ts.isPropertyAccessExpression(node)) {
+      add(node, "message action", {}, ref(node), "", host);
+    } else if (ts.isBinaryExpression(node) || ts.isElementAccessExpression(node)) {
+      filters.push(host + ":" + compact(node));
+    } else if (jsx(node)) {
+      if (!/^(MessageMenu|ReplyBar|TouchReplyBar|SelectionMenu)$/.test(ref(opening(node).tagName))) return;
+      const fields = props(node);
+      for (const prop of ["placements", "rows", "primary"]) {
+        if (fields[prop]) add(node, "feed " + prop, {}, compact(fields[prop]), "", host);
+      }
+    }
+  }
+  // A mode can bypass its placement without mounting a control. Compare only display inputs,
+  // leaving transcript data, the body, styles and labels out of the signature.
+  function displayMode(node) {
+    const name = ts.isCallExpression(node) ? ref(node.expression) : "";
+    const owner = ts.findAncestor(node, p => functionNode(p) && Object.hasOwn(displays, ref(p.name)));
+    if (!owner) return;
+    const host = ref(owner.name);
+    if (name === "chatLines" || name === "projectChatLines") {
+      const options = unwrap(node.arguments[1]);
+      const inputs = options && ts.isObjectLiteralExpression(options)
+        ? options.properties.filter(p => ts.isSpreadAssignment(p) ||
+            /^(background|main|leaderTimelineMode|foldRoutineRelayReplies|pushGrading)$/.test(ref(p.name))).map(compact)
+        : options ? [compact(options)] : [];
+      add(node, "display mode", {}, inputs.join(",") || "legacy", "", host);
+    } else if (/^(projectMessageDisplayMode|useMessageDisplayMode|projectMessageProcessBlocks|useMessageProcessBlocks|showsTurnUsage)$/.test(name)) {
+      // Include the consuming expression so adding an override beside a retained call also fails.
+      filters.push(host + ":" + compact(ts.isBinaryExpression(node.parent) ? node.parent : node));
+    } else if (/^(projectMessageDisplayMode|projectTurnDisplay|showsTurnUsage)$/.test(host) &&
+               (ts.isVariableDeclaration(node) || ts.isReturnStatement(node))) {
+      filters.push(host + ":" + compact(node));
+    }
+  }
+  // Optional entries can acquire stricter gates. Required controls must keep their reachability
+  // and handlers, including atomic actions that don't count as additions in the ordinary comparison.
+  function protect(node, name, fields) {
+    if (essential[name] !== "bindings") return;
+    const inputs = ["onClick", "onStop", "onSend", "onRetry", "disabled", "busy", "canApprove", "canReview"];
+    const guards = inputs.filter(key => fields[key]).map(key => key + "=" + compact(fields[key]));
+    for (let p = node; p && !functionNode(p); p = p.parent) {
+      if (jsx(p) && props(p).hidden) guards.push("hidden=" + compact(props(p).hidden));
+    }
+    filters.push(name + ":essential " + visibility(node) + " " + guards.join(","));
+  }
   function visit(node) {
+    if (checkRoots) rootEntry(node);
+    if (composer && ts.isVariableDeclaration(node) && ref(node.name) === "toolbar" && ref(node.initializer) === "composerPlacements.inComposer")
+      filters.push("toolbar:composerPlacements.inComposer");
+    if (essential && ts.isVariableDeclaration(node) && node.initializer && essential[ref(node.name)] === "builders")
+      filters.push(ref(node.name) + ":essential " + compact(node.initializer));
+    if (essential && ts.isIdentifier(node) && (ts.isJsxExpression(node.parent) || branch(node.parent)))
+      protect(node, node.text, {});
+    if (displays && (ts.isCallExpression(node) || ts.isVariableDeclaration(node) || ts.isReturnStatement(node))) displayMode(node);
+    if (actions && (ts.isCallExpression(node) || jsx(node) ||
+        ts.isPropertyAccessExpression(node) && ref(node) === "batch.select" ||
+        ts.isElementAccessExpression(node) && ref(node.expression) === "bindings" ||
+        ts.isBinaryExpression(node) && ts.isStringLiteralLike(node.right) && node.right.text === "hidden")) messageAction(node);
     if (jsx(node)) {
       const local = ref(opening(node).tagName), fields = props(node);
       const imported = imports[local]?.[1];
       const name = imported && imported !== "default" ? imported : local;
+      if (essential) {
+        protect(node, name, fields);
+        protect(node, ref(fields.onClick), fields);
+      }
+      const composerTool = composer && (/Tool$/.test(name) || fields["data-ui-placement"] || fields.placementId);
       const input = name === "input" && /^(checkbox|radio|button|submit)$/.test(ref(fields.type));
       // A bare status or a claimed placement in message content is a feature even without a click handler.
       const messageMark = messages && (fields["data-badge"] || fields["data-ui-placement"] || fields.placementId ||
         ref(fields.role) === "status");
-      const control = messageMark || controls.has(name) || component.test(name) || input || name === "a" || name === "option" ||
+      const control = composerTool || messageMark || controls.has(name) || component.test(name) || input || name === "a" || name === "option" ||
         fields.onClick || fields.onPress || fields.onSelect || /^(button|switch|link|menuitem)$/.test(ref(fields.role));
       const banner = banners && !control && !/^(React\.)?(Suspense|Fragment)$/.test(name) &&
         (/^[A-Z]/.test(local) || /^(aside|output)$/.test(name) || /^(alert|status|banner)$/.test(ref(fields.role)) ||
@@ -670,6 +818,14 @@ function discover(source, imports, line, offers, config, facts = {}) {
       const name = ref(node.expression), arg = ref(node.arguments[0]);
       if (/\.contextMenus\.create$/.test(name) && node.arguments[0] && ts.isObjectLiteralExpression(node.arguments[0]))
         add(node, "context menu", props(node.arguments[0]));
+      if (essential?.[name] === "bindings") {
+        const control = ts.findAncestor(node, jsx);
+        if (control) protect(control, name, props(control));
+      }
+      if (composer && composerProjections.has(name)) {
+        const owner = ts.findAncestor(node, p => functionNode(p) && composer.includes(ref(p.name)));
+        if (owner) filters.push(ref(owner.name) + ":" + (name === "toolbar.map" ? name : compact(node)));
+      }
       const popup = source.fileName === "browser-extension/popup.js";
       if (name.endsWith(".addEventListener") && (arg === "click" || popup && arg === "change")) {
         const owner = popup ? ref(node.expression.expression) : "";
@@ -699,7 +855,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
     }
   }
   visit(source);
-  return { entries, filters };
+  return { entries, filters, overlays };
 }
 
 function analyze(path, text, config, optional) {
