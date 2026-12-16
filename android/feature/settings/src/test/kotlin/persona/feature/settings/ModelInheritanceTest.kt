@@ -118,7 +118,13 @@ class ModelInheritanceTest {
 
         assertEquals(5, kbGroup.overrideCount)
         assertEquals(
-            listOf("meeting.minutes", "inbox.triage", "agent.delegate", "translate", "owner_words.triage", "extension.stored-example"),
+            listOf(
+                "meeting.minutes", "inbox.triage", "agent.delegate", "translate", "owner_words.triage",
+                // Sorting's own operations: after the pinned Sorting children, in the catalog's order.
+                "inbox.triage.item", "inbox.triage.group", "inbox.triage.recheck", "inbox.triage.promise",
+                "inbox.triage.title", "inbox.triage.route", "agent.naming",
+                "extension.stored-example",
+            ),
             kbGroup.children.map { it.id },
         )
         assertTrue(kbGroup.readOnlyUses.any { it.id == "inbox.judge" })

@@ -173,7 +173,7 @@ func (b *inboxBook) settleCandidateLocked(it *InboxItem) bool {
 // One pass at a time.
 func (s *Service) settleInbox(ctx context.Context) {
 	b := &s.inbox
-	if !b.settling.TryLock() {
+	if s.models().PurposeDisabled(ctx, purposeTriageRecheck) || !b.settling.TryLock() { // rechecks switched off: no pass
 		return
 	}
 	now := time.Now()

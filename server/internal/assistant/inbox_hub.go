@@ -19,7 +19,7 @@ import (
 // inboxModelComplete).
 
 const ( // The model configuration's purposes the inbox uses; Sorting's operations are assistantwire.TriageOperations.
-	purposeTriage = "inbox.triage" // model 1: triage and summary, relating batches to events
+	purposeTriage = "inbox.triage" // model 1: Sorting's other uses (reply policy, folders…), and its operations' default
 	purposeJudge  = "inbox.judge"  // model 2: which "Needs you" items the AI twin takes
 	purposeDraft  = "inbox.draft"  // "AI draft reply"
 )
