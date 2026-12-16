@@ -947,8 +947,7 @@ func TestAgyPaneKeepsCursorTerminalBehavior(t *testing.T) {
 	}
 }
 
-// TestAgySubagentDetection verifies parent extraction wiring and fail-closed <parent>@<subUUID> reads;
-// extraction matrices live in internal/node/agysubagent.
+// TestAgySubagentDetection verifies parent extraction wiring, metadata tool_use_id, and fail-closed <parent>@<subUUID> reads.
 func TestAgySubagentDetection(t *testing.T) {
 	const parentID, subConv, refTrunc, otherID = "11111111-2222-4333-8444-555555555555", "eeeeeeee-1111-4222-8333-444444444441", "eeeeeeee-1111-4222-8333-444444444443", "ffffffff-1111-4222-8333-444444444441"
 	n, f, home := herdrNode(t)
@@ -960,15 +959,16 @@ func TestAgySubagentDetection(t *testing.T) {
 		`{"step_index":3,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","args":{"Prompt":"truncated"}}]}`+"\n"+
 		`{"step_index":4,"type":"GENERIC","content":"truncated preview","truncated_fields":["content"]}`+"\n", otherID, subConv))
 	step4Out := filepath.Join(root, "brain", parentID, ".system_generated", "steps", "4", "output.txt")
-	if err := os.MkdirAll(filepath.Dir(step4Out), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.MkdirAll(filepath.Dir(step4Out), 0o700)
 	agyTestWrite(t, step4Out, "Created At: 2026-11-01\nOutput:\nconversationId: "+refTrunc+"\n")
 	agyTestFile(t, root, subConv, `{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-sub","content":"Findings ready"}`+"\n")
 	agyTestFile(t, root, otherID, `{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","content":"Unrelated"}`+"\n")
 	info := n.agyParentSubagents(root, parentID)
 	if !info.hasInvoke || !info.children[subConv] || !info.children[refTrunc] || info.children[otherID] {
 		t.Fatalf("agyParentSubagents = %+v", info)
+	}
+	if meta, ok := n.agyTranscriptMetaIn(root, parentID, time.Date(2026, 12, 15, 10, 5, 0, 0, time.UTC), agyTranscriptPath); !ok || len(meta.subagents) == 0 || !strings.HasPrefix(meta.subagents[0].ToolUseID, "call_2@") {
+		t.Fatalf("meta subagents missing tool_use_id: ok=%v subs=%+v", ok, meta.subagents)
 	}
 	compSubID := agyAgent + "-" + parentID + "@" + subConv
 	res, err, handled := n.agySubagentCall(context.Background(), "session.items", compSubID, json.RawMessage(`{}`))
@@ -1514,6 +1514,17 @@ func TestAgyPaneWatchRebuildInitialPushesInPlaceUpdate(t *testing.T) {
 	rewrittenHistory := rewrittenPage["history"].(string)
 	if batch := hub.spans()[1]; batch.history != rewrittenHistory || batch.history == baseHistory || batch.n != 0 || batch.fromSeq != baseSeq || batch.toSeq != baseSeq {
 		t.Fatalf("rebuild after rewrite span = %+v, want lightweight reset to %q", batch, rewrittenHistory)
+	}
+	agyTestCall(t, n, "session.unwatch", agyTestRow, nil)
+	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": baseSeq, "history": strings.Replace(rewrittenHistory, "context-resources-v3", "context-resources-v2", 1)})
+	waitFor(t, "stale client history emits reset", func() bool { return len(hub.spans()) >= 3 })
+	if batch := hub.spans()[2]; batch.history != rewrittenHistory || batch.n != 0 || batch.fromSeq != baseSeq || batch.toSeq != baseSeq {
+		t.Fatalf("stale client history span = %+v, want lightweight reset to %q", batch, rewrittenHistory)
+	}
+	agyTestCall(t, n, "session.unwatch", agyTestRow, nil)
+	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": baseSeq, "history": rewrittenHistory})
+	if got := hub.spans(); len(got) != 3 {
+		t.Fatalf("matching client history emitted extra spans: %+v", got)
 	}
 }
 

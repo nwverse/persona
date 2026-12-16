@@ -2924,7 +2924,7 @@ counted, as on the topic page today; nothing new is read from the hub. Off, the 
 (`web/src/lib/kb-map-export.ts`): the topic tree as it is drawn, topics and subtopics as headings, each point as a
 bullet with its kind, reason, sources and day. It is read only and reads nothing more from the hub.
 
-**Collaboration roles** (#26447, `web/src/lib/labs-collaboration-roles.ts`) is an opt-in trial for the selected Assistant.
+**Collaboration roles** (#26447, `web/src/lib/labs-collaboration-workspace.ts`) is an opt-in trial for the selected Assistant.
 It defaults to off. `GET /api/v1/assistant` reports the boolean `collaboration_roles`. Settings saves it for that
 explicit manager with `PUT /api/v1/assistant` and checks `expected_collaboration_roles` to avoid overwriting another
 save. An older manager that omits the boolean shows a read-only switch. The `assistant_settings` event updates open
@@ -3894,6 +3894,18 @@ runtime, channel, model, effort). A hub without the routes (404) keeps the launc
   only what was typed. Writes carry the catalog's revision; a 409 says another change came first and reads the catalog
   again. Delete asks once. **History** lists the last 10 points with **Roll back** each and **Undo last change**. The
   card says a save never stops a running session (new sessions and each running one's next turn use it).
+  - The editor folds two advanced sections (`views/settings/ChannelEditorSections.tsx`, rules in `lib/channel-runtime.ts`):
+    **Models** (search past six, untick or remove a model, add one by ID, each model's context window, thinking levels and
+    default level, make one Claude Code's default, and tick back a model the owner removed that the gateway still lists),
+    and **Claude Code settings**, only while Claude Code runs on the channel (the hub lists its slot in `runtime_settings`
+    and the draft still serves Messages): default model and thinking level, the model of each Claude tier, small and
+    subagent models, auto-compact window, max context, the `[1m]` opt-out and extra arguments. A save sends the model list
+    as edited and, of `runtime_settings`, only the fields that changed (docs/assistant/execution-spec.md "Runtime
+    settings"), so a field nobody touched, or an older hub, keeps its value.
+  - A launcher that is a channel's alias (`channel` on `GET /launchers`) is read-only in **Model providers**: its row has
+    the channel's mark, its details have no Edit or Delete, only **Edit in Shared model gateways**, which opens the
+    channel's editor. A wizard opened on a list read before the launcher was folded in gets the hub's refusal with the
+    same way to the channel.
 - **Settings › Models is four pages** (`views/settings/ModelsSettings.tsx`, `views/settings/models-pages.ts`, #18378), one
   per layer of execution, chosen with one segmented control under the tab's title, each with a line saying what it is for:
   **Pools** (the defaults, then the pools), **Connections** (model providers, channels, then the folded **Model groups**,

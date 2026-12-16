@@ -75,7 +75,7 @@ Read this before changing the Windows node (#1090), or developing or testing `pe
 - **PowerShell 7 migration** (#23446): Windows launchers and terminals use native PowerShell scripts, profiles and quoting. Git Bash and MSYS advice below records older failures. Preserve POSIX quoting on non-Windows systems; use literal PowerShell values on Windows and verify actual argv, stdin, exit status and parent-shell survival. Classic Herdr applies its PowerShell 7 configuration before creating a pane.
 
 - **`bash` may be WSL**: In the system PATH inherited by the service, `C:\Windows\System32\bash.exe` precedes Git. It runs commands inside WSL (another “Linux” machine, with its own claude and `~/.zshrc`).
-  On Windows, node must always run shell scripts with Git for Windows bash (`loginShellProgram`, like Claude Code itself, honoring `CLAUDE_CODE_GIT_BASH_PATH`). If it cannot be found, fail to start the command; do not fall back to bare `bash`.
+  On Windows, node must always run bash scripts with Git for Windows bash, through `osproc.BashCommand` (`PERSONA_BASH`, else beside the `git.exe` on PATH, else `%ProgramFiles%\Git`; launchers moved to PowerShell 7 in #23446, so `loginShellProgram` is no longer Git Bash). If it cannot be found, fail to start the command; do not fall back to bare `bash`. A gated skill tool's script still ran a bare `bash` until #33131, so on a Windows assistant machine it went to WSL.
   Use `interactiveShell()` wherever a launcher is started. The assistant, Codex assistant, and launcher-model listing each once hardcoded “bash if zsh is missing.” On Windows, the assistant's claude entered WSL
   and immediately exited with “open terminal failed: not a terminal”; the main chat did not respond, and there was nothing in the logs (#1994). Do not choose a shell independently in new launch sites.
 - **A native path in a `bash -ic` script loses its quoting at the Git Bash boundary**: `shellQuote` closes and reopens its quotes around each backslash (`'C:'\\'Users'…`), which a POSIX shell reads back correctly, but Git Bash started as a native Windows process with the script as its argument eats an escape layer and ends with an unmatched quote ("unexpected EOF while looking for matching `''"). The assistant's launch (profile directory, a managed launcher's `personad`) exited about 200 ms after starting (#5487).
@@ -348,3 +348,13 @@ turns it into `syscall.ENAMETOOLONG`. Code that shortens a name on `ENAMETOOLONG
 Windows, and the upload failed. Ask `osproc.NameTooLong(err, name)`, which counts Windows' codes (and
 `ERROR_FILENAME_EXCED_RANGE`) only when the name is over that length, so a short name refused for its characters is
 not shortened for nothing.
+
+## A protected DACL reads back as `D:PAI`, not `D:P` (#33153)
+
+After `SetNamedSecurityInfo(…, DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION, …)` with the DACL of
+`D:P(A;OICI;FA;;;<user>)(A;OICI;FA;;;SY)`, `GetNamedSecurityInfo` reports `SE_DACL_AUTO_INHERITED` as well (control
+`0x9404`), so the SDDL text is `D:PAI(…)`, on every NTFS volume. `noderunner`'s `privateRoot` compared that text with
+`D:P(…)`, refused every directory, and a long data directory's runner starts failed with `data_dir_too_long` instead
+of using the short private root under `%LOCALAPPDATA%`. Check a security descriptor by its parts: the owner, the
+`SE_DACL_PROTECTED` bit of `Control()`, and each entry through `GetAce` (type, flags, mask, SID), as
+`privateDirDescriptor` does. Never compare SDDL strings.
