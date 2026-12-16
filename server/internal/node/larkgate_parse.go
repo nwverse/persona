@@ -138,6 +138,11 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 		v.nonCallMentionsGateOrCLI = true
 		return v
 	}
+	// Keep the raw command for credential checks and literal loops. Even
+	// their early returns need the normalized text for whole-command rules.
+	resolvedPrefixes := map[int]bool{}
+	stdinPrograms := map[string]bool{}
+	v.analysisCommand = normalizeLarkCommandRelaxed(cmd, cwd, gates, resolvedPrefixes, stdinPrograms, relax)
 	v.unknown = shellCommandUnknown(cmd, false, depth)
 	merge := func(child larkVerdict) {
 		v.calls = append(v.calls, child.calls...)
@@ -182,10 +187,10 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 		}
 		return v
 	}
-	resolvedPrefixes := map[int]bool{}
-	stdinPrograms := map[string]bool{}
-	cmd = normalizeLarkCommandRelaxed(cmd, cwd, gates, resolvedPrefixes, stdinPrograms, relax)
-	v.unknown = shellCommandUnknown(cmd, false, depth)
+	if cmd != v.analysisCommand {
+		cmd = v.analysisCommand
+		v.unknown = shellCommandUnknown(cmd, false, depth)
+	}
 	segs, ok := shellcmd.Split(cmd)
 	if !ok {
 		// The line splitter cannot represent every compound statement. Walk the shell AST instead, preserving simple
