@@ -6,16 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
-	"strings"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/closeoutgate"
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"maps"
+	"slices"
+	"strings"
+	"time"
 )
 
 const (
@@ -29,7 +28,6 @@ type investigationFinding struct {
 	Next    string `json:"next"`
 	Source  string `json:"source"`
 }
-
 type findingDisposition struct {
 	ID         string   `json:"id"`
 	FollowUp   string   `json:"follow_up_todo_id,omitempty"`
@@ -42,12 +40,10 @@ type findingDisposition struct {
 	// six-entry done_when cap left no room for the exact next action (#33522).
 	DoneScoped bool `json:"done_scoped,omitempty"`
 }
-
 type findingReview struct {
 	Version      uint64               `json:"version"`
 	Dispositions []findingDisposition `json:"dispositions,omitempty"`
 }
-
 type recordedFinding struct {
 	investigationFinding
 	Disposition       findingDisposition            `json:"disposition,omitempty"`
@@ -82,7 +78,6 @@ func (r *investigationFindings) clone() *investigationFindings {
 	}
 	return &copy
 }
-
 func cleanInvestigationFindings(in []investigationFinding) ([]investigationFinding, error) {
 	if len(in) > maxInvestigationFindings {
 		return nil, fmt.Errorf("report at most %d investigation findings", maxInvestigationFindings)
@@ -98,9 +93,7 @@ func cleanInvestigationFindings(in []investigationFinding) ([]investigationFindi
 	}
 	return out, nil
 }
-
 func findingDropID(question string) (string, bool) { return taskapp.FindingDropNames(question) }
-
 func (d findingDisposition) followUpIDs() []string {
 	if len(d.FollowUps) > 0 {
 		return d.FollowUps
@@ -110,7 +103,6 @@ func (d findingDisposition) followUpIDs() []string {
 	}
 	return nil
 }
-
 func (r *investigationFindings) currentGeneration(t Todo, v *Supervision) bool {
 	if r.Version == 0 || r.Round != v.Round || t.ReopenedAt != nil && r.ReportedAt.Before(*t.ReopenedAt) {
 		return false
@@ -123,7 +115,6 @@ func (r *investigationFindings) currentGeneration(t Todo, v *Supervision) bool {
 	}
 	return true
 }
-
 func (r *investigationFindings) current(t Todo, v *Supervision) bool {
 	return !r.Stale && r.currentGeneration(t, v)
 }
@@ -199,7 +190,6 @@ func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worke
 	}
 	return version, blocked
 }
-
 func (r *investigationFindings) review(t Todo, v *Supervision, in findingReview, allowStale bool) error {
 	if r == nil || r.Version == 0 || r.Version != in.Version || (!r.current(t, v) && !allowStale) {
 		return errors.New("the investigation findings changed or have not been reported for this round. Review the current version")
@@ -264,7 +254,6 @@ func (r *investigationFindings) review(t Todo, v *Supervision, in findingReview,
 	r.Confirmed = in.Version
 	return nil
 }
-
 func activeInvestigationAgents(t Todo) []TodoAgent {
 	var out []TodoAgent
 	for _, a := range t.Agents {
@@ -274,7 +263,6 @@ func activeInvestigationAgents(t Todo) []TodoAgent {
 	}
 	return out
 }
-
 func sameActiveAgents(a, b []TodoAgent) bool {
 	if len(a) != len(b) {
 		return false
@@ -286,7 +274,6 @@ func sameActiveAgents(a, b []TodoAgent) bool {
 	}
 	return true
 }
-
 func (s *Service) todoAgentPositivelyStopped(ctx context.Context, a TodoAgent) bool {
 	list, err := s.sessions(ctx, a.MachineID)
 	if err != nil {
@@ -307,15 +294,12 @@ func (s *Service) todoAgentPositivelyStopped(ctx context.Context, a TodoAgent) b
 	}
 	return s.todoAgentConfirmedMissing(ctx, a)
 }
-
 func orphanCoversAgent(o TodoOrphan, a TodoAgent) bool {
 	return taskapp.OrphanCoversAgent(o.key, a.MachineID, a.SessionID)
 }
-
 func (s *Service) todoAgentLiveListed(ctx context.Context, a TodoAgent) bool {
 	return s.todoAgentLiveListedAt(ctx, a, false, TodoOrphan{}, time.Now())
 }
-
 func (s *Service) todoAgentLiveListedAt(ctx context.Context, a TodoAgent, hasOrphan bool, o TodoOrphan, now time.Time) bool {
 	devices := s.devices(ctx)
 	reachable := false
@@ -400,7 +384,6 @@ func (s *Service) investigationWorkerGone(ctx context.Context, t Todo) ([]TodoAg
 	}
 	return active, true
 }
-
 func (t Todo) hasStaleInvestigationReport() bool {
 	if t.DoneAt != nil || t.Supervision == nil {
 		return false
@@ -408,7 +391,6 @@ func (t Todo) hasStaleInvestigationReport() bool {
 	r := t.Supervision.Investigation
 	return r != nil && r.Version > 0 && r.Stale
 }
-
 func (s *Service) checkStaleInvestigationCancelWorkers(ctx context.Context, t Todo) ([]TodoAgent, bool) {
 	if t.DoneAt != nil || t.Supervision == nil || t.Supervision.Investigation == nil {
 		return nil, false
@@ -425,14 +407,12 @@ func currentInvestigationCancelAllowed(t Todo) bool {
 	return t.DoneAt == nil && t.Supervision != nil && t.Supervision.Investigation != nil &&
 		t.Supervision.Investigation.current(t, t.Supervision)
 }
-
 func staleInvestigationCancelAllowed(cur Todo, checked []TodoAgent, workersGone bool) bool {
 	return cur.hasStaleInvestigationReport() ||
 		(workersGone && cur.Supervision != nil && cur.Supervision.Investigation != nil &&
 			!cur.Supervision.Investigation.current(cur, cur.Supervision) &&
 			sameActiveAgents(activeInvestigationAgents(cur), checked))
 }
-
 func followUpFact(parent, target Todo) closeoutgate.FollowUp {
 	var doneWhen []string
 	var criteria []db.TodoCriterion
@@ -443,15 +423,12 @@ func followUpFact(parent, target Todo) closeoutgate.FollowUp {
 	return closeoutgate.NewFollowUp(target.ID, parent.ID, target.PartOf, target.Title, target.Notes, target.DoneBy,
 		target.StartError, doneWhen, criteria, target.After, target.DoneAt, target.Cancelled(), target.isConcern(), supervised)
 }
-
 func completedFollowUpActionMet(parent, target Todo, next string) bool {
 	return followUpFact(parent, target).CompletedMet(next)
 }
-
 func findingHandoffBound(parent, target Todo, next string) bool {
 	return followUpFact(parent, target).HandoffBound(next)
 }
-
 func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding) bool {
 	ids := f.Disposition.followUpIDs()
 	if len(ids) == 0 {
@@ -466,7 +443,6 @@ func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f
 	}
 	return true
 }
-
 func (s *Service) investigationFollowUpDone(parent Todo, f recordedFinding) bool {
 	ids := f.Disposition.followUpIDs()
 	if len(ids) == 0 {
@@ -480,7 +456,6 @@ func (s *Service) investigationFollowUpDone(parent Todo, f recordedFinding) bool
 	}
 	return true
 }
-
 func (s *Service) investigationFollowUpResolved(ctx context.Context, parent Todo, f recordedFinding) bool {
 	ids := f.Disposition.followUpIDs()
 	if len(ids) == 0 {
@@ -517,7 +492,6 @@ func (s *Service) investigationDecisionCovers(ctx context.Context, parent Todo, 
 func (s *Service) investigationDecisionResolved(ctx context.Context, parent Todo, f recordedFinding) bool {
 	return s.investigationDecisionMatches(ctx, parent, f, false)
 }
-
 func (s *Service) investigationDecisionMatches(ctx context.Context, parent Todo, f recordedFinding, allowOpen bool) bool {
 	target, ok := s.todoNow(f.Disposition.NeedsUser)
 	if !ok || target.ID == parent.ID || target.PartOf != parent.ID || target.Cancelled() {
@@ -542,11 +516,9 @@ func (s *Service) investigationDecisionMatches(ctx context.Context, parent Todo,
 			(d.Source == db.DecisionManual || ask.ByDefault && d.Source == db.DecisionAgent)
 	})
 }
-
 func findingActionMet(v *Supervision, next string) bool {
 	return v != nil && taskapp.FindingActionMet(v.Criteria, next)
 }
-
 func (s *Service) findingDoneCovered(parent Todo, v *Supervision, next string) bool {
 	if findingActionMet(v, next) {
 		return true
@@ -560,7 +532,6 @@ func (s *Service) findingDoneCovered(parent Todo, v *Supervision, next string) b
 	}
 	return false
 }
-
 func (s *Service) investigationDropRecorded(ctx context.Context, id string, f recordedFinding) bool {
 	st := s.todoDB()
 	if st == nil {
@@ -586,7 +557,6 @@ func hasLaterWorkerAgent(t Todo, r *investigationFindings) bool {
 	}
 	return false
 }
-
 func confirmedStaleFindingsEligible(t Todo, v *Supervision, r *investigationFindings) bool {
 	if v == nil || r == nil || !r.Stale || r.Version == 0 || r.Confirmed != r.Version {
 		return false
@@ -631,11 +601,9 @@ func (s *Service) confirmedStaleFindingsCoveredLocked(ctx context.Context, t Tod
 	}
 	return true
 }
-
 func (s *Service) investigationTransitionError(ctx context.Context, t Todo, v *Supervision, park *ParkEvidence) error {
 	return s.investigationTransitionErrorWithProbe(ctx, t, v, park, nil, false)
 }
-
 func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t Todo, v *Supervision, park *ParkEvidence, checked []TodoAgent, workersGone bool) error {
 	if v == nil || v.Investigation == nil {
 		return nil
@@ -701,7 +669,6 @@ func (s *Service) investigationAggregateError(ctx context.Context, t Todo, v *Su
 	}
 	return errors.New(closeoutgate.Aggregate(closeoutgate.Gap{}, gaps, nil))
 }
-
 func (s *Service) investigationFindingGaps(ctx context.Context, t Todo, v *Supervision, r *investigationFindings, checks []ReviewCheck) []closeoutgate.Gap {
 	var gaps []closeoutgate.Gap
 	for _, f := range r.Items {
@@ -709,7 +676,6 @@ func (s *Service) investigationFindingGaps(ctx context.Context, t Todo, v *Super
 	}
 	return gaps
 }
-
 func (s *Service) findingCloseoutFacts(ctx context.Context, t Todo, v *Supervision, f recordedFinding, checks []ReviewCheck) closeoutgate.Facts {
 	d := f.Disposition
 	b := closeoutgate.NewFacts(f.ID, f.Summary, f.Next)
@@ -915,7 +881,6 @@ func (s *Service) recordCloseoutRejection(ctx context.Context, id, reason string
 		s.logf("closeout gate: record rejection for %s: %v", id, err)
 	}
 }
-
 func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *findingReview, checks []ReviewCheck, reviewer string, allowed func(Todo) bool) (string, error) {
 	var checkedAgents []TodoAgent
 	allowStale := false
@@ -1049,15 +1014,12 @@ func (s *Service) investigationReceivedFindings(id string) []receivedFinding {
 	}
 	return found
 }
-
 func (s *Service) receivedFindingsCloseError(t Todo, checks []ReviewCheck) error {
 	return s.receivedFindingsTransitionError(context.Background(), t, checks, false)
 }
-
 func (s *Service) receivedFindingsCancelError(ctx context.Context, t Todo) error {
 	return s.receivedFindingsTransitionError(ctx, t, nil, true)
 }
-
 func (s *Service) receivedFindingsTransitionError(ctx context.Context, t Todo, checks []ReviewCheck, ownerCancel bool) error {
 	for _, received := range s.investigationReceivedFindings(t.ID) {
 		f := received.Finding
@@ -1078,11 +1040,9 @@ func (s *Service) receivedFindingsTransitionError(ctx context.Context, t Todo, c
 	}
 	return nil
 }
-
 func reviewChecksHaveEvidence(checks []ReviewCheck) bool {
 	return taskapp.ReviewChecksHaveEvidence(checks)
 }
-
 func (s *Service) investigationParentDeleteError(t Todo) error {
 	if t.Supervision == nil || t.Supervision.Investigation == nil {
 		return nil
@@ -1106,19 +1066,16 @@ func (s *Service) investigationCloseError(ctx context.Context, t Todo) error {
 	checked, gone := s.probeConfirmedStaleWorkers(ctx, t)
 	return s.investigationCloseErrorWithProbe(ctx, t, checked, gone)
 }
-
 func (s *Service) investigationCloseErrorWithProbe(ctx context.Context, t Todo, checked []TodoAgent, workersGone bool) error {
 	if err := s.investigationTransitionErrorWithProbe(ctx, t, t.Supervision, nil, checked, workersGone); err != nil {
 		return err
 	}
 	return s.receivedFindingsCloseError(t, nil)
 }
-
 func isInvestigationGuardError(err error) bool {
 	var message *i18n.Message
 	return errors.As(err, &message) && strings.HasPrefix(message.Key, "assistant-tasks.investigation_")
 }
-
 func isInvestigationReviewRequiredError(err error) bool {
 	var message *i18n.Message
 	return errors.As(err, &message) &&
@@ -1157,7 +1114,6 @@ func (s *Service) notifySupervisorInvestigationReviewBlocked(ctx context.Context
 		nextSeq = prev.seq + 1
 	}
 	b.mu.Unlock()
-
 	state := "unconfirmed"
 	if r.Stale {
 		state = "stale"
@@ -1175,7 +1131,6 @@ func (s *Service) notifySupervisorInvestigationReviewBlocked(ctx context.Context
 	if !s.signalReplacing(nil, sig) {
 		return
 	}
-
 	b.mu.Lock()
 	if b.investigationWakes == nil {
 		b.investigationWakes = map[string]investigationWakeRecord{}
