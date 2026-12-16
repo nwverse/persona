@@ -384,7 +384,11 @@ function queryString(q: OutcomeQuery): string {
   return s ? `?${s}` : "";
 }
 
-/** Fetch the outcomes list. A 404 means the hub lacks the route or the switch is off: the entry stays hidden. */
+/**
+ * Fetch the outcomes list. A 404 means the hub lacks the route or the owner switch is off after authorization:
+ * the caller hides the entry. A 403 is an authorization refusal and is rethrown so the caller shows the error path
+ * instead of disguising it as "off" or rendering stale data.
+ */
 export async function fetchTaskOutcomes(q: OutcomeQuery = {}): Promise<TaskOutcomesResponse | null> {
   try {
     const res = await api<{ usage?: unknown }>(`${TASK_OUTCOMES_PATH}${queryString(q)}`, { signal: q.signal });
