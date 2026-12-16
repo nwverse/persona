@@ -664,7 +664,7 @@ func TestRecordingScopeHidesMeetingLinks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	r := kb.Recording{ID: "rec-linked", Name: "Public", Kind: kb.RecordingMeeting, StartedAt: time.Now(), Complete: true, MinutesState: kb.MinutesReady,
+	r := kb.Recording{ID: "99999999-9999-4999-8999-999999999999", Name: "Public", Kind: kb.RecordingMeeting, StartedAt: time.Now(), Complete: true, MinutesState: kb.MinutesReady,
 		Meeting:         &recordingwire.MeetingRef{Kind: kb.KindMeeting, ID: "restricted-one"},
 		ImportedMeeting: &recordingwire.MeetingRef{Kind: kb.KindMeeting, ID: "restricted-two"},
 		Items:           []string{"meetings/restricted-one", "meetings/restricted-two"}}
@@ -676,7 +676,7 @@ func TestRecordingScopeHidesMeetingLinks(t *testing.T) {
 	if !strings.Contains(list, `"partial":true`) || !strings.Contains(list, `"materials_truncated":true`) {
 		t.Fatal(list)
 	}
-	const args = `{"kind":"recordings","id":"rec-linked"}`
+	const args = `{"kind":"recordings","id":"99999999-9999-4999-8999-999999999999"}`
 	owner := h.tool(t, ctx, "kb_get", args)
 	head, _, _ := strings.Cut(owner, "\n")
 	if !strings.HasPrefix(head, "{") || !strings.Contains(head, `"meeting":`) || !strings.Contains(head, `"imported_meeting":`) || !strings.Contains(head, "restricted-one") || !strings.Contains(head, "restricted-two") {
@@ -685,7 +685,7 @@ func TestRecordingScopeHidesMeetingLinks(t *testing.T) {
 	for _, reader := range []context.Context{meetingtools.WithRoomScope(ctx), ctx} {
 		h.outward = reader == ctx
 		for _, section := range []string{"all", "compact", "meta", "messages", "summary"} {
-			in := fmt.Sprintf(`{"kind":"recordings","id":"rec-linked","section":%q}`, section)
+			in := fmt.Sprintf(`{"kind":"recordings","id":"99999999-9999-4999-8999-999999999999","section":%q}`, section)
 			out := h.tool(t, reader, "kb_get", in)
 			if !strings.HasPrefix(out, "{") || strings.Contains(out, "restricted-") || strings.Contains(out, "denied_permission") || strings.Contains(out, `"imported_meeting":`) || strings.Contains(out, `"meeting":`) {
 				t.Fatalf("section %s: %s", section, out)

@@ -226,3 +226,27 @@ func TestRecordingCompletenessPrecedence(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestRecordingFormatterSharesDocumentSnapshot(t *testing.T) {
+	e := newWindowTestEngine(t)
+	doc := &kb.Item{Kind: kb.KindDoc, ID: "one", Title: "Agenda", URL: "https://example.org/document", BodyState: "pending_sync"}
+	if err := e.Store.PutItem(doc); err != nil {
+		t.Fatal(err)
+	}
+	format := RecordingFormatter(e, false)
+	detail := &kb.Detail{Minutes: []byte(`{"markdown":"Notes","references":[{"url":"https://example.org/document"}]}`)}
+	first := format(detail)
+	if !strings.Contains(first, `"one":"pending_sync"`) {
+		t.Fatal(first)
+	}
+	doc.Content, doc.BodyState = "Published", "complete"
+	if err := e.Store.PutItem(doc); err != nil {
+		t.Fatal(err)
+	}
+	if other := format(detail); other != first {
+		t.Fatal("the same response read two different document snapshots")
+	}
+	if fresh := RecordingInfo(e, detail, false); !strings.Contains(fresh, `"one":"complete"`) {
+		t.Fatal(fresh)
+	}
+}
