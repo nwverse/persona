@@ -25,12 +25,15 @@ import { isMemoryWritePath } from './memory-write.js'
 import { createSupervisionStore, policyEnvironment, policyFingerprint, supportsSystemPrompt } from './supervision.js'
 import { defaultDbPath, openReadOnly } from './db.js'
 import {
+  COMPACT_NOTICE,
   acpPermissionCard,
   acpToolRawName,
+  compactionNotice,
   contextTokens,
   fromRow,
   hydrateSessionParts,
   imageOf,
+  isCompactCommand,
   lastText,
   loadBackgroundShells,
   loadBlobImage,
@@ -710,21 +713,34 @@ export function createOpencodeCompanion(options = {}) {
     }
   }
 
-  async function queryRows(sql, ...params) {
+  const DB_READ_ERROR = Symbol('db_read_error')
+
+  async function queryRowsOrNull(sql, ...params) {
     const d = await database()
-    if (!d) return []
+    if (!d) return null
     try {
       return d.all(sql, ...params)
     } catch (err) {
       log(`persona: opencode query: ${err.message}`)
       resetDbIfClosed(err)
-      return []
+      return null
     }
   }
 
-  async function detectSchema() {
+  async function queryRows(sql, ...params) {
+    return (await queryRowsOrNull(sql, ...params)) ?? []
+  }
+
+  async function queryRowsStrict(sql, ...params) {
+    const rows = await queryRowsOrNull(sql, ...params)
+    if (rows === null) throw DB_READ_ERROR
+    return rows
+  }
+
+  async function detectSchema(strict = false) {
     if (schemaKind) return schemaKind
-    const tables = new Set((await queryRows("select name from sqlite_master where type = 'table'")).map((r) => r.name))
+    const run = strict ? queryRowsStrict : queryRows
+    const tables = new Set((await run("select name from sqlite_master where type = 'table'")).map((r) => r.name))
     if (tables.has('session_v2') && tables.has('session_message')) {
       schemaKind = 'v2'
       if (db && tables.has('session_part')) {
@@ -741,11 +757,15 @@ export function createOpencodeCompanion(options = {}) {
     return schemaKind
   }
 
-  async function hasSessionPartTable() {
+  async function hasSessionPartTable(strict = false) {
     const d = await database()
-    if (!d) return false
+    if (!d) {
+      if (strict) throw DB_READ_ERROR
+      return false
+    }
     if (partsFor === d && partsPresent) return true
-    const found = await queryRows("select 1 as ok from sqlite_master where type = 'table' and name = 'session_part'")
+    const run = strict ? queryRowsStrict : queryRows
+    const found = await run("select 1 as ok from sqlite_master where type = 'table' and name = 'session_part'")
     partsPresent = found.length > 0
     if (partsPresent) partsFor = d
     return partsPresent
@@ -761,14 +781,15 @@ export function createOpencodeCompanion(options = {}) {
     return jobsPresent
   }
 
-  async function readDbSessionMeta(id) {
-    const kind = await detectSchema()
+  async function readDbSessionMeta(id, strict = false) {
+    const kind = await detectSchema(strict)
+    const run = strict ? queryRowsStrict : queryRows
     if (kind === 'v2') {
-      const [r] = await queryRows('select id, title, directory, model, revert, time_updated from session_v2 where id = ? and parent_id is null', id)
+      const [r] = await run('select id, title, directory, model, revert, time_updated from session_v2 where id = ? and parent_id is null', id)
       return r ? { ...r, _schema: 'v2' } : null
     }
     if (kind === 'v1') {
-      const [r] = await queryRows('select id, title, directory, model, revert, time_updated from session where id = ? and parent_id is null', id)
+      const [r] = await run('select id, title, directory, model, revert, time_updated from session where id = ? and parent_id is null', id)
       return r ? { ...r, _schema: 'v1' } : null
     }
     return null
@@ -787,11 +808,11 @@ export function createOpencodeCompanion(options = {}) {
   }
 
   async function readDbItems(id, clientMsgIdFor) {
-    const meta = await readDbSessionMeta(id)
+    const meta = await readDbSessionMeta(id, true)
     if (!meta) return null
     if (meta._schema === 'v2') {
-      const rows = await queryRows('select id, seq, type, data, time_updated from session_message where session_id = ? order by seq', id)
-      const hydrated = await hydrateSessionParts(queryRows, id, rows.map(fromRow), hasSessionPartTable, { wholeSession: true })
+      const rows = await queryRowsStrict('select id, seq, type, data, time_updated from session_message where session_id = ? order by seq', id)
+      const hydrated = await hydrateSessionParts(queryRowsStrict, id, rows.map(fromRow), () => hasSessionPartTable(true), { wholeSession: true })
       let userOrdinal = 0
       const all = []
       const msgs = []
@@ -799,7 +820,7 @@ export function createOpencodeCompanion(options = {}) {
         const r = rows[i]
         const msg = hydrated[i]
         msgs.push({ ...msg, seq: r.seq })
-        if (msg.type === 'user') userOrdinal++
+        if (msg.type === 'user' && !(!(msg.files?.length) && isCompactCommand(msg.text))) userOrdinal++
         all.push(...messageItems(msg, r.seq, { clientMsgIdFor, userOrdinal }))
       }
       const toSeq = rows.at(-1)?.seq ?? 0
@@ -822,8 +843,8 @@ export function createOpencodeCompanion(options = {}) {
         userCount: userOrdinal,
       }
     }
-    const messages = await queryRows('select id, time_created, time_updated, data from message where session_id = ? order by time_created asc, rowid asc', id)
-    const parts = await queryRows('select id, message_id, time_created, time_updated, data from part where session_id = ? order by time_created asc, rowid asc', id)
+    const messages = await queryRowsStrict('select id, time_created, time_updated, data from message where session_id = ? order by time_created asc, rowid asc', id)
+    const parts = await queryRowsStrict('select id, message_id, time_created, time_updated, data from part where session_id = ? order by time_created asc, rowid asc', id)
     const byMsg = new Map()
     for (const p of parts) {
       let arr = byMsg.get(p.message_id)
@@ -862,40 +883,45 @@ export function createOpencodeCompanion(options = {}) {
   // items follow the previous one's, their seq numbers shifted past it. `segments` maps a seq back to its session.
   async function readChainItems(id, clientMsgIdFor) {
     const chain = policyStore.chainOf(id)
-    if (chain.length === 1) return readDbItems(id, clientMsgIdFor)
-    let merged = null, offset = 0, users = 0, revertKey = ''
-    for (const native of chain) {
-      const ordinalBase = users
-      const data = await readDbItems(native, clientMsgIdFor && ((ordinal, text) => clientMsgIdFor(ordinal + ordinalBase, text)))
-      if (!data) {
-        if (native === id) return null
-        continue
+    try {
+      if (chain.length === 1) return await readDbItems(id, clientMsgIdFor)
+      let merged = null, offset = 0, users = 0, revertKey = ''
+      for (const native of chain) {
+        const ordinalBase = users
+        const data = await readDbItems(native, clientMsgIdFor && ((ordinal, text) => clientMsgIdFor(ordinal + ordinalBase, text)))
+        if (!data) {
+          if (native === id) return null
+          continue
+        }
+        const items = data.items.map((it) => {
+          const seq = (Number(it.seq) || 0) + offset
+          const index = String(it.id ?? '').split('#')[1] ?? '0'
+          return { ...it, seq, id: `${seq}#${index}` }
+        })
+        if (!merged) {
+          merged = { ...data, items, segments: [{ native, offset, toSeq: data.toSeq }], messages: data.messages ? [...data.messages] : undefined }
+        } else {
+          merged.items.push(...items)
+          merged.segments.push({ native, offset, toSeq: data.toSeq })
+          if (merged.messages && data.messages) merged.messages.push(...data.messages)
+          if (data.partsByMessage && merged.partsByMessage) for (const [key, value] of data.partsByMessage) merged.partsByMessage.set(key, value)
+          if (data.lastText) merged.lastText = data.lastText
+          if (data.model) merged.model = data.model
+          if (data.hasAssistant) { merged.hasAssistant = true; merged.tokens = data.tokens }
+          merged.userCount = (merged.userCount ?? 0) + (data.userCount ?? 0)
+        }
+        offset += data.toSeq
+        users += data.userCount ?? 0
+        revertKey = appendRevertKey(revertKey, native, data.rawRevert)
+        merged.toSeq = offset
+        merged.revert = revertKey
+        merged.history = `opencode:${id}:${native}${data.history.slice(`opencode:${native}`.length)}`
       }
-      const items = data.items.map((it) => {
-        const seq = (Number(it.seq) || 0) + offset
-        const index = String(it.id ?? '').split('#')[1] ?? '0'
-        return { ...it, seq, id: `${seq}#${index}` }
-      })
-      if (!merged) {
-        merged = { ...data, items, segments: [{ native, offset, toSeq: data.toSeq }], messages: data.messages ? [...data.messages] : undefined }
-      } else {
-        merged.items.push(...items)
-        merged.segments.push({ native, offset, toSeq: data.toSeq })
-        if (merged.messages && data.messages) merged.messages.push(...data.messages)
-        if (data.partsByMessage && merged.partsByMessage) for (const [key, value] of data.partsByMessage) merged.partsByMessage.set(key, value)
-        if (data.lastText) merged.lastText = data.lastText
-        if (data.model) merged.model = data.model
-        if (data.hasAssistant) { merged.hasAssistant = true; merged.tokens = data.tokens }
-        merged.userCount = (merged.userCount ?? 0) + (data.userCount ?? 0)
-      }
-      offset += data.toSeq
-      users += data.userCount ?? 0
-      revertKey = appendRevertKey(revertKey, native, data.rawRevert)
-      merged.toSeq = offset
-      merged.revert = revertKey
-      merged.history = `opencode:${id}:${native}${data.history.slice(`opencode:${native}`.length)}`
+      return merged
+    } catch (err) {
+      if (err === DB_READ_ERROR) return null
+      throw err
     }
-    return merged
   }
 
   function segmentOf(data, seq) {
@@ -904,16 +930,16 @@ export function createOpencodeCompanion(options = {}) {
   }
 
   async function readDbSessionSnapshotMeta(native) {
-    const kind = await detectSchema()
+    const kind = await detectSchema(true)
     if (kind === 'v2') {
-      const [r] = await queryRows(
+      const [r] = await queryRowsStrict(
         'select revert, (select max(seq) from session_message where session_id = s.id) as to_seq from session_v2 s where s.id = ? and s.parent_id is null',
         native,
       )
       return r ? { toSeq: Number(r.to_seq) || 0, revert: r.revert ? String(r.revert) : '' } : null
     }
     if (kind === 'v1') {
-      const [r] = await queryRows(
+      const [r] = await queryRowsStrict(
         'select revert, (select count(*) from message where session_id = s.id) as to_seq from session s where s.id = ? and s.parent_id is null',
         native,
       )
@@ -927,15 +953,20 @@ export function createOpencodeCompanion(options = {}) {
     let toSeq = 0
     let found = false
     let revert = ''
-    for (const native of chain) {
-      const meta = await readDbSessionSnapshotMeta(native)
-      if (!meta) {
-        if (native === id) return null
-        continue
+    try {
+      for (const native of chain) {
+        const meta = await readDbSessionSnapshotMeta(native)
+        if (!meta) {
+          if (native === id) return null
+          continue
+        }
+        found = true
+        toSeq += meta.toSeq
+        revert = appendRevertKey(revert, native, meta.revert)
       }
-      found = true
-      toSeq += meta.toSeq
-      revert = appendRevertKey(revert, native, meta.revert)
+    } catch (err) {
+      if (err === DB_READ_ERROR) return null
+      throw err
     }
     return found ? { toSeq, revert } : null
   }
@@ -995,6 +1026,8 @@ export function createOpencodeCompanion(options = {}) {
       userInputCount: 0,
       hasAssistant: false,
       activeTurnDone: null,
+      turnCompactionHandled: false,
+      lastCompactionId: '',
     }
     bindNative(s, policyStore.nativeOf(id))
     live.set(id, s)
@@ -1121,12 +1154,32 @@ export function createOpencodeCompanion(options = {}) {
         applyConfigOptions(s, upd.configOptions)
         rt.sessionsChanged()
         break
-      case 'session_info_update':
+      case 'session_info_update': {
         if (typeof upd.title === 'string' && upd.title.trim()) {
           s.title = upd.title.trim()
           rt.sessionsChanged()
         }
+        const comp = upd._meta?.['opencode/compaction']
+        if (comp && typeof comp === 'object') {
+          const cid = typeof comp.messageId === 'string' ? comp.messageId : ''
+          if ((comp.status === 'completed' || comp.status === 'failed') && (!cid || cid !== s.lastCompactionId)) {
+            if (cid) s.lastCompactionId = cid
+            s.turnCompactionHandled = true
+            flushLiveText(s)
+            if (comp.status === 'completed') {
+              s.contextTokens = 0
+              appendLiveItem(s, compactionNotice(comp))
+            } else {
+              const e = comp.error
+              const msg = typeof e === 'string' ? e : (e?.message ?? '')
+              appendLiveItem(s, { role: 'system', kind: 'notice', text: msg ? `出错了：${snippet(msg)}` : '出错了' })
+            }
+            pushLiveSnapshot(s)
+            rt.sessionsChanged(0)
+          }
+        }
         break
+      }
       case 'agent_thought_chunk': {
         const txt = upd.content?.text
         if (typeof txt === 'string' && txt) {
@@ -1416,7 +1469,7 @@ export function createOpencodeCompanion(options = {}) {
           const meta = await readChainSnapshotMeta(id)
           if (meta && meta.revert !== s.dbRevert) {
             const dbData = await readChainItems(id, clientMsgIdLookup(s))
-            if (dbData) {
+            if (dbData && (dbData.revert ?? '') !== s.dbRevert) {
               resetLiveStateFromDb(s, dbData)
               return {
                 items: dbData.items,
@@ -2106,9 +2159,12 @@ export function createOpencodeCompanion(options = {}) {
     let enqueued = false
     try {
 
-      const promptText = isAsst && typeof params.context === 'string' && params.context.trim()
+      const rawPromptText = isAsst && typeof params.context === 'string' && params.context.trim()
         ? promptWithContext(rawText, params.context)
         : rawText
+      const shown = visibleUserText(rawText)
+      const isCompact = images.length === 0 && isCompactCommand(rawPromptText)
+      const promptText = isCompact ? rawPromptText.trim() : rawPromptText
 
       // Validate model/mode/effort upfront when idle so invalid requests fail immediately instead of asynchronously.
       if (!wasBusy) {
@@ -2155,6 +2211,7 @@ export function createOpencodeCompanion(options = {}) {
         s.activeThought = ''
         s.activeThoughtItem = null
         s.activeTools.clear()
+        s.turnCompactionHandled = false
 
         const cancelledBeforePrompt = () => (
           stopped || closedSessions.has(id) || interruptVersion !== s.interruptVersion || Boolean(s.abort?.signal.aborted)
@@ -2187,28 +2244,36 @@ export function createOpencodeCompanion(options = {}) {
             return
           }
 
-          const shown = visibleUserText(rawText)
-          s.userInputCount++
-          if (shown || images.length > 0) {
-            const userSeq = ++s.liveSeq
-            if (shown) {
-              if (params.client_msg_id) {
-                s.sentClientMsgIds.set(s.userInputCount, { text: shown, id: params.client_msg_id })
+          if (isCompact) {
+            appendLiveItem(s, {
+              role: 'system',
+              kind: 'notice',
+              text: COMPACT_NOTICE,
+              ...(params.client_msg_id ? { client_msg_id: params.client_msg_id } : {}),
+            })
+          } else {
+            s.userInputCount++
+            if (shown || images.length > 0) {
+              const userSeq = ++s.liveSeq
+              if (shown) {
+                if (params.client_msg_id) {
+                  s.sentClientMsgIds.set(s.userInputCount, { text: shown, id: params.client_msg_id })
+                }
+                appendLiveItem(s, {
+                  role: 'user',
+                  kind: 'text',
+                  text: shown,
+                  ...(params.client_msg_id ? { client_msg_id: params.client_msg_id } : {}),
+                }, { seq: userSeq, partIndex: 0 })
               }
-              appendLiveItem(s, {
-                role: 'user',
-                kind: 'text',
-                text: shown,
-                ...(params.client_msg_id ? { client_msg_id: params.client_msg_id } : {}),
-              }, { seq: userSeq, partIndex: 0 })
-            }
-            for (let i = 0; i < images.length; i++) {
-              const img = images[i]
-              appendLiveItem(s, {
-                role: 'user',
-                kind: 'image',
-                image: { mime: img.mime || img.media_type || 'image/png', data: img.data },
-              }, { seq: userSeq, partIndex: 1 + i })
+              for (let i = 0; i < images.length; i++) {
+                const img = images[i]
+                appendLiveItem(s, {
+                  role: 'user',
+                  kind: 'image',
+                  image: { mime: img.mime || img.media_type || 'image/png', data: img.data },
+                }, { seq: userSeq, partIndex: 1 + i })
+              }
             }
           }
           pushLiveSnapshot(s)
@@ -2244,6 +2309,9 @@ export function createOpencodeCompanion(options = {}) {
           flushLiveText(s)
           if (res?.stopReason === 'cancelled' && !stopped && !closedSessions.has(id)) {
             appendLiveItem(s, { role: 'system', kind: 'notice', text: '已中断' })
+          } else if (isCompact && !s.turnCompactionHandled && !stopped && !closedSessions.has(id)) {
+            s.contextTokens = 0
+            appendLiveItem(s, compactionNotice({ trigger: 'manual' }))
           }
         } catch (err) {
           flushLiveText(s)
