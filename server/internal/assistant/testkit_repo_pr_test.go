@@ -626,3 +626,14 @@ func todoRepositoriesOf(t *testing.T, s *Service, id string) repository.TaskSet 
 	}
 	return set
 }
+
+// linkPRs links the PRs to task id in role (delivery or reference).
+func linkPRs(t *testing.T, store *repositorystore.Store, id, role string, urls ...string) {
+	var links []repository.LinkInput
+	for _, u := range urls {
+		links = append(links, repository.LinkInput{URL: u, Role: role})
+	}
+	if _, _, err := store.ImportTodoRepositoryLinkDetails(t.Context(), id, links, "explicit"); err != nil {
+		t.Fatal(err)
+	}
+}

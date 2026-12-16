@@ -111,7 +111,10 @@ before the stage cleanup after the removal runs), nor one whose supervisor revie
 high-confidence judgement forwards a pull request's thread only to a task delivering it or made from that item. A wait
 on a pull request event is left to the PR status pass, which wakes it on that event alone; an Agent's own reported
 wait on a pull request has no event to wait for, so that pull request's comments still reach it, but never its merge conflict
-notices: those go only to the task delivering it, or to no task. A comment on a pull request
+notices: those go only to the task delivering it, or to no task. An item about one pull request (its connector's
+address or tags, a pull request mail's Message-ID) matches by that pull request alone: a link in its text never sends
+it to another task, and a mail about no such object counts the pull and merge requests its newest message links
+(`docs/assistant/todos.md`, "Parked tasks"). A comment on a pull request
 or a change from another connector reaches the supervisor for verification while the matched task is parked.
 It does not restart the worker or end parking. Active work may receive relevant updates directly; a stopped Agent
 or failed delivery falls back to the supervisor. If neither delivery can be arranged, the item stays in Needs you. Existing Lark topic links keep their verified topic routing.

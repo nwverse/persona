@@ -51,14 +51,8 @@ func todoHasActiveAgent(t Todo) bool {
 	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() })
 }
 
-// normalizePRKey returns a canonical comparison key for a PR URL across stage records, repository bindings and the
-// links Inbox forwarding registers: on a supported code host, a fragment, query or page below the PR names the same PR.
-func normalizePRKey(u string) string {
-	if canonical, _, ok := normalizeTaskLinkURL(u); ok {
-		return strings.ToLower(canonical)
-	}
-	return strings.ToLower(strings.TrimRight(strings.TrimSpace(u), "/"))
-}
+// normalizePRKey is a PR URL's comparison key everywhere (taskapp.NormalizePRURL; a PR's is its taskapp.PRKey).
+func normalizePRKey(u string) string { return taskapp.NormalizePRURL(u) }
 
 // prExclusions combines explicit non-delivery roles with removal receipts. Receipts and saved URLs use the same
 // normalized comparison so case and trailing slashes cannot turn a retained delivery into a removal. A previously seen
@@ -108,7 +102,7 @@ func deliveryPRURLsExcept(t Todo, bound []repository.TaskRepository, excluded ma
 
 func deliveryPRURLs(t Todo, links []repository.TaskLink, excluded map[string]bool) []string {
 	return taskapp.DeliveryPRs(links, append([]string{t.PRURL}, t.PRs...), excluded, normalizePRKey, func(url string) bool {
-		return ciPRURL.MatchString(url) || otherReviewLink(url)
+		return ciPRURL.MatchString(url) || otherReviewLink(url) || taskapp.PRKey(url) != ""
 	})
 }
 

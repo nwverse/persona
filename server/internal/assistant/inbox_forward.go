@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -93,10 +92,6 @@ type todoRepositoryBatchStore interface {
 	ListTodoRepositories(ctx context.Context, ids []string) (map[string][]repository.TaskRepository, error)
 }
 
-var (
-	githubMailMessageID = lazyre.New(`(?i)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(pull|issues)/([1-9][0-9]*)(?:[/+@]|$)`)
-)
-
 // inboxTodoForwardOn reports whether inbox.todo_forward.enabled is enabled (default false).
 func (s *Service) inboxTodoForwardOn(ctx context.Context) bool {
 	v := s.settings(ctx).InboxTodoForward
@@ -144,21 +139,22 @@ func extractInboxGitHubURLs(it *InboxItem) (prs, issues, fallbackRepoNums []stri
 	return extractInboxURLs(it, true)
 }
 
+// inboxConnectorLinks is the object links a connector item carries: its address, its open link, then its object, MR and
+// PR tags (none for c nil).
+func inboxConnectorLinks(c *InboxConnector) []string {
+	if c == nil {
+		return nil
+	}
+	return []string{c.URL, c.OpenURL, inboxExternalTag(c.Tags, connector.TagExternalObject), inboxExternalTag(c.Tags, "mr_url"), inboxExternalTag(c.Tags, "pr_url")}
+}
+
 func extractInboxURLs(it *InboxItem, githubOnly bool) (prs, issues, fallbackRepoNums []string) {
-	var direct []string
-	var mailID, ghThread string
-	if it.Connector != nil {
-		direct = append(direct, it.Connector.URL, it.Connector.OpenURL)
-		if !githubOnly {
-			direct = append(direct,
-				inboxExternalTag(it.Connector.Tags, connector.TagExternalObject),
-				inboxExternalTag(it.Connector.Tags, "mr_url"),
-				inboxExternalTag(it.Connector.Tags, "pr_url"),
-			)
-		}
-		if it.Source == "github" {
-			ghThread = it.Connector.Thread
-		}
+	direct, mailID, ghThread := inboxConnectorLinks(it.Connector), "", ""
+	if githubOnly && direct != nil {
+		direct = direct[:2] // its address and open link
+	}
+	if it.Source == "github" && it.Connector != nil {
+		ghThread = it.Connector.Thread
 	}
 	if it.Mail != nil {
 		mailID = it.Mail.MessageID
@@ -251,27 +247,10 @@ func addInboxForwardLink(table map[string][]string, raw, id string) {
 func inboxForwardLink(raw string) string { return taskapp.ForwardLink(raw) }
 
 func inboxForwardSourceLinks(it *InboxItem) []string {
-	var links []string
-	if c := it.Connector; c != nil {
-		for _, raw := range []string{
-			c.URL,
-			c.OpenURL,
-			inboxExternalTag(c.Tags, connector.TagExternalObject),
-			inboxExternalTag(c.Tags, "mr_url"),
-			inboxExternalTag(c.Tags, "pr_url"),
-		} {
-			if key := inboxForwardLink(raw); key != "" && !slices.Contains(links, key) {
-				links = append(links, key)
-			}
-		}
-	}
 	if it.Mail != nil {
-		if m := githubMailMessageID.FindStringSubmatch(it.Mail.MessageID); m != nil {
-			link := fmt.Sprintf("https://github.com/%s/%s/%s", m[1], strings.ToLower(m[2]), m[3])
-			links = append(links, inboxForwardLink(link))
-		}
+		return taskapp.ForwardSourceLinks(inboxConnectorLinks(it.Connector), it.Mail.MessageID)
 	}
-	return links
+	return taskapp.ForwardSourceLinks(inboxConnectorLinks(it.Connector), "")
 }
 
 func inboxForwardWait(t Todo) (string, time.Time) {
@@ -351,10 +330,10 @@ func (idx *inboxForwardTodoIndex) matchJudge(it *InboxItem) (todoForwardMatch, b
 	// Unconfirmed judge suggestions live only in task_links and never populate a.TodoID;
 	// DB state is additionally re-verified in forwardInboxToTodos.
 	if a != nil && a.TodoID != "" && a.TaskMatchOf != "" && a.TaskMatchOf == it.Last && a.TaskMatchHigh {
-		// A PR's thread goes only to a task delivering the PR, or to the task made from this item, whatever was judged.
-		if t, ok := idx.open[a.TodoID]; ok && (t.InboxItem == it.ID || !slices.ContainsFunc(inboxForwardSourceLinks(it), func(link string) bool {
-			_, kind, _ := normalizeTaskLinkURL(link)
-			return kind == todoForwardMatchPR && !slices.Contains(idx.prByURL[link], t.ID)
+		// An item about PRs goes only to a task delivering one, or to the task made from this item, whatever was judged.
+		prs, _ := inboxItemPRs(it)
+		if t, ok := idx.open[a.TodoID]; ok && (t.InboxItem == it.ID || len(prs) == 0 || slices.ContainsFunc(prs, func(pr string) bool {
+			return slices.Contains(idx.prByURL[pr], t.ID)
 		})) {
 			return todoForwardMatch{todo: t, matchKind: todoForwardMatchJudge}, true
 		}
@@ -374,6 +353,8 @@ type todoForwardMatch struct {
 func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bool, bool) {
 	if it.Kind == "review_conflict" {
 		return todoForwardMatch{}, false, false
+	} else if prs, own := inboxItemPRs(it); own {
+		return idx.matchCandidates(prs, idx.waiting, todoForwardMatchLink) // a PR's own thread is that PR's alone
 	}
 	links := inboxForwardSourceLinks(it)
 	// A platform notification may carry the exact awaited object link only in its text. Use those links solely
@@ -416,8 +397,14 @@ func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bo
 
 // match prefers registered task links, then explicit waits, before inferred forge hints.
 // Ambiguous matches do not select a task, and a merge conflict notice matches only a registered (delivery) link.
+// A PR's own thread (inboxItemPRs) matches by that PR alone (its number too, which an issue shares on GitHub): its
+// tags and text never move it to another task.
 func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) {
 	links := inboxForwardSourceLinks(it)
+	prs, own := inboxItemPRs(it)
+	if own {
+		links = prs
+	}
 	if m, found, ambiguous := idx.matchCandidates(links, idx.registered, todoForwardMatchLink); found {
 		return m, true
 	} else if ambiguous || it.Kind == "review_conflict" {
@@ -436,7 +423,10 @@ func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) 
 	if m, decided := idx.matchChat(it); decided {
 		return m, m.todo.ID != ""
 	}
-	prs, issues, fallbackRepoNums := extractInboxTaskURLs(it)
+	var issues, fallbackRepoNums []string
+	if !own {
+		prs, issues, fallbackRepoNums = extractInboxTaskURLs(it)
+	}
 	if len(prs) == 0 && len(issues) == 0 && len(fallbackRepoNums) == 0 {
 		return idx.matchJudge(it)
 	}
@@ -852,7 +842,7 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 	}
 
 	reposByTodo := s.loadOpenTodoRepositories(ctx, openIDs)
-	seen, err := s.linkReceipts(ctx, openIDs)
+	seen, err := taskapp.LinkReceipts(ctx, s.store(), openIDs)
 	if err != nil { // a PR a task removed must not come back to it: a later pass forwards
 		s.logf("inbox: task link receipts could not be read: %v", err)
 		return
@@ -955,16 +945,6 @@ func (s *Service) loadOpenTodoRepositories(ctx context.Context, ids []string) ma
 	return out
 }
 
-// linkReceipts reads the link receipts (todoRepositoryLinkReceiptStore) of the named to-dos in one query.
-func (s *Service) linkReceipts(ctx context.Context, ids []string) (map[string][]string, error) {
-	if st, ok := s.store().(interface {
-		ListTodoRepositoryLinkReceipts(context.Context, []string) (map[string][]string, error)
-	}); ok {
-		return st.ListTodoRepositoryLinkReceipts(ctx, ids)
-	}
-	return nil, nil
-}
-
 type todoForwardDelivery struct {
 	status       string
 	machineID    string
@@ -1024,9 +1004,10 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 	envelope := formatInboxTodoForwardEnvelope(&snap, curTodo, m.canonicalURL, m.matchKind)
 	res := s.deliverInboxForwardToTodo(ctx, &snap, curTodo, m.canonicalURL, envelope, pending)
 	if res.status == TodoForwardFailed && curTodo.Supervision != nil && !s.reporterStopped(ctx, curTodo.Origin) {
+		prs, _ := inboxItemPRs(&snap)
 		g := superviseSignal{Todo: curTodo.ID, Kind: sigInbox, Report: inboxForwardFailure, Key: snap.ID + "@" + snap.Last,
 			Detail: "The Inbox event could not reach the task's Agent. Review the linked event and decide the next step.",
-			Inbox: &prompts.SuperviseInbox{Item: snap.ID, URL: m.canonicalURL,
+			Inbox: &prompts.SuperviseInbox{Item: snap.ID, URL: m.canonicalURL, PRs: prs,
 				Title: clip(oneLine(snap.Title), 80), Sender: clip(oneLine(snap.Sender), 40), Count: 1}}
 		machine, supervisor := s.resolveFallbackSupervisorConversation(ctx, curTodo)
 		if supervisor != "" && s.supervisionAllowed(ctx, g) {
@@ -1156,8 +1137,9 @@ func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, 
 	s.inbox.mu.Lock()
 	it := s.inbox.items[g.Inbox.Item]
 	s.inbox.mu.Unlock()
-	if it == nil {
-		return prompts.SuperviseEntry{}, false, false
+	prs := taskapp.PRKeys(s.inboxSignalPRs(g.Inbox))
+	if wait, _ := inboxForwardWait(t); it == nil || s.inboxForeignPR(ctx, t, g.Inbox.Item, prs) && !slices.Contains(prs, taskapp.PRKey(wait)) {
+		return prompts.SuperviseEntry{}, false, false // gone, or another task's PR this task does not wait on now
 	}
 	if allowed, err := s.inboxVisibilityModelAllowed(ctx, it); !allowed || err != nil {
 		return prompts.SuperviseEntry{}, false, err != nil

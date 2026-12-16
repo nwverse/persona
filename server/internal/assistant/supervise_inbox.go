@@ -123,7 +123,6 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 	}
 	var out []superviseSignal
 	var needsUserOut []needsUserInboxWake
-	links := map[string][]string{}
 	forwarding := s.inboxTodoForwardOn(ctx)
 	b.mu.Lock()
 	for i, it := range items {
@@ -136,7 +135,6 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 			continue // the existing forwarding ledger owns high-confidence delivery; low confidence is a suggestion
 		}
 		if g, ok := inboxSignalOf(it, linked[it]); ok {
-			links[it.ID] = append(inboxForwardSourceLinks(it), g.Inbox.URL)
 			if r.needsUser && !afterAcceptance {
 				needsUserOut = append(needsUserOut, needsUserInboxWake{task: r.task, sig: g})
 				continue
@@ -147,7 +145,7 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 	}
 	b.mu.Unlock()
 	for _, w := range needsUserOut {
-		if w.sig.Inbox == nil || s.inboxForeignPR(ctx, w.task, w.sig.Inbox.Item, links[w.sig.Inbox.Item]) {
+		if w.sig.Inbox == nil || s.inboxForeignPR(ctx, w.task, w.sig.Inbox.Item, w.sig.Inbox.PRs) {
 			continue
 		}
 		source, summary := formatInboxExternalInfo(*w.sig.Inbox)
@@ -158,10 +156,10 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 		it := b.items[g.Inbox.Item]
 		b.mu.Unlock()
 		allowed, err := s.inboxVisibilityModelAllowed(ctx, it)
-		if err != nil || !allowed || s.inboxForeignPR(ctx, tasks[g.Todo].task, g.Inbox.Item, links[g.Inbox.Item]) {
+		if err != nil || !allowed || s.inboxForeignPR(ctx, tasks[g.Todo].task, g.Inbox.Item, g.Inbox.PRs) {
 			continue
 		}
-		if g.Inbox.AfterAcceptance || g.Inbox.URL == "" || !s.taskHasAgent(g.Todo) {
+		if g.Inbox.AfterAcceptance || !githubThreadURL.MatchString(g.Inbox.URL) || !s.taskHasAgent(g.Todo) {
 			s.signal(g)
 			continue
 		}
@@ -191,7 +189,7 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 	in := *g.Inbox
 	g.Inbox = &in
 	if t, ok := s.todoNow(g.Todo); ok && taskOpen(t) {
-		if s.inboxForeignPR(ctx, t, in.Item, s.inboxItemLinksNow(in.Item, in.URL)) {
+		if s.inboxForeignPR(ctx, t, in.Item, s.inboxSignalPRs(&in)) {
 			return
 		}
 		v := t.Supervision
@@ -411,9 +409,10 @@ func inboxSignalOf(it *InboxItem, linked bool) (superviseSignal, bool) {
 	n, seq := receivedSince(it, a.signaled, linked)
 	a.signaled = seq
 	a.signaledOf = it.Last
+	prs, _ := inboxItemPRs(it)
 	return superviseSignal{Todo: a.TodoID, Kind: sigInbox, Key: it.ID + "@" + it.Last, Inbox: &prompts.SuperviseInbox{
 		Item: it.ID, Title: clip(oneLine(it.Title), 80), Sender: clip(oneLine(it.Sender), 40), Preview: clip(oneLine(it.Preview), 140),
-		Count: n, URL: inboxThreadURL(it)}}, true
+		Count: n, URL: inboxThreadURL(it), PRs: prs}}, true
 }
 
 // receivedSince counts the messages received since the item's count was last signaled, and returns the current count

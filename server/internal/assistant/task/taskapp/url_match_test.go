@@ -1,6 +1,7 @@
 package taskapp_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -8,7 +9,7 @@ import (
 
 func TestInboxTaskRefsKeepKindOffGitHub(t *testing.T) {
 	refs := taskapp.InboxRefs("https://git.example.com/example/project/pull/7 https://github.com/Example/Project/issues/7", false)
-	if len(refs) != 2 || refs[0] != "git.example.com/example/project/pull/7" || refs[1] != "github.com/example/project#7" {
+	if len(refs) != 2 || refs[0] != "https://git.example.com/example/project/pull/7" || refs[1] != "github.com/example/project#7" {
 		t.Fatalf("refs %v", refs)
 	}
 	if got := taskapp.InboxBareRefs("#12, (#13) a#14 x/y#15 https://h/p#16 &#17;"); len(got) != 2 || got[0] != 12 || got[1] != 13 {
@@ -233,6 +234,52 @@ func TestPRObjectURLKeepsPagesBelowThePR(t *testing.T) {
 		}
 		if got := taskapp.NormalizePRURL(c.raw); got != c.normalized {
 			t.Errorf("NormalizePRURL(%q) = %q, want %q", c.raw, got, c.normalized)
+		}
+	}
+}
+
+// A pull or merge request has one key whatever form a link to it takes: its comment anchors, query, trailing slash,
+// pages below it and the case of its host and path change nothing, the same in InboxLinkRef as in PRKey.
+func TestPRKeyIsOneKeyForEveryFormOfAPR(t *testing.T) {
+	for want, forms := range map[string][]string{
+		"https://ghe.example.com/team/app/pull/5":             {"https://GHE.example.com/Team/App/pull/5#issuecomment-1", "https://ghe.example.com/team/app/PULL/5/files", "https://ghe.example.com/team/app/pull/5/?w=1"},
+		"https://github.com/example/app/pull/6":               {"https://github.com/Example/App/PULL/6/commits", "https://www.github.com/example/app/pull/6#r1"},
+		"https://gitlab.example.com/g/app/-/merge_requests/7": {"https://gitlab.example.com/G/App/-/MERGE_REQUESTS/7/diffs?view=inline#note_2"},
+	} {
+		wantRef, _ := taskapp.InboxLinkRef(want)
+		for _, raw := range forms {
+			if ref, kind := taskapp.InboxLinkRef(raw); taskapp.PRKey(raw) != want || taskapp.NormalizePRURL(raw) != want || ref != wantRef || kind != "pull_request" {
+				t.Errorf("%s: key %q, normalized %q, ref %q %q; want %s (%s)", raw, taskapp.PRKey(raw), taskapp.NormalizePRURL(raw), ref, kind, want, wantRef)
+			}
+		}
+	}
+	if got := taskapp.PRKey("https://github.com/example/app/issues/6"); got != "" {
+		t.Errorf("an issue has a PR key: %q", got)
+	}
+	if got := taskapp.NormalizePRURL("https://review.example.com/c/12/?tab=1#c3"); got != "https://review.example.com/c/12" {
+		t.Errorf("a link on an unknown host kept its query or anchor: %q", got)
+	}
+}
+
+// An Inbox item about one object is about that object alone, its connector's address first; only an item about none
+// is about every PR or MR its mail text links.
+func TestInboxItemPRsIsTheItemsOwnObjectFirst(t *testing.T) {
+	const pr, mr = "https://github.com/example/app/pull/1", "https://gitlab.com/example/app/-/merge_requests/2"
+	for _, tc := range []struct {
+		name         string
+		links, texts []string
+		mailID       string
+		want         []string
+		own          bool
+	}{
+		{name: "its address over its tags", links: []string{pr + "#issuecomment-1", "", "", "", mr}, want: []string{pr}, own: true},
+		{name: "its open link when its address names nothing", links: []string{"https://ci.example.com/run/3", mr + "/diffs"}, want: []string{mr}, own: true},
+		{name: "an issue's thread", links: []string{"https://github.com/example/app/issues/4", mr}},
+		{name: "a pull request's mail", mailID: "<example/app/pull/1/c5@example.com>", texts: []string{"See " + mr}, want: []string{pr}, own: true},
+		{name: "a mail about no object", mailID: "<note_1@gitlab.example.com>", texts: []string{"See " + mr + "#note_1 and " + pr + "/files", "Again " + mr}, want: []string{mr, pr}},
+	} {
+		if prs, own := taskapp.InboxItemPRs(tc.links, tc.mailID, tc.texts); !slices.Equal(prs, tc.want) || own != tc.own {
+			t.Errorf("%s: %v %v, want %v %v", tc.name, prs, own, tc.want, tc.own)
 		}
 	}
 }
