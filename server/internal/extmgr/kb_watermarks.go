@@ -41,7 +41,7 @@ func (h *Manager) KBSyncIncidents(ctx context.Context) ([]connectorwire.SyncInci
 	}
 	rows, err := h.localKBHealth(ctx)
 	var out []connectorwire.SyncIncident
-	seen := map[[3]string]bool{}
+	seen := map[[4]string]bool{}
 	add := func(i connectorwire.SyncIncident) {
 		if !h.sourceArchiveEnabled(i.Source) {
 			return
@@ -50,7 +50,13 @@ func (h *Manager) KBSyncIncidents(ctx context.Context) ([]connectorwire.SyncInci
 		if !ok {
 			return
 		}
-		key := [3]string{i.Source, health.Channel, string(health.Stage)}
+		// A quiet observation must not reserve the key ahead of a warning.
+		if health.State == connectorwire.SyncDisabled || health.State == connectorwire.SyncHealthy &&
+			(health.Pending == nil || *health.Pending == 0) && (health.Livelock == nil || !*health.Livelock) &&
+			(health.Coverage14d == nil || *health.Coverage14d >= 1) {
+			return
+		}
+		key := [4]string{i.Source, health.Channel, string(health.Stage), string(health.Subject)}
 		if seen[key] {
 			return
 		}

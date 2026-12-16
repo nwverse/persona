@@ -14,7 +14,7 @@ import (
 type syncFixture struct{}
 
 func (syncFixture) KBSyncIncidents(context.Context) ([]connectorwire.SyncIncident, error) {
-	return []connectorwire.SyncIncident{{Source: "example", Health: connectorwire.SyncHealth{Channel: "docs", State: connectorwire.SyncHealthy, Pending: new(3), Coverage14d: new(0.75), Livelock: new(true), LastSuccessAt: time.Now().Add(-15 * time.Minute)}}}, nil
+	return []connectorwire.SyncIncident{{Source: "example", Health: connectorwire.SyncHealth{Subject: "private-subject", Channel: "docs", State: connectorwire.SyncHealthy, Pending: new(3), Coverage14d: new(0.75), Livelock: new(true), LastSuccessAt: time.Now().Add(-15 * time.Minute)}}}, nil
 }
 
 func TestSearchCompleteness(t *testing.T) {
@@ -27,7 +27,7 @@ func TestSearchCompleteness(t *testing.T) {
 	for _, args := range []string{`{"query":"CoverageToken","limit":1}`, `{"query":"CoverageToken","kind":"docs","limit":1}`} {
 		out, err := NewWithSync(h, syncFixture{}).Tool(context.Background(), "kb_search", json.RawMessage(args))
 		head, _, ok := strings.Cut(out, "\n")
-		if err != nil || !ok || !json.Valid([]byte(head)) {
+		if err != nil || !ok || !json.Valid([]byte(head)) || strings.Contains(head, "private-subject") {
 			t.Fatal(out, err)
 		}
 		for _, want := range []string{`"truncated_by_limit":true`, `"total_candidates":2`, `"matched_bodyless":[`, `"one"`, `"two"`, `"pending":3`, `"lag_minutes":15`, `"coverage_14d":0.75`, `"livelock":true`, `"index_ready":`} {

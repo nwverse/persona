@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
@@ -203,7 +204,7 @@ func (w *watermarkSource) Manifest() connector.Manifest {
 }
 func (*watermarkSource) Status(context.Context) connector.Status {
 	var st connector.Status
-	_ = json.Unmarshal([]byte(`{"state":"ok","sync_health":[{"channel":"docs","stage":"incremental","state":"degraded","coverage_14d":0,"pending":4,"livelock":true,"future":1},{"channel":"docs","stage":"incremental","state":"degraded"},{"channel":"docs","stage":"full","state":"untrusted"}]}`), &st)
+	_ = json.Unmarshal([]byte(`{"state":"ok","sync_health":[{"channel":"docs","stage":"incremental","state":"healthy"},{"channel":"docs","stage":"incremental","state":"degraded","coverage_14d":0,"pending":4,"livelock":true,"future":1},{"channel":"docs","stage":"incremental","state":"degraded"},{"channel":"docs","stage":"full","state":"untrusted"}]}`), &st)
 	return st
 }
 
@@ -238,4 +239,28 @@ func TestKBConnectorWatermark(t *testing.T) {
 		}
 	}
 	t.Fatalf("missing watermark: %+v", got)
+}
+
+func TestKBSyncWarningsPreserveSubjects(t *testing.T) {
+	h := newTestManager(t)
+	h.connectors = connector.NewRegistry(nil)
+	if err := h.addConnector(&sourceExample{}); err != nil {
+		t.Fatal(err)
+	}
+	h.kbHealth.until = h.sourceHealthTime().Add(time.Minute)
+	for _, stage := range []connectorwire.SyncStage{connectorwire.SyncArchiveAccount, connectorwire.SyncFull, connectorwire.SyncIncremental} {
+		row := func(subject connectorwire.SyncSubject, state connectorwire.SyncState) connectorwire.SyncIncident {
+			return connectorwire.SyncIncident{Source: "example", Health: connectorwire.SyncHealth{Subject: subject, Stage: stage, State: state}}
+		}
+		h.kbHealth.rows = []connectorwire.SyncIncident{
+			row("a", connectorwire.SyncHealthy), row("b", connectorwire.SyncDisabled),
+			row("c", connectorwire.SyncReconnect), row("d", connectorwire.SyncPartial),
+			row("c", connectorwire.SyncReconnect),
+		}
+		got, err := h.KBSyncIncidents(context.Background())
+		if err != nil || len(got) != 2 || got[0].Health.Subject != "c" || got[0].Health.State != connectorwire.SyncReconnect ||
+			got[1].Health.Subject != "d" || got[1].Health.State != connectorwire.SyncPartial {
+			t.Fatalf("stage %s: %v, %v", stage, got, err)
+		}
+	}
 }
