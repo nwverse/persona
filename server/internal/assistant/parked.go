@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -81,6 +82,7 @@ func reparkLimitForPolicy(modelLed bool) int {
 // sentence, until when, what kind of thing it waits on, and its unchanged reading count
 // (1: the initial reading; legacy records retain their consecutive-park budget).
 type Parked struct {
+	ownerDate        bool // validated against a current decision, never accepted from the caller
 	waitReading      *parkWaitReading
 	WatchStopped     bool                  `json:"watch_stopped,omitempty"`
 	WatchObservation *parkWatchObservation `json:"watch_observation,omitempty"`
@@ -125,6 +127,11 @@ const parkElse = "A task that waits for nothing is not parked: decide it yoursel
 // readPark checks the external wait and its source-backed evidence before any review is written. The error names
 // everything missing at once.
 func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.Time) (Parked, error) {
+	return readParkInput(reason, until, waitingOn, evidence, now, false)
+}
+
+// Only task_review verifies an owner decision after parsing a long date.
+func readParkInput(reason, until, waitingOn string, evidence *ParkEvidence, now time.Time, review bool) (Parked, error) {
 	p := Parked{Reason: clip(oneLine(reason), 200), WaitingOn: strings.TrimSpace(waitingOn)}
 	var missing []string
 	if p.Reason == "" {
@@ -142,7 +149,14 @@ func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.
 		githubParkPRURL(e.URL) == "" && githubIssueURL(e.URL) == "" && strings.TrimSpace(until) == "" {
 		until = unobservedExternalWait.String()
 	}
-	at, err := parseParkUntil(until, now)
+	parse := parseParkUntil
+	if review {
+		parse = taskapp.ParseReviewParkUntil
+	}
+	at, err := parse(until, now)
+	if review && err == nil && at.After(now.Add(parkMax)) && (p.WaitingOn != parkDate || len(fields) != 0) {
+		return Parked{}, gate.ParkDeadlineExceeded()
+	}
 	if err != nil {
 		missing = append(missing, err.Error())
 	}
@@ -156,9 +170,6 @@ func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.
 	}
 	return p, nil
 }
-
-// reparkError refuses a repeated park with no Agent turn between.
-func reparkError(id string, parks int) error { return parkwatch.ReparkRefusal(id, parks) }
 
 // parkedAnswer is what task_review answers a park of task id under the guided policy.
 func parkedAnswer(id string, p Parked, loc *time.Location) string {

@@ -14,14 +14,3 @@ func ReparkRefusal(id string, parks int) error {
 func TargetSelfError(todoID, parkElse string) error {
 	return fmt.Errorf("parked is refused: evidence.url points to task %s's own Agent conversation. %s", todoID, parkElse)
 }
-
-// ProgressWarning renders the no-progress suffix for an unchanged wait reading.
-func ProgressWarning(count int, reminderOnly bool) string {
-	if count < 2 {
-		return ""
-	}
-	if reminderOnly {
-		return fmt.Sprintf("; No progress: %d consecutive identical results; change approach recommended. External event wait: reminder only, no hard re-park limit.", count)
-	}
-	return fmt.Sprintf("; No progress: %d consecutive identical results; change approach recommended. This task_review parked reason must differ from the previous reason. Agent turns do not reset this count.", count)
-}
