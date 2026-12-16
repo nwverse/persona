@@ -14,17 +14,17 @@ import (
 
 type refPromptHost struct{ dir string }
 
-func (refPromptHost) Store() Store                                   { return nil }
-func (refPromptHost) MachineID(context.Context) string               { return "m" }
-func (h refPromptHost) KnowledgeDir() string                         { return h.dir }
+func (refPromptHost) Store() Store                     { return nil }
+func (refPromptHost) MachineID(context.Context) string { return "m" }
+func (h refPromptHost) KnowledgeDir() string           { return h.dir }
 func (refPromptHost) MemoryContents(context.Context, []string) (map[string]string, error) {
 	return nil, nil
 }
-func (refPromptHost) Owner(context.Context) string                  { return "owner" }
-func (refPromptHost) Locale(context.Context) string                 { return "zh-Hans" }
-func (refPromptHost) Lang(context.Context) i18n.Lang                { return i18n.Lang("zh-Hans") }
-func (refPromptHost) Logf(string, ...any)                           {}
-func (refPromptHost) NewSessionID() string                           { return "s" }
+func (refPromptHost) Owner(context.Context) string   { return "owner" }
+func (refPromptHost) Locale(context.Context) string  { return "zh-Hans" }
+func (refPromptHost) Lang(context.Context) i18n.Lang { return i18n.Lang("zh-Hans") }
+func (refPromptHost) Logf(string, ...any)            {}
+func (refPromptHost) NewSessionID() string           { return "s" }
 func (refPromptHost) StartGuest(context.Context, string, string, string, string) error {
 	return nil
 }
@@ -32,7 +32,7 @@ func (refPromptHost) StartResearchGuest(context.Context, string, string, string,
 	return nil
 }
 func (refPromptHost) SendOnce(context.Context, string, string, string, string) error { return nil }
-func (refPromptHost) KnowsSession(context.Context, string, string, string) bool       { return false }
+func (refPromptHost) KnowsSession(context.Context, string, string, string) bool      { return false }
 func (refPromptHost) Audit(context.Context, string, string, assistantwire.LarkxDMGuestTurn, string) {
 }
 func (refPromptHost) SendAnswer(context.Context, string, string, string) error { return nil }
