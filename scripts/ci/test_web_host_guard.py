@@ -99,6 +99,58 @@ class WebHostTests(unittest.TestCase):
         new, kept = guard.page_entries(after, self.parse, owners, catalog)
         return guard.violations(old, new) or filters - kept
 
+    def test_banner_registration_needs_the_registry_and_both_hidden_defaults(self):
+        files = {path: (ROOT / path).read_text(encoding="utf-8") for path in (guard.CHROME, guard.parity.WEB)}
+        entry = "core/conversation.leader-timeline"
+        self.assertEqual(guard.banner_placements(lambda paths: files, self.parse).get("showLeaderTimeline"),
+                         (entry, "CONVERSATION_LEADER_TIMELINE"))
+        for path, old, new in (
+            (guard.parity.WEB, entry, "core/conversation.other"),
+            (guard.CHROME, "showLeaderTimeline: false", "showLeaderTimeline: true"),
+            (guard.CHROME, 'defaultVisibility: "hidden"', 'defaultVisibility: "pinned"'),
+            (guard.CHROME, "shown(CONVERSATION_LEADER_TIMELINE)", "shown(CONVERSATION_GOAL_BAR)"),
+        ):
+            with self.subTest(old=old):
+                changed = {**files, path: files[path].replace(old, new)}
+                self.assertNotIn("showLeaderTimeline", guard.banner_placements(lambda paths: changed, self.parse))
+
+    def test_banner_slots_count_passive_strips_and_keep_the_transcript_separate(self):
+        frame = CHAT + "ConversationFrame.tsx"
+        source = (ROOT / frame).read_text(encoding="utf-8")
+        for replacement in ("<ReleaseNotice />", "{active && <SyncStrip />}", "<div>New banner</div>"):
+            with self.subTest(replacement=replacement):
+                changed = source.replace("{children}", "{children}" + replacement)
+                self.assertIn("conversation-banners", str(self.page_diff({frame: source}, {frame: changed})))
+        for removed in ("leaderView && ", "(embedded || !leaderView.barHidden) && ", "chromePlacements.showRelationBar && "):
+            with self.subTest(removed=removed):
+                self.assertTrue(self.page_diff({frame: source}, {frame: source.replace(removed, "")}))
+        page = header() + 'const page = <div><Header />%s<div data-chat-pane>%s</div></div>'
+        before = {HOST: page % ('<aside title="Info">Info</aside>', "")}
+        after = {HOST: page % ('<aside className="compact" title="Details">Details</aside>', "<Paragraph />")}
+        self.assertFalse(self.page_diff(before, after))
+        self.assertTrue(self.page_diff(before, {HOST: page % ("<aside>Info</aside><Extra />", "")}))
+
+    def test_banner_conjunctions_do_not_split_alternatives_or_negations(self):
+        frame = CHAT + "ConversationFrame.tsx"
+        source = 'export function ConversationFrame() { return %s && <Notice /> }'
+        before = {frame: source % "enabled && !(busy && locked) && (embedded || !hidden)"}
+        stricter = source % "((embedded || !hidden) && enabled) && hasItems && !(busy && locked)"
+        self.assertFalse(self.page_diff(before, {frame: stricter}))
+        for exposed in ("enabled && !(busy && locked) && (embedded || !hidden || ready)",
+                        "enabled && !(busy && locked && ready) && (embedded || !hidden)",
+                        "enabled || !(busy && locked) && (embedded || !hidden)"):
+            with self.subTest(exposed=exposed):
+                self.assertTrue(self.page_diff(before, {frame: source % exposed}))
+
+    def test_frame_keeps_visibility_inherited_from_its_mount(self):
+        frame = CHAT + "ConversationFrame.tsx"
+        page = header(imports='import { ConversationFrame } from "./ConversationFrame";')
+        page += 'const page = %s<ConversationFrame />;'
+        source = 'export function ConversationFrame() { return enabled && <Notice /> }'
+        before = {HOST: page % "!embedded && ", frame: source}
+        after = {HOST: page % "", frame: source}
+        self.assertIn("conversation-banners", str(self.page_diff(before, after)))
+
     def test_workbench_selects_one_registered_preview_without_exempting_its_scene(self):
         path = "web/src/views/settings-v2/layout-workbench/preview/scenes/ChatScene.tsx"
         registry = (ROOT / guard.parity.WEB).read_text(encoding="utf-8")
@@ -136,10 +188,24 @@ class WebHostTests(unittest.TestCase):
             if slots.native_source(path) or not path.endswith(guard.discovery.SCRIPTS):
                 continue
             with self.subTest(path=path):
-                entries, _ = guard.page_entries({path: (ROOT / path).read_text(encoding="utf-8")}, self.parse, owners, catalog)
+                source = (ROOT / path).read_text(encoding="utf-8")
+                entries, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
                 surfaces = {entry.surface for entry in entries}
+                # Message renderers can compose content without owning an action. Require a real JSX mount.
+                mounts = {e["owner"] for e in self.parse(path, source)["entries"] if e["kind"] == "mount"}
                 for name in set.union(*roles.values()):
-                    self.assertIn(catalog.location(path, name), surfaces)
+                    if name in catalog.message_hosts.get(path, ()):
+                        self.assertIn(name, mounts)
+                    else:
+                        self.assertIn(catalog.location(path, name), surfaces)
+
+    def test_message_marks_cannot_borrow_a_placement_or_disguise_a_badge_as_prose(self):
+        for path in ("web/src/ui/MessageBody.tsx", "web/src/views/chat/MessageStream.tsx"):
+            before = {path: 'const Note = () => <span>Example</span>'}
+            for attr in ('data-badge="new"', 'role="status"', 'placementId={MESSAGE_ANSWER_BODY}'):
+                with self.subTest(path=path, attr=attr):
+                    self.assertTrue(self.page_diff(before, {path: before[path].replace("<span>", f"<span {attr}>")}))
+            self.assertFalse(self.page_diff(before, {path: 'const Note = () => <em className="prose">New text</em>'}))
 
     def test_conversation_marks_keep_their_projection_and_multiplicity(self):
         path = "web/src/views/ConversationRowDecorations.tsx"
