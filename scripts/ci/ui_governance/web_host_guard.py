@@ -33,6 +33,7 @@ LOCK = "web/package-lock.json"
 TYPESCRIPT = PARSER.resolve().parents[3] / "web/node_modules/typescript/lib/typescript.js"
 EXTENSIONS = (".tsx", ".ts", ".jsx", ".js")
 MAX_DEPTH = 6
+CHAT_PREVIEW = "web/src/views/settings-v2/layout-workbench/preview/scenes/ChatScene.tsx"
 
 
 @dataclass(frozen=True)
@@ -377,10 +378,17 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *, loc
                  if len(refs) == 1 and summaries[child]["entries"]}
     for path, module in summaries.items():
         existing = Counter()
+        previews = set()
         if previous and path in previous:
             prior = parse(path, previous[path])
             existing.update((item["local"], binding(path, prior, item["local"], prior_locate), item["condition"])
                             for item in prior["entries"] if item["kind"] == "mount")
+            if path == CHAT_PREVIEW and read:
+                regions = {item["preview"][0] for item in module["entries"] if item.get("preview")}
+                registry = read([parity.WEB]).get(parity.WEB) if regions else None
+                if registry:
+                    previews = set(parity.web_registry(source_without_comments(registry), regions))
+                    previews.difference_update(tuple(e["preview"]) for e in prior["entries"] if e.get("preview"))
         filters.update((path, value) for value in module["filters"])
         for item in module["entries"]:
             kind, local, target = item["kind"], item["local"], item["target"]
@@ -419,6 +427,10 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *, loc
                 if not any(e["owner"] == local and e["kind"] != "mount" for e in module["entries"]):
                     continue
                 kind = "control " + local
+            registered = kind == "opt-in preference"
+            if path == CHAT_PREVIEW and item.get("preview"):
+                kind = "preview choice"
+                registered = tuple(item["preview"]) in previews
             owner, mount = extracted.get(path, (path, {}))
             condition = " && ".join(filter(None, [mount.get("condition"), item["condition"]]))
             position = item["position"] or mount.get("position")
@@ -426,7 +438,7 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *, loc
             surface = (catalog.location(path, item["owner"]) or catalog.location(owner, mount.get("owner"))
                        or "Core UI in " + owner)
             entries.append(Entry(surface, label, bool(condition), path, item["line"],
-                                 registered=kind == "opt-in preference", condition=condition, via=(owner,)))
+                                 registered=registered, condition=condition, via=(owner,)))
     return entries, filters
 
 

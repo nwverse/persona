@@ -22,6 +22,10 @@ top-level Settings categories registered and check the route groups and recovery
 [Module classification](../../schema/module-classification.txt) identifies owners for migrations and
 launchers. It grants no exception.
 
+In the Web layout workbench, selecting a sample in the chat preview edits an existing placement.
+Check the selection handler, visibility gate, region and item ID together. A duplicate sample or
+a button that runs another action still counts as a new control.
+
 The following operations fall outside optional-entry review.
 
 - Atomic confirmation, cancellation, dismissal, form input, expand or collapse, plain copy, Back and Retry.

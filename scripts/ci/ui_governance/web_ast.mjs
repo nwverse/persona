@@ -229,6 +229,30 @@ function discover(source, imports, line, offers) {
     const condition = [visibility(node), guard && guard + "=" + compact(fields[guard])].filter(Boolean).join(" && ");
     entries.push({ kind, id: id || value, owner: supplier || ref(owner?.name), position, condition,
       target: operation(fields), local, line: line(node) });
+    if (kind === "button" && fields["data-ui-placement"]) entries.at(-1).preview = previewChoice(node, fields);
+  }
+  // The workbench renders a selectable sample of the registered entry.
+  // Keep the button in the comparison and distinguish direct selection from execution.
+  function previewChoice(node, fields) {
+    const click = fields.onClick, id = fields["data-ui-placement"];
+    if (!ts.isStringLiteralLike(id) || !click || !ts.isCallExpression(click) ||
+        ref(click.expression) !== "pickItem" || click.arguments.length !== 2 ||
+        !click.arguments.every(ts.isStringLiteralLike) || click.arguments[1].text !== id.text ||
+        ref(fields.type) !== "button" ||
+        opening(node).attributes.properties.some(p => !p.name?.text || (p.name.text.startsWith("on") && p.name.text !== "onClick"))) return;
+    const scene = ts.findAncestor(node, functionNode);
+    if (ref(scene?.name) !== "ChatScene" || imports.createPickItem?.[0] !== "../previewShared" ||
+        imports.createPickItem[1] !== "createPickItem") return;
+    const gate = ts.findAncestor(node, branch);
+    if (gate?.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken ||
+        !ts.isCallExpression(gate.left) || ref(gate.left.expression) !== "shown") return;
+    const { values } = scope(scene.body);
+    const picker = values.get("pickItem"), entry = values.get(ref(gate.left.arguments[0]));
+    if (!picker || compact(picker) !== "createPickItem(onSelectItem)" || !entry ||
+        !ts.isCallExpression(entry) || ref(entry.expression) !== "entryOf" || ref(entry.arguments[1]) !== id.text) return;
+    const region = unwrap(values.get(ref(entry.arguments[0])));
+    if (region && ts.isCallExpression(region) && ref(region.expression) === "regionsById.get" &&
+        ref(region.arguments[0]) === click.arguments[0].text) return [click.arguments[0].text, id.text];
   }
   function collection(node) {
     for (let p = node.parent; p; p = p.parent) {
