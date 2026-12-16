@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -86,6 +87,26 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 			}
 			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartOnWay(pt.TodoID) {
 				continue
+			}
+			// A personal stage deliberately has no terminal link. Once a terminal is
+			// requested, keep the normal interrupted-start checks below.
+			if pt.startAttempt == nil && startsWithPersonalAgent(pt) {
+				if !s.rolePipelineOn(ctx) {
+					continue
+				}
+				pipeline, err := s.loadRolePipeline(ctx, pt.TodoID)
+				if err != nil {
+					failures = append(failures, err)
+					continue
+				}
+				if pipeline != nil && pipeline.Current >= 0 && pipeline.Current < len(pipeline.Stages) &&
+					pipeline.Stages[pipeline.Current].PersonalAgent != nil {
+					// Even an empty turn is durable: it waits for the owner. An active stage
+					// with no turn stopped before ClaimTurn and has nothing to poll.
+					if pipeline.PersonalTurn != nil || !rolepipeline.PersonalStage(pipeline) {
+						continue
+					}
+				}
 			}
 			if pt.startAttempt != nil {
 				if todo, ok := s.todoNow(pt.TodoID); !ok || !todoWaitsForStart(todo, pt.startAttempt.Since) {

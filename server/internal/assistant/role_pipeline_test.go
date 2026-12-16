@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"maps"
 	"net/http"
@@ -1520,6 +1521,64 @@ func TestPersonalStageHandoffUsesExactConversationAndTurn(t *testing.T) {
 	}
 }
 
+func TestPersonalStagePlanRecoveryBeforeSend(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		claimed bool
+	}{
+		{"before_claim", false},
+		{"awaiting_owner", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			st := &pipelinePlanStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}, rp: newPipelineTestStore()}
+			s, _ := restartHubWithStore(t, st)
+			enablePipeline(t, s, nil)
+			e := &clubExtension{catalog: stageCatalog}
+			s.SetExtensions(e)
+			now := time.Now()
+			plan := &TaskPlan{ID: "plan_personal", Conversation: "conv1", State: planStarted, CreatedAt: now, UpdatedAt: now}
+			task := pendingRecoveryTask(t, s, plan.ID)
+			task.RolePipeline = &assistantwire.RolePipelinePlanSpec{Enabled: true, Stages: []assistantwire.RolePipelineStage{
+				{Role: "@codeinsight", Prompt: "find", PersonalAgent: &assistantwire.RolePersonalAgent{AccountID: "a", SessionKey: "old"}},
+				{Role: "@summarizer", Prompt: "summarize"},
+			}}
+			plan.Tasks = []PlanTask{task}
+			if err := s.savePlan(ctx, plan); err != nil {
+				t.Fatal(err)
+			}
+			todo := todoNow(s, task.TodoID)
+			p, err := s.createRolePipelineDocument(ctx, todo, assistantwire.RolePipelineStartRequest{Stages: task.RolePipeline.Stages}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.claimed {
+				if _, err := s.beginPersonalStage(ctx, todo, p, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restarted, hub := restartHubWithStore(t, st)
+			restarted.SetExtensions(e)
+			putTodo(restarted, todo)
+			if err := restarted.recoverTaskStarts(ctx, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			got := todoNow(restarted, todo.ID)
+			turn := mustRolePipeline(t, restarted, todo.ID).PersonalTurn
+			if tc.claimed {
+				if got.DoneAt != nil || got.StartError != "" || turn == nil || turn.ID != "" {
+					t.Fatalf("lost owner confirmation: done=%v error=%q turn=%+v", got.DoneAt, got.StartError, turn)
+				}
+			} else if got.DoneAt == nil || got.StartError != i18n.T(restarted.lang(ctx), "assistant-tasks.start_interrupted") || turn != nil {
+				t.Fatalf("expected interrupted start: done=%v error=%q turn=%+v", got.DoneAt, got.StartError, turn)
+			}
+			if len(startsOf(hub)) != 0 || len(e.argsOf(clubAgentSendTool)) != 0 || len(e.argsOf(clubAgentStartTool)) != 0 {
+				t.Fatal("recovery dispatched work without confirmation")
+			}
+		})
+	}
+}
+
 func TestPersonalStagePlanDefersTerminalUntilHandoff(t *testing.T) {
 	st := &pipelinePlanStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}, rp: newPipelineTestStore()}
 	s, _ := restartHubWithStore(t, st)
@@ -1546,12 +1605,31 @@ func TestPersonalStagePlanDefersTerminalUntilHandoff(t *testing.T) {
 	if len(p.StageSessions) != 0 || e.device != "" {
 		t.Fatal("unexpected terminal launch or originating device for background work")
 	}
+	// Restart before the first terminal is due. The fixture stores plans and pipelines only.
+	restarted, hub := restartHubWithStore(t, st)
+	restarted.SetExtensions(e)
+	putTodo(restarted, todoNow(s, id))
+	if err := restarted.recoverTaskStarts(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if todo := todoNow(restarted, id); todo.DoneAt != nil || todo.StartError != "" {
+		t.Fatalf("recovery failed a live personal stage: done=%v error=%q", todo.DoneAt, todo.StartError)
+	}
+	if saved := mustRolePipeline(t, restarted, id); saved.PersonalTurn == nil || saved.PersonalTurn.ID != p.PersonalTurn.ID {
+		t.Fatal("recovery lost the personal turn")
+	}
+	if len(startsOf(hub)) != 0 || len(e.argsOf(clubAgentSendTool)) != 1 {
+		t.Fatal("recovery dispatched work before the personal stage reported")
+	}
 	e.setRead(map[string]any{"session_key": "check", "state": "idle", "messages": []any{map[string]string{
 		"role": "assistant", "text": fmt.Sprintf(`{"turn":"%s","kind":"done","artifact_ref":"findings.md","summary":"missing check"}`, p.PersonalTurn.ID),
 	}}})
-	s.pollPersonalStages(ctx)
+	restarted.pollPersonalStages(ctx)
 	waitForCondition(t, 5*time.Second, "first terminal stage", func() bool {
-		p := mustRolePipeline(t, s, id)
+		p := mustRolePipeline(t, restarted, id)
 		return p.Current == 1 && len(p.StageSessions) == 1 && p.StageSessions[0].StageIndex == 1
 	})
+	if len(startsOf(hub)) != 1 || len(e.argsOf(clubAgentSendTool)) != 1 {
+		t.Fatal("expected one personal send and one terminal start after handoff")
+	}
 }
