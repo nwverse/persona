@@ -3,19 +3,18 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"net/url"
-	"slices"
-	"strconv"
-	"strings"
-	"time"
-	"unicode/utf8"
-
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // nextActorExternal is the evidence.next_actor of a wait on a third party, a system or a date: no owner action.
@@ -287,7 +286,6 @@ func (s *Service) resolveParkTarget(ctx context.Context, t Todo, e *ParkEvidence
 	}
 	return target, nil
 }
-
 func parkSessionRefs(t Todo) []SessionRef {
 	refs := make([]SessionRef, 0, len(t.Agents))
 	for _, a := range t.Agents {
@@ -298,7 +296,6 @@ func parkSessionRefs(t Todo) []SessionRef {
 	}
 	return refs
 }
-
 func verifyParkTarget(t Todo, target parkTarget) error {
 	if len(target.segments) == 0 {
 		return nil
@@ -338,7 +335,6 @@ func verifyParkTarget(t Todo, target parkTarget) error {
 	}
 	return nil
 }
-
 func verifyParkTab(todoID string, refs []SessionRef, path []string, lists machineSessions) error {
 	machine, space, slot := path[1], path[2], path[3]
 	if !slices.ContainsFunc(refs, func(ref SessionRef) bool { return ref.MachineID == machine }) {
@@ -368,7 +364,6 @@ func verifyParkTab(todoID string, refs []SessionRef, path []string, lists machin
 	}
 	return nil
 }
-
 func parkAgentTargetError(todoID string) error {
 	return parkwatch.TargetSelfError(todoID, parkElse)
 }
