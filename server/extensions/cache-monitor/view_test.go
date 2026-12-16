@@ -68,6 +68,37 @@ func TestLowHitLargeAnchoredPrefix(test *testing.T) {
 	if lowHitLarge(wire.MachineUsageEntry{}) {
 		test.Fatal("empty entry must not be low-hit")
 	}
+	// Boundary is strict: exactly 20% is not "below 20%".
+	if lowHitLarge(wire.MachineUsageEntry{Input: 400_000, CacheRead: 100_000}) {
+		test.Fatal("exactly 20% read share must not be low-hit")
+	}
+	if !lowHitLarge(wire.MachineUsageEntry{Input: 400_001, CacheRead: 100_000}) {
+		test.Fatal("just below 20% read share must be low-hit")
+	}
+	// First turn and zero-read large prompts are candidates by design even
+	// without a gap; the table must not claim they are a break.
+	firstTurn := wire.MachineUsageEntry{Input: 265_295, CacheRead: 0, CacheWrite: 0}
+	if !lowHitLarge(firstTurn) {
+		test.Fatal("zero-read large first turn is a low-hit candidate")
+	}
+	// A request that still writes cache can qualify (the classification is a
+	// read-share candidate, not a cache-write diagnostic).
+	writing := wire.MachineUsageEntry{Input: 272_617, CacheRead: 0, CacheWrite: 31_538}
+	if !lowHitLarge(writing) {
+		test.Fatal("large zero-read request with cache write is still a candidate")
+	}
+	// Input is net-new and already excludes cache reads: the floor is on
+	// Input alone, not on Input+CacheRead. A request with net-new input just
+	// under the floor stays excluded even if its read share is low.
+	subFloor := wire.MachineUsageEntry{Input: 99_000, CacheRead: 10_000}
+	if lowHitLarge(subFloor) {
+		test.Fatal("sub-floor net-new input must stay excluded")
+	}
+	// And a large-read request above the floor with a healthy share stays out.
+	halfCached := wire.MachineUsageEntry{Input: 100_488, CacheRead: 105_612}
+	if lowHitLarge(halfCached) {
+		test.Fatal("~51% read share must not be low-hit")
+	}
 
 	entries := []wire.MachineUsageEntry{
 		{Engine: "claude", AgeMs: 60_000, Input: 353_707, CacheRead: 28_638},

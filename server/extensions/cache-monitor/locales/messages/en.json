@@ -29,8 +29,8 @@
   "target": "90% cache hit target",
   "truncated": "Only the most recent steps are shown.",
   "unavailable": "Local cache usage is unavailable.",
-  "low_hits": "Low-hit large prompts",
+  "low_hits": "Low-hit large prompt candidates",
   "low_hit_prompts": "Low-hit prompts",
-  "low_hit_definition": "Large prompts (at least 100,000 uncached input tokens) whose cache reads cover less than 20% of the cacheable prompt. This catches anchored-prefix breakage where a small system/tools prefix is read but the history is billed fresh and no cache is written.",
-  "no_low_hits": "No low-hit large prompts in this window."
+  "low_hit_definition": "Candidate list, not a confirmed cache break or a billing claim. A step qualifies when its net-new uncached input (input_tokens, which already excludes cache reads) is at least 100,000 and cache reads are below 20% of input + cache reads + cache writes. First turns, zero-read requests and requests that still write cache can all qualify; combine this with gap/session continuity to distinguish a first turn from an anchored-prefix break.",
+  "no_low_hits": "No low-hit large prompt candidates in this window."
 }
