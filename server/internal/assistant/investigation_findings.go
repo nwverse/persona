@@ -418,9 +418,7 @@ func followUpFact(parent, target Todo) closeoutgate.FollowUp {
 	if target.Supervision != nil {
 		doneWhen, criteria = target.Supervision.DoneWhen, target.Supervision.Criteria
 	}
-	return closeoutgate.NewFollowUp(target.ID, parent.ID, target.PartOf, target.Title, target.Notes, target.DoneBy,
-		target.StartError, doneWhen, criteria, target.After, target.DoneAt, target.Cancelled(), target.isConcern(),
-		target.Supervision != nil && target.Supervision.Supervisor != "")
+	return closeoutgate.NewFollowUp(target.ID, parent.ID, target.PartOf, target.Title, target.Notes, target.DoneBy, target.StartError, doneWhen, criteria, target.After, target.DoneAt, target.Cancelled(), target.isConcern(), target.Supervision != nil && target.Supervision.Supervisor != "")
 }
 func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding) bool {
 	ids := f.Disposition.followUpIDs()
@@ -618,7 +616,6 @@ func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t T
 	return i18n.ErrEnglish("assistant-tasks.investigation_findings_open", i18n.Args{"findings": findings})
 }
 
-// investigationAggregateError returns the one-pass task_review closeout gap report.
 func (s *Service) investigationAggregateError(ctx context.Context, t Todo, v *Supervision, checks []ReviewCheck) error {
 	if v == nil || v.Investigation == nil {
 		return nil
@@ -656,8 +653,7 @@ func (s *Service) findingCloseoutFacts(ctx context.Context, t Todo, v *Supervisi
 				continue
 			}
 			fu := followUpFact(t, target)
-			b.FollowUp(id, true, target.DoneAt == nil, target.Supervision != nil && target.Supervision.Supervisor != "",
-				gate.Linked(t.ID, t.PartOf, target.PartOf, target.After), fu.HandoffBound(f.Next), fu.CompletedMet(f.Next))
+			b.FollowUp(id, true, target.DoneAt == nil, target.Supervision != nil && target.Supervision.Supervisor != "", gate.Linked(t.ID, t.PartOf, target.PartOf, target.After), fu.HandoffBound(f.Next), fu.CompletedMet(f.Next))
 		}
 	case d.NeedsUser != "":
 		b.Decision(s.investigationDecisionMatches(ctx, t, f, true))
@@ -788,7 +784,6 @@ func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t
 
 const reviewFindings = "findings"
 
-// autoBindFindingFollowUps repairs explicit follow_up_todo_id targets (#33522), outside the ledger lock.
 func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in *findingReview) {
 	if in == nil || parent.Supervision == nil || parent.Supervision.Investigation == nil {
 		return
@@ -823,16 +818,14 @@ func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in 
 	}
 }
 
-// recordCloseoutRejection counts one refusal for the health line/reminder.
 func (s *Service) recordCloseoutRejection(ctx context.Context, id, reason string, now time.Time) {
 	if reason = clipOneLine(reason, 500); reason == "" {
 		reason = "closeout check failed"
 	}
 	_, _, err := s.updateSupervisionAt(ctx, id, now, func(v *Supervision) bool {
 		if v.Investigation == nil {
-			v.Investigation = &investigationFindings{}
-		}
-		if v.Investigation.Rejections == nil {
+			v.Investigation = &investigationFindings{Rejections: &closeoutgate.Rejection{}}
+		} else if v.Investigation.Rejections == nil {
 			v.Investigation.Rejections = &closeoutgate.Rejection{}
 		}
 		v.Investigation.Rejections.Record(reason, now)
@@ -845,16 +838,14 @@ func (s *Service) recordCloseoutRejection(ctx context.Context, id, reason string
 func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *findingReview, checks []ReviewCheck, reviewer string, allowed func(Todo) bool) (string, error) {
 	var checkedAgents []TodoAgent
 	allowStale := false
-	if in != nil && !t.hasStaleInvestigationReport() && t.Supervision != nil && t.Supervision.Investigation != nil &&
-		t.Supervision.Investigation.Version > 0 && !t.Supervision.Investigation.current(t, t.Supervision) {
+	if in != nil && !t.hasStaleInvestigationReport() && t.Supervision != nil && t.Supervision.Investigation != nil && t.Supervision.Investigation.Version > 0 && !t.Supervision.Investigation.current(t, t.Supervision) {
 		checkedAgents, allowStale = s.investigationWorkerGone(ctx, t)
 	}
 	var problem error
 	var current Todo
 	var report *investigationFindings
 	var boundNotes []string
-	// Structural follow-up binding is independent of the ledger write lock.
-	if in != nil {
+	if in != nil { // structural follow-up binding runs outside the ledger write lock
 		s.autoBindFindingFollowUps(ctx, t, in)
 	}
 	_, _, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
@@ -925,8 +916,7 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 		return "", problem
 	}
 	for _, next := range boundNotes {
-		_, _ = s.appendFeed(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID,
-			map[string]string{"text": "主管结项时补入验收标准：" + next, "from": routedFromAssistant})
+		_, _ = s.appendFeed(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID, map[string]string{"text": "主管结项时补入验收标准：" + next, "from": routedFromAssistant})
 	}
 	if in == nil {
 		if report == nil {
@@ -1118,7 +1108,6 @@ func (s *Service) notifySupervisorInvestigationReviewBlocked(ctx context.Context
 	b.mu.Unlock()
 }
 
-// sweepCloseoutRejectionReminders sends the one-shot ten-minute nudge per refusal round (#33522).
 func (s *Service) sweepCloseoutRejectionReminders(ctx context.Context, now time.Time) {
 	if !s.supervise.closeoutRejectSweep.Allow(now, closeoutRejectSweepEvery) {
 		return
@@ -1133,8 +1122,7 @@ func (s *Service) sweepCloseoutRejectionReminders(ctx context.Context, now time.
 		if !due {
 			continue
 		}
-		sig := superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true, Key: rs.Key(), Detail: rs.Detail(),
-			To: s.todoReadySupervisor(ctx, s.settings(ctx), t)}
+		sig := superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true, Key: rs.Key(), Detail: rs.Detail(), To: s.todoReadySupervisor(ctx, s.settings(ctx), t)}
 		if !s.signalReplacing(nil, sig) {
 			continue
 		}
