@@ -1,0 +1,203 @@
+package usageattrib
+
+import (
+	"math"
+	"testing"
+	"time"
+)
+
+func at(hour int) time.Time {
+	return time.Date(2026, 12, 16, hour, 0, 0, 0, time.UTC)
+}
+
+func rec(source, key string, start time.Time, t Tokens) Record {
+	return Record{Source: source, DedupKey: key, Start: start, Tokens: t,
+		MachineID: "m1", SessionID: "s1", RequestID: "req-" + key, Association: AssocRequest}
+}
+
+func TestDeduplicateMirrorAndHighestObservation(t *testing.T) {
+	base := at(10)
+	records := []Record{
+		{Source: "transcript", DedupKey: "r1", Start: base, Tokens: Tokens{In: 100, Out: 10, CacheRead: 500, Requests: 1}},
+		// Magpie mirror of r1 must be removed and never add tokens.
+		{Source: "magpie_mirror", DedupKey: "m1", MirrorOf: "r1", Start: base, Tokens: Tokens{In: 100, Out: 10, CacheRead: 500, Requests: 1}},
+		// Same key repeated with a higher observed counter wins.
+		{Source: "transcript", DedupKey: "r2", Start: base.Add(time.Minute), Tokens: Tokens{In: 40, Out: 4, Requests: 1}},
+		{Source: "transcript", DedupKey: "r2", Start: base.Add(time.Minute), Tokens: Tokens{In: 80, Out: 8, Requests: 1}},
+	}
+	got, stats := Deduplicate(records)
+	if stats.Input != 4 || stats.Removed != 2 {
+		t.Fatalf("stats = %+v, want removed 2 (mirror + weaker duplicate)", stats)
+	}
+	if len(got) != 2 {
+		t.Fatalf("kept %d records, want 2: %+v", len(got), got)
+	}
+	var r2 *Record
+	for i := range got {
+		if got[i].DedupKey == "r2" {
+			r2 = &got[i]
+		}
+	}
+	if r2 == nil || r2.Tokens.In != 80 {
+		t.Fatalf("r2 did not keep highest observation: %+v", r2)
+	}
+}
+
+func TestDeduplicateOrphanMirrorCountsOnce(t *testing.T) {
+	r := Record{Source: "magpie_mirror", DedupKey: "m9", Start: at(9), Tokens: Tokens{In: 5, Requests: 1}}
+	got, stats := Deduplicate([]Record{r})
+	if stats.Removed != 0 || len(got) != 1 {
+		t.Fatalf("orphan mirror must remain as sole evidence: %+v %+v", got, stats)
+	}
+}
+
+func TestAttributeUniqueAndReasons(t *testing.T) {
+	start := at(10)
+	bindings := []Binding{
+		{TodoID: "t-parent", MachineID: "m1", SessionID: "s1", Start: start.Add(-time.Hour), End: start.Add(2 * time.Hour)},
+	}
+	records := []Record{
+		// Unique hit.
+		rec("transcript", "a", start, Tokens{In: 10}),
+		// Outside interval -> no binding.
+		rec("transcript", "b", start.Add(3*time.Hour), Tokens{In: 20}),
+		// Summary only -> summary_only even inside interval.
+		{Source: "manager", DedupKey: "c", Start: start, Tokens: Tokens{In: 30}, SummaryOnly: true},
+		// Explicit source verdict of absent correlation receipt -> missing_evidence.
+		{Source: "native_agy", DedupKey: "d", Start: start, MachineID: "m1", SessionID: "s1", MissingEvidence: true, Tokens: Tokens{In: 40}},
+		// Aggregated machine/time bucket without session identity -> weak machine_time attribution.
+		{Source: "machine_usage", DedupKey: "e", Start: start, MachineID: "m1", Association: AssocMachineTime, Tokens: Tokens{In: 50}},
+	}
+	results := Attribute(records, bindings)
+	byKey := map[string]Result{}
+	for _, r := range results {
+		byKey[r.Record.DedupKey] = r
+	}
+	if byKey["a"].Reason != ReasonAttributed || byKey["a"].TodoID != "t-parent" {
+		t.Fatalf("a = %+v", byKey["a"])
+	}
+	if byKey["a"].MatchLevel != MatchRequest {
+		t.Fatalf("a match level = %q, want request", byKey["a"].MatchLevel)
+	}
+	if byKey["b"].Reason != ReasonNoBinding {
+		t.Fatalf("b = %+v", byKey["b"])
+	}
+	if byKey["c"].Reason != ReasonSummaryOnly {
+		t.Fatalf("c = %+v", byKey["c"])
+	}
+	if byKey["d"].Reason != ReasonMissingEvidence {
+		t.Fatalf("d = %+v", byKey["d"])
+	}
+	if byKey["e"].Reason != ReasonAttributed || byKey["e"].MatchLevel != MatchMachineTime {
+		t.Fatalf("e = %+v", byKey["e"])
+	}
+}
+
+func TestAttributeMachineTimeMultiBinding(t *testing.T) {
+	start := at(10)
+	bindings := []Binding{
+		{TodoID: "t1", MachineID: "m1", Start: start.Add(-time.Hour), End: start.Add(time.Hour)},
+		{TodoID: "t2", MachineID: "m1", Start: start.Add(-time.Hour), End: start.Add(time.Hour)},
+	}
+	r := Record{Source: "machine_usage", DedupKey: "z", Start: start, MachineID: "m1"}
+	res := Attribute([]Record{r}, bindings)[0]
+	if res.Reason != ReasonMultiBinding || len(res.Candidates) != 2 {
+		t.Fatalf("res = %+v", res)
+	}
+}
+
+func TestAttributeMultiBindingNeverSplit(t *testing.T) {
+	start := at(10)
+	bindings := []Binding{
+		{TodoID: "t1", MachineID: "m1", SessionID: "s1", Start: start.Add(-time.Hour), End: start.Add(time.Hour)},
+		{TodoID: "t2", MachineID: "m1", SessionID: "s1", Start: start.Add(-time.Hour), End: start.Add(time.Hour)},
+	}
+	r := rec("transcript", "x", start, Tokens{In: 100})
+	res := Attribute([]Record{r}, bindings)[0]
+	if res.Reason != ReasonMultiBinding || len(res.Candidates) != 2 {
+		t.Fatalf("res = %+v", res)
+	}
+}
+
+func TestBindingHalfOpenInterval(t *testing.T) {
+	b := Binding{Start: at(10), End: at(11)}
+	if !b.Contains(at(10)) {
+		t.Fatal("start must be included")
+	}
+	if b.Contains(at(11)) {
+		t.Fatal("end must be excluded")
+	}
+	if b.Contains(at(9)) {
+		t.Fatal("before start excluded")
+	}
+}
+
+func TestReconcileClosesExactly(t *testing.T) {
+	start := at(10)
+	bindings := []Binding{{TodoID: "t1", MachineID: "m1", SessionID: "s1", Start: start.Add(-time.Hour), End: start.Add(time.Hour)}}
+	records := []Record{
+		rec("transcript", "a", start, Tokens{In: 100, CacheRead: 500, CacheWrite: 10, Out: 20, Requests: 1}),
+		rec("transcript", "b", start.Add(2*time.Hour), Tokens{In: 50, CacheRead: 0, Out: 5, Requests: 1}),
+		{Source: "manager", DedupKey: "c", Start: start, SummaryOnly: true, Tokens: Tokens{In: 25, Out: 5}},
+	}
+	results := Attribute(records, bindings)
+	rec2 := Reconcile(results)
+	if !rec2.Reconciled {
+		t.Fatalf("reconciliation not closed: %+v", rec2.ByType)
+	}
+	var in TypePartition
+	for _, p := range rec2.ByType {
+		if p.TokenType == "in" {
+			in = p
+		}
+		if p.Diff != 0 {
+			t.Fatalf("type %s diff %d", p.TokenType, p.Diff)
+		}
+	}
+	if in.SourceTotal != 175 || in.Attributed != 100 || in.Unattributed != 75 {
+		t.Fatalf("in partition wrong: %+v", in)
+	}
+}
+
+func TestRatesZeroDenominatorAndLayers(t *testing.T) {
+	tasks := []TaskFacts{
+		{FirstAcceptanceExists: true, FirstPassed: true},
+		{FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 1, Handoffs: 1, UpgradeResolutionKnown: true, UpgradeResolved: true},
+		{FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 2},
+		{FirstAcceptanceExists: false},
+	}
+	r := SummarizeRates(tasks)
+	if r.FirstPassRate.Numerator != 1 || r.FirstPassRate.Denominator != 3 {
+		t.Fatalf("first pass %+v", r.FirstPassRate)
+	}
+	if got := *r.FirstPassRate.Value; math.Abs(got-1.0/3.0) > 1e-9 {
+		t.Fatalf("first pass value %v", got)
+	}
+	if r.ReworkRate.Numerator != 2 || r.ReworkRate.Denominator != 3 {
+		t.Fatalf("rework %+v", r.ReworkRate)
+	}
+	if r.UpgradeResolutionRate.Numerator != 1 || r.UpgradeResolutionRate.Denominator != 1 {
+		t.Fatalf("upgrade %+v", r.UpgradeResolutionRate)
+	}
+	if r.RouteFulfillmentRate.Value != nil {
+		t.Fatal("zero targeted denominator must be null")
+	}
+}
+
+func TestMissingRatesNullWhenExpectedZero(t *testing.T) {
+	rates := MissingRates(map[string]int{"served_model": 0}, MissingFields{ServedModel: 0})
+	for _, r := range rates {
+		if r.Field == "served_model" && r.Rate != nil {
+			t.Fatalf("expected null rate, got %v", *r.Rate)
+		}
+	}
+}
+
+func TestQuantileNearestRank(t *testing.T) {
+	if got := Quantile([]int64{10, 20, 30, 40}, 0.5); got != 20 && got != 30 {
+		t.Fatalf("p50 = %d", got)
+	}
+	if got := Quantile(nil, 0.95); got != 0 {
+		t.Fatalf("empty quantile = %d", got)
+	}
+}

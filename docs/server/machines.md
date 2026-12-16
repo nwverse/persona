@@ -496,6 +496,35 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   The routes are not open to extension tokens or read-only sessions: project names and places are more than
   counts.
 
+### Task outcomes (#33440)
+
+The dispatch work needs task-level usage and model evidence without a second ledger. `GET /api/v1/usage/task-outcomes`,
+`/task-outcomes/detail` and `/coverage-gaps` project the **same `machine_usage` rows** the usage page reads into tasks
+and report the reconciliation. They are owner-only and are off by default behind `assistant.usage_task_outcomes`
+(the hub registers the setting into `GET /api/v1/assistant`; with it off an authorised direct call answers 404). Only
+`days=1|3|7` are accepted, in the owner's zone.
+
+- **Binding intervals**: every `todo_agents` link is a half-open interval `[linked_at, min(released_at, dismissed_at))`
+  (open when both are absent). A stored row carries no session id, so attribution first tries machine+session when a
+  record has one and otherwise falls back to machine+time; a bucket is attributed only when exactly one distinct todo
+  covers its start. Records matching several todos are `multi_binding` and are never split; no match is `no_binding`;
+  unsplittable totals are `summary_only`; a source that explicitly lacks the correlation receipt is
+  `missing_evidence`.
+- **Reconciliation**: for every token kind, `source_total = attributed + unattributed` with a zero `diff`; the answer
+  carries the per-reason partitions. A web view must not publish task cost conclusions while `reconciled` is false.
+- **Rates**: first-pass, rework, upgrade-resolution and route-fulfilment rates carry numerator/denominator and a null
+  value at denominator zero. Durations and review/rework/escalation counts come from the existing supervision ledger and
+  `session_work_events` (`task_reviewed`, `rework_escalated`, `todo_reopened`, `handoff_taken`); events are retained 30
+  days, which covers the 1/3/7-day windows.
+- **Evidence gaps**: `machine_usage` stores the Agent-reported model but no same-request served model/effort and no
+  cost, so those fields are null and appear in `field_missing_rates`; native Antigravity step rows without a
+  correlation receipt are a `known_missing`/`unknown` coverage gap that is never added to the total. Magpie is only a
+  verification mirror and is deduplicated, never metered twice.
+- **Limits in v1**: aggregated buckets are the finest stored fact (request-level rows need the dispatch slice's
+  same-request evidence); task type/complexity/drill classification and per-attempt `action_key` arrive with the plan
+  and dispatch assembly, so they are `unknown` until then. The full wire contract lives in the dispatch scratch
+  `usage-contract.md` v1.1 and the route shapes are in `docs/protocol/protocol.md`.
+
 ### Backfill
 
 The history starts the day the manager began keeping it; the days before are only in the transcripts on each computer. Once a computer (#9484, `node/usage_backfill.go`,

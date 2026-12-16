@@ -1,0 +1,282 @@
+package devices
+
+import (
+	"context"
+	"sort"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/usageattrib"
+)
+
+// taskWireFromFacts maps the core facts + per-task aggregate to the contract
+// v1.1 task element. Fields without evidence stay nil/zero rather than guessed.
+func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, b taskFactsBundle) devicewire.UsageTask {
+	t := b.todos[f.TodoID]
+	status := "delivered"
+	if t.DoneAt == nil {
+		status = "open"
+	}
+	tw := devicewire.UsageTask{
+		TodoID:            f.TodoID,
+		Title:             f.Title,
+		TaskType:          "unknown", // classification arrives with the dispatch/plan slice
+		Complexity:        "unknown",
+		Nature:            "unknown", // drill marker is not yet a durable field here
+		Status:            status,
+		DurationSeconds:   f.DurationSeconds,
+		ActiveDurationSec: f.ActiveSeconds,
+		ChildTodoIDs:      []string{},
+		Attempts:          f.Attempts,
+		Requests:          f.Requests,
+		Tokens:            tokToWire(f.Tokens),
+		FamilyTokens:      tokToWire(f.FamilyTokens),
+		Models:            []devicewire.UsageTaskModel{},
+		Outcome: devicewire.UsageTaskOutcome{
+			FirstPass:       f.FirstPassed,
+			QualityReworks:  f.QualityReworks,
+			Retries:         f.Retries,
+			Upgrades:        f.Upgrades,
+			Handoffs:        f.Handoffs,
+			AcceptanceState: acceptanceState(status, f.FirstAcceptanceExists, f.FirstPassed),
+			AcceptanceCount: f.AcceptanceCount,
+		},
+		MissingFields: devicewire.UsageTaskMissingFields{
+			ServedModel: agg.missing.ServedModel, ServedEffort: agg.missing.ServedEffort,
+			Classification: agg.missing.Classification, Acceptance: agg.missing.Acceptance,
+			ParentLink: agg.missing.ParentLink, Cache: agg.missing.Cache, Cost: agg.missing.Cost,
+		},
+	}
+	if f.FirstDeliveredAt > 0 {
+		tw.FirstDeliveredAt = time.Unix(f.FirstDeliveredAt, 0).UTC().Format(time.RFC3339)
+	}
+	if f.DispatchedAt > 0 {
+		tw.DispatchedAt = time.Unix(f.DispatchedAt, 0).UTC().Format(time.RFC3339)
+	}
+	if f.ParentTodoID != "" {
+		p := f.ParentTodoID
+		tw.ParentTodoID = &p
+	}
+	if f.UpgradeResolutionKnown {
+		r := f.UpgradeResolved
+		tw.Outcome.UpgradeResolved = &r
+	}
+	modelAggs := make([]*modelAgg, 0, len(agg.models))
+	for _, m := range agg.models {
+		modelAggs = append(modelAggs, m)
+	}
+	sort.Slice(modelAggs, func(i, j int) bool {
+		if modelAggs[i].key.servedModel != modelAggs[j].key.servedModel {
+			return modelAggs[i].key.servedModel < modelAggs[j].key.servedModel
+		}
+		return modelAggs[i].key.requestedModel < modelAggs[j].key.requestedModel
+	})
+	for _, m := range modelAggs {
+		tw.Models = append(tw.Models, modelToWire(m))
+	}
+	return tw
+}
+
+func acceptanceState(status string, exists, passed bool) string {
+	if status == "open" || !exists {
+		return "open"
+	}
+	if passed {
+		return "accepted"
+	}
+	return "rework"
+}
+
+func modelToWire(m *modelAgg) devicewire.UsageTaskModel {
+	w := devicewire.UsageTaskModel{
+		RequestedModel:  m.key.requestedModel,
+		RequestedEffort: m.key.requestedEffort,
+		Evidence:        m.key.evidence,
+		Requests:        m.requests,
+		Tokens:          tokToWire(m.tokens),
+	}
+	if m.key.servedModel != "" {
+		s := m.key.servedModel
+		w.ServedModel = &s
+	}
+	if m.key.servedEffort != "" {
+		e := m.key.servedEffort
+		w.ServedEffort = &e
+	}
+	return w
+}
+
+// buildTaskDetail returns the single-task drill-down. The current source has
+// bucket-level rows only, so requests[] is populated from attributed buckets
+// as safe evidence rows (request_id empty for aggregated facts); request-level
+// rows arrive when the dispatch slice persists same-request evidence.
+func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTaskQuery, from, to time.Time) (devicewire.UsageTaskDetail, error) {
+	st := d.opts.Store.(usageTaskStore)
+	out := devicewire.UsageTaskDetail{
+		SchemaVersion: 1, TodoID: todoID,
+		CutoffAt: usageattrib.RFC3339(time.Now().UTC()),
+		Attempts: []devicewire.UsageAttempt{}, Requests: []devicewire.UsageRequest{},
+		Events: []devicewire.UsageTaskEvent{},
+		Page:   devicewire.UsagePage{Limit: 200},
+	}
+	_, bindings, results, _, _, err := d.loadAttribution(ctx, q, from, to)
+	if err != nil {
+		return out, err
+	}
+	fb, err := d.loadTaskFacts(ctx, st, from, to)
+	if err != nil {
+		return out, err
+	}
+	agg := &taskUsageAgg{models: map[modelKey]*modelAgg{}}
+	for _, res := range results {
+		if res.Reason != usageattrib.ReasonAttributed || res.TodoID != todoID {
+			continue
+		}
+		agg.tokens.Add(res.Record.Tokens)
+		agg.requests += res.Record.Tokens.Requests
+		agg.attempts++
+		out.Requests = append(out.Requests, bucketToRequest(res))
+	}
+	f := buildTaskFacts(todoID, *agg, fb)
+	out.Task = d.taskWireFromFacts(f, agg, fb)
+	out.Attempts = attemptsFromBindings(todoID, bindings, results)
+	out.Events = eventsForTask(todoID, fb)
+	return out, nil
+}
+
+func bucketToRequest(res usageattrib.Result) devicewire.UsageRequest {
+	r := res.Record
+	w := devicewire.UsageRequest{
+		Source:          r.Source,
+		StartedAt:       usageattrib.RFC3339(r.Start),
+		Tokens:          tokToWire(r.Tokens),
+		RequestedModel:  r.RequestedModel,
+		RequestedEffort: r.RequestedEffort,
+		Evidence:        string(r.Evidence),
+		Attribution:     string(res.MatchLevel),
+	}
+	if r.RequestID != "" {
+		w.RequestID = r.RequestID
+	}
+	if !r.End.IsZero() {
+		w.EndedAt = usageattrib.RFC3339(r.End)
+	}
+	if r.ServedModel != "" {
+		s := r.ServedModel
+		w.ServedModel = &s
+	}
+	if r.ServedEffort != "" {
+		e := r.ServedEffort
+		w.ServedEffort = &e
+	}
+	return w
+}
+
+func attemptsFromBindings(todoID string, bindings []usageattrib.Binding, results []usageattrib.Result) []devicewire.UsageAttempt {
+	type acc struct {
+		ordinal int
+		start   time.Time
+		end     time.Time
+		machine string
+		tokens  usageattrib.Tokens
+	}
+	byOrd := map[int]*acc{}
+	for _, b := range bindings {
+		if b.TodoID != todoID {
+			continue
+		}
+		a := byOrd[b.AttemptOrdinal]
+		if a == nil {
+			a = &acc{ordinal: b.AttemptOrdinal, start: b.Start, end: b.End, machine: b.MachineID}
+			byOrd[b.AttemptOrdinal] = a
+		}
+	}
+	for _, res := range results {
+		if res.Reason != usageattrib.ReasonAttributed || res.TodoID != todoID {
+			continue
+		}
+		a := byOrd[res.Attempt]
+		if a != nil {
+			a.tokens.Add(res.Record.Tokens)
+		}
+	}
+	out := make([]devicewire.UsageAttempt, 0, len(byOrd))
+	for _, a := range byOrd {
+		out = append(out, devicewire.UsageAttempt{
+			Ordinal: a.ordinal, Phase: "initial",
+			StartedAt: usageattrib.RFC3339(a.start), EndedAt: usageattrib.RFC3339(a.end),
+			Machine: devicewire.UsageMachineRef{ID: a.machine},
+			Tokens:  tokToWire(a.tokens),
+		})
+	}
+	return out
+}
+
+func eventsForTask(todoID string, b taskFactsBundle) []devicewire.UsageTaskEvent {
+	out := []devicewire.UsageTaskEvent{}
+	for _, e := range b.events {
+		if eventTodo(e) != todoID {
+			continue
+		}
+		out = append(out, devicewire.UsageTaskEvent{
+			At: usageattrib.RFC3339(e.At), Kind: e.Kind, Detail: e.Detail,
+		})
+	}
+	return out
+}
+
+// buildCoverageGaps reports evidence gaps. With the current stored source the
+// concrete known gap is served-model/effort: machine_usage rows carry only the
+// agent-reported model, never same-request served evidence. We report the
+// field missing rates over the window's attributed universe and an explicit
+// native-AGY unknown gap only when AGY rows exist without correlation.
+func (d *Devices) buildCoverageGaps(ctx context.Context, q usageTaskQuery, from, to time.Time, loc *time.Location) (devicewire.UsageCoverageGaps, error) {
+	out := devicewire.UsageCoverageGaps{
+		SchemaVersion:     1,
+		Window:            taskWindow(q.Days, loc, from, to),
+		CutoffAt:          usageattrib.RFC3339(time.Now().UTC()),
+		Gaps:              []devicewire.UsageCoverageGap{},
+		FieldMissingRates: []devicewire.UsageMissingRate{},
+	}
+	if _, ok := d.opts.Store.(usageTaskStore); !ok {
+		return out, nil
+	}
+	records, _, _, _, _, err := d.loadAttribution(ctx, q, from, to)
+	if err != nil {
+		return out, err
+	}
+	expected := map[string]int{
+		"served_model": 0, "served_effort": 0, "classification": 0,
+		"acceptance": 0, "parent_link": 0, "cache": 0, "cost": 0,
+	}
+	var missing usageattrib.MissingFields
+	agyUnknown := false
+	for _, r := range records {
+		expected["served_model"]++
+		expected["served_effort"]++
+		expected["cost"]++
+		if r.ServedModel == "" {
+			missing.ServedModel++
+		}
+		if r.ServedEffort == "" {
+			missing.ServedEffort++
+		}
+		missing.Cost++ // no cost evidence is stored today
+		if r.Agent == "agy" {
+			agyUnknown = true
+		}
+	}
+	rates := usageattrib.MissingRates(expected, missing)
+	for _, r := range rates {
+		out.FieldMissingRates = append(out.FieldMissingRates, devicewire.UsageMissingRate{
+			Field: r.Field, Expected: r.Expected, Missing: r.Missing, Rate: r.Rate,
+		})
+	}
+	if agyUnknown {
+		out.Gaps = append(out.Gaps, devicewire.UsageCoverageGap{
+			Source: "native_agy", Kind: "served_model_missing",
+			Status: "known_missing", EstimateBasis: "stored_agy_step_rows_without_correlation",
+		})
+	}
+	return out, nil
+}
