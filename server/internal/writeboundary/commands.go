@@ -709,14 +709,15 @@ func refList(args []string, shortListChars string, extras []string, allowTagAnno
 				hasPositional = true
 			}
 			return !hasPositional || list
-		case "--color", "--no-color":
+		case "--color", "--no-color", "-i", "--ignore-case", "--no-abbrev", "--no-column", "--omit-empty":
 		case "--format", "--sort":
 			if i+1 >= len(args) {
 				return false
 			}
 			i++
 		default:
-			if allShortFlagsIn(arg, shortListChars) || slices.Contains(extras, arg) || (allowTagAnnotation && tagListNFlag(arg)) {
+			if (allShortFlagsIn(arg, shortListChars+"i") && strings.ContainsAny(arg[1:], shortListChars)) ||
+				slices.Contains(extras, arg) || (allowTagAnnotation && tagListNFlag(arg)) {
 				list = true
 				continue
 			}
@@ -724,6 +725,8 @@ func refList(args []string, shortListChars string, extras []string, allowTagAnno
 			switch flag {
 			case "--merged", "--no-merged", "--contains", "--no-contains", "--points-at":
 				list = true
+				continue
+			case "--abbrev", "--column":
 				continue
 			case "--format", "--sort", "--color":
 				if inline {
@@ -745,7 +748,19 @@ func readOnlyGH(words []shellWord) bool {
 	}
 	args := wordValues(words)
 	if args[0] == "api" {
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			return true
+		}
 		return shellread.GitHubQuery(args)
+	}
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "--help" || args[0] == "-h") {
+		return true
+	}
+	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+		switch args[0] {
+		case "pr", "issue", "repo", "run", "workflow", "release", "search", "auth", "label", "gist", "status":
+			return true
+		}
 	}
 	isRunList := len(args) >= 2 && args[0] == "run" && args[1] == "list"
 	for _, arg := range args[1:] {
@@ -792,11 +807,11 @@ func readOnlyUtility(command string, args []shellWord) bool {
 	case "rg":
 		return readOnlyGrepArgs(values)
 	case "sort":
-		_, ok := fileOperandsWithArgs(args, "bcdfghiMmnRrsuVz", "kt", []string{
+		_, ok := fileOperandsWithArgs(args, "bCcdfghiMmnRrsuVz", "ktS", []string{
 			"--reverse", "--unique", "--numeric-sort", "--version-sort", "--human-numeric-sort",
 			"--general-numeric-sort", "--ignore-case", "--ignore-leading-blanks", "--dictionary-order",
-			"--month-sort", "--stable", "--zero-terminated", "--check",
-		}, []string{"--key", "--field-separator"})
+			"--month-sort", "--stable", "--zero-terminated", "--check", "--merge",
+		}, []string{"--key", "--field-separator", "--parallel", "--buffer-size", "--batch-size", "--sort"})
 		return ok
 	case "uniq":
 		paths, ok := uniqReadOnlyOperands(args)
@@ -848,6 +863,10 @@ func uniqReadOnlyOperands(args []shellWord) ([]shellWord, bool) {
 					if inline && val != "none" && val != "prepend" && val != "separate" {
 						return nil, false
 					}
+				case "--group":
+					if inline && val != "separate" && val != "prepend" && val != "append" && val != "both" {
+						return nil, false
+					}
 				case "--skip-fields", "--skip-chars", "--check-chars":
 					if inline {
 						if val == "" {
@@ -889,12 +908,17 @@ func uniqReadOnlyOperands(args []shellWord) ([]shellWord, bool) {
 }
 
 func readOnlyGrepArgs(args []string) bool {
+	const rgShortBool = "nNHIisSFvwxcloqUPua0bp.Lhz"
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			return true
 		}
 		if arg == "-e" || arg == "--regexp" {
+			i++
+			continue
+		}
+		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && arg[len(arg)-1] == 'e' && allShortFlagsIn(arg[:len(arg)-1], rgShortBool) {
 			i++
 			continue
 		}
