@@ -404,15 +404,25 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 						return false
 					}
 				case "diff", "diff-tree", "diff-index", "diff-files":
-					if flag == "--word-diff-regex" && !hasVal {
-						if j+1 >= len(rest) {
-							return false
+					switch flag {
+					case "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws":
+						if !hasVal {
+							if j+1 >= len(rest) {
+								return false
+							}
+							j++
 						}
-						j++
+					case "--diff-merges":
+						if sub == "diff-tree" && !hasVal {
+							if j+1 >= len(rest) {
+								return false
+							}
+							j++
+						}
 					}
 				case "range-diff":
 					switch flag {
-					case "--word-diff-regex", "--creation-factor", "--diff-merges":
+					case "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--creation-factor", "--diff-merges":
 						if !hasVal {
 							if j+1 >= len(rest) {
 								return false
@@ -430,7 +440,7 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 							}
 							j++
 						}
-					case "--committer", "--word-diff-regex":
+					case "--committer", "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--diff-merges", "--exclude":
 						if sub != "shortlog" && !hasVal {
 							if j+1 >= len(rest) {
 								return false
@@ -440,7 +450,17 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 					}
 				case "rev-list":
 					switch flag {
-					case "--grep", "--author", "--committer", "--since", "--after", "--until", "--before", "--format", "--max-count", "--skip":
+					case "--grep", "--author", "--committer", "--since", "--after", "--until", "--before", "--format", "--max-count", "--skip", "--date", "--exclude":
+						if !hasVal {
+							if j+1 >= len(rest) {
+								return false
+							}
+							j++
+						}
+					}
+				case "describe":
+					switch flag {
+					case "--match", "--exclude":
 						if !hasVal {
 							if j+1 >= len(rest) {
 								return false
@@ -496,7 +516,7 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 						if ch == 'o' || ch == 'O' || ch == 'x' {
 							return false
 						}
-						if ch == 'G' || ch == 'S' {
+						if ch == 'G' || ch == 'S' || (ch == 'I' && sub != "rev-list") {
 							if k == len(bundle)-1 {
 								if j+1 >= len(rest) {
 									return false
@@ -524,7 +544,16 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 						if ch == 'S' || ch == 'o' || ch == 'x' {
 							return false
 						}
-						if ch == 'L' || ch == 'C' || ch == 'M' {
+						if ch == 'L' {
+							if k == len(bundle)-1 {
+								if j+1 >= len(rest) {
+									return false
+								}
+								j++
+							}
+							break
+						}
+						if ch == 'C' || ch == 'M' {
 							break
 						}
 					}
