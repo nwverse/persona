@@ -706,9 +706,16 @@ func (n *Node) portDial(ctx context.Context, params json.RawMessage) (any, error
 		}
 	}
 	if link {
-		relay := n.screenLinks().Open(p.Pair, c) // the session owns Screen Sharing's connection from here
-		n.streams.Start(p.ID, relay)
-		return map[string]any{"link": 1}, nil
+		// The hub can disable sessions while the TCP dial is in flight.
+		n.linksMu.Lock()
+		links := n.screenLinks()
+		if links != nil {
+			relay := links.Open(p.Pair, c)
+			n.linksMu.Unlock()
+			n.streams.Start(p.ID, relay)
+			return map[string]any{"link": 1}, nil
+		}
+		n.linksMu.Unlock()
 	}
 	if tcp, ok := c.(streams.HalfCloseConn); ok && p.StreamVersion == devicewire.PortStreamHalfCloseV1 {
 		n.streams.StartHalfClose(p.ID, tcp, true)
@@ -722,7 +729,7 @@ func (n *Node) portDial(ctx context.Context, params json.RawMessage) (any, error
 // its current video channel. Nothing is dialed or started; the relay must send the session's token first. session_gone
 // when there is no such session (or no live video in it): the phone starts over.
 func (n *Node) reattachScreen(id, pair string, video bool) (any, error) {
-	s := n.screenLinks().Get(pair)
+	s := n.screenSession(pair)
 	if s == nil || (video && !s.HasVideo()) {
 		return nil, &rpc.Error{Code: "session_gone", Message: "no live screen session for this pair"}
 	}

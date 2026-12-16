@@ -633,6 +633,7 @@ type Node struct {
 	screens     *screenLogins
 	screenStart func(ctx context.Context, id, pair string, keepAwake, link, x264 bool, done func()) (linked bool, err error)
 	links       screenport.Links
+	linksMu     sync.Mutex // serialize session admission with module shutdown
 	// inputs: pixel scrolling (#7775, inputhelper.go): on a Mac, each paired 5900 stream is read for the phone's scroll
 	// records, which go to Persona Input. nil elsewhere: the streams pass as they come.
 	inputs *screenInputs
@@ -855,6 +856,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.netTunnels.reset()
 	defer n.netTunnels.reset()
 	defer n.preview.Close()
+	defer n.endScreenLinks()
 	defer n.streams.CloseAll()
 	defer n.mfUps.abortAll()
 	defer n.archiveStreams.closeAll()

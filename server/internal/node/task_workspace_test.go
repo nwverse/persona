@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
@@ -785,4 +786,31 @@ type workspaceJournal struct {
 	LocalGitIdentity     string            `json:"local_git_identity,omitempty"`
 	SharedGitIdentities  map[string]string `json:"shared_git_identities,omitempty"`
 	LastGitStderrSummary string            `json:"last_git_stderr_summary,omitempty"`
+}
+
+func TestModuleSwitchPreservesWorkspaceAndClaim(t *testing.T) {
+	old := hubModules.Swap(nil)
+	t.Cleanup(func() { hubModules.Store(old) })
+	home := workspaceTemp(t)
+	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
+	req := taskworkspace.Request{WorkspaceID: "ws_keep", OperationID: "op_keep", UseID: "launch_keep", Plan: workspacePlan(t, home, repository.LayoutContainer)}
+	if got := workspaceCall(t, n, "prepare", req); got.Error != nil {
+		t.Fatal(got)
+	}
+	if got := workspaceCall(t, n, "acquire", req); got.Error != nil {
+		t.Fatal(got)
+	}
+	file := filepath.Join(req.Plan.RootPath, "notes.txt")
+	if err := os.WriteFile(file, []byte("draft"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, features := range [][]string{{moduleswitch.Marker}, nil} {
+		n.applyHubModules(features)
+		if got := workspaceCall(t, n, "inspect", req); got.Error != nil || len(got.Uses) != 1 {
+			t.Fatal(got)
+		}
+		if b, err := os.ReadFile(file); err != nil || string(b) != "draft" {
+			t.Fatalf("notes: %q %v", b, err)
+		}
+	}
 }
