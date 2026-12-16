@@ -34,6 +34,10 @@ type codexGoalPauseOwnership struct {
 	Offset     int64  `json:"offset,omitempty"`
 	Digest     string `json:"digest,omitempty"`
 	Generation string `json:"generation,omitempty"`
+	// ManualDigest is the rollout digest of a paused goal event this node observed but never
+	// caused: an explicit owner/manual pause. It survives node restarts in session state and is
+	// the only pause the wake barrier must not force active (#33849).
+	ManualDigest string `json:"manual_digest,omitempty"`
 }
 
 type codexGoalSyncState struct {
@@ -87,13 +91,19 @@ func (n *Node) codexGoalSync(ctx context.Context, p assistantwire.GoalSyncParams
 	defer cancel()
 
 	state := n.goalSync.get(id)
-	if saved, _ := n.state.get(id); saved.CodexGoalPause != nil && (saved.CodexGoalPause.Generation != "" || saved.CodexGoalPause.Digest != "") {
+	savedState, savedOK := n.state.get(id)
+	if savedOK && savedState.CodexGoalPause != nil && (savedState.CodexGoalPause.Generation != "" || savedState.CodexGoalPause.Digest != "") {
 		state.pauseOwned = true
 	}
 	generation := p.Generation
 	if generation == "" {
 		// An older manager or a reconnect asks for a state comparison, not a retry of a known failure.
 		generation = fmt.Sprintf("reconcile:%t:%d", p.Waiting, time.Now().UnixMilli())
+	}
+	// The pre-delivery wake barrier always reads the live goal; it must not be deduped by the
+	// in-memory generation book or trust a cached snapshot / pauseOwned flag (#33849).
+	if p.ForceWake && !p.Waiting {
+		return n.forceCodexGoalActiveForWake(ctx, id, savedState, savedOK), nil
 	}
 	if !p.Reconcile && !p.Retry && state.attempted == generation && state.attemptWait == p.Waiting {
 		return goalSyncReply(state), nil

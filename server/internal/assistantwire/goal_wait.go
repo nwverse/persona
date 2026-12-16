@@ -37,6 +37,10 @@ type GoalSyncParams struct {
 	// WakeCheck asks the node to verify that a terminal Codex session can accept the wake after goal recovery.
 	// App-server sessions have no terminal input barrier and omit this check.
 	WakeCheck bool `json:"wake_check,omitempty"`
+	// ForceWake is the pre-delivery wake barrier: the node reads the live goal with thread/goal/get and
+	// restores active (with read-back confirmation) unless the pause is durably attributed to the owner.
+	// It does not depend on the manager's cached goal snapshot or the node's in-memory pause-owned flag (#33849).
+	ForceWake bool `json:"force_wake,omitempty"`
 }
 
 // GoalSyncReply reports what the node did. Failed is true after the one attempt for this generation;
@@ -45,6 +49,9 @@ type GoalSyncReply struct {
 	Action string            `json:"action,omitempty"` // pause, resume, unchanged, failed
 	Error  GoalSyncError     `json:"error,omitempty"`
 	Code   GoalSyncErrorCode `json:"code,omitempty"`
+	// ManualPause reports that the live paused goal is durably attributed to the owner, so the
+	// wake barrier did not force it active. The manager appends the paused-goal guidance line.
+	ManualPause bool `json:"manual_pause,omitempty"`
 }
 
 // GoalSyncError is why a failed goal sync failed, as the node or the manager's call reported it; empty unless Action

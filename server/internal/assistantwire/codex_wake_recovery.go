@@ -31,3 +31,14 @@ type CodexWakeSession struct {
 	Machine wireids.MachineID
 	Session wireids.SessionID
 }
+
+// CodexWakeFence is the durable wake fence for one session: the bare wait generation the
+// confirmed resume belongs to and the expiry that bounds a lost clear. It lives in the contract
+// package so the codexwake library and the Postgres adapter share one record shape.
+type CodexWakeFence struct {
+	Machine string
+	Session string
+	Base    string
+	Expires time.Time
+	Updated time.Time
+}

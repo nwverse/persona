@@ -167,7 +167,7 @@ func TestCodexGoalWakeRetriesTransientFailureAndStopsAtThree(t *testing.T) {
 	ref := SessionRef{MachineID: "box", SessionID: "thread-1"}
 	params := assistantwire.GoalSyncParams{SessionID: "thread-1", Waiting: false, Generation: "wake:park-1", WakeCheck: true}
 	d.failNext = 1
-	if _, err := s.resumeCodexGoalForWake(context.Background(), task, ref, params); err != nil {
+	if _, _, err := s.resumeCodexGoalForWake(context.Background(), task, ref, params); err != nil {
 		t.Fatalf("second attempt should recover: %v", err)
 	}
 	calls := d.snapshot()
@@ -179,10 +179,10 @@ func TestCodexGoalWakeRetriesTransientFailureAndStopsAtThree(t *testing.T) {
 	d2.fail = true
 	reports := 0
 	s2.goalSyncReportFailure = func(Todo, SessionRef, string) { reports++ }
-	if _, err := s2.resumeCodexGoalForWake(context.Background(), task, ref, params); err == nil || !strings.Contains(err.Error(), "after 3 attempts") {
+	if _, _, err := s2.resumeCodexGoalForWake(context.Background(), task, ref, params); err == nil || !strings.Contains(err.Error(), "after 3 attempts") {
 		t.Fatalf("persistent failure err = %v", err)
 	}
-	if _, err := s2.resumeCodexGoalForWake(context.Background(), task, ref, params); err == nil {
+	if _, _, err := s2.resumeCodexGoalForWake(context.Background(), task, ref, params); err == nil {
 		t.Fatal("completed recovery failure was forgotten")
 	}
 	if got := len(d2.snapshot()); got != 3 || reports != 1 {
@@ -314,17 +314,23 @@ func TestCodexGoalWakeFenceStopsRacingPause(t *testing.T) {
 	task := goalSyncTodo(true)
 	_, gen := taskGoalWait(task)
 	p := assistantwire.GoalSyncParams{SessionID: "thread-1", Waiting: false, Generation: "wake:" + gen, WakeCheck: true}
-	if _, err := s.resumeCodexGoalForWake(ctx, task, ref, p); err != nil {
+	if _, _, err := s.resumeCodexGoalForWake(ctx, task, ref, p); err != nil {
 		t.Fatal(err)
 	}
-	if !s.goalSync.wakeFences.Fenced(ref, gen, time.Now()) || s.goalSync.wakeFences.Fenced(ref, gen+"-new", time.Now()) {
+	fenced, err := s.goalSync.wakeFences.Fenced(ctx, nil, wakeKey(ref), gen, time.Now())
+	if err != nil || !fenced {
 		t.Fatal("resume must fence exactly the bare wait generation")
+	}
+	if fenced, _ := s.goalSync.wakeFences.Fenced(ctx, nil, wakeKey(ref), gen+"-new", time.Now()); fenced {
+		t.Fatal("a different generation must not be fenced")
 	}
 	s.syncCodexGoalsForTask(ctx, task) // racing late pause swallowed
 	if calls := d.snapshot(); len(calls) != 1 {
 		t.Fatalf("fenced pause sent calls: %+v", calls)
 	}
-	s.goalSync.wakeFences.Clear(ref)
+	if _, err := s.goalSync.wakeFences.Clear(ctx, nil, wakeKey(ref)); err != nil {
+		t.Fatal(err)
+	}
 	s.syncCodexGoalsForTask(ctx, task)
 	if calls := d.snapshot(); len(calls) != 2 || !calls[1].Waiting || calls[1].Generation != gen {
 		t.Fatalf("want one pause %s, got %+v", gen, calls)
