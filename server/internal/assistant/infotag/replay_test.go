@@ -77,17 +77,14 @@ func replayDay() []replayEvent {
 type replayResult struct {
 	calls     int      // model calls
 	sendCalls int      // of them, made while a send waited for them
-	unknown   int      // sends that carried categories_unknown
 	cats      []string // the conversation's categories at the end
 }
 
-// replay runs one conversation's turns (in time order, none overlapping) on a fresh tagging with the owner's setting
-// doc: each turn's send, its end, and the settle timer a minute after it, then an hour more. Every send must carry at
-// least the categories of every word already in the conversation (or categories_unknown), and at the end the
-// conversation must carry exactly them.
-func replay(t *testing.T, doc string, turns []replayEvent) replayResult {
-	x := newThrottled(t)
-	x.setThrottle(doc)
+// replay runs one conversation's turns (in time order, none overlapping) on a fresh tagging: each turn's send, its end,
+// and the settle timer a minute after it, then an hour more. Every send must carry at least the categories of every
+// word already in the conversation, and at the end the conversation must carry exactly them.
+func replay(t *testing.T, turns []replayEvent) replayResult {
+	x := newTagging(t)
 	sid := turns[0].sid
 	x.h.spaces["c-task"], x.h.spaces["c-old"] = "", ""
 	x.h.SetSessions(machine, proto.Session{SessionID: sid, Space: x.h.spaces[sid], Assistant: true, Status: proto.StatusIdle})
@@ -117,14 +114,11 @@ func replay(t *testing.T, doc string, turns []replayEvent) replayResult {
 	var r replayResult
 	now := time.Duration(0)
 	var settles []time.Duration
-	until := func(at time.Duration) { // moves the clock to at, letting the settle timers that come due run
+	until := func(at time.Duration) { // moves on to at, running the settle timers that come due
 		for len(settles) > 0 && settles[0] <= at {
-			x.advance(settles[0]-now, sid)
-			now = settles[0]
 			settles = settles[1:]
 			x.c.TurnSettled(t.Context(), machine, sid)
 		}
-		x.advance(at-now, sid)
 		now = at
 	}
 	for i, ev := range turns {
@@ -134,12 +128,11 @@ func replay(t *testing.T, doc string, turns []replayEvent) replayResult {
 			cats, unknown := x.send(sid)
 			r.sendCalls += x.model.calls() - before
 			if unknown {
-				r.unknown++
-			} else {
-				for _, cat := range truth {
-					if !slices.Contains(cats, cat) {
-						t.Fatalf("%s %s at %v: a send carried %q, without %s which the conversation holds", doc, sid, ev.at, cats, cat)
-					}
+				t.Fatalf("%s at %v: a send carried categories_unknown", sid, ev.at)
+			}
+			for _, cat := range truth {
+				if !slices.Contains(cats, cat) {
+					t.Fatalf("%s at %v: a send carried %q, without %s which the conversation holds", sid, ev.at, cats, cat)
 				}
 			}
 		}
@@ -154,24 +147,24 @@ func replay(t *testing.T, doc string, turns []replayEvent) replayResult {
 	}
 	until(now + time.Hour)
 	if x.h.waiting.Has(sid) {
-		t.Fatalf("%s %s still waits after the replay", doc, sid)
+		t.Fatalf("%s still waits after the replay", sid)
 	}
 	r.calls, r.cats = x.model.calls(), x.categories(sid)
 	slices.Sort(truth)
 	if !slices.Equal(r.cats, truth) {
-		t.Fatalf("%s %s ends with %q, want %q", doc, sid, r.cats, truth)
+		t.Fatalf("%s ends with %q, want %q", sid, r.cats, truth)
 	}
 	return r
 }
 
-// Replaying the same two hours: the code before this change asked the model once per turn that ended idle (a turn that
-// ended while the next ran was not tagged at all). The defaults ask it less, never let a send carry less than the
-// conversation holds, and end every conversation with the categories its words carry. Each conversation runs alone,
-// to say where the calls go; holding background turns back and the debounce are measured too, with what they cost: a
-// send that has to wait for the call a turn's end would have made.
+// Replaying the same two hours: before the covered skip, info.tag was asked once per turn that ended idle (a turn that
+// ended while the next ran was not tagged by itself). A conversation tagging can still add to is tagged exactly so
+// still; one that already carries every category (a track whose defaults are every category, an old conversation
+// tagged with all of them) asks no model. No send carries less than the conversation holds, and every conversation
+// ends with the categories its words carry. Each conversation runs alone, to say where the calls go.
 func TestReplayCallCountDrops(t *testing.T) {
 	day := replayDay()
-	var totalBefore, totalDefaults, totalOn, sendDefaults, sendOn int
+	var totalBefore, totalNow, totalSend int
 	for _, sid := range []string{"c-main", "c-bg", "c-task", "c-health", "c-all", "c-old"} {
 		var turns []replayEvent
 		background, queued := 0, 0
@@ -188,23 +181,20 @@ func TestReplayCallCountDrops(t *testing.T) {
 			}
 		}
 		before := len(turns) - queued
-		defaults := replay(t, `{}`, turns)
-		on := replay(t, `{"skip_background":true,"debounce_seconds":30}`, turns)
-		if !slices.Equal(defaults.cats, on.cats) || defaults.unknown != 0 {
-			t.Fatalf("%s: defaults end with %q (%d unknown sends), everything on with %q", sid, defaults.cats, defaults.unknown, on.cats)
+		got := replay(t, turns)
+		t.Logf("replay %-8s %2d turns (%2d background, %d queued): %2d info.tag calls before, %2d now (%d made in a send)",
+			sid, len(turns), background, queued, before, got.calls, got.sendCalls)
+		want := before
+		if sid == "c-all" || sid == "c-old" {
+			want = 0
 		}
-		t.Logf("replay %-8s %2d turns (%2d background, %d queued): %2d calls before, %2d with the defaults (%2d in a send), "+
-			"%2d with everything on (%2d in a send, %d unknown)", sid, len(turns), background, queued, before, defaults.calls,
-			defaults.sendCalls, on.calls, on.sendCalls, on.unknown)
+		if got.calls != want || got.sendCalls != 0 {
+			t.Errorf("%s: %d info.tag calls (%d in a send), want %d and none in a send", sid, got.calls, got.sendCalls, want)
+		}
 		totalBefore += before
-		totalDefaults += defaults.calls
-		totalOn += on.calls
-		sendDefaults += defaults.sendCalls
-		sendOn += on.sendCalls
+		totalNow += got.calls
+		totalSend += got.sendCalls
 	}
-	t.Logf("replay total: %d model calls before; %d with the defaults (%.0f%% fewer, %d made in a send); %d with everything on (%d made in a send)",
-		totalBefore, totalDefaults, 100*float64(totalBefore-totalDefaults)/float64(totalBefore), sendDefaults, totalOn, sendOn)
-	if totalDefaults >= totalBefore || sendDefaults != 0 {
-		t.Fatalf("the defaults asked the model %d times (%d in a send), want fewer than %d and none in a send", totalDefaults, sendDefaults, totalBefore)
-	}
+	t.Logf("replay total: %d info.tag calls before; %d now (%.0f%% fewer, %d made in a send)",
+		totalBefore, totalNow, 100*float64(totalBefore-totalNow)/float64(totalBefore), totalSend)
 }

@@ -17,9 +17,9 @@ import (
 )
 
 // transcripts are the conversations' transcripts as files in the format Claude Code writes, served the way a node
-// answers session.items (internal/node's node.go): after_seq by transcript.File.After (500 items a page, more_after),
-// turns by its PageTurns (the node's own counting of prompts, which skips the ones Persona injected, at most 10 turns
-// and 2000 items), and otherwise its latest page (limit). The tagging reads them as it reads a node.
+// answers session.items (internal/node's node.go): turns by transcript.File's PageTurns (the node's own counting of
+// prompts, which skips the ones Persona injected, at most 10 turns and 2000 items), and otherwise its latest page
+// (limit). The tagging reads them as it reads a node.
 type transcripts struct {
 	t     *testing.T
 	dir   string
@@ -126,10 +126,6 @@ func (x *transcripts) handle(_ context.Context, _, method string, params any) (a
 		return map[string]any{"items": []proto.Item{}}, nil
 	}
 	before, _ := intParam(p, "before_seq")
-	if after, ok := intParam(p, "after_seq"); ok {
-		page, more, _ := f.After(after, 500)
-		return map[string]any{"items": page, "has_more": false, "more_after": more}, nil
-	}
 	if turns, _ := intParam(p, "turns"); turns > 0 {
 		page, more, _ := f.PageTurns(before, min(turns, 10), 2000)
 		return map[string]any{"items": page, "has_more": more}, nil
@@ -153,7 +149,7 @@ func intParam(p map[string]any, key string) (int, bool) {
 }
 
 // The transcripts page as the node does: a prompt Persona injected (its task notice) is no turn of its own for
-// turns: n, while every item after a seq is read whole, and a relay keeps its source.
+// turns: n, and a relay keeps its source.
 func TestTranscriptsPageAsTheNodeDoes(t *testing.T) {
 	x := newTranscripts(t)
 	x.write("c", ownerTurn("Plan the week.", "Here is the plan."))
@@ -168,15 +164,12 @@ func TestTranscriptsPageAsTheNodeDoes(t *testing.T) {
 		}
 		return res.(map[string]any)["items"].([]proto.Item)
 	}
-	all := call(map[string]any{"after_seq": 0})
+	all := call(map[string]any{"limit": 80})
 	if len(all) != 6 || all[0].Seq < 1 || all[5].Text != "Noted." {
-		t.Fatalf("after 0: %+v", all)
+		t.Fatalf("the latest page: %+v", all)
 	}
-	if page := call(map[string]any{"turns": 1}); len(page) != 4 {
-		t.Fatalf("turns 1 must reach back past the injected prompt to the relay's: %d items", len(page))
-	}
-	if page := call(map[string]any{"after_seq": all[1].Seq}); len(page) != 4 || prompts.ItemSource(page[0]) == nil ||
-		prompts.ItemSource(page[0]).Kind != proto.SourceSupervision {
-		t.Fatalf("after the owner's turn: %d items, the first from %+v", len(page), prompts.ItemSource(page[0]))
+	page := call(map[string]any{"turns": 1})
+	if len(page) != 4 || prompts.ItemSource(page[0]) == nil || prompts.ItemSource(page[0]).Kind != proto.SourceSupervision {
+		t.Fatalf("turns 1 must reach back past the injected prompt to the relay's: %d items, the first from %+v", len(page), prompts.ItemSource(page[0]))
 	}
 }

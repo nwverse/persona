@@ -41,9 +41,6 @@ const (
 	// TerminalCooldownKey is the terminal-model-unavailable cooldown document (#32524); the resolved config and
 	// validation live in internal/assistant/models.
 	TerminalCooldownKey = "assistant.model_terminal_cooldown"
-	// InfoTagThrottleKey paces the tagging of what conversations say (info.tag); the document and its checks live in
-	// internal/assistant/infotag, whose ThrottleKey is this same literal.
-	InfoTagThrottleKey = "assistant.info_tag_throttle"
 	// ReportLinesKey paces, or turns off, the one-line paraphrase of a task's progress reports (agent.triage); the
 	// document and its checks live in internal/assistant/reportline, whose Key is this same literal.
 	ReportLinesKey = "assistant.report_lines"
@@ -382,21 +379,6 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"needs_user stays in force. When off, model choice is unchanged and follows quota/availability only",
 			Value: `{"enabled":bool,"idle_failure":bool,"top_action":"retry_top"|"owner","excluded_kinds":[…],` +
 				`"ladders":{"<tier>":["retry"|"effort+"|"next"|"stay",…]}}; an empty document is the off default`,
-		},
-		InfoTagThrottleKey: {
-			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_info_tag_throttle"),
-			About: "How often what a conversation says is tagged with its information categories (health, finance…) by a " +
-				"model. Both switches are off by default. Turning either on does not reduce model calls when turns start " +
-				"with a message, which nearly all do (the owner's, a supervision round, a notice, a scheduled run): a turn " +
-				"waiting to be tagged is treated as not yet tagged everywhere, so the next message to the conversation must " +
-				"tag it first, and the call moves into that message's send path (3 seconds by default; a miss sends the " +
-				"categories as unknown, which restarts an idle Agent process). skip_background (default false): turns " +
-				"Persona started itself (supervision, scheduled tasks, its notices) ask no model when they end; the " +
-				"conversation's next message or turn tags them, or one call after background_minutes. debounce_seconds " +
-				"(default 0, 0-600): at most one tagging per conversation per window, the turns inside it tagged together " +
-				"at its end. background_minutes (default 10, 1-60). Always, with no switch: a conversation that already " +
-				"carries every category asks no model, and turns that end while the next one runs are tagged in one call",
-			Value: `{"skip_background":bool,"debounce_seconds":0-600,"background_minutes":1-60}; omitted fields keep the current value`,
 		},
 		ReportLinesKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_report_lines"),
@@ -1264,7 +1246,6 @@ var CardTitleKeys = map[string]string{
 	ScheduleLauncherFallbackKey:                     "title_schedule_launcher_fallback",
 	ReworkEscalationKey:                             "title_rework_escalation",
 	TerminalCooldownKey:                             "title_terminal_cooldown",
-	InfoTagThrottleKey:                              "title_info_tag_throttle",
 	ReportLinesKey:                                  "title_report_lines",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",
 	"assistant.cross_space_borrow_enabled":          "title_cross_space_borrow",

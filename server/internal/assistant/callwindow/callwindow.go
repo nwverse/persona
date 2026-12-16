@@ -1,4 +1,4 @@
-// Package callwindow spaces out background model calls made for one thing (a conversation, a task): at most one call
+// Package callwindow spaces out background model calls made for one thing (a task, say): at most one call
 // per key per window. The first call after a quiet window runs at once; the ones asked for inside the window
 // coalesce into one that runs when the window ends, with whatever the latest asker handed in. It reads the time and
 // sets its timers through a Clock, so a test moves time by hand instead of sleeping.
@@ -43,6 +43,8 @@ type Window struct {
 type slot struct {
 	last  time.Time   // when the last call ran
 	timer Timer       // the call waiting for the window to end; nil when none
+	due   time.Time   // when that call runs
+	armed uint64      // counts the timers set, so one stopped too late does not run the call
 	f     func() bool // what that call runs: the latest asker's; it reports whether it made a call
 }
 
@@ -77,16 +79,26 @@ func (w *Window) clockLocked() Clock {
 
 // Run runs f for key now when key's last call is at least window ago (or there was none, or window is not positive),
 // and reports true. Otherwise f waits for the window to end and Run reports false: a call already waiting takes f in
-// place of what it had, so every Run inside one window comes down to one call, the latest's. f reports whether it
-// made a call: one that found nothing left to do when its window ended does not start a new window. Keys that stay
-// quiet for a whole window are forgotten.
+// place of what it had, so every Run inside one window comes down to one call, the latest's. The window is the one
+// this Run is given: a shorter one than a waiting call was set for brings that call forward. f reports whether it made
+// a call: one that found nothing left to do when its window ended does not start a new window. Keys that stay quiet
+// for a whole window are forgotten, and with no window none is kept.
 func (w *Window) Run(key string, window time.Duration, f func() bool) bool {
 	w.mu.Lock()
 	c := w.clockLocked()
 	now := c.Now()
 	w.forgetLocked(now, window)
 	s := w.keys[key]
-	if window <= 0 || s == nil || !now.Before(s.last.Add(window)) {
+	if window <= 0 {
+		if s != nil { // a call waiting for a window that is gone now: this one covers it
+			w.stopLocked(s)
+			delete(w.keys, key)
+		}
+		w.mu.Unlock()
+		f()
+		return true
+	}
+	if s == nil || !now.Before(s.last.Add(window)) {
 		if s == nil {
 			if w.keys == nil {
 				w.keys = map[string]*slot{}
@@ -94,10 +106,7 @@ func (w *Window) Run(key string, window time.Duration, f func() bool) bool {
 			s = &slot{}
 			w.keys[key] = s
 		}
-		if s.timer != nil { // a waiting call is overtaken by this one, which covers it
-			s.timer.Stop()
-			s.timer, s.f = nil, nil
-		}
+		w.stopLocked(s) // a waiting call is overtaken by this one, which covers it
 		before := s.last
 		s.last = now
 		w.mu.Unlock()
@@ -110,18 +119,21 @@ func (w *Window) Run(key string, window time.Duration, f func() bool) bool {
 		w.mu.Unlock()
 		return false
 	}
-	s.f = f
-	if s.timer == nil {
-		s.timer = c.AfterFunc(s.last.Add(window).Sub(now), func() { w.fire(key, s) })
+	if due := s.last.Add(window); s.timer == nil || due.Before(s.due) {
+		w.stopLocked(s)
+		s.armed++
+		armed := s.armed
+		s.timer, s.due = c.AfterFunc(due.Sub(now), func() { w.fire(key, s, armed) }), due
 	}
+	s.f = f
 	w.mu.Unlock()
 	return false
 }
 
-// fire runs the call that waited for s's window to end.
-func (w *Window) fire(key string, s *slot) {
+// fire runs the call that waited for s's window to end, when timer armed is still the one set for it.
+func (w *Window) fire(key string, s *slot, armed uint64) {
 	w.mu.Lock()
-	if w.keys[key] != s || s.f == nil {
+	if w.keys[key] != s || s.f == nil || s.armed != armed {
 		w.mu.Unlock()
 		return
 	}
@@ -151,10 +163,15 @@ func (w *Window) Stop() {
 	defer w.mu.Unlock()
 	w.stopped = true
 	for _, s := range w.keys {
-		if s.timer != nil {
-			s.timer.Stop()
-			s.timer, s.f = nil, nil
-		}
+		w.stopLocked(s)
+	}
+}
+
+// stopLocked drops the call waiting for s's window to end, if one is.
+func (w *Window) stopLocked(s *slot) {
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer, s.f = nil, nil
 	}
 }
 

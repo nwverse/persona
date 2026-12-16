@@ -5,7 +5,6 @@ package turnread
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"time"
 
@@ -33,69 +32,6 @@ func Last(ctx context.Context, base platform.Base, machine, session string) (ask
 	}
 	ask, answer = Exchange(res.Items)
 	return ask, answer, res.Items, nil
-}
-
-// After reads session's items after transcript seq after through the owning computer, oldest first, a page at a time
-// (after_seq), until there are no more or at least most were read: more is whether the transcript goes on. A computer
-// that does not page by after_seq answers everything, so an item at or before after is left out; reading from the
-// start (after 0) keeps every item, a seq or none.
-func After(ctx context.Context, base platform.Base, machine, session string, after, most int) (items []proto.Item, more bool, err error) {
-	for len(items) < most {
-		var res struct {
-			Items     []proto.Item `json:"items"`
-			MoreAfter bool         `json:"more_after"`
-		}
-		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		err := base.Call(cctx, machine, assistantwire.DeviceSessionItems,
-			map[string]any{"session_id": session, "after_seq": after, "lazy_images": true}, &res)
-		cancel()
-		if err != nil {
-			return nil, false, err
-		}
-		next := after
-		for _, it := range res.Items {
-			if after == 0 || it.Seq > after {
-				items = append(items, it)
-				next = max(next, it.Seq)
-			}
-		}
-		if !res.MoreAfter || next == after {
-			return items, false, nil
-		}
-		after = next
-	}
-	return items, true, nil
-}
-
-// Turns splits items into their turns, oldest first, each from its prompt on (SplitLastTurn); what comes before the
-// first prompt is a turn of its own.
-func Turns(items []proto.Item) [][]proto.Item {
-	var turns [][]proto.Item
-	for rest := items; len(rest) > 0; {
-		var last []proto.Item
-		rest, last = SplitLastTurn(rest)
-		turns = append(turns, last)
-	}
-	slices.Reverse(turns)
-	return turns
-}
-
-// LastSeq is the seq of session's last transcript item, read through the owning computer (0 when none has one).
-func LastSeq(ctx context.Context, base platform.Base, machine, session string) (int, error) {
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := base.Call(cctx, machine, assistantwire.DeviceSessionItems,
-		map[string]any{"session_id": session, "limit": 1, "lazy_images": true}, &res); err != nil {
-		return 0, err
-	}
-	seq := 0
-	for _, it := range res.Items {
-		seq = max(seq, it.Seq)
-	}
-	return seq, nil
 }
 
 // Exchange is what a turn's items say: the user's ask (its first user message; "" when none) and the agent's last

@@ -105,194 +105,129 @@ func (c *Component) tagConversation(ctx context.Context, sid string, cats []stri
 	return st.AddInfoCategories(wctx, db.InfoCategoryConversation, sid, cats, by, model)
 }
 
-// TurnStart starts tagging the turns of assistant conversation machine/sid that wait, now that one ended, in the
-// background and within the turn's budget, when the conversation waits for that (Host.Waiting); a send joins the run.
-// The turn end is counted in the store first (TurnStore), so it still waits after a restart. At most one such start
-// per conversation per debounce window (throttle): turns that end inside it share the call at its end.
+// TurnStart starts tagging the turn of assistant conversation machine/sid that just ended, in the background and
+// within the turn's budget, when the conversation waits for that (Host.Waiting); a send joins the run.
 func (c *Component) TurnStart(ctx context.Context, machine, sid string) {
-	waiting := c.host.Waiting()
-	if !waiting.Has(sid) {
-		return
-	}
-	c.noteTurnEnded(ctx, machine, sid)
-	waiting.Debounce(ctx, sid, c.throttleNow(ctx).debounce, c.latest(machine, sid, turnTimeout, true))
+	c.host.Waiting().Start(ctx, sid, c.Latest(machine, sid, turnTimeout))
 }
 
-// TurnSettled tags the turns of assistant conversation machine/sid that still wait once the turn that ended has
-// settled, unless a send or the run its end started (TurnStart) already tagged them (shared through infotagwait), or a
-// tagging of them is set to start on its own (its debounce window's end, the merged call of held background turns):
-// the settle delay does not cut either short. A meeting's batch is no turn here (the root's turnEnded).
+// TurnSettled tags the turn of assistant conversation machine/sid that just ended, unless a send or the run its end
+// started (TurnStart) already tagged it (Latest, shared through infotagwait); a meeting's batch is no turn here (the
+// root's turnEnded).
 func (c *Component) TurnSettled(ctx context.Context, machine, sid string) {
-	waiting := c.host.Waiting()
-	if waiting.Scheduled(sid) {
-		return
-	}
-	waiting.Resolve(ctx, sid, turnTimeout+StoreTimeout, c.latest(machine, sid, turnTimeout, true))
+	c.host.Waiting().Resolve(ctx, sid, turnTimeout+StoreTimeout, c.Latest(machine, sid, turnTimeout))
 }
 
-// Latest tags the turns of assistant conversation machine/sid that no tagging covered yet within timeout, for a caller
-// that needs its categories now (a send): it holds nothing back. It reports whether nothing is left to tag; a turn
-// that cannot be read or tagged, or a newer one at work, leaves the conversation's categories as they were and the
-// conversation waiting.
+// Latest tags the latest turn of assistant conversation machine/sid within timeout: what the user said and the reply,
+// its first TurnText characters. It reports whether nothing is left to tag; a turn that cannot be read or tagged, or a
+// newer one at work, leaves the conversation's categories as they were and the conversation waiting. It asks no model
+// when the answer cannot change anything (covers): the turn is settled with the categories the conversation carries,
+// its track's defaults kept as its own (keepFloor).
 func (c *Component) Latest(machine, sid string, timeout time.Duration) func(context.Context) bool {
-	return c.latest(machine, sid, timeout, false)
-}
-
-// latest is Latest; hold lets it hold background turns back for one merged call.
-//
-// It reads every item after the seq the last tagging covered (turns.go) and tags the turns, of each what the user
-// said and the reply, its first TurnText characters, mergeTurns of them a call, recording how far it got after each.
-// It asks no model when the answer cannot change anything: when the conversation already carries every category, or
-// the user took away what it lacks (covers); the track's default categories it carries then become its own, so it
-// keeps them if they shrink. With hold, when every turn read is a background turn (background) and the owner turned
-// that on (throttle), it tags nothing and holds them back (infotagwait's Defer): the conversation keeps waiting for
-// every use, and its next tagging covers them: a send's, the next turn's, or one merged call once the first of them
-// has waited background_minutes or mergeTurns of them wait.
-func (c *Component) latest(machine, sid string, timeout time.Duration, hold bool) func(context.Context) bool {
 	return func(ctx context.Context) bool {
 		if _, durable := c.host.Store().(CategoryStore); !durable {
 			return true
 		}
-		waiting := c.host.Waiting()
 		sess, ok := c.host.DecoratedSession(machine, sid)
 		if !ok {
 			sess, ok = c.host.Session(ctx, machine, sid)
 		}
-		switch {
-		case !ok && c.keptWaiting(ctx, sid):
-			return false // its turns wait in the store: it stays waiting until its computer answers for it
-		case !ok || !sess.Assistant:
-			waiting.Forget(sid) // a conversation that is not tagged keeps nothing here
-			return true
-		case sess.Starting:
-			return false // a conversation still starting is tagged at its turn's end
-		case sess.Status == proto.StatusWorking:
+		if !ok || !sess.Assistant || sess.Starting {
+			return !(ok && sess.Assistant) // a conversation still starting is tagged at its turn's end
+		}
+		if sess.Status == proto.StatusWorking {
 			return false // a newer turn: tagged when it ends
 		}
-		rows, err := c.rows(ctx, sid)
+		if rows, err := c.rows(ctx, sid); err == nil {
+			if floor, ok := c.covers(ctx, sid, rows); ok {
+				if err := c.keepFloor(ctx, sid, floor, rows); err != nil {
+					c.host.Logf("info categories: tag %s: %v", sid, err)
+					return false
+				}
+				return true
+			}
+		}
+		ask, answer, turnItems, err := turnread.Last(ctx, c.host, machine, sid)
 		if err != nil {
 			return false
 		}
-		pos, err := c.position(ctx, sid, len(rows) > 0)
-		if err != nil {
-			return false
+		text := infotagcap.TurnText(ask, answer, TurnText)
+		if text == "" {
+			return true
 		}
-		if floor, ok := c.covers(ctx, sid, rows); ok {
-			if err := c.keepFloor(ctx, sid, floor, rows); err != nil {
-				c.host.Logf("info categories: tag %s: %v", sid, err)
+		// Native transcript close only: a pre-read session status must not invent a turn identity.
+		turnID, _ := transcript.LastTurnEnd(turnItems)
+		focus := c.Focus(ctx, spaceOf(sess))
+		fp, fpErr := c.host.Models().ModelFingerprint(ctx, models.PurposeInfoTag)
+		answers := c.host.Answers()
+		capKey := ""
+		if fpErr == nil {
+			_, version := c.host.Categories()
+			capKey = infotagcap.Key(version, fp, strings.Join(focus, ","), text)
+			if cached, ok := answers.Get(capKey); ok {
+				answers.RecordSuccess(sid)
+				if err := c.keepTurnTags(ctx, sid, cached); err != nil {
+					c.host.Logf("info categories: tag %s: %v", sid, err)
+					return false
+				}
+				return true // consume a successful local answer even if this sid was capped
+			}
+			now := time.Now()
+			allowed := false
+			if timeout < turnTimeout {
+				allowed = answers.BeforeShort(sid, fp, capKey, now)
+			} else {
+				allowed = answers.Before(sid, fp, capKey, now)
+			}
+			if !allowed {
+				if turnID == "" {
+					return false // no native closing identity: never turn a suppressed probe into a known floor
+				}
+				fails := answers.Failures(sid)
+				c.host.Logf("info tag %s: failure cap after %d attempts; using the deterministic track floor", sid, fails)
+				return true // settle the waiter; CategoryStateIn merges the floor without a fake model-none row
+			}
+		}
+		var cats []string
+		if fpErr != nil {
+			err = fpErr // one fingerprint snapshot; never do a second, differently-attributed model call
+		} else {
+			cats, err = c.tagResolved(ctx, text, focus, timeout, fp, capKey)
+		}
+		if err != nil && !ai.IsNotConfigured(err) {
+			// A proven terminal model-unavailable answer is in the shared (provider, model) cooldown: the call was
+			// not sent. Do not burn this conversation's failure streak on a global model condition (that would cap
+			// every sid independently and delay recovery); leave the turn waiting so the settle path retries once
+			// the cooldown's half-open probe clears. The resolve gate itself makes this a cheap local skip.
+			if models.IsTerminalModelCooldown(err) {
+				c.host.Logf("info tag %s: model cooldown skip: %v", sid, Failure(err))
 				return false
 			}
-			through, _ := turnread.LastSeq(ctx, c.host, machine, sid)
-			return c.covered(ctx, sid, max(through, pos.through), pos, true)
-		}
-		turns, through, more, known, err := c.read(ctx, machine, sid, pos)
-		if err != nil {
-			return false
-		}
-		if t := c.throttleNow(ctx); hold && t.skipBackground && known && !more && len(turns) < mergeTurns &&
-			background(turns) && !waiting.Defer(ctx, sid, t.background, c.latest(machine, sid, turnTimeout, true)) {
-			return false // held back: waiting for every use, and a send tags them now
-		}
-		focus := c.Focus(ctx, spaceOf(sess))
-		for chunk := range slices.Chunk(turns, mergeTurns) {
-			var items []proto.Item
-			var texts []string
-			for _, turn := range chunk {
-				items = append(items, turn...)
-				ask, answer := turnread.Exchange(turn)
-				if text := infotagcap.TurnText(ask, answer, TurnText); text != "" {
-					texts = append(texts, text)
+			shortDeadline := errors.Is(err, context.DeadlineExceeded) && timeout < turnTimeout
+			if fpErr == nil && !shortDeadline {
+				record := answers.RecordFailure
+				if timeout < turnTimeout {
+					record = answers.RecordShortFailure
+				}
+				if record(sid, fp, capKey, turnID, time.Now()) {
+					c.host.Logf("info tag %s: consecutive failure cap reached across turns", sid)
+					return true // the cap-reaching failure itself settles the waiter with the track floor
 				}
 			}
-			// Native transcript close only: a pre-read session status must not invent a turn identity.
-			turnID, _ := transcript.LastTurnEnd(items)
-			if len(texts) > 0 && !c.tagTurns(ctx, sid, strings.Join(texts, turnsSeparator), focus, timeout, turnID) {
-				return false
-			}
-			if seq := lastSeq(items); known && seq > 0 && !c.covered(ctx, sid, seq, pos, false) {
-				return false
-			}
+			c.host.Logf("info tag %s: %v", sid, Failure(err))
+			return false
 		}
-		return c.covered(ctx, sid, through, pos, !more) && !more
-	}
-}
-
-// turnsSeparator stands between the turns one call tags.
-const turnsSeparator = "\n\n---\n\n"
-
-// tagTurns tags text, the turns of conversation sid one call covers, within timeout and keeps what the model found.
-// It reports whether that is settled: tagged, or settled with the track floor at the failure cap (infotagcap).
-func (c *Component) tagTurns(ctx context.Context, sid, text string, focus []string, timeout time.Duration, turnID string) bool {
-	fp, fpErr := c.host.Models().ModelFingerprint(ctx, models.PurposeInfoTag)
-	answers := c.host.Answers()
-	capKey := ""
-	if fpErr == nil {
-		_, version := c.host.Categories()
-		capKey = infotagcap.Key(version, fp, strings.Join(focus, ","), text)
-		if cached, ok := answers.Get(capKey); ok {
-			answers.RecordSuccess(sid)
-			if err := c.keepTurnTags(ctx, sid, cached); err != nil {
+		if err == nil {
+			if fpErr == nil {
+				answers.RecordSuccess(sid)
+			}
+			if err := c.keepTurnTags(ctx, sid, cats); err != nil {
 				c.host.Logf("info categories: tag %s: %v", sid, err)
 				return false
 			}
-			return true // consume a successful local answer even if this sid was capped
 		}
-		now := c.host.Waiting().Now()
-		allowed := false
-		if timeout < turnTimeout {
-			allowed = answers.BeforeShort(sid, fp, capKey, now)
-		} else {
-			allowed = answers.Before(sid, fp, capKey, now)
-		}
-		if !allowed {
-			if turnID == "" {
-				return false // no native closing identity: never turn a suppressed probe into a known floor
-			}
-			fails := answers.Failures(sid)
-			c.host.Logf("info tag %s: failure cap after %d attempts; using the deterministic track floor", sid, fails)
-			return true // settle the waiter; CategoryStateIn merges the floor without a fake model-none row
-		}
+		return true
 	}
-	var cats []string
-	var err error
-	if fpErr != nil {
-		err = fpErr // one fingerprint snapshot; never do a second, differently-attributed model call
-	} else {
-		cats, err = c.tagResolved(ctx, text, focus, timeout, fp, capKey)
-	}
-	if err != nil && !ai.IsNotConfigured(err) {
-		// A proven terminal model-unavailable answer is in the shared (provider, model) cooldown: the call was
-		// not sent. Do not burn this conversation's failure streak on a global model condition (that would cap
-		// every sid independently and delay recovery); leave the turn waiting so the settle path retries once
-		// the cooldown's half-open probe clears. The resolve gate itself makes this a cheap local skip.
-		if models.IsTerminalModelCooldown(err) {
-			c.host.Logf("info tag %s: model cooldown skip: %v", sid, Failure(err))
-			return false
-		}
-		shortDeadline := errors.Is(err, context.DeadlineExceeded) && timeout < turnTimeout
-		if fpErr == nil && !shortDeadline {
-			record := answers.RecordFailure
-			if timeout < turnTimeout {
-				record = answers.RecordShortFailure
-			}
-			if record(sid, fp, capKey, turnID, c.host.Waiting().Now()) {
-				c.host.Logf("info tag %s: consecutive failure cap reached across turns", sid)
-				return true // the cap-reaching failure itself settles the waiter with the track floor
-			}
-		}
-		c.host.Logf("info tag %s: %v", sid, Failure(err))
-		return false
-	}
-	if err == nil {
-		if fpErr == nil {
-			answers.RecordSuccess(sid)
-		}
-		if err := c.keepTurnTags(ctx, sid, cats); err != nil {
-			c.host.Logf("info categories: tag %s: %v", sid, err)
-			return false
-		}
-	}
-	return true
 }
 
 // rows are conversation sid's category rows, removed ones included.

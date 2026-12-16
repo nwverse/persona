@@ -517,11 +517,10 @@ func TestInfoTagTurnStartTagsBeforeTheFollowUp(t *testing.T) {
 	}
 
 	f.sessions["qa-machine"] = []proto.Session{{SessionID: "qa-main", Cwd: "/home/me/.persona/assistant", Assistant: true, Agent: "claude", Status: proto.StatusWorking}}
-	s.infoTagTurnEnded(ctx, "qa-main") // behind a turn at work: it waits, as unknown as an untagged turn
+	s.infoTagTurnEnded(ctx, "qa-main")
 	s.infoTagTurnStart(ctx, "qa-machine", "qa-main")
 	join("qa-main")
-	s.putConversationCategories(ctx, "qa-machine", "qa-main", p)
-	if !s.infoTagWaiting.Has("qa-main") || s.conversationUse(ctx, "qa-main").Known || p["categories_unknown"] != true {
-		t.Fatalf("a turn shown as working was taken as tagged: %#v", p)
+	if !s.infoTagWaiting.Has("qa-main") {
+		t.Fatal("a turn shown as working was taken as tagged")
 	}
 }

@@ -23,7 +23,6 @@ func (s *Service) Run(ctx context.Context) {
 	s.migrateSupervisors(migration)
 	cancelMigration()
 	s.retireModelLedPolicy(ctx) // before any loop reads the tier (orchestration_policy.go)
-	infoTagOf(s).Recover(ctx)   // turns the manager before left waiting to be tagged wait again (infotag/turns.go)
 	recovered := make(chan struct{})
 	defer s.moduleRuntime.StartJobs(ctx, recovered, s.remindLoop)()
 	go s.a2aLoop(ctx)

@@ -102,8 +102,7 @@ func (s *Service) stopReceiptRechecks() {
 	}
 	s.tasks.recheckWG.Wait()
 	s.stopTaskSettleTimers()
-	s.supervise.reportLines.Stop() // the paced model calls waiting for their window (report_line.go, info_use.go)
-	s.infoTagWaiting.Stop()
+	s.supervise.reportLines.Stop() // the paced summaries waiting for their window (report_line.go)
 }
 
 func (s *Service) runReceiptRecheck(ctx context.Context, w schedule.DelayedWait, persisted bool) {

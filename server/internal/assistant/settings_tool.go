@@ -400,10 +400,6 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry(settings.TerminalCooldownKey, getSet),
 			get: s.getTerminalCooldown,
 			set: s.setTerminalCooldown},
-		{Setting: settings.ManagerEntry(settings.InfoTagThrottleKey, getSet), get: infoTagOf(s).ThrottleDocument,
-			set: func(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-				return adaptSettingsChange(infoTagOf(s).SetThrottle(ctx, v))
-			}},
 		{Setting: settings.ManagerEntry(settings.ReportLinesKey, getSet),
 			get: func(ctx context.Context) (string, error) { return reportline.Document(ctx, s.store()) },
 			set: func(ctx context.Context, v json.RawMessage) (*ownChange, error) {
