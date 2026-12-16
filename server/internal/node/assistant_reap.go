@@ -388,7 +388,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 		if fresh.CompactInstructions == "" || !compaction.Capture(n.dir, p.id, n.claudeTranscript(p.id, true), compaction.Discussion) {
 			return
 		}
-	} else if fresh.CompactProfile != compaction.Delivery && known && !state.IsMain && !state.IsLeader && state.TaskID == "" {
+	} else if fresh.CompactProfile != compaction.Delivery && (known || n.peer != nil) && !state.IsMain && !state.IsLeader && state.TaskID == "" {
 		return
 	}
 	n.forgetCacheWarm(p.id)

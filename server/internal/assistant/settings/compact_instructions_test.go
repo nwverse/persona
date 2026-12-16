@@ -147,7 +147,7 @@ func TestCompactReadLegacyBlobAllFields(t *testing.T) {
 func TestCompactRenderDefaultClause(t *testing.T) {
 	st := &compactStore{values: map[string]any{}}
 	zh := RenderCompact(context.Background(), st, "zh-Hans")
-	if want := "压缩摘要必须使用简体中文（≤4KB，勿改用英文）"; !strings.Contains(zh, want) {
+	if want := "压缩摘要必须使用简体中文（≤4096B，勿改用英文）"; !strings.Contains(zh, want) {
 		t.Fatalf("default zh render missing %q:\n%s", want, zh)
 	}
 }
@@ -157,7 +157,7 @@ func TestCompactProfiles(t *testing.T) {
 		st := &compactStore{values: map[string]any{CompactSummaryMaxBytesKey: cap}}
 		delivery := *ForProfile(t.Context(), st, "en", "ops_delivery")
 		discussion := *ForProfile(t.Context(), st, "en", "open_discussion")
-		if !strings.Contains(delivery, "4 KB") || !strings.Contains(delivery, "UTF-8") || !strings.Contains(discussion, "10240") || strings.Contains(discussion, "4 KB") {
+		if !strings.Contains(delivery, "4096 B") || !strings.Contains(delivery, "UTF-8") || !strings.Contains(discussion, "10240") || strings.Contains(discussion, "4096 B") {
 			t.Fatal(delivery, discussion)
 		}
 	}

@@ -17,9 +17,7 @@ var errCompactNoStore = errors.New("no database on this manager")
 // Compact instructions owner settings (#32648). The additional instruction appended to /compact (and the equivalent
 // Codex/Antigravity compact prompts) is configurable without changing the upstream default:
 //
-//   - CompactInstructionsModeDefault: the shipped Persona template. Its size clause is rendered from
-//     CompactSummaryMaxBytes, whose default is the historical 4096 bytes, so the default text is byte-identical to
-//     the upstream template.
+//   - CompactInstructionsModeDefault: the shipped profile for the current conversation.
 //   - CompactInstructionsModeCustom: the owner's own instruction text (CompactInstructionsCustom), used verbatim.
 //   - CompactInstructionsModeNone: no additional instruction; the runtime's built-in compact prompt is used.
 const (

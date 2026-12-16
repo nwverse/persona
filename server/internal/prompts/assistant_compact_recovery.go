@@ -71,8 +71,6 @@ type compactInstructionsData struct {
 }
 
 // CompactSizeClause renders the language-specific size phrase for the template. MaxBytes <= 0 means no ceiling.
-// The 4096-byte clause is byte-identical to the historical hard-coded phrase in each language:
-// EN "(<=4 KB)", ZH "（≤4KB，勿改用英文）" (the language reminder ships inside the parenthesis), JA "（4KB以内）".
 func CompactSizeClause(language string, maxBytes int) string {
 	// answerLanguage maps zh-Hans to "" (the template's Chinese branch also matches an empty Language), so the
 	// empty language must be treated as Chinese, matching compact_instructions.md's own if/else chain.
@@ -108,14 +106,13 @@ func languageIs(language string, names ...string) bool {
 	return false
 }
 
-// compactSizeText formats a byte ceiling the way the historical prompt did: whole KB; the English clause separates
-// number and unit ("4 KB"), the CJK clauses keep them together ("4KB").
+// Spell the delivery ceiling in bytes to avoid ambiguity between decimal and binary units.
 func compactSizeText(maxBytes int, english bool) string {
 	sep := ""
 	if english {
 		sep = " "
 	}
-	if maxBytes%1024 == 0 {
+	if maxBytes != DefaultCompactMaxBytes && maxBytes%1024 == 0 {
 		return strconv.Itoa(maxBytes/1024) + sep + "KB"
 	}
 	return strconv.Itoa(maxBytes) + sep + "B"

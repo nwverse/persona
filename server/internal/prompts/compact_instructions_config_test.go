@@ -7,9 +7,9 @@ import (
 
 func TestConfiguredCompactInstructionsModes(t *testing.T) {
 	const custom = "CUSTOM_COMPACT_RULES: preserve live switches."
-	// The default mode with the historical 4 KB ceiling renders the shipped template verbatim.
+	// The default mode with the historical 4096 B ceiling renders the shipped template verbatim.
 	def := RenderConfiguredCompactInstructions(CompactInstructionsConfig{Language: "en", Mode: CompactModeDefault, MaxBytes: DefaultCompactMaxBytes})
-	if !strings.Contains(def, "Write every compaction summary in English") || !strings.Contains(def, "(<=4 KB)") {
+	if !strings.Contains(def, "Write every compaction summary in English") || !strings.Contains(def, "(<=4096 B)") {
 		t.Fatalf("default render lost the shipped wording/size clause:\n%s", def)
 	}
 	if got := RenderConfiguredCompactInstructions(CompactInstructionsConfig{Language: "en", Mode: "", MaxBytes: DefaultCompactMaxBytes}); got != def {
@@ -27,10 +27,10 @@ func TestCompactSizeClause(t *testing.T) {
 	for _, tc := range []struct {
 		lang, want0, want4k, want16k string
 	}{
-		{"en", "(no cap)", "(<=4 KB)", "(<=16 KB)"},
-		{"", "（不设上限，勿改用英文）", "（≤4KB，勿改用英文）", "（≤16KB，勿改用英文）"},
-		{"zh-Hans", "（不设上限，勿改用英文）", "（≤4KB，勿改用英文）", "（≤16KB，勿改用英文）"},
-		{"ja", "（上限なし）", "（4KB以内）", "（16KB以内）"},
+		{"en", "(no cap)", "(<=4096 B)", "(<=16 KB)"},
+		{"", "（不设上限，勿改用英文）", "（≤4096B，勿改用英文）", "（≤16KB，勿改用英文）"},
+		{"zh-Hans", "（不设上限，勿改用英文）", "（≤4096B，勿改用英文）", "（≤16KB，勿改用英文）"},
+		{"ja", "（上限なし）", "（4096B以内）", "（16KB以内）"},
 	} {
 		if got := CompactSizeClause(tc.lang, 0); got != tc.want0 {
 			t.Errorf("%s zero: got %q want %q", tc.lang, got, tc.want0)
@@ -57,7 +57,7 @@ func TestConfiguredCompactInstructionsZeroCapKeepsSections(t *testing.T) {
 func TestCompactDiscussionLanguages(t *testing.T) {
 	for lang, anchor := range map[string]string{"ja": "Japanese", "zh-Hans": "Simplified Chinese", "en": "English"} {
 		s := RenderDiscussion(lang)
-		if !strings.Contains(s, anchor) || !strings.Contains(s, "10240 UTF-8") || strings.Contains(s, "4 KB") {
+		if !strings.Contains(s, anchor) || !strings.Contains(s, "10240 UTF-8") || strings.Contains(s, "4096 B") {
 			t.Fatal(s)
 		}
 	}

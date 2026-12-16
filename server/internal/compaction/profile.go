@@ -11,11 +11,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 type CompactionProfile string
@@ -50,11 +50,11 @@ type ledger struct {
 }
 
 var (
-	anchor   = regexp.MustCompile(`[^\s]+\.[a-zA-Z0-9]+(:[0-9]+|#\S+|\s+§\S+)`)
-	number   = regexp.MustCompile(`[0-9]+(\.[0-9]+)?\s*(%|[kKmMgGtT]?[bB]|ms|s\b|tokens?|万|亿|秒|件|倍)`)
-	rejected = regexp.MustCompile(`(?i)reject|ruled out|discard|否决|排除|不成立|却下|棄却`)
-	decision = regexp.MustCompile(`(?i)\b(decided?|correction|instead|must|never|approved?)\b|决定|纠正|改为|必须|禁止|同意|訂正|決定|必須`)
-	open     = regexp.MustCompile(`(?i)unresolved|pending|verify|open question|待验证|未定|待核实|未解決|要確認|[?？]$`)
+	anchor   = lazyre.New(`[^\s]+\.[a-zA-Z0-9]+(:[0-9]+|#\S+|\s+§\S+)`)
+	number   = lazyre.New(`[0-9]+(\.[0-9]+)?\s*(%|[kKmMgGtT]?[bB]|ms|s\b|tokens?|万|亿|秒|件|倍)`)
+	rejected = lazyre.New(`(?i)reject|ruled out|discard|否决|排除|不成立|却下|棄却`)
+	decision = lazyre.New(`(?i)\b(decided?|correction|instead|must|never|approved?)\b|决定|纠正|改为|必须|禁止|同意|訂正|決定|必須`)
+	open     = lazyre.New(`(?i)unresolved|pending|verify|open question|待验证|未定|待核实|未解決|要確認|[?？]$`)
 )
 
 func add(dst *[]string, line string, limit int) {
@@ -81,23 +81,37 @@ func (l *ledger) collect(raw []byte, id string, seq, budget int) {
 	if json.Unmarshal(raw, &e) != nil || e.SessionID != id || e.IsCompactSummary || e.IsSidechain || e.IsMeta || (e.Type != "assistant" && e.Type != "user") {
 		return
 	}
+	unit := (budget - 256) / 8
 	var body string
 	if json.Unmarshal(e.Message.Content, &body) != nil {
-		var blocks []struct{ Type, Text string }
+		var texts strings.Builder
+		var blocks []struct {
+			Type, Text, Name string
+			Input            json.RawMessage
+		}
 		if json.Unmarshal(e.Message.Content, &blocks) != nil {
 			return
 		}
 		for _, b := range blocks {
 			if b.Type == "text" {
-				body += b.Text + "\n"
+				texts.WriteString(b.Text)
+				texts.WriteByte('\n')
+			} else if e.Type == "assistant" && b.Type == "tool_use" && b.Name == "Read" {
+				var read struct {
+					Path   string `json:"file_path"`
+					Offset int    `json:"offset"`
+				}
+				if json.Unmarshal(b.Input, &read) == nil && read.Path != "" {
+					add(&l.Evidence, fmt.Sprintf("Read L%d: %s:%d", seq, read.Path, max(1, read.Offset)), 2*unit)
+				}
 			}
 		}
+		body = texts.String()
 	}
 	body = strings.TrimSpace(compat.StripContextBlocks(body, "", true))
 	if body == "" || strings.HasPrefix(body, "/compact") || strings.HasPrefix(body, "/clear") || strings.HasPrefix(body, "<") {
 		return
 	}
-	unit := (budget - 256) / 8
 	for _, s := range strings.Split(body, "\n") {
 		s = strings.TrimSpace(s)
 		if s == "" {
@@ -123,13 +137,13 @@ func (l *ledger) collect(raw []byte, id string, seq, budget int) {
 		if anchor.MatchString(s) {
 			add(&l.Evidence, line, 2*unit)
 		}
-		if number.MatchString(s) || decision.MatchString(s) {
+		if number.MatchString(s) || (e.Type == "user" && decision.MatchString(s)) {
 			add(&l.Constraints, line, unit)
 		}
 		if rejected.MatchString(s) {
 			add(&l.Rejected, line, unit)
 		}
-		if open.MatchString(s) {
+		if open.MatchString(s) && e.Type == "assistant" {
 			add(&l.Open, line, unit)
 		}
 	}
@@ -197,9 +211,10 @@ func Load(dir, id string) string {
 
 func Restore(raw string, p CompactionProfile) string {
 	var l ledger
-	if len(raw) > p.Budget() || json.Unmarshal([]byte(raw), &l) != nil || len(l.Question) == 0 {
+	if raw == "" || len(raw) > p.Budget() || json.Unmarshal([]byte(raw), &l) != nil || len(l.Question) == 0 {
 		return ""
 	}
+	// Marshal again so embedded markup stays escaped even for a peer-supplied checkpoint.
 	b, _ := json.Marshal(l)
 	block := "<session-evidence>" + string(b) + "</session-evidence>\n"
 	if len(block) > p.Budget() {

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 func TestCompactCheckpoint(t *testing.T) {
@@ -24,7 +26,8 @@ func TestCompactCheckpoint(t *testing.T) {
 	write("other", "user", "must exclude")
 	write("room", "user", "Which design?\nCorrection: must fit 20 MB.")
 	write("room", "assistant", "docs/file.md:32 measured 18 MB\nRejected A because of cost\nVerify B?")
-	write("room", "user", "unrelated fragment")
+	write("room", "user", "unrelated fragment?")
+	f.WriteString(`{"type":"assistant","sessionId":"room","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"docs/plan.md","offset":45}}]}}` + "\n")
 	f.Close()
 	for p, want := range map[CompactionProfile]int{Delivery: 4096, Discussion: 10240} {
 		if p.Budget() != want || !Capture(dir, "room", file, p) {
@@ -35,7 +38,7 @@ func TestCompactCheckpoint(t *testing.T) {
 		if !utf8.ValidString(block) || len(block) > want || strings.Contains(block, "fragment") || strings.Contains(block, "exclude") || Load(dir, "other") != "" {
 			t.Fatal(block)
 		}
-		for _, s := range []string{"Which design", "Correction", "20 MB", "docs/file.md:32", "Rejected A", "Verify B"} {
+		for _, s := range []string{"docs/plan.md:45", "Which design", "Correction", "20 MB", "docs/file.md:32", "Rejected A", "Verify B"} {
 			if !strings.Contains(block, s) {
 				t.Fatal(s, block)
 			}
@@ -45,6 +48,7 @@ func TestCompactCheckpoint(t *testing.T) {
 		}
 	}
 }
+
 func TestCompactLastSummary(t *testing.T) {
 	jsonl := strings.Join([]string{
 		`{"type":"user","message":{"role":"user","content":"第一个问题"}}`,
@@ -64,4 +68,18 @@ func TestCompactLastSummary(t *testing.T) {
 		t.Fatalf("never compacted: %q at %d", summary, at)
 	}
 
+}
+
+func TestCompactUTF8Limits(t *testing.T) {
+	for _, p := range []CompactionProfile{Delivery, Discussion} {
+		limit := p.Budget()
+		exact := strings.Repeat("界", limit/3) + strings.Repeat("a", limit%3)
+		if got := textfmt.ClipHandoffSummaryBytes(exact, limit); got != exact {
+			t.Fatal("changed a summary at the byte limit")
+		}
+		got := textfmt.ClipHandoffSummaryBytes(exact+"界", limit)
+		if len(got) > limit || !utf8.ValidString(got) {
+			t.Fatalf("%s clipped to %d bytes", p, len(got))
+		}
+	}
 }
