@@ -25,7 +25,7 @@ fun TodoAsk.discussionQuoteText(
     val options = decisionOptions
     val lines = mutableListOf(asked, "")
     options.forEach { option ->
-        val leads = option.leadsTo?.takeIf { it.isNotBlank() }
+        val leads = option.leadsTo.takeIf { it.isNotBlank() }
         lines += if (leads != null) "- ${option.label}: $leads" else "- ${option.label}"
     }
     if (recommendedLine.isNotBlank()) {
