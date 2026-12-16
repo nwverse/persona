@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func inlineItems(id string, at time.Time) []proto.Item {
@@ -34,6 +35,9 @@ func TestObserveExactInputAndFreshCompletion(t *testing.T) {
 		{"cached idle", "mine", proto.StatusIdle, now, items, false, ""},
 		{"idle at reply time", "mine", proto.StatusIdle, items[2].TS, items, true, "completed"},
 		{"done at reply time", "mine", proto.StatusDone, items[2].TS, items, true, "completed"},
+		{"offline at reply time", "mine", proto.StatusOffline, items[2].TS, items, true, "interrupted"},
+		{"interrupted at stop notice", "mine", proto.StatusInterrupted, items[2].TS, append(items, proto.Item{Kind: proto.KindNotice, Text: transcript.InterruptedNotice}), true, "interrupted"},
+		{"ordinary notice", "mine", proto.StatusDone, items[2].TS, append(items, proto.Item{Kind: proto.KindNotice}), true, "completed"},
 		{"working", "mine", proto.StatusWorking, now.Add(time.Second), items, false, ""},
 		{"no reply", "mine", proto.StatusIdle, now.Add(time.Second), items[:2], false, ""},
 		{"later input", "mine", proto.StatusIdle, now.Add(time.Second), append(append([]proto.Item{}, items...), proto.Item{ID: "later", Role: "user", Kind: proto.KindText}), false, ""},

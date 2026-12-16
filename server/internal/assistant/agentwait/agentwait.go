@@ -204,7 +204,7 @@ func Observe(items []proto.Item, inputID string, c proto.Session) (state, reply,
 	if inputID == "" {
 		return "", "", "", false
 	}
-	seen := false
+	seen, active, ended := false, false, false
 	var replyItem proto.Item
 	for _, it := range items {
 		switch {
@@ -215,11 +215,13 @@ func Observe(items []proto.Item, inputID string, c proto.Session) (state, reply,
 		case it.Role == "user" && it.Kind == proto.KindText:
 			return "", "", "", false
 		case it.Role == "assistant" && it.Kind == proto.KindText && !it.Narration && strings.TrimSpace(it.Text) != "":
-			replyItem = it
+			replyItem, active, ended = it, false, false
 		case it.Kind == "turn_duration":
+			ended = true
 		case it.Kind == proto.KindNotice && it.Text != transcript.InterruptedNotice && !it.Wake && it.Task == nil && it.Injected == nil:
+			continue
 		default:
-			replyItem = proto.Item{}
+			active = true
 		}
 	}
 	if replyItem.ID == "" || replyItem.TS.IsZero() {
@@ -228,8 +230,16 @@ func Observe(items []proto.Item, inputID string, c proto.Session) (state, reply,
 	fresh := !c.UpdatedAt.Before(replyItem.TS)
 	switch c.Status {
 	case proto.StatusDone, proto.StatusIdle:
-		_, end := transcript.LastTurnEnd(items)
-		if fresh || !end.Before(replyItem.TS) {
+		if active {
+			return "", "", "", false
+		}
+		// Only an actual end marker can supersede a stale snapshot. Some runtimes
+		// otherwise infer an end from the very reply we are trying to confirm.
+		if !fresh && ended {
+			key, end := transcript.LastTurnEndForSession(c, items)
+			fresh = key != "" && !end.Before(replyItem.TS)
+		}
+		if fresh {
 			return "completed", textfmt.Clip(replyItem.Text, 40000), "", true
 		}
 	case proto.StatusInterrupted, proto.StatusOffline:
