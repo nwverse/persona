@@ -96,5 +96,5 @@ func TestPersonaCardsLiveRoundIsolatesQuietAgents(t *testing.T) {
 	s.fleet.mu.Lock()
 	delete(s.fleet.interactions, "ix-quiet")
 	s.fleet.mu.Unlock()
-	next(3, "ix-persona")
+	next(3, "ix-persona", "ix-sessionless")
 }
