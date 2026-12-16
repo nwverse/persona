@@ -200,7 +200,7 @@ func prepareStandingChangeWith(before, in StandingAuthorizations, now time.Time,
 	addedDir := cardpolicy.RevokedScopePairs(standingRevokedInputs(added))
 	out.RevokedScopes = cardpolicy.UpdateRevokedScopesWithSnapshots(baseRevoked, standingRevokedInputs(removed), addedDir, read)
 	if len(addedDir) > 0 {
-		if err := cardpolicy.CheckRevokedScopeCapacity(out.RevokedScopes, cardpolicy.BuildActiveDirScopes(standingRevokedInputs(out.Authorizations), read)); err != nil {
+		if err := cardpolicy.CheckRevokedScopeCapacityForReapproval(baseRevoked, out.RevokedScopes, cardpolicy.BuildActiveDirScopes(standingRevokedInputs(out.Authorizations), read), len(addedDir)); err != nil {
 			return StandingAuthorizations{}, nil, err
 		}
 	}
@@ -456,11 +456,21 @@ func standingTaskPaths(t PlanTask, extra ...string) []string {
 	}
 	return cardpolicy.StandingTaskPaths(t.containerWorkspace(), t.scratchWorkspace() || t.spaceWorkspace(), t.Cwd, taskRunDir(t), targetDir, repos, extra)
 }
-func standingRevocationMatchesTaskFromList(ctx context.Context, s *Service, list StandingAuthorizations, t PlanTask, confirmed []string, extra ...string) (bool, []string) {
+func standingTaskUnverifiedAliases(t PlanTask, sourceCwd string) map[string]string {
+	if t.Machine == "" || sourceCwd == "" || t.Workspace == nil || t.Workspace.Mode != workspaceNew || t.WorkspaceResolved == nil || !t.WorkspaceResolved.Created {
+		return nil
+	}
+	checkout, branch := t.WorkspaceResolved.Path, firstNonEmpty(t.WorkspaceResolved.Branch, t.Workspace.Branch)
+	if checkout == "" || checkout == sourceCwd || branch == "" {
+		return nil
+	}
+	return map[string]string{checkout: cardpolicy.UnverifiedWorktreeKey(t.Machine, sourceCwd, branch)}
+}
+func standingRevocationMatchesTaskFromList(ctx context.Context, s *Service, list StandingAuthorizations, t PlanTask, confirmed []string, aliases map[string]string, extra ...string) (bool, []string) {
 	if len(list.RevokedScopes) == 0 || t.Skipped || t.Machine == "" {
 		return false, nil
 	}
-	state, keys := cardpolicy.MatchedRevokedScopeKeysWith(cardpolicy.FilterRevokedScopes(list.RevokedScopes, confirmed), confirmed, t.Machine, standingTaskPaths(t, extra...), func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) })
+	state, keys := cardpolicy.MatchedRevokedScopeKeysWithAliases(cardpolicy.FilterRevokedScopes(list.RevokedScopes, confirmed), confirmed, t.Machine, standingTaskPaths(t, extra...), aliases, func(d string) (proto.RepositoryIdentity, bool) { return readStandingIdentity(ctx, s, t.Machine, d) })
 	return state != cardpolicy.ScopeNoMatch, keys
 }
 func standingRevocationBlocksTask(ctx context.Context, s *Service, t PlanTask, extra ...string) (bool, int64, error) {
@@ -468,7 +478,7 @@ func standingRevocationBlocksTask(ctx context.Context, s *Service, t PlanTask, e
 	if err != nil {
 		return true, 0, err
 	}
-	blocked, _ := standingRevocationMatchesTaskFromList(ctx, s, list, t, nil, extra...)
+	blocked, _ := standingRevocationMatchesTaskFromList(ctx, s, list, t, nil, nil, extra...)
 	return blocked, list.Revision, nil
 }
 func standingRevocationBlocksAutoStart(ctx context.Context, s *Service, tasks []PlanTask) (bool, int64) {
@@ -478,7 +488,7 @@ func standingRevocationBlocksAutoStart(ctx context.Context, s *Service, tasks []
 	}
 	blocked := false
 	for i := range tasks {
-		if b, matched := standingRevocationMatchesTaskFromList(ctx, s, list, tasks[i], nil); b {
+		if b, matched := standingRevocationMatchesTaskFromList(ctx, s, list, tasks[i], nil, nil); b {
 			blocked, tasks[i].StandingConfirmedScopes = true, matched
 		}
 	}
@@ -510,8 +520,9 @@ func (s *Service) prepareStandingLaunchAttempt(ctx context.Context, t *PlanTask,
 		confirmed = t.StandingConfirmedScopes
 	}
 	hold := &standingLaunchHoldError{machine: t.Machine, target: taskRunDir(*t), sourceCwd: sourceCwd}
+	aliases := standingTaskUnverifiedAliases(*t, sourceCwd)
 	for attempt := range 2 {
-		if blocked, matched := standingRevocationMatchesTaskFromList(ctx, s, list, *t, confirmed, sourceCwd, sourceRunDir); blocked {
+		if blocked, matched := standingRevocationMatchesTaskFromList(ctx, s, list, *t, confirmed, aliases, sourceCwd, sourceRunDir); blocked {
 			hold.scopes = cardpolicy.MergeScopeKeys(confirmed, matched)
 			return "", hold
 		}
@@ -620,6 +631,43 @@ func (s *Service) saveStandingHoldPlanIfAbsent(ctx context.Context, holdID, conv
 	s.appendPlanFeed(ctx, conv, holdPlan, now)
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, s.planWithSuggestion(ctx, holdPlan, s.lang(ctx)))})
 	s.scheduleOpenPlanSuspectedRefresh(conv)
+}
+
+func (s *Service) persistOpenPlanStandingConfirmedScopes(ctx context.Context, id string, tasks []PlanTask) {
+	const maxAttempts = 3
+	for attempt := range maxAttempts {
+		cur, err := s.loadPlan(ctx, id)
+		if err != nil {
+			s.logf("plan %s: load open plan to persist standing confirmation keys: %v", id, err)
+			return
+		}
+		if cur.State != planOpen || len(cur.Tasks) != len(tasks) {
+			return
+		}
+		changed := false
+		for i := range cur.Tasks {
+			merged := cardpolicy.MergeScopeKeys(cur.Tasks[i].StandingConfirmedScopes, tasks[i].StandingConfirmedScopes)
+			if !slices.Equal(cur.Tasks[i].StandingConfirmedScopes, merged) {
+				cur.Tasks[i].StandingConfirmedScopes = merged
+				changed = true
+			}
+		}
+		if !changed {
+			return
+		}
+		prev := cur.UpdatedAt
+		moved, err := s.movePlanVersion(ctx, cur, planOpen, &prev)
+		if err != nil {
+			s.logf("plan %s: persist standing confirmation keys: %v", id, err)
+			return
+		}
+		if moved {
+			return
+		}
+		if attempt == maxAttempts-1 {
+			s.logf("plan %s: persist standing confirmation keys: version conflict after %d attempts", id, maxAttempts)
+		}
+	}
 }
 
 func (s *Service) ensureStandingHoldPlan(ctx context.Context, p *TaskPlan, i int, pt PlanTask) {

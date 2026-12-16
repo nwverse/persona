@@ -24,32 +24,117 @@ var (
 	ScopeUnknown = ScopeMatchState{2}
 )
 
-// RevokedScope records a durable (machine, directory) standing-authorization revocation with a compact
-// repository-identity snapshot captured at revocation time. All fields stay unexported.
-type RevokedScope struct {
-	machine       string
-	directory     string
+// revokedTarget records one verified physical/repository coordinate set inside a RevokedScope.
+type revokedTarget struct {
 	resolvedCwd   string
 	repoRel       string
 	commonDirHash string
 	isRepo        bool
-	hasIdentity   bool
 	overflowed    bool
-	identityOnly  bool
+}
+
+type revokedTargetJSON struct {
+	ResolvedCwd   string `json:"c,omitempty"`
+	RepoRel       string `json:"r,omitempty"`
+	CommonDirHash string `json:"h,omitempty"`
+	IsRepo        bool   `json:"g,omitempty"`
+	Overflowed    bool   `json:"o,omitempty"`
+}
+
+// RevokedScope records a durable (machine, directory) standing-authorization revocation with a compact
+// repository-identity snapshot captured at revocation time. All fields stay unexported.
+type RevokedScope struct {
+	machine         string
+	directory       string
+	resolvedCwd     string
+	repoRel         string
+	commonDirHash   string
+	isRepo          bool
+	hasIdentity     bool
+	overflowed      bool
+	identityOnly    bool
+	machineFallback bool
+	alt             *revokedTarget
 }
 
 type revokedScopeJSON struct {
-	MachineID     string `json:"machine_id"`
-	Directory     string `json:"directory"`
-	ResolvedCwd   string `json:"resolved_cwd,omitempty"`
-	Root          string `json:"root,omitempty"`
-	CommonDir     string `json:"common_dir,omitempty"`
-	RepoRel       string `json:"repo_rel,omitempty"`
-	CommonDirHash string `json:"common_dir_hash,omitempty"`
-	IsRepo        bool   `json:"is_repo,omitempty"`
-	HasIdentity   bool   `json:"has_identity,omitempty"`
-	Overflowed    bool   `json:"overflowed,omitempty"`
-	IdentityOnly  bool   `json:"identity_only,omitempty"`
+	MachineID       string             `json:"machine_id"`
+	Directory       string             `json:"directory"`
+	ResolvedCwd     string             `json:"resolved_cwd,omitempty"`
+	Root            string             `json:"root,omitempty"`
+	CommonDir       string             `json:"common_dir,omitempty"`
+	RepoRel         string             `json:"repo_rel,omitempty"`
+	CommonDirHash   string             `json:"common_dir_hash,omitempty"`
+	IsRepo          bool               `json:"is_repo,omitempty"`
+	HasIdentity     bool               `json:"has_identity,omitempty"`
+	Overflowed      bool               `json:"overflowed,omitempty"`
+	IdentityOnly    bool               `json:"identity_only,omitempty"`
+	MachineFallback bool               `json:"machine_fallback,omitempty"`
+	Alt             *revokedTargetJSON `json:"alt,omitempty"`
+}
+
+func cloneRevokedScope(sc RevokedScope) RevokedScope {
+	if sc.alt != nil {
+		cp := *sc.alt
+		sc.alt = &cp
+	}
+	return sc
+}
+
+func cloneRevokedScopes(scopes []RevokedScope) []RevokedScope {
+	if scopes == nil {
+		return nil
+	}
+	out := make([]RevokedScope, len(scopes))
+	for i, sc := range scopes {
+		out[i] = cloneRevokedScope(sc)
+	}
+	return out
+}
+
+func newRevokedTarget(id proto.RepositoryIdentity) revokedTarget {
+	t := revokedTarget{resolvedCwd: id.Cwd, isRepo: id.IsRepo}
+	if id.IsRepo {
+		t.commonDirHash = commonDirDigest(id.CommonDir)
+		t.repoRel = strings.TrimPrefix(id.Cwd, id.Root)
+	}
+	return t
+}
+
+func (t revokedTarget) valid() bool {
+	if !t.overflowed && (!path.IsAbs(t.resolvedCwd) || t.resolvedCwd != path.Clean(t.resolvedCwd)) {
+		return false
+	}
+	if !t.isRepo {
+		return !t.overflowed
+	}
+	return t.commonDirHash != "" && (t.repoRel == "" || strings.HasPrefix(t.repoRel, "/"))
+}
+
+func (r RevokedScope) primaryTarget() revokedTarget {
+	return revokedTarget{
+		resolvedCwd:   r.resolvedCwd,
+		repoRel:       r.repoRel,
+		commonDirHash: r.commonDirHash,
+		isRepo:        r.isRepo,
+		overflowed:    r.overflowed,
+	}
+}
+
+func (r *RevokedScope) setPrimaryTarget(t revokedTarget) {
+	r.resolvedCwd = t.resolvedCwd
+	r.repoRel = t.repoRel
+	r.commonDirHash = t.commonDirHash
+	r.isRepo = t.isRepo
+	r.overflowed = t.overflowed
+}
+
+func (r *RevokedScope) setAltIdentity(id proto.RepositoryIdentity) {
+	if !ValidCapturedIdentity(id) {
+		return
+	}
+	t := newRevokedTarget(id)
+	r.alt = &t
 }
 
 func commonDirDigest(commonDir string) string {
@@ -69,17 +154,30 @@ func repoRelCovers(broaderRel, narrowerRel string) bool {
 
 func (r RevokedScope) MarshalJSON() ([]byte, error) {
 	w := revokedScopeJSON{
-		MachineID:     r.machine,
-		Directory:     r.directory,
-		RepoRel:       r.repoRel,
-		CommonDirHash: r.commonDirHash,
-		IsRepo:        r.isRepo,
-		HasIdentity:   r.hasIdentity,
-		Overflowed:    r.overflowed,
-		IdentityOnly:  r.identityOnly,
+		MachineID:       r.machine,
+		Directory:       r.directory,
+		RepoRel:         r.repoRel,
+		CommonDirHash:   r.commonDirHash,
+		IsRepo:          r.isRepo,
+		HasIdentity:     r.hasIdentity,
+		Overflowed:      r.overflowed,
+		IdentityOnly:    r.identityOnly,
+		MachineFallback: r.machineFallback,
 	}
 	if !r.overflowed {
 		w.ResolvedCwd = r.resolvedCwd
+	}
+	if r.alt != nil {
+		alt := &revokedTargetJSON{
+			RepoRel:       r.alt.repoRel,
+			CommonDirHash: r.alt.commonDirHash,
+			IsRepo:        r.alt.isRepo,
+			Overflowed:    r.alt.overflowed,
+		}
+		if !r.alt.overflowed {
+			alt.ResolvedCwd = r.alt.resolvedCwd
+		}
+		w.Alt = alt
 	}
 	return json.Marshal(w)
 }
@@ -97,16 +195,28 @@ func (r *RevokedScope) UnmarshalJSON(raw []byte) error {
 	if rel == "" && w.IsRepo && w.Root != "" && w.ResolvedCwd != "" && standingDirContains(w.Root, w.ResolvedCwd) {
 		rel = strings.TrimPrefix(w.ResolvedCwd, w.Root)
 	}
+	var alt *revokedTarget
+	if w.Alt != nil {
+		alt = &revokedTarget{
+			resolvedCwd:   w.Alt.ResolvedCwd,
+			repoRel:       w.Alt.RepoRel,
+			commonDirHash: w.Alt.CommonDirHash,
+			isRepo:        w.Alt.IsRepo,
+			overflowed:    w.Alt.Overflowed,
+		}
+	}
 	*r = RevokedScope{
-		machine:       w.MachineID,
-		directory:     w.Directory,
-		resolvedCwd:   w.ResolvedCwd,
-		repoRel:       rel,
-		commonDirHash: hash,
-		isRepo:        w.IsRepo,
-		hasIdentity:   w.HasIdentity,
-		overflowed:    w.Overflowed,
-		identityOnly:  w.IdentityOnly,
+		machine:         w.MachineID,
+		directory:       w.Directory,
+		resolvedCwd:     w.ResolvedCwd,
+		repoRel:         rel,
+		commonDirHash:   hash,
+		isRepo:          w.IsRepo,
+		hasIdentity:     w.HasIdentity,
+		overflowed:      w.Overflowed,
+		identityOnly:    w.IdentityOnly,
+		machineFallback: w.MachineFallback,
+		alt:             alt,
 	}
 	return nil
 }
@@ -200,20 +310,37 @@ func validRepoIdentity(id proto.RepositoryIdentity) bool {
 }
 
 func (r RevokedScope) validSnapshot() bool {
-	if !r.hasIdentity {
+	if r.machineFallback || !r.hasIdentity {
 		return false
 	}
-	if !r.overflowed && (!path.IsAbs(r.resolvedCwd) || r.resolvedCwd != path.Clean(r.resolvedCwd)) {
+	if !r.primaryTarget().valid() {
 		return false
 	}
-	if !r.isRepo {
-		return true
+	if r.alt != nil && !r.alt.valid() {
+		return false
 	}
-	return r.commonDirHash != "" && (r.repoRel == "" || strings.HasPrefix(r.repoRel, "/"))
+	return true
 }
 
 // Label returns a concise human-readable identifier for approval cards and audit descriptions.
+// For identity_only entries (a former target left behind after an alias repoint), only the physical
+// target or repository identifier is shown so the card does not imply the re-granted alias is blocked.
 func (r RevokedScope) Label() string {
+	if r.machineFallback {
+		return fmt.Sprintf("%s:*", r.machine)
+	}
+	if r.identityOnly {
+		if r.hasIdentity && !r.overflowed && r.resolvedCwd != "" {
+			return fmt.Sprintf("%s:%s", r.machine, r.resolvedCwd)
+		}
+		if r.commonDirHash != "" {
+			short := r.commonDirHash
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			return fmt.Sprintf("%s:repo#%s", r.machine, short)
+		}
+	}
 	if r.hasIdentity && !r.overflowed && r.resolvedCwd != "" && r.resolvedCwd != r.directory {
 		return fmt.Sprintf("%s:%s (%s)", r.machine, r.directory, r.resolvedCwd)
 	}
@@ -226,17 +353,41 @@ func (r RevokedScope) Key() string {
 	if r.overflowed {
 		resolved = ""
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%t\x00%t\x00%t",
-		r.machine, r.directory, resolved, r.repoRel, r.commonDirHash, r.isRepo, r.hasIdentity, r.overflowed, r.identityOnly)))
+	raw := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%t\x00%t\x00%t",
+		r.machine, r.directory, resolved, r.repoRel, r.commonDirHash, r.isRepo, r.hasIdentity, r.overflowed, r.identityOnly)
+	if r.machineFallback || r.alt != nil {
+		raw += fmt.Sprintf("\x00%t", r.machineFallback)
+		if r.alt != nil {
+			altResolved := r.alt.resolvedCwd
+			if r.alt.overflowed {
+				altResolved = ""
+			}
+			raw += fmt.Sprintf("\x00%s\x00%s\x00%s\x00%t\x00%t",
+				altResolved, r.alt.repoRel, r.alt.commonDirHash, r.alt.isRepo, r.alt.overflowed)
+		}
+	}
+	sum := sha256.Sum256([]byte(raw))
 	return "rs_" + base64.RawURLEncoding.EncodeToString(sum[:12])
 }
 
 // UnverifiedTargetKey returns a deterministic key naming one exact target path whose identity could not be
 // verified when the owner saw the card. Owner Start exempts only that exact path while it remains unverified
-// (never another path, never a revoked scope, and never a path whose identity later becomes readable).
+// (including skipping identity-less offline_both, overflowed, and machine-fallback entries while unreadable,
+// never another path, never a literal revoked directory match, and never a path whose identity later becomes
+// readable inside a revoked scope).
 func UnverifiedTargetKey(machine, dir string) string {
 	sum := sha256.Sum256([]byte(machine + "\x00" + dir))
 	return "ut_" + base64.RawURLEncoding.EncodeToString(sum[:12])
+}
+
+// UnverifiedWorktreeKey returns a deterministic key naming one engine-created new-worktree checkout by
+// (machine, sourceDir, branch) when its Git identity cannot be read. Owner Start exempts only an unreadable
+// engine-created checkout for the same (machine, sourceDir, branch), including skipping offline_both and
+// overflow/fallback entries while unreadable; literal revoked directory matches and readable paths in a
+// revoked repository still hold.
+func UnverifiedWorktreeKey(machine, sourceDir, branch string) string {
+	sum := sha256.Sum256([]byte(machine + "\x00" + sourceDir + "\x00" + branch))
+	return "utw_" + base64.RawURLEncoding.EncodeToString(sum[:12])
 }
 
 // FilterRevokedScopes returns scopes excluding any entry whose Key appears in confirmedKeys.
@@ -312,11 +463,8 @@ func NewRevokedScope(machine, directory string, id *proto.RepositoryIdentity) (R
 	return sc, true
 }
 
-// scopeProvablySubsumes reports whether broader provably covers every coordinate narrower protects,
-// including physical descendants AND (when narrower is a Git repository) all external linked worktrees
-// sharing narrower's CommonDir. A non-Git parent never subsumes a child Git repository.
-func scopeProvablySubsumes(broader, narrower RevokedScope) bool {
-	if broader.machine != narrower.machine || !broader.validSnapshot() || !narrower.validSnapshot() || broader.overflowed || narrower.overflowed || (broader.identityOnly && !narrower.identityOnly) {
+func targetSubsumes(broader, narrower revokedTarget) bool {
+	if !broader.valid() || !narrower.valid() || broader.overflowed || narrower.overflowed {
 		return false
 	}
 	if !standingDirContains(broader.resolvedCwd, narrower.resolvedCwd) {
@@ -328,18 +476,43 @@ func scopeProvablySubsumes(broader, narrower RevokedScope) bool {
 	return broader.isRepo && broader.commonDirHash == narrower.commonDirHash && repoRelCovers(broader.repoRel, narrower.repoRel)
 }
 
-// regrantCoversRevokedScope reports whether an explicitly owner-reapproved verified grant identity covers
-// every coordinate protected by sc. Non-Git parents never clear child Git repo revocations, and unresolved
-// or byte-overflowed revocations require explicit owner reconciliation rather than automatic clearing.
-func regrantCoversRevokedScope(grant proto.RepositoryIdentity, sc RevokedScope) bool {
-	if !ValidCapturedIdentity(grant) || !sc.validSnapshot() || sc.overflowed {
+func scopeCoversTarget(sc RevokedScope, target revokedTarget) bool {
+	if targetSubsumes(sc.primaryTarget(), target) {
+		return true
+	}
+	return sc.alt != nil && targetSubsumes(*sc.alt, target)
+}
+
+// scopeProvablySubsumes reports whether broader provably covers every coordinate narrower protects,
+// including literal directory spelling, physical descendants, and (when narrower is a Git repository)
+// all external linked worktrees sharing narrower's CommonDir. A non-Git parent never subsumes a child
+// Git repository, and a parent never erases a child's distinct alias spelling.
+func scopeProvablySubsumes(broader, narrower RevokedScope) bool {
+	if broader.machine != narrower.machine || !broader.validSnapshot() || !narrower.validSnapshot() || broader.overflowed || narrower.overflowed {
 		return false
 	}
-	if !sc.isRepo {
-		return standingDirContains(grant.Cwd, sc.resolvedCwd)
+	if !narrower.identityOnly && (broader.identityOnly || !standingDirContains(broader.directory, narrower.directory)) {
+		return false
 	}
-	return grant.IsRepo && commonDirDigest(grant.CommonDir) == sc.commonDirHash &&
-		repoRelCovers(strings.TrimPrefix(grant.Cwd, grant.Root), sc.repoRel)
+	if !scopeCoversTarget(broader, narrower.primaryTarget()) {
+		return false
+	}
+	return narrower.alt == nil || scopeCoversTarget(broader, *narrower.alt)
+}
+
+// regrantCoversTarget reports whether an explicitly owner-reapproved verified grant identity covers
+// every coordinate protected by target. Non-Git parents never clear child Git repo revocations;
+// repo-scoped compacted (overflowed) targets are cleared when the owner re-approves an equal or
+// broader scope of the same repository (e.g., the repository root when repo_rel was shrunk to "").
+func regrantCoversTarget(grant proto.RepositoryIdentity, target revokedTarget) bool {
+	if !ValidCapturedIdentity(grant) || !target.valid() {
+		return false
+	}
+	if !target.isRepo {
+		return !target.overflowed && standingDirContains(grant.Cwd, target.resolvedCwd)
+	}
+	return grant.IsRepo && commonDirDigest(grant.CommonDir) == target.commonDirHash &&
+		repoRelCovers(strings.TrimPrefix(grant.Cwd, grant.Root), target.repoRel)
 }
 
 // AppendRevokedScope appends sc and compacts only entries provably subsumed on every protected coordinate.
@@ -349,38 +522,73 @@ func AppendRevokedScope(scopes []RevokedScope, sc RevokedScope) []RevokedScope {
 	if sc.machine == "" || sc.directory == "" {
 		return scopes
 	}
+	for _, existing := range scopes {
+		if existing.machine == sc.machine && existing.machineFallback {
+			return cloneRevokedScopes(scopes)
+		}
+	}
 	out := make([]RevokedScope, 0, len(scopes)+1)
 	for _, existing := range scopes {
-		if !sc.hasIdentity && !existing.hasIdentity && existing.machine == sc.machine && existing.directory == sc.directory {
-			return slices.Clone(scopes)
+		if !sc.hasIdentity && !existing.hasIdentity && !sc.machineFallback && !existing.machineFallback &&
+			existing.machine == sc.machine && existing.directory == sc.directory {
+			return cloneRevokedScopes(scopes)
 		}
 		if sc.hasIdentity && existing.hasIdentity && existing.machine == sc.machine {
 			if scopeProvablySubsumes(existing, sc) {
-				return slices.Clone(scopes)
+				return cloneRevokedScopes(scopes)
 			}
 			if scopeProvablySubsumes(sc, existing) {
 				continue
 			}
 		}
-		out = append(out, existing)
+		out = append(out, cloneRevokedScope(existing))
 	}
-	out = append(out, sc)
+	out = append(out, cloneRevokedScope(sc))
 	return out
 }
 
 // ClearRegrantedScope removes revoked scopes provably covered by an explicitly owner-regranted scope.
-// Unresolved (!hasIdentity) or overflowed revocations are never cleared by string match alone and
-// require explicit owner reconciliation (remove_revoked_scopes / clear_revoked_scopes).
+// Unresolved (!hasIdentity) or machine-fallback entries are never cleared automatically and require
+// explicit owner reconciliation (remove_revoked_scopes / clear_revoked_scopes). When a repointed alias
+// is explicitly re-approved for a different verified target, any retained prior target under the same
+// alias spelling becomes identity_only so the old target remains blocked without blocking the new one.
 func ClearRegrantedScope(scopes []RevokedScope, machine, directory string, id *proto.RepositoryIdentity) []RevokedScope {
 	if len(scopes) == 0 || machine == "" || directory == "" || id == nil || !ValidCapturedIdentity(*id) {
 		return scopes
 	}
 	var out []RevokedScope
 	for _, sc := range scopes {
-		if sc.machine == machine && regrantCoversRevokedScope(*id, sc) {
+		if sc.machine != machine || sc.machineFallback || !sc.hasIdentity {
+			out = append(out, cloneRevokedScope(sc))
 			continue
 		}
-		out = append(out, sc)
+		primaryCovered := regrantCoversTarget(*id, sc.primaryTarget())
+		if sc.alt == nil {
+			if primaryCovered {
+				continue
+			}
+			cp := cloneRevokedScope(sc)
+			if !cp.identityOnly && cp.directory == directory && cp.validSnapshot() {
+				cp.identityOnly = true
+			}
+			out = append(out, cp)
+			continue
+		}
+		altCovered := regrantCoversTarget(*id, *sc.alt)
+		if primaryCovered && altCovered {
+			continue
+		}
+		cp := cloneRevokedScope(sc)
+		if primaryCovered {
+			cp.setPrimaryTarget(*cp.alt)
+			cp.alt = nil
+		} else if altCovered {
+			cp.alt = nil
+		}
+		if !cp.identityOnly && cp.directory == directory && cp.validSnapshot() {
+			cp.identityOnly = true
+		}
+		out = append(out, cp)
 	}
 	return out
 }
@@ -389,17 +597,20 @@ func ClearRegrantedScope(scopes []RevokedScope, machine, directory string, id *p
 // reconciliation) and returns the remaining scopes plus the removed entries for card display.
 func RemoveRevokedScopes(scopes []RevokedScope, selectors []RevokedScopeSelector) (remaining, removed []RevokedScope) {
 	if len(scopes) == 0 || len(selectors) == 0 {
-		return slices.Clone(scopes), nil
+		return cloneRevokedScopes(scopes), nil
 	}
 	matches := func(sc RevokedScope) bool {
 		for _, sel := range selectors {
 			if sel.machine == "" || sel.directory == "" {
 				continue
 			}
-			if sc.machine != sel.machine || sc.directory != sel.directory {
+			if sc.machine != sel.machine {
 				continue
 			}
-			if sel.resolvedCwd != "" && sc.resolvedCwd != sel.resolvedCwd {
+			if sc.directory != sel.directory && !(sc.identityOnly && sc.resolvedCwd != "" && sc.resolvedCwd == sel.directory) {
+				continue
+			}
+			if sel.resolvedCwd != "" && sc.resolvedCwd != sel.resolvedCwd && (sc.alt == nil || sc.alt.resolvedCwd != sel.resolvedCwd) {
 				continue
 			}
 			return true
@@ -408,10 +619,10 @@ func RemoveRevokedScopes(scopes []RevokedScope, selectors []RevokedScopeSelector
 	}
 	for _, sc := range scopes {
 		if matches(sc) {
-			removed = append(removed, sc)
+			removed = append(removed, cloneRevokedScope(sc))
 			continue
 		}
-		remaining = append(remaining, sc)
+		remaining = append(remaining, cloneRevokedScope(sc))
 	}
 	return remaining, removed
 }
@@ -429,10 +640,13 @@ func UpdateRevokedScopes(base []RevokedScope, removed, added [][2]string, read f
 //   - Replacing a grant for the same (machine, directory) in one edit is treated as an edit and records the
 //     previous identity as revoked only when online verification confirms the alias now points elsewhere.
 //   - Removing a grant preserves its saved live identity as a mandatory protection floor (never replaced by a
-//     moved online target or legacy negative), records any distinct current verified target, and when no saved
-//     identity exists on a legacy node (valid non-repo without NonRepoVerified) scopes the hold to that
-//     directory itself rather than the whole machine.
-//   - Newly added verified grants clear scopes they provably cover; overflow compaction never evicts entries.
+//     moved online target or legacy negative), records any distinct current verified target in the same entry
+//     so one retargeted grant occupies one slot instead of two, and when no saved identity exists on a legacy
+//     node (valid non-repo without NonRepoVerified) scopes the hold to that directory itself rather than the
+//     whole machine.
+//   - Newly added verified grants clear scopes they provably cover; overflow compaction shrinks repo_rel and
+//     resolved_cwd while keeping unrelated repositories cardless, falling back to one machine-level marker
+//     only when entries still exceed the entry or byte cap.
 func UpdateRevokedScopesWithSnapshots(base []RevokedScope, removed []RevokedScopeInput, added [][2]string, read func(machine, dir string) (proto.RepositoryIdentity, bool)) []RevokedScope {
 	type cacheEntry struct {
 		id proto.RepositoryIdentity
@@ -462,7 +676,7 @@ func UpdateRevokedScopesWithSnapshots(base []RevokedScope, removed []RevokedScop
 	for _, pair := range added {
 		addedExact[pair] = true
 	}
-	scopes := slices.Clone(base)
+	scopes := cloneRevokedScopes(base)
 	for _, rem := range removed {
 		pair := [2]string{rem.machine, rem.directory}
 		var savedID *proto.RepositoryIdentity
@@ -487,12 +701,10 @@ func UpdateRevokedScopesWithSnapshots(base []RevokedScope, removed []RevokedScop
 		}
 		if savedID != nil {
 			if sc, ok := NewRevokedScope(rem.machine, rem.directory, savedID); ok {
-				scopes = AppendRevokedScope(scopes, sc)
-			}
-			if curID != nil && !SameVerifiedIdentity(*savedID, *curID) {
-				if sc, ok := NewRevokedScope(rem.machine, rem.directory, curID); ok {
-					scopes = AppendRevokedScope(scopes, sc)
+				if curID != nil && !SameVerifiedIdentity(*savedID, *curID) {
+					sc.setAltIdentity(*curID)
 				}
+				scopes = AppendRevokedScope(scopes, sc)
 			}
 			continue
 		}
@@ -514,36 +726,130 @@ func UpdateRevokedScopesWithSnapshots(base []RevokedScope, removed []RevokedScop
 	for _, pair := range added {
 		scopes = ClearRegrantedScope(scopes, pair[0], pair[1], readVerified(pair))
 	}
-	return boundRevokedScopesBytes(scopes)
+	return boundRevokedScopes(scopes)
 }
 
-// boundRevokedScopesBytes enforces MaxRevokedScopesBytes conservatively without ever dropping an entry:
-// if expanded symlink targets push serialized JSON above the limit, the longest resolved_cwd strings are
-// replaced by overflowed=true (preserving common_dir_hash and forcing owner confirmation on physical checks).
-func boundRevokedScopesBytes(scopes []RevokedScope) []RevokedScope {
+// boundRevokedScopes enforces both MaxRevokedScopes and MaxRevokedScopesBytes conservatively without
+// silently dropping protection:
+//  1. Shrink repo_rel to "" (whole-repository scope) on repository targets (longest first).
+//  2. Strip resolved_cwd (marking overflowed=true, repo_rel="") on repository targets (longest first),
+//     keeping each entry scoped to its own common_dir_hash so unrelated repositories remain cardless.
+//  3. Only if still over MaxRevokedScopes or MaxRevokedScopesBytes, collapse the largest machine's
+//     entries into a single machine-level "needs owner check" marker (machine_fallback=true).
+func boundRevokedScopes(scopes []RevokedScope) []RevokedScope {
 	raw, err := json.Marshal(scopes)
-	if err != nil || len(raw) <= MaxRevokedScopesBytes {
+	if err != nil || (len(scopes) <= MaxRevokedScopes && len(raw) <= MaxRevokedScopesBytes) {
 		return scopes
 	}
-	out := slices.Clone(scopes)
+	out := cloneRevokedScopes(scopes)
+	// Phase 1: shrink repo_rel to "" on repo targets (longest first).
 	for len(raw) > MaxRevokedScopesBytes {
-		longestIdx, longestLen := -1, 0
+		bestIdx, bestAlt, bestLen := -1, false, 0
 		for i, sc := range out {
-			if !sc.overflowed && len(sc.resolvedCwd) > longestLen {
-				longestIdx, longestLen = i, len(sc.resolvedCwd)
+			if sc.isRepo && sc.commonDirHash != "" && len(sc.repoRel) > bestLen {
+				bestIdx, bestAlt, bestLen = i, false, len(sc.repoRel)
+			}
+			if sc.alt != nil && sc.alt.isRepo && sc.alt.commonDirHash != "" && len(sc.alt.repoRel) > bestLen {
+				bestIdx, bestAlt, bestLen = i, true, len(sc.alt.repoRel)
 			}
 		}
-		if longestIdx < 0 {
+		if bestIdx < 0 {
 			break
 		}
-		out[longestIdx].resolvedCwd = ""
-		out[longestIdx].overflowed = true
+		if bestAlt {
+			out[bestIdx].alt.repoRel = ""
+		} else {
+			out[bestIdx].repoRel = ""
+		}
+		raw, err = json.Marshal(out)
+		if err != nil {
+			return out
+		}
+	}
+	// Phase 2: strip resolved_cwd on repo targets (longest first), keeping common_dir_hash repo scoping.
+	for len(raw) > MaxRevokedScopesBytes {
+		bestIdx, bestAlt, bestLen := -1, false, 0
+		for i, sc := range out {
+			if sc.isRepo && sc.commonDirHash != "" && !sc.overflowed && len(sc.resolvedCwd) > bestLen {
+				bestIdx, bestAlt, bestLen = i, false, len(sc.resolvedCwd)
+			}
+			if sc.alt != nil && sc.alt.isRepo && sc.alt.commonDirHash != "" && !sc.alt.overflowed && len(sc.alt.resolvedCwd) > bestLen {
+				bestIdx, bestAlt, bestLen = i, true, len(sc.alt.resolvedCwd)
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		if bestAlt {
+			out[bestIdx].alt.resolvedCwd = ""
+			out[bestIdx].alt.repoRel = ""
+			out[bestIdx].alt.overflowed = true
+		} else {
+			out[bestIdx].resolvedCwd = ""
+			out[bestIdx].repoRel = ""
+			out[bestIdx].overflowed = true
+		}
+		raw, err = json.Marshal(out)
+		if err != nil {
+			return out
+		}
+	}
+	// Phase 3: still over entry or byte cap -> collapse the heaviest machine into one fallback marker.
+	for len(out) > MaxRevokedScopes || len(raw) > MaxRevokedScopesBytes {
+		type stats struct {
+			bytes int
+			count int
+		}
+		byMachine := map[string]stats{}
+		for _, sc := range out {
+			if sc.machineFallback {
+				continue
+			}
+			b, _ := json.Marshal(sc)
+			st := byMachine[sc.machine]
+			st.bytes += len(b)
+			st.count++
+			byMachine[sc.machine] = st
+		}
+		if len(byMachine) == 0 {
+			break
+		}
+		targetMachine := ""
+		var best stats
+		for m, st := range byMachine {
+			if targetMachine == "" || st.bytes > best.bytes || (st.bytes == best.bytes && (st.count > best.count || (st.count == best.count && m < targetMachine))) {
+				targetMachine, best = m, st
+			}
+		}
+		next := make([]RevokedScope, 0, len(out)-best.count+1)
+		for _, sc := range out {
+			if sc.machine != targetMachine {
+				next = append(next, sc)
+			}
+		}
+		next = append(next, RevokedScope{
+			machine:         targetMachine,
+			directory:       "*",
+			overflowed:      true,
+			machineFallback: true,
+		})
+		out = next
 		raw, err = json.Marshal(out)
 		if err != nil {
 			break
 		}
 	}
 	return out
+}
+
+func countMachineFallbacks(scopes []RevokedScope) int {
+	n := 0
+	for _, sc := range scopes {
+		if sc.machineFallback {
+			n++
+		}
+	}
+	return n
 }
 
 // BuildActiveDirScopes converts active directory grants (and their saved or freshly read verified identities)
@@ -610,7 +916,7 @@ func VerifyAndApplyStandingApproval(
 	}
 	nextRevoked := UpdateRevokedScopesWithSnapshots(baseRevoked, removed, addedPairs, frozenRead)
 	if len(addedPairs) > 0 {
-		if err := CheckRevokedScopeCapacity(nextRevoked, BuildActiveDirScopes(active, frozenRead)); err != nil {
+		if err := CheckRevokedScopeCapacityForReapproval(baseRevoked, nextRevoked, BuildActiveDirScopes(active, frozenRead), len(addedPairs)); err != nil {
 			return nil, err
 		}
 	}
@@ -618,9 +924,20 @@ func VerifyAndApplyStandingApproval(
 }
 
 // CheckRevokedScopeCapacity reserves both entry count and serialized byte budget (including compact
-// repository identities) for revoking all active directory grants within the bounded history.
-// Callers invoke this only when adding new directory grants, never on revocation.
+// repository identities and offline/retarget identity overhead) for revoking all active directory grants
+// within the bounded history. Callers invoke this only when adding new directory grants, never on revocation.
 func CheckRevokedScopeCapacity(revoked []RevokedScope, activeDirScopes []RevokedScope) error {
+	return checkRevokedScopeCapacity(nil, revoked, activeDirScopes, 0)
+}
+
+// CheckRevokedScopeCapacityForReapproval enforces CheckRevokedScopeCapacity while allowing owner re-approvals
+// that replace existing revoked entries (including repo-compacted entries at the byte cap) without exceeding
+// MaxRevokedScopes or forcing a new machine-level fallback marker.
+func CheckRevokedScopeCapacityForReapproval(beforeRevoked, nextRevoked, activeDirScopes []RevokedScope, addedCount int) error {
+	return checkRevokedScopeCapacity(beforeRevoked, nextRevoked, activeDirScopes, addedCount)
+}
+
+func checkRevokedScopeCapacity(beforeRevoked, revoked, activeDirScopes []RevokedScope, addedCount int) error {
 	combined := make([]RevokedScope, 0, len(revoked)+len(activeDirScopes))
 	combined = append(combined, revoked...)
 	combined = append(combined, activeDirScopes...)
@@ -631,17 +948,28 @@ func CheckRevokedScopeCapacity(revoked []RevokedScope, activeDirScopes []Revoked
 	projectedBytes := len(raw)
 	for _, sc := range activeDirScopes {
 		if !sc.hasIdentity {
-			// Reserve compact identity overhead (resolved_cwd + 43B common_dir_hash + JSON keys) if offline at grant time.
-			projectedBytes += len(sc.directory) + 180
+			// Reserve full identity overhead (resolved_cwd + repo_rel + 43B common_dir_hash + JSON keys) when offline.
+			projectedBytes += 2*len(sc.directory) + 180
+		} else if sc.isRepo {
+			// Reserve compact alt-identity overhead in case an online grant is later retargeted before revocation.
+			projectedBytes += 75
 		}
 	}
-	if len(combined) > MaxRevokedScopes || projectedBytes > MaxRevokedScopesBytes {
-		return fmt.Errorf(
-			"standing authorization revocation history is at capacity (%d revoked + %d active reserved, %d/%d projected bytes); reapprove an existing revoked directory, selectively clear resolved entries via remove_revoked_scopes, or pass clear_revoked_scopes: true before adding new directory authorizations",
-			len(revoked), len(activeDirScopes), projectedBytes, MaxRevokedScopesBytes,
-		)
+	if len(combined) <= MaxRevokedScopes && projectedBytes <= MaxRevokedScopesBytes {
+		return nil
 	}
-	return nil
+	if len(combined) <= MaxRevokedScopes && addedCount > 0 && len(beforeRevoked)-len(revoked) >= addedCount {
+		compacted := boundRevokedScopes(combined)
+		if compactRaw, cerr := json.Marshal(compacted); cerr == nil &&
+			len(compactRaw) <= MaxRevokedScopesBytes &&
+			countMachineFallbacks(compacted) <= countMachineFallbacks(revoked) {
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"standing authorization revocation history is at capacity (%d revoked + %d active reserved, %d/%d projected bytes); reapprove an existing revoked directory, selectively clear resolved entries via remove_revoked_scopes, or pass clear_revoked_scopes: true before adding new directory authorizations",
+		len(revoked), len(activeDirScopes), projectedBytes, MaxRevokedScopesBytes,
+	)
 }
 
 // ScopeMatchesIdentity reports whether a verified task repository identity falls inside a verified grant identity.
@@ -685,7 +1013,16 @@ func MatchedRevokedScopeKeys(scopes []RevokedScope, machine string, targetPaths 
 
 // MatchedRevokedScopeKeysWith runs the three-state check against scopes while exempting only exact unverified
 // target paths whose UnverifiedTargetKey appears in confirmed (and remains unreadable/unverified).
+// Note: a confirmed ut_ path skips ScopeUnknown while unreadable, including skipping identity-less
+// (offline_both), overflowed, and machine-fallback entries; literal directory matches and newly readable
+// paths resolving into any revoked scope still return ScopeMatch.
 func MatchedRevokedScopeKeysWith(scopes []RevokedScope, confirmed []string, machine string, targetPaths []string, readIdentity func(dir string) (proto.RepositoryIdentity, bool)) (ScopeMatchState, []string) {
+	return MatchedRevokedScopeKeysWithAliases(scopes, confirmed, machine, targetPaths, nil, readIdentity)
+}
+
+// MatchedRevokedScopeKeysWithAliases performs the same check as MatchedRevokedScopeKeysWith and also checks
+// optional per-path alternate unverified keys (e.g., UnverifiedWorktreeKey for engine-created checkouts).
+func MatchedRevokedScopeKeysWithAliases(scopes []RevokedScope, confirmed []string, machine string, targetPaths []string, pathAliases map[string]string, readIdentity func(dir string) (proto.RepositoryIdentity, bool)) (ScopeMatchState, []string) {
 	var onMachine []RevokedScope
 	for _, sc := range scopes {
 		if sc.machine == machine {
@@ -729,10 +1066,29 @@ func MatchedRevokedScopeKeysWith(scopes []RevokedScope, confirmed []string, mach
 	addKey := func(sc RevokedScope) { addKeyStr(sc.Key()) }
 	matched, unknown := false, false
 	addUnverified := func(dir string) {
-		if pk := UnverifiedTargetKey(machine, dir); !slices.Contains(confirmed, pk) {
-			unknown = true
-			addKeyStr(pk)
+		pk := UnverifiedTargetKey(machine, dir)
+		ak := pathAliases[dir]
+		if slices.Contains(confirmed, pk) || (ak != "" && slices.Contains(confirmed, ak)) {
+			return
 		}
+		unknown = true
+		addKeyStr(pk)
+		if ak != "" {
+			addKeyStr(ak)
+		}
+	}
+	targetMatches := func(t revokedTarget, taskID proto.RepositoryIdentity) (hit, uncertain bool) {
+		if !t.overflowed && t.resolvedCwd != "" && standingDirContains(t.resolvedCwd, taskID.Cwd) {
+			return true, false
+		}
+		if t.isRepo && taskID.IsRepo && t.commonDirHash != "" && commonDirDigest(taskID.CommonDir) == t.commonDirHash &&
+			repoRelCovers(t.repoRel, strings.TrimPrefix(taskID.Cwd, taskID.Root)) {
+			return true, false
+		}
+		if (!t.isRepo && t.overflowed) || (t.isRepo && !taskID.IsRepo && !taskID.NonRepoVerified) {
+			return false, true
+		}
+		return false, false
 	}
 	for _, rawDir := range targetPaths {
 		if rawDir == "" {
@@ -750,7 +1106,7 @@ func MatchedRevokedScopeKeysWith(scopes []RevokedScope, confirmed []string, mach
 		if !hasParentSegment(rawDir) {
 			cleaned := path.Clean(rawDir)
 			for _, sc := range onMachine {
-				if !sc.identityOnly && (rawDir == sc.directory || cleaned == sc.directory) {
+				if !sc.identityOnly && !sc.machineFallback && (rawDir == sc.directory || cleaned == sc.directory) {
 					matched = true
 					addKey(sc)
 				}
@@ -762,27 +1118,24 @@ func MatchedRevokedScopeKeysWith(scopes []RevokedScope, confirmed []string, mach
 			continue
 		}
 		for _, sc := range onMachine {
-			if !sc.validSnapshot() {
-				// Never re-resolve today's alias path as yesterday's revoked identity: require confirmation/reconciliation.
+			if sc.machineFallback || !sc.validSnapshot() {
+				// Machine-level fallback marker or unresolved snapshot cannot prove disjointness: require owner check.
 				unknown = true
 				addKey(sc)
 				continue
 			}
-			hit := false
-			if !sc.overflowed && sc.resolvedCwd != "" && standingDirContains(sc.resolvedCwd, taskID.Cwd) {
-				hit = true
-			}
-			if sc.isRepo && taskID.IsRepo && sc.commonDirHash != "" && commonDirDigest(taskID.CommonDir) == sc.commonDirHash &&
-				repoRelCovers(sc.repoRel, strings.TrimPrefix(taskID.Cwd, taskID.Root)) {
-				hit = true
+			hit, uncertain := targetMatches(sc.primaryTarget(), taskID)
+			if !hit && sc.alt != nil {
+				altHit, altUncertain := targetMatches(*sc.alt, taskID)
+				hit = altHit
+				uncertain = uncertain || altUncertain
 			}
 			if hit {
 				matched = true
 				addKey(sc)
 				continue
 			}
-			// Byte-overflowed snapshots or legacy nodes without NonRepoVerified cannot prove disjointness.
-			if sc.overflowed || (sc.isRepo && !taskID.IsRepo && !taskID.NonRepoVerified) {
+			if uncertain {
 				unknown = true
 				addKey(sc)
 			}
