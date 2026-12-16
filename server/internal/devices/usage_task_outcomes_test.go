@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -326,8 +327,14 @@ func TestReportedModelIsNotServedEvidence(t *testing.T) {
 	if m.ServedModel != nil || m.ServedEffort != nil {
 		t.Fatalf("served fields must be null without same-request proof: %+v", m)
 	}
+	if m.RequestedModel != nil || m.RequestedEffort != nil {
+		t.Fatalf("requested fields must be null without request-target evidence: %+v", m)
+	}
 	if m.Evidence != "none" {
 		t.Fatalf("evidence=%q want none", m.Evidence)
+	}
+	if b, err := json.Marshal(m); err != nil || !strings.Contains(string(b), `"served_model":null`) {
+		t.Fatalf("model JSON must encode served_model null: %s err=%v", b, err)
 	}
 	// Detail request row carries the same strict nulls.
 	detail, err := d.buildTaskDetail(context.Background(), "t1", usageTaskQuery{Days: 7}, from, to)
@@ -341,7 +348,30 @@ func TestReportedModelIsNotServedEvidence(t *testing.T) {
 	if req.ServedModel != nil || req.ServedEffort != nil {
 		t.Fatalf("detail served must be null: %+v", req)
 	}
+	if req.RequestedModel != nil || req.RequestedEffort != nil {
+		t.Fatalf("detail requested must be null: %+v", req)
+	}
 	if req.Evidence != "none" {
 		t.Fatalf("detail evidence=%q want none", req.Evidence)
+	}
+	if b, err := json.Marshal(detail); err != nil {
+		t.Fatal(err)
+	} else {
+		s := string(b)
+		for _, want := range []string{`"served_model":null`, `"served_effort":null`, `"requested_model":null`, `"evidence":"none"`} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("detail JSON missing %s: %s", want, s)
+			}
+		}
+	}
+	if len(detail.Attempts) != 1 {
+		t.Fatalf("attempts=%d want 1", len(detail.Attempts))
+	}
+	att := detail.Attempts[0]
+	if att.Served.Model != nil || att.Served.Effort != nil || att.Served.Evidence != "none" {
+		t.Fatalf("attempt served must be explicit null/none: %+v", att.Served)
+	}
+	if att.Requested.Model != nil || att.Requested.Effort != nil {
+		t.Fatalf("attempt requested must be null: %+v", att.Requested)
 	}
 }

@@ -94,8 +94,8 @@ func acceptanceState(status string, exists, passed bool) string {
 func modelToWire(m *modelAgg) devicewire.UsageTaskModel {
 	w := devicewire.UsageTaskModel{
 		ReportedModel:   m.key.reportedModel,
-		RequestedModel:  m.key.requestedModel,
-		RequestedEffort: m.key.requestedEffort,
+		RequestedModel:  stringPtrOrNil(m.key.requestedModel),
+		RequestedEffort: stringPtrOrNil(m.key.requestedEffort),
 		Evidence:        m.key.evidence,
 		Requests:        m.requests,
 		Tokens:          tokToWire(m.tokens),
@@ -155,8 +155,8 @@ func bucketToRequest(res usageattrib.Result) devicewire.UsageRequest {
 		Source:          r.Source,
 		StartedAt:       usageattrib.RFC3339(r.Start),
 		Tokens:          tokToWire(r.Tokens),
-		RequestedModel:  r.RequestedModel,
-		RequestedEffort: r.RequestedEffort,
+		RequestedModel:  stringPtrOrNil(r.RequestedModel),
+		RequestedEffort: stringPtrOrNil(r.RequestedEffort),
 		Evidence:        string(r.Evidence),
 		Attribution:     string(res.MatchLevel),
 	}
@@ -173,6 +173,15 @@ func bucketToRequest(res usageattrib.Result) devicewire.UsageRequest {
 	if r.ServedEffort != "" {
 		e := r.ServedEffort
 		w.ServedEffort = &e
+	}
+	// Minute buckets carry the cache partition counts; the request-level
+	// cached_input_tokens synonym equals cache read under every reported
+	// agent normalization (see docs/server/machines.md "What a reply counts").
+	w.Cache = devicewire.UsageCacheEvidence{
+		ReadTokens:        r.Tokens.CacheRead,
+		WriteTokens:       r.Tokens.CacheWrite,
+		CachedInputTokens: r.Tokens.CacheRead,
+		DenominatorKnown:  true,
 	}
 	return w
 }
@@ -212,9 +221,22 @@ func attemptsFromBindings(todoID string, bindings []usageattrib.Binding, results
 			StartedAt: usageattrib.RFC3339(a.start), EndedAt: usageattrib.RFC3339(a.end),
 			Machine: devicewire.UsageMachineRef{ID: a.machine},
 			Tokens:  tokToWire(a.tokens),
+			// The current source carries no per-attempt requested/served
+			// receipt; emit explicit nulls and evidence=none rather than empty
+			// strings so clients can distinguish missing from an empty value.
+			Requested: devicewire.UsageModelEffort{},
+			Served:    devicewire.UsageServed{Evidence: string(usageattrib.EvidenceNone)},
 		})
 	}
 	return out
+}
+
+// stringPtrOrNil turns an empty evidence string into JSON null.
+func stringPtrOrNil(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 func eventsForTask(todoID string, b taskFactsBundle) []devicewire.UsageTaskEvent {
@@ -260,11 +282,18 @@ func (d *Devices) buildCoverageGaps(ctx context.Context, q usageTaskQuery, from,
 		expected["served_model"]++
 		expected["served_effort"]++
 		expected["cost"]++
+		// Every normalized usage row carries the four token partitions; a zero
+		// cache read is a real zero, not a missing cache field.
+		expected["cache"]++
 		if r.ServedModel == "" {
 			missing.ServedModel++
 		}
 		if r.ServedEffort == "" {
 			missing.ServedEffort++
+		}
+		if r.RequestedModel == "" {
+			expected["classification"]++
+			missing.Classification++
 		}
 		missing.Cost++ // no cost evidence is stored today
 		if r.Agent == "agy" {

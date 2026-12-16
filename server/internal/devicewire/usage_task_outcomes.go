@@ -79,8 +79,8 @@ type UsageTaskRates struct {
 // are null without same-request evidence, never inferred from ReportedModel.
 type UsageTaskModel struct {
 	ReportedModel   string      `json:"reported_model,omitempty"`
-	RequestedModel  string      `json:"requested_model"`
-	RequestedEffort string      `json:"requested_effort"`
+	RequestedModel  *string     `json:"requested_model"`
+	RequestedEffort *string     `json:"requested_effort"`
 	ServedModel     *string     `json:"served_model"`
 	ServedEffort    *string     `json:"served_effort"`
 	Evidence        string      `json:"evidence"`
@@ -191,10 +191,11 @@ type UsageMachineRef struct {
 	Name string            `json:"name,omitempty"`
 }
 
-// UsageModelEffort is a requested target.
+// UsageModelEffort is a requested target; null fields when no request target
+// evidence is available.
 type UsageModelEffort struct {
-	Model  string `json:"model"`
-	Effort string `json:"effort"`
+	Model  *string `json:"model"`
+	Effort *string `json:"effort"`
 }
 
 // UsageServed is the proven served model/effort; null fields when unproven.
@@ -214,8 +215,8 @@ type UsageRequest struct {
 	EndedAt         string             `json:"ended_at,omitempty"`
 	Tokens          UsageTokens        `json:"tokens"`
 	Cache           UsageCacheEvidence `json:"cache"`
-	RequestedModel  string             `json:"requested_model,omitempty"`
-	RequestedEffort string             `json:"requested_effort,omitempty"`
+	RequestedModel  *string            `json:"requested_model"`
+	RequestedEffort *string            `json:"requested_effort"`
 	ServedModel     *string            `json:"served_model"`
 	ServedEffort    *string            `json:"served_effort"`
 	Evidence        string             `json:"evidence"`
