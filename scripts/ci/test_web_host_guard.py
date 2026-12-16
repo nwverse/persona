@@ -161,10 +161,11 @@ export function TaskOutcomesProbe({{ p, setFilter }}) {{
 '''
         return {self.PROJECTION_HOST: host, self.PROJECTION_BINDING: binding}
 
-    def _projection_facts(self, host=None, hidden=True):
-        return {self.PROJECTION_ENTRY: {"hidden": hidden,
-                                        "hosts": frozenset({host or self.PROJECTION_HOST}),
-                                        "region": "core/usage.task-outcomes"}}
+    def _projection_facts(self, host=None, hidden=True, entry=None, const=None):
+        key = entry or self.PROJECTION_ENTRY
+        return {key: {"hidden": hidden,
+                      "hosts": frozenset({host or self.PROJECTION_HOST}),
+                      "region": "core/usage.task-outcomes"}}
 
     def test_registered_projection_control_is_credited_one_to_one(self):
         catalog = slots.local()
@@ -297,6 +298,86 @@ export function projectTaskOutcomes() {{
         raw_failures = [f for f in failures if any(f"Raw{i}" in f or f"run{i}" in f for i in range(8))]
         self.assertEqual(len(raw_failures), 8, failures)
         self.assertFalse(any("projection control" in f for f in failures), failures)
+
+    def test_credentialed_row_component_covers_map_instances_but_not_static_duplicates(self):
+        # A row component owns one registered drill-down identity. Every data-driven
+        # map instance (two lists here) is the same credentialed definition; a static
+        # duplicate mount or a wrong host must still fail.
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        host = '''import { projectTaskOutcomes, TASK_OUTCOMES_OPEN_DETAIL } from "./task-outcomes-placements";
+export function OutcomeRow({ task, onOpen }) {
+  const projected = projectTaskOutcomes(undefined);
+  return projected.openDetailVisible ? (
+    <button type="button" data-ui-placement={TASK_OUTCOMES_OPEN_DETAIL} onClick={() => onOpen(task)}>{task.title}</button>
+  ) : <div data-task-row={task.id} />;
+}
+export function List({ tasks, onOpen }) {
+  return (
+    <section>
+      <div>{tasks.filter((t) => t.kind !== "open").map((task) => (
+        <OutcomeRow key={task.id} task={task} onOpen={onOpen} />
+      ))}</div>
+      <div>{tasks.filter((t) => t.kind === "open").map((task) => (
+        <OutcomeRow key={task.id} task={task} onOpen={onOpen} />
+      ))}</div>
+    </section>
+  );
+}
+'''
+        binding = f'''export const TASK_OUTCOMES_REGION = "core/usage.task-outcomes";
+export const TASK_OUTCOMES_OPEN_DETAIL = "core/usage.task-outcomes.open-detail";
+export const taskOutcomesPlacementBinding = {{
+  region: TASK_OUTCOMES_REGION,
+  entries: {{ [TASK_OUTCOMES_OPEN_DETAIL]: {{ defaultVisibility: "hidden" }} }},
+}} as const;
+export function projectTaskOutcomes() {{
+  return {{ openDetailVisible: vis.get(TASK_OUTCOMES_OPEN_DETAIL) !== "hidden" }};
+}}
+'''
+        files = {self.PROJECTION_HOST: host, self.PROJECTION_BINDING: binding}
+        facts = self._projection_facts(const="TASK_OUTCOMES_OPEN_DETAIL",
+                                       entry="core/usage.task-outcomes.open-detail")
+        new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+        self.assertEqual(guard.violations([], new), [])
+
+    def test_credentialed_row_rejects_bypassed_gate_and_wrong_host(self):
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        base_row = ('<button type="button" data-ui-placement={TASK_OUTCOMES_OPEN_DETAIL} '
+                    'onClick={() => onOpen(task)}>{task.title}</button>')
+        binding = '''export const TASK_OUTCOMES_REGION = "core/usage.task-outcomes";
+export const TASK_OUTCOMES_OPEN_DETAIL = "core/usage.task-outcomes.open-detail";
+export const taskOutcomesPlacementBinding = {
+  region: TASK_OUTCOMES_REGION,
+  entries: { [TASK_OUTCOMES_OPEN_DETAIL]: { defaultVisibility: "hidden" } },
+} as const;
+export function projectTaskOutcomes() {
+  return { openDetailVisible: vis.get(TASK_OUTCOMES_OPEN_DETAIL) !== "hidden" };
+}
+'''
+        facts = self._projection_facts(const="TASK_OUTCOMES_OPEN_DETAIL",
+                                       entry="core/usage.task-outcomes.open-detail")
+        # Bypassed gate: the button is unconditional inside the row definition.
+        host_bypass = f'''import {{ TASK_OUTCOMES_OPEN_DETAIL }} from "./task-outcomes-placements";
+export function OutcomeRow({{ task, onOpen }}) {{
+  return {base_row};
+}}
+export function List({{ tasks, onOpen }}) {{
+  return <div>{{tasks.map((task) => <OutcomeRow key={{task.id}} task={{task}} onOpen={{onOpen}} />)}}</div>;
+}}
+'''
+        files = {self.PROJECTION_HOST: host_bypass, self.PROJECTION_BINDING: binding}
+        new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+        self.assertTrue(guard.violations([], new))
+        # Wrong host: the file is not an authorized migratedHost.
+        other = "web/src/views/assistant/OtherRows.tsx"
+        files = {other: host_bypass.replace(self.PROJECTION_HOST, other), self.PROJECTION_BINDING: binding}
+        new, _ = guard.page_entries(files, self.parse, owners, catalog,
+                                    projection_facts=self._projection_facts(
+                                        host=other, const="TASK_OUTCOMES_OPEN_DETAIL",
+                                        entry="core/usage.task-outcomes.open-detail"))
+        self.assertTrue(guard.violations([], new))
 
     def test_projection_facts_correlate_registry_with_go_defaults(self):
         registry = '''export const WEB_UI_PLACEMENT_REGISTRY = {

@@ -492,6 +492,23 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
     row_ids = row_ids or {}
     summaries = {path: parse(path, text) for path, text in files.items()}
     entries, filters = [], Counter()
+
+    # Components whose own definition contains a fully credited projection control.
+    # A stable-key .map() mount of such a component is a data instance of that one
+    # registered definition (the static JSX node is authored once), not a new control.
+    credited_owners = {}
+    if projection_facts:
+        for path, module in summaries.items():
+            owners_for_path = set()
+            for item in module["entries"]:
+                if item.get("projectionRef") and projection_credit(
+                        item, path, module, summaries, parse, locate, read, projection_facts):
+                    owner = item.get("owner")
+                    if owner:
+                        owners_for_path.add(owner)
+            if owners_for_path:
+                credited_owners[path] = owners_for_path
+
     # Attribute a direct extraction to its sole caller, so moving a button
     # across a file boundary cannot pay for a second mount or a different target.
     mounts = {}
@@ -575,6 +592,15 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                 if not any(e["owner"] == local and e["kind"] != "mount" for e in module["entries"]):
                     continue
                 kind = "control " + local
+            # A stable-key .map() instance of a component whose own definition carries
+            # a fully credited projection control is data repetition of one authored
+            # definition. The definition entry is credited once; the runtime row count is
+            # data, not new controls. A static JSX duplicate has no dataInstance and
+            # still counts, as does an index-keyed map (extractor marks it unstable).
+            instance = item.get("dataInstance")
+            if (kind.startswith("control ") and instance and instance.get("stable")
+                    and local in credited_owners.get(path, set())):
+                continue
             registered = kind == "opt-in preference"
             if path == CHAT_PREVIEW and item.get("preview"):
                 kind = "preview choice"

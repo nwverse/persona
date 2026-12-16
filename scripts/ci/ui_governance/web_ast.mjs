@@ -251,16 +251,25 @@ function projectionVariables(source) {
   return vars;
 }
 
-// Extract the single projection gate from a JSX visibility condition. A credited
-// control may be gated only by its own projection field: any additional `&&` clause
-// (an unrelated boolean, a widened flag) means the condition was relaxed and the claim
-// is rejected. A leading `!` marks negation, which would show a hidden-by-default entry.
+// Extract the projection gate from a JSX visibility condition. A credited control
+// must contain a POSITIVE `projectionVar.field` clause; other business clauses
+// (e.g. `taskId && …`) are allowed because they are necessary data preconditions.
+// A negated projection clause would show a hidden-by-default entry and is rejected;
+// a condition with no projection clause yields null (fail closed).
 function conditionProjectionField(condition, vars) {
   const pieces = condition.split("&&").map(p => p.trim()).filter(Boolean);
-  if (pieces.length !== 1) return null;
-  const match = pieces[0].match(/^(!?)\s*([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\b$/);
-  if (!match || !vars[match[2]]) return null;
-  return { var: match[2], field: match[3], project: vars[match[2]], negated: match[1] === "!" };
+  let found = null;
+  for (const piece of pieces) {
+    // A bare literal boolean clause is a constant widening/narrowing (e.g.
+    // `true && projected.x`): the gate is no longer a faithful projection condition.
+    if (piece === "true" || piece === "false") return null;
+    const match = piece.match(/^(!?)\s*([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\b$/);
+    if (!match || !vars[match[2]]) continue;
+    const claim = { var: match[2], field: match[3], project: vars[match[2]], negated: match[1] === "!" };
+    if (claim.negated) return { ...claim, negated: true };
+    found = claim;
+  }
+  return found;
 }
 
 function visibilityEntryConst(node) {
@@ -427,8 +436,39 @@ function discover(source, imports, line, offers, rows, facts = {}) {
       if (gate) claim.gate = gate;
       if (Object.keys(claim).length) entry.projectionRef = claim;
     }
+    // Data-driven repetition: a JSX mount returned inside a .map() callback with a
+    // stable member/string key is an instance of one component definition, not a new
+    // control. A bare index key or a static duplicate is not credited by the checker.
+    const instance = mapInstance(node, fields);
+    if (instance) entry.dataInstance = instance;
     entries.push(entry);
     if (kind === "button" && fields["data-ui-placement"]) entries.at(-1).preview = previewChoice(node, fields);
+  }
+  // Classify a JSX node as a data-driven instance inside a `.map((item) => …)`
+  // callback. Only a stable key (member access or string literal on the mapped item)
+  // is accepted; index keys and unknown keys return null so duplicates stay countable.
+  function mapInstance(node, fields) {
+    const key = fields.key;
+    if (!key) return null;
+    let p = node;
+    let callback = null;
+    for (let depth = 0; p && depth < 8; depth += 1, p = p.parent) {
+      if (ts.isArrowFunction(p) || ts.isFunctionExpression(p)) { callback = p; break; }
+    }
+    if (!callback) return null;
+    let call = callback.parent;
+    while (call && !(ts.isCallExpression(call) && /\.map$/.test(ref(call.expression)))) call = call.parent;
+    if (!call || !ts.isCallExpression(call) || /\.map$/.test(ref(call.expression)) === false) return null;
+    const keyText = ref(key);
+    // key={task.id} / key={x.todoId} / key="stable" accepted; key={i} / key={index} rejected.
+    if (ts.isPropertyAccessExpression(key) && ts.isIdentifier(key.expression)) {
+      const paramName = callback.parameters[0]?.name?.text;
+      if (paramName && key.expression.text === paramName) {
+        return { key: keyText, stable: true };
+      }
+    }
+    if (ts.isStringLiteralLike(key)) return { key: key.text, stable: true };
+    return null;
   }
   // The workbench renders a selectable sample of the registered entry.
   // Keep the button in the comparison and distinguish direct selection from execution.
