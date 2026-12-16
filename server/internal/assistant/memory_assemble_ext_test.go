@@ -29,7 +29,7 @@ var (
 	extQAFinanceUntagged = wire.MemoryEntry{ID: "ext-qa-finance-untagged", Text: "qa: invoices are filed by quarter",
 		OriginSpace: "qa-finance", Standing: true}
 	extQAPlain   = wire.MemoryEntry{ID: "ext-qa-plain", Text: "qa: notes are written in short lines", OriginSpace: "qa-plain", Standing: true}
-	extQAMain    = wire.MemoryEntry{ID: "ext-qa-main", Text: "qa: the weekly report uses bullet points", Standing: true}
+	extQAMain    = wire.MemoryEntry{Layer: "interaction_rule", ID: "ext-qa-main", Text: "qa: the weekly report uses bullet points", Standing: true}
 	extQAUnknown = wire.MemoryEntry{ID: "ext-qa-unknown", Text: "qa: a placeholder from nowhere", OriginSpace: "qa-unknown", Standing: true}
 )
 
@@ -105,8 +105,8 @@ func TestMemoryExtensionStanding(t *testing.T) {
 		t.Errorf("main standing = %s (sensitive %v), want %s", got, a.Sensitive, want)
 	}
 	a, _ = s.standingMemory(ctx, "qa-finance-1")
-	// All extension entries are personal, so the main space's general entry also goes to qa-finance.
-	if got, want := entryIDList(a.Entries), extID(extQAFinance)+","+extID(extQAFinanceUntagged)+","+extID(extQAPlain)+","+extID(extQAMain); !slices.Equal(got, []string{extID(extQAFinance), extID(extQAFinanceUntagged), extID(extQAPlain), extID(extQAMain)}) ||
+	// A shared interaction rule follows the user. Unscoped legacy preferences stay in their own space.
+	if got, want := entryIDList(a.Entries), extID(extQAFinance)+","+extID(extQAFinanceUntagged)+","+extID(extQAMain); !slices.Equal(got, []string{extID(extQAFinance), extID(extQAFinanceUntagged), extID(extQAMain)}) ||
 		!slices.Equal(a.Sensitive, []string{extID(extQAFinance), extID(extQAFinanceUntagged)}) {
 		t.Errorf("qa-finance standing = %s (sensitive %v), want %s", got, a.Sensitive, want)
 	}

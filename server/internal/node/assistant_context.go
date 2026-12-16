@@ -65,6 +65,9 @@ var sectionCount = lazyre.New(` \d+ 个$`)
 // calendar: no more meetings today", "Following (3):" and "Following: nothing", "Lark unread chats 3 (…)" and
 // "Lark unread chats 4 (…)" (all in Chinese).
 func sectionKey(line string) string {
+	if head, _, ok := strings.Cut(line, ": "); ok && (head == "- Projects" || head == "- Space activity") {
+		return head
+	}
 	if strings.HasPrefix(line, "- Memory (") {
 		return "- Memory"
 	}
@@ -375,7 +378,7 @@ func changedSection(s snapshotSection, old string) (section prompts.TurnSection,
 		delta, ok = rowDelta(s.key, old, s.text)
 		skip = delta.Text == "" && len(delta.Rows) == 0 && len(delta.Removed) == 0
 	}
-	if ok && (skip || s.key == "- 记忆" || s.key == "- Memory" || s.key == "- 記憶" || turnSectionLen(delta) < turnSectionLen(whole)) {
+	if ok && (skip || turnSectionLen(delta) < turnSectionLen(whole)) {
 		return delta, skip
 	}
 	return whole, false

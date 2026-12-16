@@ -65,15 +65,15 @@ func normalizeMemoryLine(text string) string {
 
 // standingTurnDedup returns a TurnDedup seeded with the standing entries for session,
 // used when entity or leader project sections are invoked outside a Context() pass.
-func (s *Service) standingTurnDedup(ctx context.Context, session string, b memoryExtensionBatch) *memrecall.TurnDedup {
+func (s *Service) standingTurnDedup(ctx context.Context, machine, session string, b memoryExtensionBatch) *memrecall.TurnDedup {
 	d := memrecall.NewTurnDedup()
-	standing := b.standingOnly()
-	if len(standing.Entries) == 0 {
+	b.Entries = s.live.standing.Open(machine, session, "").Select(b.Entries)
+	if len(b.Entries) == 0 {
 		return d
 	}
 	f := s.assembleForConversation(ctx, session, assembleStanding)
 	f.renderStanding = true
-	a := s.assembleExtension(ctx, f, standing)
+	a := s.assembleExtension(ctx, f, b)
 	_, selected := memoryapp.Standing(a.Entries, f.MemoryLang, b.standingBudget(s.memoryExtensionStandingBytes(ctx)))
 	for _, e := range selected {
 		d.Add(string(e.ID), normalizeMemoryLine(e.Text))
@@ -96,7 +96,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	if strings.TrimSpace(query) == "" {
 		return ""
 	}
-	if !s.ownersPersonal(ctx, machine, session) || s.outwardReader(ctx, machine, session) {
+	if !s.canReadPersonalMemory(ctx, machine, session) {
 		return ""
 	}
 	f := s.assembleForConversation(ctx, session, assembleRecall)
@@ -109,7 +109,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	}
 	b := s.cachedExtensionMemoryBatch(ctx)
 	if dedup == nil {
-		dedup = s.standingTurnDedup(ctx, session, b)
+		dedup = s.standingTurnDedup(ctx, machine, session, b)
 	}
 	if f.Scene.InSpace() {
 		b = s.sceneBatch(ctx, f.Scene, true, b)

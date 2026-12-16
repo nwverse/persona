@@ -49,7 +49,10 @@ func Space(c prompts.SpaceContext, slug, session, mode string, projects []string
 		// Scope also removes origin titles and links from other conversations.
 		view := Scope(prompts.Snapshot{Now: c.Now, Zone: c.Zone, Language: c.Language, Tasks: snap.Tasks, Approvals: snap.Approvals, OpenTodos: snap.OpenTodos, Unaccepted: snap.Unaccepted}, session)
 		if len(view.Tasks)+len(view.Approvals)+len(view.OpenTodos)+len(view.Unaccepted) > 0 {
-			return text + "\n" + Fit(view, 4096)
+			// The space header already supplies the clock in the user's language.
+			if _, details, ok := strings.Cut(Fit(view, limit), "\n"); ok && details != "" {
+				text += "\n" + details
+			}
 		}
 	}
 	return textfmt.Cut(text, limit)

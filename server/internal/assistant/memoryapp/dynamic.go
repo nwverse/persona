@@ -18,7 +18,7 @@ func (s Scene) Request(auto bool) wire.MemoryEntriesParams {
 	p.Projects = slices.Clone(p.Projects)
 	p.Layers = slices.Clone(p.Layers)
 	if auto {
-		p.Layers = []string{"stance", "domain_principle", "interaction_rule", "portrait", "fact"}
+		p.Layers = []string{"domain_principle", "stance"}
 	}
 	return p
 }
@@ -61,11 +61,18 @@ func ProjectHits(entries []Entry, slug, name string, dedup *memrecall.TurnDedup,
 func (s Scene) matches(entries []Entry, dedup *memrecall.TurnDedup, norm func(string) string) []Entry {
 	q := strings.ToLower(s.params.Query)
 	candidates := make([]memrecall.EntityEntry, 0, len(entries))
-	for i, e := range entries {
-		candidates = append(candidates, memrecall.NewEntityEntry(ExtensionEntryIDPrefix+e.record.ID, e.record.Text, e.subjects(), e.record.Rank, i))
-	}
 	var out []Entry
 	seen := map[string]bool{}
+	for i, e := range entries {
+		if e.sceneMatched && q != "" && s.InSpace() && (e.record.Layer == "stance" || e.record.Layer == "domain_principle") {
+			out = append(out, e)
+			seen[e.record.ID] = true
+			continue
+		}
+		candidates = append(candidates, memrecall.NewEntityEntry(ExtensionEntryIDPrefix+e.record.ID, e.record.Text, e.subjects(), e.record.Rank, i))
+	}
+	byRank := func(a, b Entry) int { return b.record.Rank - a.record.Rank }
+	slices.SortStableFunc(out, byRank)
 	for _, m := range memrecall.MatchEntityEntries(q, candidates, dedup, norm) {
 		e := entries[m.Entry().Order()]
 		seen[e.record.ID] = true
@@ -74,20 +81,17 @@ func (s Scene) matches(entries []Entry, dedup *memrecall.TurnDedup, norm func(st
 	if s.params.Space == "" {
 		return out
 	}
-	terms := memoryTerms(q)
+	terms := sceneTerms(s.params.Query)
 	var extra []Entry
 	for _, e := range entries {
 		if seen[e.record.ID] || dedup.Has(ExtensionEntryIDPrefix+e.record.ID, norm(e.record.Text)) {
 			continue
 		}
-		for t := range memoryTerms(e.record.Text + " " + e.record.Topic) {
-			if terms[t] && !memrecall.EntityStopwords[t] {
-				extra = append(extra, e)
-				break
-			}
+		if bodyMatch(terms, e) {
+			extra = append(extra, e)
 		}
 	}
-	slices.SortStableFunc(extra, func(a, b Entry) int { return b.record.Rank - a.record.Rank })
+	slices.SortStableFunc(extra, byRank)
 	return append(out, extra...)
 }
 
@@ -109,7 +113,7 @@ func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall
 	var delivered []proto.AssistantEntry
 	for _, e := range s.matches(entries, dedup, norm) {
 		id := ExtensionEntryIDPrefix + e.record.ID
-		if add(e.Guarded(lang) + tail(e)) {
+		if !dedup.Has(id, norm(e.record.Text)) && add(e.Guarded(lang)+tail(e)) {
 			dedup.Add(id, norm(e.record.Text))
 			delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
 		}
@@ -156,7 +160,7 @@ func RecallCandidates(pool []Entry, visible []proto.AssistantEntry) []memrecall.
 		orig := byID[string(e.ID)]
 		candidates = append(candidates, memrecall.NewRecallEntry(
 			string(e.ID), orig.record.ID, e.Text, orig.record.Facet, orig.subjects(), orig.record.Categories, e.MemoryExtension, orig.record.Rank, idx,
-		).WithMatchText(orig.record.Text).WithOrigin(orig.record.OriginSpace))
+		).WithMatchText(orig.record.Text).WithOrigin(orig.record.OriginSpace).WithSceneMatch(orig.sceneMatched))
 	}
 	return candidates
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -125,7 +126,7 @@ func memoryExtensionMergeReported(reads []extmgr.MemorySourceRead) (memoryExtens
 				continue
 			}
 			seen[e.ID()] = true
-			out.Entries = append(out.Entries, e.AtSource(r.Extension, tagged))
+			out.Entries = append(out.Entries, e.AtSource(r.Extension, tagged, r.SceneMatched))
 			added = true
 		}
 		if added && r.Name != "" {
@@ -137,13 +138,8 @@ func memoryExtensionMergeReported(reads []extmgr.MemorySourceRead) (memoryExtens
 
 // standingOnly is b with its standing entries only: only those are meant for a standing channel; the others come in by relevance in a recall, a hand-off or the Inbox.
 func (b memoryExtensionBatch) standingOnly() memoryExtensionBatch {
-	out := memoryExtensionBatch{Tagged: b.Tagged, Names: b.Names, StandingBytes: b.StandingBytes, Drops: b.Drops}
-	for _, e := range b.Entries {
-		if e.IsStanding() {
-			out.Entries = append(out.Entries, e)
-		}
-	}
-	return out
+	b.Entries = memoryapp.StandingOnly(b.Entries)
+	return b
 }
 
 // assembleExtension assembles only b's extension entries under f; the ledger is assembled separately.
@@ -198,11 +194,27 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	ctx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
 	defer cancel()
 	gen := c.r.MemorySourcesGeneration()
-	b, _ := memoryExtensionMerge(reader.MemorySceneReads(ctx, memoryReadBounds(), scene.Request(auto)))
+	reads := reader.MemorySceneReads(ctx, memoryReadBounds(), scene.Request(auto))
 	if gen != c.r.MemorySourcesGeneration() {
 		return memoryExtensionBatch{}
 	}
+	if !slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool { return r.Err == nil && len(r.Pages) > 0 }) {
+		return pool
+	}
+	b, _ := memoryExtensionMerge(reads)
+	// A cold cache has no trust decision yet.
+	if pool.Entries == nil && pool.Names == nil && pool.Drops == nil && pool.StandingBytes == 0 {
+		return b
+	}
+	b.Tagged = b.Tagged && pool.Tagged
 	b.Entries = memoryapp.Combine(b.Entries, pool.Entries)
+	b.StandingBytes = max(b.StandingBytes, pool.StandingBytes)
+	b.Drops = memoryapp.MergeDrops(b.Drops, pool.Drops)
+	for _, name := range pool.Names {
+		if !slices.Contains(b.Names, name) {
+			b.Names = append(b.Names, name)
+		}
+	}
 	return b
 }
 
@@ -215,6 +227,10 @@ func (s *Service) ownersPersonal(ctx context.Context, machine, session string) b
 	return err == nil && !guest
 }
 
+func (s *Service) canReadPersonalMemory(ctx context.Context, machine, session string) bool {
+	return !isOutwardReader(ctx) && s.ownersPersonal(ctx, machine, session) && !s.outwardReader(ctx, machine, session)
+}
+
 // standingMemorySection renders session's standing extension entries, or "" when none/owner-personal is not allowed.
 func (s *Service) standingMemorySection(ctx context.Context, machine, session string) string {
 	return s.standingMemorySectionWith(ctx, machine, session, nil)
@@ -222,7 +238,7 @@ func (s *Service) standingMemorySection(ctx context.Context, machine, session st
 
 func (s *Service) standingMemorySectionWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) string {
 	// The cheap checks first: a guest's conversation or a work computer never takes the batch.
-	if !s.ownersPersonal(ctx, machine, session) {
+	if !s.canReadPersonalMemory(ctx, machine, session) {
 		return ""
 	}
 	b := s.cachedExtensionMemoryBatch(ctx)

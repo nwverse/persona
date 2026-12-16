@@ -1,6 +1,7 @@
 package memoryapp
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -16,10 +17,10 @@ func TestMemorySceneIsolation(t *testing.T) {
 			t.Fatal(d)
 		}
 	}
-	if s.Includes(Entry{record: wire.MemoryEntry{Subjects: []string{"track:life"}}}) || !s.Includes(Entry{record: wire.MemoryEntry{}}) || !s.Includes(Entry{record: wire.MemoryEntry{Domain: "general"}}) {
+	if s.Includes(Entry{record: wire.MemoryEntry{Subjects: []string{"track:life"}}}) || s.Includes(Entry{record: wire.MemoryEntry{}}) || !s.Includes(Entry{record: wire.MemoryEntry{Domain: "general"}}) {
 		t.Fatal("legacy or general")
 	}
-	if !s.Includes(Entry{record: wire.MemoryEntry{Subjects: []string{"SCOPE:PROJECT: Two "}}}) || !s.Includes(Entry{record: wire.MemoryEntry{Subjects: []string{"scope:project:"}}}) {
+	if !s.Includes(Entry{record: wire.MemoryEntry{Subjects: []string{"SCOPE:PROJECT: Two "}}}) || s.Includes(Entry{record: wire.MemoryEntry{Subjects: []string{"scope:project:"}}}) {
 		t.Fatal("legacy project normalization")
 	}
 	if s.Narrow("life", nil, "") || s.Narrow("work", nil, "three") || !s.Narrow("work", []string{"stance"}, "two") {
@@ -65,7 +66,7 @@ func TestSceneRecallOverflowsStayReachable(t *testing.T) {
 	no := false
 	scene := NewScene("team", "work", []string{"demo"}, "").WithQuery("roadmap")
 	req := scene.Request(true)
-	if req.Space != "team" || req.Domain != "work" || req.Query != "roadmap" || len(req.Projects) != 1 || len(req.Layers) != 5 {
+	if req.Space != "team" || req.Domain != "work" || req.Query != "roadmap" || len(req.Projects) != 1 || strings.Join(req.Layers, ",") != "domain_principle,stance" {
 		t.Fatal(req)
 	}
 	pool, _, _, _ := BatchOf([]wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
@@ -170,5 +171,94 @@ func TestMemorySceneOwnsFilterAndSourceData(t *testing.T) {
 	}
 	if scene.Includes(Entry{record: w}) {
 		t.Fatal("project filter changed")
+	}
+}
+
+func TestMemoryPinEvictsLeastRecentlyUsed(t *testing.T) {
+	var pins Pins
+	main := pins.Open("box", "main", "")
+	first := pins.Open("box", "first", "")
+	for i := range 1100 {
+		pins.Open("box", strconv.Itoa(i), "")
+		if pins.Open("box", "main", "") != main {
+			t.Fatal("active session evicted")
+		}
+	}
+	if pins.Open("box", "first", "") == first {
+		t.Fatal("idle session retained")
+	}
+}
+
+func TestMemoryWorkRequiresEvidenceForLegacyEntries(t *testing.T) {
+	s := NewScene("team", "work", []string{"alpha"}, "track")
+	for _, tc := range []struct {
+		row  wire.MemoryEntry
+		want bool
+	}{
+		{wire.MemoryEntry{}, false},
+		{wire.MemoryEntry{Layer: "interaction_rule"}, true},
+		{wire.MemoryEntry{OriginSpace: "team"}, true},
+		{wire.MemoryEntry{OriginSpace: "other"}, false},
+		{wire.MemoryEntry{Subjects: []string{"track:work"}}, true},
+		{wire.MemoryEntry{Subjects: []string{"track:life", "project:alpha"}}, false},
+		{wire.MemoryEntry{Domain: "health", Layer: "interaction_rule"}, false},
+		{wire.MemoryEntry{Domain: "life", OriginSpace: "team"}, false},
+		{wire.MemoryEntry{Subjects: []string{"project:alpha"}}, true},
+		{wire.MemoryEntry{Subjects: []string{"project:beta"}}, false},
+	} {
+		if s.Includes(Entry{record: tc.row}) != tc.want {
+			t.Fatal(tc)
+		}
+	}
+	for _, tc := range []struct {
+		kind proto.AssistantEntryPlaceKind
+		id   string
+		want bool
+	}{
+		{proto.AssistantEntryPlaceSpace, "team", true}, {proto.AssistantEntryPlaceProject, "alpha", true},
+		{proto.AssistantEntryPlaceSystem, SystemPersona, false}, {proto.AssistantEntryPlaceSpace, "other", false},
+	} {
+		w := qaWhere("limited", []proto.AssistantEntryPlace{qaPlace(tc.kind, tc.id)}, nil)
+		if s.Includes(Entry{where: w}) != tc.want {
+			t.Fatal(tc)
+		}
+	}
+	unbound := NewScene("team", "work", nil, "track")
+	if !unbound.Narrow("general", nil, "beta") || unbound.Includes(Entry{record: wire.MemoryEntry{Subjects: []string{"project:beta"}}}) {
+		t.Fatal("tool filter widened the space")
+	}
+	invalid := NewScene("team", "", nil, "track")
+	if invalid.Includes(Entry{record: wire.MemoryEntry{Domain: "life"}}) || invalid.Narrow("general", nil, "") {
+		t.Fatal("invalid space failed open")
+	}
+}
+
+func TestMemorySceneSemanticAndLocalMatching(t *testing.T) {
+	for _, tc := range []struct {
+		q, body, topic string
+		semantic, want bool
+	}{
+		{"roadmap", "check assumptions", "", true, true},
+		{"roadmap", "check assumptions", "", false, false},
+		{"这个问题怎么处理", "需要处理一个问题", "", false, false}, // i18n-ignore
+		{"这个问题怎么处理", "这个问题怎么处理", "", false, false}, // i18n-ignore
+		{"申请预算", "预算", "", false, false},           // i18n-ignore
+		{"申请预算", "申请预算", "", false, true},          // i18n-ignore
+		{"申请预算", "example", "预算", false, true},     // i18n-ignore
+		{"怎么处理", "example", "处理", false, false},    // i18n-ignore
+		{"LT", "verify LT", "", false, true}, {"Q1", "verify Q1", "", false, true},
+		{"PR", "example", "PR", false, true}, {"AI", "example", "AI", false, true},
+		{"MAIL", "verify AI", "", false, false}, {"ai", "verify AI", "", false, false},
+	} {
+		s := NewScene("team", "work", nil, "track").WithQuery(tc.q)
+		e := Entry{record: wire.MemoryEntry{ID: "sample", Text: tc.body, Topic: tc.topic, Layer: "stance", Domain: "work"}}.AtSource("source", true, tc.semantic)
+		d := memrecall.NewTurnDedup()
+		render := func(limit int) int {
+			_, rows := s.Dynamic([]Entry{e}, "English", limit, d, strings.ToLower, func(Entry) string { return "" }, nil)
+			return len(rows)
+		}
+		if render(1) != 0 || (render(2560) == 1) != tc.want || render(2560) != 0 {
+			t.Fatal(tc)
+		}
 	}
 }

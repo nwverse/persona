@@ -1,6 +1,7 @@
 package memoryapp
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -95,5 +96,53 @@ func TestMemoryExtensionBatchOfStanding(t *testing.T) {
 	}
 	if len(got) != 2 || !got["qa-resident"] || got["qa-named"] {
 		t.Errorf("standing %v, want qa-resident true and qa-named false", got)
+	}
+}
+
+// Categories go through as written (an unknown one makes the entry not known downstream); subjects become tags, on one line, the empty, the over-long and repeated ones dropped, at most 16.
+func TestMemoryExtensionBatchOfFields(t *testing.T) {
+	subjects := []string{" budget\n envelope ", "", "budget envelope", strings.Repeat("y", EntrySubjectMost+1)}
+	for i := range EntrySubjectsMost + 2 {
+		subjects = append(subjects, fmt.Sprintf("qa-subject-%d", i))
+	}
+	w := wire.MemoryEntry{ID: "qa-fields", Text: "qa: fields", Status: "active", Categories: []string{"qa-not-a-category"}, Facet: "workflow",
+		Subjects: subjects, Where: &wire.MemoryWhere{Mode: "any"}}
+	b, _, _, _ := BatchOf([]wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{w}}})
+	if len(b) != 1 {
+		t.Fatalf("entries %v", memoryWireIDs(b))
+	}
+	e := b[0].Assistant("")
+	if e.Where == nil || e.Where.Mode != "any" {
+		t.Errorf("applicability triple not carried onto the assembler entry: %+v", e.Where)
+	}
+	if !slices.Equal(e.Category, []string{"qa-not-a-category"}) {
+		t.Errorf("categories %v, want them as written", e.Category)
+	}
+	if len(e.Tag) != EntrySubjectsMost || e.Tag[0] != "budget envelope" || e.Tag[1] != "qa-subject-0" {
+		t.Errorf("tags %q", e.Tag)
+	}
+	// Its subjects bear on a task naming them (entryRelevant reads tags).
+	if !EntryRelevant(e, "review the budget envelope this week") {
+		t.Error("a task naming a subject: not relevant")
+	}
+}
+
+// Every page reaches the cache, including entries beyond the former 1,000-entry prefix.
+func TestMemoryExtensionBatchOfComplete(t *testing.T) {
+	const pageSize = 200
+	var pages []wire.MemoryEntriesResult
+	for p := range 121 {
+		page := wire.MemoryEntriesResult{Tagged: true, HasMore: true}
+		for i := range pageSize {
+			page.Entries = append(page.Entries, wire.MemoryEntry{ID: fmt.Sprintf("qa-%d-%d", p, i), Text: "qa: filler", Status: "active"})
+		}
+		pages = append(pages, page)
+	}
+	b, _, _, _ := BatchOf(pages)
+	if len(b) != 121*pageSize {
+		t.Errorf("%d entries, want %d", len(b), 121*pageSize)
+	}
+	if b[len(b)-1].ID() != "qa-0-0" {
+		t.Errorf("most important %s, want the first answered", b[len(b)-1].ID())
 	}
 }

@@ -584,11 +584,14 @@ func TestSnapshotRowIDs(t *testing.T) {
 		cases[tc.name] = rowCase{decisions, map[string][]string{tc.key: {"Use staged rollout", "Keep beta channel separate"}}}
 	}
 	for lang, key := range map[string]string{"": "- 记忆", "English": "- Memory", "日本語": "- 記憶"} {
-		text := prompts.RenderStandingMemory(prompts.StandingMemory{Language: lang, Entries: []prompts.MemoryEntry{{Text: "[a] stable"}, {Text: "[b] revised"}}})
+		text := prompts.RenderStandingMemory(prompts.StandingMemory{Language: lang, Entries: []prompts.MemoryEntry{{Text: "[a] " + strings.Repeat("stable ", 50)}, {Text: "[b] revised"}}})
 		cases[key] = rowCase{text, map[string][]string{key: {"a", "b"}}}
 		delta, skip := changedSection(snapshotSections(text)[0], strings.Replace(text, "revised", "old", 1))
 		if skip || !delta.Partial || !slices.Equal(delta.Rows, []string{"  - [b] revised"}) {
 			t.Fatal(delta)
+		}
+		if full, skip := changedSection(snapshotSections(text)[0], strings.ReplaceAll(text, "[a]", "["+strings.Repeat("z", 300)+"]")); skip || full.Partial || full.Text != text {
+			t.Fatal(full)
 		}
 	}
 	for name, c := range cases {

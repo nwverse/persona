@@ -134,7 +134,7 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	}
 	checkDedup := dedup
 	if checkDedup == nil {
-		checkDedup = s.standingTurnDedup(ctx, session, b)
+		checkDedup = s.standingTurnDedup(ctx, machine, session, b)
 	}
 	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
 	for _, entry := range memoryapp.ProjectHits(visible, slug, name, checkDedup, normalizeMemoryLine) {

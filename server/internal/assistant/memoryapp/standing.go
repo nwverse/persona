@@ -11,6 +11,17 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
+// StandingOnly never edits the shared pool, which also serves dynamic recall.
+func StandingOnly(entries []Entry) []Entry {
+	var out []Entry
+	for _, e := range entries {
+		if e.IsStanding() {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 func standingLine(e proto.AssistantEntry) string {
 	return "[" + strings.TrimPrefix(string(e.ID), ExtensionEntryIDPrefix) + "] " + textfmt.OneLine(prompts.ContextBody(e.Text))
 }
@@ -77,6 +88,10 @@ func (p *Pins) Open(machine, session, checkpoint string) *Version {
 		p.sessions = map[[2]string]*Version{}
 	}
 	if v := p.sessions[key]; v != nil {
+		// A busy conversation can outlive many short-lived sessions.
+		i := slices.Index(p.order, key)
+		copy(p.order[i:], p.order[i+1:])
+		p.order[len(p.order)-1] = key
 		if checkpoint == "" || v.checkpoint == checkpoint {
 			return v
 		}

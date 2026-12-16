@@ -45,7 +45,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	firstAfterClear, _ := ctx.Value(directionClearFirstTurnKey{}).(bool)
 	if firstAfterClear || p.RecoveryOnly && p.RecoveryID == "" {
 		s.live.standing.Reset(p.MachineID, p.SessionID)
-	} else if p.RecoveryID != "" {
+	} else if p.RecoveryID != "" && s.canReadPersonalMemory(ctx, p.MachineID, p.SessionID) {
 		s.live.standing.Open(p.MachineID, p.SessionID, p.RecoveryID)
 	}
 	if p.RecoveryOnly {

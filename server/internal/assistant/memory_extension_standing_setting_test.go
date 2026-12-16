@@ -140,7 +140,12 @@ func TestMemoryStandingPinAndDynamicScope(t *testing.T) {
 		t.Fatal(got)
 	}
 	rows[0].Text = "replacement"
+	rows[1].Standing = true
 	src.batch.Entries = qaSourceEntries(rows...)
+	d := s.standingTurnDedup(t.Context(), p.MachineID, p.SessionID, src.batch)
+	if !d.Has("", "initial") || d.Has("", "replacement") || d.Has(memoryExtensionIDPrefix+"stance", "") {
+		t.Fatal("standalone recall drifted from the standing version")
+	}
 	if got := read(); !strings.Contains(got, "initial") || strings.Contains(got, "replacement") {
 		t.Fatal(got)
 	}

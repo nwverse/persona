@@ -693,11 +693,16 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 type sceneCaller struct {
 	requests []wire.MemoryEntriesParams
 	reject   error
+	paginate bool
 }
 
 func (c *sceneCaller) Call(_ context.Context, _ string, params, out any) error {
 	p := params.(wire.MemoryEntriesParams)
 	c.requests = append(c.requests, p)
+	if p.Query != "" && c.paginate && p.After == "" {
+		*(out.(*json.RawMessage)) = json.RawMessage(`{"entries":[],"tagged":true,"has_more":true,"after":"next"}`)
+		return nil
+	}
 	if p.Query != "" && c.reject != nil {
 		return c.reject
 	}
@@ -705,7 +710,7 @@ func (c *sceneCaller) Call(_ context.Context, _ string, params, out any) error {
 	return nil
 }
 func TestMemorySceneStrictFallbackAndRestart(t *testing.T) {
-	for _, err := range []error{&rpc.Error{Code: "invalid", Message: "unsupported"}, errors.New("json: unknown field query")} {
+	for _, err := range []error{&rpc.Error{Code: "invalid", Message: "invalid arguments: json: unknown field space"}, errors.New("json: unknown field query")} {
 		gen := uint64(1)
 		tracker := memorySourcesTracker{procGen: func(*hubExtension) uint64 { return gen }}
 		hp := &hubExtension{}
@@ -737,6 +742,58 @@ func TestMemorySceneStrictFallbackAndRestart(t *testing.T) {
 		e := read().Pages[0].Entries[0]
 		if c.requests[3].Query != "demo" || e.SpeakerVerified == nil || *e.SpeakerVerified || e.Where.Places[0].ID != "demo" || e.Domain != "work" || e.Layer != "stance" || e.Topic != "demo" || e.SourceRef != "doc:a" || e.UpdatedAt == "" {
 			t.Fatal(e)
+		}
+	}
+}
+
+func TestMemorySceneTransientFailureKeepsCapability(t *testing.T) {
+	for _, tc := range []struct {
+		page    bool
+		message string
+	}{
+		{false, "invalid search"}, {true, "bad after"}, {true, "unknown field in cursor"},
+	} {
+		tracker, hp := memorySourcesTracker{}, &hubExtension{}
+		c := &sceneCaller{reject: &rpc.Error{Code: "invalid", Message: tc.message}, paginate: tc.page}
+		p := wire.MemoryEntriesParams{Query: "roadmap"}
+		r := MemorySourceRead{Contribution: "memory"}
+		if tracker.readScene(t.Context(), hp, 0, c, memoryTestBounds(), p, &r) || hp.legacyMemoryGeneration.Load() != nil || r.SceneMatched || len(r.Pages) != 0 {
+			t.Fatalf("failed scene must use local matching this turn: %+v", tc)
+		}
+		c.reject = nil
+		if !tracker.readScene(t.Context(), hp, 0, c, memoryTestBounds(), p, &r) || !r.SceneMatched || r.Err != nil {
+			t.Fatalf("lost scene support: %+v", r)
+		}
+	}
+}
+
+func TestMemorySceneTimeoutBorrowsPoolReadOnly(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	installForTest(t, h, memorySourcePackage(t))
+	now := time.Now()
+	m := &h.extensions.memory
+	m.now = func() time.Time { return now }
+	c := &sceneCaller{}
+	m.caller = func(string) memoryCaller { return c }
+	b := memoryTestBounds()
+	if r := h.MemorySourceReads(t.Context(), b); len(r) != 1 || r[0].Err != nil {
+		t.Fatal(r)
+	}
+	key := memorySourceKey{extension: "qa-memory", contribution: "memory"}
+	now = now.Add(memorySourceCacheFresh + time.Second)
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	for _, age := range []time.Duration{0, 16 * time.Minute} {
+		now = now.Add(age)
+		r := h.MemorySceneReads(expired, b, wire.MemoryEntriesParams{Query: "demo"})
+		if len(r) != 1 || r[0].SceneMatched || (r[0].Err == nil) != (age == 0) || len(c.requests) != 1 {
+			t.Fatalf("invalid fallback at %v: %+v", age, r)
+		}
+		m.mu.Lock()
+		ok := m.entries[key].cachedOK
+		m.mu.Unlock()
+		if !ok {
+			t.Fatal("scene invalidated the pool")
 		}
 	}
 }

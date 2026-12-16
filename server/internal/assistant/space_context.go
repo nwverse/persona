@@ -75,7 +75,7 @@ func (e trackEntry) contextProfile(seat string) spaceprofileadapt.Record {
 	c := e.Config
 	p, err := spaceprofileadapt.Context(spaceprofileadapt.Record{Slug: slug, DirName: e.DirName, WorkDirRoot: c.WorkDirRoot, Domain: c.Domain, Projects: c.Projects, ContextMode: c.Context, SupervisionPolicy: c.Supervision, Assembly: c.Assembly}, seat)
 	if err != nil {
-		return spaceprofileadapt.Record{Slug: slug, DirName: e.DirName, WorkDirRoot: c.WorkDirRoot, Domain: "general", ContextMode: "none", Assembly: "track"}
+		return spaceprofileadapt.Record{Slug: slug, DirName: e.DirName, WorkDirRoot: c.WorkDirRoot, Domain: "", ContextMode: "none", Assembly: "track"}
 	}
 	return p
 }

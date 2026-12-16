@@ -14,19 +14,20 @@ import (
 
 // Entry is a validated source record, before applying receiver-specific policy.
 type Entry struct {
-	record wire.MemoryEntry
-	source string
-	where  *proto.AssistantEntryWhere
-	who    *proto.AssistantEntryWho
-	when   *proto.AssistantEntryWhen
+	record       wire.MemoryEntry
+	source       string
+	sceneMatched bool
+	where        *proto.AssistantEntryWhere
+	who          *proto.AssistantEntryWho
+	when         *proto.AssistantEntryWhen
 }
 
 func (e Entry) ID() string       { return e.record.ID }
 func (e Entry) IsStanding() bool { return e.record.Standing }
 
 // AtSource attaches the authenticated source and the page-level trust decision.
-func (e Entry) AtSource(source string, tagged bool) Entry {
-	e.source = source
+func (e Entry) AtSource(source string, tagged, sceneMatched bool) Entry {
+	e.source, e.sceneMatched = source, sceneMatched && tagged
 	if !tagged {
 		e.record.OriginSpace = UnknownTrack
 	}
@@ -151,13 +152,16 @@ func (e Entry) Assistant(lang string) proto.AssistantEntry {
 
 // Scene is computed by the hub. A tool or provider may narrow it, never widen it.
 type Scene struct {
-	params   wire.MemoryEntriesParams
-	assembly string
+	params         wire.MemoryEntriesParams
+	assembly       string
+	receiverDomain string
+	boundProjects  []string
 }
 
 // NewScene snapshots the receiver's scope independently of later configuration edits.
 func NewScene(space, domain string, projects []string, assembly string) Scene {
-	return Scene{params: wire.MemoryEntriesParams{Space: space, Domain: domain, Projects: slices.Clone(projects)}, assembly: assembly}
+	bound := slices.Clone(projects)
+	return Scene{params: wire.MemoryEntriesParams{Space: space, Domain: domain, Projects: bound}, assembly: assembly, receiverDomain: domain, boundProjects: bound}
 }
 
 func (s Scene) WithQuery(query string) Scene {
@@ -167,8 +171,38 @@ func (s Scene) WithQuery(query string) Scene {
 func (s Scene) InSpace() bool   { return s.params.Space != "" }
 func (s Scene) HasDomain() bool { return s.params.Domain != "" }
 
+// An unclassified record from an older provider needs affirmative evidence
+// before it can enter a work space. A tool argument is not a space binding.
+func (s Scene) legacyWorkScope(e Entry) bool {
+	if e.record.Layer == "interaction_rule" || e.record.OriginSpace == s.params.Space {
+		return true
+	}
+	for _, tag := range e.record.Subjects {
+		if strings.HasPrefix(strings.TrimPrefix(strings.ToLower(tag), "scope:"), "project:") && projectIn(s.boundProjects, tag) {
+			return true
+		}
+	}
+	if e.where != nil && e.where.Mode == proto.AssistantEntryApplicabilityLimited {
+		for _, p := range e.where.Places {
+			if p.Kind == proto.AssistantEntryPlaceSpace && string(p.ID) == s.params.Space ||
+				p.Kind == proto.AssistantEntryPlaceProject && projectIn(s.boundProjects, string(p.ID)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func projectIn(projects []string, raw string) bool {
+	slug := memrecall.NormalizeProject(raw)
+	return slug != "" && slices.ContainsFunc(projects, func(p string) bool { return memrecall.NormalizeProject(p) == slug })
+}
+
 func (s Scene) Includes(e Entry) bool {
 	d := e.domain()
+	if s.InSpace() && (s.receiverDomain == "" || s.receiverDomain == "work" && d == "" && !s.legacyWorkScope(e)) {
+		return false
+	}
 	if s.params.Domain != "" && d != "" && d != "general" && d != s.params.Domain {
 		return false
 	}
@@ -189,7 +223,7 @@ func (s Scene) Includes(e Entry) bool {
 				continue
 			}
 			scoped = true
-			if slices.ContainsFunc(s.params.Projects, func(p string) bool { return memrecall.NormalizeProject(p) == slug }) {
+			if projectIn(s.params.Projects, slug) {
 				return true
 			}
 		}
@@ -216,6 +250,9 @@ func (s Scene) Entries(entries []Entry, lang string) []proto.AssistantEntry {
 
 // Narrow intersects tool filters with the receiving space before any RPC.
 func (s *Scene) Narrow(domain string, layers []string, project string) bool {
+	if s.InSpace() && s.receiverDomain == "" {
+		return false
+	}
 	if domain != "" {
 		if s.params.Domain != "" && s.params.Domain != domain && domain != "general" {
 			return false

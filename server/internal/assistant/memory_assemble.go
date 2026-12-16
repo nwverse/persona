@@ -142,7 +142,7 @@ func entryCarried(e proto.AssistantEntry, info infoUse, f assembleFor) bool {
 		return f.Role != assembleInbox || memoryapp.EntryRelevant(e, f.Query)
 	case usageRelevant:
 		return f.Role == assembleRecall || f.Role == assembleHandOffRules ||
-			(f.Role == assembleStanding && (e.Scope.Personal || strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix) && (f.Scene.HasDomain() || e.Where != nil))) ||
+			(f.Role == assembleStanding && (e.Scope.Personal || strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix) && (f.Scene.HasDomain() || e.Where != nil && e.Where.Mode == proto.AssistantEntryApplicabilityLimited))) ||
 			(f.Role == assembleHandOff && memoryapp.EntryRelevant(e, f.Query))
 	case usageMinimal: // sensitive, elsewhere: recalled when on topic, never standing
 		return f.Role == assembleRecall && memoryapp.OnTopic(info.Categories, info.Known, f.TopicKnown, f.Topic)
