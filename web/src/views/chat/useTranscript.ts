@@ -329,17 +329,9 @@ function cachedPage(mid: string, sid: string, cache?: TranscriptCache): FeedCach
 }
 
 /** The sidebar store's live row for this session: rev, updated_at and any clear boundary known to the client. */
-function liveSessionMeta(mid: string, sid: string, opts: { rev?: number; updatedAt?: string; clearFloorSeq?: number } = {}): FeedCacheLive {
-  const state = getState();
-  const row = state.sessions[mid]?.find((session) => session.session_id === sid)
-    ?? state.assistant?.conversations.find((session) => session.machine_id === mid && session.session_id === sid)
-    ?? state.sessionSummaries.find((session) => session.machine_id === mid && session.session_id === sid);
-  const extra = row as (typeof row & { clear_floor_seq?: number; clearFloorSeq?: number }) | undefined;
-  return {
-    rev: opts.rev ?? row?.rev,
-    updatedAt: opts.updatedAt ?? row?.updated_at,
-    clearFloorSeq: opts.clearFloorSeq ?? extra?.clear_floor_seq ?? extra?.clearFloorSeq,
-  };
+function liveSessionMeta(mid: string, sid: string, opts: { rev?: number; updatedAt?: string; clearFloorSeq?: number }): FeedCacheLive {
+  const row = getState().sessions[mid]?.find((session) => session.session_id === sid) as { rev?: number; updated_at?: string; clear_floor_seq?: number } | undefined;
+  return { rev: opts.rev ?? row?.rev, updatedAt: opts.updatedAt ?? row?.updated_at, clearFloorSeq: opts.clearFloorSeq ?? row?.clear_floor_seq };
 }
 
 /** `updatedAt` and `rev`: the session's `updated_at` and `rev` from the list (a subagent's `updated_at` from its parent's;
@@ -366,12 +358,11 @@ export function useTranscript(mid: string, sid: string, opts: {
 } = {}): Transcript {
   const [initialState] = useState(() => {
     const raw = cachedPage(mid, sid, opts.cache);
-    const live = liveSessionMeta(mid, sid, opts);
-    const page = raw ? feedCacheAfterClear(raw, live.clearFloorSeq) : null;
-    return { page, raw, stale: Boolean(raw && page && feedCacheStale(raw, live)) };
+    const page = raw ? feedCacheAfterClear(raw, liveSessionMeta(mid, sid, opts).clearFloorSeq) : null;
+    return { page, raw: page ? raw : null };
   });
   const initial = initialState.page;
-  const [cacheRefreshing, setCacheRefreshing] = useState(initialState.stale);
+  const hydratedRaw = useRef<FeedCache | null>(initialState.raw);
   const [items, setItems] = useState<Item[]>(initial?.items ?? []);
   const [loading, setLoading] = useState(!initial);
   const [firstRead, setFirstRead] = useState(false);
@@ -427,10 +418,6 @@ export function useTranscript(mid: string, sid: string, opts: {
   updatedAt.current = opts.updatedAt;
   const rev = useRef(opts.rev);
   rev.current = opts.rev;
-  const liveClearFloor = useRef(opts.clearFloorSeq);
-  liveClearFloor.current = opts.clearFloorSeq;
-  const hydratedPage = useRef<FeedCache | null>(null);
-  const cacheSettled = useRef(true);
   const revWatch = useRef<RevWatch | null>(null); // the shown conversation's, for the list's rev as it changes
   const covered = useRef(0); // the last transcript line we have without a gap
   const committedWatermark = useRef<number | undefined>(undefined);
@@ -514,31 +501,6 @@ export function useTranscript(mid: string, sid: string, opts: {
     // A caller arriving after HTTP completes but before these items commit still joins that page.
     if (earlierPage && earlierInFlight.current?.page === earlierPage) earlierInFlight.current = null;
   }, [earlierPage]);
-
-  useEffect(() => {
-    if (cacheSettled.current || !hydratedPage.current) return;
-    const live = liveSessionMeta(mid, sid, { rev: rev.current, updatedAt: updatedAt.current, clearFloorSeq: liveClearFloor.current });
-    const page = hydratedPage.current;
-    const next = feedCacheAfterClear(page, live.clearFloorSeq);
-    const stale = feedCacheStale(page, live);
-    if (!next) {
-      hydratedPage.current = null;
-      cacheSettled.current = true;
-      setItems([]);
-      setLoading(true);
-      setCacheRefreshing(false);
-      discardCached();
-      return;
-    }
-    if (next !== page) {
-      hydratedPage.current = next;
-      clearFloor.current = next.clearFloorSeq;
-      if (snapshot.current) snapshot.current = { scope: snapshot.current.scope, page: next };
-      setItems(next.items);
-      updateHasMore(next.hasMore);
-    }
-    setCacheRefreshing(stale);
-  }, [mid, sid, opts.rev, opts.updatedAt, opts.clearFloorSeq]);
 
   useLayoutEffect(() => {
     let dead = false;
@@ -656,7 +618,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (!readOnly) send({ type: "unsubscribe", machine_id: mid, session_id: sid });
     });
     disownReads();
-    const live = liveSessionMeta(mid, sid, { rev: rev.current, updatedAt: updatedAt.current, clearFloorSeq: liveClearFloor.current });
+    const live = liveSessionMeta(mid, sid, { rev: rev.current, updatedAt: updatedAt.current, clearFloorSeq: opts.clearFloorSeq });
     const dropCachedPage = () => {
       discardCached();
       snapshot.current = null;
@@ -666,10 +628,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       ? kept.page : cachedPage(mid, sid, opts.cache);
     const cached = rawCached ? feedCacheAfterClear(rawCached, live.clearFloorSeq) : null;
     if (rawCached && !cached) dropCachedPage();
-    const cachedStale = Boolean(rawCached && cached && feedCacheStale(rawCached, live));
-    hydratedPage.current = rawCached && cached ? cached : null;
-    cacheSettled.current = !hydratedPage.current;
-    if (!dead) setCacheRefreshing(cachedStale);
+    hydratedRaw.current = cached ? rawCached : null;
     const sessionKey = `${cacheScope ?? memoryScope ?? feedCacheScope() ?? ""}\0${cacheManager}\0${mid}\0${sid}`;
     const sameSession = activeSessionKey.current === sessionKey && preservedSameSession.current?.key === sessionKey
       ? preservedSameSession.current : null;
@@ -753,11 +712,6 @@ export function useTranscript(mid: string, sid: string, opts: {
     const forgetCachedPage = () => {
       dropCachedPage();
     };
-    const settleCacheRefresh = () => {
-      cacheSettled.current = true;
-      hydratedPage.current = null;
-      if (!dead) setCacheRefreshing(false);
-    };
     let prefixReplay: { through: number; nextFrom: number } | undefined;
     type PendingFrame = { items: Item[]; from?: number; to?: number; first?: number; last?: number; more?: boolean };
     let pendingFrames: (PendingFrame & { ticket: number; bytes: number })[] = [];
@@ -820,24 +774,17 @@ export function useTranscript(mid: string, sid: string, opts: {
         clearFloorSeq: clearFloor.current, coveredSeq: covered.current,
         rev: revs.value ?? rev.current, updatedAt: stampedAt,
       };
-      const writeIDB = (scope: string | null) => {
-        if (scope) void feedCacheRunner.run?.(4, scope, page, covered.current, page.rev, stampedAt);
-      };
+      const scope = cacheScope ?? memoryScope;
+      if (!scope) return;
+      const assistantState = getState().assistant;
       if (cacheScope) {
-        if ((chosenManager() ?? "") !== cacheManager) return;
-        if (cacheMain) {
-          // The store may have accepted a new main before React unmounts this chat. Its old request must not
-          // recreate the discarded cache in that interval, even though the credential scope is unchanged.
-          const assistantState = getState().assistant;
-          if (assistantState && (assistantState.main !== sid || assistantState.machine_id !== mid)) return;
-        }
+        if ((chosenManager() ?? "") !== cacheManager
+          || (cacheMain && assistantState && (assistantState.main !== sid || assistantState.machine_id !== mid))) return;
         page.manager = cacheManager;
         snapshot.current = { scope: cacheScope, page };
       }
-      const scope = cacheScope ?? memoryScope;
-      if (!scope) return;
       writeMemoryPage(scope, page);
-      writeIDB(scope);
+      void feedCacheRunner.run?.(4, scope, page, covered.current, page.rev, stampedAt);
       if (cacheScope && cacheMain) writeFeedCache(cacheScope, page);
     };
     const flushSave = () => {
@@ -1483,7 +1430,6 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (!e.fallback) {
           setAuthoritative(true);
           everAuthoritative = true;
-          settleCacheRefresh();
           if (e.committed_to_seq !== undefined) committedWatermark.current = e.committed_to_seq;
         }
         if (skips || visible.length) {
@@ -1727,7 +1673,6 @@ export function useTranscript(mid: string, sid: string, opts: {
           setPartial(false);
           setAuthoritative(true);
           everAuthoritative = true;
-          settleCacheRefresh();
           setPageEpoch((n) => n + 1);
           setLiveUpdatedAfterPage(false);
           recovered(batch);
@@ -1813,7 +1758,6 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (!isFallback) {
         setAuthoritative(true);
         everAuthoritative = true;
-        settleCacheRefresh();
         setPageEpoch((n) => n + 1);
         setLiveUpdatedAfterPage(false);
         if (history.current && !cachedReconcile) void preloadReconcile();
@@ -2045,7 +1989,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (activePageCtl === pageCtl) activePageCtl = undefined;
         if (autoRetryCtl === pageCtl) autoRetryCtl = undefined;
         if (!dead && version === pageRequest) {
-          settleCacheRefresh();
+          hydratedRaw.current = null;
           if (onFirstItemsRead && !pageCtl.signal.aborted) {
             if (!receivedItems || historyMissing.current) finishFirstItemsRead();
             else {
@@ -2112,17 +2056,14 @@ export function useTranscript(mid: string, sid: string, opts: {
     if ((seed as FeedCache | null)?.coveredSeq === undefined && idbScope && feedCacheIDBSupported()) {
       void (feedCacheRunner.run!(5, idbScope, mid, sid, cacheManager ?? "") as Promise<FeedCache | null>).then((page) => {
         if (dead) return;
-        const resolvedLive = liveSessionMeta(mid, sid, { rev: rev.current, updatedAt: updatedAt.current, clearFloorSeq: liveClearFloor.current });
+        const resolvedLive = liveSessionMeta(mid, sid, { rev: rev.current, updatedAt: updatedAt.current, clearFloorSeq: opts.clearFloorSeq });
         const livePage = page ? feedCacheAfterClear(page, resolvedLive.clearFloorSeq) : null;
         if (page && !livePage) dropCachedPage();
         if (page && livePage) {
           seedPage = livePage; seedItems = latest = livePage.items ?? []; latestMore = livePage.hasMore ?? false;
           setItems(seedItems); setLoading(false); updateHasMore(latestMore);
           history.current = livePage.history ?? ""; clearFloor.current = livePage.clearFloorSeq; covered.current = livePage.coveredSeq ?? 0;
-          const stale = feedCacheStale(page, resolvedLive);
-          hydratedPage.current = livePage;
-          cacheSettled.current = false;
-          setCacheRefreshing(stale);
+          hydratedRaw.current = page;
         }
         void readPage();
       }, () => {
@@ -2337,6 +2278,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     }
   }, [items, anchored, isReplacing, expandFold]);
 
+  const cacheRefreshing = hydratedRaw.current !== null && feedCacheStale(hydratedRaw.current, liveSessionMeta(mid, sid, { rev: rev.current, updatedAt: updatedAt.current, clearFloorSeq: opts.clearFloorSeq }));
   return { items, history: history.current, clearFloorSeq: clearFloor.current, beforeClear, applyClear, replaceEpoch, reconcileEpoch, pageEpoch, liveUpdatedAfterPage, replacing: isReplacing, loading, firstRead, onFirstVisibleItems, partial, error, pageError, pageErrorKind, anchored, retrying, autoRetryPending, hasMore, loadingEarlier, earlierPage,
     loadEarlier, expandFold, streaming, streamEnded: streamEndedThrough !== undefined, streamEndedThrough, notLive, reloading, tailBranches, cacheRefreshing,
     reload: () => { void reread.current(false); }, refresh: () => reread.current(true) };

@@ -274,23 +274,18 @@ describe("main conversation feed cache", () => {
     expect(() => cache.clearFeedCache()).not.toThrow();
   });
 
-  it("keeps the existing snapshot and short-circuits oversized text turns without JSON.stringify or removeItem calls", () => {
+  it("keeps the existing snapshot when oversized text turns cannot be prepared", () => {
     const scope = cache.feedCacheScope();
     expect(cache.writeFeedCache(scope, page())).toBe(true);
     const removeSpy = vi.spyOn(localStorage, "removeItem");
-    const stringifySpy = vi.spyOn(JSON, "stringify");
-    const pageStringifies = () => stringifySpy.mock.calls.filter(([, replacer]) => typeof replacer === "function");
     const base = [item(1, "user", { text: "Question" }), item(2, "assistant", { text: "a".repeat(cache.FEED_CACHE_MAX_BYTES + 1024) })];
     expect(cache.writeFeedCache(scope, page({ items: base }))).toBe(false);
     expect(entries()).toHaveLength(1);
     expect(removeSpy).not.toHaveBeenCalled();
-    expect(pageStringifies()).toHaveLength(0);
     expect(cache.readFeedCache()).toEqual(page());
-    stringifySpy.mockClear();
     expect(cache.writeFeedCache(scope, page({ items: base }))).toBe(false);
     expect(entries()).toHaveLength(1);
     expect(removeSpy).not.toHaveBeenCalled();
-    expect(pageStringifies()).toHaveLength(0);
   });
 
   it("degrades a serialized-oversized two-turn conversation to a bounded tail and resumes after newer turns", () => {

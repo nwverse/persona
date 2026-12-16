@@ -11,13 +11,10 @@ const PREFIX = "persona.feedCache.v1:";
 export const FEED_CACHE_MAX_BYTES = 256 * 1024;
 export const FEED_CACHE_MAX_ITEMS = 200;
 /** Per-session budget for the in-memory mirror and IndexedDB pages; the store-wide LRU cap is 50 MiB. */
-export const FEED_CACHE_MAX_SESSION_BYTES = 4 * 1024 * 1024;
+export const FEED_CACHE_MAX_SESSION_BYTES = 4 << 20;
 export const FEED_CACHE_MAX_SESSION_ITEMS = 2000;
-/** Slack between a cached page's write time and a session's `updated_at` before it reads as materially newer. */
-export const FEED_CACHE_STALE_SLACK_MS = 1000;
 const DATA_IMAGE_URI = /data:image\/[^\s;,]+;base64,[^\s"'<>)]*/gi;
 const DATA_IMAGE_TEST = /data:image\/[^\s;,]+;base64,/i;
-const DATA_IMAGE_PREFIX = /data:image\//i;
 const encoder = new TextEncoder();
 
 export interface FeedCache {
@@ -108,18 +105,6 @@ function exceedsMaxBytes(raw: string): boolean {
   return encoder.encode(raw).length > FEED_CACHE_MAX_BYTES;
 }
 
-function exceedsTextFloor(items: Item[]): boolean {
-  let minBytes = 0;
-  for (const it of items) {
-    const text = it.text;
-    if (typeof text === "string" && text.length > 0 && !DATA_IMAGE_PREFIX.test(text)) {
-      minBytes += text.length;
-      if (minBytes > FEED_CACHE_MAX_BYTES) return true;
-    }
-  }
-  return false;
-}
-
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const strings = (value: Record<string, unknown>, fields: string[]) => fields.every((field) => value[field] === undefined || typeof value[field] === "string");
 const numbers = (value: Record<string, unknown>, fields: string[]) => fields.every((field) => value[field] === undefined || (typeof value[field] === "number" && Number.isFinite(value[field])));
@@ -129,31 +114,31 @@ export function validItem(value: unknown): value is Item {
   if (!["text", "thinking", "tool_use", "tool_result", "notice", "image", "fold", "recap"].includes(String(value.kind))) return false;
   if (!strings(value, ["text", "ts", "tool_use_id", "tool_name", "from", "client_msg_id", "source_fingerprint"]) || !numbers(value, ["full_size"])) return false;
   if (["is_error", "queued", "wake"].some((field) => value[field] !== undefined && typeof value[field] !== "boolean")) return false;
-  if (value.image !== undefined && (!object(value.image) || typeof value.image.mime !== "string"
-    || !numbers(value.image, ["size", "width", "height"]) || (value.image.lazy !== undefined && typeof value.image.lazy !== "boolean"))) return false;
   if (value.tool_input !== undefined && !object(value.tool_input)) return false;
-  if (value.compact !== undefined && (!object(value.compact) || !strings(value.compact, ["trigger"]) || !numbers(value.compact, ["pre_tokens"])
-    || (value.compact.notes !== undefined && (!Array.isArray(value.compact.notes) || !value.compact.notes.every((note) => typeof note === "string"))))) return false;
-  if (value.source !== undefined && (!object(value.source) || typeof value.source.kind !== "string"
-    || !strings(value.source, ["conversation_id", "title"]))) return false;
-  if (value.injected !== undefined && (!object(value.injected) || typeof value.injected.kind !== "string" || typeof value.injected.line !== "string"
-    || !strings(value.injected, ["state", "title", "machine", "todo_id", "detail"]))) return false;
-  if (value.task !== undefined && (!object(value.task) || typeof value.task.kind !== "string" || typeof value.task.status !== "string"
-    || !strings(value.task, ["title", "task_id", "tool_use_id", "output_file", "detail"]) || !numbers(value.task, ["exit_code"]))) return false;
-  if (value.fold !== undefined) {
-    const fold = value.fold;
-    if (!object(fold) || ![fold.items, fold.tools, fold.thoughts, fold.through_seq].every(Number.isFinite)) return false;
-    if (!strings(fold, ["until", "through_id"])) return false;
-    if (fold.images !== undefined && (!Array.isArray(fold.images) || !fold.images.every((image) => object(image)
-      && strings(image, ["item_id", "tool_use_id", "tool", "source", "path", "machine", "mime"]) && numbers(image, ["size", "width", "height"])))) return false;
-    if (fold.tasks !== undefined && (!Array.isArray(fold.tasks) || !fold.tasks.every((task) => object(task)
-      && strings(task, ["replace", "source_item_id", "source_tool_use_id"]) && numbers(task, ["source_seq"])
-      && Array.isArray(task.entries) && task.entries.every((entry) => object(entry) && typeof entry.id === "string"
-        && strings(entry, ["subject", "description", "status"]))))) return false;
-    if (fold.changes != null && (!Array.isArray(fold.changes) || !fold.changes.every((change) => object(change) && typeof change.path === "string"
+  const sub = (key: string, check: (v: Record<string, unknown>) => boolean) =>
+    value[key] === undefined || (object(value[key]) && check(value[key] as Record<string, unknown>));
+  const list = (v: Record<string, unknown>, key: string, check: (x: Record<string, unknown>) => boolean) =>
+    v[key] === undefined || (Array.isArray(v[key]) && (v[key] as unknown[]).every((x) => object(x) && check(x)));
+  if (!sub("image", (v) => typeof v.mime === "string" && numbers(v, ["size", "width", "height"])
+    && (v.lazy === undefined || typeof v.lazy === "boolean"))) return false;
+  if (!sub("compact", (v) => strings(v, ["trigger"]) && numbers(v, ["pre_tokens"])
+    && (v.notes === undefined || (Array.isArray(v.notes) && v.notes.every((note) => typeof note === "string"))))) return false;
+  if (!sub("source", (v) => typeof v.kind === "string" && strings(v, ["conversation_id", "title"]))) return false;
+  if (!sub("injected", (v) => typeof v.kind === "string" && typeof v.line === "string"
+    && strings(v, ["state", "title", "machine", "todo_id", "detail"]))) return false;
+  if (!sub("task", (v) => typeof v.kind === "string" && typeof v.status === "string"
+    && strings(v, ["title", "task_id", "tool_use_id", "output_file", "detail"]) && numbers(v, ["exit_code"]))) return false;
+  if (!sub("fold", (v) => {
+    if (![v.items, v.tools, v.thoughts, v.through_seq].every(Number.isFinite) || !strings(v, ["until", "through_id"])) return false;
+    if (!list(v, "images", (x) => strings(x, ["item_id", "tool_use_id", "tool", "source", "path", "machine", "mime"])
+      && numbers(x, ["size", "width", "height"]))) return false;
+    if (!list(v, "tasks", (x) => strings(x, ["replace", "source_item_id", "source_tool_use_id"]) && numbers(x, ["source_seq"])
+      && Array.isArray(x.entries) && x.entries.every((entry) => object(entry) && typeof entry.id === "string"
+        && strings(entry, ["subject", "description", "status"])))) return false;
+    return v.changes == null || (Array.isArray(v.changes) && v.changes.every((change) => object(change) && typeof change.path === "string"
       && typeof change.add === "number" && typeof change.del === "number" && Number.isFinite(change.add) && Number.isFinite(change.del)
-      && typeof change.exact === "boolean"))) return false;
-  }
+      && typeof change.exact === "boolean"));
+  })) return false;
   return true;
 }
 
@@ -174,22 +159,20 @@ export interface FeedCacheLive {
 /** True when the session list moved past the cached page: its rev advanced, `updated_at` is materially newer, or the
  *  clear boundary advanced. Unknown live metadata never marks a page stale. */
 export function feedCacheStale(page: FeedCache, live: FeedCacheLive): boolean {
-  const liveRev = live.rev;
-  if (liveRev !== undefined && liveRev > 0 && (page.rev === undefined || page.rev < liveRev)) return true;
   const updated = live.updatedAt ? Date.parse(live.updatedAt) : NaN;
-  if (Number.isFinite(updated) && (page.updatedAt === undefined ? page.rev === undefined : updated > page.updatedAt + FEED_CACHE_STALE_SLACK_MS)) return true;
-  return live.clearFloorSeq !== undefined && live.clearFloorSeq > (page.clearFloorSeq ?? 0);
+  return (live.rev !== undefined && live.rev > 0 && (page.rev ?? 0) < live.rev)
+    || (Number.isFinite(updated) && (page.updatedAt === undefined ? page.rev === undefined : updated > page.updatedAt + 1000))
+    || (live.clearFloorSeq ?? 0) > (page.clearFloorSeq ?? 0);
 }
 
 /** Drops cached items at or before the clear boundary. Returns null when no post-clear cached item remains, so cleared
  *  history is never shown. */
-export function feedCacheAfterClear(page: FeedCache, liveClearFloorSeq?: number): FeedCache | null {
-  const floors = [page.clearFloorSeq, liveClearFloorSeq].filter((floor): floor is number => floor !== undefined);
-  if (!floors.length) return page;
-  const floor = Math.max(...floors);
-  const items = page.items.filter((item) => item.seq > floor);
-  if (page.items.length > 0 && items.length === 0) return null;
-  return { ...page, items, clearFloorSeq: floor };
+export function feedCacheAfterClear(page: FeedCache, floor?: number): FeedCache | null {
+  const clear = Math.max(page.clearFloorSeq ?? floor ?? -1, floor ?? -1);
+  if (clear < 0) return page;
+  const items = page.items.filter((item) => item.seq > clear);
+  if (page.items.length > 0 && !items.length) return null;
+  return { ...page, items, clearFloorSeq: clear };
 }
 
 // Keep lazy image metadata, including dimensions, so the normal image component can load bytes from the hub.
@@ -264,11 +247,6 @@ export function containsCredential(raw: string): boolean {
   return !!token && [token, encodeURIComponent(token), JSON.stringify(token).slice(1, -1)].some((value) => raw.includes(value));
 }
 
-interface FeedWindow {
-  start: number;
-  items: Item[];
-}
-
 const userQuestion = (item: Item) => item.role === "user" && item.kind === "text" && !item.queued && !item.wake && !injectedOf(item);
 
 // A retained report must not lose the earlier launch it belongs under. Extend the contiguous prefix, including that
@@ -295,49 +273,45 @@ function extendReportStart(items: Item[], start: number, earliest: number): numb
   return start;
 }
 
-function finishWindow(items: Item[], start: number, earliest: number): FeedWindow | null {
+function windowStart(items: Item[], start: number, earliest: number): number {
+  const extended = extendReportStart(items, start, earliest);
+  if (extended === null) return -1;
+  start = extended;
   while (start > 0 && start < items.length && items[start].seq === items[start - 1].seq) {
-    if (start <= earliest) return null;
+    if (start <= earliest) return -1;
     start--;
   }
-  return { start, items: items.slice(start) };
+  return start;
 }
 
-function newestTurnsSlice(items: Item[], turns: number, maxItems: number): FeedWindow | null {
+function turnsStart(items: Item[], turns: number, maxItems: number): number {
   const earliest = Math.max(0, items.length - maxItems);
   let start = items.length, found = 0;
   while (start > 0 && found < turns) {
-    if (start <= earliest) return null;
+    if (start <= earliest) return -1;
     if (userQuestion(items[--start])) found++;
   }
-  const extended = extendReportStart(items, start, earliest);
-  return extended === null ? null : finishWindow(items, extended, earliest);
+  return windowStart(items, start, earliest);
 }
 
-function newestTailSlice(items: Item[], size: number, maxItems: number): FeedWindow | null {
-  if (!items.length || size <= 0) return null;
+function tailStart(items: Item[], size: number, maxItems: number): number {
   const earliest = Math.max(0, items.length - maxItems);
   let start = Math.max(0, items.length - size);
   while (start < items.length && start > 0 && items[start].seq === items[start - 1].seq) start++;
-  if (start >= items.length) return null;
-  const extended = extendReportStart(items, start, earliest);
-  return extended === null ? null : finishWindow(items, extended, earliest);
+  return start >= items.length ? -1 : windowStart(items, start, earliest);
 }
 
 /** Newest two turns, then one turn, then progressively smaller newest item tails; whichever first fits the caller's
  *  item count and byte budget is cached with `hasMore` set when older items were left out. */
-function feedCacheSlices(items: Item[], maxItems: number): FeedWindow[] {
-  const slices: FeedWindow[] = [];
-  const add = (window: FeedWindow | null) => {
-    if (!window || window.items.length > maxItems || slices.some((entry) => entry.start === window.start)) return;
-    slices.push(window);
+function feedCacheStarts(items: Item[], maxItems: number): number[] {
+  const starts: number[] = [];
+  const add = (start: number) => {
+    if (start >= 0 && !starts.includes(start)) starts.push(start);
   };
-  add(newestTurnsSlice(items, 2, maxItems));
-  add(newestTurnsSlice(items, 1, maxItems));
-  for (let size = Math.min(maxItems, items.length); size >= 1; size = size > 1 ? Math.floor(size / 2) : 0) {
-    add(newestTailSlice(items, size, maxItems));
-  }
-  return slices;
+  add(turnsStart(items, 2, maxItems));
+  add(turnsStart(items, 1, maxItems));
+  for (let size = Math.min(maxItems, items.length); size > 0; size = size > 1 ? size >> 1 : 0) add(tailStart(items, size, maxItems));
+  return starts;
 }
 
 export type FeedItemCleaner = (items: Item[]) => Item[] | null;
@@ -358,14 +332,14 @@ export function selectFeedCachePage(
   clean: FeedItemCleaner = (items) => items.map(publicRefusalItem),
 ): FeedCache | null {
   if (conversationDeleted(value.machineID, value.sessionID)) return null;
-  const rawItems = value.items;
-  const slices = rawItems.length ? feedCacheSlices(rawItems, maxItems) : [{ start: 0, items: [] }];
-  for (const slice of slices) {
-    const items = clean(slice.items);
-    if (!items) continue;
+  const items = value.items;
+  const starts = items.length ? feedCacheStarts(items, maxItems) : [0];
+  for (const start of starts) {
+    const cleaned = clean(start ? items.slice(start) : items);
+    if (!cleaned) continue;
     const page: FeedCache = {
       machineID: value.machineID, sessionID: value.sessionID, manager: value.manager,
-      items, hasMore: value.hasMore || slice.start > 0, history: value.history,
+      items: cleaned, hasMore: value.hasMore || start > 0, history: value.history,
       clearFloorSeq: value.clearFloorSeq, coveredSeq: value.coveredSeq, rev: value.rev, updatedAt: value.updatedAt,
     };
     if (fits(page)) return page;
@@ -379,27 +353,13 @@ export function writeFeedCache(scope: string | null, value: FeedCache): boolean 
   try {
     const chosen: { raw?: string } = {};
     const page = selectFeedCachePage(value, FEED_CACHE_MAX_ITEMS, (candidate) => {
-      if (exceedsTextFloor(candidate.items)) return false;
       const raw = serializePage(candidate);
       if (raw === null) return false;
       chosen.raw = raw;
       return true;
     });
-    if (!page || chosen.raw === undefined) {
-      // Keep any existing valid snapshot when the replacement cannot be prepared; only a clear boundary advance
-      // invalidates it immediately.
-      if (value.clearFloorSeq !== undefined) {
-        try {
-          const raw = localStorage.getItem(storageKey(scope));
-          const existing = raw ? JSON.parse(raw) as FeedCache : null;
-          if (existing && (existing.clearFloorSeq === undefined || value.clearFloorSeq > existing.clearFloorSeq)) {
-            localStorage.removeItem(storageKey(scope));
-          }
-        } catch { /* Best effort. */ }
-      }
-      return false;
-    }
-    if (!validFeed(page) || containsCredential(chosen.raw) || page.items.some(hasPrivateRefusal)) return false;
+    if (!page || chosen.raw === undefined) return false;
+    if (containsCredential(chosen.raw)) return false;
     localStorage.setItem(storageKey(scope), chosen.raw);
     return true;
   } catch {
@@ -472,12 +432,7 @@ export function writeMemoryPage(scope: string | null, value: FeedCache): void {
     return;
   }
   const page = selectFeedCachePage(value, FEED_CACHE_MAX_SESSION_ITEMS, fitsMemoryBudget, cleanCacheItems);
-  if (!page) {
-    const existing = memoryPages.get(key);
-    if (existing && value.clearFloorSeq !== undefined
-      && (existing.clearFloorSeq === undefined || value.clearFloorSeq > existing.clearFloorSeq)) memoryPages.delete(key);
-    return;
-  }
+  if (!page) return;
   memoryPages.delete(key);
   memoryPages.set(key, page);
   if (memoryPages.size > MEMORY_PAGES) memoryPages.delete(memoryPages.keys().next().value!);

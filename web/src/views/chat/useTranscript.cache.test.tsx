@@ -1112,18 +1112,6 @@ describe("stale-while-revalidate freshness", () => {
     expect(readMemoryPage(scope, "m", "main")).toBeNull();
   });
 
-  it("drops cached items when the live clear boundary arrives after mount", () => {
-    writeMemoryPage(scope, {
-      machineID: "m", sessionID: "main", items: [item("old", 10, "Old"), item("old2", 20, "Old2")], hasMore: false, history: "v1",
-    });
-    render();
-    expect(shown.items.map((row) => row.id)).toEqual(["old", "old2"]);
-    render({ clearFloorSeq: 50 });
-    expect(shown.items).toEqual([]);
-    expect(shown.loading).toBe(true);
-    expect(readMemoryPage(scope, "m", "main")).toBeNull();
-  });
-
   it("caches a heavy Assistant conversation at 0ms and hits by memory on switch", async () => {
     vi.useFakeTimers();
     render({ sid: "heavy", main: false });

@@ -531,8 +531,7 @@ describe("cache freshness pill", () => {
     const pill = host.querySelector('[data-testid="chat-cache-updating"]');
     expect(pill).not.toBeNull();
     expect(pill?.getAttribute("role")).toBe("status");
-    expect(pill?.getAttribute("data-cache-refreshing")).toBe("true");
-    expect(pill?.textContent).toContain(t("chat-chatview.cache_updating"));
+    expect(pill?.textContent).toContain(t("chat-chatview.updating"));
     await act(async () => hub.release("/items"));
     await settle();
     await act(async () => { await vi.dynamicImportSettled(); });

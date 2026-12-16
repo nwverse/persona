@@ -5021,7 +5021,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           />
         )}
         {live.cacheRefreshing && !viewingHistory && !embedded && (
-          <CacheUpdatingPill lower={Boolean(picked && !search.open) || showNotLivePill} />
+          <div role="status" data-testid="chat-cache-updating"
+            className="pointer-events-none absolute top-3 left-1/2 z-20 -translate-x-1/2 rounded-full border border-line bg-surface px-3 py-1 text-label leading-none whitespace-nowrap text-ink-2 shadow-raised">
+            {t("chat-chatview.updating")}
+          </div>
         )}
       </div>
 
@@ -5365,20 +5368,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     <LinkManager.Provider value={session?.manager}>
       <ReviewSourceContext.Provider value={reviewSource}>{page}</ReviewSourceContext.Provider>
     </LinkManager.Provider>
-  );
-}
-
-/** Over the chat's top edge while a cached transcript is older than the session and the newest tail is still syncing. */
-export function CacheUpdatingPill({ lower }: { lower?: boolean }) {
-  return (
-    <div role="status" aria-live="polite" data-testid="chat-cache-updating" data-cache-refreshing="true"
-      className={lower ? "pointer-events-none absolute top-14 left-1/2 z-20 -translate-x-1/2" : "pointer-events-none absolute top-3 left-1/2 z-20 -translate-x-1/2"}
-      style={{ animation: "fade-up 150ms ease-out both" }}>
-      <div className="flex h-8 items-center gap-2 rounded-full border border-line bg-surface px-3 text-label leading-none whitespace-nowrap text-ink-2 shadow-raised">
-        <Icon name="history" size={12} className="shrink-0" />
-        <span>{t("chat-chatview.cache_updating")}</span>
-      </div>
-    </div>
   );
 }
 
