@@ -2807,7 +2807,7 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `EntriesEvent` (which the rulebook writes' notice uses too) and `EntriesReadAccess` (an ask of the hub's extension
   registry) with their interfaces. Its `Host` embeds nothing: it names the `platform.Base` methods it uses (`Store`,
   `Logf`), the route, the owner's machine, the hub, the reading extension's context and one filter per listing,
-  `ExtensionHidesEntry`, so the extension trust's rules stay in `extension_trust.go` (and `infoUse` in `sceneuse`); no
+  `ExtensionHidesEntry`, so the extension trust's rules stay in `extension_trust.go` (and `InfoUse` in `sceneuse`); no
   root type is in it. The card decisions and the `entries` tool are `assistant/entrysources` (below), which lists the
   ledger through this component. The root's ledger tests run it through a whole `Service` and answer the proof's node
   ping through the hook `SetNodeDialForTest`; the routes' answers and refusals, the paging past hidden entries, the

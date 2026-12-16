@@ -37,6 +37,7 @@ const (
 	usageDeny     = sceneuse.UsageDeny
 )
 
+// scenes are the seven scenes in their order (sceneuse.Scenes). Only the root's tests read it.
 var scenes = sceneuse.Scenes()
 
 // usageTables are track_kinds.go's wire names of the scenes and the rules, and its category for every category: the
