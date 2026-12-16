@@ -187,14 +187,28 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 		}
 	}
 
-	// All four attributed tasks share created=link (base-30m) → done=release
-	// (base+90m) = 120 minutes, so nearest-rank P50/P95 are both 7200 seconds;
-	// the wait-excluded active-time field stays null until sourced.
-	if ans.Rates.DurationSampleCount != 4 {
-		t.Fatalf("duration sample count=%d want 4", ans.Rates.DurationSampleCount)
+	// DoneAt without a review is a lifecycle close, not delivery/acceptance:
+	// p1/c1/t3 must keep first_delivered_at and duration null despite DoneAt.
+	for _, id := range []string{"p1", "c1", "t3"} {
+		tw := byID[id]
+		if tw.FirstDeliveredAt != nil || tw.DurationSeconds != nil {
+			t.Fatalf("%s must not infer delivery/duration from done_at: %+v", id, tw)
+		}
 	}
-	if ans.Rates.DurationP50Seconds == nil || *ans.Rates.DurationP50Seconds != 7200 ||
-		ans.Rates.DurationP95Seconds == nil || *ans.Rates.DurationP95Seconds != 7200 {
+	// t2: created 01:30 (link), first review (rework) 03:00, accepted 03:20.
+	// Duration is dispatch→accepted = 6600s; first delivered = first review.
+	if t2.FirstDeliveredAt == nil || *t2.FirstDeliveredAt != "2026-12-16T03:00:00Z" {
+		t.Fatalf("t2 first_delivered_at=%v want 03:00Z", t2.FirstDeliveredAt)
+	}
+	if t2.DurationSeconds == nil || *t2.DurationSeconds != 6600 {
+		t.Fatalf("t2 duration=%v want 6600", t2.DurationSeconds)
+	}
+	// Only t2 has a review-backed duration; the other three are excluded.
+	if ans.Rates.DurationSampleCount != 1 {
+		t.Fatalf("duration sample count=%d want 1", ans.Rates.DurationSampleCount)
+	}
+	if ans.Rates.DurationP50Seconds == nil || *ans.Rates.DurationP50Seconds != 6600 ||
+		ans.Rates.DurationP95Seconds == nil || *ans.Rates.DurationP95Seconds != 6600 {
 		t.Fatalf("duration percentiles wrong: %+v", ans.Rates)
 	}
 	for _, tw := range ans.Tasks {
@@ -214,5 +228,136 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 	}
 	if !one.Reconciliation.Reconciled {
 		t.Fatal("reconciliation must still cover the full source universe")
+	}
+
+	// Filtering the PARENT must keep the full family rollup: filtered p1 row,
+	// unfiltered p1 row and detail p1 row are identical on family tokens.
+	filteredParent, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7, TaskID: "p1"}, from, to, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filteredParent.Tasks) != 1 {
+		t.Fatalf("filtered parent tasks=%d want 1", len(filteredParent.Tasks))
+	}
+	fp := filteredParent.Tasks[0]
+	if fp.FamilyTokens.Input != parent.FamilyTokens.Input || fp.FamilyTokens.CacheRead != parent.FamilyTokens.CacheRead {
+		t.Fatalf("filtered parent family %+v != unfiltered %+v", fp.FamilyTokens, parent.FamilyTokens)
+	}
+	detailParent, err := d.buildTaskDetail(context.Background(), "p1", usageTaskQuery{Days: 7}, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detailParent.Task.FamilyTokens.Input != parent.FamilyTokens.Input {
+		t.Fatalf("detail parent family %+v != list %+v", detailParent.Task.FamilyTokens, parent.FamilyTokens)
+	}
+	if detailParent.Task.DurationSeconds != nil {
+		t.Fatal("detail parent without review must keep duration null")
+	}
+}
+
+// TestTaskOutcomesParentFilterFamilyConsistent is the named parent/child
+// non-zero control the review requested. Two named tasks (parent/child) each
+// carry distinct non-zero tokens; the parent filtered by task_id, the detail
+// route and the unfiltered list must agree on family tokens, while direct
+// tokens and the window reconciliation never double count.
+func TestTaskOutcomesParentFilterFamilyConsistent(t *testing.T) {
+	base := time.Date(2026, 12, 16, 4, 0, 0, 0, time.UTC)
+	from := base.Add(-time.Hour)
+	to := base.Add(2 * time.Hour)
+	link := base.Add(-20 * time.Minute)
+	release := base.Add(40 * time.Minute)
+
+	mk := func(minute time.Time, session, model string, in, cr int64) (db.UsageBucketRow, db.UsageSessionShardRow) {
+		b := db.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: model, Agent: "claude", Dir: "~/work/fam",
+			Input: in, CacheRead: cr, CacheWrite: 5, Output: 7, Requests: 3}
+		s := db.UsageSessionShardRow{MachineID: "m1", Ts: minute, Model: model, Agent: "claude", Dir: "~/work/fam", SessionID: session,
+			Input: in, CacheRead: cr, CacheWrite: 5, Output: 7, Requests: 3}
+		return b, s
+	}
+	pb, ps := mk(base, "sp", "parent-model", 111, 222)
+	cb, cs := mk(base.Add(time.Minute), "sc", "child-model", 333, 444)
+	st := &fakeTaskStore{
+		enabled: true,
+		buckets: []db.UsageBucketRow{pb, cb},
+		shards:  []db.UsageSessionShardRow{ps, cs},
+		agents: []db.TodoAgentRow{
+			{TodoID: "fam-parent", MachineID: "m1", SessionID: "sp", LinkedAt: link, ReleasedAt: &release},
+			{TodoID: "fam-child", MachineID: "m1", SessionID: "sc", LinkedAt: link, ReleasedAt: &release},
+		},
+		todos: []db.TodoRow{
+			{ID: "fam-parent", Title: "named parent", CreatedAt: link},
+			{ID: "fam-child", Title: "named child", PartOf: "fam-parent", CreatedAt: link},
+		},
+	}
+	d := newTaskTestDevices(st)
+	unfiltered, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findTask := func(id string) *devicewire.UsageTask {
+		for i := range unfiltered.Tasks {
+			if string(unfiltered.Tasks[i].TodoID) == id {
+				return &unfiltered.Tasks[i]
+			}
+		}
+		for i := range unfiltered.OpenTasks {
+			if string(unfiltered.OpenTasks[i].TodoID) == id {
+				return &unfiltered.OpenTasks[i]
+			}
+		}
+		return nil
+	}
+	listParent := findTask("fam-parent")
+	if listParent == nil {
+		t.Fatalf("parent missing: tasks=%+v open=%+v", unfiltered.Tasks, unfiltered.OpenTasks)
+	}
+	wantFamily := devicewire.UsageTokens{Input: 444, CacheWrite: 10, CacheRead: 666, Output: 14, Requests: 6}
+	if listParent.FamilyTokens != wantFamily {
+		t.Fatalf("list parent family=%+v want %+v", listParent.FamilyTokens, wantFamily)
+	}
+	if listParent.Tokens.Input != 111 {
+		t.Fatalf("parent direct=%d want 111", listParent.Tokens.Input)
+	}
+
+	filtered, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7, TaskID: "fam-parent"}, from, to, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var filteredParent *devicewire.UsageTask
+	if len(filtered.Tasks) == 1 {
+		filteredParent = &filtered.Tasks[0]
+	} else if len(filtered.OpenTasks) == 1 {
+		filteredParent = &filtered.OpenTasks[0]
+	}
+	if filteredParent == nil {
+		t.Fatalf("filtered parent missing: tasks=%+v open=%+v", filtered.Tasks, filtered.OpenTasks)
+	}
+	if filteredParent.FamilyTokens != listParent.FamilyTokens {
+		t.Fatalf("filtered family %+v != list %+v", filteredParent.FamilyTokens, listParent.FamilyTokens)
+	}
+
+	detail, err := d.buildTaskDetail(context.Background(), "fam-parent", usageTaskQuery{Days: 7}, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Task.FamilyTokens != listParent.FamilyTokens {
+		t.Fatalf("detail family %+v != list %+v", detail.Task.FamilyTokens, listParent.FamilyTokens)
+	}
+
+	// Whole-window reconciliation counts every record exactly once: attributed
+	// input 444 across the two shards, zero unattributed and zero diff.
+	for _, p := range unfiltered.Reconciliation.ByTokenType {
+		if p.Diff != 0 || p.SourceTotal != p.Attributed+p.Unattributed {
+			t.Fatalf("reconcile %s not closed: %+v", p.TokenType, p)
+		}
+	}
+	var inPartition devicewire.UsageTokenPartition
+	for _, p := range unfiltered.Reconciliation.ByTokenType {
+		if p.TokenType == "in" {
+			inPartition = p
+		}
+	}
+	if inPartition.SourceTotal != 444 || inPartition.Attributed != 444 {
+		t.Fatalf("input partition=%+v want source=attr=444", inPartition)
 	}
 }

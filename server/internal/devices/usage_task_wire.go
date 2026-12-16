@@ -50,7 +50,8 @@ func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, 
 		},
 	}
 	if f.FirstDeliveredAt > 0 {
-		tw.FirstDeliveredAt = time.Unix(f.FirstDeliveredAt, 0).UTC().Format(time.RFC3339)
+		s := time.Unix(f.FirstDeliveredAt, 0).UTC().Format(time.RFC3339)
+		tw.FirstDeliveredAt = &s
 	}
 	if f.DispatchedAt > 0 {
 		tw.DispatchedAt = time.Unix(f.DispatchedAt, 0).UTC().Format(time.RFC3339)
@@ -117,7 +118,6 @@ func modelToWire(m *modelAgg) devicewire.UsageTaskModel {
 // as safe evidence rows (request_id empty for aggregated facts); request-level
 // rows arrive when the dispatch slice persists same-request evidence.
 func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTaskQuery, from, to time.Time) (devicewire.UsageTaskDetail, error) {
-	st := d.opts.Store.(usageTaskStore)
 	out := devicewire.UsageTaskDetail{
 		SchemaVersion: 1, TodoID: wireids.TodoID(todoID),
 		CutoffAt: usageattrib.RFC3339(time.Now().UTC()),
@@ -125,28 +125,42 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 		Events: []devicewire.UsageTaskEvent{},
 		Page:   devicewire.UsagePage{Limit: 200},
 	}
-	_, bindings, results, _, _, err := d.loadAttribution(ctx, q, from, to)
+	// Build the full projection (all tasks/family) so the detail task element's
+	// family_tokens is identical to the unfiltered list row and a task_id
+	// filtered parent row.
+	proj, err := d.buildTaskProjection(ctx, q, from, to)
 	if err != nil {
 		return out, err
 	}
-	fb, err := d.loadTaskFacts(ctx, st, from, to)
-	if err != nil {
-		return out, err
+	if proj == nil {
+		return out, nil
 	}
-	agg := &taskUsageAgg{models: map[modelKey]*modelAgg{}}
-	for _, res := range results {
+	if cutoff := latestRecordTime(proj.records); !cutoff.IsZero() {
+		out.CutoffAt = usageattrib.RFC3339(cutoff)
+	}
+	agg := proj.aggs[todoID]
+	if agg == nil {
+		// A known todo with no attributed usage still renders its facts (empty
+		// tokens) so the detail route stays a stable drill-down.
+		agg = &taskUsageAgg{models: map[modelKey]*modelAgg{}}
+	}
+	for _, res := range proj.results {
 		if res.Reason != usageattrib.ReasonAttributed || string(res.TodoID) != todoID {
 			continue
 		}
-		agg.tokens.Add(res.Record.Tokens)
-		agg.requests += res.Record.Tokens.Requests
-		agg.attempts++
 		out.Requests = append(out.Requests, bucketToRequest(res))
 	}
-	f := buildTaskFacts(todoID, *agg, fb)
-	out.Task = d.taskWireFromFacts(f, agg, fb)
-	out.Attempts = attemptsFromBindings(todoID, bindings, results)
-	out.Events = eventsForTask(todoID, fb)
+	f := buildTaskFacts(todoID, *agg, proj.factsBundle)
+	f.FamilyTokens = proj.family[todoID]
+	out.Task = d.taskWireFromFacts(f, agg, proj.factsBundle)
+	for _, tw := range proj.taskWires {
+		if string(tw.TodoID) == todoID {
+			out.Task.ChildTodoIDs = tw.ChildTodoIDs
+			break
+		}
+	}
+	out.Attempts = attemptsFromBindings(todoID, proj.bindings, proj.results)
+	out.Events = eventsForTask(todoID, proj.factsBundle)
 	return out, nil
 }
 

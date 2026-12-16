@@ -53,16 +53,23 @@ func (d *Devices) loadTaskFacts(ctx context.Context, st usageTaskStore, from, to
 	return b, nil
 }
 
-// reviewFacts derives acceptance/rework counts for one todo from its durable
-// supervision review ledger only. The task_reviewed work event is the same
-// review emitted as an event, so counting it too would double count; events
-// are used solely for counters the ledger does not own (escalation, handoff,
-// reopen). It is deliberately conservative: a verdict it does not recognise
-// contributes nothing rather than guessing.
-func (b taskFactsBundle) reviewFacts(todoID string) (firstExists, firstPassed bool, qualityReworks int, acceptanceCount int, state string) {
+// reviewFacts derives acceptance/rework counts and review timestamps for one
+// todo from its durable supervision review ledger only. The task_reviewed work
+// event is the same review emitted as an event, so counting it too would double
+// count; events are used solely for counters the ledger does not own
+// (escalation, handoff, reopen). It is deliberately conservative: a verdict it
+// does not recognise contributes nothing rather than guessing.
+//
+// firstReviewAt is the earliest ledger review time (any verdict): a review
+// exists only because a delivery was presented, so it is evidence of first
+// delivery reaching acceptance review. firstAcceptedAt is the earliest accepted
+// review time and the only sound "accepted" timestamp. DoneAt is NOT used for
+// either: it may be an owner manual close (DoneBy="") or the judge's automatic
+// completion (DoneBy=auto), neither of which is an acceptance conclusion.
+func (b taskFactsBundle) reviewFacts(todoID string) (firstExists, firstPassed bool, qualityReworks int, acceptanceCount int, state string, firstReviewAt, firstAcceptedAt time.Time) {
 	s, ok := b.supervision[todoID]
 	if !ok {
-		return false, false, 0, 0, ""
+		return false, false, 0, 0, "", time.Time{}, time.Time{}
 	}
 	state = s.State
 	var reviews []taskReviewLite
@@ -70,11 +77,19 @@ func (b taskFactsBundle) reviewFacts(todoID string) (firstExists, firstPassed bo
 		_ = json.Unmarshal(s.Reviews, &reviews)
 	}
 	for _, rv := range reviews {
+		if !rv.At.IsZero() {
+			if firstReviewAt.IsZero() || rv.At.Before(firstReviewAt) {
+				firstReviewAt = rv.At
+			}
+		}
 		switch rv.Verdict {
 		case "accepted":
 			acceptanceCount++
 			if !firstExists {
 				firstExists, firstPassed = true, true
+			}
+			if !rv.At.IsZero() && (firstAcceptedAt.IsZero() || rv.At.Before(firstAcceptedAt)) {
+				firstAcceptedAt = rv.At
 			}
 		case "rework":
 			// Only in-scope quality defects count as quality rework; new
@@ -150,7 +165,7 @@ func eventTodo(e db.WorkEvent) string {
 // into the core TaskFacts used for rates.
 func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle) usageattrib.TaskFacts {
 	t := b.todos[todoID]
-	firstExists, firstPassed, qr, acceptanceCount, _ := b.reviewFacts(todoID)
+	firstExists, firstPassed, qr, acceptanceCount, _, firstReviewAt, firstAcceptedAt := b.reviewFacts(todoID)
 	retries, upgrades, handoffs, upKnown, upResolved := b.eventFacts(todoID)
 
 	f := usageattrib.TaskFacts{
@@ -166,12 +181,25 @@ func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle) usageatt
 	if !t.CreatedAt.IsZero() {
 		f.DispatchedAt = t.CreatedAt.Unix()
 	}
-	if t.DoneAt != nil {
-		f.FirstDeliveredAt = t.DoneAt.Unix()
-		f.AcceptedAt = t.DoneAt.Unix()
-		if !t.CreatedAt.IsZero() {
-			f.DurationSeconds = int64(t.DoneAt.Sub(t.CreatedAt).Seconds())
-		}
+	// First delivery reaches the acceptance review: the earliest review time
+	// (accepted OR rework) is the durable evidence that a deliverable was
+	// presented. A later accepted review is the acceptance timestamp.
+	if !firstReviewAt.IsZero() {
+		f.FirstDeliveredAt = firstReviewAt.Unix()
+	}
+	if !firstAcceptedAt.IsZero() {
+		f.AcceptedAt = firstAcceptedAt.Unix()
+	}
+	// Cycle duration is dispatch→first accepted review when acceptance exists;
+	// otherwise dispatch→first delivery review. A manual/auto DoneAt without
+	// a review is NOT treated as delivery or acceptance: it only closes the
+	// task lifecycle and must not manufacture a measured outcome.
+	end := firstAcceptedAt
+	if end.IsZero() {
+		end = firstReviewAt
+	}
+	if !t.CreatedAt.IsZero() && !end.IsZero() && !end.Before(t.CreatedAt) {
+		f.DurationSeconds = int64(end.Sub(t.CreatedAt).Seconds())
 	}
 	return f
 }

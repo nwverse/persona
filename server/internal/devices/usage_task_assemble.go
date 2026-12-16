@@ -12,9 +12,11 @@ import (
 
 // buildTaskOutcomes assembles the list answer from the shared usage universe.
 // The reconciliation is computed over every deduplicated record before task
-// grouping, so the same cut-off counts back to the usage-page total.
+// grouping, so the same cut-off counts back to the usage-page total. The
+// task_id filter is applied only AFTER full attribution and family rollup, so
+// a filtered parent carries the same family_tokens as the unfiltered row and
+// the detail route.
 func (d *Devices) buildTaskOutcomes(ctx context.Context, q usageTaskQuery, from, to time.Time, loc *time.Location) (devicewire.UsageTaskOutcomes, error) {
-	st, ok := d.opts.Store.(usageTaskStore)
 	out := devicewire.UsageTaskOutcomes{
 		SchemaVersion: 1,
 		Window:        taskWindow(q.Days, loc, from, to),
@@ -27,142 +29,33 @@ func (d *Devices) buildTaskOutcomes(ctx context.Context, q usageTaskQuery, from,
 		Rates: devicewire.UsageTaskRates{WaitReliability: nil},
 		Tasks: []devicewire.UsageTask{}, OpenTasks: []devicewire.UsageTask{},
 	}
-	if !ok {
+	proj, err := d.buildTaskProjection(ctx, q, from, to)
+	if err != nil {
+		return out, err
+	}
+	if proj == nil {
 		// Memory-only manager: the task projection needs durable bindings;
 		// return an empty but well-formed answer rather than inventing data.
 		out.Reconciliation = emptyReconciliation()
 		return out, nil
 	}
-
-	records, bindings, results, recon, dedup, err := d.loadAttribution(ctx, q, from, to)
-	if err != nil {
-		return out, err
-	}
-	if cutoff := latestRecordTime(records); !cutoff.IsZero() {
+	if cutoff := latestRecordTime(proj.records); !cutoff.IsZero() {
 		out.CutoffAt = usageattrib.RFC3339(cutoff)
 	}
-	out.Reconciliation = wireReconciliation(recon, records, dedup)
+	out.Reconciliation = wireReconciliation(proj.recon, proj.records, proj.dedup)
 
-	factsBundle, err := d.loadTaskFacts(ctx, st, from, to)
-	if err != nil {
-		return out, err
-	}
+	// Rates describe the projected task set. With task_id set this is the one
+	// task's layered rates; reconciliation above still covers the full universe.
+	out.Rates = wireRates(usageattrib.SummarizeRates(filterTaskFacts(proj.taskFacts, q.TaskID)))
+	projected := filterTaskWires(proj.taskWires, q.TaskID)
+	out.Totals = wireTotals(projected)
 
-	// Aggregate attributed results per todo, including the requested/served
-	// model pairs and per-field missing counts.
-	aggs := map[string]*taskUsageAgg{}
-	for _, res := range results {
-		if res.Reason != usageattrib.ReasonAttributed {
-			continue
-		}
-		// task_id is a task-projection filter (the list equivalent of detail):
-		// usage rows carry no todo id, so the reconciliation stays the full
-		// window/filter universe while only this task's aggregation is projected.
-		if q.TaskID != "" && string(res.TodoID) != q.TaskID {
-			continue
-		}
-		todoKey := string(res.TodoID)
-		a := aggs[todoKey]
-		if a == nil {
-			a = &taskUsageAgg{models: map[modelKey]*modelAgg{}}
-			aggs[todoKey] = a
-		}
-		r := res.Record
-		a.tokens.Add(r.Tokens)
-		a.requests += r.Tokens.Requests
-		a.attempts++
-		if r.ServedModel == "" {
-			a.missing.ServedModel++
-		}
-		if r.ServedEffort == "" {
-			a.missing.ServedEffort++
-		}
-		if r.RequestedModel == "" {
-			a.missing.Classification++
-		}
-		a.missing.Cost += r.Tokens.Requests // no cost is stored for any row
-		key := modelKey{
-			reportedModel: r.Model, requestedModel: r.RequestedModel, requestedEffort: r.RequestedEffort,
-			servedModel: r.ServedModel, servedEffort: r.ServedEffort, evidence: string(r.Evidence),
-		}
-		m := a.models[key]
-		if m == nil {
-			m = &modelAgg{key: key}
-			a.models[key] = m
-		}
-		m.requests += r.Tokens.Requests
-		m.tokens.Add(r.Tokens)
-	}
-	// Attempt ordinals present from bindings count distinct attempts per todo.
-	attemptSet := map[string]map[int]bool{}
-	for _, b := range bindings {
-		if attemptSet[string(b.TodoID)] == nil {
-			attemptSet[string(b.TodoID)] = map[int]bool{}
-		}
-		attemptSet[string(b.TodoID)][b.AttemptOrdinal] = true
-	}
-
-	// Parent/child tree from todos.part_of. Family tokens are the direct
-	// attributed tokens plus every descendant's, computed once per root; the
-	// per-task `tokens` stay direct-only so the reconciliation never double
-	// counts a record.
-	children := map[string][]string{}
-	for id, t := range factsBundle.todos {
-		if t.PartOf != "" {
-			children[t.PartOf] = append(children[t.PartOf], id)
-		}
-	}
-	family := map[string]usageattrib.Tokens{}
-	var walkFamily func(id string) usageattrib.Tokens
-	walkFamily = func(id string) usageattrib.Tokens {
-		if v, ok := family[id]; ok {
-			return v
-		}
-		var total usageattrib.Tokens
-		if a := aggs[id]; a != nil {
-			total = a.tokens
-		}
-		for _, child := range children[id] {
-			total.Add(walkFamily(child))
-		}
-		family[id] = total
-		return total
-	}
-	for id := range aggs {
-		walkFamily(id)
-	}
-	// Only roots need the full family walk; fill every known todo's family too
-	// for detail views that name a child.
-	for id := range factsBundle.todos {
-		walkFamily(id)
-	}
-
-	taskFacts := make([]usageattrib.TaskFacts, 0, len(aggs))
-	taskWires := make([]devicewire.UsageTask, 0, len(aggs))
-	for todoID, agg := range aggs {
-		if n := len(attemptSet[todoID]); n > 0 {
-			agg.attempts = n
-		}
-		f := buildTaskFacts(todoID, *agg, factsBundle)
-		f.FamilyTokens = family[todoID]
-		taskFacts = append(taskFacts, f)
-		tw := d.taskWireFromFacts(f, agg, factsBundle)
-		for _, child := range children[todoID] {
-			tw.ChildTodoIDs = append(tw.ChildTodoIDs, wireids.TodoID(child))
-		}
-		sort.Slice(tw.ChildTodoIDs, func(i, j int) bool { return tw.ChildTodoIDs[i] < tw.ChildTodoIDs[j] })
-		taskWires = append(taskWires, tw)
-	}
-
-	out.Rates = wireRates(usageattrib.SummarizeRates(taskFacts))
-	out.Totals = wireTotals(taskWires)
-
-	// Split delivered vs open by the task's done time; tasks with no attributed
-	// record but an open binding are not invented here (they carry no usage).
-	sort.Slice(taskWires, func(i, j int) bool {
-		return devicewireTokensTotal(taskWires[i].Tokens) > devicewireTokensTotal(taskWires[j].Tokens)
+	// Split delivered vs open by review/delivery evidence; tasks with no
+	// attributed record but an open binding are not invented here.
+	sort.Slice(projected, func(i, j int) bool {
+		return devicewireTokensTotal(projected[i].Tokens) > devicewireTokensTotal(projected[j].Tokens)
 	})
-	for _, tw := range taskWires {
+	for _, tw := range projected {
 		if tw.Status == "open" {
 			out.OpenTasks = append(out.OpenTasks, tw)
 		} else {

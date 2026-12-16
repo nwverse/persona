@@ -125,8 +125,8 @@ type UsageTask struct {
 	TaskType          string                 `json:"task_type"`
 	Complexity        string                 `json:"complexity"`
 	Nature            string                 `json:"nature"`
-	Status            string                 `json:"status"` // delivered | open
-	FirstDeliveredAt  string                 `json:"first_delivered_at,omitempty"`
+	Status            string                 `json:"status"`             // delivered | open (lifecycle done_at, not acceptance)
+	FirstDeliveredAt  *string                `json:"first_delivered_at"` // null without a delivery review; never inferred from done_at
 	DispatchedAt      string                 `json:"dispatched_at,omitempty"`
 	DurationSeconds   *int64                 `json:"duration_seconds"`
 	ActiveDurationSec *int64                 `json:"active_duration_seconds"` // null until wait-excluded active time is sourced
