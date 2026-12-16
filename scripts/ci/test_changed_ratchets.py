@@ -963,6 +963,251 @@ class CoreUIGovernanceTests(CommandCase):
         self.write(web.LOCK, (ROOT / web.LOCK).read_text(encoding="utf-8"))
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_composer_hosts_reject_unplaced_tools_and_lost_essential_paths(self):
+        chat = "web/src/views/chat/"
+        edits = {
+            "Composer.tsx": ("disabled={!canSend}", "disabled={hidden || !canSend}"),
+            "ComposerPinnedTool.tsx": ("<Icon name={icon}", "<ExtraTool /><Icon name={icon}"),
+            "AgentStatusLine.tsx": ("{placeContent}", "{placeContent}<button onClick={extra} />"),
+            "RefinedAgentStatusLine.tsx": ("wants(COMPOSER_STATUS_WORKSPACE)", "true"),
+            "RunningStatusBar.tsx": ("working && onStop && (", "optional && working && onStop && ("),
+            "StoppedAgentLine.tsx": ("busy={resume.phase", "hidden={hideTools} busy={resume.phase"),
+            "MessageStream.tsx": ("<PendingCards {...props} />", "{optional && <PendingCards {...props} />}"),
+        }
+
+        def seed():
+            self.seed_header()
+            for file in edits:
+                self.write(chat + file, (ROOT / (chat + file)).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(chat + "ComposerPinnedTool.tsx", "title={label}", 'title="Attach"')
+        self.edit(chat + "AgentStatusLine.tsx", "gap-1 whitespace-nowrap", "gap-2 whitespace-nowrap")
+        self.edit(chat + "RunningStatusBar.tsx", "<span>{stopLabel}</span>", "<strong>{stopLabel}</strong>")
+        self.edit(chat + "StoppedAgentLine.tsx", 'icon="terminal"', 'title="Open" icon="terminal"')
+        self.commit("Keep projected tools and change only copy and styling")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for file, (old, new) in edits.items():
+            self.edit(chat + file, old, new)
+        self.commit("Add bare tools and gate essential controls on optional visibility")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for file in edits:
+            self.assertIn(chat + file + ":", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_message_display_mode_requires_projected_switches_and_history(self):
+        chat = "web/src/views/chat/"
+        model, bar, reader = (chat + name for name in (
+            "message-display-mode.ts", "LeaderTimelineBar.tsx", "ReadOnlyChatView.tsx"))
+
+        def seed():
+            self.seed_header()
+            for path in (model, bar, reader):
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(bar, "shrink-0 border-b", "shrink-0 border-t")
+        self.edit(bar, "title={status}", 'title="Activity summary"')
+        self.edit(model, "enabled: chrome", "enabled:  chrome")
+        self.commit("Keep the projected modes and adjust the bar style and copy")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.edit(bar, "</Button>", "</Button><button onClick={forceMode}>Compact</button>")
+        self.edit(reader, "chatLines(tr.items, { collaborationRoles }",
+                  'chatLines(tr.items, { collaborationRoles, leaderTimelineMode: "focused" }')
+        self.edit(model, "chrome.showLeaderTimeline", "true")
+        self.commit("Try an extra switch, forced archive folding and a bypassed opt-in")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in (model, bar, reader):
+            self.assertTrue(any(line.startswith(path + ":") for line in error.splitlines()), error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_message_actions_keep_projection_and_reject_bare_entries(self):
+        chat = "web/src/views/chat/"
+        edits = {
+            "MessageActions.tsx": ("placements={footerPlacements}", "placements={undefined}"),
+            "ReplyBar.tsx": ("items.push(...pickActions);", 'items.push({key: "extra", onSelect: run});'),
+            "SelectionMenu.tsx": ("rows.map", "rawRows.map"),
+            "CommentBar.tsx": ("selectionMenuEntries(selectionPlacements.visible", "selectionMenuEntries(all"),
+            "Picking.tsx": ("visibleActions.map", "actions.map"),
+            "ExportImage.tsx": ("useCanPickMessages()", "true"),
+            "ExportDialog.tsx": ('<div className="space-y-3" data-export-dialog>',
+                                 '<div data-export-dialog><button onClick={openExport}>Export</button>'),
+        }
+
+        def seed():
+            self.seed_header()
+            for file in edits:
+                self.write(chat + file, (ROOT / (chat + file)).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(chat + "Picking.tsx", "gap-2 rounded", "gap-3 rounded")
+        self.edit(chat + "SelectionMenu.tsx", "label: row.label", "label: format(row.label)")
+        self.edit(chat + "ExportDialog.tsx", '{text("intro")}', '<span>{text("description")}</span>')
+        self.edit(chat + "ExportImage.tsx", 'data-testid="export-pick-in-chat"', 'title="Select messages"')
+        self.commit("Keep the managed actions and adjust spacing, copy and layout")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for file, (old, new) in edits.items():
+            self.edit(chat + file, old, new)
+        self.commit("Try bare menu and export actions and unfiltered selection lists")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for file in edits:
+            self.assertTrue(any(line.startswith(chat + file + ":") for line in error.splitlines()), error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_message_stream_and_body_keep_features_out_of_markdown_edits(self):
+        stream = "web/src/views/chat/MessageStream.tsx"
+        body = "web/src/ui/MessageBody.tsx"
+        markdown = "web/src/ui/Markdown.tsx"
+        anchors = {
+            stream: ("{render(id)}", '<PriorityBadge />'),
+            body: ("<MarkdownOnDemand ", '<span data-ui-placement="core/message.answer-body">New</span>'),
+            markdown: ("{chunks ? (", '<button onClick={openReport}>Report</button>'),
+        }
+
+        def seed():
+            self.seed_header()
+            for path in anchors:
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(body, "leading-[1.6]", "leading-relaxed")
+        self.edit(markdown, "{chunks ? (", '<p className="prose-sm"><strong>Updated text</strong></p>{chunks ? (')
+        self.commit("Adjust prose layout and copy")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for path, (anchor, extra) in anchors.items():
+            self.edit(path, anchor, extra + anchor)
+        self.commit("Try a bare badge, a borrowed placement and an action in the prose")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in anchors:
+            surface = "message-stream" if path == stream else "message-body"
+            self.assertTrue(any(line.startswith(path + ":") and surface in line for line in error.splitlines()), error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_conversation_banners_require_a_hidden_projected_entry(self):
+        frame = "web/src/views/chat/ConversationFrame.tsx"
+        host = 'export function ConversationFrame({chromePlacements}) { return <>%s</> }'
+        page = HEADER + 'const page = <div><Header />%s<div data-chat-pane /></div>;'
+        banner = '<LeaderTimelineBar data-ui-placement="core/conversation.leader-timeline" />'
+        projected = '{chromePlacements.showLeaderTimeline && ' + banner + '}'
+
+        def seed():
+            for path in (web.CHROME, placement.parity.WEB):
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+            self.write(frame, host % "")
+            self.seed_header(page % "")
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(frame, host % projected)
+        self.commit("Mount a registered opt-in banner")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for extra in ("<NewBanner />", "{ready && <Notice />}", '<div role="status">New</div>',
+                      banner, projected.replace("showLeaderTimeline", "showGoalBar"),
+                      projected.replace("leader-timeline", "unregistered"), projected):
+            with self.subTest(extra=extra):
+                self.write(frame, host % (projected + extra))
+                self.write(HEADER_PATH, page % "<UnregisteredBanner />")
+                self.commit("Add a bare or duplicate banner")
+                code, _, error = self.ui()
+                self.assertEqual(code, 1, error)
+                for path in (frame, HEADER_PATH):
+                    self.assertTrue(any(line.startswith(path + ":") and "conversation-banners" in line
+                                        for line in error.splitlines()), error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_banner_id_import_must_match_the_projected_chrome_entry(self):
+        frame = "web/src/views/chat/ConversationFrame.tsx"
+        host = 'export function ConversationFrame({chromePlacements}) { return <>%s</> }'
+        banner = '{chromePlacements.showLeaderTimeline && <LeaderTimelineBar data-ui-placement={timeline} />}'
+        source = 'import { CONVERSATION_LEADER_TIMELINE as timeline } from "./conversation-chrome-placements";'
+
+        def seed():
+            for path in (web.CHROME, placement.parity.WEB):
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+            self.write(frame, host % "")
+            self.seed_header(HEADER)
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        for imports, mount, allowed in (
+            (source, banner, True),
+            (source, banner.replace("showLeaderTimeline", "showLeaderTimeline && !dismissed"), True),
+            (source, banner.replace("showLeaderTimeline", "showRelationBar && chromePlacements.showLeaderTimeline"), True),
+            (source, banner.replace(" && ", " ? ").replace("/>}", "/> : null}"), True),
+            (source, banner.replace(" && ", " ? null : "), False),
+            (source.replace("LEADER_TIMELINE", "GOAL_BAR"), banner, False),
+            (source.replace("conversation-chrome-placements", "other"), banner, False),
+            (source, banner.replace("{timeline}", '"timeline"'), False),
+            (source, banner.replace("showLeaderTimeline", "showLeaderTimeline || ready"), False),
+            (source, banner + banner, False),
+        ):
+            with self.subTest(imports=imports, mount=mount):
+                self.write(frame, imports + host % mount)
+                self.commit("Check the projected constant and its source")
+                code, _, error = self.ui()
+                self.assertEqual(code, 0 if allowed else 1, error)
+                if not allowed:
+                    self.assertIn("conversation-banners", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_page_banner_keeps_each_local_visibility_condition(self):
+        page = HEADER + 'const page = <div><Header />{%s && <Notice />}<div data-chat-pane /></div>;'
+        gates = ["chromePlacements.showRelationBar", "!embedded", "!notFound", "!dismissed"]
+
+        self.on_main(lambda: self.seed_header(page % " && ".join(gates)))
+        self.git("merge", "-q", "main")
+        for required in ([*gates, "hasItems"], gates[::-1]):
+            with self.subTest(required=required):
+                self.write(HEADER_PATH, page % " && ".join(required))
+                self.commit("Tighten or reorder existing banner gates")
+                code, _, error = self.ui()
+                self.assertEqual(code, 0, error)
+        for removed in gates:
+            with self.subTest(removed=removed):
+                self.write(HEADER_PATH, page % " && ".join(g for g in gates if g != removed))
+                self.commit("Drop one local gate while keeping the projection")
+                code, _, error = self.ui()
+                self.assertEqual(code, 1, error)
+                self.assertIn("conversation-banners", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_shipped_conversation_banner_hosts_reject_bare_siblings_but_allow_copy_and_style(self):
+        frame = "web/src/views/chat/ConversationFrame.tsx"
+        anchors = {frame: "{relation}", HEADER_PATH: "{!embedded && banner}"}
+
+        def seed():
+            for path in (*anchors, web.CHROME, placement.parity.WEB):
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(frame, "{children}", '<div className="compact">{children}</div>')
+        self.edit(HEADER_PATH, "@container/session flex", "@container/session gap-1 flex")
+        self.commit("Change only presentation")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for path, anchor in anchors.items():
+            self.edit(path, anchor, anchor + "<NewBanner />")
+        self.commit("Add a bare banner in each host")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in anchors:
+            self.assertIn(path + ":", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_conversation_row_marks_in_the_merge_tree(self):
         hosts = {
             "web/src/views/ConversationRowDecorations.tsx": 'function renderConversationRowDecorations() { return <>%s</> }',
@@ -1570,12 +1815,41 @@ class CoreUIGovernanceTests(CommandCase):
             self.assertEqual(result[0], 1, result)
             self.assertIn(path, result[2])
 
-    def project(self, scopes, entry, visibility):
+    def project(self, scopes, entry, visibility, region="core/conversation.header"):
         rows = (ROOT / registry.PROJECTIONS).read_text(encoding="utf-8").splitlines()
         for index, row in enumerate(rows):
-            if row.split()[0] in scopes and " core/conversation.header " in row:
+            if row.split()[0] in scopes and f" {region} " in row:
                 rows[index] += f" {entry}={visibility}"
         self.write(registry.PROJECTIONS, "\n".join(rows) + "\n")
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_hidden_composer_registration_cannot_downgrade_protected_surfaces(self):
+        self.on_main(lambda: (self.seed_parity(), self.seed_header()))
+        self.git("merge", "-q", "main")
+        entry = "core/composer.example"
+        self.edit(placement.parity.CATALOG + "recommendation_chat.go", 'web("core/composer.follow-up-mode", hidden),',
+                  f'web("core/composer.follow-up-mode", hidden), web("{entry}", hidden),')
+        self.edit(web.parity.WEB, '"core/composer.follow-up-mode")', f'"core/composer.follow-up-mode", "{entry}")')
+        self.edit("web/src/views/chat/composer-actions-placements.ts", '"core/composer.follow-up-mode": "hidden",',
+                  f'"core/composer.follow-up-mode": "hidden", "{entry}": "hidden",')
+        behavior = web.parity.BEHAVIOR
+        plan = json.loads((self.repo / behavior).read_text(encoding="utf-8"))
+        plan["web"]["hidden"].append(entry)
+        for case in plan["cases"]:
+            case["inComposer"].append(entry)
+        self.write(behavior, json.dumps(plan))
+        self.project(["web:compact", "web:regular"], entry, "hidden", "core/composer.actions")
+        self.commit("Offer a registered tool through the existing projection with a hidden default")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        protected = ("core/composer.input-and-delivery", "core/conversation.activity-status", "core/conversation.interactive-cards")
+        for region in protected:
+            self.edit(web.parity.WEB, f'protectedSurface("{region}")', f'surface("{region}")')
+        self.commit("Try making delivery, activity and approval surfaces editable")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for region in protected:
+            self.assertIn(region, error)
 
     def test_default_policy_uses_git_blobs_even_when_registries_agree_and_checkout_is_sparse(self):
         self.on_main(self.seed_parity)

@@ -5,6 +5,14 @@ import (
 	"testing"
 )
 
+func TestFixedLoopSyntax(t *testing.T) {
+	for line, want := range map[string]bool{`for f in a b; do cat "$f"; done`: true, `for f in a; do cat ${f:-b}; done`: false, `for f in a; do cat $f > out; done`: false, `for f in a; do cat $(id); done`: false, `for f in a; do cat "$f"; done &`: false} {
+		if Command(line) != want {
+			t.Errorf("unexpected verdict for %s", line)
+		}
+	}
+}
+
 func TestCommandReadOnly(t *testing.T) {
 	for _, line := range []string{
 		// An Agent's inspection, exactly as run: a pipeline and a sequence, a glob under a home-relative directory.
@@ -122,7 +130,7 @@ func TestCommandNotReadOnly(t *testing.T) {
 		"(ls)",
 		"{ ls; }",
 		"if true; then ls; fi",
-		"for f in a; do cat $f; done",
+		"for f in a; do cat $other; done",
 		"while true; do ls; done",
 		"[[ -f x ]] && ls",
 		// Globs that could expand to an option, braces, here-documents, paths to programs.
@@ -531,6 +539,54 @@ func TestGitHubQuerySpaceSeparatedLongValueFlags(t *testing.T) {
 	} {
 		if Command(line) {
 			t.Errorf("Command(%q) = true, want refused", line)
+		}
+	}
+}
+
+func TestLoopFileOptions(t *testing.T) {
+	for _, body := range []string{`head -c 400 "$f"`, `head -n 5 $f`, `tail -n 2 $f`, `jq -r '.name' "$f"`, `jq -ceS '.' "$f"`, `grep -n name "$f"`, `rg -iF name "$f"`, `wc -lc "$f"`} {
+		if !Command("for f in a b; do " + body + "; done") {
+			t.Errorf("refused %s", body)
+		}
+	}
+	for _, body := range []string{`head -c "$f" a`, `tail -n -2 "$f"`, `jq -r "$f" a`, `jq --slurpfile a b . "$f"`, `rg --pre cat a "$f"`, `grep -n "$f" a`, `head -n 5 --flag "$f"`, `head -c $(id) "$f"`} {
+		if Command("for f in 1 2; do " + body + "; done") {
+			t.Errorf("accepted %s", body)
+		}
+	}
+	for _, name := range []string{"fpath", "path", "cdpath", "manpath", "mailpath", "module_path", "argv", "watch", "signals", "histchars", "prompt", "psvar"} {
+		if Command("for " + name + " in a; do cat $" + name + "; done") {
+			t.Errorf("allowed special variable %s", name)
+		}
+	}
+}
+
+func TestRgPassthruBeforeEndOfOptions(t *testing.T) {
+	if !Command(`rg --passthru -- --pre foo .`) {
+		t.Fatal("rg --passthru -- --pre foo . should be allowed as read-only")
+	}
+	if Command(`rg --passthru --pre cat foo .`) {
+		t.Fatal("rg --passthru --pre cat foo . must still be refused")
+	}
+}
+
+func TestDateLongFlagFalsePositives(t *testing.T) {
+	for _, cmd := range []string{
+		`date --date=yesterday +%Y-%m-%d`,
+		`date --date "2026-12-11" -u +%s`,
+		`date --date "-1 hour" +%s`,
+	} {
+		if !Command(cmd) {
+			t.Errorf("Command(%q) = false, want true", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`date --date= +%s`,
+		`date --date`,
+		`date --set=2026-01-01`,
+	} {
+		if Command(cmd) {
+			t.Errorf("Command(%q) = true, want false", cmd)
 		}
 	}
 }

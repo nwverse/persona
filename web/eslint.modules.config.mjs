@@ -103,9 +103,14 @@ const HOSTS = new Set([
   "views/Sidebar", "views/SidebarDerived", "views/SidebarRail", "views/SidebarRows",
   "views/ConversationRowDecorations", "views/assistant/AllChatsPopover",
   "views/PersonaAssistant", "views/PhoneTabBar", "views/SplitStage", "views/SidePanel", "views/Palette",
-  "views/chat/ChatView", "views/chat/ChatHeaderActions", "views/chat/LeaderTimelineBar", "views/chat/Messages",
+  "views/chat/ChatView", "views/chat/ConversationFrame", "views/chat/ChatHeaderActions", "views/chat/LeaderTimelineBar", "views/chat/Messages",
+  "views/chat/MessageStream", "views/chat/message-action-model", "views/chat/message-display-mode", "views/chat/SelectionMenu", "views/chat/Picking",
+  "views/chat/share-image", "views/chat/ExportDialog", "views/chat/ExportImage",
   "views/chat/MessageActions", "views/chat/ReplyBar", "views/chat/Composer", "views/chat/ComposerPanel",
-  "views/chat/AgentStatusLine", "views/chat/RunningStatusBar",
+  "views/chat/composer-layout/host", "views/chat/ComposerPinnedTool", "views/chat/CollapsibleComposer",
+  "views/chat/AgentStatusLine", "views/chat/RefinedAgentStatusLine", "views/chat/RunningStatusBar",
+  "views/chat/StoppedAgentLine", "views/chat/ReadOnlyAgentLine", "views/chat/ContextRestartNotice",
+  "views/chat/QueueStrip", "views/chat/QueuePanel",
 ]);
 const CONTRACTS = "core/ui-contracts";
 const SHELL_DIRS = ["core/shell", "views/shell", "shell"];
@@ -121,10 +126,24 @@ function shellHost(path) {
   return HOSTS.has(path) || SHELL_DIRS.some((dir) => under(path, dir)) || /^core\/[^/]+Slots$/.test(path);
 }
 
+// Prose, streaming chunks and the plain fallback render content. The transcript supplies any surrounding controls.
+function messageBody(path) {
+  return /^ui\/(?:MessageBody|[Mm]arkdown|stream\/|PathTextOnDemand|ReplyBlocks|reply-images-)/.test(path) ||
+    path === "lib/assistant-card-text" || under(path, "views/chat/message-body");
+}
+
 function shellVerdict(file, abs, partial, audit) {
   if (TEST.test(file)) return null;
   const from = srcPath(file);
   const target = stem(srcPath(abs));
+  if (messageBody(stem(from))) {
+    if (partial) return "Use a literal import so the message body boundary can be checked.";
+    if (shellHost(target) || under(target, "core") || under(target, "views/chat") && !messageBody(target) ||
+        under(target, "views/settings-v2") || target.startsWith("lib/ui-placements") ||
+        /^(lib\/(assistant-blocks|assistant-card-actions)|ui\/(AssistantCardBody|context-menu|menu-model|useDeferredMenu))$/.test(target)) {
+      return "Message body renderers cannot assemble the stream, actions, placements or interactive controls.";
+    }
+  }
   if (under(from, CONTRACTS)) {
     if (under(target, CONTRACTS) || target.startsWith("lib/ui-placements-")) return null;
     return "The public shell contracts may only depend on placement readers and other contracts.";

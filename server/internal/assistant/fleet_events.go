@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
@@ -432,6 +433,8 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 	case "assistant.lark":
 		out, err := s.assistantLark(ctx, machine)
 		return out, true, err
+	case nodeproto.DeliveryConfirmed:
+		return s.fleet.batchDelivery.Confirmed(machine, params), true, nil
 	case proto.MethodLarkSent: // a write the gate proxy forwarded and the API took (node/gateproxy.go)
 		if s.ext == nil {
 			return nil, true, errors.New("lark.sent: no extensions, there is no ledger")
@@ -506,10 +509,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		tools, full := out["tools"].([]proto.Tool)
 		guest := p.Guest || s.isGuest(ctx, machine, session)
 		folding := s.ToolFoldingOn(ctx)
-		compact := p.WithSOTASurface && p.Assistant && !guest && s.sotaToolSurfaceOn(ctx)
+		// A side chat lists its source's tools, so it is folded as its source too (#33555).
+		listCtx, listed, side := s.toolListingSource(ctx, machine, session, p.Assistant && !guest)
+		compact := p.WithSOTASurface && p.Assistant && !guest && !side && s.sotaToolSurfaceOn(ctx)
 		var scene toolfold.Scene
 		if compact || folding && full {
-			scene = s.toolFoldingScene(ctx, machine, session, p.Assistant, guest, tools)
+			scene = s.toolFoldingScene(listCtx, machine, listed, p.Assistant, guest, tools)
 		}
 		if compact && scene.SupportsSOTASurface() && p.WithSOTASurfaceScene {
 			s.fleet.telemetry.ApplySOTASurface(ctx, scene, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
@@ -519,13 +524,20 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			// Legacy path defers only an assistant non-guest; with tool_folding on toolfold decides per Scene (Agents too).
 			deferring := p.Assistant && !guest
 			if folding {
-				marked, folded := s.withToolFolding(ctx, session, scene, tools, deferring)
+				marked, folded := s.withToolFolding(listCtx, listed, scene, tools, deferring)
 				out["tools"] = marked
 				if folded {
 					out["folding"] = true
+					if !p.Assistant && !guest && session != "" {
+						mid := s.canonical(machine)
+						task, _ := s.taskOf(ctx, mid, session)
+						if policy := s.todoPolicy(ctx, task); !policy.HideFromExtensions && !policy.DenyMainRead {
+							out["read_hints"] = readAccess(s).Hints(ctx, mid, session, tools, visibility)
+						}
+					}
 				}
 			} else {
-				out["tools"] = s.withToolLoading(ctx, session, tools, deferring)
+				out["tools"] = s.withToolLoading(listCtx, listed, tools, deferring)
 			}
 		}
 		return out, true, nil
