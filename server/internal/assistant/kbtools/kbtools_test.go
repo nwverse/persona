@@ -28,6 +28,7 @@ type fakeHost struct {
 	e        *kb.Engine
 	kbErr    error
 	outward  bool
+	visitor  bool
 	checkErr error
 
 	mu    sync.Mutex
@@ -65,6 +66,8 @@ func (h *fakeHost) Knowledge(context.Context) (*kb.Engine, error) {
 }
 
 func (h *fakeHost) OutwardReader(context.Context) bool { return h.outward }
+
+func (h *fakeHost) Visitor(context.Context) bool { return h.visitor }
 
 func (h *fakeHost) CheckWrite(_ context.Context, args json.RawMessage) error {
 	h.note("check " + string(args))

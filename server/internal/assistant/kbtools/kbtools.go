@@ -163,9 +163,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if err := c.host.CheckWrite(ctx, args); err != nil {
 			return "", err
 		}
-		// A conversation that writes to other people may be steered by what they wrote: it cannot ask for a rewrite now,
-		// and its merges wait for the rewrite cooldown (kb.UserUpdate.NotOwner).
-		a.NotOwner = c.host.OutwardReader(ctx)
+		// A conversation that writes to other people may be steered by what they wrote, and a visitor's is not the owner's
+		// at all: neither can ask for a rewrite now, and their merges wait for the rewrite cooldown (kb.UserUpdate.NotOwner).
+		a.NotOwner = c.host.OutwardReader(ctx) || c.host.Visitor(ctx)
 		ignored := kb.UserUnsupported(a.Kind, a.UserUpdate)
 		var undo *kb.UserUpdate
 		if a.Kind == kb.KindProject {
@@ -267,4 +267,40 @@ func (c *Component) profileSkip(ctx context.Context) []func(string) bool {
 		return []func(string) bool{kb.PrivateProfileLine}
 	}
 	return nil
+}
+
+// UpdateText is the words a kb_update with args writes (names, notes, summaries, log lines, profile items), not its
+// ids, links or settings: what the conversation's check reads (Host.CheckWrite).
+func UpdateText(args json.RawMessage) string {
+	var u kbwire.Update
+	if json.Unmarshal(args, &u) != nil {
+		return ""
+	}
+	parts := []string{u.Name, u.Status, u.Goal, u.MyRole, u.Note, u.Summary, u.Log}
+	if u.Pinned != nil {
+		parts = append(parts, *u.Pinned)
+	}
+	if u.CommunicationStyle != nil {
+		parts = append(parts, *u.CommunicationStyle)
+	}
+	parts = append(parts, u.Aliases...)
+	parts = append(parts, u.Tags...)
+	if p := u.Profile; p != nil {
+		for _, items := range [][]kbwire.ProfileItem{p.Facts, p.Views, p.Inferences} {
+			for _, it := range items {
+				parts = append(parts, it.Text, it.Basis)
+			}
+		}
+		for _, c := range p.Commitments {
+			parts = append(parts, c.Text)
+		}
+	}
+	var b strings.Builder
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			b.WriteString(p)
+			b.WriteByte('\n')
+		}
+	}
+	return strings.TrimSpace(b.String())
 }

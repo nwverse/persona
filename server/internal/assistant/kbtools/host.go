@@ -32,6 +32,9 @@ type Host interface {
 	// OutwardReader is whether ctx is that of a tool call from a conversation that writes to other people, which reads
 	// no sensitive document and no private part of a profile.
 	OutwardReader(ctx context.Context) bool
+	// Visitor is whether ctx is that of a tool call from a conversation someone else holds though it runs as the owner's
+	// own (a Lark private-DM visitor's full session): kb_update takes it for one that is not the owner's.
+	Visitor(ctx context.Context) bool
 	// CheckWrite is the conversation's check of the words kb_update args write; nil when they may be written, or when
 	// the conversation has no check.
 	CheckWrite(ctx context.Context, args json.RawMessage) error

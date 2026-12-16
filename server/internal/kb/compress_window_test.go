@@ -3,6 +3,7 @@ package kb
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -221,6 +222,44 @@ func TestCompressWindowReadsAReactionToAnOldMessage(t *testing.T) {
 		t.Fatalf("the reacted message or its reaction did not reach the model:\n%.400s", read)
 	}
 	if c := mustChat(t, e, id); c.Pending != 0 || c.CompressMore {
+		t.Fatalf("after: pending=%d compress_more=%v", c.Pending, c.CompressMore)
+	}
+}
+
+// A minute longer than a whole call that comes after lines without a time (a day file edited by hand, or an old one:
+// the archive writes every message with its time) is cut to its newest part as one alone is: the untimed lines go with
+// every read of their day, so a window that stopped before the minute would read only them, again at every round.
+func TestCompressWindowCutsALongMinuteAfterUntimedLines(t *testing.T) {
+	t0 := time.Now().UTC().Truncate(24 * time.Hour).Add(9 * time.Hour)
+	clock := &syncClock{now: t0}
+	m := &recordingPacingModel{}
+	e := windowEngine(t, clock, m)
+	pacingChat(t, e, "untimed", "alpha", t0)
+	say(t, e, "untimed", t0, 1)
+	clock.Advance(compressQuiet + time.Minute)
+	if err := e.Compress(context.Background(), mustChat(t, e, "untimed")); err != nil {
+		t.Fatal(err)
+	}
+
+	day, at := t0.Format("2006-01-02"), t0.Add(15*time.Minute)
+	body := fmt.Sprintf("# alpha · %s\n\n- an untimed note\n- %s Sam: %s END_OF_LONG\n", day, at.Format("15:04"), strings.Repeat("U", 25000))
+	if err := os.WriteFile(e.Store.path(KindChat, "untimed", "messages", day+".md"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := mustChat(t, e, "untimed")
+	c.Pending, c.LastAt = 1, at
+	if err := e.Store.PutChat(c); err != nil {
+		t.Fatal(err)
+	}
+	clock.Set(t0.Add(4 * time.Hour))
+	before := len(m.chatUsers)
+	if calls := drainCompressions(t, e, clock, 2, "untimed"); calls != 1 {
+		t.Fatalf("%d compressions, want 1", calls)
+	}
+	if read := strings.Join(m.chatUsers[before:], "\n"); !strings.Contains(read, "END_OF_LONG") {
+		t.Fatalf("the long minute's newest part did not reach the model:\n%.300s", read)
+	}
+	if c := mustChat(t, e, "untimed"); c.Pending != 0 || c.CompressMore {
 		t.Fatalf("after: pending=%d compress_more=%v", c.Pending, c.CompressMore)
 	}
 }

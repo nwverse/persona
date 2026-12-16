@@ -77,7 +77,7 @@ func (s *Store) readPending(chatID string, t, bound time.Time, max int) (string,
 		left += g.messages
 	}
 	var b strings.Builder
-	open := ""
+	open, timed := "", false // timed: the window holds a minute with a time
 	for _, g := range groups {
 		add := g.text
 		if g.day != open {
@@ -86,16 +86,17 @@ func (s *Store) readPending(chatID string, t, bound time.Time, max int) (string,
 		switch {
 		case b.Len()+len(add) <= max || g.at.IsZero():
 			// fits, or has no time to stop at: an untimed line goes with the window
-		case b.Len() == 0: // one minute longer than a whole call: its newest part, and the next read starts after it
-			b.WriteString(cutTail(add, max))
+		case !timed:
+			// one minute longer than a whole call, alone or after untimed lines (which every read of their day takes
+			// again, so stopping here would read the same again): its newest part, and the next read starts after it
 			w.until, w.rest = g.at.Add(time.Minute), left-g.messages
-			return b.String(), w.ended(), readErr
+			return cutTail(b.String()+add, max), w.ended(), readErr
 		default:
 			w.until, w.rest = g.at, left
 			return b.String(), w, readErr
 		}
 		b.WriteString(add)
-		open = g.day
+		open, timed = g.day, timed || !g.at.IsZero()
 		left -= g.messages
 	}
 	return b.String(), w.ended(), readErr

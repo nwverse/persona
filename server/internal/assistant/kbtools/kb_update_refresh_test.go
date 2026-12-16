@@ -11,8 +11,9 @@ import (
 )
 
 // kb_update's refresh skips the rewrite cooldown: the assistant's own conversation may ask for it; a conversation that
-// writes to other people (the Inbox's, Lark /agent's), which what they wrote may steer, may not, and its merges only
-// mark the projects.
+// writes to other people (the Inbox's, Lark /agent's), which what they wrote may steer, may not, nor may a Lark
+// private-DM visitor's full session, which runs as the owner's own conversation does but is the visitor's; their merges
+// only mark the projects.
 func TestKBUpdateRefreshIsTheOwnersConversations(t *testing.T) {
 	put := func(t *testing.T, h *fakeHost, slugs ...string) {
 		t.Helper()
@@ -33,22 +34,38 @@ func TestKBUpdateRefreshIsTheOwnersConversations(t *testing.T) {
 			t.Fatalf("the owner's refresh: dirty=%v refresh_asked=%v", p.Dirty, p.RefreshAsked)
 		}
 	})
-	t.Run("Outward", func(t *testing.T) {
-		h := newHost(t)
-		h.outward = true
-		put(t, h, "beta", "beta-tmp")
-		_, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(`{"kind":"projects","id":"beta","refresh":true}`))
-		if !errors.Is(err, kb.ErrNotOwner) {
-			t.Fatalf("an outward conversation's refresh: err=%v, want kb.ErrNotOwner", err)
-		}
-		if p, _ := h.e.Store.Project("beta"); p.Dirty || p.RefreshAsked {
-			t.Fatalf("a refused refresh marked the project: dirty=%v refresh_asked=%v", p.Dirty, p.RefreshAsked)
-		}
-		if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(`{"kind":"projects","id":"beta-tmp","merge_into":"beta"}`)); err != nil {
-			t.Fatal(err)
-		}
-		if p, _ := h.e.Store.Project("beta"); !p.Dirty || p.RefreshAsked {
-			t.Fatalf("an outward conversation's merge: dirty=%v refresh_asked=%v, want true and false", p.Dirty, p.RefreshAsked)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		set  func(*fakeHost)
+	}{
+		{"Outward", func(h *fakeHost) { h.outward = true }},
+		{"Visitor", func(h *fakeHost) { h.visitor = true }}, // reads as the owner's own (not outward), but is not
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHost(t)
+			tc.set(h)
+			put(t, h, "beta", "beta-tmp")
+			_, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(`{"kind":"projects","id":"beta","refresh":true}`))
+			if !errors.Is(err, kb.ErrNotOwner) {
+				t.Fatalf("the refresh: err=%v, want kb.ErrNotOwner", err)
+			}
+			if p, _ := h.e.Store.Project("beta"); p.Dirty || p.RefreshAsked {
+				t.Fatalf("a refused refresh marked the project: dirty=%v refresh_asked=%v", p.Dirty, p.RefreshAsked)
+			}
+			if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(`{"kind":"projects","id":"beta-tmp","merge_into":"beta"}`)); err != nil {
+				t.Fatal(err)
+			}
+			if p, _ := h.e.Store.Project("beta"); !p.Dirty || p.RefreshAsked {
+				t.Fatalf("the merge: dirty=%v refresh_asked=%v, want true and false", p.Dirty, p.RefreshAsked)
+			}
+			if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(`{"kind":"projects","id":"beta-tmp","unmerge":true}`)); err != nil {
+				t.Fatal(err)
+			}
+			for _, slug := range []string{"beta", "beta-tmp"} {
+				if p, _ := h.e.Store.Project(slug); !p.Dirty || p.RefreshAsked {
+					t.Fatalf("the unmerge, %s: dirty=%v refresh_asked=%v, want true and false", slug, p.Dirty, p.RefreshAsked)
+				}
+			}
+		})
+	}
 }

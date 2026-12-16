@@ -361,8 +361,8 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
      `PUT /api/v1/kb/projects/{id}`) with `refresh: true`, the owner's request (the assistant asks on their behalf), sets
      `refresh_asked` and the next round rewrites it whatever the cooldown, as it does every project a forgotten source touched
      and the projects the owner merges or unmerges. Others may not: an extension's token gets 403, a conversation that writes
-     to other people (the Inbox's, Lark `/agent`'s) gets an error, and a reference-only project, which has no summary to
-     rewrite, refuses it; their merges and unmerges (an extension's `merge_into` through `kb.extension_update` too) only mark
+     to other people (the Inbox's, Lark `/agent`'s) or a Lark private-DM visitor's full session gets an error, and a
+     reference-only project, which has no summary to rewrite, refuses it; their merges and unmerges (an extension's `merge_into` through `kb.extension_update` too) only mark
      the projects, and the background writers' log lines (Agents' turns, to-dos' outcomes) wait for the cooldown. Only a
      rewrite clears `dirty` and `refresh_asked` or moves `rewritten_at`. A writer never lowers a mark (except to retire the
      project: ignored, merged away), and raises one it set itself, or one its copy holds when that copy was read after the
