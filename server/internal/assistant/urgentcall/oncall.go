@@ -249,9 +249,10 @@ func (s *Component) redactOncallNotice(ctx context.Context, conv, title, body st
 
 // enqueueObserveRetries keeps fresh qualifying oncall items in a bounded in-memory retry queue
 // when ObserveOncallInbox hits a transient settings or runtime read error (MF-2).
-// Once maxObserveRetries is reached, it sends a generic body-free P0 fallback push and logs only the reason.
+// Once maxObserveRetries is reached, it sends a generic body-free P0 fallback push and logs only the reason; so does an
+// item the full queue pushes out, rather than vanishing.
 func (s *Component) enqueueObserveRetries(ctx context.Context, items []assistantwire.UrgentCallOncallInput, now time.Time, reason string) {
-	var exhausted []assistantwire.UrgentCallOncallInput
+	var exhausted, evicted []assistantwire.UrgentCallOncallInput
 	scheduled := 0
 	s.observeMu.Lock()
 	for _, in := range items {
@@ -282,8 +283,11 @@ func (s *Component) enqueueObserveRetries(ctx context.Context, items []assistant
 			s.observeRetry[idx] = entry
 		} else {
 			s.observeRetry = append(s.observeRetry, entry)
-			if len(s.observeRetry) > maxObserveRetryQueue {
-				s.observeRetry = s.observeRetry[len(s.observeRetry)-maxObserveRetryQueue:]
+			if over := len(s.observeRetry) - maxObserveRetryQueue; over > 0 {
+				for _, r := range s.observeRetry[:over] {
+					evicted = append(evicted, r.input)
+				}
+				s.observeRetry = slices.Delete(s.observeRetry, 0, over)
 			}
 		}
 		scheduled++
@@ -295,38 +299,50 @@ func (s *Component) enqueueObserveRetries(ctx context.Context, items []assistant
 	if scheduled > 0 {
 		s.wakeUrgent()
 	}
-	for _, in := range exhausted {
-		machine, conv := string(in.Machine), string(in.Conversation)
-		if machine == "" || conv == "" {
-			m, mainConv := s.host.MainConversation(ctx)
-			if machine == "" {
-				machine = m
-			}
-			if conv == "" {
-				conv = mainConv
-			}
-		}
-		s.host.NorthStarNoted()
-		s.host.WorkEvent(machine, conv, SkippedEvent, map[string]any{
-			"reason": reason,
-			"rule":   string(assistantwire.UrgentTriggerOncall),
-		})
-		s.host.Logf("assistant: urgent_call oncall observe exhausted (severity=%s reason=%s)", in.Severity, reason)
-		// Body-free generic P0 fallback push: we could not read settings/exit-policy, so never leak card text or names.
-		title := textfmt.Cut(i18n.T(s.host.Lang(ctx), "assistant-urgent_call.oncall_title", i18n.Args{
-			"severity": string(in.Severity),
-			"chat":     "Oncall",
-		}), TitleMax)
-		_, _ = s.host.PushResult(ctx, assistantwire.Notification{
-			Subtitle:   "Persona",
-			DeviceID:   machine,
-			SessionID:  conv,
-			Title:      title,
-			Body:       "",
-			Level:      assistantwire.LevelP0,
-			RelatedKey: "oncall:observe_fallback:" + in.ItemKey,
-		})
+	if len(evicted) > 0 {
+		s.host.Logf("assistant: urgent_call oncall observe retry queue full: %d item(s) sent the fallback push (reason=%s)", len(evicted), reason)
 	}
+	for _, in := range exhausted {
+		s.observeFallback(ctx, in, reason)
+	}
+	for _, in := range evicted {
+		s.observeFallback(ctx, in, "retry_queue_full")
+	}
+}
+
+// observeFallback ends an observation retry that will not run again with a body-free P0 push: settings or the exit
+// policy could not be read, so it never carries card text or names.
+func (s *Component) observeFallback(ctx context.Context, in assistantwire.UrgentCallOncallInput, reason string) {
+	machine, conv := string(in.Machine), string(in.Conversation)
+	if machine == "" || conv == "" {
+		m, mainConv := s.host.MainConversation(ctx)
+		if machine == "" {
+			machine = m
+		}
+		if conv == "" {
+			conv = mainConv
+		}
+	}
+	s.host.NorthStarNoted()
+	s.host.WorkEvent(machine, conv, SkippedEvent, map[string]any{
+		"reason": reason,
+		"rule":   string(assistantwire.UrgentTriggerOncall),
+	})
+	s.host.Logf("assistant: urgent_call oncall observe exhausted (severity=%s reason=%s)", in.Severity, reason)
+	// Body-free generic P0 fallback push: we could not read settings/exit-policy, so never leak card text or names.
+	title := textfmt.Cut(i18n.T(s.host.Lang(ctx), "assistant-urgent_call.oncall_title", i18n.Args{
+		"severity": string(in.Severity),
+		"chat":     "Oncall",
+	}), TitleMax)
+	_, _ = s.host.PushResult(ctx, assistantwire.Notification{
+		Subtitle:   "Persona",
+		DeviceID:   machine,
+		SessionID:  conv,
+		Title:      title,
+		Body:       "",
+		Level:      assistantwire.LevelP0,
+		RelatedKey: "oncall:observe_fallback:" + in.ItemKey,
+	})
 }
 
 func (s *Component) clearObserveRetries(items []assistantwire.UrgentCallOncallInput) {
@@ -364,6 +380,24 @@ func (s *Component) drainDueObserveRetries(now time.Time) ([]assistantwire.Urgen
 		}
 	}
 	return due, next
+}
+
+// dropHandledObserveRetries takes the items the owner handled while they waited out of due and the queue: a queued
+// item holds the inbox state from when the read failed, so the item is looked up again before a retry pushes it.
+func (s *Component) dropHandledObserveRetries(ctx context.Context, due []assistantwire.UrgentCallOncallInput, now time.Time) []assistantwire.UrgentCallOncallInput {
+	var handled []assistantwire.UrgentCallOncallInput
+	due = slices.DeleteFunc(due, func(in assistantwire.UrgentCallOncallInput) bool {
+		if s.host.Presence(ctx, now, in.ItemKey).ItemHandled {
+			handled = append(handled, in)
+			return true
+		}
+		return false
+	})
+	s.clearObserveRetries(handled)
+	for _, in := range handled {
+		s.host.Logf("assistant: urgent_call oncall observe retry dropped (severity=%s reason=%s)", in.Severity, SkipAlreadyHandled)
+	}
+	return due
 }
 
 func (s *Component) nextObserveRetryAt() time.Time {
@@ -635,6 +669,7 @@ func (s *Component) deferOrFallbackDue(ctx context.Context, p pendingOncallEscal
 // entry with backoff and fall back to a P0 push after maxEscalationAttempts (R3, MF-2).
 func (s *Component) processPendingEscalations(ctx context.Context, now time.Time) time.Time {
 	dueObserve, obsNext := s.drainDueObserveRetries(now)
+	dueObserve = s.dropHandledObserveRetries(ctx, dueObserve, now)
 	if len(dueObserve) > 0 {
 		s.ObserveOncallInbox(ctx, dueObserve, now)
 		obsNext = s.nextObserveRetryAt()

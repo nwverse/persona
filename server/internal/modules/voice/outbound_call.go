@@ -163,7 +163,7 @@ var readOnlyToolRe = lazyre.New(`(?i)^(?:read|grep|glob|ls)$`)
 //     Secret, form fields, requiresScreenConfirm, all plans (IxPlan), all file-write tools (hub cannot verify
 //     node-side symlink realpaths), or any command outside the exact local-test argv whitelist.
 //   - tierLow: voiceAnswerable questions, manager-verified ReadOnlyCommand, or workspace-scoped Read/Grep/Glob/LS.
-//   - tierMedium: strictly AST-parsed exact local test commands (`go test` with safe flags + in-workspace package paths,
+//   - tierMedium: raw-character-checked exact local test commands (`go test` with safe flags + "./" package paths,
 //     or zero-argument `npm test` / `make test` / `cargo test`).
 func classifyCallApproval(ix proto.Interaction) int {
 	if requiresScreenConfirm(ix) || ix.OutwardWrite || ix.MessagePreview != nil || ix.Secret || len(ix.Fields) > 0 ||
@@ -184,7 +184,7 @@ func classifyCallApproval(ix proto.Interaction) int {
 			return tierLow
 		}
 		if readOnlyToolRe.MatchString(tool) {
-			if !isSafeReadOnlyToolInput(ix.Cwd, ix.ToolInput) {
+			if !isSafeReadOnlyToolInput(ix.Cwd, tool, ix.ToolInput) {
 				return tierHigh
 			}
 			return tierLow
@@ -294,8 +294,10 @@ func isSafeWorkspaceWritePath(cwd, target string) bool {
 }
 
 // isSafeReadOnlyToolInput ensures read-only tools (Read, Grep, Glob, LS) stay inside cwd,
-// never traverse outside via glob/pattern (L-6), and never auto-read hidden dot-files such as .env or .git/config.
-func isSafeReadOnlyToolInput(cwd string, raw json.RawMessage) bool {
+// never traverse outside via glob/pattern (L-6), and never auto-read hidden dot-files such as .env or .git/config,
+// whether a path, a Grep glob or a Glob pattern names them. tool is the lower-case tool name: Grep's pattern is a
+// regular expression, not a path, so only the outside-the-workspace checks see it.
+func isSafeReadOnlyToolInput(cwd, tool string, raw json.RawMessage) bool {
 	if p := extractToolPath(raw); p != "" {
 		if !pathWithinWorkspace(cwd, p) || hasDotSegment(cwd, p) {
 			return false
@@ -310,8 +312,26 @@ func isSafeReadOnlyToolInput(cwd string, raw json.RawMessage) bool {
 			pat == ".." || strings.Contains(pat, "..") || strings.ContainsRune(pat, '\x00') {
 			return false
 		}
+		if (key == "glob" || tool == "glob") && globNamesHidden(pat) {
+			return false
+		}
 	}
 	return true
+}
+
+// globNamesHidden reports whether a glob spells out a hidden (dot-prefixed) name in one of its path segments: ".env",
+// "**/.env*", ".git/**", "\.env", "{.env,x}", "{x,.env}" or "[.]env"; any brace alternative that starts with a dot
+// counts. A "." segment is the current directory ("./src/**/*.go"), and ".." is refused before this. Wildcards do not
+// count: "*" and "?" match ordinary names too.
+func globNamesHidden(pattern string) bool {
+	for _, seg := range strings.FieldsFunc(pattern, func(r rune) bool { return r == '/' || r == '\\' }) {
+		class, _, _ := strings.Cut(seg, "]")
+		if seg != "." && (strings.HasPrefix(seg, ".") || strings.Contains(seg, "{.") || strings.Contains(seg, ",.") ||
+			(strings.HasPrefix(seg, "[") && strings.Contains(class, "."))) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasDotSegment(cwd, target string) bool {
@@ -360,7 +380,7 @@ func isSafeLocalTestOrBuildCommand(cmd string) bool {
 }
 
 // matchesLocalTestOrBuildArgv allows ONLY:
-//   - `go test` with in-workspace package paths and the tiny safe flag set (-run, -count, -v, -race, -short, -timeout, -cover),
+//   - `go test` with "./" package paths and the tiny safe flag set (-run, -count, -v, -race, -short, -timeout, -cover),
 //     rejecting all double-dash flags (--...), all path-bearing flag values, and all other flags (-toolexec, -exec, -vettool, -overlay, -o, ...);
 //   - zero-argument `npm test`, `make test`, `cargo test`.
 func matchesLocalTestOrBuildArgv(argv []string) bool {
@@ -437,25 +457,20 @@ func validGoTestFlagValue(name, val string) bool {
 	}
 }
 
+// isSafeGoTestPackageArg accepts only workspace-relative package paths: ".", "./..." and "./" paths without empty,
+// "..", or dot-prefixed segments. go test reads any other argument as an import path or a pattern ("all", "std",
+// "...", "cmd/go", "internal/x", "github.com/x/y"): the hub cannot tell whether one names the workspace's own module,
+// and under GOFLAGS=-mod=mod go fetches a module it does not have and runs that module's tests.
 func isSafeGoTestPackageArg(pkg string) bool {
-	if pkg == "" || strings.ContainsAny(pkg, "\\\x00\n\r") || strings.HasPrefix(pkg, "/") || strings.HasPrefix(pkg, "~") || filepath.IsAbs(pkg) {
-		return false
-	}
-	if pkg == "." || pkg == "..." || pkg == "./..." {
+	if pkg == "." || pkg == "./..." {
 		return true
 	}
-	trimmed := strings.TrimPrefix(pkg, "./")
-	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+	rest, ok := strings.CutPrefix(pkg, "./")
+	if !ok || rest == "" || strings.ContainsAny(rest, "\\\x00\n\r") {
 		return false
 	}
-	for _, seg := range strings.Split(trimmed, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return false
-		}
-		if seg == "..." {
-			continue
-		}
-		if strings.HasPrefix(seg, ".") {
+	for _, seg := range strings.Split(rest, "/") {
+		if seg != "..." && (seg == "" || strings.HasPrefix(seg, ".")) {
 			return false
 		}
 	}

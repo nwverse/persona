@@ -47,7 +47,7 @@ A call that fails any of these goes out as a P0 push instead and is counted as `
 | Owner is not currently active at a computer (`DesktopActive`) | `at_computer` |
 | Owner is not currently in a non-all-day calendar meeting (when a calendar snapshot is connected) or active recording | `in_meeting` |
 
-The call record keeps which rule matched (id and its text at the time). Oncall notices always push first and escalate to a call only if unhandled after the configured 2–5 minute window (default 3 minutes). Transient settings, runtime, store, or dial failures during either initial observation or due escalation keep the item with 30-second backoff (up to 3 attempts, respecting the 15-minute freshness window) before falling back to a P0 push (body-free when settings/exit-policy could not be read).
+The call record keeps which rule matched (id and its text at the time). Oncall notices always push first and escalate to a call only if unhandled after the configured 2–5 minute window (default 3 minutes). Transient settings, runtime, store, or dial failures during either initial observation or due escalation keep the item with 30-second backoff (up to 3 attempts, respecting the 15-minute freshness window) before falling back to a P0 push (body-free when settings/exit-policy could not be read). The initial observation's retry queue lives only in the manager's memory: it holds up to 64 cards, a card the full queue pushes out gets the body-free P0 push at once, a card the owner handles while it waits is dropped before its retry, and a manager restart during the failure loses the queue (its cards are neither pushed nor rung).
 
 ## Flow
 
@@ -135,8 +135,8 @@ review with the session's voice ([weekly-review.md](weekly-review.md) "On the iP
 
 In an answered outbound realtime call (`mode: "call"`), spoken approvals follow a server-enforced three-tier fail-closed policy:
 
-- **Low risk (direct after owner speaks)**: ordinary voice-answerable questions, manager-verified read-only commands (`ReadOnlyCommand`), and workspace-scoped non-hidden read tools (`Read`, `Grep`, `Glob`, `LS`, rejecting absolute/`..` glob patterns and dot-prefixed paths such as `.env` or `.git/config`).
-- **Medium risk (verbatim target read-back + explicit "confirm" after reply-end)**: raw ASCII-only (`[A-Za-z0-9 ._/=:-]`, no quotes, braces, brackets, globs, or shell metacharacters) exact local test commands (`go test` with in-workspace package paths and only `-run`, `-count`, `-v`, `-race`, `-short`, `-timeout`, `-cover` without path-bearing flag values, plus zero-argument `npm test`, `make test`, `cargo test`). Confirmation is bound to the active card ID, cleared on card switch, requires the speech gate on, and requires the owner's speech to begin strictly after the read-back reply ends (`reply-end`).
+- **Low risk (direct after owner speaks)**: ordinary voice-answerable questions, manager-verified read-only commands (`ReadOnlyCommand`), and workspace-scoped non-hidden read tools (`Read`, `Grep`, `Glob`, `LS`, rejecting absolute/`..` glob patterns and dot-prefixed paths such as `.env` or `.git/config`, also when a `Grep` glob or a `Glob` pattern names them: `**/.env*`, `.git/**`, `{.env,x}`; a `./` segment is fine).
+- **Medium risk (verbatim target read-back + explicit "confirm" after reply-end)**: raw ASCII-only (`[A-Za-z0-9 ._/=:-]`, no quotes, braces, brackets, globs, or shell metacharacters) exact local test commands (`go test` with `.`, `./...` or `./` package paths, never an import path or pattern such as `github.com/…`, `all` or `std`, which under `GOFLAGS=-mod=mod` fetches and runs code from outside the workspace, and only `-run`, `-count`, `-v`, `-race`, `-short`, `-timeout`, `-cover` without path-bearing flag values, plus zero-argument `npm test`, `make test`, `cargo test`). Confirmation is bound to the active card ID, cleared on card switch, requires the speech gate on, and requires the owner's speech to begin strictly after the read-back reply ends (`reply-end`).
 - **High risk (strictly on-screen only)**: all file writes (`Edit`, `Write`, `MultiEdit`, `NotebookEdit` — the hub cannot verify node-side symlink realpaths), all plans (`IxPlan`), delete, outward send, deploy, forms/secrets, hub-classified owner decisions (`DecisionClass`), private/owner-proposal/batch cards, and any command outside the exact local-test whitelist.
 
 After an ended call, the owner may rate once whether the call was worth it (`POST /api/v1/assistant/calls/{id}/feedback`). Two consecutive "push would have been enough" verdicts for the same rule automatically tighten that rule by one step and record an undoable entry (`POST /api/v1/assistant/urgent-call/undo-tighten`).
@@ -163,6 +163,10 @@ After an ended call, the owner may rate once whether the call was worth it (`POS
 
 `ring_computers` ("Who rings" above) is said either way in `GET`; a `PUT` without it (an app from before) keeps the saved
 value.
+
+A stored document this version does not accept (one that does not decode or has a value out of range, as after a
+rollback) reads as the defaults, with calls off. `persona_settings` changes and automatic tightening refuse to build on
+it; the owner's `PUT` replaces it, still under the revision check, and the manager logs that it did.
 
 `builtin` rules without `text` use the built-in wording in the owner's language; editing one stores its `text`. `quiet` is `{"start":"23:00","end":"07:00"}` in the owner's time zone, or null.
 

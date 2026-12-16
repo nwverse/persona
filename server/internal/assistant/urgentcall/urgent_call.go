@@ -319,7 +319,20 @@ func (c *Component) FormatRulesSummary(ctx context.Context) (string, error) {
 
 // mutateSettings performs a safe read-modify-write on SettingsKey using SettingWithRevision + CompareSettingRevision
 // CAS when supported so concurrent rule edits, auto-tightening, and Settings PUTs never overwrite each other (R10).
+// A stored document this version does not accept refuses the edit: the edit would build on values it cannot read.
 func (c *Component) mutateSettings(ctx context.Context, edit func(*CallSettings) (bool, error)) (CallSettings, error) {
+	return c.writeSettings(ctx, false, edit)
+}
+
+// replaceSettings is mutateSettings for the owner's PUT of the whole document. A stored document that does not decode
+// or pass Check (one a newer version wrote before a rollback, say) does not refuse it, or nothing but the database could
+// turn calls back on: edit starts from the defaults, which Settings and GET show for such a document, the write still
+// compares the revision it read, and the log says the stored value was replaced.
+func (c *Component) replaceSettings(ctx context.Context, edit func(*CallSettings) (bool, error)) (CallSettings, error) {
+	return c.writeSettings(ctx, true, edit)
+}
+
+func (c *Component) writeSettings(ctx context.Context, replace bool, edit func(*CallSettings) (bool, error)) (CallSettings, error) {
 	c.settingsMu.Lock()
 	defer c.settingsMu.Unlock()
 	st := c.host.Store()
@@ -331,34 +344,32 @@ func (c *Component) mutateSettings(ctx context.Context, edit func(*CallSettings)
 		if err := ctx.Err(); err != nil {
 			return CallSettings{}, err
 		}
-		set := defaultSettings()
+		var stored CallSettings
 		var rev int64
+		var found bool
+		var err error
 		if hasCAS {
-			var stored CallSettings
-			r, found, err := revStore.SettingWithRevision(ctx, SettingsKey, &stored)
-			if err != nil {
-				return CallSettings{}, err
-			}
-			rev = r
-			if found {
-				if cerr := stored.Check(); cerr != nil {
-					c.host.Logf("assistant: %s stored settings invalid: refusing overwrite", SettingsKey)
-					return CallSettings{}, cerr
-				}
-				set = stored
-			}
+			rev, found, err = revStore.SettingWithRevision(ctx, SettingsKey, &stored)
 		} else {
-			var stored CallSettings
-			found, err := st.Setting(ctx, SettingsKey, &stored)
-			if err != nil {
-				return CallSettings{}, err
+			found, err = st.Setting(ctx, SettingsKey, &stored)
+		}
+		// A store that found the row and still failed could not decode it, which a replace treats as invalid.
+		if err != nil && (!replace || !found) {
+			return CallSettings{}, err
+		}
+		set, invalid := defaultSettings(), false
+		if found {
+			if err == nil {
+				err = stored.Check()
 			}
-			if found {
-				if cerr := stored.Check(); cerr != nil {
-					c.host.Logf("assistant: %s stored settings invalid: refusing overwrite", SettingsKey)
-					return CallSettings{}, cerr
-				}
+			switch {
+			case err == nil:
 				set = stored
+			case replace:
+				invalid = true
+			default:
+				c.host.Logf("assistant: %s stored settings invalid: refusing overwrite", SettingsKey)
+				return CallSettings{}, err
 			}
 		}
 		changed, err := edit(&set)
@@ -376,13 +387,14 @@ func (c *Component) mutateSettings(ctx context.Context, edit func(*CallSettings)
 			if cerr != nil {
 				return CallSettings{}, cerr
 			}
-			if swapped {
-				return set, nil
+			if !swapped {
+				continue
 			}
-			continue
-		}
-		if err := st.PutSetting(ctx, SettingsKey, set); err != nil {
+		} else if err := st.PutSetting(ctx, SettingsKey, set); err != nil {
 			return CallSettings{}, err
+		}
+		if invalid {
+			c.host.Logf("assistant: %s stored settings were invalid: the owner's settings replaced them", SettingsKey)
 		}
 		return set, nil
 	}
@@ -546,7 +558,8 @@ func (c *Component) putUrgentSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var beforeEnabled bool
-	saved, err := c.mutateSettings(r.Context(), func(cur *CallSettings) (bool, error) {
+	// The whole document: it replaces a stored one this version cannot read (replaceSettings).
+	saved, err := c.replaceSettings(r.Context(), func(cur *CallSettings) (bool, error) {
 		beforeEnabled = cur.Enabled
 		next := set
 		if next.RingComputers == nil {

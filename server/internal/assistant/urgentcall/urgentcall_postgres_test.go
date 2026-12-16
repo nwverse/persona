@@ -830,3 +830,186 @@ func TestPGSettingChangesRequireOwnerCardAndLogsCarryNoCardText(t *testing.T) {
 		}
 	}
 }
+
+// pgRacingStore writes raced to the urgent-call settings just before the first settings compare-and-swap, as another
+// writer would, and counts the compares.
+type pgRacingStore struct {
+	*db.DB
+	raced    any
+	compares int
+}
+
+func (r *pgRacingStore) CompareSettingRevision(ctx context.Context, key string, rev int64, value any) (int64, bool, error) {
+	if key == SettingsKey {
+		if r.compares++; r.compares == 1 {
+			if err := r.DB.PutSetting(ctx, key, r.raced); err != nil {
+				return 0, false, err
+			}
+		}
+	}
+	return r.DB.CompareSettingRevision(ctx, key, rev, value)
+}
+
+type pgRacingHost struct {
+	*proactiveTestHost
+	store *pgRacingStore
+}
+
+func (h *pgRacingHost) Store() platform.Store { return h.store }
+
+// The owner's PUT replaces a stored document this version cannot read (one a newer version wrote before a rollback,
+// say). Settings reads it as off and every incremental change refuses to build on it, so without the PUT nothing but
+// the database could turn calls back on. The PUT still goes through the revision check, and the log says it replaced
+// the stored value.
+func TestPGOwnerPutReplacesInvalidStoredSettings(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		what   string
+		stored map[string]any
+	}{
+		{"a daily cap out of range", map[string]any{"enabled": true, "daily_cap": urgentCapMax + 5, "retry_minutes": RetryDefault}},
+		{"a field that does not decode", map[string]any{"enabled": "yes", "daily_cap": 3}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			database := openUrgentPG(t)
+			if err := database.PutSetting(ctx, SettingsKey, tc.stored); err != nil {
+				t.Fatal(err)
+			}
+			_, inner := newProactiveTestEnv(t)
+			store := &pgRacingStore{DB: database, raced: tc.stored}
+			c := New(&pgRacingHost{proactiveTestHost: inner, store: store})
+			if c.On(ctx) {
+				t.Fatal("setup: invalid stored settings should read as off")
+			}
+			_, _, _, _, apply, err := pgCollectSettingEntries(c)[settings.UrgentCallOncallP0BreakQuietKey].prepare(ctx, "set", json.RawMessage(`true`))
+			if err == nil {
+				if _, err = apply(ctx); err == nil {
+					t.Fatal("an incremental change built on the invalid stored document")
+				}
+			}
+			if store.compares != 0 {
+				t.Fatalf("a refused incremental change compared revisions %d times", store.compares)
+			}
+			w := httptest.NewRecorder()
+			body := `{"enabled":true,"daily_cap":3,"retry_minutes":5,"rules":[]}`
+			c.putUrgentSettings(w, httptest.NewRequest(http.MethodPut, "/api/v1/assistant/urgent-call", strings.NewReader(body)))
+			if set := pgReadStoredSettings(t, database); w.Code != http.StatusOK || !set.Enabled || set.DailyCap != 3 || !c.On(ctx) {
+				t.Fatalf("the owner's PUT did not replace the invalid document: status %d, stored %+v", w.Code, set)
+			}
+			if store.compares != 2 {
+				t.Errorf("PUT compared revisions %d times, want 2: it lost the race once, read again and wrote", store.compares)
+			}
+			if !slices.ContainsFunc(inner.logs, func(l string) bool { return strings.Contains(l, "were invalid") }) {
+				t.Errorf("no log line says the invalid stored settings were replaced: %q", inner.logs)
+			}
+		})
+	}
+}
+
+// More qualifying cards than the retry queue holds arrive while settings cannot be read. A card the full queue pushes
+// out gets the body-free fallback push at once rather than vanishing, and one log line counts them without card text.
+func TestPGObserveRetryQueueOverflowSendsFallback(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, nil)
+	_, inner := bootPGFlaky(t, database)
+	h := &pgLogCaptureHost{pgFlakyHost: inner}
+	c := New(h)
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	var items []assistantwire.UrgentCallOncallInput
+	for i := range maxObserveRetryQueue + 6 {
+		in := freshOncallInput(fmt.Sprintf("lark:burst-%02d", i), connectorwire.OncallSeverityP0, t0.Add(-time.Minute))
+		in.Title, in.ChatName = "SecretTitleBurst", "SecretChatBurst"
+		items = append(items, in)
+	}
+	h.store.mu.Lock()
+	h.store.failSettingsNext = 1000
+	h.store.mu.Unlock()
+	c.ObserveOncallInbox(ctx, items, t0)
+	if len(h.pushes) != 6 {
+		t.Fatalf("the full queue pushed out 6 cards, got %d fallback pushes", len(h.pushes))
+	}
+	for i, n := range h.pushes {
+		if n.Body != "" || n.Level != assistantwire.LevelP0 || n.RelatedKey != "oncall:observe_fallback:"+items[i].ItemKey {
+			t.Errorf("fallback push %d = %+v, want a body-free P0 push for %s", i, n, items[i].ItemKey)
+		}
+	}
+	for i := 1; i < maxObserveRetries; i++ {
+		c.processPendingEscalations(ctx, t0.Add(time.Duration(i)*observeRetryBackoff))
+	}
+	pushed := map[string]bool{}
+	for _, n := range h.pushes {
+		pushed[strings.TrimPrefix(n.RelatedKey, "oncall:observe_fallback:")] = true
+	}
+	for _, in := range items {
+		if !pushed[in.ItemKey] {
+			t.Errorf("%s got neither a push nor a call", in.ItemKey)
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !slices.ContainsFunc(h.lines, func(l string) bool { return strings.Contains(l, "queue full: 6 item(s)") }) {
+		t.Errorf("no log line counts the pushed-out cards: %q", h.lines)
+	}
+	for _, line := range h.lines {
+		if strings.Contains(line, "SecretTitleBurst") || strings.Contains(line, "SecretChatBurst") {
+			t.Errorf("log line leaked card text: %s", line)
+		}
+	}
+}
+
+// A card the owner handles while it waits in the retry queue is not pushed when the retry runs: the queue holds the
+// inbox state from when the read failed, so the retry looks the item up again first.
+func TestPGObserveRetrySkipsCardHandledWhileQueued(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, nil)
+	c, h := bootPGFlaky(t, database)
+	t0 := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	h.store.mu.Lock()
+	h.store.failSettingsNext = 1
+	h.store.mu.Unlock()
+	c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{freshOncallInput("lark:handled-while-queued", connectorwire.OncallSeverityP0, t0.Add(-time.Minute))}, t0)
+	if len(c.observeRetry) != 1 {
+		t.Fatalf("setup: queue=%d, want the card queued", len(c.observeRetry))
+	}
+	h.presence = assistantwire.UrgentCallPresence{ItemHandled: true}
+	c.processPendingEscalations(ctx, t0.Add(observeRetryBackoff))
+	c.processPendingEscalations(ctx, t0.Add(5*time.Minute))
+	if len(h.pushes) != 0 || len(h.ringer.rings) != 0 || len(c.observeRetry) != 0 || len(pendingKeys(t, c)) != 0 {
+		t.Fatalf("a card handled while queued: pushes=%d rings=%d queue=%d pending=%v, want nothing", len(h.pushes), len(h.ringer.rings), len(c.observeRetry), pendingKeys(t, c))
+	}
+}
+
+// Undoing an automatic tightening that turned a rule off names the rule by what it says, not by its id.
+func TestPGUndoCardNamesTheRuleItTurnsBackOn(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, func(s *CallSettings) {
+		s.Rules = append(s.Rules, Rule{ID: "r_example", Text: "Example production outage"})
+	})
+	now := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
+	for _, id := range []string{"call_r1", "call_r2"} {
+		if err := database.InsertUrgentCall(ctx, db.UrgentCall{
+			ID: id, MachineID: "hub-box", Conversation: "main_conv",
+			Matter: "m:" + id, Title: "t", Why: WhyRule, RuleID: "r_example", State: CallEnded, Attempt: 1, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, _ := bootPGUrgent(t, database, time.UTC)
+	_, _ = c.RecordCallFeedback(ctx, "call_r1", assistantwire.CallFeedbackPushEnough, now)
+	r, err := c.RecordCallFeedback(ctx, "call_r2", assistantwire.CallFeedbackPushEnough, now)
+	if err != nil || r.AutoTightened == nil || r.AutoTightened.Action != assistantwire.UrgentTightenRuleDisabled {
+		t.Fatalf("setup: want the rule turned off, got %+v %v", r, err)
+	}
+	_, _, _, card, _, err := pgCollectSettingEntries(c)[settings.UrgentCallAutoTighteningsKey].prepare(ctx, "remove", json.RawMessage(`{"rule_id":"r_example"}`))
+	if err != nil || card == nil {
+		t.Fatalf("remove prepare: %v", err)
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		if text := card(lang); !strings.Contains(text, "Example production outage") || strings.Contains(text, "r_example") {
+			t.Errorf("lang=%s undo card = %q, want the rule's words and not its id", lang, text)
+		}
+	}
+}

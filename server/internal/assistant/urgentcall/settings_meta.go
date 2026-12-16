@@ -386,11 +386,17 @@ func (c *Component) SettingEntries(register func(
 				return "", "", "", nil, nil, errors.New("no matching auto-tightening entry (get lists them)")
 			}
 			rec := set.AutoTightenings[idx]
+			ruleText := rec.Rule // the card names a rule it turns back on by its words, its id only when it is gone
+			if i := slices.IndexFunc(set.Rules, func(r Rule) bool { return r.ID == rec.Rule }); i >= 0 {
+				if text := RuleText(set.Rules[i], c.Language(ctx)); text != "" {
+					ruleText = text
+				}
+			}
 			beforeVal, afterVal := undoTightenPreview(rec)
 			return "", beforeVal, afterVal,
 				func(l i18n.Lang) string {
 					return i18n.T(l, "assistant-settings_tool.change_urgent_call_auto_tightenings_undo", i18n.Args{
-						"effect": undoTightenEffectText(l, rec),
+						"effect": undoTightenEffectText(l, rec, ruleText),
 					})
 				},
 				func(ctx context.Context) (string, error) {
@@ -441,7 +447,8 @@ func undoTightenPreview(rec assistantwire.UrgentCallAutoTighten) (before, after 
 }
 
 // undoTightenEffectText formats a localized, concrete setting before -> after summary without exposing internal enum names (M-1).
-func undoTightenEffectText(l i18n.Lang, rec assistantwire.UrgentCallAutoTighten) string {
+// ruleText is what a disabled rule says.
+func undoTightenEffectText(l i18n.Lang, rec assistantwire.UrgentCallAutoTighten, ruleText string) string {
 	off := i18n.T(l, "assistant-settings_tool.urgent_call_state_off")
 	on := i18n.T(l, "assistant-settings_tool.urgent_call_state_on")
 	switch rec.Action {
@@ -479,7 +486,7 @@ func undoTightenEffectText(l i18n.Lang, rec assistantwire.UrgentCallAutoTighten)
 		})
 	default:
 		return i18n.T(l, "assistant-settings_tool.change_urgent_call_rule_reenable", i18n.Args{
-			"rule": rec.Rule,
+			"rule": ruleText,
 		})
 	}
 }
