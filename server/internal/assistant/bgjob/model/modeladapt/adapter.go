@@ -76,7 +76,7 @@ func Observe(j w.Job, s w.JobSnapshot) w.Job {
 	window := model.ParseWindow(int64(now.Sub(*j.CursorChangedAt).Seconds()), until, j.StepTimeoutSec, j.MaxRestSec)
 	alert := model.Decide(observation, window).Wire()
 	if s.State == w.StateResting && alert == "healthy" && s.ResumeAt.After(now) {
-		j.NextPollAt = now.Add(min(5*time.Minute, s.ResumeAt.Sub(now)))
+		j.NextPollAt = now.Add(min(max(5*time.Minute, seconds(j.PollIntervalSec)), s.ResumeAt.Sub(now)))
 	}
 	reason := model.ParseText(s.ReasonCode).Wire()
 	if alert == "stalled" || alert == "resting_overdue" {

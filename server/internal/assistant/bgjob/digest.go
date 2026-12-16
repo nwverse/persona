@@ -2,9 +2,11 @@ package bgjob
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob/model/modeladapt"
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -20,7 +22,7 @@ func DigestEntry(ctx context.Context, h Host, wake w.Wake, kind, to, web string)
 	}
 	j, err := st.SupervisedJob(ctx, wake.JobID)
 	if err != nil {
-		return empty, false, true
+		return empty, false, !errors.Is(err, pgx.ErrNoRows)
 	}
 	if !j.Enabled || j.Shadow || j.SupervisorID != wake.Supervisor || j.IncidentSeq != wake.IncidentSeq || j.AlertState != wake.AlertState {
 		return empty, false, false

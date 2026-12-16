@@ -178,6 +178,9 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 	}
 	if write {
 		j = modeladapt.Registration(j)
+		if j.Title == "" {
+			return "", errInvalid
+		}
 		if err := st.SaveSupervisedJob(ctx, j); err != nil {
 			var pg *pgconn.PgError
 			if errors.As(err, &pg) && pg.Code == "23505" {

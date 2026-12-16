@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -11,10 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
 )
 
 type fixture struct {
+	readErr                       error
 	caller                        w.Caller
 	j                             w.Job
 	muted, standby, lost, private bool
@@ -55,7 +58,7 @@ func (f *fixture) SupervisorJobs(_ context.Context, owner w.SupervisorID) ([]w.J
 	}
 	return []w.Job{f.j}, nil
 }
-func (f *fixture) SupervisedJob(context.Context, w.JobID) (w.Job, error) { return f.j, nil }
+func (f *fixture) SupervisedJob(context.Context, w.JobID) (w.Job, error) { return f.j, f.readErr }
 func (f *fixture) SaveSupervisedJob(_ context.Context, j w.Job) error {
 	if f.j.Revision != j.Revision {
 		return errors.New("conflict")
@@ -109,6 +112,12 @@ func TestSupervisedJobsTools(t *testing.T) {
 		if _, err := m.call(ctx, "bgjob_"+name, json.RawMessage(ref+tail+"}")); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := m.call(ctx, "bgjob_update", json.RawMessage(ref+`,"title":" \u0000 "}`)); !errors.Is(err, errInvalid) || f.j.Title != "Archive" {
+		t.Fatal("accepted empty normalized title", err, f.j.Title)
+	}
+	if _, err := m.call(ctx, "bgjob_register", json.RawMessage(`{"title":"\u0000","probe_kind":"builtin","probe_target":"kb_history","probe_spec":{"source":"logs"}}`)); !errors.Is(err, errInvalid) {
+		t.Fatal("registered empty normalized title", err)
 	}
 	call("status", "")
 	if text, err := m.call(ctx, "bgjob_status", json.RawMessage("{}")); err != nil || !strings.Contains(text, string(f.j.ID)) {
@@ -323,5 +332,35 @@ func TestSupervisedJobsRestAndOverdue(t *testing.T) {
 	m.round(ctx, "", resume.Add(15*time.Minute+time.Millisecond), false)
 	if len(f.wakes) != 1 || f.wakes[0].AlertState != "resting_overdue" {
 		t.Fatal(f.wakes)
+	}
+}
+
+func TestSupervisedJobsRetryOnlyTransientReadErrors(t *testing.T) {
+	_, f := registered(t)
+	for _, tc := range []struct {
+		err   error
+		retry bool
+	}{
+		{errors.New("temporary failure"), true},
+		{fmt.Errorf("lookup: %w", pgx.ErrNoRows), false},
+	} {
+		f.readErr = tc.err
+		if _, ok, retry := DigestEntry(t.Context(), f, w.Wake{JobID: f.j.ID}, Alert, "lead", ""); ok || retry != tc.retry {
+			t.Fatalf("lookup %v: valid=%t retry=%t", tc.err, ok, retry)
+		}
+	}
+}
+
+func TestSupervisedJobsRestRespectsSlowPolling(t *testing.T) {
+	m, f := registered(t)
+	f.j.PollIntervalSec = 900
+	now := time.Now()
+	for _, delay := range []time.Duration{time.Hour, 2 * time.Minute} {
+		resume := now.Add(delay)
+		f.snapshots = []w.JobSnapshot{{State: w.StateResting, JobKey: "logs", ResumeAt: &resume}}
+		m.round(t.Context(), "", now, false)
+		if want := now.Add(min(15*time.Minute, delay)); !f.j.NextPollAt.Equal(want) {
+			t.Fatalf("next poll %v, want %v", f.j.NextPollAt, want)
+		}
 	}
 }

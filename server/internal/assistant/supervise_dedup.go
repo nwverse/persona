@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -194,6 +195,16 @@ func (s *Service) reserveSupervision(ctx context.Context, entries []prompts.Supe
 	return s.reserveSupervisionDelivery(ctx, entries, signals, now, digestDelivery)
 }
 
+// A newer incident or reminder replaces the queued job in the same slot.
+// Only the exact wake is already owned by the queue.
+func queuedSignalKey(g superviseSignal) [3]string {
+	key := g.Key
+	if j := g.BgJob; j != nil {
+		key = fmt.Sprintf("%s#%d#%d", key, j.IncidentSeq, j.Reminder)
+	}
+	return [3]string{g.To, g.id(), key}
+}
+
 // Offline resumes take minutes. Keep their reservations in memory until the send
 // is confirmed so recovery never mistakes an in-flight resume for delivery.
 func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prompts.SuperviseEntry, signals []superviseSignal, now time.Time, delivery supervisionDelivery) ([]prompts.SuperviseEntry, []superviseSignal, func(), error) {
@@ -243,7 +254,7 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			batch, _ := decodeDigestSignals(msg.Signals)
 			for _, g := range batch {
 				if g.Key != "" {
-					queued[[3]string{g.To, g.id(), g.Key}] = true
+					queued[queuedSignalKey(g)] = true
 				}
 			}
 		}
@@ -256,7 +267,7 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			out, kept = append(out, entry), append(kept, signals[i])
 			continue
 		}
-		if g := signals[i]; queued[[3]string{g.To, g.id(), g.Key}] {
+		if g := signals[i]; queued[queuedSignalKey(g)] {
 			continue // durable relay admission already owns this signal
 		}
 		if owned, err := s.outboxOwnsReviewWake(ctx, signals[i]); err != nil {
@@ -309,7 +320,7 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			b.resuming[id] = struct{}{}
 			resumingIDs = append(resumingIDs, id)
 		}
-		fingerprint := superviseFingerprint{Hash: hash, At: now.UTC(), Key: signals[i].Key, Permanent: signals[i].Kind == sigAcceptanceRecheck || signals[i].Kind == sigAdmissionWait || signals[i].Kind == sigParkContactDue || signals[i].Kind == sigParkPRReviewDue || signals[i].Kind == sigPRConflict ||
+		fingerprint := superviseFingerprint{Hash: hash, At: now.UTC(), Key: signals[i].Key, Permanent: signals[i].Kind == sigBgJobCompleted || signals[i].Kind == sigAcceptanceRecheck || signals[i].Kind == sigAdmissionWait || signals[i].Kind == sigParkContactDue || signals[i].Kind == sigParkPRReviewDue || signals[i].Kind == sigPRConflict ||
 			signals[i].Kind == sigDraftPR || signals[i].Kind == sigParkedSummary || signals[i].Kind == sigPREvent || signals[i].Kind == sigPRMerged || signals[i].Kind == sigNeedsUserExternalInfo,
 			Routine: policy.Enabled && !signals[i].digestAtOnce(),
 			Stale:   signals[i].Kind == sigStaleTodo}
@@ -371,7 +382,7 @@ func (s *Service) ackSupervisionDedupLocked(ctx context.Context, signals []super
 		if hasTodoDelivery(g) {
 			continue
 		}
-		stable := g.Kind == sigAcceptanceRecheck || g.Kind == sigReport && strings.HasPrefix(g.Key, "missing-delivery-pr:") || g.TaskResultID != "" || g.Kind == sigAdmissionWait || g.Kind == sigAgentSendReplies || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPRMerged || g.Kind == sigNeedsUserExternalInfo || g.Kind == sigOutageRecovery || g.Kind == sigTopicFollowup ||
+		stable := g.BgJob != nil || g.Kind == sigAcceptanceRecheck || g.Kind == sigReport && strings.HasPrefix(g.Key, "missing-delivery-pr:") || g.TaskResultID != "" || g.Kind == sigAdmissionWait || g.Kind == sigAgentSendReplies || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPRMerged || g.Kind == sigNeedsUserExternalInfo || g.Kind == sigOutageRecovery || g.Kind == sigTopicFollowup ||
 			g.Kind == sigTodoReady || g.todoV2Wake() || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.inboxForwardFailed() || g.Kind == sigIdle && g.Handoff
 		if !stable {
 			// Unmarked legacy deliveries retain their established acknowledgment path.

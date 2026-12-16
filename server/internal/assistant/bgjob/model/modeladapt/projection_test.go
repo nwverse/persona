@@ -61,3 +61,21 @@ func TestSupervisedJobsDecisions(t *testing.T) {
 		t.Fatal(len(s))
 	}
 }
+
+func TestSupervisedJobsCredentialBoundaries(t *testing.T) {
+	for _, s := range []string{"disk-full", "task-42", "ask-user", "desk-sync", "disk-guard", "token_expired", "credential_missing", "secret_rotation", "XOXO", "Slovakia", "sk-1", "monkey=example"} {
+		if got := model.ParseText(s).Wire(); got != s {
+			t.Errorf("ordinary text %q became %q", s, got)
+		}
+	}
+	for _, s := range []string{
+		"access_token = example", "client_secret: example", "\"credential\":\"example\"",
+		"Authorization: Basic example", "(sk-example123)", "ghp_example123",
+		"ghs_example123", "gho_example123", "glpat-example123", "github_pat_example123",
+		"AKIA" + strings.Repeat("X", 16), "eyJexample.payload.signature", "private key: example",
+	} {
+		if model.ParseText(s).Wire() != "[redacted]" {
+			t.Errorf("missed credential form %q", s)
+		}
+	}
+}

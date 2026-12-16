@@ -2,7 +2,9 @@ package kbhistory
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/nwverse/persona/server/extensions/knowledge-history/bgjobwire"
@@ -31,7 +33,14 @@ func (s *Driver) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
 			return nil
 		}
 		why, p := d.historyBlock(src, nil, e, sel)
-		j := jobSnapshot(why, status[src.Name], stopped, lease.Heartbeat, time.Now())
+		st := status[src.Name]
+		// Without connector metadata historyBlock only proves that the listed
+		// chats finished. A terminal observation stops the watcher permanently.
+		now := time.Now()
+		j := jobSnapshot(why, st, stopped, lease.Heartbeat, now)
+		if j.State == bgjobwire.StateCompleted && anchorsPending(data, src.Name, p) {
+			j = jobSnapshot("", st, stopped, lease.Heartbeat, now)
+		}
 		j.JobKey = src.Name
 		if p != nil {
 			j.ApprovedAt = p.ApprovedAt()
@@ -41,8 +50,27 @@ func (s *Driver) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
 	return out
 }
 
+func anchorsPending(data, source string, p Plan) bool {
+	// The loader synthesizes an unfinished cache for a missing file. Sources
+	// without anchor search may never create one.
+	if _, err := os.Stat(historyAnchorsPath(data, source)); errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	cache, err := loadHistoryAnchors(data, source)
+	return err != nil || !cache.Done || len(unlistedChats(p, cache.Anchors)) > 0
+}
+
 func jobSnapshot(block string, st sourceStatus, stopped bool, heartbeat, now time.Time) bgjobwire.JobSnapshot {
-	cursor := fmt.Sprintf("read=%d,written=%d,def=%d,err=%d", st.Read, st.Written, st.Deferred, st.ErrorChats)
+	if block == "done" {
+		switch st.State {
+		case "running", "resting", "quiet", "retry_wait", "paused", "stopped":
+			block = ""
+		}
+		if stopped {
+			block = ""
+		}
+	}
+	cursor := fmt.Sprintf("calls=%d,read=%d,written=%d,def=%d,err=%d", st.Calls, st.Read, st.Written, st.Deferred, st.ErrorChats)
 	j := bgjobwire.JobSnapshot{State: bgjobwire.StateUnknown, ReasonCode: block, Cursor: cursor, Summary: cursor}
 	if st.LastCall != nil && st.LastCall.At.After(heartbeat) {
 		heartbeat = st.LastCall.At

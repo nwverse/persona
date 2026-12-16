@@ -5,6 +5,7 @@
 package model
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -30,13 +31,18 @@ func ParseIncident(id, alert, reason string, seq int) Key {
 type Text struct{ text string }
 
 func (t Text) Wire() string { return t.text }
+
+// Match a value or a recognizable credential, not a reason such as
+// token_expired or the last letters of a word such as disk-full.
+var credential = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:` +
+	`(?:authorization|(?:access|refresh|id)?token|(?:client)?secret|password|passwd|(?:api|access)?key|cookie|credentials?|signature|pwd|auth|session)["']?\s*[:=]\s*\S|` +
+	`(?:bearer|basic|ssh-rsa)\s+\S|(?:begin\s+)?(?:[a-z]+ )?private key\b|` +
+	`(?:sk-|gh[pso]_|github_pat_|glpat-|xox[a-z]-)[a-z0-9_-]{6,}|akia[a-z0-9]{16}|eyj[a-z0-9_-]{5,}\.[a-z0-9_-]+\.[a-z0-9_-]+)`)
+
 func ParseText(raw string) Text {
 	raw = strings.Join(strings.Fields(strings.ToValidUTF8(strings.ReplaceAll(raw, "\x00", ""), "")), " ")
-	lower := strings.ToLower(raw)
-	for _, mark := range []string{"authorization", "bearer ", "basic ", "token", "secret", "password", "passwd", "api_key", "apikey", "api-key", "private key", "cookie", "credential", "sk-", "ghp_", "github_pat_", "xox", "eyj", "akia", "signature=", "pwd=", "access_key", "access-key", "ssh-rsa", "ghs_", "gho_", "glpat-", "key=", "auth=", "session="} {
-		if strings.Contains(lower, mark) {
-			return Text{"[redacted]"}
-		}
+	if credential.MatchString(raw) {
+		return Text{"[redacted]"}
 	}
 	if strings.Contains(raw, "://") && strings.Contains(raw, "@") {
 		return Text{"[redacted]"}
