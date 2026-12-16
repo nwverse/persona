@@ -31,11 +31,14 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/claudediscovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
+	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/hookreceipt"
 	"github.com/nwverse/persona/server/internal/node/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/machdiag"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/node/tailcatnode"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -45,6 +48,7 @@ import (
 	"github.com/nwverse/persona/server/internal/streams"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/transcript/diskindex"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -247,7 +251,7 @@ type Node struct {
 	claudeSearchDirsMu    sync.Mutex
 	claudeSearchDirsAt    time.Time
 	claudeSearchDirsGen   uint64
-	claudeSearchDirsCache []string
+	claudeSearchDirsCache *claudediscovery.SessionFileIndex
 	// liveClaudeScans counts liveClaudes calls, each a glob+stat+proc scan of every sessions/*.json directory.
 	liveClaudeScans atomic.Int64
 	listPush        listPush // the list pushes sends ask for, one build at a time (notifySessionsSoon)
@@ -743,6 +747,9 @@ func New(version string) (*Node, error) {
 	n.state = newState()
 	n.ports.kick = make(chan struct{}, 1)
 	go sweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
+	if cacheDir, err := privateCacheDir("transcript-index"); err == nil {
+		diskindex.ConfigureRoot(cacheDir, diskindex.DefaultMaxBytes)
+	}
 	return n, nil
 }
 
@@ -1434,6 +1441,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// Interactive: assistant.send, session.send and assistant.warm run Claude as interactive Claude Code
 		// (assistant_tui.go).
 		Interactive bool `json:"claude_interactive"`
+		// TUISubmitConfirm is the manager's tui_submit_confirm value for the interactive bridge.
+		TUISubmitConfirm *bool `json:"tui_submit_confirm"`
 
 		// Explicit subagent provenance on session.start (omitted for normal user-started sessions).
 		IsSubagent      bool   `json:"is_subagent"`
@@ -1851,6 +1860,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	} else if hasRoute && (route.Kind == proto.SessionRouteAppServer || route.Kind == proto.SessionRouteTerminal) {
 		// Manager-leased app_server or terminal route bypasses runtime interception (#12604).
+	} else if res, err, handled := n.agySubagentCall(ctx, method, p.SessionID, params); handled {
+		return res, err
 	} else if pane, a, held := n.agyOpenCall(method, p.SessionID); held {
 		return n.agyHeldCall(ctx, method, p.SessionID, pane, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource})
 	} else if a, ok := n.agent(p.SessionID); ok && a.Agent == cursorAgent {
@@ -1909,14 +1920,16 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "node.info":
 		var q nodeproto.NodeInfoQuery
 		if json.Unmarshal(params, &q) == nil {
-			n.managerInfoOnce.Do(func() {
-				n.sourceSend.Store(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions))
-				n.managerToolVisibility.Store(slices.Contains(q.ManagerFeatures, nodeproto.ToolVisibility))
-				n.managerNetTunnel.Store(slices.Contains(q.ManagerFeatures, nodeproto.NetTunnel))
-				n.managerRouteLeases.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionRouteLeases))
-				n.managerListPatch.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionListPatch))
-				n.managerGoalWait.Store(slices.Contains(q.ManagerFeatures, assistantwire.NodeGoalWait))
-			})
+			if len(q.ManagerFeatures) > 0 {
+				n.managerInfoOnce.Do(func() {
+					n.sourceSend.Store(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions))
+					n.managerToolVisibility.Store(slices.Contains(q.ManagerFeatures, nodeproto.ToolVisibility))
+					n.managerNetTunnel.Store(slices.Contains(q.ManagerFeatures, nodeproto.NetTunnel))
+					n.managerRouteLeases.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionRouteLeases))
+					n.managerListPatch.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionListPatch))
+					n.managerGoalWait.Store(slices.Contains(q.ManagerFeatures, assistantwire.NodeGoalWait))
+				})
+			}
 			if q.RouteEpochPrefix != "" {
 				n.noteRouteEpochPrefix(q.RouteEpochPrefix)
 			}
@@ -2042,7 +2055,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// nil (an older hub, a call that says nothing of it) leaves PATH as it is, [] takes them out.
 			ExtraPath *[]string `json:"extra_path"`
 			// PrivateNetwork: the hub is in office network mode (hub.json security.private_network_only), so this node's
-			// tailcat endpoint stops (tailcat.go stopTailcat); nil or false (an older hub) leaves it as it is.
+			// tailcat endpoint stops (tailcatnode.StopTailcat); nil or false (an older hub) leaves it as it is.
 			PrivateNetwork *bool `json:"private_network"`
 			// AgyIdleCompaction: proactive idle auto-compaction policy for Antigravity sessions (agy_idle_compact.go);
 			// nil leaves the current policy (or defaults) unchanged.
@@ -2091,7 +2104,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.recordHeldWriteBoundary()
 		}
 		if c.PrivateNetwork != nil && *c.PrivateNetwork {
-			stopTailcat()
+			tailcatnode.StopTailcat()
 		}
 		if c.ExtraPath != nil { // before herdr_autostart: a herdr server the node starts next has them too
 			n.setExtraPath(*c.ExtraPath)
@@ -2889,7 +2902,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, errors.New("only a new conversation can be started as a guest")
 			}
 			switch p.Guest.Kind {
-			case "", guestMeeting:
+			case "", guestMeeting, "larkx_dm": // larkx_dm mirrors assistant/larkxdm.GuestKind
 			default:
 				return nil, fmt.Errorf("unknown guest kind %q", p.Guest.Kind)
 			}
@@ -2904,9 +2917,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
-		// assistant.send previously parsed compact_if_full but never acted on it; carry it to the managed-assistant
-		// pre-input hook (#32367). The terminal session.send route acts on the same flag in sendCompacting.
-		sctx = withExplicitCompactBeforeSend(sctx, opts.CompactIfFull)
+		sctx = compactbeforeinput.WithExplicit(sctx, opts.CompactIfFull)
 		if p.ModelSource.Role != "" && !n.isAssistantSession(p.SessionID) {
 			n.state.update(p.SessionID, func(st *sessionState) bool {
 				st.ModelSource = p.ModelSource.Safe()
@@ -2940,7 +2951,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}()
 		}
 		send := func() (string, error) {
-			return n.assistantSend(withStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
+			return n.assistantSend(withStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
 		}
 		if p.NewSessionID == "" && p.SessionID == "" && opts.ClientMsgID != "" {
 			// A new conversation's first message with its client_msg_id (one a person's own app opened, the manager's
@@ -3042,7 +3053,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return h, err
 	case "assistant.warm":
-		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions)))
+		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions)))
 	case "assistant.memory":
 		var a memoryOp
 		if err := json.Unmarshal(params, &a); err != nil {
@@ -3123,8 +3134,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 						msgCtx = withClientMsgID(msgCtx, opts.ClientMsgID)
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into assistantSend.
-					msgCtx = withExplicitCompactBeforeSend(msgCtx, opts.CompactIfFull)
-					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", "", (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
+					msgCtx = compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull)
+					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", "", (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
 					return err
 				}
 				if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, ""); isGuest {

@@ -1,4 +1,4 @@
-Review criteria/findings/scope; evidence.wake_on for replies. Park external waits with evidence.watch. Avoid Monitor/sleep polling. Rules: persona-work references/task-review.md. needs_user also needs prior_decision (or none) and new_context.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -19,7 +19,8 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park external wait
             "type": "string"
           },
           "url": {
-            "type": "string"
+            "type": "string",
+            "description": "A public http(s) URL, or an absolute .md/.markdown/.txt report path (or file:// URL) strictly inside the manager scratch directory, the configured artifact root or the owner .scratch directory. The hub copies such a report into task-private storage and turns it into a rendered report page; out-of-root, missing or unsupported paths are rejected instead of dropped."
           }
         }
       }
@@ -60,6 +61,10 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park external wait
     "rework_kind": {
       "type": "string",
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"]
+    },
+    "quality_defect": {
+      "type": "boolean",
+      "description": "For substantive_new: unmet existing criterion or worker-caused defect."
     },
     "checks": {
       "type": "array",
@@ -110,7 +115,7 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park external wait
     },
     "until": {
       "type": "string",
-      "description": "duration/RFC3339"
+      "description": "Up to 14 days. For a later date use waiting_on=date and evidence.target with the owner decision ID matching the RFC3339 date."
     },
     "recheck_url_if_approval_required": {
       "type": "string",
@@ -230,6 +235,8 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park external wait
             "command": {"type": "string", "maxLength": 4096},
             "interval_s": {"type": "integer", "minimum": 60, "default": 300},
             "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
+            "max_wait_s": {"type": "integer", "minimum": -1, "maximum": 2592000, "description": "Independent stall bound shorter than until: wake the supervisor if the wait lasts this long even without a hit. 0 uses the hub default (4h); -1 disables. Use it when a job may stay running for hours with unchanged output."},
+            "stall_after_s": {"type": "integer", "minimum": -1, "maximum": 2592000, "description": "Wake early when successive readings have the same output hash for this long. 0 uses the hub default (90m); -1 disables."},
             "trigger": {"type": "string", "enum": ["exit_code", "changed", "match", "match_any", "match_regex"]},
             "exit_code": {"type": "integer", "enum": [0, 1]},
             "match": {"type": "string", "maxLength": 2048, "description": "{{template "shared/watch_match" .}}"},

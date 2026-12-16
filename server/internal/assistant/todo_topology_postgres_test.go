@@ -195,12 +195,12 @@ func TestTodoTopologyPostgresSplitRollbackAndRetry(t *testing.T) {
 		t.Fatalf("split changed source notes: parent=%+v", parent)
 	}
 	for _, child := range first.Children {
-		row := mustTodoRow(t, ctx, st.DB, child.ID)
+		row := mustTodoRow(t, ctx, st.DB, child.ID.String())
 		if row.SplitFrom != source.ID || row.PartOf != source.ID {
 			t.Fatalf("split child lost its provenance: %+v", row)
 		}
 	}
-	links, err := st.TodoRepositories(ctx, first.Children[0].ID)
+	links, err := st.TodoRepositories(ctx, first.Children[0].ID.String())
 	if err != nil || len(links.Repositories) != 1 || len(links.Repositories[0].Links) != 1 ||
 		links.Repositories[0].Links[0].Role != repository.LinkRoleReference {
 		t.Fatalf("split did not copy a reference link: %+v, %v", links, err)
@@ -297,7 +297,7 @@ func TestTodoTopologyPostgresMergeRollbackAndRetry(t *testing.T) {
 
 	allowWrite()
 	first, err := e.s.mergeTodos(ctx, target.ID, in)
-	if err != nil || !slices.Equal(first.ReparentedChildren, []string{child.ID}) || first.TransferredLinks != 1 || first.TransferredBlockers != 1 {
+	if err != nil || !slices.Equal(first.ReparentedChildren, []assistantwire.TaskID{assistantwire.TaskID(child.ID)}) || first.TransferredLinks != 1 || first.TransferredBlockers != 1 {
 		t.Fatalf("merge retry failed: %+v, %v", first, err)
 	}
 	reloaded := newServiceOn(t, e.f, st)
@@ -651,4 +651,64 @@ func TestTodoTopologyPostgresCriticalPathIgnoresHierarchy(t *testing.T) {
 	if rank := ranks(); rank[step.ID] >= rank[old.ID] {
 		t.Fatalf("an active execution dependency did not change decision order: %+v", rank)
 	}
+}
+
+// A merge closes its source as it always has (#17755): done at the merge's own time, DoneAt and UpdatedAt the same
+// instant, by cancellation, for "merged into <target>"; the same without the database as in its transaction, and as
+// the database keeps it after a restart.
+func TestTodoMergeClosesTheSourceAsBefore(t *testing.T) {
+	check := func(t *testing.T, s *Service, from, to time.Time, targetID, sourceID string) {
+		t.Helper()
+		got, ok := s.todoNow(sourceID)
+		if !ok || got.DoneAt == nil {
+			t.Fatalf("the merged source is not closed: %+v (found %t)", got, ok)
+		}
+		if got.MergedInto != targetID || todoNow(s, targetID).DoneAt != nil {
+			t.Fatal("merge lost its live target")
+		}
+		if got.DoneBy != db.DoneByCancelled || got.DoneReason != "merged into "+targetID {
+			t.Fatalf("source closed by %q for %q, want %q for %q", got.DoneBy, got.DoneReason, db.DoneByCancelled,
+				"merged into "+targetID)
+		}
+		if !got.UpdatedAt.Equal(*got.DoneAt) || got.DoneAt.Before(from) || got.DoneAt.After(to) {
+			t.Fatalf("source done at %v, updated at %v: want one instant within the merge [%v, %v]", *got.DoneAt,
+				got.UpdatedAt, from, to)
+		}
+	}
+	merge := func(t *testing.T, s *Service, targetID, sourceID string) (time.Time, time.Time) {
+		t.Helper()
+		from := time.Now().UTC().Truncate(time.Millisecond)
+		if _, err := s.mergeTodos(context.Background(), targetID, todoMergeRequest{SourceID: sourceID}); err != nil {
+			t.Fatalf("mergeTodos: %v", err)
+		}
+		return from, time.Now().UTC()
+	}
+
+	t.Run("memory", func(t *testing.T) {
+		s, _ := newTopologyTestEnv(t, true)
+		ctx := context.Background()
+		target, err := s.createPlainTodo(ctx, "Primary goal", "", db.TodoEdit{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source, err := s.createPlainTodo(ctx, "Duplicate goal", "", db.TodoEdit{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		from, to := merge(t, s, target.ID, source.ID)
+		check(t, s, from, to, target.ID, source.ID)
+	})
+
+	t.Run("postgres", func(t *testing.T) {
+		e, st := topologyPostgres(t)
+		target := e.create("Primary goal")
+		source := e.create("Duplicate goal")
+		from, to := merge(t, e.s, target.ID, source.ID)
+		check(t, e.s, from, to, target.ID, source.ID)
+		reloaded := newServiceOn(t, e.f, st)
+		if err := reloaded.ensureTodosLoaded(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		check(t, reloaded, from, to, target.ID, source.ID)
+	})
 }

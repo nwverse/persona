@@ -30,6 +30,16 @@ confirmation. The node fetches empty catalogs again so a transient empty respons
 the legacy proxy return an empty list when discovery finds zero tools. Guest and Inbox workers complete
 attestation before any Persona MCP setup.
 
+## Repeated stream timeouts belong to one Antigravity segment (#31201)
+
+Parallel image reads run in separate hook processes. Reading and updating the budget without the lock after a
+timeout lets two reads spend the same remaining bytes. Decline that read and leave the reservation untouched.
+
+A single failed model request can recover. Count distinct ten-minute errors on the current branch, stopping at
+a reply, checkpoint or different error. The foreground can expire before the second error arrives. Polling that
+same request again proves nothing about delivery. When the next attempt also times out, keep supervision queued
+and offer a text handoff. Even a transcript with no tool output cannot prove the last request did nothing.
+
 ## agy's own model retries live only in its transcript (#30411)
 
 When agy's model stream stops, agy waits and retries by itself, and the ACP updates say nothing in between. The
@@ -1365,6 +1375,15 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
 - Test method: start stdio `codex app-server` in a temporary `CODEX_HOME`; `thread/start` needs no login and calls no model, so it can test settings APIs. Don't touch live `~/.codex`.
   See `docs/integrations/codex.md` ("Thinking effort").
 
+## `codex login status` knows only OpenAI sign-ins (2026-12-15, #32720, codex-cli 0.177.4)
+
+- On a custom model provider whose key comes from its `env_key` or an `auth` command per request, there is no
+  `auth.json` and nothing to sign in to, yet `codex login status` prints `Not logged in` and exits 1. A sign-in
+  check that reads that exit as "signed out" hides a Codex that works, and its own recheck renews the verdict.
+- Read the effective `model_provider` first (system and user `config.toml`, the profile, `-c`): only OpenAI's, or a
+  provider with `requires_openai_auth = true`, is one `login status` speaks for. Anything else fails open to a check
+  that asks the model.
+
 ## A gateway's Codex catalog replaces Codex's own list, and `personad launch` is no shell `codex` (2026-11-16, #8797)
 
 - `model_catalog_url` in a Codex provider table makes that catalog the only list Codex has: no bundled fallback. A URL
@@ -1967,6 +1986,14 @@ Measure transcript bytes read as well as disk I/O. Repeated reads from the page 
 hashing. Share one export snapshot within a poll, and reuse wake detection while its steps are unchanged. Give active
 exports priority within the parsed-history weight limit so the session inventory cannot evict them on each refresh.
 Keep the periodic prefix verification and recheck the export when the watchdog expires.
+
+## A list refresh can mistake an append for truncation (#32661)
+
+A list read can take the file size just before a synchronous turn poll appends to the cached snapshot. Confirm a
+smaller size before discarding that snapshot. For a large active conversation, measure bytes across both the list
+and the newest page after evicting the parsed export. The list needs native background results, while the page
+must show the live prompt and tools even before they appear in the export. A raw checkpoint cannot reconstruct
+hidden retries or renumbered steps. Resume the live projection from its immutable prefix.
 
 ## An Antigravity list without transcript rereads still reread its small files
 

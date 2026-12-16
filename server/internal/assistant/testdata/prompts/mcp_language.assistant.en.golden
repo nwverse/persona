@@ -15,7 +15,7 @@
   },
   {
     "name": "ask_user",
-    "description": "Ask multiple-choice questions. internal scope leaves execution choices to the supervisor; unanswered asks grant no authority. Owner decisions need why_owner or owner_action; personal_unlock is an in-app action. Never ask for credentials. Non-action owner decisions need prior_decision, new_context and recommend per question. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; output-inspection asks are refused.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Multiple-choice questions. internal=supervisor execution choices; unanswered grants no authority. Owner needs why_owner/owner_action (personal_unlock is in-app); non-action decisions also need prior_decision, new_context, recommend. No credentials. wait=true (default) holds (new input withdraws; queued input may release after 2m); wait=false returns now. Never default outward/spending/personal/irreversible actions. Task acceptance/visual checks: task_review(needs_user)+visual_evidence (output checks refused).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -30,8 +30,7 @@
           "enum": [
             "internal",
             "owner"
-          ],
-          "description": "internal or owner"
+          ]
         },
         "why_owner": {
           "type": "string",
@@ -42,7 +41,7 @@
             "visible_to_others",
             "irreversible"
           ],
-          "description": "Why the owner decides."
+          "description": "Owner reason"
         },
         "owner_action": {
           "type": "string",
@@ -53,31 +52,31 @@
             "experience_check",
             "spending"
           ],
-          "description": "Personal owner action; no credentials."
+          "description": "Owner action; no credentials"
         },
         "prior_decision": {
           "type": "string",
-          "description": "earlier owner position and date, or \"none\"."
+          "description": "Prior stance/date or none"
         },
         "new_context": {
           "type": "string",
-          "description": "what changed or why that decision does not cover this."
+          "description": "Change or gap since prior decision"
         },
         "wait": {
           "type": "boolean",
-          "description": "False returns immediately."
+          "description": "false: return now"
         },
         "deadline": {
           "type": "string",
-          "description": "Duration or RFC3339, 1m–30d; needs reversible and recommend."
+          "description": "1m–30d duration/RFC3339; needs reversible+recommend"
         },
         "reversible": {
           "type": "boolean",
-          "description": "True permits the default; false for deletion, external sends, spending or production changes."
+          "description": "true allows default; false for delete/external/spend/prod"
         },
         "context_view": {
           "type": "object",
-          "description": "Read-only view (≤32 KiB) with plain-text fallback; no HTML or inputs.",
+          "description": "Read-only view ≤32 KiB + text fallback; no HTML/inputs",
           "required": [
             "fallback"
           ],
@@ -102,16 +101,16 @@
             "properties": {
               "question": {
                 "type": "string",
-                "description": "Headline in 1–2 sentences. Used as the answer key."
+                "description": "1–2 sentence headline (answer key)"
               },
               "body": {
                 "type": "string",
                 "maxLength": 16384,
-                "description": "Multiline draft or rationale. Up to 16 KiB UTF-8 without NUL."
+                "description": "Multiline draft/rationale (≤16 KiB UTF-8, no NUL)"
               },
               "body_format": {
                 "type": "string",
-                "description": "Use markdown for formatting. Other values mean plain text."
+                "description": "markdown formats; else plain text"
               },
               "header": {
                 "type": "string",
@@ -122,7 +121,7 @@
               },
               "recommend": {
                 "type": "string",
-                "description": "Option label."
+                "description": "Option label"
               },
               "options": {
                 "type": "array",
@@ -142,7 +141,7 @@
                     },
                     "grants_execute": {
                       "type": "boolean",
-                      "description": "Set true only when the owner explicitly chooses to let a read-only task continue writably. It records an execute grant for the strict continuation gate; spending, personal unlocks, outward writes and irreversible choices still require the dedicated Start/approval flow."
+                      "description": "true only on explicit owner choice for read-only task writable continuation (records strict continuation-gate execute grant; spending/personal unlock/outward/irreversible still need Start/approval)"
                     }
                   }
                 }
@@ -2486,26 +2485,26 @@
         },
         "grant_scope": {
           "type": "boolean",
-          "description": "Guided mode only. On the first boolean extension switch in a staged plan, ask the owner to allow up to 8 further switches of this key in this conversation over 24 hours. Omit on later calls."
+          "description": "Guided mode only. On first boolean extension switch in a staged plan, request up to 8 more switches of this key here within 24h. Omit later."
         },
         "scope": {
           "type": "string",
           "enum": [
             "device"
           ],
-          "description": "Preferences kept by a browser or desktop app."
+          "description": "Browser/desktop local preferences"
         },
         "target": {
           "type": "string",
-          "description": "The selected target ID from the device settings list."
+          "description": "Target ID from device list"
         },
         "category": {
           "type": "string",
-          "description": "list only: a category name shown in the list. Omit to search all categories."
+          "description": "list only: category name (omit for all)"
         },
         "query": {
           "type": "string",
-          "description": "list only: search by setting key, title, or description. Use more specific words to narrow a long list."
+          "description": "list only: search key, title, or description"
         },
         "value": {
           "type": [
@@ -2517,7 +2516,7 @@
             "array",
             "null"
           ],
-          "description": "new value, provider ID, or item"
+          "description": "value, provider ID, or item"
         },
         "id": {
           "type": "string",
@@ -2561,7 +2560,7 @@
             },
             "additionalProperties": false
           },
-          "description": "atomic batch changes in one card"
+          "description": "atomic batch (one card)"
         },
         "reason": {
           "type": "string"
@@ -3071,7 +3070,7 @@
   },
   {
     "name": "conversations_switch",
-    "description": "Preview switches. `fresh_segment` needs idle (else `busy`); busy chats wait. Returns batch/restore IDs. Handoff switches run asynchronously: `switching`/`queued` (`settled: false`) is not done—poll `batch_id` until `outcome: \"switched\"` (`settled: true`, `phase: \"accepted\"`); report `refused` (`phase: \"rejected\"`) with `reason`.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Preview switches. `fresh_segment` queues behind a turn. Pending decisions block it. If queued here, end this turn. Poll `batch_id` later for `outcome: \"switched\"` (`settled: true`, `phase: \"accepted\"`); report `refused` (`phase: \"rejected\"`) with `reason`.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -3416,7 +3415,7 @@
         },
         "preview_parents": {
           "type": "boolean",
-          "description": "Read-only parent candidates + evidence"
+          "description": "Parent candidates + evidence"
         },
         "tasks": {
           "type": "array",
@@ -3453,14 +3452,15 @@
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; true: no project/direction memory in prompt"
+                "description": "default false; no project/direction memory in prompt"
               },
               "pool": {
                 "type": "string",
                 "description": "id/alias"
               },
               "machine": {
-                "type": "string"
+                "type": "string",
+                "description": "omit for auto placement"
               },
               "machine_policy": {
                 "type": "string",
@@ -3468,7 +3468,7 @@
                   "fixed",
                   "flexible"
                 ],
-                "description": "default fixed"
+                "description": "fixed (default) or flexible (overflow)"
               },
               "placement_constraints": {
                 "type": "object",
@@ -3738,7 +3738,7 @@
               },
               "user_requested": {
                 "type": "boolean",
-                "description": "only if user's last message asked"
+                "description": "if user's last message asked"
               },
               "owner_step": {
                 "type": "string",
@@ -3750,7 +3750,7 @@
               },
               "why": {
                 "type": "string",
-                "description": "English reason: machine/dir/model."
+                "description": "English reason: dir/model."
               },
               "done_when": {
                 "type": "array",
@@ -3762,7 +3762,7 @@
               },
               "goal": {
                 "type": "string",
-                "description": "English outcome; read-only tasks."
+                "description": "English outcome; readonly."
               },
               "out_of_bounds": {
                 "type": "array",
@@ -3770,7 +3770,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Forbidden actions/areas (English)."
+                "description": "Forbidden bounds (English)."
               },
               "due": {
                 "type": "string",
@@ -3778,11 +3778,11 @@
               },
               "continues": {
                 "type": "string",
-                "description": "same delivery; original todo id + continues_why"
+                "description": "original todo id + continues_why"
               },
               "scope_revision": {
                 "type": "string",
-                "description": "exact task_scope revision"
+                "description": "task_scope revision"
               },
               "continues_why": {
                 "type": "string",
@@ -3832,7 +3832,7 @@
               },
               "audience": {
                 "type": "string",
-                "description": "autonomous: caller; human: owner review",
+                "description": "autonomous: caller; human: owner",
                 "enum": [
                   "human",
                   "autonomous"
@@ -3908,7 +3908,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review criteria/findings/scope; evidence.wake_on for replies. Park external waits with evidence.watch. Avoid Monitor/sleep polling. Rules: persona-work references/task-review.md. needs_user also needs prior_decision (or none) and new_context. For a proposal or recommendation, add an implementation child to-do or ask the owner on a decision card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/task-review.md. For a proposal or recommendation, add an implementation child to-do or ask the owner on a decision card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3930,7 +3930,8 @@
                 "type": "string"
               },
               "url": {
-                "type": "string"
+                "type": "string",
+                "description": "A public http(s) URL, or an absolute .md/.markdown/.txt report path (or file:// URL) strictly inside the manager scratch directory, the configured artifact root or the owner .scratch directory. The hub copies such a report into task-private storage and turns it into a rendered report page; out-of-root, missing or unsupported paths are rejected instead of dropped."
               }
             }
           }
@@ -4007,6 +4008,10 @@
             "repeated_error",
             "low_roi_edge"
           ]
+        },
+        "quality_defect": {
+          "type": "boolean",
+          "description": "For substantive_new: unmet existing criterion or worker-caused defect."
         },
         "checks": {
           "type": "array",
@@ -4134,7 +4139,7 @@
         },
         "until": {
           "type": "string",
-          "description": "duration/RFC3339"
+          "description": "Up to 14 days. For a later date use waiting_on=date and evidence.target with the owner decision ID matching the RFC3339 date."
         },
         "recheck_url_if_approval_required": {
           "type": "string",
@@ -4633,7 +4638,7 @@
         },
         "option": {
           "type": "string",
-          "description": "exact option label"
+          "description": "exact option label; \"\" = said is their own answer (needs quote)"
         },
         "said": {
           "type": "string",
@@ -5967,6 +5972,163 @@
           "type": "string"
         },
         "label": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "bgjob_register",
+    "description": "source/job_key[+tool]. Redact. shadow=mute\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "title",
+        "probe_kind",
+        "probe_target",
+        "probe_spec"
+      ],
+      "properties": {
+        "probe_kind": {
+          "type": "string",
+          "enum": [
+            "builtin",
+            "extension_rpc",
+            "extension_read_tool"
+          ]
+        },
+        "probe_target": {
+          "type": "string"
+        },
+        "probe_spec": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string"
+            },
+            "job_key": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "probe_args": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        },
+        "title": {
+          "type": "string"
+        },
+        "todo_id": {
+          "type": "string"
+        },
+        "poll_interval_sec": {
+          "type": "integer"
+        },
+        "step_timeout_sec": {
+          "type": "integer"
+        },
+        "max_rest_sec": {
+          "type": "integer"
+        },
+        "escalate_after_sec": {
+          "type": "integer"
+        },
+        "require_cursor_move": {
+          "type": "boolean"
+        },
+        "shadow": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "bgjob_update",
+    "description": "Change monitoring for your job. Set shadow false to notify or enabled false to stop monitoring.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "job_id"
+      ],
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "todo_id": {
+          "type": "string"
+        },
+        "poll_interval_sec": {
+          "type": "integer"
+        },
+        "step_timeout_sec": {
+          "type": "integer"
+        },
+        "max_rest_sec": {
+          "type": "integer"
+        },
+        "escalate_after_sec": {
+          "type": "integer"
+        },
+        "require_cursor_move": {
+          "type": "boolean"
+        },
+        "shadow": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "bgjob_status",
+    "description": "Read one job or list your jobs and incidents.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "bgjob_ack",
+    "description": "Acknowledge your current incident, or snooze until an RFC 3339 time within 24 hours.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "job_id"
+      ],
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "incident_seq": {
+          "type": "integer"
+        },
+        "until": {
+          "type": "string"
+        },
+        "note": {
           "type": "string"
         }
       },

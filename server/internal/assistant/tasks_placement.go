@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -32,33 +33,31 @@ import (
 )
 
 const (
-	machineFixed    = "fixed"
-	machineFlexible = "flexible"
+	machineFixed    = placementrank.MachinePolicyFixed
+	machineFlexible = placementrank.MachinePolicyFlexible
 )
 
+func (t *PlanTask) workspaceLocality(override *TaskWorkspace) placementrank.WorkspaceLocality {
+	ws, inferred, mode := cmp.Or(override, t.Workspace), t.WorkspaceInferred && override == nil, ""
+	if ws != nil {
+		mode = ws.Mode
+	}
+	return placementrank.NewWorkspaceLocality(t.inPane != "", t.Start != nil && t.Start.State == remedying && t.Start.Pane != "", t.usesPreparedWorkspace(), mode, inferred, t.WorkspaceResolved != nil && (t.WorkspaceResolved.Created || t.WorkspaceResolved.Reused))
+}
+
 func (t *PlanTask) normalizeMachinePolicy() error {
-	if t.MachinePolicy == "" {
-		t.MachinePolicy = machineFixed
+	p, err := placementrank.NormalizeMachinePolicy(t.MachinePolicy, t.machineLocalWorkspace())
+	if err == nil {
+		t.MachinePolicy = p
 	}
-	if t.MachinePolicy != machineFixed && t.MachinePolicy != machineFlexible {
-		return fmt.Errorf("unknown machine_policy %q; use fixed or flexible", t.MachinePolicy)
-	}
-	if t.machineLocalWorkspace() {
-		t.MachinePolicy = machineFixed
-	}
-	return nil
+	return err
 }
 
-// A checkout selected explicitly or already allocated belongs to its computer. An inferred directory can be resolved again.
 func (t *PlanTask) machineLocalWorkspace() bool {
-	return t.inPane != "" || t.Start != nil && t.Start.State == remedying && t.Start.Pane != "" ||
-		t.usesPreparedWorkspace() ||
-		t.Workspace != nil && t.Workspace.Mode == workspaceExisting && !t.WorkspaceInferred ||
-		t.WorkspaceResolved != nil && (t.WorkspaceResolved.Created || t.WorkspaceResolved.Reused)
+	return placementrank.MachineLocalWorkspace(t.workspaceLocality(nil))
 }
-
 func (t *PlanTask) canReroute() bool {
-	return t.MachinePolicy == machineFlexible && !t.machineLocalWorkspace()
+	return placementrank.CanReroute(t.MachinePolicy, t.machineLocalWorkspace())
 }
 
 func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from, alt Device) bool {
@@ -150,19 +149,10 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 	return moved
 }
 
-// noteWhy adds note to t's why (once), in brackets after the assistant's reason: the card shows it.
-func (t *PlanTask) noteWhy(note string) {
-	if note != "" && !strings.Contains(t.Why, note) {
-		t.Why = strings.TrimSpace(t.Why + " (" + note + ")")
-	}
-}
+func (t *PlanTask) noteWhy(note string) { t.Why = placementrank.AppendWhyNote(t.Why, note) }
 
-// fitTaskLauncher resolves and fits the launcher, including read-only support.
 func checkAliasAgent(aliases proto.ModelAliases, agent models.StartAgent) error {
-	if len(aliases) > 0 && agent.Agent != "" && agent.Agent != "claude" {
-		return fmt.Errorf("model_aliases require a Claude Code terminal launcher")
-	}
-	return nil
+	return placementrank.CheckAliasAgent(len(aliases) > 0, agent.Agent)
 }
 
 func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, own models.StartPick, params map[string]any) (models.StartAgent, error) {
@@ -556,7 +546,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if withDefaults { // only what the task left open, after the fit, which may itself have filled some in
 		s.applyStartExtras(ctx, t, caller, facts, defaults, fit.Agent, params, presetNote)
 	}
-	defaultGoal := s.applyStartGoal(t, defaults, withDefaults, fit.Agent, defaultGoalRefusedOn(m, params, fit), params)
+	defaultGoal := s.applyStartGoal(ctx, t, defaults, withDefaults, fit.Agent, defaultGoalRefusedOn(m, params, fit), params)
 	if t.MachinePolicy == machineFixed || (t.Tier != "" && !t.startFilled.Preset) {
 		launcher := s.models().StartLauncher(ctx, t.Launcher)
 		r, bad := s.models().LauncherUnusableNow(ctx, m.ID, launcher)
@@ -576,13 +566,29 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err := s.checkRequestStart(ctx, *t); err != nil {
 		return "", "", err
 	}
+	sourceCwd, sourceRunDir := t.Cwd, taskRunDir(*t)
 	if err := s.admitTaskWorkspace(ctx, t); err != nil {
 		return "", "", err
 	}
-	if t.usesPreparedWorkspace() {
+	if t.usesPreparedWorkspace() || (t.Workspace != nil && t.Workspace.Mode == workspaceNew && t.WorkspaceResolved != nil && t.WorkspaceResolved.Created) {
 		defer func() {
-			if err != nil && !startResultUnknown(err) {
+			if err == nil || startResultUnknown(err) {
+				return
+			}
+			if t.usesPreparedWorkspace() {
 				s.releaseUnusedBackendStart(ctx, t)
+				return
+			}
+			var hold *standingLaunchHoldError
+			if errors.As(err, &hold) && t.WorkspaceResolved != nil && t.WorkspaceResolved.Path != "" {
+				rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				remErr := s.call(rctx, t.Machine, "worktree.remove", map[string]any{"path": t.WorkspaceResolved.Path}, nil)
+				rcancel()
+				if remErr == nil {
+					hold.releasedWorktree = true
+				} else {
+					s.logf("task %s: release unused worktree %s: %v", t.TodoID, t.WorkspaceResolved.Path, remErr)
+				}
 			}
 		}()
 	}
@@ -650,7 +656,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	slim := t.Role != roleLeader && s.promptWorkerSlimOn(ctx)
 	current, ok := s.todoNow(t.TodoID)
-	investigation := t.MultiIssueReport || ok && current.Supervision != nil && current.Supervision.Investigation != nil
+	investigation := t.Readonly || t.MultiIssueReport || ok && current.Supervision != nil && current.Supervision.Investigation != nil
 	var rules []string
 	if investigation && !slim {
 		rules = append(rules, prompts.RenderTaskInvestigation())
@@ -772,20 +778,32 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	if s.settings(ctx).NotesEnabled() && !facts.Guest {
 		if todo, ok := s.todoNow(t.TodoID); ok && todo.Origin != "" && todo.DoneAt == nil {
-			prompt = s.withAgentNotes(ctx, m, t.Cwd, t.AgentNotes, prompt)
+			prompt = s.withAgentNotes(ctx, m, t.Cwd, t.TodoID, t.AgentNotes, prompt)
 		}
 	}
-	prompt, err = s.withStandingAuthorizations(ctx, m.ID, t.Cwd, prompt, repoPaths...)
-	if err != nil {
-		return "", "", err
-	}
+	basePrompt := prompt
+	var handed handedAttachments
 	if len(t.Attachments)+len(t.Mentioned) > 0 {
-		handed := s.handAttachments(ctx, t.AttachFrom, m.ID, t.Attachments, t.Mentioned)
-		prompt = withAttachments(prompt, handed)
-		if params["task_instructions"] != nil && handed.text() != "" {
-			params["task_attachments"] = handed.text()
-			prompt = strings.TrimSuffix(prompt, "\n\n"+handed.text())
+		handed = s.handAttachments(ctx, t.AttachFrom, m.ID, t.Attachments, t.Mentioned)
+	}
+	buildPrompt := func(list StandingAuthorizations) (string, error) {
+		pText, err := s.withStandingAuthorizationsFromList(ctx, list, m.ID, t.Cwd, basePrompt, repoPaths...)
+		if err != nil {
+			return "", err
 		}
+		if handed.text() != "" {
+			pText = withAttachments(pText, handed)
+			if params["task_instructions"] != nil {
+				params["task_attachments"] = handed.text()
+				pText = strings.TrimSuffix(pText, "\n\n"+handed.text())
+			}
+		}
+		if t.spaceWorkspace() && t.WorkspaceResolved != nil {
+			pText = s.withSpaceTaskPrompt(ctx, pText, t.Workspace, nodeproto.SpaceWorkspaceResult{
+				SpaceDir: t.WorkspaceResolved.SpaceDir, TargetDir: t.WorkspaceResolved.TargetDir,
+			}, t.Readonly)
+		}
+		return pText, nil
 	}
 	if t.TodoID != "" {
 		if current, ok := s.todoNow(t.TodoID); ok && len(current.Images) > 0 {
@@ -796,12 +814,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			params["images"] = todoProtoImages(rows)
 		}
 	}
-	if t.spaceWorkspace() && t.WorkspaceResolved != nil {
-		prompt = s.withSpaceTaskPrompt(ctx, prompt, t.Workspace, nodeproto.SpaceWorkspaceResult{
-			SpaceDir: t.WorkspaceResolved.SpaceDir, TargetDir: t.WorkspaceResolved.TargetDir,
-		}, t.Readonly)
-	}
-	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, prompt, localTabName(t.Title)
+	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, basePrompt, localTabName(t.Title)
 	startID := taskStartIDPrefix + newStartSessionID()
 	if t.startAttempt != nil {
 		startID = taskStartIDPrefix + string(t.startAttempt.Key)
@@ -941,6 +954,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				return err
 			}
 		}
+		builtPrompt, err := s.prepareStandingLaunchAttempt(ctx, t, sourceCwd, sourceRunDir, buildPrompt)
+		if err != nil {
+			return err
+		}
+		prompt = builtPrompt
+		params["prompt"] = prompt
+		deferredText = agentprompt.DeferredTaskPrompt(prompt, params)
 		bindCtx := context.WithValue(ctx, placementBindKey{}, p)
 		if req, ok := sharedelegation.ConsumeTaskDelegation(&shareDel, &s.humanSent.planGrants, t.planID, t.planIndex, t.TodoID, retry, t.reconnectReplay, s.supportsTodoCreationID(m)); ok {
 			bindCtx = devicewire.WithShareDelegation(bindCtx, req)
@@ -1017,7 +1037,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err != nil {
 		var stateErr *gatewayQueueStateError
 		var blocked *todoStartBlocked
-		if err == errGatewayTaskHandled || errors.As(err, &stateErr) || errors.As(err, &blocked) {
+		var holdErr *standingLaunchHoldError
+		if err == errGatewayTaskHandled || errors.As(err, &stateErr) || errors.As(err, &blocked) || errors.As(err, &holdErr) {
 			return "", "", err
 		}
 		s.models().RecordStartFailure(ctx, m.ID, s.models().StartLauncher(ctx, picked), err)

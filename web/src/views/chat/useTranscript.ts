@@ -7,7 +7,7 @@ import { isProgramError } from "../../lib/network-failure";
 import { sessionLoadError } from "../../lib/session-link";
 import { getState, listenSession, markConversationDeleted, send, type ItemsEvent } from "../../lib/store";
 import { afterPull, afterPush, FRESH_TALLY, newestItemAt, notLive as tallyNotLive, RevWatch, shouldPull, type StaleTally } from "../../lib/stale-page";
-import { insideFold, isUserInput, mergeItems, segments, withoutFolded } from "../../lib/turns";
+import { foldsNeedingBoundaryRecovery, insideFold, isUserInput, mergeItems, segments, withoutFolded } from "../../lib/turns";
 import { isEcho, type Sent } from "../../lib/echo";
 import { chosenManager } from "../../lib/manager-choice";
 import { discardFeedCache, discardMemoryPage, feedCacheScope, readFeedCache, readMemoryPage, writeFeedCache, writeMemoryPage, type FeedCache } from "../../lib/feed-cache";
@@ -56,6 +56,7 @@ const MAX_OVERLAP_FRAMES = 64;
 const MAX_OVERLAP_ITEMS = 2048;
 const MAX_OVERLAP_BYTES = 256 * 1024;
 const FOLLOWING_WINDOW_ITEMS = 128;
+const MAX_BOUNDARY_FOLD_RECOVERIES = 8;
 
 function overlapBytes(value: unknown, limit: number, depth = 0): number {
   if (typeof value === "string") return 8 + 2 * value.length;
@@ -72,8 +73,15 @@ function overlapBytes(value: unknown, limit: number, depth = 0): number {
   return size;
 }
 
-function followingWindowStart(rows: Item[]): number {
+function followingWindowStart(rows: Item[], expanded: ReadonlyMap<string, { seq: number; through_seq: number } | undefined>): number {
   if (rows.length <= FOLLOWING_WINDOW_ITEMS) return 0;
+  const cutsExpanded = (start: number) => {
+    const first = rows[start].seq;
+    for (const fold of expanded.values()) {
+      if (fold && fold.through_seq >= first && (fold.seq < first || fold.seq === rows[start - 1].seq)) return true;
+    }
+    return false;
+  };
   let turns = 0;
   for (let start = rows.length - 1; start >= rows.length - FOLLOWING_WINDOW_ITEMS; start--) {
     const row = rows[start];
@@ -87,7 +95,17 @@ function followingWindowStart(rows: Item[]): number {
     }
     return start;
   }
-  return 0;
+  // No safe turn boundary (for example one very long turn): keep a hard newest window unless doing so would drop
+  // a queued send, an open fold or a task whose live updates still need their visible owner.
+  const start = rows.length - FOLLOWING_WINDOW_ITEMS;
+  if (cutsExpanded(start)) return 0;
+  const first = rows[start].seq;
+  for (let index = 0; index < start; index++) {
+    const older = rows[index];
+    if (older.queued || (older.fold && older.fold.through_seq >= first) ||
+        (older.kind === "tool_use" && (older.tool_name === "Task" || older.tool_name === "Agent"))) return 0;
+  }
+  return start;
 }
 /** Batches at or above this estimated payload size commit in a React transition so ~512 KiB WS chunks with fewer than 100 items do not freeze the main thread. */
 export const LARGE_ITEMS_BYTES_THRESHOLD = 64 * 1024;
@@ -384,16 +402,20 @@ export function useTranscript(mid: string, sid: string, opts: {
   const pendingInput = useRef(opts.pendingInput);
   pendingInput.current = opts.pendingInput;
   const trimAfterPush = useRef(false);
+  const trimmedSequence = useRef<number | undefined>(undefined);
+  const recoverWindow = useRef<(sequence: number, recovered: Item[]) => void>(() => {});
   const trimVisible = useRef<(rows: Item[]) => void>(undefined);
   const activeSessionKey = useRef("");
-  const preservedSameSession = useRef<{ key: string; items: Item[]; history: string; hasMore: boolean; clearFloor?: number } | null>(null);
+  const preservedSameSession = useRef<{ key: string; items: Item[]; history: string; hasMore: boolean; clearFloor?: number; cut?: number } | null>(null);
   const gapTimer = useRef<number | undefined>(undefined);
   // Bumped whenever the shown conversation starts over (another session, or the file was rewritten): an older page or a
   // fold asked for before that is dropped when it lands, so it never merges into the conversation shown by then.
   const generation = useRef(0);
   const earlierInFlight = useRef<EarlierRead | null>(null);
-  const expanded = useRef(new Map<string, Item["fold"]>());
+  const expanded = useRef(new Map<string, NonNullable<Item["fold"]> & { seq: number }>());
+  const autoExpandedFolds = useRef(new Set<string>());
   const foldReads = useRef(new Set<Promise<ItemsPage>>());
+  const foldControllers = useRef(new Set<AbortController>());
   const rewrite = useRef<(history?: string) => void>(() => {}); // the effect's cache invalidation, shared with older-page reads below
   // The back-off after a failed older page: when loadEarlier may ask again, and how long the last wait was.
   const earlierRetryAt = useRef(0);
@@ -431,6 +453,9 @@ export function useTranscript(mid: string, sid: string, opts: {
   const invalidateHistoryReads = useCallback((clearExpanded = true) => {
     generation.current++;
     foldReads.current.clear();
+    for (const controller of foldControllers.current) controller.abort();
+    foldControllers.current.clear();
+    autoExpandedFolds.current.clear();
     if (clearExpanded) expanded.current.clear();
     const earlier = earlierInFlight.current;
     earlierInFlight.current = null;
@@ -573,8 +598,10 @@ export function useTranscript(mid: string, sid: string, opts: {
       history: sameSession.history,
       hasMore: sameSession.hasMore,
       clearFloorSeq: sameSession.clearFloor,
+      cut: sameSession.cut,
     } : null;
     const seed = preserved ?? cached;
+    trimmedSequence.current = preserved?.cut;
     setItems(seed?.items ?? []);
     setTailBranches(NO_TAIL_BRANCHES);
     setLoading(!seed);
@@ -600,6 +627,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     history.current = seed?.history ?? "";
     clearFloor.current = seed?.clearFloorSeq;
     expandedClear.current = false;
+    autoExpandedFolds.current.clear();
     beforeClearCursor.current = undefined;
     setBeforeClear(false);
     setNotLive(false);
@@ -659,7 +687,8 @@ export function useTranscript(mid: string, sid: string, opts: {
       setLoading(false);
       setFirstRead(true);
     };
-    const recovered = () => {
+    const recovered = (restored?: Item[]) => {
+      if (restored?.some(row => row.seq === trimmedSequence.current)) trimmedSequence.current = undefined;
       historyMissing.current = false;
       hasPageError = false;
       lastFailureRetryable = false;
@@ -691,6 +720,8 @@ export function useTranscript(mid: string, sid: string, opts: {
     // would hide that hole, so the page takes over and older history loads on scroll.
     const skipsCached = (page: Item[]) => page.length > 0 && page[0].seq > (seed?.items.at(-1)?.seq ?? Infinity);
     const save = () => {
+      // A window cut inside one sequence is recoverable through Load earlier, but must not become a fresh cache page.
+      if (trimmedSequence.current !== undefined) return;
       if (!cacheScope) {
         writeMemoryPage(memoryScope, { machineID: mid, sessionID: sid, items: latest, hasMore: latestMore, history: history.current || undefined, clearFloorSeq: clearFloor.current });
         return;
@@ -761,22 +792,32 @@ export function useTranscript(mid: string, sid: string, opts: {
       trimAfterPush.current = false;
       if (!ready || !authoritative || partialPage || replacing.current || earlierInFlight.current || foldReads.current.size || expandedClear.current ||
           !following.current?.() || pendingGapFill || gapTimer.current !== undefined || pageHub.reading.size) return;
-      const start = followingWindowStart(rows);
+      const start = followingWindowStart(rows, expanded.current);
       if (!start) return;
       const tail = rows.slice(start);
       const first = tail[0].seq;
+      trimmedSequence.current = rows[start - 1].seq === first ? first : undefined;
       setItems(have => have === rows ? tail : have);
       updateHasMore(true);
       for (const [id, fold] of expanded.current) if (fold && fold.through_seq < first) expanded.current.delete(id);
-      if (latest[0]?.seq < first) {
-        latest = latest.filter(row => row.seq >= first);
+      const keep = new Set(tail.map(row => row.id));
+      if (latest.some(row => !keep.has(row.id))) {
+        latest = latest.filter(row => keep.has(row.id));
         latestMore = true;
         scheduleSave();
       }
     };
+    recoverWindow.current = (sequence, recovered) => {
+      if (trimmedSequence.current !== sequence) return;
+      latest = mergeItems(latest, recovered.filter(row => row.seq === sequence));
+      // The trim already made latestMore true; older recovered pages intentionally stay outside this newest-page cache.
+      trimmedSequence.current = undefined;
+      scheduleSave();
+    };
     // Keep this session's last committed view on screen while the new history is read. Old answers to
     // page, fold and gap reads cannot join it. The socket keeps collecting pushes for the replacement.
     const rewritten = (nextHistory = "") => {
+      trimmedSequence.current = undefined;
       disownReads(false);
       stopAutoRetry(true);
       cancelSave();
@@ -1327,7 +1368,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (e.has_more !== undefined) {
         latestMore = e.has_more;
         historyMissing.current = false;
-        if (!e.fallback) recovered();
+        if (!e.fallback) recovered(batch);
         // The first replay can stand in for a failed read. Later replays describe only the newest two turns.
         const skips = !replay && !everAuthoritative && skipsCached(batch);
         replacedCache = skips;
@@ -1584,7 +1625,7 @@ export function useTranscript(mid: string, sid: string, opts: {
           everAuthoritative = true;
           setPageEpoch((n) => n + 1);
           setLiveUpdatedAfterPage(false);
-          recovered();
+          recovered(batch);
           const hadDelta = pendingDelta;
           const hadEnd = pendingEnd;
           clearPending("", ticket);
@@ -1670,7 +1711,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         setPageEpoch((n) => n + 1);
         setLiveUpdatedAfterPage(false);
         if (history.current && !cachedReconcile) void preloadReconcile();
-        recovered();
+        recovered(batch);
       }
       const hadDelta = pendingDelta;
       const hadEnd = pendingEnd;
@@ -1943,6 +1984,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     return () => {
       trimAfterPush.current = false;
       trimVisible.current = undefined;
+      recoverWindow.current = () => {};
       flushSave();
       preservedSameSession.current = !dead && itemsRef.current.length > 0 ? {
         key: sessionKey,
@@ -1950,7 +1992,9 @@ export function useTranscript(mid: string, sid: string, opts: {
         history: history.current,
         hasMore: hasMoreRef.current,
         clearFloor: clearFloor.current,
+        cut: trimmedSequence.current,
       } : null;
+      trimmedSequence.current = undefined;
       dead = true;
       pendingFirstItemsRead.current = undefined;
       stopAutoRetry(true);
@@ -2013,6 +2057,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     const floor = clearFloor.current;
     const crossingClear = options?.beforeClear === true && floor !== undefined && !expandedClear.current && !hasMoreRef.current;
     const before = crossingClear ? floor + 1 : expandedClear.current ? beforeClearCursor.current : itemsRef.current[0]?.seq;
+    const recoverSequence = !crossingClear && !expandedClear.current && trimmedSequence.current === before;
     if (before === undefined || (!crossingClear && !hasMoreRef.current) || historyMissing.current || (delay > 0 && !options?.waitForRetry)) return Promise.resolve(undefined);
     const read: EarlierRead = { controller: new AbortController(), promise: Promise.resolve(undefined) };
     earlierInFlight.current = read;
@@ -2024,7 +2069,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (delay > 0) await waitForEarlierRetry(delay, signal);
         if (!current() || (!crossingClear && !hasMoreRef.current)) return;
         const include = crossingClear || expandedClear.current ? "include_before_clear=1&" : "";
-        const p = await api<ItemsPage>(`${sessionPath(mid, sid)}/items?${PAGE}&${include}before_seq=${before}`, { signal });
+        const p = await api<ItemsPage>(`${sessionPath(mid, sid)}/items?${PAGE}&${include}before_seq=${recoverSequence ? before + 1 : before}`, { signal });
         if (!current()) return;
         if (p.history && history.current && p.history !== history.current) {
           if (p.fallback) {
@@ -2046,7 +2091,8 @@ export function useTranscript(mid: string, sid: string, opts: {
           expandedClear.current = true;
           setBeforeClear(true);
         }
-        const prepended = older.some((item) => item.seq < before);
+        const held = new Set(itemsRef.current.map(row => row.id));
+        const prepended = older.some((item) => !held.has(item.id));
         if (prepended) read.page = Symbol();
         const commitEarlierPage = () => {
           if (read.page) setEarlierPage(read.page);
@@ -2059,6 +2105,7 @@ export function useTranscript(mid: string, sid: string, opts: {
           commitEarlierPage();
         }
         updateHasMore(Boolean(p.has_more));
+        if (recoverSequence) recoverWindow.current(before, older);
         setError("");
         earlierRetryAt.current = 0;
         earlierWait.current = 0;
@@ -2085,27 +2132,33 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (replacing.current) return false;
       if (!fold.fold) return true;
       const gen = generation.current;
+      const controller = new AbortController();
+      foldControllers.current.add(controller);
       let from = fold.seq;
       const out: Item[] = [];
       let complete = false;
-      for (let n = 0; n < 20; n++) {
-        const include = clearFloor.current !== undefined && fold.seq <= clearFloor.current ? "&include_before_clear=1" : "";
-        const read = api<ItemsPage>(`${sessionPath(mid, sid)}/items?from_seq=${from}&through_seq=${fold.fold.through_seq}&lazy_images=1${include}`);
-        foldReads.current.add(read);
-        const p = await read.finally(() => foldReads.current.delete(read));
-        if (gen !== generation.current) return false;
-        const batch = p.items ?? [];
-        out.push(...batch);
-        if (!p.more || !batch.length) {
-          complete = !p.more;
-          break;
+      try {
+        for (let n = 0; n < 20; n++) {
+          const include = clearFloor.current !== undefined && fold.seq <= clearFloor.current ? "&include_before_clear=1" : "";
+          const read = api<ItemsPage>(`${sessionPath(mid, sid)}/items?from_seq=${from}&through_seq=${fold.fold.through_seq}&lazy_images=1${include}`, { signal: controller.signal });
+          foldReads.current.add(read);
+          const p = await read.finally(() => foldReads.current.delete(read));
+          if (gen !== generation.current) return false;
+          const batch = p.items ?? [];
+          out.push(...batch);
+          if (!p.more || !batch.length) {
+            complete = !p.more;
+            break;
+          }
+          from = batch[batch.length - 1].seq + 1;
         }
-        from = batch[batch.length - 1].seq + 1;
+      } finally {
+        foldControllers.current.delete(controller);
       }
       // from_seq..through_seq is line-granular, so boundary lines can carry blocks of an adjacent fold (#13859).
       const expandedItems = out.filter((i) => insideFold(i, fold));
       const resolved = complete && expandedItems.length > 0;
-      if (resolved) expanded.current.set(fold.id, fold.fold);
+      if (resolved) expanded.current.set(fold.id, { ...fold.fold, seq: fold.seq });
       if (expandedItems.length) {
         coalescer.current?.flush();
         trimAfterPush.current = false;
@@ -2116,6 +2169,22 @@ export function useTranscript(mid: string, sid: string, opts: {
     },
     [mid, sid, apply],
   );
+
+  // Silently recover folds that span a real user follow-up boundary or hide a prior user-facing reply before a
+  // follow-up on reload (#32887). This only populates transcript items; work drawers stay collapsed by default (Rule 2).
+  useEffect(() => {
+    if (!anchored || isReplacing || !items.length) return;
+    if (autoExpandedFolds.current.size >= MAX_BOUNDARY_FOLD_RECOVERIES) return;
+    const candidates = foldsNeedingBoundaryRecovery(items);
+    if (!candidates.length) return;
+    for (const fold of candidates) {
+      if (autoExpandedFolds.current.size >= MAX_BOUNDARY_FOLD_RECOVERIES) break;
+      const key = `${fold.id}:${fold.seq}:${fold.fold?.through_seq ?? ""}:${fold.fold?.through_id ?? ""}`;
+      if (autoExpandedFolds.current.has(key)) continue;
+      autoExpandedFolds.current.add(key);
+      void expandFold(fold).catch(() => {});
+    }
+  }, [items, anchored, isReplacing, expandFold]);
 
   return { items, history: history.current, clearFloorSeq: clearFloor.current, beforeClear, applyClear, replaceEpoch, reconcileEpoch, pageEpoch, liveUpdatedAfterPage, replacing: isReplacing, loading, firstRead, onFirstVisibleItems, partial, error, pageError, pageErrorKind, anchored, retrying, autoRetryPending, hasMore, loadingEarlier, earlierPage,
     loadEarlier, expandFold, streaming, streamEnded: streamEndedThrough !== undefined, streamEndedThrough, notLive, reloading, tailBranches, reload: () => { void reread.current(false); }, refresh: () => reread.current(true) };

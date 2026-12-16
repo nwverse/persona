@@ -803,6 +803,7 @@ func TestTaskPlanStartsWhatTheUserAskedFor(t *testing.T) {
 	}
 
 	s, f := newTaskService(t)
+	seedVerifiedOwnerTurn(t, s, f, s.mainMachine(context.Background()), "conv1", "修登录崩溃")
 	if !s.startRequestedTasks(context.Background()) {
 		t.Fatal("start_requested_tasks should be on by default")
 	}
@@ -816,6 +817,7 @@ func TestTaskPlanStartsWhatTheUserAskedFor(t *testing.T) {
 	waitFor(t, "the agent to start", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.starts) == 1 })
 
 	s2, f2 := newTaskService(t)
+	seedVerifiedOwnerTurn(t, s2, f2, s2.mainMachine(context.Background()), "conv1", "修登录崩溃")
 	f.mu.Lock()
 	aliases, _ := json.Marshal(f.starts[0]["model_aliases"])
 	f.mu.Unlock()
@@ -866,9 +868,7 @@ func TestTaskFinishedWhileItsAgentStarts(t *testing.T) {
 	s.startPlanTask("plan_x", "conv1", 0, PlanTask{Title: todo.Title, Prompt: "修好并补测试", Machine: "box",
 		Cwd: "/code/app", Permission: "bypassPermissions", TodoID: todo.ID}, false)
 
-	f.mu.Lock()
-	starts := len(f.starts)
-	f.mu.Unlock()
+	starts := len(startsOf(f))
 	if starts != 1 {
 		t.Fatalf("session.start calls = %d", starts)
 	}
