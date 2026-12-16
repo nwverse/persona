@@ -136,7 +136,7 @@ func (h *entrySourcesHost) JournalMemory(ctx context.Context, session, role, sce
 // RecallExtensionMemory is recallExtensionMemoryFor (memory_extension_source.go) under the project resolveRecallProject
 // gives, each recalled entry as the proto entry of its id, text and extension.
 func (h *entrySourcesHost) RecallExtensionMemory(ctx context.Context, machine, session, project string, q entrysources.RecallQuery) []proto.AssistantEntry {
-	slug, name := h.s.resolveRecallProject(ctx, machine, session, project, q.Tag())
+	slug, name := entrysources.ResolveRecallProject(ctx, machine, session, project, q, h.s.resolveRecallProject)
 	var out []proto.AssistantEntry
 	for _, m := range h.s.recallExtensionMemoryFor(ctx, session, q, slug, name) {
 		out = append(out, proto.AssistantEntry{ID: proto.AssistantEntryID(m.ID), Text: m.Text, MemoryExtension: m.Extension})
