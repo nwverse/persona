@@ -20,7 +20,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
           },
           "url": {
             "type": "string",
-            "description": "A public http(s) URL, or an absolute .md/.markdown/.txt report path (or file:// URL) strictly inside the manager scratch directory, the configured artifact root or the owner .scratch directory. The hub copies such a report into task-private storage and turns it into a rendered report page; out-of-root, missing or unsupported paths are rejected instead of dropped."
+            "description": "URL/path"
           }
         }
       }
