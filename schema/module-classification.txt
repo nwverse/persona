@@ -168,6 +168,9 @@ go server/internal/assistant/autonomy/integration core
 go server/internal/assistant/autopull core
 go server/internal/assistant/availability core
 go server/internal/assistant/behaviorevents core
+go server/internal/assistant/bgjob core
+go server/internal/assistant/bgjob/model core
+go server/internal/assistant/bgjob/model/modeladapt core
 go server/internal/assistant/botmuxowner core
 go server/internal/assistant/boundthread core
 go server/internal/assistant/boundthread/boundthreadadapt core
@@ -353,6 +356,7 @@ go server/internal/assistant/northstarweekly core
 go server/internal/assistant/notifygate core
 go server/internal/assistant/notifylog core
 go server/internal/assistant/onboardpreset core
+go server/internal/assistant/organization core
 go server/internal/assistant/onboarding core
 go server/internal/assistant/organization core
 go server/internal/assistant/outboundonce core
@@ -460,6 +464,7 @@ go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
 go server/internal/assistant/startops core
 go server/internal/assistant/suggestnext core
+go server/internal/assistant/supervisepure core
 go server/internal/assistant/supervisequeue core
 go server/internal/assistant/supervisequeue/integration core
 go server/internal/assistant/supervisionrole core
@@ -551,6 +556,7 @@ go server/internal/assistant/writerlease core
 go server/internal/assistantskills core
 go server/internal/assistantshare core
 go server/internal/assistantwire core
+go server/internal/bgjobwire core
 go server/internal/botcard core
 go server/internal/botcard/overviewcard core
 go server/internal/botport core
@@ -634,6 +640,7 @@ go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
 go server/internal/extwire core
 go server/internal/githubwire core
+go server/internal/guestworkspace core
 go server/internal/imessagewire core
 go server/internal/guestworkspace core
 go server/internal/healthhost core

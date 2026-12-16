@@ -65,13 +65,16 @@ func reviewDiffIn(root string, paths ...string) proto.GitReview {
 		})
 	}
 	return proto.GitReview{
-		Root: root, Scope: proto.ReviewBranch, Base: proto.GitReviewBase{Short: "1a2b3c4", Subject: "base"}, Files: files,
+		Root: root, Scope: proto.ReviewBranch,
+		Base:  proto.GitReviewBase{Short: "1a2b3c4", Subject: "base"},
+		Files: files,
 	}
 }
 
 func nonGitReviewWorker(dir, status string) proto.Session {
 	return proto.Session{
-		SessionID: "s1", MachineID: "box", Cwd: dir, WorkspaceCwd: dir, Agent: "claude", Status: status, UpdatedAt: time.Now(),
+		SessionID: "s1", MachineID: "box", Cwd: dir, WorkspaceCwd: dir, Agent: "claude",
+		Status: status, UpdatedAt: time.Now(),
 	}
 }
 
@@ -102,9 +105,7 @@ func nonGitAutoReviewTask(t *testing.T, store Store, dir, mode string, repos []B
 	})
 	if mode == workspaceExisting {
 		s.releaseWorkspaceClaimsOnly(todo.ID)
-		if !s.preclaimWorkspace(t.Context(), "box", dir, todo.ID) {
-			t.Fatalf("could not claim existing non-git workspace %q", dir)
-		}
+		failSupervisionIf(t, !s.preclaimWorkspace(t.Context(), "box", dir, todo.ID), "could not claim existing non-git workspace %q", dir)
 	}
 	setReviewWorkMode(t, s, todo, assistantwire.WorkModeExecute)
 	reviewConfigured(f)
@@ -140,9 +141,7 @@ func countAutoReviewCalls(f *fakeHub, method string) int {
 func TestAutoReviewFastPathNoExtraDiscoveryCalls(t *testing.T) {
 	s, f, todo, n := supervisedReview(t)
 	a := autoReviewOf(s, todo.ID)
-	if a.RepoRoot != "" || len(a.OtherRepos) != 0 {
-		t.Fatalf("fast path populated discovery metadata: %+v", a)
-	}
+	failSupervisionIf(t, a.RepoRoot != "" || len(a.OtherRepos) != 0, "fast path populated discovery metadata: %+v", a)
 	if got := countAutoReviewCalls(f, methodReviewFsTaskList); got != 0 {
 		t.Fatalf("fast path called fs.task.list %d times, want 0", got)
 	}
@@ -203,9 +202,7 @@ func TestAutoReviewNonGitOwnershipGuards(t *testing.T) {
 
 			s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Done"}, nil)
 			v := todoNow(s, todo.ID).Supervision
-			if v.State != reviewPending || v.AutoReview != nil {
-				t.Fatalf("unowned non-git workspace entered automatic review: %+v", v)
-			}
+			failSupervisionIf(t, v.State != reviewPending || v.AutoReview != nil, "unowned non-git workspace entered automatic review: %+v", v)
 			assertNoAutoReviewCalls(t, f)
 			waitFor(t, "no-owner skip notice without not-a-git-repo failure", func() bool {
 				return slices.ContainsFunc(f.notices(), func(msg string) bool {
@@ -263,18 +260,12 @@ func TestAutoReviewNonGitParentBoundWorkspaceRepo(t *testing.T) {
 			t.Fatalf("snapshot cwd = %v, want %q", n.snapshots, serviceA)
 		}
 		a := autoReviewOf(s, todo.ID)
-		if a.Cwd != nonGitWorkspace || a.RepoRoot != serviceA || len(a.OtherRepos) != 0 {
-			t.Fatalf("auto review metadata = %+v", a)
-		}
+		failSupervisionIf(t, a.Cwd != nonGitWorkspace || a.RepoRoot != serviceA || len(a.OtherRepos) != 0, "auto review metadata = %+v", a)
 		starts := startsOf(f)
 		prompt, _ := starts[len(starts)-1]["prompt"].(string)
-		if !strings.Contains(prompt, "api/handler.go") {
-			t.Fatalf("reviewer prompt missing diff:\n%s", prompt)
-		}
+		failSupervisionIf(t, !strings.Contains(prompt, "api/handler.go"), "reviewer prompt missing diff:\n%s", prompt)
 		for _, leaked := range []string{nonGitWorkspace, serviceA} {
-			if strings.Contains(prompt, leaked) {
-				t.Fatalf("reviewer prompt leaked workspace path %q:\n%s", leaked, prompt)
-			}
+			failSupervisionIf(t, strings.Contains(prompt, leaked), "reviewer prompt leaked workspace path %q:\n%s", leaked, prompt)
 		}
 
 		n.answer(f, a.SessionID, "1. P1 api/handler.go:2 missing validation\n<review-findings count=\"1\" blocking=\"1\"/>")
@@ -299,7 +290,8 @@ func TestAutoReviewNonGitParentBoundWorkspaceRepo(t *testing.T) {
 		st.workspaces["op_ws1"] = &taskworkspace.Record{
 			OperationID: "op_ws1", State: "ready",
 			Plan: workspacenaming.Plan{
-				RootPath: nonGitWorkspace, Source: workspacenaming.Source{Manager: s.managerIdentity(), TodoID: todo.ID, MachineID: "box"},
+				RootPath: nonGitWorkspace,
+				Source:   workspacenaming.Source{Manager: s.managerIdentity(), TodoID: todo.ID, MachineID: "box"},
 				Repositories: []workspacenaming.RepositoryPlan{
 					{RepoID: "repo_removed", RelativePath: "service-removed", AbsolutePath: removedCheckout},
 					{RepoID: "repo_a", RelativePath: "service-a", AbsolutePath: boundCheckout},
@@ -331,9 +323,7 @@ func TestAutoReviewNonGitParentBoundWorkspaceRepo(t *testing.T) {
 		f.mu.Lock()
 		gotProbed := slices.Clone(probed)
 		f.mu.Unlock()
-		if slices.Contains(gotProbed, removedCheckout) {
-			t.Fatalf("removed task_workspaces repo %q was re-added and probed: %v", removedCheckout, gotProbed)
-		}
+		failSupervisionIf(t, slices.Contains(gotProbed, removedCheckout), "removed task_workspaces repo %q was re-added and probed: %v", removedCheckout, gotProbed)
 		if len(n.snapshots) != 1 || n.snapshots[0]["cwd"] != boundCheckout {
 			t.Fatalf("snapshot cwd = %v, want %q", n.snapshots, boundCheckout)
 		}
@@ -352,7 +342,8 @@ func TestAutoReviewNonGitParentBoundRepoCrossMachineIgnored(t *testing.T) {
 	st.workspaces["op_other"] = &taskworkspace.Record{
 		OperationID: "op_other", State: "ready",
 		Plan: workspacenaming.Plan{
-			RootPath: "/other", Source: workspacenaming.Source{Manager: s.managerIdentity(), TodoID: todo.ID, MachineID: "other-box"},
+			RootPath: "/other",
+			Source:   workspacenaming.Source{Manager: s.managerIdentity(), TodoID: todo.ID, MachineID: "other-box"},
 			Repositories: []workspacenaming.RepositoryPlan{
 				{RepoID: "repo_remote", AbsolutePath: otherPath},
 			},
@@ -378,9 +369,7 @@ func TestAutoReviewNonGitParentBoundRepoCrossMachineIgnored(t *testing.T) {
 	f.mu.Lock()
 	gotProbed := slices.Clone(probed)
 	f.mu.Unlock()
-	if slices.Contains(gotProbed, otherPath) {
-		t.Fatalf("probed another machine's workspace path %q on box: %v", otherPath, gotProbed)
-	}
+	failSupervisionIf(t, slices.Contains(gotProbed, otherPath), "probed another machine's workspace path %q on box: %v", otherPath, gotProbed)
 	if a := autoReviewOf(s, todo.ID); a.State != autoSkipped {
 		t.Fatalf("expected autoSkipped, got %+v", a)
 	}
@@ -487,9 +476,7 @@ func TestAutoReviewNonGitLinkedWorktreeAndDotGitSecurity(t *testing.T) {
 		f.mu.Lock()
 		gotProbed := slices.Clone(probed)
 		f.mu.Unlock()
-		if slices.Contains(gotProbed, serviceA) {
-			t.Fatalf("git.review ran on directory with symlink .git: %v", gotProbed)
-		}
+		failSupervisionIf(t, slices.Contains(gotProbed, serviceA), "git.review ran on directory with symlink .git: %v", gotProbed)
 		if a := autoReviewOf(s, todo.ID); a.State != autoFailed || a.Error != whyReviewUnknown {
 			t.Fatalf("got %+v, want failed with %q", a, whyReviewUnknown)
 		}
@@ -666,9 +653,7 @@ func TestAutoReviewNonGitParentDepth1ChildRepo(t *testing.T) {
 				t.Fatalf("snapshot = %v, want %q", n.snapshots, serviceA)
 			}
 			a := autoReviewOf(s, todo.ID)
-			if a.RepoRoot != serviceA || len(a.OtherRepos) != 0 {
-				t.Fatalf("auto review = %+v", a)
-			}
+			failSupervisionIf(t, a.RepoRoot != serviceA || len(a.OtherRepos) != 0, "auto review = %+v", a)
 			n.answer(f, a.SessionID, "No findings.\n<review-findings count=\"0\" blocking=\"0\"/>")
 			s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
 			if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || v.AutoReview.State != autoClean {
@@ -766,14 +751,10 @@ func TestAutoReviewNonGitParentMultiRepoDeterministic(t *testing.T) {
 			t.Fatalf("snapshot = %v, want primary repo %q", n.snapshots, serviceB)
 		}
 		a := autoReviewOf(s, todo.ID)
-		if a.RepoRoot != serviceB || !slices.Equal(a.OtherRepos, []string{"service-a"}) {
-			t.Fatalf("multi-repo metadata = %+v", a)
-		}
+		failSupervisionIf(t, a.RepoRoot != serviceB || !slices.Equal(a.OtherRepos, []string{"service-a"}), "multi-repo metadata = %+v", a)
 		starts := startsOf(f)
 		prompt, _ := starts[len(starts)-1]["prompt"].(string)
-		if !strings.Contains(prompt, "service-b") || !strings.Contains(prompt, "service-a") {
-			t.Fatalf("reviewer prompt should note primary and sibling repo:\n%s", prompt)
-		}
+		failSupervisionIf(t, !strings.Contains(prompt, "service-b") || !strings.Contains(prompt, "service-a"), "reviewer prompt should note primary and sibling repo:\n%s", prompt)
 
 		n.answer(f, a.SessionID, "没有阻断问题。\n<review-findings count=\"0\" blocking=\"0\"/>")
 		s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
@@ -946,9 +927,7 @@ func TestAutoReviewNonGitParentSymlinkEscapeRejected(t *testing.T) {
 		gotProbed := slices.Clone(probed)
 		f.mu.Unlock()
 		for _, p := range gotProbed {
-			if strings.Contains(p, "escape") || strings.Contains(p, "outside") {
-				t.Fatalf("probed escaping/traversal child %q", p)
-			}
+			failSupervisionIf(t, strings.Contains(p, "escape") || strings.Contains(p, "outside"), "probed escaping/traversal child %q", p)
 		}
 		if a := autoReviewOf(s, todo.ID); a.State != autoSkipped {
 			t.Fatalf("expected autoSkipped, got %+v", a)
@@ -1041,9 +1020,7 @@ func TestAutoReviewPureNonCodeTaskSkipsGracefully(t *testing.T) {
 
 	cur := todoNow(s, todo.ID)
 	a := autoReviewOf(s, todo.ID)
-	if a.State != autoSkipped || a.Error != "" {
-		t.Fatalf("pure non-code auto review = %+v, want state=%q error=\"\"", a, autoSkipped)
-	}
+	failSupervisionIf(t, a.State != autoSkipped || a.Error != "", "pure non-code auto review = %+v, want state=%q error=\"\"", a, autoSkipped)
 	if len(n.snapshots) != 0 || len(startsOf(f)) != 1 {
 		t.Fatalf("unexpected snapshot/start: snapshots=%v starts=%d", n.snapshots, len(startsOf(f)))
 	}
@@ -1053,9 +1030,7 @@ func TestAutoReviewPureNonCodeTaskSkipsGracefully(t *testing.T) {
 	waitFor(t, "supervisor notice without failure banner", func() bool { return len(f.notices()) == 1 })
 	msg := f.notices()[0]
 	for _, banned := range []string{"not a Git repository", "没评审成", "读不到这次的改动"} {
-		if strings.Contains(msg, banned) {
-			t.Fatalf("supervisor notice polluted with %q:\n%s", banned, msg)
-		}
+		failSupervisionIf(t, strings.Contains(msg, banned), "supervisor notice polluted with %q:\n%s", banned, msg)
 	}
 }
 
@@ -1304,7 +1279,5 @@ func TestAutoReviewRepoHelpersAndClone(t *testing.T) {
 		t.Fatalf("runs_started = %v, want 1 (autoSkipped must not increment runs_started)", cell["runs_started"])
 	}
 	byResult, _ := cell["by_result"].(map[string]int)
-	if byResult[autoClean] != 1 || byResult[autoSkipped] != 1 {
-		t.Fatalf("by_result = %+v", byResult)
-	}
+	failSupervisionIf(t, byResult[autoClean] != 1 || byResult[autoSkipped] != 1, "by_result = %+v", byResult)
 }
