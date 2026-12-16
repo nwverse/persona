@@ -60,6 +60,15 @@ export function mentionsIn(text: string, members: readonly CollabMember[]): Mess
   return out;
 }
 
+// Keep private Ensemble addresses in bindings, even when a label includes the address.
+function memberLabel(member: CollabMember | undefined, fallback = "") {
+  if (member?.binding?.endpoint_kind !== "ensemble_relay") return member?.display_name ?? fallback;
+  const name = member.display_name?.trim();
+  const id = member.binding.conversation_id;
+  if (!name || (id && name.includes(id))) return t("messages.kind_agent");
+  return name;
+}
+
 const RUN_STATUS: Record<string, () => string> = {
   queued: () => t("messages.collab_run_queued"),
   running: () => t("messages.collab_run_running"),
@@ -256,7 +265,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
             {failure && <span className="text-red">{failure}</span>}
             {run?.active_turn && (
               <span className="truncate font-medium text-ink">
-                {t("messages.collab_turn_holder", { name: byId.get(run.active_turn.speaker_id)?.display_name ?? run.active_turn.speaker_id })}
+                {t("messages.collab_turn_holder", { name: memberLabel(byId.get(run.active_turn.speaker_id), run.active_turn.speaker_id) })}
               </span>
             )}
             {approval && (
@@ -378,6 +387,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
             <div className="mb-1.5 flex max-h-24 flex-wrap items-center gap-1.5 overflow-y-auto sm:max-h-32"
               role="group" aria-label={t("messages.collab_mention_hint")} data-ui-placement={MESSAGES_COLLABORATION_MENTIONS}>
               {mentionable.map((m) => {
+                const name = memberLabel(m);
                 const label = turnLabel(m.participant_id);
                 const current = label && run?.active_turn?.speaker_id === m.participant_id;
                 return (
@@ -385,12 +395,12 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
                   <button
                     key={m.participant_id}
                     type="button"
-                    title={m.display_name}
+                    title={name}
                     onClick={() => mention(m.participant_id)}
                     className={cx("inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full px-2 py-1 text-submeta hover:bg-accent-tint",
                       current ? "bg-accent-tint" : "bg-field")}
                   >
-                    <span className="truncate font-medium text-ink">{m.display_name}</span>
+                    <span className="truncate font-medium text-ink">{name}</span>
                     <span className="max-w-32 truncate text-ink-2">@{m.participant_id}</span>
                     {label && <Pill size="sm" className="shrink-0" tone={current ? "accent" : undefined}>{label}</Pill>}
                   </button>
@@ -410,7 +420,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
                   align="left"
                   items={mentionable.map((m) => ({
                     key: m.participant_id,
-                    label: m.display_name,
+                    label: memberLabel(m),
                     detail: [`@${m.participant_id}`, turnLabel(m.participant_id)].filter(Boolean).join(" · "),
                     onSelect: () => mention(m.participant_id),
                   }))}
@@ -466,6 +476,7 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
   const [relaying, setRelaying] = useState(false);
   const cancel = () => { if (!relaying) setRelay(null); };
   const [relayedTo, setRelayedTo] = useState<string>();
+  const relayName = member ? memberLabel(member) : t("messages.kind_agent");
   const target = canWrite && canRelay && member?.binding?.endpoint_kind === "ensemble_relay"
     ? member.binding.conversation_id : undefined;
   // Navigate only on request. A send receipt does not identify a reply in the private conversation.
@@ -487,7 +498,7 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
   return (
     <div data-testid={`collab-msg-${m.id}`} className={cx("flex flex-col gap-1", m.sender_kind === "human" && "items-end")}>
       <div className="flex flex-wrap items-center gap-1.5 text-submeta text-ink-3">
-        <span className="font-medium text-ink-2">{m.sender_name || member?.display_name || m.sender_id}</span>
+        <span className="font-medium text-ink-2">{m.kind === "relay_draft" ? relayName : m.sender_name || member?.display_name || m.sender_id}</span>
         {member && ROLE[member.role] && <Pill size="sm">{ROLE[member.role]()}</Pill>}
         {m.kind === "handoff" && <Pill size="sm" tone="accent">{t("messages.collab_handoff")}</Pill>}
         {m.run_id && (
@@ -509,7 +520,7 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
           {annotations.map((a) => (
             <li key={a.id} className="text-submeta text-ink-3">
               <span className="font-medium text-ink-2">{(NOTE[a.kind] ?? NOTE.comment)()}</span>
-              {" · "}{members.get(a.actor_id)?.display_name ?? a.actor_id}{": "}{a.text}
+              {" · "}{memberLabel(members.get(a.actor_id), a.actor_id)}{": "}{a.text}
             </li>
           ))}
         </ul>
@@ -565,7 +576,7 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
           <span role="status" className="flex flex-wrap items-center gap-2 text-submeta text-ink-2">
             {t("messages.collab_relay_sent")}
             <CollabRouteConfirm key={target} to={agentChat}
-              prompt={t("messages.collab_relay_prompt", { name: member?.display_name ?? m.sender_id })}
+              prompt={t("messages.collab_relay_prompt", { name: relayName })}
               label={t("messages.collab_open_relay")} />
           </span>
         ) :
@@ -585,14 +596,14 @@ function CollabRow({ message: m, member, members, groupId, onChanged, canWrite, 
                 .finally(() => setRelaying(false));
             }}
           >
-            <p className="break-all text-submeta text-ink-2">{t("messages.collab_relay_target", { target })}</p>
+            <p className="break-all text-submeta text-ink-2">{t("messages.collab_relay_target", { target: relayName })}</p>
             <textarea
               disabled={relaying}
               value={relay}
               onChange={(e) => setRelay(e.target.value)}
               rows={2}
-              placeholder={t("messages.collab_forward_placeholder", { name: member?.display_name ?? m.sender_id })}
-              aria-label={t("messages.collab_forward_placeholder", { name: member?.display_name ?? m.sender_id })}
+              placeholder={t("messages.collab_forward_placeholder", { name: relayName })}
+              aria-label={t("messages.collab_forward_placeholder", { name: relayName })}
               className="min-w-0 resize-none rounded-control bg-field px-3 py-2 text-tree-row text-ink outline-none placeholder:text-ink-3"
             />
             <div className="flex justify-end gap-2">

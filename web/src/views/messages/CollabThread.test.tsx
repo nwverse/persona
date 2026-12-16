@@ -276,20 +276,28 @@ describe("CollabThread", () => {
     expect(calls.some((c) => c.method === "POST")).toBe(false);
   });
 
-  it("exposes the actual relay destination and sends only the owner's manually entered summary", async () => {
+  it.each([
+    ["Verifier", "Verifier"],
+    ["  ", t("messages.kind_agent")],
+    ["Implementer · club:agents/review", t("messages.kind_agent")],
+  ])("labels the relay without exposing its address and sends only the approved summary (%s)", async (displayName, label) => {
     const d = groupDetail();
     const target = "club:agents/review";
-    d.members.push({ ...d.members[2], participant_id: "verifier", kind: "personal_agent", display_name: "Verifier",
+    d.active_run!.active_turn!.speaker_id = "verifier";
+    d.members.push({ ...d.members[2], participant_id: "verifier", kind: "personal_agent", display_name: displayName,
       binding: { endpoint_kind: "ensemble_relay", conversation_id: target } });
     d.messages.push({ ...d.messages[0], id: "draft", kind: "relay_draft", sender_id: "verifier", sender_kind: "personal_agent",
-      sender_name: "Verifier", text: "Do not forward automatically" });
+      sender_name: displayName, text: "Do not forward automatically" });
     stubCollabFetch(d);
     await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
     const row = host.querySelector('[data-testid="collab-msg-draft"]')!;
     expect(row.querySelector("a")).toBeNull();
     await act(async () => row.querySelector("button")!.click());
-    expect(row.textContent).toContain(target);
+    expect(row.querySelector("form p")?.textContent).toBe(t("messages.collab_relay_target", { target: label }));
+    expect(host.textContent).not.toContain(target);
     const field = row.querySelector("textarea")!;
+    expect(field.placeholder).toBe(t("messages.collab_forward_placeholder", { name: label }));
+    expect(field.getAttribute("aria-label")).toBe(field.placeholder);
     expect(field.value).toBe("");
     expect(calls.some((c) => c.method === "POST")).toBe(false);
     await act(async () => {
@@ -300,7 +308,8 @@ describe("CollabThread", () => {
     const sent = calls.filter((c) => c.method === "POST" && c.url.endsWith("/messages/draft/relay"));
     expect(sent.map((c) => JSON.parse(c.body!))).toEqual([{ text: "Approved summary" }]);
     expect(row.querySelector("form, textarea")).toBeNull();
-    expect(row.textContent).toContain(t("messages.collab_relay_prompt", { name: "Verifier" }));
+    expect(row.textContent).toContain(t("messages.collab_relay_prompt", { name: label }));
+    expect(host.textContent).not.toContain(target);
     const stay = row.querySelector("button")!;
     expect(stay.textContent).toBe(t("messages.collab_stay"));
     const currentURL = location.href;

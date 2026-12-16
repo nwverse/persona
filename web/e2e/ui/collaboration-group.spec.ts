@@ -364,13 +364,15 @@ for (const [theme, language, width] of screens) {
     await composer.press("Enter");
     const relay = page.getByTestId("collab-msg-relay");
     await relay.getByRole("button").click();
-    await expect(relay).toContainText(personal.id);
+    await expect(relay.locator("form p")).toContainText(personal.title);
+    await expect(relay).not.toContainText(personal.id);
     await expect(relay.getByRole("textbox")).toHaveValue("");
     expect(relayed).toEqual([]);
     await relay.getByRole("textbox").fill("Check the public headline");
     await page.screenshot({ path: info.outputPath("relay.png"), scale: "css" });
     await relay.getByRole("button", { name: /^(Send summary|发送摘要)$/ }).click();
     await expect(relay.getByRole("link")).toBeVisible();
+    await expect(relay.getByRole("link")).toHaveAttribute("href", "/messages/agent/" + encodeURIComponent(personal.id));
     expect(relayed).toEqual([{ text: "Check the public headline" }]);
     await expect(page.getByText(privateText)).toHaveCount(0);
     await relay.getByRole("link").click();
