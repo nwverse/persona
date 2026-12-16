@@ -677,6 +677,12 @@ func (s *Service) loadWaiting(ctx context.Context) bool {
 	}
 	// The joining as it is after they were read: a join kept for a newer generation was kept after that one began.
 	gen, owner, on := s.joinGen(), s.currentOwner(), s.joinsOn()
+	if on && owner == "" {
+		// Paired with joining on, the bot not connected yet: whose they are cannot be told, so none is taken for read,
+		// dropped or written over (read again once it is connected).
+		s.logf("meetingbot: the bot is not connected yet; the joins the owner picked are read once it is")
+		return false
+	}
 	now := s.clock()
 	dropped := 0
 	var waits []*keptJoin

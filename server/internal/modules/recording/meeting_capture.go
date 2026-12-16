@@ -267,6 +267,7 @@ func (c capturePort) LiveSnapshot(ctx context.Context, id string) (recordingwire
 		if rec.Conv.Capture != nil {
 			snap.CardMessageID = rec.Conv.Capture.CardMessageID
 			snap.CardChatID = rec.Conv.Capture.CardChatID
+			snap.Owner = rec.Conv.Capture.Owner
 		}
 	}
 	if rec.MinutesState == recordingwire.MinutesReady {

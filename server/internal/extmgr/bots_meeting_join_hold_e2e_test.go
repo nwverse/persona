@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/meetings"
 	"github.com/nwverse/persona/server/internal/meetingwire"
+	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
@@ -308,11 +309,17 @@ func (s *joinsReadFails) Setting(ctx context.Context, key string, out any) (bool
 // restartOverUnready is restartOver without waiting for the provider to be ready, its start running beside the test.
 func restartOverUnready(t *testing.T, world *joinE2EWorld, store Store) *joinE2EHub {
 	t.Helper()
+	return restartOverUnreadyOn(t, world, store, world.layer)
+}
+
+// restartOverUnreadyOn is restartOverUnready over the recordings layer (a stand-in for the world's).
+func restartOverUnreadyOn(t *testing.T, world *joinE2EWorld, store Store, layer recordinghost.Layer) *joinE2EHub {
+	t.Helper()
 	h := newTestManager(t)
 	h.cfg.dir, h.opts.Dir = world.dir, world.dir
 	h.secret = secretkey.NewWithFallback(filepath.Join(world.dir, "secret.key"))
 	h.store = store
-	h.opts.RecordingCapture = world.layer.Capture
+	h.opts.RecordingCapture = layer.Capture
 	a := withAssistant(h)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -325,4 +332,153 @@ func restartOverUnready(t *testing.T, world *joinE2EWorld, store Store) *joinE2E
 	h.larkMeetingJoinRoutes(routes)
 	go h.larkMeetingStart(ctx)
 	return &joinE2EHub{w: w, stop: cancel, routes: routes}
+}
+
+// A restart that cannot read the kept joins at first resumes a password meeting the bot was in only once it can: the
+// meeting's password is kept with them, and the meeting resumed without it is refused (121009) and lost, its hold let
+// go by the meetings layer at its next sweep (real Postgres, the real meeting service).
+func TestARestartThatCannotReadTheKeptJoinsResumesAPasswordMeetingWithItsPassword(t *testing.T) {
+	world := newJoinE2EWorld(t)
+	next := world.api.extra
+	world.api.mu.Lock()
+	world.api.extra = func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/open-apis/vc/v1/bots/join" {
+			var in map[string]any
+			_ = json.Unmarshal(body, &in)
+			ident, _ := in["join_identify"].(map[string]any)
+			if ident["meeting_no"] == "123456789" && in["password"] != "2468" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 121009, "msg": "password required"})
+				return true
+			}
+		}
+		return next(w, r, body)
+	}
+	world.api.mu.Unlock()
+	world.meetings.start("123456789")
+
+	before := newJoinE2EHub(t, world.database, world.dir, world.api, world.layer, true)
+	code, out := before.do(t, "POST", "/api/v1/meetings/lark/join", `{"meeting_no":"123 456 789","password":"2468"}`)
+	if code != http.StatusOK || out["state"] != "joined" {
+		t.Fatalf("the password meeting: %d %v", code, out)
+	}
+	recID := out["recording_id"].(string)
+	if kept := keptJoinsRaw(t, world.database); len(kept) != 1 {
+		t.Fatalf("kept before the restart: %v, want the meeting's password", kept)
+	}
+	before.stop()
+
+	store := &joinsReadFails{DB: world.database, once: true}
+	store.fail.Store(true)
+	hub := restartOverUnready(t, world, store)
+	defer hub.stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if !hub.w.h.larkMeeting().WaitRestored(ctx) {
+		t.Fatal("the restart never restored")
+	}
+	if held := hub.w.h.larkMeeting().MeetingProvider().Holds(t.Context(), meetingwire.MeetingJoinID(recID)); held != meetingwire.HoldInMeeting {
+		t.Fatalf("Holds(the password meeting) = %s after one failed read of the kept joins, want in_meeting", held)
+	}
+}
+
+// A start with joining on and the owner paired whose bot cannot connect yet (its app secret cannot be opened) cannot
+// tell whose the kept joins are: it keeps every one as it is, resumes nothing and stays unknown to the meetings layer,
+// rather than dropping them all as another owner's (real Postgres, the real meeting service).
+func TestAStartWithTheBotNotConnectedKeepsEveryKeptJoin(t *testing.T) {
+	world := newJoinE2EWorld(t)
+	before := newJoinE2EHub(t, world.database, world.dir, world.api, world.layer, true)
+	now := time.Now().UTC().Truncate(time.Second)
+	layer := before.w.h.meetings()
+	layer.SetClock(func() time.Time { return now })
+	if _, err := layer.Book(t.Context(), meetings.OwnerBooking(meetingwire.MeetingBookingRequest{
+		Provider: "feishu",
+		Input:    "111 111 111",
+		Start:    now.Add(2 * time.Minute),
+	})); err != nil {
+		t.Fatal(err)
+	}
+	layer.Sweep(t.Context())
+	if kept := keptJoinsRaw(t, world.database); len(kept) != 1 {
+		t.Fatalf("kept before the restart: %v, want the booking's wait", kept)
+	}
+	before.stop()
+
+	// The bot's settings read (joining on, the owner paired) but its app secret does not open with this key: the
+	// manager keeps no client for it.
+	h := newTestManager(t)
+	h.cfg.dir, h.opts.Dir = world.dir, world.dir
+	h.secret = secretkey.NewWithFallback(filepath.Join(t.TempDir(), "another-secret.key"))
+	h.store = world.database
+	h.opts.RecordingCapture = world.layer.Capture
+	_ = withAssistant(h)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h.startBots(ctx)
+	h.larkMeetingStart(ctx)
+
+	if kept := keptJoinsRaw(t, world.database); len(kept) != 1 {
+		t.Fatalf("kept after a start with the bot not connected: %v, want the wait as it was", kept)
+	}
+	p := h.larkMeeting().MeetingProvider()
+	if b := p.Binding(); b.State != meetingwire.BindingUnknown {
+		t.Fatalf("Binding with the bot not connected = %+v, want unknown", b)
+	}
+	if held := p.Holds(t.Context(), "any"); held != meetingwire.HoldUnknown {
+		t.Fatalf("Holds with the bot not connected = %s, want unknown", held)
+	}
+}
+
+// The Feishu-only join, the meetings join (Feishu and another provider) and a booking's hand-over, all at once, join
+// one meeting: the others are told the assistant is busy (real Postgres, the real meeting service).
+func TestEveryJoinRouteAndADueBookingAtOnceJoinOneMeeting(t *testing.T) {
+	world := newJoinE2EWorld(t)
+	newJoinE2EHub(t, world.database, world.dir, world.api, world.layer, true).stop()
+	other := &leavingProvider{secondProvider: &secondProvider{}}
+	hub := restartOver(t, world, world.database, withMeetingsProvider(other))
+	defer hub.stop()
+	hub.w.h.meetingsRoutes(hub.routes)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	layer := hub.w.h.meetings()
+	layer.SetClock(func() time.Time { return now })
+	if _, err := layer.Book(t.Context(), meetings.OwnerBooking(meetingwire.MeetingBookingRequest{
+		Provider: "feishu",
+		Input:    "111 111 111",
+		Start:    now.Add(20 * time.Minute),
+	})); err != nil {
+		t.Fatal(err)
+	}
+	layer.SetClock(func() time.Time { return now.Add(18 * time.Minute) }) // the booking is due
+	world.meetings.start("222222222")
+	world.meetings.start("333333333")
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	ask := func(path, body string, busy string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			code, out := hub.do(t, "POST", path, body)
+			if code != http.StatusOK || (out["state"] != "joined" && out["state"] != "waiting" && out["reason"] != busy) {
+				t.Errorf("%s %s: %d %v", path, body, code, out)
+			}
+		}()
+	}
+	ask("/api/v1/meetings/lark/join", `{"meeting_no":"222 222 222"}`, string(larkmeetingwire.LarkMeetingJoinReasonBotBusy))
+	ask("/api/v1/meetings/join", `{"provider":"feishu","input":"333 333 333"}`, "busy")
+	ask("/api/v1/meetings/join", `{"provider":"other","input":"444444444"}`, "busy")
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		layer.Sweep(t.Context())
+	}()
+	close(start)
+	wg.Wait()
+
+	if feishu, others := callsTo(world.api, "POST /open-apis/vc/v1/bots/join"), other.joined(); feishu+others != 1 {
+		t.Fatalf("Feishu was asked %d times and the other provider %d: one meeting at a time asks one", feishu, others)
+	}
 }

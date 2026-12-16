@@ -477,6 +477,7 @@ type fakeCapturePort struct {
 	artifactUpsert []recordingwire.ArtifactUpsert
 	cardIDs        map[string]recordingwire.CaptureCardID
 	cardChatIDs    map[string]recordingwire.CaptureChatID
+	owners         map[string]recordingwire.CaptureOwnerID
 	liveSegs       map[string][]recordingwire.LiveSegment
 	liveTopics     map[string][]recordingwire.LiveTopic
 	liveHighlights map[string][]recordingwire.LiveHighlight
@@ -498,6 +499,7 @@ func newFakeCapturePort(hubReady bool) *fakeCapturePort {
 		artifacts:      map[string][]recordingwire.Artifact{},
 		cardIDs:        map[string]recordingwire.CaptureCardID{},
 		cardChatIDs:    map[string]recordingwire.CaptureChatID{},
+		owners:         map[string]recordingwire.CaptureOwnerID{},
 		liveSegs:       map[string][]recordingwire.LiveSegment{},
 		liveTopics:     map[string][]recordingwire.LiveTopic{},
 		liveHighlights: map[string][]recordingwire.LiveHighlight{},
@@ -550,6 +552,10 @@ func (c *fakeCapturePort) Put(_ context.Context, id string, u recordingwire.Reco
 		} else {
 			c.cardChatIDs[id] = capCopy.CardChatID
 		}
+		if c.owners[id] == "" {
+			c.owners[id] = capCopy.Owner // kept once, never another (as the recordings keep it)
+		}
+		capCopy.Owner = c.owners[id]
 		c.actives[id] = recordingwire.ActiveCapture{
 			ID:            recordingwire.ID(id),
 			Revision:      u.Revision,
@@ -680,6 +686,7 @@ func (c *fakeCapturePort) LiveSnapshot(_ context.Context, id string) (recordingw
 		Artifacts:      slices.Clone(c.artifacts[id]),
 		CardMessageID:  c.cardIDs[id],
 		CardChatID:     c.cardChatIDs[id],
+		Owner:          c.owners[id],
 		Complete:       c.completed[id],
 		Stopped:        c.stopped[id],
 	}
@@ -701,6 +708,9 @@ func (c *fakeCapturePort) LiveSnapshot(_ context.Context, id string) (recordingw
 		}
 		if snap.CardChatID == "" {
 			snap.CardChatID = ac.Capture.CardChatID
+		}
+		if snap.Owner == "" {
+			snap.Owner = ac.Capture.Owner
 		}
 	}
 	return snap, nil

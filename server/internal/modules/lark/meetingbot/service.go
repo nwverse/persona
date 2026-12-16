@@ -172,26 +172,29 @@ type userSharedDocClient interface {
 	ReadSharedDocAsUser(ctx context.Context, userToken, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error)
 }
 
-// readSharedDocWithFallback reads a Feishu / Lark document with the bot's tenant token first.
-// When allowOwnerFallback is true (for documents or links captured in this meeting) and the bot
-// lacks access to a recognized document, it falls back once to the owner's read-only user access
-// token if already granted, reporting usedOwner=true so callers apply outward sensitivity filtering.
-// When allowOwnerFallback is false (arbitrary URLs), only the bot's own token is used.
-func (s *Service) readSharedDocWithFallback(ctx context.Context, client meetingClient, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken, allowOwnerFallback bool) (larkmeetingwire.SharedDoc, bool, error) {
+// readSharedDocWithFallback reads a Feishu / Lark document with the bot's tenant token first. When the bot lacks access
+// to a recognized document and asOwner says the owner's authorization may be used (asked right before it is: a
+// meeting's own owner while they may be told of it, sess.asOwner; a room's own say, readDocForRoom), it falls back once
+// to the owner's read-only user access token if already granted, reporting usedOwner=true so callers apply outward
+// sensitivity filtering. With asOwner nil (arbitrary URLs), only the bot's own token is used.
+func (s *Service) readSharedDocWithFallback(ctx context.Context, client meetingClient, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken, asOwner func() bool) (larkmeetingwire.SharedDoc, bool, error) {
 	doc, err := client.ReadSharedDoc(ctx, rawURL, objType, token)
 	if err == nil && (doc.Content != "" || doc.UnreadableReason == "" || (doc.ObjType == "" && doc.Token == "")) {
 		return doc, false, nil
 	}
-	if !allowOwnerFallback {
+	if asOwner == nil {
 		return doc, false, err
 	}
 	uc, hasUserClient := client.(userSharedDocClient)
 	gh, hasGrantHost := s.host.(ownerGrantHost)
-	if !hasUserClient || !hasGrantHost {
+	if !hasUserClient || !hasGrantHost || !asOwner() {
 		return doc, false, err
 	}
 	userTok, ok, tokErr := gh.OwnerMeetingToken(ctx, "")
 	if tokErr != nil || !ok || strings.TrimSpace(userTok) == "" {
+		return doc, false, err
+	}
+	if !asOwner() { // asked again: the token's refresh took its time
 		return doc, false, err
 	}
 	userDoc, uErr := uc.ReadSharedDocAsUser(ctx, userTok, rawURL, doc.ObjType, doc.Token)
@@ -213,7 +216,11 @@ func (s *Service) readDocForRoom(ctx context.Context, rawURL string, allowOwnerF
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, materialFetchTimeout)
 	defer cancel()
-	doc, usedOwner, err := s.readSharedDocWithFallback(fetchCtx, client, rawURL, "", "", allowOwnerFallback)
+	var asOwner func() bool // the room's own say, for no meeting's owner: the documents captured in its meeting
+	if allowOwnerFallback {
+		asOwner = func() bool { return true }
+	}
+	doc, usedOwner, err := s.readSharedDocWithFallback(fetchCtx, client, rawURL, "", "", asOwner)
 	if err != nil {
 		return recordingwire.CaptureDoc{URL: strings.TrimSpace(rawURL), UnreadableReason: classifyChatError("doc", err)}, true, nil
 	}
@@ -515,6 +522,11 @@ type restoreSteps struct {
 // a wait is gone because its record could not be read.
 func (s *Service) restore(ctx context.Context, steps *restoreSteps) bool {
 	on := s.joinsOn()
+	if on && s.currentOwner() == "" {
+		// Paired with joining on, the bot not connected yet (its client cannot be had): whose the kept joins are, and
+		// the meetings it was in, cannot be told. Nothing is dropped, revived or resumed until it is.
+		return false
+	}
 	if !steps.kept {
 		if on {
 			steps.kept = s.loadWaiting(ctx) // the joins that waited for their meeting before a restart wait again
@@ -523,10 +535,15 @@ func (s *Service) restore(ctx context.Context, steps *restoreSteps) bool {
 			steps.kept = true
 		}
 	}
+	if !steps.kept {
+		// The meetings the bot was in resume only once the kept joins are read: a password meeting's password is
+		// among them, and one resumed without it is refused and lost.
+		return false
+	}
 	if !steps.captures {
 		steps.captures = s.recoverActive(ctx)
 	}
-	if !steps.kept || !steps.captures {
+	if !steps.captures {
 		return false
 	}
 	if on {
@@ -633,7 +650,7 @@ func (s *Service) join(ctx context.Context, spec joinSpec) (string, error) {
 		placeholder.recordingID = spec.recordingID
 		placeholder.keepRecordingID = true
 	}
-	placeholder.forOwner(cardTo(ownerOpenID, ownerChatID), spec.keep) // its cards go to this owner only
+	placeholder.forOwner(cardTo(ownerOpenID, ownerChatID), spec.keep) // what is told of it goes to this owner only
 	if !s.reserveSlot(placeholder) {
 		return s.activeRecordingID(strings.TrimSpace(string(inv.MeetingID)), meetingNo), errJoinedAlready
 	}
@@ -705,6 +722,10 @@ func (s *Service) join(ctx context.Context, spec joinSpec) (string, error) {
 			defer s.wg.Done()
 			s.announce(runCtx, client, liveMeetingID, inv.InviterName, spec.keep)
 		}()
+		// The meeting is the owner's for good: its capture keeps whom it is for now, not only at the next upload.
+		if _, err := placeholder.uploadState(runCtx, false); err != nil {
+			s.logf("meetingbot: keeping whom the recording is for failed meeting_id=%s: %v", liveMeetingID, err)
+		}
 	}
 	placeholder.mu.Lock()
 	recID := placeholder.recordingID
@@ -1103,7 +1124,7 @@ func (s *Service) recoverActive(ctx context.Context) bool {
 	}
 	client, _, _, hostBotOpenID, ok := s.host.BotClient()
 	if !ok || client == nil {
-		return true
+		return false // paired with joining on, the bot not connected yet: resumed once it is
 	}
 	actives, err := capPort.ActiveCaptures(ctx, recordingwire.CaptureKindLark)
 	if err != nil {
@@ -1173,8 +1194,9 @@ func (s *Service) recoverOne(
 
 	sess := newSession(s, client, capPort, meetingNo, meetingID, topic)
 	sess.recordingID = string(ac.ID)
-	_, ownerOpenID, ownerChatID, _, _ := s.host.BotClient()
-	sess.forOwner(cardTo(ownerOpenID, ownerChatID), nil) // its cards go to the owner paired as it resumes only
+	// Whom the meeting was recorded for, as its capture keeps it, never the owner paired as it resumes: another owner
+	// (or one not known) is told nothing of it (toOwner).
+	sess.forOwner(string(ac.Capture.Owner), nil)
 	if !s.reserveSlot(sess) {
 		return
 	}

@@ -593,6 +593,48 @@ func TestCaptureCardPersistenceLiveSnapshotAndMinutesPushSuppression(t *testing.
 	}
 }
 
+// A capture keeps whom its meeting was recorded for once it is said, and never another: a later upload without it
+// keeps it, and one that says another owner changes nothing. The recordings going on and the live snapshot read it.
+func TestCaptureKeepsWhomItsMeetingIsForOnce(t *testing.T) {
+	h := newHubFixture(t)
+	ctx := context.Background()
+	cap := h.s.Capture()
+	started := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Second)
+
+	owner := func() (recordingwire.CaptureOwnerID, recordingwire.CaptureOwnerID) {
+		t.Helper()
+		actives, err := cap.ActiveCaptures(ctx, recordingwire.CaptureKindLark)
+		if err != nil || len(actives) != 1 {
+			t.Fatalf("ActiveCaptures = %+v, %v", actives, err)
+		}
+		snap, err := cap.LiveSnapshot(ctx, meetingRec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return actives[0].Capture.Owner, snap.Owner
+	}
+	put := func(rev int64, who recordingwire.CaptureOwnerID) {
+		t.Helper()
+		u := larkUpload(rev, started, false)
+		u.Capture.Owner = who
+		if _, err := cap.Put(ctx, meetingRec, u); err != nil {
+			t.Fatalf("Put %d: %v", rev, err)
+		}
+	}
+
+	put(1, "") // a pick not let in for good yet: not known
+	if a, s := owner(); a != "" || s != "" {
+		t.Fatalf("before it is said: %q, %q", a, s)
+	}
+	put(2, " ou_alice ")
+	for i, who := range []recordingwire.CaptureOwnerID{"", "ou_bob"} {
+		put(int64(3+i), who)
+		if a, s := owner(); a != "ou_alice" || s != "ou_alice" {
+			t.Fatalf("after an upload saying %q: %q, %q; want ou_alice kept", who, a, s)
+		}
+	}
+}
+
 func TestCaptureFeedSpeakingOffSuppliesFinalTextForEchoAndTimeline(t *testing.T) {
 	h := newHubFixture(t)
 	h.tr.set(func(f *fakeTranscriber) {

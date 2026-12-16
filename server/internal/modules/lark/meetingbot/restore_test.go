@@ -3,6 +3,7 @@ package meetingbot
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -103,3 +104,127 @@ type captureOf struct {
 }
 
 func (h *captureOf) Capture() recordingwire.Capture { return h.capture }
+
+// A restore whose read of the kept joins is slow and then fails, and whose listing of the recordings going on fails too,
+// is unknown to the meetings layer all the while (Binding and Holds), the kept joins read included while the recordings
+// cannot be listed; once both can be read, a join waiting for it (WaitRestored) has it read at once, and the wait kept
+// waits again, neither lost nor doubled.
+func TestARestoreStaysUnknownThroughFailedReadsAndRecoversOnce(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	feishu := newJoinFeishu(t)
+	feishu.joinErrCode = 121014 // not started
+
+	capFail := &activesFail{fakeCapturePort: newFakeCapturePort(true)}
+	capFail.fail.Store(true)
+
+	slowHit, slowGo := make(chan struct{}), make(chan struct{})
+	baseHost := newJoinHost(t, feishu.fakeFeishuServer, capFail.fakeCapturePort, t.Context())
+	baseHost.keep(t, []keptJoin{{Recording: "r-wait-1", MeetingNo: "111222333", Owner: "ou_owner", Since: now, GiveUpAt: now.Add(time.Hour)}})
+
+	host := &slowJoinsHost{
+		joinHost: baseHost,
+		capture:  capFail,
+		slowHit:  slowHit,
+		slowGo:   slowGo,
+	}
+	host.failSettings.Store(true)
+
+	svc := NewService(host)
+	svc.SetClock(func() time.Time { return now })
+	svc.SetJoinRetry(time.Hour) // no background noise
+
+	startDone := make(chan struct{})
+	go func() {
+		defer close(startDone)
+		svc.Start(t.Context())
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = svc.Wait(ctx)
+	})
+
+	// Wait until Start is blocked inside the slow Setting read.
+	<-slowHit
+	p := svc.MeetingProvider()
+	if b := p.Binding(); b.State != meetingwire.BindingUnknown {
+		t.Fatalf("Binding during slow read = %+v, want BindingUnknown", b)
+	}
+	if h := p.Holds(t.Context(), "r-wait-1"); h != meetingwire.HoldUnknown {
+		t.Fatalf("Holds during slow read = %s, want HoldUnknown", h)
+	}
+
+	// Release slow read (which fails), so Start finishes attempt 1 and launches restoreLater.
+	close(slowGo)
+	<-startDone
+	if b := p.Binding(); b.State != meetingwire.BindingUnknown {
+		t.Fatalf("Binding after failed loadWaiting = %+v, want BindingUnknown", b)
+	}
+	if h := p.Holds(t.Context(), "r-wait-1"); h != meetingwire.HoldUnknown {
+		t.Fatalf("Holds after failed loadWaiting = %s, want HoldUnknown", h)
+	}
+
+	// Allow loadWaiting to succeed, while ActiveCaptures STILL fails -> must remain Unknown!
+	host.failSettings.Store(false)
+	waitDone := make(chan bool, 1)
+	go func() {
+		waitDone <- svc.WaitRestored(t.Context())
+	}()
+
+	// Wait until loadWaiting has succeeded (joinsLoaded == true), while captures still fail.
+	waitUntil(t, "loadWaiting succeeds on retry", func() bool { return svc.joinsLoaded() })
+	if svc.restored.Load() {
+		t.Fatal("restored became true while ActiveCaptures is still failing")
+	}
+	if b := p.Binding(); b.State != meetingwire.BindingUnknown {
+		t.Fatalf("Binding while ActiveCaptures fails = %+v, want BindingUnknown", b)
+	}
+	if h := p.Holds(t.Context(), "r-wait-1"); h != meetingwire.HoldUnknown {
+		t.Fatalf("Holds while ActiveCaptures fails = %s, want HoldUnknown", h)
+	}
+
+	// Now allow ActiveCaptures to succeed and wake WaitRestored.
+	capFail.fail.Store(false)
+	select {
+	case svc.readAgain <- struct{}{}:
+	default:
+	}
+	if !<-waitDone {
+		t.Fatal("WaitRestored returned false after all reads recovered")
+	}
+	if b := p.Binding(); b.State != meetingwire.BindingReady {
+		t.Fatalf("Binding once restored = %+v, want BindingReady", b)
+	}
+	if h := p.Holds(t.Context(), "r-wait-1"); h != meetingwire.HoldWaiting {
+		t.Fatalf("Holds once restored = %s, want HoldWaiting", h)
+	}
+	if got := baseHost.kept(t); len(got) != 1 || got[0].Recording != "r-wait-1" {
+		t.Fatalf("kept joins corrupted or duplicated: %+v", got)
+	}
+}
+
+// slowJoinsHost is a host whose first read of the kept joins waits at slowHit until slowGo, and whose reads of them fail
+// while failSettings is set.
+type slowJoinsHost struct {
+	*joinHost
+	capture      recordingwire.Capture
+	failSettings atomic.Bool
+	once         sync.Once
+	slowHit      chan struct{}
+	slowGo       chan struct{}
+}
+
+func (h *slowJoinsHost) Capture() recordingwire.Capture { return h.capture }
+
+func (h *slowJoinsHost) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == joinsKey {
+		h.once.Do(func() {
+			close(h.slowHit)
+			<-h.slowGo
+		})
+		if h.failSettings.Load() {
+			return false, context.DeadlineExceeded
+		}
+	}
+	return h.joinHost.Setting(ctx, key, out)
+}

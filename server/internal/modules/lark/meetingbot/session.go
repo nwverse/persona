@@ -50,10 +50,13 @@ type session struct {
 	pageToken     string
 	cardMessageID string
 	cardChatID    string
-	// owner is whom the session's cards go to (cardTo): the owner paired when the bot joined, or resumed, the meeting.
+	// owner is whom the meeting is recorded for (cardTo), fixed when the session is made: the owner paired when the bot
+	// joined it, or the one its recording's capture keeps (a recovery, or a recording going on already; "" not known).
+	// Everything told about the meeting goes to them only, and only while they are the owner paired (toOwner). The
+	// capture keeps it once the meeting is theirs for good (admit nil: buildUploadLocked).
 	owner string
 	// admit is the keep of the pick that joined the meeting (joinsFor) until join let the bot in for good (letIn); nil
-	// for an invite or a recovery. While it says false no new card is posted (mayPost).
+	// for an invite or a recovery. While it says false nothing about the meeting goes to the owner (toOwner).
 	admit       func() bool
 	attendees   []string
 	attendeeSet map[string]struct{}
@@ -149,33 +152,41 @@ func newSession(svc *Service, client meetingClient, capPort recordingwire.Captur
 	}
 }
 
-// cardOwner is whom the session's cards go to, and the keep of the pick that joined it while it is let in (nil after).
+// cardOwner is whom the session's meeting is recorded for, and the keep of the pick that joined it while it is let in
+// (nil after).
 func (sess *session) cardOwner() (string, func() bool) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	return sess.owner, sess.admit
 }
 
-// forOwner says whom the session is for: owner (cardTo), and the keep of the pick that joined it (nil none).
+// forOwner fixes whom the session is for when it is made: owner (cardTo), and the keep of the pick that joined it (nil
+// none).
 func (sess *session) forOwner(owner string, admit func() bool) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	sess.owner, sess.admit = owner, admit
 }
 
-// isFor reports whether the owner paired now (their open id) is the one the session is for: what the bot hears or is
-// shown in the meeting goes to nobody else.
-func (sess *session) isFor(ownerOpenID string) bool {
-	owner, _ := sess.cardOwner()
-	return owner == "" || owner == cardTo(ownerOpenID, "")
+// toOwner is the gate (Service.toOwner) for this session's meeting: its own owner, while the pick that joined it holds.
+func (sess *session) toOwner() (meetingClient, string, string, bool) {
+	owner, admit := sess.cardOwner()
+	return sess.svc.toOwner(owner, admit)
 }
 
-// letIn ends the pick's say over the session's cards once join let the bot in for good: a meeting the bot is in stays
-// until it ends, joining switched off since or not.
+// asOwner reports whether the owner's authorization may be used for this session's meeting now (toOwner).
+func (sess *session) asOwner() bool {
+	_, _, _, ok := sess.toOwner()
+	return ok
+}
+
+// letIn ends the pick's say over the session once join let the bot in for good: a meeting the bot is in stays until it
+// ends, joining switched off since or not. From then on the capture keeps whom it is for (the next upload).
 func (sess *session) letIn() {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	sess.admit = nil
+	sess.dirty = true
 }
 
 func (sess *session) seedFromActiveLocked(ac recordingwire.ActiveCapture, botOpenID, defaultTranscription, defaultAttendance string) {
@@ -206,6 +217,9 @@ func (sess *session) seedFromActiveLocked(ac recordingwire.ActiveCapture, botOpe
 	if ac.Capture.CardChatID != "" {
 		sess.cardChatID = string(ac.Capture.CardChatID)
 	}
+	// The recording's own owner, fixed when it began (none kept: not known, and nothing is told about it); never the
+	// one who joined it now.
+	sess.owner = string(ac.Capture.Owner)
 	if !ac.Capture.OwnerAskedAt.IsZero() && sess.recordingID != "" {
 		sess.svc.owners.seed(sess.recordingID) // the owner got this meeting's card before (owner_identity.go)
 	}
@@ -1162,6 +1176,7 @@ func (sess *session) buildUploadLocked(now time.Time, complete bool) recordingwi
 			JoinedAt:      sess.joinedAt,
 			CardMessageID: recordingwire.CaptureCardID(sess.cardMessageID),
 			CardChatID:    recordingwire.CaptureChatID(sess.cardChatID),
+			Owner:         sess.keptOwnerLocked(),
 			Participants:  sess.withoutRoomsLocked(sess.participants),
 		},
 	}
@@ -1172,6 +1187,16 @@ func (sess *session) buildUploadLocked(now time.Time, complete bool) recordingwi
 	u.SetRoom(sess.attendance)
 	sess.dirty = false
 	return u
+}
+
+// keptOwnerLocked is whom the capture keeps the meeting is for: its owner once the meeting is theirs for good (an
+// invite or a recovery at once, a pick once join let the bot in: admit nil), else none yet. A pick revoked before is
+// never kept as anyone's, so nothing about it is told after a restart either.
+func (sess *session) keptOwnerLocked() recordingwire.CaptureOwnerID {
+	if sess.admit != nil {
+		return ""
+	}
+	return recordingwire.CaptureOwnerID(sess.owner)
 }
 
 func (sess *session) uploadState(ctx context.Context, complete bool) (recordingwire.RecordingPut, error) {

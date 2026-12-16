@@ -402,6 +402,7 @@ func TestRealtimeRefusedAsksOwnerOnceAndConnectsAfterTap(t *testing.T) {
 	}
 	// A second session of the same meeting (a re-invite) sends no card: it waits for the same authorization.
 	second := newSession(svc, feishu.client(), capPort, "123123123", feishu.joinMeetingID, "Weekly Sync")
+	second.forOwner("ou_owner", nil)
 	second.realtime.setLife(ctx)
 	second.askOwnerOnce(second.recordingID)
 	if host.asked() != 1 || host.awaited() != 1 || len(feishu.ownerCards()) != 1 {

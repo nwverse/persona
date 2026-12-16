@@ -184,6 +184,11 @@ func (sess *session) realtimeAsOwner(ctx context.Context, meetingID, recordingID
 	if !ok || !ok2 {
 		return ep, false, errRealtimeRefused
 	}
+	if !sess.asOwner() {
+		// Joining is off, the meeting is another owner's (or not known) or its pick was revoked: the owner paired now
+		// is not asked for, and their token not used.
+		return ep, false, errRealtimeRefused
+	}
 	tok, have, err := grants.OwnerMeetingToken(ctx, "")
 	if err != nil {
 		sess.svc.logf("meetingbot: the owner's identity is unavailable meeting_id=%s recording=%s: %s",
@@ -194,10 +199,16 @@ func (sess *session) realtimeAsOwner(ctx context.Context, meetingID, recordingID
 		sess.noOwnerGrant(meetingID, recordingID)
 		return ep, false, errRealtimeRefused
 	}
+	if !sess.asOwner() {
+		return larkmeetingwire.RealtimeEndpoint{}, false, errRealtimeRefused
+	}
 	ep, err = uc.RealtimeEndpointAsUser(ctx, meetingID, tok)
 	if err != nil && userTokenGone(botcard.ErrorCode(err)) {
 		sess.svc.logf("meetingbot: the owner's token was refused meeting_id=%s recording=%s%s; refreshing",
 			meetingID, recordingID, formatRealtimeEndpointFailure(ep, err))
+		if !sess.asOwner() {
+			return larkmeetingwire.RealtimeEndpoint{}, true, errRealtimeRefused
+		}
 		var rerr error
 		tok, have, rerr = grants.OwnerMeetingToken(ctx, tok)
 		switch {
@@ -205,6 +216,9 @@ func (sess *session) realtimeAsOwner(ctx context.Context, meetingID, recordingID
 			return larkmeetingwire.RealtimeEndpoint{}, true, rerr
 		case !have: // the refresh was refused: the owner authorizes again, asked now rather than at the next probe
 			sess.noOwnerGrant(meetingID, recordingID)
+			return larkmeetingwire.RealtimeEndpoint{}, true, errRealtimeRefused
+		}
+		if !sess.asOwner() {
 			return larkmeetingwire.RealtimeEndpoint{}, true, errRealtimeRefused
 		}
 		ep, err = uc.RealtimeEndpointAsUser(ctx, meetingID, tok)
@@ -257,8 +271,8 @@ func (sess *session) askOwnerOnce(recordingID string) {
 		return
 	}
 	grants, ok := sess.svc.host.(ownerGrantHost)
-	if !ok {
-		return
+	if !ok || !sess.asOwner() {
+		return // nobody to ask for this meeting now (toOwner): asked again at the next probe
 	}
 	rt := &sess.realtime
 	rt.mu.Lock()
@@ -282,7 +296,7 @@ func (sess *session) askOwnerOnce(recordingID string) {
 	}
 	if !sess.svc.owners.claim(recordingID) {
 		// The owner was asked for this meeting already (before a restart, or by another session): wait for the same.
-		if grants.AwaitOwnerMeetingGrant(life, done) {
+		if sess.asOwner() && grants.AwaitOwnerMeetingGrant(life, done) {
 			sess.svc.logf("meetingbot: waiting for the owner's authorization asked earlier recording=%s", recordingID)
 		}
 		return
@@ -296,6 +310,9 @@ func (sess *session) askOwnerOnce(recordingID string) {
 				sess.svc.logf("meetingbot: keeping that the owner was asked failed recording=%s: %s", recordingID, errCategory(err))
 			}
 			cancel()
+		}
+		if !sess.asOwner() {
+			return // the owner paired now is not whom the meeting is for, or joining went off meanwhile: nobody is asked
 		}
 		link, err := grants.AskOwnerMeetingGrant(life, done)
 		if life.Err() != nil {
@@ -312,10 +329,6 @@ func (sess *session) askOwnerOnce(recordingID string) {
 
 // sendOwnerGrantCard sends the owner the card whose button authorizes Persona to hear the meeting as them.
 func (sess *session) sendOwnerGrantCard(ctx context.Context, recordingID, link string) {
-	_, ownerOpenID, _, _, ok := sess.svc.host.BotClient()
-	if !ok || ownerOpenID == "" || !sess.isFor(ownerOpenID) {
-		return // nobody to ask, or another owner than the one the bot joined this meeting for
-	}
 	lang := sess.svc.host.UserLang()
 	sess.mu.Lock()
 	title := sess.topic
@@ -327,6 +340,10 @@ func (sess *session) sendOwnerGrantCard(ctx context.Context, recordingID, link s
 		Markdown(botcard.EscapeMarkdown(i18n.T(lang, "botcard-meeting.owner_grant_body", i18n.Args{"title": title}))).
 		Buttons(botcard.LinkBtn(i18n.T(lang, "botcard-meeting.owner_grant_button"), link)).
 		Note(i18n.T(lang, "botcard-meeting.owner_grant_note"))
+	_, ownerOpenID, _, ok := sess.toOwner()
+	if !ok || ownerOpenID == "" {
+		return // nobody to ask: joining is off, the meeting is another owner's (or not known) or its pick was revoked
+	}
 	sendCtx, cancel := context.WithTimeout(ctx, cardCallTimeout)
 	defer cancel()
 	if _, _, err := sess.client.SendUser(sendCtx, ownerOpenID, botcard.TypeInteractive, card.JSON(), ownerGrantUUID(recordingID)); err != nil {

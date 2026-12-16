@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -209,6 +210,16 @@ func checkKeptRightBefore(t *testing.T, fset *token.FileSet, fn *ast.FuncDecl, a
 // Feishu or the recordings; the calls named alternatives are other branches of the same action, not calls before it.
 func checkRightBefore(t *testing.T, fset *token.FileSet, fn *ast.FuncDecl, action *ast.CallExpr, check string, alternatives ...string) {
 	t.Helper()
+	if !rightBefore(fn, action, []string{check}, remote, alternatives) {
+		t.Errorf("%s: %s does not ask %s right before it (after its last call to Feishu or the recordings)",
+			fset.Position(action.Pos()), fn.Name.Name, check)
+	}
+}
+
+// rightBefore reports whether fn calls one of checks before action, after every call of fn before action that reaches
+// Feishu, the recordings or the host (slow: a client's or a capture's method, or one named in slow); the calls named
+// alternatives are other branches of the same action, not calls before it.
+func rightBefore(fn *ast.FuncDecl, action *ast.CallExpr, checks []string, slow map[string]bool, alternatives []string) bool {
 	var lastKeep, lastRemote token.Pos
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		c, ok := n.(*ast.CallExpr)
@@ -227,57 +238,198 @@ func checkRightBefore(t *testing.T, fset *token.FileSet, fn *ast.FuncDecl, actio
 			name = f.Name
 		}
 		switch {
-		case name == check:
+		case slices.Contains(checks, name):
 			lastKeep = max(lastKeep, c.Pos())
 		case slices.Contains(alternatives, name):
-		case remote[name]:
+		case slow[name]:
 			lastRemote = max(lastRemote, c.Pos())
 		}
 		return true
 	})
-	if lastKeep == 0 || lastKeep < lastRemote {
-		t.Errorf("%s: %s does not ask %s right before it (after its last call to Feishu or the recordings)",
-			fset.Position(action.Pos()), fn.Name.Name, check)
-	}
+	return lastKeep != 0 && lastKeep > lastRemote
 }
 
-// A meeting's card goes only to the owner the bot joined it for, and a new one only while the pick that joined it
-// holds: every card the bot sends or updates, in any file, is sent by deliverCardLocked, which asks mayPost right
-// before each send (after the snapshot and the decoration took their time). What else the bot tells the owner of a
-// meeting it is in asks the session whom it is for (isFor).
-func TestEveryCardGoesOnlyToItsOwner(t *testing.T) {
-	fset, funcs := joinFuncs(t)
-	deliver := funcs["card.go:deliverCardLocked"].decl
-	if deliver == nil {
-		t.Fatal("no deliverCardLocked: the check looks at nothing")
+// toTheOwner are the calls that tell a meeting's owner something (on Feishu's client) or use their authorization for it.
+var toTheOwner = []string{"SendUser", "UpdateCard", "Send", "OwnerMeetingToken", "AskOwnerMeetingGrant",
+	"AwaitOwnerMeetingGrant", "RealtimeEndpointAsUser", "ReadSharedDocAsUser"}
+
+// ownerSlow are the calls that take time before a word to the owner: those that reach Feishu, the recordings or the
+// host, and the owner's authorization itself (its refresh).
+var ownerSlow = func() map[string]bool {
+	out := maps.Clone(remote)
+	for _, name := range []string{"OwnerMeetingToken", "AskOwnerMeetingGrant", "AwaitOwnerMeetingGrant", "MarkCaptureOwnerAsked",
+		"AskFromCaptions", "ReadSharedDoc", "ReadSharedDocAsUser", "RealtimeEndpointAsUser", "RealtimeEndpoint"} {
+		out[name] = true
 	}
-	sends := 0
+	return out
+}()
+
+// Everything the bot tells a meeting's owner, and every use of their authorization for it, passes one gate right before
+// it goes (toOwner, or asOwner around it): a meeting's card, its minutes and its wrap-up (all sent by deliverCardLocked),
+// an answer to a caption, the card asking the owner to authorize, their token for the live audio, and their token for a
+// document shared in the meeting. The gate fails closed (TestTheOwnerGateFailsClosed): the meeting's own owner, known,
+// paired now, joining on and its pick holding. Whom a meeting is for is fixed when its session is made: by the owner
+// paired as the bot joins it (join), or as its capture keeps it (a recovery, a recording going on), never the owner
+// paired later; a card sent without its session reads it from the capture too. This reads the package's code: a new
+// word to the owner, in any file, that goes around the gate, or a new place that says whom a meeting is for, fails here.
+func TestEveryWordToAMeetingsOwnerPassesOneGate(t *testing.T) {
+	fset, funcs := joinFuncs(t)
+	if funcs["card.go:toOwner"].decl == nil || funcs["card.go:deliverCardLocked"].decl == nil {
+		t.Fatal("no toOwner or deliverCardLocked: the check looks at nothing")
+	}
+	words, cards := 0, 0
 	for key, f := range funcs {
-		for _, name := range []string{"SendUser", "UpdateCard", "Send"} {
+		for _, name := range toTheOwner {
 			for _, c := range callsNamed(f.decl.Body, name) {
 				sel, ok := c.Fun.(*ast.SelectorExpr)
-				if !ok || receiverName(sel.X) != "client" {
-					continue // not a call to Feishu's client (a channel send, the bot's own chat)
+				if !ok {
+					continue
 				}
+				switch name {
+				case "SendUser", "UpdateCard", "Send":
+					if receiverName(sel.X) != "client" {
+						continue // not a call to Feishu's client (a channel send, the bot's own chat)
+					}
+				}
+				pos := fset.Position(c.Pos())
 				switch key {
-				case "card.go:deliverCardLocked":
-					sends++
-					checkRightBefore(t, fset, deliver, c, "mayPost", "SendUser", "UpdateCard", "Send")
 				case "meeting_join.go:tellOwnerJoinFailed", "meeting_provider.go:TellOwner":
-					// A pick's or a wait's word to the owner: TestEveryJoinActionIsChecked.
-				case "captions_ask.go:askCaption", "owner_identity.go:sendOwnerGrantCard":
-					if !before(f.decl, "isFor", c.Pos()) {
-						t.Errorf("%s: %s tells the owner without asking whom the meeting is for", fset.Position(c.Pos()), f.decl.Name.Name)
+					continue // a pick's or a wait's word to the owner: TestEveryJoinActionIsChecked
+				case "card.go:deliverCardLocked":
+					cards++
+					if !rightBefore(f.decl, c, []string{"toOwner"}, ownerSlow, []string{"SendUser", "UpdateCard", "Send"}) {
+						t.Errorf("%s: deliverCardLocked sends without asking toOwner right before", pos)
+					}
+				case "captions_ask.go:askCaption", "owner_identity.go:sendOwnerGrantCard", "owner_identity.go:realtimeAsOwner",
+					"owner_identity.go:askOwnerOnce", "service.go:readSharedDocWithFallback":
+					if !rightBefore(f.decl, c, []string{"toOwner", "asOwner"}, ownerSlow, nil) {
+						t.Errorf("%s: %s tells the owner or uses their authorization (%s) without asking the gate right before",
+							pos, f.decl.Name.Name, name)
 					}
 				default:
-					t.Errorf("%s: %s sends to the owner; only deliverCardLocked sends a meeting's card", fset.Position(c.Pos()), f.decl.Name.Name)
+					t.Errorf("%s: %s tells the owner or uses their authorization (%s) around the gate; add it to the gate's "+
+						"callers here, asking toOwner right before", pos, f.decl.Name.Name, name)
+				}
+				words++
+				// The owner told is the one the gate answered: it never reads the owner paired now itself.
+				if len(callsNamed(f.decl.Body, "BotClient")) > 0 {
+					t.Errorf("%s: %s reads the owner paired now itself (BotClient): take them from the gate", pos, f.decl.Name.Name)
 				}
 			}
 		}
 	}
-	if sends < 3 {
-		t.Errorf("deliverCardLocked sends %d ways; it sends a new card to the owner or their chat, or updates one", sends)
+	if cards < 3 || words < 10 {
+		t.Errorf("found %d card sends and %d words to the owner: the check looks at too little", cards, words)
 	}
+
+	// The gate is the only reader of the owner paired now for a word to a meeting's owner.
+	for key, f := range funcs {
+		if len(callsNamed(f.decl.Body, "ownerClient")) > 0 && key != "card.go:toOwner" {
+			t.Errorf("%s: %s asks ownerClient: a word to a meeting's owner goes through toOwner", fset.Position(f.decl.Pos()), key)
+		}
+	}
+
+	// A document read as the owner for a session's meeting is asked of that meeting's own gate (sess.asOwner, or a value
+	// taken from it); only a room reads for no meeting's owner.
+	for key, f := range funcs {
+		for _, c := range callsNamed(f.decl.Body, "readSharedDocWithFallback") {
+			if key == "service.go:readDocForRoom" {
+				continue
+			}
+			if !fromSessionGate(f.decl, c.Args[len(c.Args)-1]) {
+				t.Errorf("%s: %s reads a document as the owner without its meeting's gate (sess.asOwner)", fset.Position(c.Pos()), key)
+			}
+		}
+	}
+
+	// Whom a meeting is for is said only where its session is made, and kept only as it was then.
+	for key, f := range funcs {
+		for _, c := range callsNamed(f.decl.Body, "forOwner") {
+			switch key {
+			case "service.go:join": // a new meeting: the owner paired as the bot joins it
+			case "service.go:recoverOne":
+				if !mentionsCaptureOwner(c.Args[0]) {
+					t.Errorf("%s: recoverOne resumes a meeting for another owner than its capture keeps", fset.Position(c.Pos()))
+				}
+			default:
+				t.Errorf("%s: %s says whom a meeting is for: only join and recoverOne do", fset.Position(c.Pos()), key)
+			}
+		}
+		ast.Inspect(f.decl.Body, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok {
+				return true
+			}
+			for i, lhs := range as.Lhs {
+				sel, ok := lhs.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "owner" {
+					continue
+				}
+				var rhs ast.Expr
+				if i < len(as.Rhs) {
+					rhs = as.Rhs[i]
+				}
+				switch {
+				case key == "session.go:forOwner":
+				case key == "meeting_join.go:forOwnerLocked": // the picks' caches of the owner paired, no meeting's
+				case rhs != nil && (mentionsCaptureOwner(rhs) || isEmptyString(rhs)):
+				default:
+					t.Errorf("%s: %s sets whom a meeting is for from something else than its capture", fset.Position(as.Pos()), key)
+				}
+			}
+			return true
+		})
+	}
+}
+
+// fromSessionGate reports whether arg is the session's gate (sess.asOwner), nil, or a variable of fn assigned only those.
+func fromSessionGate(fn *ast.FuncDecl, arg ast.Expr) bool {
+	isGate := func(x ast.Expr) bool {
+		if id, ok := x.(*ast.Ident); ok && id.Name == "nil" {
+			return true
+		}
+		sel, ok := x.(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == "asOwner"
+	}
+	if isGate(arg) {
+		return true
+	}
+	id, ok := arg.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	assigned, only := 0, true
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for i, lhs := range as.Lhs {
+			if l, ok := lhs.(*ast.Ident); ok && l.Name == id.Name && i < len(as.Rhs) {
+				assigned++
+				only = only && isGate(as.Rhs[i])
+			}
+		}
+		return true
+	})
+	return assigned > 0 && only
+}
+
+// mentionsCaptureOwner reports whether x reads a capture's (or its snapshot's) Owner.
+func mentionsCaptureOwner(x ast.Expr) bool {
+	found := false
+	ast.Inspect(x, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "Owner" {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+func isEmptyString(x ast.Expr) bool {
+	lit, ok := x.(*ast.BasicLit)
+	return ok && lit.Value == `""`
 }
 
 // receiverName is the last name of a call's receiver: client for sess.client, capPort for capPort.

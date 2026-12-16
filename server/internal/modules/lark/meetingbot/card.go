@@ -38,8 +38,9 @@ type cardRecord struct {
 	finalVersion       int
 	targetFinalVersion int
 	gone               bool
-	// owner is whom the recording's cards go to (cardTo): the owner its meeting was joined for, from its session.
-	// None is ever posted to or updated for another owner paired since ("" unknown: a recording of before a restart).
+	// owner is whom the recording was made for (cardTo), as its capture keeps it: what a card sent without its session
+	// (the minutes, a meeting found ended at a restart) goes to, read from the capture by whoever sends it ("" not
+	// known: nothing is sent). A session's cards go to the session's own owner (toOwner).
 	owner string
 }
 
@@ -168,28 +169,27 @@ func cardTo(ownerOpenID, ownerChatID string) string {
 	return ""
 }
 
-// errCardWithheld: the card may not go to the owner paired now (mayPost); nothing was sent.
+// errCardWithheld: the card may not go to the owner paired now (toOwner); nothing was sent.
 var errCardWithheld = errors.New("the card is not for the owner paired now")
 
-// mayPost reports whether rec's card may be posted or updated for to, the owner paired now, read right before it is
-// sent: never for another owner than the one its meeting was joined for (rec.owner, taken from sess), and never a new
-// one while the pick that joined the meeting is revoked and not let in for good (sess's admit: joinsFor). Caller holds
-// rec.mu.
-func (s *Service) mayPost(rec *cardRecord, sess *session, to string) bool {
-	if sess != nil {
-		owner, admit := sess.cardOwner()
-		if rec.owner == "" {
-			rec.owner = owner
-		}
-		if rec.messageID == "" && admit != nil && !admit() {
-			return false
-		}
+// toOwner is the one gate every word to a meeting's owner passes, and every use of their authorization for it, right
+// before it goes (TestEveryWordToAMeetingsOwnerPassesOneGate): its card, its minutes, its wrap-up, an answer to a
+// caption, the card asking them to authorize, and their token. It answers the bot's client and the owner paired now
+// only while joining meetings is on and an owner is paired (ownerClient), owner (whom the meeting was recorded for,
+// fixed when it began and kept in its capture) is known and is the one paired now, and admit (the keep of the pick that
+// joined the meeting, until join let the bot in for good; nil none) still holds. Anything else fails closed: an owner
+// not known is never taken to be the one paired now.
+func (s *Service) toOwner(owner string, admit func() bool) (meetingClient, string, string, bool) {
+	client, ownerOpenID, ownerChatID, ok := s.ownerClient()
+	if !ok || owner == "" || owner != cardTo(ownerOpenID, ownerChatID) || (admit != nil && !admit()) {
+		return nil, "", "", false
 	}
-	return rec.owner == "" || rec.owner == to
+	return client, ownerOpenID, ownerChatID, true
 }
 
-// deliverCardLocked sends a new card (when rec.messageID == "") or updates the existing card in place, while it may
-// (mayPost: asked right before each send). Caller must hold rec.mu.
+// deliverCardLocked sends a new card (when rec.messageID == "") or updates the existing card in place, to the owner the
+// meeting was recorded for while they may have it (toOwner: asked right before each send): sess's own owner, or with no
+// session the owner rec says its capture keeps. Caller must hold rec.mu.
 func (s *Service) deliverCardLocked(
 	ctx context.Context,
 	rec *cardRecord,
@@ -201,7 +201,11 @@ func (s *Service) deliverCardLocked(
 	if rec.gone {
 		return false, false, nil
 	}
-	if _, _, _, ok := s.ownerClient(); !ok {
+	owner, admit := rec.owner, (func() bool)(nil)
+	if sess != nil {
+		owner, admit = sess.cardOwner()
+	}
+	if _, _, _, ok := s.toOwner(owner, admit); !ok {
 		return false, false, nil
 	}
 
@@ -217,8 +221,8 @@ func (s *Service) deliverCardLocked(
 
 	sendOrUpdate := func(payload string) (string, string, error) {
 		// The owner as it is now, after the snapshot and the decoration took their time: their card or none.
-		client, ownerOpenID, ownerChatID, ok := s.ownerClient()
-		if !ok || !s.mayPost(rec, sess, cardTo(ownerOpenID, ownerChatID)) {
+		client, ownerOpenID, ownerChatID, ok := s.toOwner(owner, admit)
+		if !ok {
 			return "", "", errCardWithheld
 		}
 		if rec.messageID != "" {
@@ -554,6 +558,7 @@ func (s *Service) updateRecoveredEndedCard(
 	if rec.chatID == "" {
 		rec.chatID = string(ac.Capture.CardChatID)
 	}
+	rec.owner = string(ac.Capture.Owner) // whom the meeting was recorded for, as its capture keeps it
 
 	state := larkmeetingwire.MeetingCardEnded
 	if hasSpeech {
@@ -628,16 +633,27 @@ func (s *Service) OnMinutesReady(ctx context.Context, rec recordingwire.Recordin
 	if version > card.targetFinalVersion {
 		card.targetFinalVersion = version
 	}
-	if card.messageID == "" && rec.Conv != nil && rec.Conv.Capture != nil {
-		card.messageID = string(rec.Conv.Capture.CardMessageID)
-		card.chatID = string(rec.Conv.Capture.CardChatID)
+	// Whom the meeting was recorded for, as its capture keeps it (never the session's memory, nor the owner paired now):
+	// with none known, nothing is sent.
+	card.owner = ""
+	if rec.Conv != nil && rec.Conv.Capture != nil {
+		card.owner = string(rec.Conv.Capture.Owner)
+		if card.messageID == "" {
+			card.messageID = string(rec.Conv.Capture.CardMessageID)
+			card.chatID = string(rec.Conv.Capture.CardChatID)
+		}
 	}
-	if card.messageID == "" && capPort != nil {
+	if (card.owner == "" || card.messageID == "") && capPort != nil {
 		snapCtx, cancel := context.WithTimeout(ctx, cardPersistTimeout)
-		if snap, err := capPort.LiveSnapshot(snapCtx, recID); err == nil && snap.CardMessageID != "" {
-			card.messageID = string(snap.CardMessageID)
-			if card.chatID == "" {
-				card.chatID = string(snap.CardChatID)
+		if snap, err := capPort.LiveSnapshot(snapCtx, recID); err == nil {
+			if card.owner == "" {
+				card.owner = string(snap.Owner)
+			}
+			if card.messageID == "" && snap.CardMessageID != "" {
+				card.messageID = string(snap.CardMessageID)
+				if card.chatID == "" {
+					card.chatID = string(snap.CardChatID)
+				}
 			}
 		}
 		cancel()

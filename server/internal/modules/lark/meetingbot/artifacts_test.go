@@ -685,6 +685,7 @@ func TestPersistChatMaterialOwnerTokenFallbackRestrictedToOwnerSender(t *testing
 		capture:     capPort,
 		recordingID: "rec_chat_owner_gate",
 		meetingID:   "7000999",
+		owner:       "ou_owner",
 		startedAt:   baseTime,
 		clock:       newCaptionClock(baseTime),
 	}

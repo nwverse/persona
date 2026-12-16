@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,4 +180,150 @@ func sentPayloads(api *fakeOpenAPI) []map[string]any {
 		}
 	}
 	return out
+}
+
+// The minutes of a meeting go only to the owner it was recorded for, without a restart too: Alice's pick is revoked
+// while its card's snapshot is read (she unpaired), so no card of it was ever posted; Bob pairs, and the minutes of
+// Alice's recording are ready. They are Alice's, as its capture keeps it, and Bob is told nothing (real Postgres, the
+// real meeting service).
+func TestAMeetingsMinutesGoOnlyToTheOwnerItWasRecordedFor(t *testing.T) {
+	world := newJoinE2EWorld(t)
+	layer := &snapshotsPaused{Layer: world.layer}
+	first := layer.pause(1)
+	hub := newJoinE2EHub(t, world.database, world.dir, world.api, layer, true)
+	defer hub.stop()
+	p := hub.w.h.larkMeeting().MeetingProvider()
+	eventually(t, 5*time.Second, "the provider ready for Alice", func() bool {
+		return p.Binding().State == meetingwire.BindingReady
+	})
+	b := p.Binding()
+
+	const recID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+	world.meetings.start("123456789")
+	joined := make(chan error, 1)
+	go func() {
+		_, err := p.Join(t.Context(), meetingwire.JoinOrder{Account: b.Account, Gen: b.Gen, JoinID: recID,
+			Meeting: "123456789", Title: "Alice's planning", Background: true})
+		joined <- err
+	}()
+	first.reached()
+	if err := hub.w.h.unpairBot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	first.release()
+	if err := <-joined; !errors.Is(err, meetingwire.ErrAccountChanged) {
+		t.Fatalf("Alice's pick after she unpaired: %v, want ErrAccountChanged", err)
+	}
+	eventually(t, 5*time.Second, "the bot left", func() bool {
+		return callsTo(world.api, "POST /open-apis/vc/v1/bots/leave") >= 1
+	})
+
+	sent := len(sentPayloads(world.api))
+	pairAnother(t, hub.w, "ou_bob")
+	eventually(t, 5*time.Second, "the provider ready for Bob", func() bool {
+		b := p.Binding()
+		return b.State == meetingwire.BindingReady && b.Account == "ou_bob"
+	})
+	minutes, ok := hub.w.h.larkMeeting().(interface {
+		OnMinutesReady(context.Context, recordingwire.Recording, recordingwire.Minutes) bool
+	})
+	if !ok {
+		t.Fatalf("%T takes no minutes", hub.w.h.larkMeeting())
+	}
+	minutes.OnMinutesReady(t.Context(), recordingwire.Recording{ID: recID, Device: recordingwire.DeviceLark, Title: "Alice's planning"},
+		recordingwire.Minutes{Version: 1, Title: "Alice's planning", Overview: &recordingwire.MinutesOverview{Headline: "Alice's numbers"}})
+	for _, m := range sentPayloads(world.api)[sent:] {
+		if m["msg_type"] == "interactive" {
+			t.Fatalf("a card of Alice's meeting went out after Bob paired: %v", m)
+		}
+	}
+}
+
+// A meeting the bot was in before a restart resumes for the owner its capture keeps, never the one paired as it
+// resumes: Alice's meeting had no card yet (Feishu refused it), the restart cannot list the recordings at first, and
+// meanwhile Alice unpairs and Bob pairs; the meeting resumes and Bob is shown nothing of it (real Postgres, the real
+// meeting service).
+func TestAMeetingResumedAfterARestartTellsOnlyItsOwnOwner(t *testing.T) {
+	world := newJoinE2EWorld(t)
+	var refuse atomic.Bool
+	refuse.Store(true)
+	next := world.api.extra
+	world.api.mu.Lock()
+	world.api.extra = func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/open-apis/im/v1/messages" && strings.Contains(string(body), `"interactive"`) && refuse.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 230001, "msg": "cannot send the card now"})
+			return true
+		}
+		return next(w, r, body)
+	}
+	world.api.mu.Unlock()
+
+	before := newJoinE2EHub(t, world.database, world.dir, world.api, world.layer, true)
+	world.meetings.start("123456789")
+	if code, out := before.do(t, "POST", "/api/v1/meetings/lark/join", `{"meeting_no":"123 456 789"}`); code != http.StatusOK || out["state"] != "joined" {
+		t.Fatalf("Alice's pick: %d %v", code, out)
+	}
+	before.stop() // the recording goes on, as kept
+	refuse.Store(false)
+
+	actives := &activesHeld{Layer: world.layer, hit: make(chan struct{}), go_: make(chan struct{})}
+	actives.fail.Store(true)
+	hub := restartOverUnreadyOn(t, world, world.database, actives)
+	defer hub.stop()
+	<-actives.hit // the restart lists the recordings going on
+	if err := hub.w.h.unpairBot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sent := len(sentPayloads(world.api))
+	pairAnother(t, hub.w, "ou_bob")
+	eventually(t, 5*time.Second, "Bob paired with joining on", func() bool { return hub.w.h.larkMeetingJoinOn() })
+	close(actives.go_)
+	eventually(t, 5*time.Second, "the first listing failed", func() bool { return actives.failed.Load() })
+	actives.fail.Store(false)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if !hub.w.h.larkMeeting().WaitRestored(ctx) {
+		t.Fatal("the restart never restored")
+	}
+	eventually(t, 5*time.Second, "the meeting resumed", func() bool {
+		return callsTo(world.api, "POST /open-apis/vc/v1/bots/join") >= 2
+	})
+	for _, m := range sentPayloads(world.api)[sent:] {
+		if m["receive_id"] == "ou_bob" {
+			t.Fatalf("Bob was shown Alice's meeting: %v", m)
+		}
+	}
+}
+
+// activesHeld is a recordings layer whose first listing of the recordings going on waits at hit until go_, and fails
+// while fail is set.
+type activesHeld struct {
+	recordinghost.Layer
+	fail   atomic.Bool
+	failed atomic.Bool
+	hit    chan struct{}
+	go_    chan struct{}
+	held   atomic.Bool
+}
+
+func (l *activesHeld) Capture() recordinghost.Capture {
+	return activesHeldCapture{Capture: l.Layer.Capture(), l: l}
+}
+
+type activesHeldCapture struct {
+	recordinghost.Capture
+	l *activesHeld
+}
+
+func (c activesHeldCapture) ActiveCaptures(ctx context.Context, kind recordingwire.CaptureKind) ([]recordingwire.ActiveCapture, error) {
+	if c.l.held.CompareAndSwap(false, true) {
+		close(c.l.hit)
+		<-c.l.go_
+	}
+	if c.l.fail.Load() {
+		c.l.failed.Store(true)
+		return nil, errors.New("the recordings going on cannot be listed now")
+	}
+	return c.Capture.ActiveCaptures(ctx, kind)
 }

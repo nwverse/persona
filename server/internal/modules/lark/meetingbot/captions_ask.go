@@ -282,10 +282,6 @@ func (sess *session) askCaption(ctx context.Context, asker captionAsker, recordi
 		sess.svc.logf("meetingbot: a caption question got no answer recording=%s state=%s reason=%s", recordingID, a.State, a.Error)
 		return
 	}
-	_, ownerOpenID, _, _, ok := sess.svc.host.BotClient()
-	if !ok || ownerOpenID == "" || !sess.isFor(ownerOpenID) {
-		return // nobody to ask, or another owner than the one the bot joined this meeting for
-	}
 	lang := sess.svc.host.UserLang()
 	sess.mu.Lock()
 	title := sess.topic
@@ -298,6 +294,10 @@ func (sess *session) askCaption(ctx context.Context, asker captionAsker, recordi
 		speaker = i18n.T(lang, "botcard-meeting.caption_someone")
 	}
 	msg := i18n.T(lang, "botcard-meeting.caption_answer", i18n.Args{"title": title, "speaker": speaker, "heard": c.text, "answer": answer})
+	_, ownerOpenID, _, ok := sess.toOwner()
+	if !ok || ownerOpenID == "" {
+		return // nobody to tell: joining is off, the meeting is another owner's (or not known) or its pick was revoked
+	}
 	sendCtx, cancelSend := context.WithTimeout(ctx, cardCallTimeout)
 	defer cancelSend()
 	if _, _, err := sess.client.SendUser(sendCtx, ownerOpenID, botcard.TypeText, botcard.TextContent(msg), "cap-"+captionAskID(recordingID, c.key)[:32]); err != nil {
