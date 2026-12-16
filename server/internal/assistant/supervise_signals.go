@@ -1993,6 +1993,9 @@ taskLoop:
 			}
 		}
 		for _, c := range s.taskAgentsIn(ctx, t, lists) {
+			if working {
+				break
+			}
 			c.State = c.FoldedState()
 			if silentRow(c) || upstreamRow(c) || unverifiedAgyTurn(c) {
 				continue
@@ -2024,7 +2027,7 @@ func (s *Service) matterReviewActive(t Todo, now time.Time) bool {
 	if v == nil {
 		return false
 	}
-	if v.AutoReviewRunning || (v.Waits != nil && v.Waits.CardlessToldAt == nil && (v.Waits.InteractionID != "" || now.Sub(v.Waits.At) < cardlessSettle)) || (v.decidedPark() != nil && v.decidedPark().DecidedTold.IsZero()) {
+	if v.AutoReviewRunning || (v.Waits != nil && v.Waits.CardlessToldAt == nil && (v.Waits.InteractionID != "" || now.Sub(v.Waits.At) < cardlessSettle)) || (v.decidedPark() != nil && v.decidedPark().DecidedTold.IsZero()) || (v.legacyOwnerPriorityReview() != nil && v.legacyOwnerPriorityReview().Decided == "" && v.legacyOwnerPriorityReview().RestateAt.IsZero()) {
 		return true
 	}
 	switch v.state(t) {

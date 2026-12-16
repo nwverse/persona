@@ -468,6 +468,7 @@ go server/internal/assistant/spaceretain core
 go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
 go server/internal/assistant/startops core
+go server/internal/assistant/startops/integration core
 go server/internal/assistant/suggestnext core
 go server/internal/assistant/supervisepure core
 go server/internal/assistant/supervisequeue core
@@ -543,6 +544,7 @@ go server/internal/assistant/turnchanges core
 go server/internal/assistant/turnread core
 go server/internal/assistant/turnrecovery core
 go server/internal/assistant/turnrecovery/integration core
+go server/internal/assistant/turnresume core
 go server/internal/assistant/uiplacements core
 go server/internal/assistant/uiplacements/uiplacementsadapt core
 go server/internal/assistant/uiplacements/uiplacementshttp core
@@ -784,6 +786,7 @@ go server/internal/node/toolpath core
 go server/internal/node/transcriptindex core
 go server/internal/node/transcripttail core
 go server/internal/node/tuisubmit core
+go server/internal/node/turnresume core
 go server/internal/node/usagezst core
 go server/internal/node/usagezst/zsttest core
 go server/internal/node/vizguard core
