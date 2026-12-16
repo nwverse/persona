@@ -2116,13 +2116,21 @@ class MergeVerifyRepoTests(unittest.TestCase):
         self.assertNotIn("also reproduces on base", res.stderr)
         self.assert_cleaned_up()
 
-        counts = mv._go_diagnostic_counts(
-            "# example.com/x\n"
-            "vet: /tmp/v/merge-verify-ab12/tree/server/a.go:3:5: undefined: y\n"
-            "internal/b/b.go:10:2: fmt.Printf format %d has arg \"s\" of wrong type string\n"
-        )
-        self.assertEqual(counts[("/tmp/v/<worktree>/server/a.go", "undefined: y")], 1)
-        self.assertEqual(counts[("internal/b/b.go", "fmt.Printf format %d has arg \"s\" of wrong type string")], 1)
+        # Go replays cached vet results for identical files, so base's vet may name the merged tree's copy.
+        with tempfile.TemporaryDirectory() as tmp:
+            merged_root = Path(tmp) / "tree/server"
+            base_root = Path(tmp) / "base-tree/server"
+            for d in (merged_root, base_root):
+                d.mkdir(parents=True)
+            msg = "fmt.Printf format %d has arg \"s\" of wrong type string"
+            merged = mv._go_diagnostic_counts(f"# example.com/x\ninternal/b/b.go:10:2: {msg}\n",
+                                              cwd=merged_root, roots=(merged_root, base_root))
+            base = mv._go_diagnostic_counts(f"../../tree/server/internal/b/b.go:12:2: {msg}\n"
+                                            f"vet: internal/c/c.go:3:5: undefined: y\n",
+                                            cwd=base_root, roots=(merged_root, base_root))
+            self.assertEqual(merged[("internal/b/b.go", msg)], 1)
+            self.assertEqual(base[("internal/b/b.go", msg)], 1)
+            self.assertEqual(base[("internal/c/c.go", "undefined: y")], 1)
 
     def test_nit_b_npm_lifecycle_failure_without_install_input_change_is_infra(self):
         """nit-b: an install-script failure (ELIFECYCLE) blocks the PR only when it changed web/package.json,

@@ -1580,14 +1580,40 @@ def _extract_vet_failure_rel_pkgs(output, mod_root):
 GO_DIAGNOSTIC_RE = re.compile(r"^(?:vet:\s+)?(\S+?\.go):\d+(?::\d+)?:\s*(.*)$")
 
 
-def _go_diagnostic_counts(output):
-    """Counter of `file.go:LINE:COL: message` diagnostics keyed by (file, message), ignoring positions (nit-c)."""
+def _go_diagnostic_counts(output, cwd=None, roots=()):
+    """Counter of `file.go:LINE:COL: message` diagnostics keyed by (file, message), ignoring positions (nit-c).
+
+    File paths are made relative to whichever of `roots` (the merged and base module roots) contains them, resolving
+    relative paths against `cwd`: Go replays cached vet results for identical files, so base's vet can name the merged
+    tree's copy (`../../tree/server/x.go`).
+    """
+    resolved_roots = []
+    for root_dir in roots:
+        try:
+            resolved_roots.append(Path(root_dir).resolve())
+        except OSError:
+            continue
     counts = Counter()
     for line in (output or "").splitlines():
         match = GO_DIAGNOSTIC_RE.match(line.strip())
-        if match:
-            path = gfc.TEMP_WORKTREE_RE.sub("<worktree>", match.group(1))
-            counts[(path, match.group(2).strip())] += 1
+        if not match:
+            continue
+        path = match.group(1)
+        key_path = None
+        if cwd is not None and resolved_roots:
+            try:
+                absolute = (Path(cwd) / path).resolve()
+            except OSError:
+                absolute = None
+            for root_dir in resolved_roots if absolute is not None else ():
+                try:
+                    key_path = absolute.relative_to(root_dir).as_posix()
+                    break
+                except ValueError:
+                    continue
+        if key_path is None:
+            key_path = gfc.TEMP_WORKTREE_RE.sub("<worktree>", path)
+        counts[(key_path, match.group(2).strip())] += 1
     return counts
 
 
@@ -1610,9 +1636,8 @@ def _vet_failure_reproduces_on_base(
     vet-red on base is not told the failure is base's (nit-c). Never exempts the failure and never converts a code
     refusal into a VerifyError.
     """
-    merged_diags = _go_diagnostic_counts(merged_output)
-    if not merged_diags:
-        return False
+    # check() merges into <temp_dir>/tree; the base worktree is <temp_dir>/base-tree.
+    merged_mod_root = Path(temp_dir) / "tree" if mod_dir == "." else Path(temp_dir) / "tree" / mod_dir
     remaining = deadline - time.monotonic()
     if remaining <= 10:
         return False
@@ -1626,6 +1651,10 @@ def _vet_failure_reproduces_on_base(
             worktrees_to_clean.append(bt)
         bt = base_tree_box[0]
         base_mod_root = bt if mod_dir == "." else bt / mod_dir
+        roots = (merged_mod_root, base_mod_root)
+        merged_diags = _go_diagnostic_counts(merged_output, cwd=merged_mod_root, roots=roots)
+        if not merged_diags:
+            return False
         if not (base_mod_root / "go.mod").is_file():
             return False
         failing_pkgs = _extract_vet_failure_rel_pkgs(merged_output, base_mod_root)
@@ -1652,7 +1681,7 @@ def _vet_failure_reproduces_on_base(
         )
         if code == 0 or gfc.is_toolchain_mismatch(base_out):
             return False
-        base_diags = _go_diagnostic_counts(base_out)
+        base_diags = _go_diagnostic_counts(base_out, cwd=base_mod_root, roots=roots)
         return all(base_diags[key] >= count for key, count in merged_diags.items())
     except (VerifyError, TimeoutError, OSError):
         return False
