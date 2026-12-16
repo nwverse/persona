@@ -34,13 +34,23 @@ func Evaluate(raw json.RawMessage, cwd string, external ExternalClassifier) Verd
 	return scope{rootHint: cwd}.evaluate(raw, cwd, external)
 }
 func (policy scope) evaluate(raw json.RawMessage, cwd string, external ExternalClassifier) Verdict {
+	return policy.evaluatePaths(raw, cwd, external, func(file string) bool { return workspaceFile(file, cwd) })
+}
+
+// SafeCard cannot inspect a remote filesystem. Require the node's proof for
+// loop paths and still check the expanded commands against the card policy.
+func SafeCard(raw json.RawMessage, cwd string, loopVerified bool) bool {
+	return scope{rootHint: cwd}.evaluatePaths(raw, cwd, nil, func(string) bool { return loopVerified }).Allowed
+}
+
+func (policy scope) evaluatePaths(raw json.RawMessage, cwd string, external ExternalClassifier, check func(string) bool) Verdict {
 	value, ok := shellread.InputCommand(raw, false)
 	var line string
 	syntax := Verdict{Code: "deny_shell_syntax", Subject: "Bash"}
 	if !ok || json.Unmarshal(value, &line) != nil {
 		return syntax
 	}
-	segments, ok := shellread.SplitPipeline(line, stdinStage)
+	segments, ok := shellread.CheckedPipeline(line, stdinStage, check)
 	if !ok {
 		return syntax
 	}
@@ -228,7 +238,11 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 	i := 0
 	for i < len(args) {
 		a := args[i]
-		if a == "--no-pager" || a == "-P" || a == "--no-optional-locks" || a == "--literal-pathspecs" {
+		if a == "--no-pager" || a == "-P" || a == "--no-optional-locks" ||
+			a == "--no-replace-objects" || a == "--literal-pathspecs" ||
+			a == "--no-literal-pathspecs" || a == "--no-lazy-fetch" || a == "--no-advice" ||
+			a == "--glob-pathspecs" || a == "--noglob-pathspecs" ||
+			a == "--icase-pathspecs" || a == "--bare" {
 			i++
 			continue
 		}
@@ -279,6 +293,9 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 		return false
 	}
 	switch sub {
+	case "version":
+		rest := args[i+1:]
+		return len(rest) == 0 || (len(rest) == 1 && rest[0] == "--build-options")
 	case "ls-remote":
 		for _, a := range args[i+1:] {
 			switch a {
@@ -324,6 +341,10 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 		return safeReadonlyGitWorktree(args[i+1:])
 	case "reflog":
 		return policy.safeReadonlyGitReflog(args[i+1:], curCwd)
+	case "submodule":
+		return policy.safeReadonlyGitSubmodule(args[i+1:], curCwd)
+	case "count-objects":
+		return safeReadonlyGitCountObjects(args[i+1:])
 	case "show", "diff", "diff-tree", "diff-index", "diff-files", "log", "status", "rev-parse", "rev-list", "merge-base", "ls-files", "ls-tree", "cat-file", "grep", "blame", "describe", "shortlog", "show-ref", "name-rev", "for-each-ref", "cherry":
 	default:
 		return false
@@ -557,7 +578,7 @@ func (policy scope) safeReadonlyGitBranch(args []string, curCwd string) bool {
 					return false
 				}
 				hasList = true
-			case "--all", "--remotes", "--verbose", "--show-current",
+			case "--all", "--remotes", "--verbose", "--show-current", "--quiet",
 				"--color", "--no-color", "--abbrev", "--no-abbrev",
 				"--column", "--no-column", "--ignore-case", "--omit-empty":
 			case "--merged", "--no-merged":
@@ -594,7 +615,7 @@ func (policy scope) safeReadonlyGitBranch(args []string, curCwd string) bool {
 				switch arg[j] {
 				case 'l':
 					hasList = true
-				case 'a', 'r', 'v', 'i':
+				case 'a', 'r', 'v', 'i', 'q':
 				default:
 					return false
 				}
@@ -630,7 +651,7 @@ func (policy scope) safeReadonlyGitTag(args []string, curCwd string) bool {
 					return false
 				}
 				hasList = true
-			case "--color", "--no-color", "--column", "--no-column", "--ignore-case":
+			case "--color", "--no-color", "--column", "--no-column", "--ignore-case", "--omit-empty":
 			case "--merged", "--no-merged":
 				hasList = true
 				if inline && val != "" && !policy.safeReadonlyGitArg(val, curCwd) {
@@ -738,8 +759,116 @@ func (policy scope) safeReadonlyGitRemote(args []string, curCwd string) bool {
 		}
 		return posCount == 1
 	}
+	if args[0] == "show" {
+		hasNoQuery := false
+		posCount := 0
+		afterEnd := false
+		for _, arg := range args[1:] {
+			if !afterEnd && arg == "--" {
+				afterEnd = true
+				continue
+			}
+			if !afterEnd && strings.HasPrefix(arg, "-") {
+				if arg != "-n" {
+					return false
+				}
+				hasNoQuery = true
+				continue
+			}
+			if !policy.safeReadonlyGitArg(arg, curCwd) {
+				return false
+			}
+			posCount++
+		}
+		return hasNoQuery && posCount == 1
+	}
 	for _, arg := range args {
 		if arg != "-v" && arg != "--verbose" {
+			return false
+		}
+	}
+	return true
+}
+
+func safeReadonlyGitCountObjects(args []string) bool {
+	for _, arg := range args {
+		switch arg {
+		case "-v", "--verbose", "-H", "--human-readable":
+		default:
+			if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+				return false
+			}
+			for j := 1; j < len(arg); j++ {
+				if arg[j] != 'v' && arg[j] != 'H' {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func isGitPlainDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (policy scope) safeReadonlyGitSubmodule(args []string, curCwd string) bool {
+	i := 0
+	for i < len(args) && (args[i] == "-q" || args[i] == "--quiet") {
+		i++
+	}
+	if i >= len(args) {
+		return false
+	}
+	sub := args[i]
+	if sub != "status" && sub != "summary" {
+		return false
+	}
+	afterEnd := false
+	for i++; i < len(args); i++ {
+		arg := args[i]
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "-") {
+			if sub == "status" {
+				switch arg {
+				case "-q", "--quiet", "--cached", "--recursive":
+				default:
+					return false
+				}
+				continue
+			}
+			switch {
+			case arg == "--cached", arg == "--files":
+			case arg == "-n", arg == "--summary-limit":
+				if i+1 >= len(args) || !isGitPlainDigits(args[i+1]) {
+					return false
+				}
+				i++
+			case strings.HasPrefix(arg, "-n") && len(arg) > 2:
+				if !isGitPlainDigits(arg[2:]) {
+					return false
+				}
+			case strings.HasPrefix(arg, "--summary-limit="):
+				if !isGitPlainDigits(strings.TrimPrefix(arg, "--summary-limit=")) {
+					return false
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		if !policy.safeReadonlyGitArg(arg, curCwd) {
 			return false
 		}
 	}
