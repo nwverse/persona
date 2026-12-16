@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+interface Gate { resolve: (v: unknown) => void; reject: (e: unknown) => void }
 const hub = vi.hoisted(() => ({
   calls: [] as string[],
   enabled: true,
@@ -15,6 +16,10 @@ const hub = vi.hoisted(() => ({
   detail: true,
   gaps: true,
   reconcile: true,
+  forbidden: false,
+  // When armed, the next outcomes list call returns a promise the test resolves/rejects by hand.
+  armed: false,
+  gates: [] as Gate[],
 }));
 
 vi.mock("../../lib/api", async (orig) => {
@@ -28,6 +33,12 @@ vi.mock("../../lib/api", async (orig) => {
         return Promise.resolve({ usage: DETAIL_FIXTURE });
       }
       if (path.startsWith("/usage/task-outcomes")) {
+        if (hub.armed) {
+          return new Promise((resolve, reject) => {
+            hub.gates.push({ resolve, reject });
+          });
+        }
+        if (hub.forbidden) return Promise.reject(new real.ApiError(403, "forbidden", {}));
         if (!hub.outcomes) return Promise.reject(new real.ApiError(404, "off", {}));
         return Promise.resolve({ usage: OUTCOMES_FIXTURE });
       }
@@ -126,6 +137,9 @@ beforeEach(() => {
   hub.outcomes = true;
   hub.detail = true;
   hub.gaps = true;
+  hub.forbidden = false;
+  hub.armed = false;
+  hub.gates = [];
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -156,6 +170,16 @@ describe("TaskOutcomesSection gate", () => {
     await vi.waitFor(() => expect(hub.calls).toContain("/usage/task-outcomes"));
     await act(async () => {});
     expect(host.querySelector("[data-task-outcomes]")).toBeNull();
+  });
+
+  it("keeps the permission error visible instead of hiding it as off or showing fake data", async () => {
+    hub.forbidden = true;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.textContent).toContain("任务效果读取失败"));
+    // The error path must not render any task rows or reconciliation.
+    expect(host.querySelector("[data-task-row]")).toBeNull();
+    expect(host.querySelector("[data-reconcile]")).toBeNull();
+    expect(hub.calls).toContain("/usage/task-outcomes");
   });
 });
 
@@ -197,5 +221,58 @@ describe("TaskOutcomesSection on", () => {
     await act(async () => openChip.click());
     expect(host.querySelector("[data-task-row=t_1]")).toBeNull();
     expect(host.querySelector("[data-task-row=t_2]")).not.toBeNull();
+  });
+
+  it("clears old tasks, metrics, gaps and the open detail when a window reload returns 403", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    // Open the detail so the stale dialog is part of the previous view.
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-task-row=t_1]")!.click());
+    await vi.waitFor(() => expect(document.querySelector("[role=dialog] [data-task-detail]")).not.toBeNull());
+
+    // Switching window starts a fresh request; make it fail with 403.
+    hub.forbidden = true;
+    await act(async () => root.render(<TaskOutcomesSection range={0} />));
+    await vi.waitFor(() => expect(host.querySelector("[data-load-failed]")).not.toBeNull());
+
+    expect(host.querySelector("[data-task-row]")).toBeNull();
+    expect(host.querySelector("[data-reconcile]")).toBeNull();
+    expect(host.querySelector("[data-coverage-line]")).toBeNull();
+    expect(document.querySelector("[role=dialog]")).toBeNull();
+
+    // Restoring permission and pressing Retry reloads successfully.
+    hub.forbidden = false;
+    const retry = host.querySelector<HTMLButtonElement>("[data-load-failed] button")!;
+    await act(async () => retry.click());
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+  });
+
+  it("does not let a late response from an older window fill the current view", async () => {
+    // First window request hangs; switch window before it settles, then settle both out of order.
+    hub.armed = true;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(hub.gates.length).toBe(1));
+    const oldGate = hub.gates[0];
+
+    // Switch to today: a second gated request starts and the old view is cleared.
+    await act(async () => root.render(<TaskOutcomesSection range={0} />));
+    await vi.waitFor(() => expect(hub.gates.length).toBe(2));
+    expect(host.querySelector("[data-task-row]")).toBeNull();
+    const newGate = hub.gates[1];
+
+    // The new window answers first with a distinct marker task.
+    const todayOnly = {
+      ...OUTCOMES_FIXTURE,
+      tasks: [{ ...OUTCOMES_FIXTURE.tasks[0], todo_id: "t_today", title: "Today only task" }],
+      open_tasks: [],
+    };
+    await act(async () => newGate.resolve({ usage: todayOnly }));
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_today]")).not.toBeNull());
+
+    // The stale 7-day response arrives afterwards and must not overwrite the current window.
+    await act(async () => oldGate.resolve({ usage: OUTCOMES_FIXTURE }));
+    await act(async () => {});
+    expect(host.querySelector("[data-task-row=t_today]")).not.toBeNull();
+    expect(host.querySelector("[data-task-row=t_1]")).toBeNull();
   });
 });

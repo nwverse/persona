@@ -2,7 +2,7 @@
 // its 1/3/7-day range. It is rendered only when the owner switch assistant.usage_task_outcomes is true; off or an
 // older hub means no DOM and no request. The hub owns attribution and reconciliation; this only draws the answer and
 // never matches records itself. Missing evidence stays unknown; an unreconciled window blocks cost conclusions.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { formatNumber } from "../../i18n";
 import { isAbort } from "../../lib/api";
@@ -41,30 +41,44 @@ function useOutcomes(days: number, active: boolean) {
   const [data, setData] = useState<TaskOutcomesResponse | null>(null);
   const [gaps, setGaps] = useState<CoverageGapsResponse | null>(null);
   const [failed, setFailed] = useState(false);
-  // A 404/403 from the list route means the hub lacks the feature or the switch is off server-side: hide the entry.
+  // 404 from the list route means the hub lacks the feature or the switch is off server-side: hide the entry.
+  // 403 is an authorization refusal and stays visible as an error (never treated as "off" or fake data).
   const [unavailable, setUnavailable] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [tick, setTick] = useState(0);
+  // Monotonic request generation: a late response from an older window/retry must never fill the current view.
+  const generation = useRef(0);
   useEffect(() => {
     if (!active) return;
+    const gen = ++generation.current;
     const c = new AbortController();
+    // A new window/retry starts from an empty view: stale tasks, metrics and gaps must not linger behind a failure.
+    setData(null);
+    setGaps(null);
     setFailed(false);
     setUnavailable(false);
+    setLoading(true);
     fetchTaskOutcomes({ days: days as 1 | 3 | 7, signal: c.signal }).then(
       (d) => {
-        if (c.signal.aborted) return;
+        if (c.signal.aborted || gen !== generation.current) return;
+        setLoading(false);
         if (d === null) setUnavailable(true);
         else setData(d);
       },
-      (e) => { if (!isAbort(e)) setFailed(true); },
+      (e) => {
+        if (c.signal.aborted || gen !== generation.current || isAbort(e)) return;
+        setLoading(false);
+        setFailed(true);
+      },
     );
     fetchCoverageGaps({ days: days as 1 | 3 | 7, signal: c.signal }).then(
-      (g) => { if (!c.signal.aborted && g) setGaps(g); },
+      (g) => { if (!c.signal.aborted && gen === generation.current && g) setGaps(g); },
       () => {}, // coverage is supplementary; its absence must not break the section
     );
     return () => c.abort();
   }, [days, active, tick]);
   const retry = useCallback(() => setTick((n) => n + 1), []);
-  return { data, gaps, failed, unavailable, retry };
+  return { data, gaps, failed, unavailable, loading, retry };
 }
 
 function pct(v: number | null | undefined): string {
@@ -240,6 +254,10 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [openId, setOpenId] = useState<string | null>(null);
 
+  // Switching window invalidates the open detail: its evidence belongs to the previous slice.
+  useEffect(() => { setOpenId(null); }, [days]);
+  const handleRetry = useCallback(() => { setOpenId(null); retry(); }, [retry]);
+
   const allTasks = useMemo(() => {
     if (!data) return [];
     return [...data.tasks, ...(data.openTasks ?? [])];
@@ -293,9 +311,9 @@ export function TaskOutcomesSection({ range }: { range: number }) {
 
       <div className="rounded-card bg-surface px-4 py-3 shadow-card">
         {failed && !data ? (
-          <div className="flex flex-col items-center gap-2 py-6">
+          <div className="flex flex-col items-center gap-2 py-6" data-load-failed>
             <span className="text-meta text-ink-3">{t("dispatch.load_failed")}</span>
-            <button type="button" className="text-label text-accent" onClick={retry}>{t("tokencalendar.retry")}</button>
+            <button type="button" className="text-label text-accent" onClick={handleRetry}>{t("tokencalendar.retry")}</button>
           </div>
         ) : !data ? (
           <div className="py-8"><Loading /></div>
