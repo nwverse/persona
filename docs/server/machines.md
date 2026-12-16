@@ -508,17 +508,20 @@ and report the reconciliation. They are owner-only and are off by default behind
 `days=1|3|7` are accepted, in the owner's zone.
 
 - **Binding intervals**: every `todo_agents` link is a half-open interval `[linked_at, min(released_at, dismissed_at))`
-  (open when both are absent). A stored row carries no session id, so attribution first tries machine+session when a
-  record has one and otherwise falls back to machine+time; a bucket is attributed only when exactly one distinct todo
-  covers its start. Records matching several todos are `multi_binding` and are never split; no match is `no_binding`;
-  unsplittable totals are `summary_only`; a source that explicitly lacks the correlation receipt is
-  `missing_evidence`.
+  (open when both are absent). Deterministic attribution requires a session identity: a conserved minute session
+  shard matches `(machine, session)` to exactly one todo whose interval fully covers the whole minute
+  `[minute, minute+60s)`. Aggregate `machine_usage` buckets and session-less shards carry no request/session identity;
+  even a unique machine/time candidate is recorded as `missing_evidence`, never attributed. Records matching several
+  todos are `multi_binding` and are never split; no match is `no_binding`; unsplittable totals are `summary_only`.
 - **Reconciliation**: for every token kind, `source_total = attributed + unattributed` with a zero `diff`; the answer
   carries the per-reason partitions. A web view must not publish task cost conclusions while `reconciled` is false.
 - **Rates**: first-pass, rework, upgrade-resolution, route-fulfilment and cache-hit rates carry
   numerator/denominator and a null value at denominator zero. Cache hit uses the canonical
-  `cache_read / (input + cache_write + cache_read)` formula over attributed tokens. Durations and
-  review/rework/escalation counts come from the existing supervision ledger and `session_work_events`
+  `cache_read / (input + cache_write + cache_read)` formula over attributed tokens. `duration_p50_seconds` /
+  `duration_p95_seconds` are nearest-rank percentiles over positive created→delivered task durations
+  (`duration_sample_count`; null percentiles with no sample); per-task `duration_seconds` is null without both
+  timestamps and `active_duration_seconds` stays null until wait-excluded active time is sourced. Review/rework
+  counts come from the supervision ledger and escalation/handoff/reopen from `session_work_events`
   (`task_reviewed`, `rework_escalated`, `todo_reopened`, `handoff_taken`); events are retained 30 days, which covers
   the 1/3/7-day windows.
 - **Model evidence**: the Agent/transcript-reported model is exposed only as `reported_model` for model-dimension

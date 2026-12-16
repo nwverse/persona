@@ -223,6 +223,29 @@ func TestRatesZeroDenominatorAndLayers(t *testing.T) {
 	}
 }
 
+func TestDurationPercentilesFromRealDurationsOnly(t *testing.T) {
+	tasks := make([]TaskFacts, 0, 10)
+	for i := 1; i <= 10; i++ {
+		tasks = append(tasks, TaskFacts{DurationSeconds: int64(i * 10)})
+	}
+	// A missing-duration task (zero) must not enter the sample or read as 0.
+	tasks = append(tasks, TaskFacts{})
+	r := SummarizeRates(tasks)
+	if r.DurationCount != 10 {
+		t.Fatalf("duration count=%d want 10", r.DurationCount)
+	}
+	if r.DurationP50 == nil || *r.DurationP50 != 60 {
+		t.Fatalf("p50=%v want 60", r.DurationP50)
+	}
+	if r.DurationP95 == nil || *r.DurationP95 != 100 {
+		t.Fatalf("p95=%v want 100", r.DurationP95)
+	}
+	empty := SummarizeRates(nil)
+	if empty.DurationP50 != nil || empty.DurationP95 != nil || empty.DurationCount != 0 {
+		t.Fatalf("empty duration percentiles must be null/0: %+v", empty)
+	}
+}
+
 func TestMissingRatesNullWhenExpectedZero(t *testing.T) {
 	rates := MissingRates(map[string]int{"served_model": 0}, MissingFields{ServedModel: 0})
 	for _, r := range rates {

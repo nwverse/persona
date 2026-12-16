@@ -55,6 +55,12 @@ func (d *Devices) buildTaskOutcomes(ctx context.Context, q usageTaskQuery, from,
 		if res.Reason != usageattrib.ReasonAttributed {
 			continue
 		}
+		// task_id is a task-projection filter (the list equivalent of detail):
+		// usage rows carry no todo id, so the reconciliation stays the full
+		// window/filter universe while only this task's aggregation is projected.
+		if q.TaskID != "" && string(res.TodoID) != q.TaskID {
+			continue
+		}
 		todoKey := string(res.TodoID)
 		a := aggs[todoKey]
 		if a == nil {
@@ -220,6 +226,9 @@ func wireRates(r usageattrib.OutcomeRates) devicewire.UsageTaskRates {
 		UpgradeResolutionRate: wireRate(r.UpgradeResolutionRate),
 		RouteFulfillmentRate:  wireRate(r.RouteFulfillmentRate),
 		CacheHitRate:          wireRate(r.CacheHitRate),
+		DurationP50Seconds:    r.DurationP50,
+		DurationP95Seconds:    r.DurationP95,
+		DurationSampleCount:   r.DurationCount,
 		RouteUnknownRequests:  r.RouteUnknownRequests,
 		WaitReliability:       nil,
 	}

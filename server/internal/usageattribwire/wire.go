@@ -241,7 +241,12 @@ type OutcomeRates struct {
 	RouteFulfillmentRate  Rate
 	// CacheHitRate uses the repository's canonical formula
 	// cache_read / (input + cache_write + cache_read), over attributed tokens.
-	CacheHitRate         Rate
+	CacheHitRate Rate
+	// DurationP50/P95 are nearest-rank percentiles over tasks with a real
+	// created→delivered duration; nil when the window has no such task.
+	DurationP50          *int64
+	DurationP95          *int64
+	DurationCount        int
 	RouteUnknownRequests int
 }
 

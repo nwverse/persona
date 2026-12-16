@@ -25,10 +25,16 @@ func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 	var upgradesTotal, upgradesResolved int
 	var targeted, fulfilled, unknown int
 	var cacheRead, cacheDenominator int64
+	var durations []int64
 
 	for _, t := range tasks {
 		cacheRead += t.Tokens.CacheRead
 		cacheDenominator += t.Tokens.In + t.Tokens.CacheWrite + t.Tokens.CacheRead
+		// A zero duration means created/delivered timestamps were missing, not
+		// a measured zero-length task; exclude it from the percentile sample.
+		if t.DurationSeconds > 0 {
+			durations = append(durations, t.DurationSeconds)
+		}
 		if t.FirstAcceptanceExists {
 			firstConcluded++
 			firstAcceptedTotal++
@@ -50,12 +56,23 @@ func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 		unknown += t.RouteUnknown
 	}
 
+	durationCount := len(durations)
+	var p50, p95 *int64
+	if durationCount > 0 {
+		v50 := Quantile(durations, 0.5)
+		v95 := Quantile(durations, 0.95)
+		p50, p95 = &v50, &v95
+	}
+
 	return OutcomeRates{
 		FirstPassRate:         NewRate(firstPass, firstConcluded),
 		ReworkRate:            NewRate(reworked, firstAcceptedTotal),
 		UpgradeResolutionRate: NewRate(upgradesResolved, upgradesTotal),
 		RouteFulfillmentRate:  NewRate(fulfilled, targeted),
 		CacheHitRate:          NewRate(int(cacheRead), int(cacheDenominator)),
+		DurationP50:           p50,
+		DurationP95:           p95,
+		DurationCount:         durationCount,
 		RouteUnknownRequests:  unknown,
 	}
 }

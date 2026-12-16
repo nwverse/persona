@@ -19,14 +19,15 @@ func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, 
 		status = "open"
 	}
 	tw := devicewire.UsageTask{
-		TodoID:            f.TodoID,
-		Title:             f.Title,
-		TaskType:          "unknown", // classification arrives with the dispatch/plan slice
-		Complexity:        "unknown",
-		Nature:            "unknown", // drill marker is not yet a durable field here
-		Status:            status,
-		DurationSeconds:   f.DurationSeconds,
-		ActiveDurationSec: f.ActiveSeconds,
+		TodoID:          f.TodoID,
+		Title:           f.Title,
+		TaskType:        "unknown", // classification arrives with the dispatch/plan slice
+		Complexity:      "unknown",
+		Nature:          "unknown", // drill marker is not yet a durable field here
+		Status:          status,
+		DurationSeconds: int64PtrOrNil(f.DurationSeconds),
+		// Wait-excluded active time is not sourced yet; emit null rather than 0.
+		ActiveDurationSec: nil,
 		ChildTodoIDs:      []wireids.TodoID{},
 		Attempts:          f.Attempts,
 		Requests:          f.Requests,
@@ -237,6 +238,14 @@ func stringPtrOrNil(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+// int64PtrOrNil turns a zero value (missing timestamp evidence) into JSON null.
+func int64PtrOrNil(v int64) *int64 {
+	if v <= 0 {
+		return nil
+	}
+	return &v
 }
 
 func eventsForTask(todoID string, b taskFactsBundle) []devicewire.UsageTaskEvent {

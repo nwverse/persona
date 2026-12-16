@@ -186,4 +186,33 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 			t.Fatalf("served_model missing rate=%+v want 1", r)
 		}
 	}
+
+	// All four attributed tasks share created=link (base-30m) → done=release
+	// (base+90m) = 120 minutes, so nearest-rank P50/P95 are both 7200 seconds;
+	// the wait-excluded active-time field stays null until sourced.
+	if ans.Rates.DurationSampleCount != 4 {
+		t.Fatalf("duration sample count=%d want 4", ans.Rates.DurationSampleCount)
+	}
+	if ans.Rates.DurationP50Seconds == nil || *ans.Rates.DurationP50Seconds != 7200 ||
+		ans.Rates.DurationP95Seconds == nil || *ans.Rates.DurationP95Seconds != 7200 {
+		t.Fatalf("duration percentiles wrong: %+v", ans.Rates)
+	}
+	for _, tw := range ans.Tasks {
+		if tw.ActiveDurationSec != nil {
+			t.Fatalf("active duration must be null without wait-excluded evidence: %+v", tw.ActiveDurationSec)
+		}
+	}
+
+	// task_id is the list-level equivalent of the detail route: only that task
+	// is projected, while reconciliation stays the whole window universe.
+	one, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7, TaskID: "t2"}, from, to, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(one.Tasks) != 1 || string(one.Tasks[0].TodoID) != "t2" {
+		t.Fatalf("task_id filter tasks=%+v", one.Tasks)
+	}
+	if !one.Reconciliation.Reconciled {
+		t.Fatal("reconciliation must still cover the full source universe")
+	}
 }

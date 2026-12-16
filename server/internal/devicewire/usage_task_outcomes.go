@@ -68,7 +68,12 @@ type UsageTaskRates struct {
 	UpgradeResolutionRate UsageRate `json:"upgrade_resolution_rate"`
 	RouteFulfillmentRate  UsageRate `json:"route_fulfillment_rate"`
 	CacheHitRate          UsageRate `json:"cache_hit_rate"`
-	RouteUnknownRequests  int       `json:"route_unknown_requests"`
+	// DurationP50/P95 are nearest-rank percentiles of created→delivered task
+	// durations in seconds over tasks with a real duration; null when none.
+	DurationP50Seconds   *int64 `json:"duration_p50_seconds"`
+	DurationP95Seconds   *int64 `json:"duration_p95_seconds"`
+	DurationSampleCount  int    `json:"duration_sample_count"`
+	RouteUnknownRequests int    `json:"route_unknown_requests"`
 	// WaitReliability is null until the wait slice ships independent evidence.
 	WaitReliability any `json:"wait_reliability"`
 }
@@ -123,8 +128,8 @@ type UsageTask struct {
 	Status            string                 `json:"status"` // delivered | open
 	FirstDeliveredAt  string                 `json:"first_delivered_at,omitempty"`
 	DispatchedAt      string                 `json:"dispatched_at,omitempty"`
-	DurationSeconds   int64                  `json:"duration_seconds"`
-	ActiveDurationSec int64                  `json:"active_duration_seconds"`
+	DurationSeconds   *int64                 `json:"duration_seconds"`
+	ActiveDurationSec *int64                 `json:"active_duration_seconds"` // null until wait-excluded active time is sourced
 	ParentTodoID      *wireids.TodoID        `json:"parent_todo_id"`
 	ChildTodoIDs      []wireids.TodoID       `json:"child_todo_ids"`
 	Attempts          int                    `json:"attempts"`
