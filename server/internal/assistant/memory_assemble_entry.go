@@ -26,7 +26,7 @@ func (s *Service) memoryEntrySrc() memoryEntrySource {
 }
 
 // entryTrackUnknown marks an entry whose track cannot be told: it is in no conversation's own track and not known.
-const entryTrackUnknown = "-"
+const entryTrackUnknown = memoryapp.UnknownTrack
 
 // memoryEntryUses computes source track, own/track-default categories and untagged conversation tags; unknown category or track makes an entry not known (info_use.go holds the scene rules).
 func (s *Service) memoryEntryUses(ctx context.Context, entries []proto.AssistantEntry) func(proto.AssistantEntry) infoUse {
@@ -118,7 +118,14 @@ const memoryExtensionIDPrefix = memoryapp.ExtensionEntryIDPrefix
 // memoryExtensionEntry is an entry of the memory extension as a source hands it over.
 type memoryExtensionEntry = memoryapp.Entry
 
-type memoryExtensionBatch memoryapp.Batch
+// memoryExtensionBatch joins validated rows with per-source cache diagnostics.
+type memoryExtensionBatch struct {
+	Entries       []memoryExtensionEntry
+	Tagged        bool
+	Names         []string
+	StandingBytes int
+	Drops         map[string]int
+}
 
 // standingBudget applies the pure memoryapp budget rule with this manager's choices (#15312).
 func (b memoryExtensionBatch) standingBudget(owner int) int {

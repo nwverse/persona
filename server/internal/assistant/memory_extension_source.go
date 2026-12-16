@@ -113,23 +113,19 @@ func memoryExtensionMergeReported(reads []extmgr.MemorySourceRead) (memoryExtens
 			failed = true
 			continue
 		}
-		b, drops := memoryapp.BatchOf(r.Pages)
+		entries, tagged, budget, drops := memoryapp.BatchOf(r.Pages)
 		out.Drops = memoryapp.MergeDrops(out.Drops, memoryapp.PrefixDrops(r.Extension, r.Drops))
 		sourceDrops := memoryapp.PrefixDrops(r.Extension, drops)
 		semantic = memoryapp.MergeDrops(semantic, sourceDrops)
 		out.Drops = memoryapp.MergeDrops(out.Drops, sourceDrops)
-		out.StandingBytes = max(out.StandingBytes, b.StandingBytes)
+		out.StandingBytes = max(out.StandingBytes, budget)
 		added := false
-		for _, e := range b.Entries {
-			if seen[e.ID] {
+		for _, e := range entries {
+			if seen[e.ID()] {
 				continue
 			}
-			seen[e.ID] = true
-			if !b.Tagged {
-				e.OriginSpace = entryTrackUnknown
-			}
-			e.Source = r.Extension
-			out.Entries = append(out.Entries, e)
+			seen[e.ID()] = true
+			out.Entries = append(out.Entries, e.AtSource(r.Extension, tagged))
 			added = true
 		}
 		if added && r.Name != "" {
@@ -143,7 +139,7 @@ func memoryExtensionMergeReported(reads []extmgr.MemorySourceRead) (memoryExtens
 func (b memoryExtensionBatch) standingOnly() memoryExtensionBatch {
 	out := memoryExtensionBatch{Tagged: b.Tagged, Names: b.Names, StandingBytes: b.StandingBytes, Drops: b.Drops}
 	for _, e := range b.Entries {
-		if e.Standing {
+		if e.IsStanding() {
 			out.Entries = append(out.Entries, e)
 		}
 	}
@@ -380,12 +376,12 @@ func (s *Service) recallExtensionMemoryFor(ctx context.Context, session string, 
 	if !f.Scene.Narrow(q.Domain(), q.Layers(), projectSlug) {
 		return nil
 	}
-	f.Scene.Query = q.Tag()
+	f.Scene = f.Scene.WithQuery(q.Tag())
 	if slug := memrecall.NormalizeProject(projectSlug); slug != "" {
 		f.MemoryPlace[memoryapp.PlaceProject] = slug
 	}
 	b := s.extensionMemoryBatch(ctx)
-	if f.Scene.Space != "" || len(q.Layers()) > 0 || q.Domain() != "" {
+	if f.Scene.InSpace() || len(q.Layers()) > 0 || q.Domain() != "" {
 		b = s.sceneBatch(ctx, f.Scene, false, b)
 	}
 	a := s.assembleExtension(ctx, f, b)

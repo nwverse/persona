@@ -28,6 +28,6 @@ const (
 // for memoryExtensionUses; standing/rank only order entries. The assembler reads oldest first and spends
 // newest-first, so the extension's important-first order is kept among alike entries and the whole reversed.
 func memoryExtensionBatchOf(pages []wire.MemoryEntriesResult) memoryExtensionBatch {
-	b, _ := memoryapp.BatchOf(pages)
-	return memoryExtensionBatch(b)
+	entries, tagged, budget, _ := memoryapp.BatchOf(pages)
+	return memoryExtensionBatch{Entries: entries, Tagged: tagged, StandingBytes: budget}
 }

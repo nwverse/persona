@@ -11,6 +11,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -83,9 +84,9 @@ func TestMemoryExtensionStandingChoiceUTF8Boundary(t *testing.T) {
 func TestMemoryExtensionStandingChoiceEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	s, src := memoryExtensionService(t, true)
-	var ext []memoryExtensionEntry
+	var ext []wire.MemoryEntry
 	for i := range 40 { // 40 × 500 = 20000 bytes, the oldest first
-		ext = append(ext, memoryExtensionEntry{ID: fmt.Sprintf("qa-standing-%02d", i), Text: fmt.Sprintf("qa-%02d: ", i) + strings.Repeat("r", 500-len("qa-00: ")), Standing: true})
+		ext = append(ext, wire.MemoryEntry{ID: fmt.Sprintf("qa-standing-%02d", i), Text: fmt.Sprintf("qa-%02d: ", i) + strings.Repeat("r", 500-len("qa-00: ")), Standing: true})
 	}
 	carried := func(t *testing.T) int {
 		t.Helper()
@@ -109,7 +110,7 @@ func TestMemoryExtensionStandingChoiceEndToEnd(t *testing.T) {
 		}
 		return n
 	}
-	src.batch = memoryExtensionBatch{Entries: ext, Tagged: true}
+	src.batch = memoryExtensionBatch{Entries: qaSourceEntries(ext...), Tagged: true}
 	for _, choice := range memoryExtensionStandingOptions {
 		setSettings(t, s, func(v *Settings) { v.MemoryExtensionStandingBytes = &choice })
 		src.batch.StandingBytes = choice
@@ -127,17 +128,19 @@ func TestMemoryExtensionStandingChoiceEndToEnd(t *testing.T) {
 func TestMemoryStandingPinAndDynamicScope(t *testing.T) {
 	s, src := memoryExtensionService(t, true)
 	no := false
-	src.batch.Entries = []memoryExtensionEntry{
+	rows := []wire.MemoryEntry{
 		{ID: "rule", Text: "initial", Standing: true, Domain: "work"},
 		{ID: "stance", Text: "verify this", Layer: "stance", Topic: "sampletopic", Domain: "work", SpeakerVerified: &no},
 		{ID: "other", Text: "private", Layer: "stance", Topic: "sampletopic", Domain: "life", Standing: true},
 	}
+	src.batch.Entries = qaSourceEntries(rows...)
 	p := ContextParams{MachineID: "qa-machine", SessionID: "qa-plain-1", Query: "sampletopic"}
 	read := func() string { return s.Context(t.Context(), p).Text }
 	if got := read(); !strings.Contains(got, "initial") || !strings.Contains(got, "verify this") || strings.Contains(got, "private") {
 		t.Fatal(got)
 	}
-	src.batch.Entries[0].Text = "replacement"
+	rows[0].Text = "replacement"
+	src.batch.Entries = qaSourceEntries(rows...)
 	if got := read(); !strings.Contains(got, "initial") || strings.Contains(got, "replacement") {
 		t.Fatal(got)
 	}
@@ -148,7 +151,8 @@ func TestMemoryStandingPinAndDynamicScope(t *testing.T) {
 	if got := read(); !strings.Contains(got, "replacement") {
 		t.Fatal(got)
 	}
-	src.batch.Entries[0].Text = "third version"
+	rows[0].Text = "third version"
+	src.batch.Entries = qaSourceEntries(rows...)
 	if got := read(); strings.Contains(got, "third version") {
 		t.Fatal(got)
 	}

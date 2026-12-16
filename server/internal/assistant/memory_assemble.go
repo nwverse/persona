@@ -142,7 +142,7 @@ func entryCarried(e proto.AssistantEntry, info infoUse, f assembleFor) bool {
 		return f.Role != assembleInbox || memoryapp.EntryRelevant(e, f.Query)
 	case usageRelevant:
 		return f.Role == assembleRecall || f.Role == assembleHandOffRules ||
-			(f.Role == assembleStanding && (e.Scope.Personal || strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix) && (f.Scene.Domain != "" || e.Where != nil))) ||
+			(f.Role == assembleStanding && (e.Scope.Personal || strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix) && (f.Scene.HasDomain() || e.Where != nil))) ||
 			(f.Role == assembleHandOff && memoryapp.EntryRelevant(e, f.Query))
 	case usageMinimal: // sensitive, elsewhere: recalled when on topic, never standing
 		return f.Role == assembleRecall && memoryapp.OnTopic(info.Categories, info.Known, f.TopicKnown, f.Topic)
@@ -245,12 +245,12 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 		project, _ = s.leaderBoundProject(ctx, session)
 	}
 	p := s.spaceProfile(ctx, sp)
-	f.Scene.Space, f.Scene.Domain, f.Scene.Projects, f.Scene.Assembly, f.Scene.Query = sp, p.Domain, p.Projects, p.Assembly, f.Query
 	if project != "" {
-		f.Scene.Projects = []string{project}
+		p.Projects = []string{project}
 	} else if len(p.Projects) > 0 {
 		project = p.Projects[0]
 	}
+	f.Scene = memoryapp.NewScene(sp, p.Domain, p.Projects, p.Assembly).WithQuery(f.Query)
 	f.MemoryCheck, f.MemoryMain, f.MemoryRole = check, role == "main", role
 	f.MemoryPlace = memoryapp.CurrentPlace(memoryapp.SystemPersona, sp, project, session)
 	f.MemoryLang = answerLanguage(s.hello(ctx).Locale)

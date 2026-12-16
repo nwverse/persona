@@ -13,7 +13,7 @@ import (
 func memoryWireIDs(b memoryExtensionBatch) []string {
 	out := make([]string, 0, len(b.Entries))
 	for _, e := range b.Entries {
-		out = append(out, e.ID)
+		out = append(out, e.ID())
 	}
 	return out
 }
@@ -30,18 +30,15 @@ func TestMemoryExtensionBatchOfFields(t *testing.T) {
 	if len(b.Entries) != 1 {
 		t.Fatalf("entries %v", memoryWireIDs(b))
 	}
-	e := b.Entries[0]
-	if e.Facet != "workflow" {
-		t.Errorf("facet = %q, want workflow", e.Facet)
-	}
+	e := b.Entries[0].Assistant("")
 	if e.Where == nil || e.Where.Mode != "any" {
 		t.Errorf("applicability triple not carried onto the assembler entry: %+v", e.Where)
 	}
-	if !slices.Equal(e.Categories, []string{"qa-not-a-category"}) {
-		t.Errorf("categories %v, want them as written", e.Categories)
+	if !slices.Equal(e.Category, []string{"qa-not-a-category"}) {
+		t.Errorf("categories %v, want them as written", e.Category)
 	}
-	if len(e.Tags) != memoryapp.EntrySubjectsMost || e.Tags[0] != "budget envelope" || e.Tags[1] != "qa-subject-0" {
-		t.Errorf("tags %q", e.Tags)
+	if len(e.Tag) != memoryapp.EntrySubjectsMost || e.Tag[0] != "budget envelope" || e.Tag[1] != "qa-subject-0" {
+		t.Errorf("tags %q", e.Tag)
 	}
 	// The mapped entry is the adapter's input: from a tagged batch an unknown category makes it not known.
 	s, _ := memoryExtensionService(t, true)
@@ -68,7 +65,7 @@ func TestMemoryExtensionBatchOfComplete(t *testing.T) {
 	if len(b.Entries) != 121*memoryExtensionPageLimit {
 		t.Errorf("%d entries, want %d", len(b.Entries), 121*memoryExtensionPageLimit)
 	}
-	if b.Entries[len(b.Entries)-1].ID != "qa-0-0" {
-		t.Errorf("most important %s, want the first answered", b.Entries[len(b.Entries)-1].ID)
+	if b.Entries[len(b.Entries)-1].ID() != "qa-0-0" {
+		t.Errorf("most important %s, want the first answered", b.Entries[len(b.Entries)-1].ID())
 	}
 }

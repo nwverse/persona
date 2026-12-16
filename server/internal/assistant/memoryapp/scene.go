@@ -14,15 +14,30 @@ import (
 
 // Entry is a validated source record, before applying receiver-specific policy.
 type Entry struct {
-	ID, Text, OriginSpace, Facet, Source       string
-	Categories, Tags                           []string
-	Standing                                   bool
-	Rank                                       int
-	Where                                      *proto.AssistantEntryWhere
-	Who                                        *proto.AssistantEntryWho
-	When                                       *proto.AssistantEntryWhen
-	Layer, Domain, SourceRef, UpdatedAt, Topic string
-	SpeakerVerified                            *bool
+	record wire.MemoryEntry
+	source string
+	where  *proto.AssistantEntryWhere
+	who    *proto.AssistantEntryWho
+	when   *proto.AssistantEntryWhen
+}
+
+func (e Entry) ID() string       { return e.record.ID }
+func (e Entry) IsStanding() bool { return e.record.Standing }
+
+// AtSource attaches the authenticated source and the page-level trust decision.
+func (e Entry) AtSource(source string, tagged bool) Entry {
+	e.source = source
+	if !tagged {
+		e.record.OriginSpace = UnknownTrack
+	}
+	return e
+}
+
+// UnknownTrack is outside the set of valid space slugs.
+const UnknownTrack = "-"
+
+func (e Entry) Provenance(place [4]string, main bool, lang string) string {
+	return ProvenanceTail(e.where, place, main, lang)
 }
 
 // ValidDomain admits the legacy absence or a known domain.
@@ -54,35 +69,42 @@ func FromWire(w wire.MemoryEntry) (Entry, bool, map[string]int) {
 			return Entry{}, false, drops
 		}
 	}
-	tags := NormalizeSubjects(w.Subjects)
-	topic := strings.TrimSpace(w.Topic)
-	if topic == "" && len(tags) > 0 {
-		topic = tags[0]
+	w.Text = strings.TrimSpace(w.Text)
+	w.Categories = slices.Clone(w.Categories)
+	w.Subjects = NormalizeSubjects(w.Subjects)
+	w.Topic = strings.TrimSpace(w.Topic)
+	if w.Topic == "" && len(w.Subjects) > 0 {
+		w.Topic = w.Subjects[0]
 	}
-	return Entry{ID: w.ID, Text: strings.TrimSpace(w.Text), OriginSpace: w.OriginSpace, Categories: slices.Clone(w.Categories), Tags: tags, Facet: w.Facet,
-		Standing: w.Standing, Rank: w.Rank, Where: where, Who: who, When: when, Layer: w.Layer, Domain: w.Domain, SourceRef: w.SourceRef, UpdatedAt: w.UpdatedAt, SpeakerVerified: w.SpeakerVerified, Topic: topic}, true, drops
+	if w.SpeakerVerified != nil {
+		verified := *w.SpeakerVerified
+		w.SpeakerVerified = &verified
+	}
+	// Only the validated applicability blocks survive the wire boundary.
+	w.Where, w.Who, w.When = nil, nil, nil
+	return Entry{record: w, where: where, who: who, when: when}, true, drops
 }
 
 // Domain declarations take precedence over legacy subjects. Absence of both
 // keeps general records from older providers available.
 func (e Entry) domain() string {
-	if e.Domain != "" {
-		return e.Domain
+	if e.record.Domain != "" {
+		return e.record.Domain
 	}
 	switch {
-	case e.OriginSpace == "health" || slices.Contains(e.Categories, "health") || slices.Contains(e.Tags, "track:health"):
+	case e.record.OriginSpace == "health" || slices.Contains(e.record.Categories, "health") || slices.Contains(e.record.Subjects, "track:health"):
 		return "health"
-	case e.OriginSpace == "life" || slices.Contains(e.Tags, "track:life") || slices.Contains(e.Tags, "track:portrait"):
+	case e.record.OriginSpace == "life" || slices.Contains(e.record.Subjects, "track:life") || slices.Contains(e.record.Subjects, "track:portrait"):
 		return "life"
-	case slices.Contains(e.Tags, "track:work"):
+	case slices.Contains(e.record.Subjects, "track:work"):
 		return "work"
 	}
 	return ""
 }
 
 func (e Entry) Guarded(lang string) string {
-	if e.SpeakerVerified == nil || *e.SpeakerVerified {
-		return e.Text
+	if e.record.SpeakerVerified == nil || *e.record.SpeakerVerified {
+		return e.record.Text
 	}
 	l := i18n.Lang(lang)
 	switch lang {
@@ -91,52 +113,90 @@ func (e Entry) Guarded(lang string) string {
 	case "日本語":
 		l = "ja"
 	}
-	return i18n.T(l, "assistant-memory.verify_speaker") + " " + e.Text
+	return i18n.T(l, "assistant-memory.verify_speaker") + " " + e.record.Text
 }
 
+// Assistant returns an independent projection. A caller may decorate it
+// without changing subsequent scope checks on the cached entry.
 func (e Entry) Assistant(lang string) proto.AssistantEntry {
 	d := e.domain()
-	personal := (d == "" || d == "general") && (e.Where == nil || e.Where.Mode != proto.AssistantEntryApplicabilityLimited)
-	return proto.AssistantEntry{ID: proto.AssistantEntryID(ExtensionEntryIDPrefix + e.ID), Text: e.Guarded(lang), OriginSpace: e.OriginSpace, Category: e.Categories, Tag: e.Tags,
-		Scope: proto.AssistantEntryScope{Executor: "any", Personal: personal}, Status: "active", Where: e.Where, Who: e.Who, When: e.When, MemoryExtension: e.Source}
+	personal := (d == "" || d == "general") && (e.where == nil || e.where.Mode != proto.AssistantEntryApplicabilityLimited)
+	out := proto.AssistantEntry{
+		ID: proto.AssistantEntryID(ExtensionEntryIDPrefix + e.record.ID), Text: e.Guarded(lang),
+		OriginSpace: e.record.OriginSpace, Category: slices.Clone(e.record.Categories), Tag: slices.Clone(e.record.Subjects),
+		Scope: proto.AssistantEntryScope{Executor: "any", Personal: personal}, Status: "active", MemoryExtension: e.source,
+	}
+	if e.where != nil {
+		w := *e.where
+		w.Places = slices.Clone(w.Places)
+		w.Excluded = slices.Clone(w.Excluded)
+		w.Reincluded = slices.Clone(w.Reincluded)
+		out.Where = &w
+	}
+	if e.who != nil {
+		w := *e.who
+		w.Executors = slices.Clone(w.Executors)
+		out.Who = &w
+	}
+	if e.when != nil {
+		w := *e.when
+		if w.End != nil {
+			end := *w.End
+			w.End = &end
+		}
+		out.When = &w
+	}
+	return out
 }
 
 // Scene is computed by the hub. A tool or provider may narrow it, never widen it.
 type Scene struct {
-	wire.MemoryEntriesParams
-	Assembly string
+	params   wire.MemoryEntriesParams
+	assembly string
 }
+
+// NewScene snapshots the receiver's scope independently of later configuration edits.
+func NewScene(space, domain string, projects []string, assembly string) Scene {
+	return Scene{params: wire.MemoryEntriesParams{Space: space, Domain: domain, Projects: slices.Clone(projects)}, assembly: assembly}
+}
+
+func (s Scene) WithQuery(query string) Scene {
+	s.params.Query = query
+	return s
+}
+func (s Scene) InSpace() bool   { return s.params.Space != "" }
+func (s Scene) HasDomain() bool { return s.params.Domain != "" }
 
 func (s Scene) Includes(e Entry) bool {
 	d := e.domain()
-	if s.Domain != "" && d != "" && d != "general" && d != s.Domain {
+	if s.params.Domain != "" && d != "" && d != "general" && d != s.params.Domain {
 		return false
 	}
-	if len(s.Layers) > 0 && !slices.Contains(s.Layers, e.Layer) {
+	if len(s.params.Layers) > 0 && !slices.Contains(s.params.Layers, e.record.Layer) {
 		return false
 	}
-	if s.Assembly == "track" && d != "" && d != "general" && e.OriginSpace != "" && e.OriginSpace != s.Space && (e.Where == nil || e.Where.Mode != proto.AssistantEntryApplicabilityLimited) {
+	if s.assembly == "track" && d != "" && d != "general" && e.record.OriginSpace != "" && e.record.OriginSpace != s.params.Space && (e.where == nil || e.where.Mode != proto.AssistantEntryApplicabilityLimited) {
 		return false
 	}
-	if len(s.Projects) == 0 {
+	if len(s.params.Projects) == 0 {
 		return true
 	}
 	scoped := false
-	for _, tag := range e.Tags {
+	for _, tag := range e.record.Subjects {
 		if strings.HasPrefix(strings.TrimPrefix(strings.ToLower(tag), "scope:"), "project:") {
 			slug := memrecall.NormalizeProject(tag)
 			if slug == "" {
 				continue
 			}
 			scoped = true
-			if slices.ContainsFunc(s.Projects, func(p string) bool { return memrecall.NormalizeProject(p) == slug }) {
+			if slices.ContainsFunc(s.params.Projects, func(p string) bool { return memrecall.NormalizeProject(p) == slug }) {
 				return true
 			}
 		}
 	}
-	if scoped && e.Where != nil {
-		for _, p := range e.Where.Places {
-			if p.Kind == proto.AssistantEntryPlaceProject && slices.Contains(s.Projects, string(p.ID)) {
+	if scoped && e.where != nil {
+		for _, p := range e.where.Places {
+			if p.Kind == proto.AssistantEntryPlaceProject && slices.Contains(s.params.Projects, string(p.ID)) {
 				return true
 			}
 		}
@@ -157,18 +217,18 @@ func (s Scene) Entries(entries []Entry, lang string) []proto.AssistantEntry {
 // Narrow intersects tool filters with the receiving space before any RPC.
 func (s *Scene) Narrow(domain string, layers []string, project string) bool {
 	if domain != "" {
-		if s.Domain != "" && s.Domain != domain && domain != "general" {
+		if s.params.Domain != "" && s.params.Domain != domain && domain != "general" {
 			return false
 		}
-		s.Domain = domain
+		s.params.Domain = domain
 	}
 	if project = memrecall.NormalizeProject(project); project != "" {
-		if s.Space != "" && len(s.Projects) > 0 && !slices.ContainsFunc(s.Projects, func(p string) bool { return memrecall.NormalizeProject(p) == project }) {
+		if s.params.Space != "" && len(s.params.Projects) > 0 && !slices.ContainsFunc(s.params.Projects, func(p string) bool { return memrecall.NormalizeProject(p) == project }) {
 			return false
 		}
-		s.Projects = []string{project}
+		s.params.Projects = []string{project}
 	}
-	s.Layers = layers
+	s.params.Layers = slices.Clone(layers)
 	return true
 }
 

@@ -8,20 +8,15 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-func batchForTest(pages []wire.MemoryEntriesResult) Batch {
-	b, _ := BatchOf(pages)
-	return b
-}
-
-func memoryWireIDs(b Batch) []string {
-	out := make([]string, 0, len(b.Entries))
-	for _, e := range b.Entries {
-		out = append(out, e.ID)
+func memoryWireIDs(b []Entry) []string {
+	out := make([]string, 0, len(b))
+	for _, e := range b {
+		out = append(out, e.ID())
 	}
 	return out
 }
 
-// The assembler takes entries oldest first and spends its budgets newest first, so batchForTest puts the most important last: standing ones, then higher ranks, the extension's own order kept among entries alike.
+// The assembler takes entries oldest first and spends its budgets newest first, so BatchOf puts the most important last: standing ones, then higher ranks, the extension's own order kept among entries alike.
 func TestMemoryExtensionBatchOfOrder(t *testing.T) {
 	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
 		{ID: "qa-a", Text: "qa: plain first", Status: "active"},
@@ -30,11 +25,11 @@ func TestMemoryExtensionBatchOfOrder(t *testing.T) {
 		{ID: "qa-d", Text: "qa: plain second", Status: "active"},
 		{ID: "qa-e", Text: "qa: standing high", Status: "active", Standing: true, Rank: 900},
 	}}
-	b := batchForTest([]wire.MemoryEntriesResult{page})
+	b, tagged, _, _ := BatchOf([]wire.MemoryEntriesResult{page})
 	if want := []string{"qa-d", "qa-a", "qa-b", "qa-c", "qa-e"}; !slices.Equal(memoryWireIDs(b), want) {
 		t.Errorf("order %v, want %v (oldest first: most important last)", memoryWireIDs(b), want)
 	}
-	if !b.Tagged {
+	if !tagged {
 		t.Error("a tagged page: not tagged")
 	}
 }
@@ -52,7 +47,7 @@ func TestMemoryExtensionBatchOfTagged(t *testing.T) {
 		{"tagged", []wire.MemoryEntriesResult{one, one}, true},
 		{"one untagged page", []wire.MemoryEntriesResult{one, two}, false},
 	} {
-		if got := batchForTest(c.pages).Tagged; got != c.want {
+		if _, got, _, _ := BatchOf(c.pages); got != c.want {
 			t.Errorf("%s: tagged %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -77,12 +72,12 @@ func TestMemoryExtensionBatchOfDrops(t *testing.T) {
 		{ID: "qa-negative", Text: "qa: negative rank", Status: "active", Rank: -1},
 		{ID: "qa-ok", Text: "qa: the same id again", Status: "active"},
 	}
-	b := batchForTest([]wire.MemoryEntriesResult{{Tagged: true, Entries: append([]wire.MemoryEntry{ok}, bad...)}})
-	if len(b.Entries) != 1 {
+	b, _, _, _ := BatchOf([]wire.MemoryEntriesResult{{Tagged: true, Entries: append([]wire.MemoryEntry{ok}, bad...)}})
+	if len(b) != 1 {
 		t.Fatalf("entries %v, want only qa-ok", memoryWireIDs(b))
 	}
-	e := b.Entries[0]
-	if e.ID != "qa-ok" || e.Text != "qa: kept, trimmed" || e.OriginSpace != "qa-finance" || !slices.Equal(e.Categories, []string{"finance"}) {
+	e := b[0].record
+	if e.ID != "qa-ok" || e.Facet != "world" || e.Text != "qa: kept, trimmed" || e.OriginSpace != "qa-finance" || !slices.Equal(e.Categories, []string{"finance"}) {
 		t.Errorf("qa-ok = %+v", e)
 	}
 }
@@ -94,8 +89,9 @@ func TestMemoryExtensionBatchOfStanding(t *testing.T) {
 		{ID: "qa-named", Text: "qa: when named", Status: "active", Subjects: []string{"qa-project"}},
 	}}
 	got := map[string]bool{}
-	for _, e := range batchForTest([]wire.MemoryEntriesResult{page}).Entries {
-		got[e.ID] = e.Standing
+	entries, _, _, _ := BatchOf([]wire.MemoryEntriesResult{page})
+	for _, e := range entries {
+		got[e.ID()] = e.IsStanding()
 	}
 	if len(got) != 2 || !got["qa-resident"] || got["qa-named"] {
 		t.Errorf("standing %v, want qa-resident true and qa-named false", got)

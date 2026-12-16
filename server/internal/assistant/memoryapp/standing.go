@@ -106,18 +106,18 @@ func (v *Version) Select(entries []Entry) []Entry {
 	}
 	current := make([]Entry, len(version))
 	for _, e := range entries {
-		if i, ok := wanted[e.ID]; ok {
+		if i, ok := wanted[e.record.ID]; ok {
 			current[i] = e
 		}
 	}
 	var out []Entry
 	for i, v := range version {
-		if e := current[i]; e.ID != "" && e.Source == v.source && e.domain() == v.domain {
+		if e := current[i]; e.record.ID != "" && e.source == v.source && e.domain() == v.domain {
 			if v.unverified {
 				no := false
-				e.SpeakerVerified = &no
+				e.record.SpeakerVerified = &no
 			}
-			e.Text, e.Standing = v.text, true
+			e.record.Text, e.record.Standing = v.text, true
 			out = append(out, e)
 		}
 	}
@@ -134,8 +134,8 @@ func (version *Version) Remember(entries []Entry, selected []proto.AssistantEntr
 	}
 	var v []pinned
 	for _, e := range entries {
-		if chosen[e.ID] {
-			v = append(v, pinned{id: e.ID, source: e.Source, text: e.Text, domain: e.domain(), unverified: e.SpeakerVerified != nil && !*e.SpeakerVerified})
+		if chosen[e.record.ID] {
+			v = append(v, pinned{id: e.record.ID, source: e.source, text: e.record.Text, domain: e.domain(), unverified: e.record.SpeakerVerified != nil && !*e.record.SpeakerVerified})
 		}
 	}
 	version.rows.CompareAndSwap(nil, &v)

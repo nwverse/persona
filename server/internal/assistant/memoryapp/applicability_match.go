@@ -351,8 +351,8 @@ func (s Scene) Applicable(e proto.AssistantEntry, strict, check bool, place [4]s
 	if !strings.HasPrefix(string(e.ID), ExtensionEntryIDPrefix) {
 		return true
 	}
-	if strict || s.Space != "" || len(s.Projects) > 0 {
-		if !located(e.Where, place, main, s.Projects, strict) {
+	if strict || s.params.Space != "" || len(s.params.Projects) > 0 {
+		if !located(e.Where, place, main, s.params.Projects, strict) {
 			return false
 		}
 		return !check || whoAllows(e.Who, role) && whenAllows(e.When, now, closed)

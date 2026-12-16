@@ -189,11 +189,11 @@ func TestMemoryProvenanceTailSpendsBudget(t *testing.T) {
 func TestMemoryExtensionStandingDefaultEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	s, src := memoryExtensionService(t, true)
-	var ext []memoryExtensionEntry
+	var ext []wire.MemoryEntry
 	for i := range 9 { // 9 × 450 = 4050 bytes
-		ext = append(ext, memoryExtensionEntry{ID: "qa-standing-" + strconv.Itoa(i), Text: "qa: " + strings.Repeat("r", 446), Standing: true})
+		ext = append(ext, wire.MemoryEntry{ID: "qa-standing-" + strconv.Itoa(i), Text: "qa: " + strings.Repeat("r", 446), Standing: true})
 	}
-	src.batch = memoryExtensionBatch{Entries: ext, Tagged: true}
+	src.batch = memoryExtensionBatch{Entries: qaSourceEntries(ext...), Tagged: true}
 	s.memoryEntries = &memEntrySource{entries: []proto.AssistantEntry{entryQAPlain, entryQAMain}}
 	a, err := s.standingMemory(ctx, "qa-main")
 	if err != nil {

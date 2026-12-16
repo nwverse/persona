@@ -100,9 +100,9 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 		return ""
 	}
 	f := s.assembleForConversation(ctx, session, assembleRecall)
-	f.Scene.Query = query
+	f.Scene = f.Scene.WithQuery(query)
 	limit := memoryMainEntityMax
-	if f.Scene.Space != "" {
+	if f.Scene.InSpace() {
 		limit = 2560
 	} else if !memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session)) {
 		return ""
@@ -111,7 +111,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	if dedup == nil {
 		dedup = s.standingTurnDedup(ctx, session, b)
 	}
-	if f.Scene.Space != "" {
+	if f.Scene.InSpace() {
 		b = s.sceneBatch(ctx, f.Scene, true, b)
 	}
 	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
@@ -119,7 +119,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 		if !f.MemoryCheck {
 			return ""
 		}
-		return memoryapp.ProvenanceTail(e.Where, f.MemoryPlace, f.MemoryMain, f.MemoryLang)
+		return e.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang)
 	}, func() []string {
 		return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(query), f.MemoryLang)
 	})

@@ -77,7 +77,7 @@ func TestMemoryExtensionMerge(t *testing.T) {
 	if !failed || !b.Tagged || len(b.Entries) != 2 || strings.Join(b.Names, ",") != "QA Memory,QA Old" {
 		t.Fatalf("%+v failed %v", b, failed)
 	}
-	if b.Entries[0].ID != "qa-a" || b.Entries[0].OriginSpace != "qa-plain" || b.Entries[1].ID != "qa-b" || b.Entries[1].OriginSpace != entryTrackUnknown {
+	if got := b.assistantEntries(); got[0].ID != memoryExtensionIDPrefix+"qa-a" || got[0].OriginSpace != "qa-plain" || got[1].ID != memoryExtensionIDPrefix+"qa-b" || got[1].OriginSpace != entryTrackUnknown {
 		t.Fatalf("%+v", b.Entries)
 	}
 	s, _ := memoryExtensionService(t, true)
@@ -101,7 +101,7 @@ func TestMemoryExtensionCache(t *testing.T) {
 	advance := func(d time.Duration) { r.mu.Lock(); now = now.Add(d); r.mu.Unlock() }
 	c := &memoryExtensionCache{r: r, now: func() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return now }}
 	for range 3 {
-		if b, err := c.MemoryExtensionEntries(ctx, true); err != nil || len(b.Entries) != 1 || !b.Entries[0].Standing {
+		if b, err := c.MemoryExtensionEntries(ctx, true); err != nil || len(b.Entries) != 1 || !b.Entries[0].IsStanding() {
 			t.Fatalf("%+v %v", b, err)
 		}
 	}
@@ -306,7 +306,7 @@ func TestMemoryExtensionStandingOnlyStanding(t *testing.T) {
 	s, src := memoryExtensionService(t, true)
 	named := extQAPlain
 	named.Standing = false
-	src.batch.Entries = []memoryExtensionEntry{named, extQAMain}
+	src.batch.Entries = qaSourceEntries(named, extQAMain)
 	a, err := s.standingMemory(ctx, "qa-main")
 	if err != nil || !slices.Equal(entryIDList(a.Entries), []string{extID(extQAMain)}) {
 		t.Errorf("standing = %s (%v), want only the standing entry", entryIDList(a.Entries), err)

@@ -61,8 +61,8 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse, ext memoryExtensionBatch) assembled {
 	ruleIDs := make([]string, 0, len(ext.Entries))
 	for _, e := range ext.Entries {
-		if e.Standing {
-			ruleIDs = append(ruleIDs, memoryExtensionIDPrefix+e.ID)
+		if e.IsStanding() {
+			ruleIDs = append(ruleIDs, memoryExtensionIDPrefix+e.ID())
 		}
 	}
 	rules, facts := memoryapp.PartitionHandoff(all, ruleIDs)
