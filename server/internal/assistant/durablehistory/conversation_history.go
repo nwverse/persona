@@ -433,7 +433,11 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 			case deltaPersisted:
 				if res.updated != nil {
 					h = res.updated
-					s.noteDeltaSynced(searchKey{machine, p.SessionID}, res.change, res.revision)
+					if res.summaryPending {
+						s.Wake()
+					} else {
+						s.noteDeltaSynced(searchKey{machine, p.SessionID}, res.change, res.revision)
+					}
 					s.startDeltaUpgrade(ctx, st, machine, p.SessionID, h, res)
 					if out, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, false); ok {
 						histguard.RecordPageMeta(ctx, coveragePartial, payloadIncomplete)
@@ -1315,7 +1319,7 @@ func (s *Component) Sync(ctx context.Context, st PageStore, machine string, c pr
 			return err
 		}
 		revision := c.Rev
-		if !force && h != nil && revision > 0 && h.Revision == revision && h.TailSeq != nil && logread.Covers(h.Coverage, 0, *h.TailSeq) {
+		if !force && h != nil && revision > 0 && h.Revision == revision && h.TailSeq != nil && logread.Covers(h.Coverage, 0, *h.TailSeq) && h.SummaryKnown {
 			s.history.mu.Lock()
 			if s.history.settled == nil {
 				s.history.settled = map[searchKey]historySettled{}

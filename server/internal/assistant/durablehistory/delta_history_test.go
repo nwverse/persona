@@ -1187,3 +1187,177 @@ func TestHistoryDeltaPersistingGateFallback(t *testing.T) {
 		t.Fatalf("busy gate did not fence delta persistence: %+v", h)
 	}
 }
+
+// staleTailReadStore returns a fixed stale snapshot for ConversationHistory while keeping the real writes, so a
+// delta's pre-read cannot see a concurrent advance that already reached PutConversationPage.
+type staleTailReadStore struct {
+	*pageStore
+	stale *db.ConversationHistory
+}
+
+func (s *staleTailReadStore) ConversationHistory(context.Context, string, string) (*db.ConversationHistory, error) {
+	cp := *s.stale
+	if s.stale.TailSeq != nil {
+		v := *s.stale.TailSeq
+		cp.TailSeq = &v
+	}
+	return &cp, nil
+}
+
+func TestHistoryDeltaObservedTailFenceRejectsConcurrentAdvance(t *testing.T) {
+	c, host, node, base := newDeltaFixture(t)
+	seedDeltaHistory(t, base, deltaItems(6), 100)
+	stale, err := base.ConversationHistory(t.Context(), "pc", "s1")
+	if err != nil || stale == nil {
+		t.Fatalf("seed history: %+v %v", stale, err)
+	}
+	// A concurrent writer already advanced the same generation/revision tail past the snapshot this delta observed.
+	if err := base.PutConversationPage(t.Context(), db.ConversationPage{
+		MachineID: "pc", SessionID: "s1", History: "h1", Revision: 101,
+		FromSeq: 7, ThroughSeq: 8, Tail: true, Items: []proto.Item{deltaNewItem(8, "concurrent newer")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	host.SetStore(&staleTailReadStore{pageStore: base, stale: stale})
+	host.setSession(proto.Session{SessionID: "s1", Assistant: true, Rev: 101})
+	full := proto.Item{ID: "full", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "full page"}
+	node.setAnswer(func(_ context.Context, p Params) (any, error) {
+		if p.After != nil {
+			return map[string]any{
+				"items":      []proto.Item{deltaNewItem(7, "older delta")},
+				"history":    "h1",
+				"from_seq":   *p.After,
+				"to_seq":     7,
+				"has_more":   false,
+				"more_after": false,
+			}, nil
+		}
+		if p.Turns != 2 {
+			return nil, fmt.Errorf("full read without turns=2: %+v", p)
+		}
+		return map[string]any{
+			"items":    []proto.Item{full},
+			"history":  "h1",
+			"to_seq":   8,
+			"has_more": false,
+		}, nil
+	})
+	page := deltaAnswerT(t, c, map[string]any{"session_id": "s1", "turns": 2, "lazy_images": true})
+	if len(node.deltaCalls()) != 1 || len(node.fullCalls()) != 1 {
+		t.Fatalf("node calls: delta=%d full=%d", len(node.deltaCalls()), len(node.fullCalls()))
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != "full" {
+		t.Fatalf("observed-fence fallback page = %+v", page)
+	}
+	h, err := base.ConversationHistory(t.Context(), "pc", "s1")
+	if err != nil || h == nil || h.TailSeq == nil || *h.TailSeq != 8 || h.Revision != 101 {
+		t.Fatalf("stale delta lowered stored tail: %+v %v", h, err)
+	}
+}
+
+func TestHistoryDeltaCompactSummaryFailureKeepsCommittedPage(t *testing.T) {
+	c, host, node, base := newDeltaFixture(t)
+	st := newSummaryStore(base)
+	host.SetStore(st)
+	seedDeltaHistory(t, base, deltaItems(6), 100)
+	if err := st.PutConversationSummary(t.Context(), "pc", "s1", "h1", 100, "old summary"); err != nil {
+		t.Fatal(err)
+	}
+	host.setSession(proto.Session{SessionID: "s1", Assistant: true, Rev: 101})
+	var handoffFail atomic.Bool
+	handoffFail.Store(true)
+	compact := proto.Item{ID: "compact-1", Seq: 7, Role: "system", Kind: "compact_boundary", Compact: &proto.Compact{Trigger: "auto"}}
+	node.setAnswer(func(_ context.Context, p Params) (any, error) {
+		if p.After == nil {
+			return nil, errors.New("full session.items unavailable")
+		}
+		if *p.After == 6 && p.Limit > 1 {
+			return map[string]any{
+				"items":      []proto.Item{compact},
+				"history":    "h1",
+				"from_seq":   6,
+				"to_seq":     7,
+				"has_more":   false,
+				"more_after": false,
+			}, nil
+		}
+		return map[string]any{
+			"items":      []proto.Item{},
+			"history":    "h1",
+			"from_seq":   *p.After,
+			"to_seq":     *p.After,
+			"has_more":   false,
+			"more_after": false,
+		}, nil
+	})
+	node.setHandoffAnswer(func(context.Context, Params) (any, error) {
+		if handoffFail.Load() {
+			return nil, errors.New("handoff unavailable")
+		}
+		return map[string]any{"summary": "recovered summary"}, nil
+	})
+	c.MarkChanged("pc", "s1")
+	page := deltaAnswerT(t, c, map[string]any{"session_id": "s1", "turns": 2, "lazy_images": true})
+	if len(page.Items) == 0 || page.Items[len(page.Items)-1].ID != "compact-1" {
+		t.Fatalf("compact delta page = %+v", page)
+	}
+	if len(node.fullCalls()) != 0 {
+		t.Fatalf("summary failure caused full fallback read: %+v", node.fullCalls())
+	}
+	h := deltaStored(t, st)
+	if h.TailSeq == nil || *h.TailSeq != 7 || h.Revision != 101 || len(h.Coverage) == 0 {
+		t.Fatalf("committed delta lost after summary failure: %+v", h)
+	}
+	if h.SummaryKnown {
+		t.Fatalf("summary unexpectedly known after failed refresh: %+v", h)
+	}
+	if !c.Dirty("pc", "s1") {
+		t.Fatal("summary failure cleared dirty state")
+	}
+	handoffFail.Store(false)
+	if err := c.Sync(t.Context(), st, "pc", proto.Session{SessionID: "s1", Assistant: true, Rev: 101}); err != nil {
+		t.Fatalf("background Sync could not rebuild summary: %v", err)
+	}
+	h = deltaStored(t, st)
+	if !h.SummaryKnown || h.Summary != "recovered summary" {
+		t.Fatalf("subsequent Sync did not rebuild summary: %+v", h)
+	}
+	if c.Dirty("pc", "s1") {
+		t.Fatal("dirty remained after Sync rebuilt summary")
+	}
+}
+
+func TestHistorySyncEarlyExitRequiresSummaryKnown(t *testing.T) {
+	c, host, node, base := newDeltaFixture(t)
+	st := newSummaryStore(base)
+	host.SetStore(st)
+	seedDeltaHistory(t, base, deltaItems(6), 100)
+	host.setSession(proto.Session{SessionID: "s1", Assistant: true, Rev: 100})
+	MarkProbed(c, "pc", "s1", time.Now())
+	node.setAnswer(func(_ context.Context, p Params) (any, error) {
+		if p.After == nil {
+			return nil, errors.New("full session.items unavailable")
+		}
+		return map[string]any{
+			"items":      []proto.Item{},
+			"history":    "h1",
+			"from_seq":   *p.After,
+			"to_seq":     *p.After,
+			"has_more":   false,
+			"more_after": false,
+		}, nil
+	})
+	node.setHandoffAnswer(func(context.Context, Params) (any, error) {
+		return map[string]any{"summary": "early sync summary"}, nil
+	})
+	if err := c.Sync(t.Context(), st, "pc", proto.Session{SessionID: "s1", Assistant: true, Rev: 100}); err != nil {
+		t.Fatal(err)
+	}
+	h := deltaStored(t, st)
+	if !h.SummaryKnown || h.Summary != "early sync summary" {
+		t.Fatalf("Sync early-exited with unknown summary: %+v", h)
+	}
+	if node.handoffCalls() != 1 {
+		t.Fatalf("handoff calls = %d, want 1", node.handoffCalls())
+	}
+}
