@@ -327,17 +327,17 @@ function newestTailSlice(items: Item[], size: number, maxItems: number): FeedWin
 /** Newest two turns, then one turn, then progressively smaller newest item tails; whichever first fits the caller's
  *  item count and byte budget is cached with `hasMore` set when older items were left out. */
 function feedCacheSlices(items: Item[], maxItems: number): FeedWindow[] {
-  const out: FeedWindow[] = [];
+  const slices: FeedWindow[] = [];
   const add = (window: FeedWindow | null) => {
-    if (!window || window.items.length > maxItems || out.some((entry) => entry.start === window.start)) return;
-    out.push(window);
+    if (!window || window.items.length > maxItems || slices.some((entry) => entry.start === window.start)) return;
+    slices.push(window);
   };
   add(newestTurnsSlice(items, 2, maxItems));
   add(newestTurnsSlice(items, 1, maxItems));
   for (let size = Math.min(maxItems, items.length); size >= 1; size = size > 1 ? Math.floor(size / 2) : 0) {
     add(newestTailSlice(items, size, maxItems));
   }
-  return out;
+  return slices;
 }
 
 export type FeedItemCleaner = (items: Item[]) => Item[] | null;
