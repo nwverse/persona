@@ -39,7 +39,9 @@ func TestMCPLegacyBytes(t *testing.T) {
 	// MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
-	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply")
+	// The voice model's quick read-only tools and the bound conversation's controls (#33179).
+	newTools = append(newTools, "voice_kb_get", "voice_todo_list", "voice_schedule_list", "voice_get_status", "voice_stop_target", "voice_answer_card")
+	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -57,6 +59,10 @@ func TestMCPLegacyBytes(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestMCPWorkspaceForkGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_workspace_fork.json", "workspace_fork")
 }
 
 func TestMCPScheduleRunQuietGoldens(t *testing.T) {
