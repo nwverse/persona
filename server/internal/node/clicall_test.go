@@ -797,7 +797,7 @@ func TestMCPAssistantOnlyFromTheAssistantsProcesses(t *testing.T) {
 	check(mcpTools(true, "proc-k"), true, "proc-k")
 
 	n.mu.Lock()
-
+	n.processes.Forget("", "proc-k", n.processes.Provisional("proc-k"))
 	n.mu.Unlock()
 	check(mcpCall(true, "proc-k"), false, "proc-k")
 }
