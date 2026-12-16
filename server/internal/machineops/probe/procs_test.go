@@ -301,18 +301,20 @@ func TestMachineProcsUnsupportedFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unsupported machine.ports returned error: %v", err)
 	}
-	if res := portsOut; res.Supported || res.Unsupported == "" || res.Ports == nil {
-		t.Fatalf("unexpected unsupported ports result: %+v", res)
+	if portsOut.Supported || portsOut.Unsupported == "" || portsOut.Ports == nil {
+		t.Fatalf("unexpected unsupported ports result: %+v", portsOut)
 	}
 
 	procsOut, err := ops.processes(t.Context(), proto.MachineProcessesParams{})
 	if err != nil {
 		t.Fatalf("unsupported machine.processes returned error: %v", err)
 	}
-	if res := procsOut; res.Supported || res.Unsupported == "" || res.Processes == nil {
-		t.Fatalf("unexpected unsupported processes result: %+v", res)
+	if procsOut.Supported || procsOut.Unsupported == "" || procsOut.Processes == nil {
+		t.Fatalf("unexpected unsupported processes result: %+v", procsOut)
 	}
-
+	if _, supported, why, err := ops.inspectProcess(t.Context(), 500); err != nil || supported || why != "unsupported os" {
+		t.Fatalf("unexpected unsupported process inspection: %t %q %v", supported, why, err)
+	}
 }
 
 func TestMachineProcsLiveLinuxSmoke(t *testing.T) {
@@ -326,12 +328,11 @@ func TestMachineProcsLiveLinuxSmoke(t *testing.T) {
 	defer ln.Close()
 	port := ln.Addr().(*net.TCPAddr).Port
 
-	n := &Local{}
-	portsOut, err := n.Ports(t.Context(), proto.MachinePortsParams{Protocol: "tcp"})
+	n := NewLocal(t.TempDir(), "", nil)
+	portsRes, err := n.Ports(t.Context(), proto.MachinePortsParams{Protocol: "tcp"})
 	if err != nil {
 		t.Fatalf("live machine.ports failed: %v", err)
 	}
-	portsRes := portsOut
 	if !portsRes.Supported {
 		t.Fatalf("expected Supported=true on linux")
 	}
@@ -346,11 +347,10 @@ func TestMachineProcsLiveLinuxSmoke(t *testing.T) {
 		t.Fatalf("did not find live test listener on 127.0.0.1:%d (pid %d)", port, os.Getpid())
 	}
 
-	procsOut, err := n.Processes(t.Context(), proto.MachineProcessesParams{Sort: "cpu", Limit: 50})
+	procsRes, err := n.Processes(t.Context(), proto.MachineProcessesParams{Sort: "cpu", Limit: 50})
 	if err != nil {
 		t.Fatalf("live machine.processes failed: %v", err)
 	}
-	procsRes := procsOut
 	if !procsRes.Supported || procsRes.TotalCount == 0 || len(procsRes.Processes) == 0 {
 		t.Fatalf("unexpected live processes result: supported=%v total=%d", procsRes.Supported, procsRes.TotalCount)
 	}

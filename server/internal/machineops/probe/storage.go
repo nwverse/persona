@@ -60,7 +60,6 @@ type storageProcSnapshot struct {
 	procs         []storageProcEntry
 	known         bool
 	cmdlinesKnown bool
-	err           error
 }
 
 type storageDeps struct {
@@ -983,12 +982,9 @@ func isStorageDirEmpty(dir string) bool {
 }
 
 func readStorageProcs(ctx context.Context, listProcs func(context.Context) (storageProcList, error)) storageProcSnapshot {
-	if listProcs == nil {
-		return storageProcSnapshot{err: errors.New("process enumeration unavailable")}
-	}
 	list, err := listProcs(ctx)
 	if err != nil || list.procs == nil {
-		return storageProcSnapshot{err: cmp.Or(err, errors.New("process enumeration unavailable"))}
+		return storageProcSnapshot{}
 	}
 	return storageProcSnapshot{
 		procs:         list.procs,
