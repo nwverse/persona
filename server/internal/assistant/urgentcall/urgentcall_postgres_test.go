@@ -246,20 +246,30 @@ type pgFlakyStore struct {
 	// onSettingsRead runs once, during the first urgent-call settings read that does not fail, as the owner acting
 	// while the read is under way.
 	onSettingsRead func()
+	// onCallsRead and onRuntimeRead run once, during the next read of the day's calls or of the runtime state.
+	onCallsRead, onRuntimeRead func()
+	// holdSettingsRead takes the next urgent-call settings read: it runs during the read, which fails when it returns
+	// true and otherwise reads the database (failSettingsNext is left as it is).
+	holdSettingsRead func() bool
 }
 
 func (f *pgFlakyStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	f.mu.Lock()
 	fail := false
 	var during func()
+	var hold func() bool
 	switch key {
 	case runtimeSettingsKey:
 		if f.failRuntimeNext > 0 {
 			f.failRuntimeNext--
 			fail = true
+		} else {
+			during, f.onRuntimeRead = f.onRuntimeRead, nil
 		}
 	case SettingsKey:
-		if f.failSettingsNext > 0 {
+		if f.holdSettingsRead != nil {
+			hold, f.holdSettingsRead = f.holdSettingsRead, nil
+		} else if f.failSettingsNext > 0 {
 			f.failSettingsNext--
 			fail = true
 		} else {
@@ -267,6 +277,9 @@ func (f *pgFlakyStore) Setting(ctx context.Context, key string, out any) (bool, 
 		}
 	}
 	f.mu.Unlock()
+	if hold != nil {
+		fail = hold()
+	}
 	if fail {
 		return false, context.DeadlineExceeded
 	}
@@ -279,11 +292,14 @@ func (f *pgFlakyStore) Setting(ctx context.Context, key string, out any) (bool, 
 func (f *pgFlakyStore) SettingWithRevision(ctx context.Context, key string, out any) (int64, bool, error) {
 	f.mu.Lock()
 	fail := false
+	var during func()
 	switch key {
 	case runtimeSettingsKey:
 		if f.failRuntimeNext > 0 {
 			f.failRuntimeNext--
 			fail = true
+		} else {
+			during, f.onRuntimeRead = f.onRuntimeRead, nil
 		}
 	case SettingsKey:
 		if f.failSettingsNext > 0 {
@@ -295,19 +311,28 @@ func (f *pgFlakyStore) SettingWithRevision(ctx context.Context, key string, out 
 	if fail {
 		return 0, false, context.DeadlineExceeded
 	}
+	if during != nil {
+		during()
+	}
 	return f.DB.SettingWithRevision(ctx, key, out)
 }
 
 func (f *pgFlakyStore) UrgentCallsSince(ctx context.Context, since time.Time) ([]db.UrgentCall, error) {
 	f.mu.Lock()
 	fail := false
+	var during func()
 	if f.failCallsNext > 0 {
 		f.failCallsNext--
 		fail = true
+	} else {
+		during, f.onCallsRead = f.onCallsRead, nil
 	}
 	f.mu.Unlock()
 	if fail {
 		return nil, errors.New("transient calls read failure")
+	}
+	if during != nil {
+		during()
 	}
 	return f.DB.UrgentCallsSince(ctx, since)
 }
@@ -1136,6 +1161,104 @@ func TestPGObserveRetryHandledCardPushedOutOfFullQueueGetsNoFallback(t *testing.
 	}
 	if len(h.pushes) != 0 {
 		t.Fatalf("a handled card pushed out of the full queue got a fallback push: %+v", h.pushes)
+	}
+	if !slices.ContainsFunc(h.FakeBase.Logs(), func(l string) bool { return strings.Contains(l, "1 item(s) left the queue, 0 fallback push(es)") }) {
+		t.Fatalf("the full-queue log does not say no fallback push went out: %q", h.FakeBase.Logs())
+	}
+}
+
+// The owner handles a card while its observation retry reads the day's calls or the runtime state, after the look-up
+// that follows the settings read. The retry looks the card up once more just before its push, so it pushes nothing and
+// leaves no escalation behind.
+func TestPGObserveRetrySkipsCardHandledDuringItsRuntimeWrite(t *testing.T) {
+	for _, during := range []string{"calls_read", "runtime_read"} {
+		t.Run(during, func(t *testing.T) {
+			ctx := context.Background()
+			database := openUrgentPG(t)
+			seedUrgentPGSettings(t, database, nil)
+			c, h := bootPGFlaky(t, database)
+			t0 := time.Date(2026, 12, 17, 5, 0, 0, 0, time.UTC)
+			handle := func() { h.presence = assistantwire.UrgentCallPresence{ItemHandled: true} }
+			h.store.mu.Lock()
+			h.store.failSettingsNext = 1
+			if during == "calls_read" {
+				h.store.onCallsRead = handle
+			} else {
+				h.store.onRuntimeRead = handle
+			}
+			h.store.mu.Unlock()
+			c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{freshOncallInput("lark:handled-during-"+during, connectorwire.OncallSeverityP0, t0.Add(-time.Minute))}, t0)
+			if len(c.observeRetry) != 1 {
+				t.Fatalf("setup: queue=%d, want the card queued", len(c.observeRetry))
+			}
+			c.processPendingEscalations(ctx, t0.Add(observeRetryBackoff))
+			if len(h.pushes) != 0 || len(c.observeRetry) != 0 || len(pendingKeys(t, c)) != 0 {
+				t.Fatalf("a card handled during its retry's %s: pushes=%d queue=%d pending=%v, want nothing", during, len(h.pushes), len(c.observeRetry), pendingKeys(t, c))
+			}
+		})
+	}
+}
+
+// Cards that fill the retry queue while a due retry is reading the settings do not push that retry out: it is out of
+// the queue while it runs. So its card gets one push, not a fallback push followed by its own push (the read works) or
+// by a second fallback after starting over at the first attempt (the read fails again).
+func TestPGInFlightObserveRetryIsNotPushedOutOfTheQueue(t *testing.T) {
+	for _, readWorks := range []bool{false, true} {
+		t.Run(fmt.Sprintf("read_works=%v", readWorks), func(t *testing.T) {
+			ctx := context.Background()
+			database := openUrgentPG(t)
+			seedUrgentPGSettings(t, database, nil)
+			c, h := bootPGFlaky(t, database)
+			t0 := time.Date(2026, 12, 17, 7, 0, 0, 0, time.UTC)
+			const key = "lark:in-flight-retry"
+			h.store.mu.Lock()
+			h.store.failSettingsNext = 1000
+			h.store.mu.Unlock()
+			c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{freshOncallInput(key, connectorwire.OncallSeverityP0, t0.Add(-time.Minute))}, t0)
+			c.processPendingEscalations(ctx, t0.Add(observeRetryBackoff))
+			if len(c.observeRetry) != 1 || c.observeRetry[0].attempts != 2 {
+				t.Fatalf("setup: want the card queued at its second attempt, got %+v", c.observeRetry)
+			}
+			reading, release := make(chan struct{}), make(chan struct{})
+			h.store.mu.Lock()
+			h.store.holdSettingsRead = func() bool {
+				close(reading)
+				<-release
+				return !readWorks
+			}
+			h.store.mu.Unlock()
+			tRetry := t0.Add(2 * observeRetryBackoff)
+			retried := make(chan struct{})
+			go func() {
+				defer close(retried)
+				c.processPendingEscalations(ctx, tRetry)
+			}()
+			<-reading
+			var burst []assistantwire.UrgentCallOncallInput
+			for i := range maxObserveRetryQueue {
+				burst = append(burst, freshOncallInput(fmt.Sprintf("lark:burst-during-retry-%02d", i), connectorwire.OncallSeverityP0, tRetry.Add(-30*time.Second)))
+			}
+			c.ObserveOncallInbox(ctx, burst, tRetry)
+			close(release)
+			<-retried
+			if !readWorks {
+				c.processPendingEscalations(ctx, tRetry.Add(observeRetryBackoff))
+				c.processPendingEscalations(ctx, tRetry.Add(2*observeRetryBackoff))
+			}
+			var got []string
+			for _, n := range h.pushes {
+				if strings.HasSuffix(n.RelatedKey, ":"+key) {
+					got = append(got, n.RelatedKey)
+				}
+			}
+			want := "oncall:observe_fallback:" + key
+			if readWorks {
+				want = "oncall:" + key
+			}
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("pushes for the card in flight: %q, want only %q", got, want)
+			}
+		})
 	}
 }
 

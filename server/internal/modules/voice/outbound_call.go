@@ -2,7 +2,6 @@ package voice
 
 import (
 	"context"
-	"encoding/json"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -208,30 +207,6 @@ func classifyCallApproval(ix proto.Interaction) int {
 	default:
 		return tierHigh
 	}
-}
-
-func extractToolInputField(raw json.RawMessage, keys ...string) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var obj map[string]any
-	if json.Unmarshal(raw, &obj) != nil {
-		return ""
-	}
-	for _, k := range keys {
-		if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
-		}
-	}
-	return ""
-}
-
-func extractToolPath(raw json.RawMessage) string {
-	return extractToolInputField(raw, "file_path", "path", "notebook_path")
-}
-
-func extractToolCommand(raw json.RawMessage) string {
-	return extractToolInputField(raw, "command", "cmd")
 }
 
 // pathWithinWorkspace ensures a file path stays inside cwd without ".." traversal or escaping the workspace.

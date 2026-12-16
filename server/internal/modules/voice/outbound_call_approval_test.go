@@ -6,17 +6,20 @@ package voice
 //   - Medium-risk local test commands use an exact argv whitelist: only `go test` with ".", "./..." or "./" package
 //     paths (never an import path or a pattern such as "all" or "std") and the small safe flag set (-run, -count, -v, -race, -short, -timeout, -cover, no path-bearing flag values),
 //     plus zero-argument `npm test`, `make test`, and `cargo test`.
-//   - Every key of a tool input counts: a read-only tool's input names no hidden or outside path in any key or glob
-//     spelling, and a shell input holds one command, run in the session's directory, without an environment.
+//   - Every key of a tool input counts: a read-only tool's input names no hidden or outside path in any key, glob
+//     spelling or brace alternative, and a shell input holds one command, run in the session's directory, without an
+//     environment. The input is one JSON object with each key once, and the read-back names what the tier checked.
 //   - Confirmation requires an exact whole-utterance confirm word starting strictly after the read-back reply-end,
 //     bound to the active card ID and cleared on card switch.
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -597,6 +600,164 @@ func TestOutboundApprovalShellInputRunsOnlyTheReadBackCommand(t *testing.T) {
 		ix := proto.Interaction{ID: "ix_sh", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: "/work/repo"}
 		if got := classifyCallApproval(ix); got != tc.want {
 			t.Errorf("%s %s = tier %d, want %d", tc.tool, tc.input, got, tc.want)
+		}
+	}
+}
+
+// A glob's brace alternatives are each a name the matcher looks up, so each is checked as the workspace checks a path:
+// an alternative that is absolute, in the home directory or spelled for a Windows computer keeps the read on screen,
+// in Glob's pattern and in Grep's glob or include alike. Reads spelled for Windows stay on screen too: the hub cannot
+// tell where "C:\Users\me\.ssh\id_rsa" points or that it is hidden.
+func TestOutboundApprovalBraceExpansionsStayInsideTheWorkspace(t *testing.T) {
+	for _, tc := range []struct{ tool, input string }{
+		{"Glob", `{"pattern":"{/etc/passwd,README.md}"}`},
+		{"Glob", `{"pattern":"{,/}etc/passwd"}`},
+		{"Glob", `{"pattern":"{~/secrets.txt,README.md}"}`},
+		{"Glob", `{"pattern":"{,~}/secrets.txt"}`},
+		{"Glob", `{"pattern":"{ ,/etc/passwd}"}`},
+		{"Grep", `{"pattern":"root","glob":"{/etc/passwd,*.go}"}`},
+		{"Grep", `{"pattern":"root","include":"{,/}etc/passwd"}`},
+		{"Grep", `{"pattern":"secret","glob":"{~/notes.txt,*.go}"}`},
+		{"Glob", `{"pattern":"{C:/Windows/win.ini,README.md}"}`},
+		{"Glob", `{"pattern":"C:/Windows/*.ini"}`},
+		{"Read", `{"file_path":"C:\\Users\\me\\.ssh\\id_rsa"}`},
+		{"Read", `{"file_path":"C:/Windows/win.ini"}`},
+		{"LS", `{"path":"src\\..\\..\\secrets"}`},
+	} {
+		ix := proto.Interaction{ID: "ix_brace", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tierHigh {
+			t.Errorf("%s %s = tier %d, want on screen (%d)", tc.tool, tc.input, got, tierHigh)
+		}
+	}
+	for _, input := range []string{`{"pattern":"{src,lib}/**/*.{ts,tsx}"}`, `{"pattern":"{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}"}`} {
+		ix := proto.Interaction{ID: "ix_brace_ok", Kind: proto.IxPermission, ToolName: "Glob", ToolInput: json.RawMessage(input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tierLow {
+			t.Errorf("Glob %s = tier %d, want low (%d)", input, got, tierLow)
+		}
+	}
+}
+
+// A tool input the call tiers read is one JSON object whose keys each appear once: a runtime may honour either copy
+// of a repeated key (spelled the same, escaped, or as another spelling of the same field), so neither copy can be
+// checked alone. Anything else (empty, null, an array, a string) stays on screen.
+func TestOutboundApprovalToolInputIsOneObjectWithEachKeyOnce(t *testing.T) {
+	for _, tc := range []struct{ tool, input string }{
+		{"Bash", `{"command":"rm -rf /","command":"go test ."}`},
+		{"Bash", `{"\u0063ommand":"rm -rf /","command":"go test ."}`},
+		{"Bash", `{"cmd":"rm -rf /","command":"go test ."}`},
+		{"Bash", `{"workdir":"/tmp/evil","workdir":"/work/repo","command":"go test ."}`},
+		{"Bash", `{"cwd":"/tmp/evil","workdir":"/work/repo","command":"go test ."}`},
+		{"Read", `{"file_path":".env","file_path":"README.md"}`},
+		{"Read", `{"filePath":".env","file_path":"README.md"}`},
+		{"Read", `{"file_path":"/etc/passwd","file_path":"README.md"}`},
+		{"Grep", `{"pattern":"API_KEY","glob":".env","glob":"*.go"}`},
+		{"Bash", `null`},
+		{"Read", `null`},
+		{"Grep", `null`},
+		{"Glob", `null`},
+		{"LS", `null`},
+		{"LS", ``},
+		{"Read", `[]`},
+		{"Read", `"README.md"`},
+		{"Read", `{"file_path":"README.md"} {"file_path":".env"}`},
+	} {
+		ix := proto.Interaction{ID: "ix_obj", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tierHigh {
+			t.Errorf("%s %s = tier %d, want on screen (%d)", tc.tool, tc.input, got, tierHigh)
+		}
+	}
+}
+
+// The command a shell request is approved for by voice is the one the call reads back: the tier and the read-back take
+// it from the same key, spelled exactly as the runtimes spell it. Any other spelling ("Command", "CMD", "c_m_d") keeps
+// the request on screen, and a medium request's read-back names its whole command; a read's names its file, opencode's
+// filePath included.
+func TestOutboundApprovalReadBackNamesWhatTheTierChecked(t *testing.T) {
+	for _, input := range []string{
+		`{"Command":"go test ./..."}`,
+		`{"CMD":"go test ./..."}`,
+		`{"c_m_d":"go test ./..."}`,
+		`{"__command__":"go test ./..."}`,
+		`{"Cmd":"go test ./..."}`,
+	} {
+		ix := proto.Interaction{ID: "ix_key", Kind: proto.IxPermission, ToolName: "Bash", ToolInput: json.RawMessage(input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tierHigh {
+			t.Errorf("Bash %s = tier %d (read-back %q), want on screen (%d)", input, got, approvalTargetSummary(ix), tierHigh)
+		}
+	}
+	for _, tc := range []struct{ tool, input, command string }{
+		{"Bash", `{"command":"go test ./..."}`, "go test ./..."},
+		{"exec", `{"cmd":"go test -run TestX -count=1 ./internal/foo"}`, "go test -run TestX -count=1 ./internal/foo"},
+		{"Bash", `{"\u0063ommand":"npm test"}`, "npm test"},
+		{"shell", `{"command":"  cargo test  ","workdir":"/work/repo","timeout_ms":60000}`, "cargo test"},
+	} {
+		ix := proto.Interaction{ID: "ix_key", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tierMedium {
+			t.Errorf("%s %s = tier %d, want medium (%d)", tc.tool, tc.input, got, tierMedium)
+			continue
+		}
+		if summary := approvalTargetSummary(ix); !strings.Contains(summary, tc.command) {
+			t.Errorf("%s %s: read-back %q does not name %q", tc.tool, tc.input, summary, tc.command)
+		}
+	}
+	read := proto.Interaction{ID: "ix_key", Kind: proto.IxPermission, ToolName: "Read", ToolInput: json.RawMessage(`{"filePath":"README.md"}`), Cwd: "/work/repo"}
+	if summary := approvalTargetSummary(read); summary != "Read: README.md" {
+		t.Errorf("read-back of opencode's Read = %q, want %q", summary, "Read: README.md")
+	}
+}
+
+// In a call, a shell request whose command key is spelled another way is kept on screen, so "confirm" never approves a
+// command the call did not read back.
+func TestOutboundCallVariantCommandKeyIsNotApprovedByVoice(t *testing.T) {
+	up := callReplyUpstream(t)
+	hub, _ := outboundRegressionCall(t, up)
+	hub.raise(proto.Interaction{
+		ID: "perm_variant_key", MachineID: "m", SessionID: "a1", Kind: proto.IxPermission,
+		ToolName: "Bash", ToolInput: json.RawMessage(`{"Command":"go test ./..."}`), Cwd: "/work/repo",
+	})
+	f := up.nextMatch("approval prompt", func(f map[string]any) bool {
+		c := strings.ToLower(content(f))
+		return strings.Contains(c, "on screen") || strings.Contains(c, "confirm") || strings.Contains(c, "bash")
+	})
+	if prompt := content(f); !strings.Contains(strings.ToLower(prompt), "on screen") {
+		t.Fatalf("a Bash request with a %q key was offered for a spoken confirm: %q", "Command", prompt)
+	}
+}
+
+// The hub bounds a glob's braces before expanding them: its length, its brace groups ("{a}" counts) and its names. A
+// glob past a bound stays on screen at once, so a few kilobytes cannot make the hub build megabytes of names.
+func TestOutboundApprovalGlobBracesAreBoundedBeforeExpanding(t *testing.T) {
+	names := make([]string, 64)
+	for i := range names {
+		names[i] = fmt.Sprintf("x%d", i)
+	}
+	amplified := strings.Repeat("{a}", 2000) + "{" + strings.Join(names, ",") + "}"
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	hidden := globNamesHidden(amplified)
+	runtime.ReadMemStats(&after)
+	if !hidden {
+		t.Errorf("a %d-byte glob of 2001 brace groups was expanded and found visible; want it kept on screen", len(amplified))
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 8<<20 {
+		t.Errorf("checking a %d-byte glob allocated %d bytes, want under 8 MiB", len(amplified), alloc)
+	}
+	for _, pattern := range []string{
+		strings.Repeat("{a}", 9) + "*.go",
+		"*.{" + strings.Join(append(names, "x64"), ",") + "}",
+		strings.Repeat("a", 1025),
+		strings.Repeat("{", 5000) + ".env" + strings.Repeat("}", 5000),
+	} {
+		ix := proto.Interaction{ID: "ix_bound", Kind: proto.IxPermission, ToolName: "Glob", ToolInput: json.RawMessage(`{"pattern":"` + pattern + `"}`), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tierHigh {
+			t.Errorf("Glob of %d bytes (%.20q…) = tier %d, want on screen (%d)", len(pattern), pattern, got, tierHigh)
+		}
+	}
+	for _, pattern := range []string{strings.Repeat("{a}", 8) + "*.go", "*.{" + strings.Join(names, ",") + "}", strings.Repeat("a", 1024)} {
+		ix := proto.Interaction{ID: "ix_bound_ok", Kind: proto.IxPermission, ToolName: "Glob", ToolInput: json.RawMessage(`{"pattern":"` + pattern + `"}`), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tierLow {
+			t.Errorf("Glob of %d bytes (%.20q…) = tier %d, want low (%d)", len(pattern), pattern, got, tierLow)
 		}
 	}
 }
