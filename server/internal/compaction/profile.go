@@ -4,13 +4,9 @@
 package compaction
 
 import (
-	"bufio"
-	"bytes"
-	"crypto/sha256"
+	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -65,10 +61,19 @@ var (
 	open     = lazyre.New(`(?i)unresolved|pending|verify|open question|待验证|未定|待核实|未解決|要確認|[?？]$`)
 )
 
-func add(dst *[]string, line string, limit int) {
-	if len(line) > limit || !utf8.ValidString(line) {
-		return
+func clip(s string, limit int) string {
+	if len(s) <= limit {
+		return s
 	}
+	end := limit - len("…")
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + "…"
+}
+
+func add(dst *[]string, line string, limit int) {
+	line = clip(line, limit)
 	for _, v := range *dst {
 		if v == line {
 			return
@@ -80,7 +85,7 @@ func add(dst *[]string, line string, limit int) {
 	}
 }
 
-func (l *ledger) collect(raw []byte, id string, seq, budget int) {
+func (l *ledger) collect(ctx context.Context, raw []byte, id string, seq, budget int) {
 	var e struct {
 		Type, SessionID                       string
 		IsCompactSummary, IsSidechain, IsMeta bool
@@ -117,10 +122,13 @@ func (l *ledger) collect(raw []byte, id string, seq, budget int) {
 		body = texts.String()
 	}
 	body = strings.TrimSpace(compat.StripContextBlocks(body, "", true))
-	if body == "" || strings.HasPrefix(body, "/compact") || strings.HasPrefix(body, "/clear") || strings.HasPrefix(body, "<") {
+	if body == "" || strings.HasPrefix(body, "/compact") || strings.HasPrefix(body, "/clear") {
 		return
 	}
-	for _, s := range strings.Split(body, "\n") {
+	for s := range strings.SplitSeq(body, "\n") {
+		if ctx.Err() != nil {
+			return
+		}
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
@@ -128,15 +136,7 @@ func (l *ledger) collect(raw []byte, id string, seq, budget int) {
 		line := fmt.Sprintf("%s L%d: %s", e.Type, seq, s)
 		if e.Type == "user" {
 			if len(l.Question) == 0 {
-				question := line
-				if len(question) > unit {
-					question = question[:unit-3]
-					for !utf8.ValidString(question) {
-						question = question[:len(question)-1]
-					}
-					question += "…"
-				}
-				add(&l.Question, question, unit)
+				add(&l.Question, line, unit)
 			}
 			if decision.MatchString(s) {
 				add(&l.Corrections, line, unit)
@@ -157,65 +157,46 @@ func (l *ledger) collect(raw []byte, id string, seq, budget int) {
 	}
 }
 
-func path(dir, id string) string {
-	return filepath.Join(dir, "cache", "compaction", fmt.Sprintf("%x.json", sha256.Sum256([]byte(id))))
+// Shrink the most expensive serialized section first. Preserve at least one
+// excerpt per populated section even when markup expands into JSON escapes.
+func (l *ledger) fit(p CompactionProfile) []byte {
+	if len(l.Question) == 0 {
+		return nil
+	}
+	sections := []*[]string{&l.Question, &l.Constraints, &l.Rejected, &l.Evidence, &l.Corrections, &l.Open}
+	for {
+		data, _ := json.Marshal(l)
+		if len(data)+len(prefix)+len(suffix) <= p.Budget() {
+			return data
+		}
+		var largest *[]string
+		cost := 0
+		for _, s := range sections {
+			if len(*s) == 0 {
+				continue
+			}
+			encoded, _ := json.Marshal(*s)
+			if len(encoded) > cost {
+				largest, cost = s, len(encoded)
+			}
+		}
+		if largest == nil {
+			return nil
+		}
+		entries := *largest
+		if len(entries) > 1 {
+			*largest = entries[1:]
+			continue
+		}
+		if len(entries[0]) < 8 {
+			return nil
+		}
+		entries[0] = clip(entries[0], len(entries[0])/2)
+	}
 }
 
-// Capture publishes only a complete scan. A failed replacement leaves the previous checkpoint intact.
-func Capture(dir, id, transcript string, p CompactionProfile) bool {
-	if dir == "" || id == "" || filepath.Base(transcript) != id+".jsonl" {
-		return false
-	}
-	f, err := os.Open(transcript)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	var l ledger
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(nil, 16<<20)
-	seq := 0
-	for scanner.Scan() {
-		seq++
-		l.collect(scanner.Bytes(), id, seq, p.Budget())
-	}
-	if scanner.Err() != nil || len(l.Question) == 0 {
-		return false
-	}
-	data, err := json.Marshal(l)
-	if err != nil || Restore(string(data), p) == "" {
-		return false
-	}
-	dest := path(dir, id)
-	if os.MkdirAll(filepath.Dir(dest), 0700) != nil {
-		return false
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".checkpoint-*")
-	if err != nil {
-		return false
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if closeErr := tmp.Close(); err != nil || closeErr != nil || os.Rename(tmp.Name(), dest) != nil {
-		return false
-	}
-	got, err := os.ReadFile(dest)
-	return err == nil && bytes.Equal(data, got)
-}
-
-func Load(dir, id string) string {
-	if dir == "" || id == "" {
-		return ""
-	}
-	b, err := os.ReadFile(path(dir, id))
-	if err != nil || len(b) > Discussion().Budget() {
-		return ""
-	}
-	return string(b)
-}
+const prefix = "<session-evidence>"
+const suffix = "</session-evidence>"
 
 func Restore(raw string, p CompactionProfile) string {
 	var l ledger
@@ -224,7 +205,7 @@ func Restore(raw string, p CompactionProfile) string {
 	}
 	// Marshal again so embedded markup stays escaped even for a peer-supplied checkpoint.
 	b, _ := json.Marshal(l)
-	block := "<session-evidence>" + string(b) + "</session-evidence>\n"
+	block := prefix + string(b) + suffix
 	if len(block) > p.Budget() {
 		return ""
 	}

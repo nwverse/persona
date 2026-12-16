@@ -92,7 +92,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 			if !req.Resume && in.AgentID == "" && validID(sid) && n.isAssistantSession(sid) {
 				st, ok := n.state.get(sid)
 				if guest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); ok && !guest {
-					if !compaction.Capture(n.dir, sid, n.claudeTranscript(sid, true), st.CompactProfile) {
+					if !compaction.Capture(ctx, n.dir, sid, n.claudeTranscript(sid, true), st.CompactProfile) {
 						n.logger.Printf("pre-compaction checkpoint unavailable")
 					}
 				}

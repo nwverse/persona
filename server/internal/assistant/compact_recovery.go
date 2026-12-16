@@ -3,8 +3,6 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"io"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -160,15 +158,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			}
 			state := e.Store.ProjectSummary(project.Slug, 2000)
 			source := "project/" + project.Slug + "/summary.md"
-			// STATE is optional in existing projects; never follow arbitrary paths supplied by a session.
-			if f, err := os.Open(e.Store.Path(kb.KindProject, project.Slug, "STATE.md")); err == nil {
-				info, statErr := f.Stat()
-				raw, readErr := io.ReadAll(io.LimitReader(f, 8192))
-				_ = f.Close()
-				if readErr == nil && statErr == nil {
-					out.Legacy = append(out.Legacy, prompts.RecoveryEntry{Source: "project/" + project.Slug + "/STATE.md mtime=" + info.ModTime().UTC().Format(time.RFC3339), Text: strings.ToValidUTF8(string(raw), "")})
-				}
-			}
+			autocompact.AppendLegacy(&out, project.Slug, e.Store.Path(kb.KindProject, project.Slug, "STATE.md"))
 			if state == "" {
 				state = project.OneLine
 			}
@@ -246,7 +236,8 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 	if s.promiseCheckEligible(ctx, p.MachineID, p.SessionID) {
 		data.Promises = promisecheck.Recovery(ctx, s.store(), p.MachineID, p.SessionID, string(s.lang(ctx)))
 	}
-	return ContextResult{RecoveryID: p.RecoveryID, Recovery: compaction.Restore(p.Checkpoint, s.compactionProfile(ctx, p)) + truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, s.promptContextDedupOn(ctx))}
+	data.Evidence = compaction.Restore(p.Checkpoint, s.compactionProfile(ctx, p))
+	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, s.promptContextDedupOn(ctx))}
 }
 
 type waitHost struct {

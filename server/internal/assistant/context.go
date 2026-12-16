@@ -22,8 +22,10 @@ import (
 )
 
 func (s *Service) compactionProfile(ctx context.Context, p ContextParams) compaction.CompactionProfile {
+	_ = s.ensureTodosLoaded(ctx)
 	_, worker := s.openTodoOfAgent(p.MachineID, p.SessionID)
-	return compaction.Select(worker || s.isMain(ctx, p.SessionID) || s.isLeader(ctx, p.SessionID) || s.isBackgroundSession(ctx, p.SessionID))
+	seat, ok := s.activeSupervisor(ctx, p.SessionID)
+	return compaction.Select(worker || (ok && seat.IsSpace()) || s.isMain(ctx, p.SessionID) || s.isLeader(ctx, p.SessionID) || s.isBackgroundSession(ctx, p.SessionID))
 }
 
 // Context is the <persona-context> block a message to conversation p.SessionID starts with (the node asks on every

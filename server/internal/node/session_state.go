@@ -383,6 +383,9 @@ func (s *stateFile) merge(m map[string]sessionState) {
 }
 
 func (v *sessionState) keepLaunchMetadata(previous sessionState) {
+	if !v.CompactProfile.Known() {
+		v.CompactProfile, v.CompactInstructions = previous.CompactProfile, previous.CompactInstructions
+	}
 	v.Cwd = cmp.Or(v.Cwd, previous.Cwd)
 	v.Launcher = cmp.Or(v.Launcher, previous.Launcher)
 	v.InheritedTitle = cmp.Or(v.InheritedTitle, previous.InheritedTitle)

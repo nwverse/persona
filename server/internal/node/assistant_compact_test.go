@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/compaction"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,8 +12,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func TestClaudeCompactionResult(t *testing.T) {
@@ -256,14 +258,40 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	proc, in := reapTestProc(id, 2*assistantIdleTimeout)
 	n.procs[id] = proc
 	n.compactIdle(proc)
-	if _, writes := in.counts(); writes != 0 {
-		t.Fatal("discussion compacted without a checkpoint")
+	if closes, writes := in.counts(); closes != 1 || writes != 0 || n.procs[id] != nil || !proc.compacted {
+		t.Fatal("did not release the idle process without compacting")
 	}
+	proc, _ = reapTestProc(id, 2*assistantIdleTimeout)
+	buf := &stdinBuf{}
+	proc.stdin = buf
+	n.procs[id] = proc
 	n.dir = t.TempDir()
 	n.setPath(id, writeRefusalTranscript(t, n, id, `{"type":"user","sessionId":"`+id+`","message":{"content":"Check guide.md:42?"}}`))
 	_, _ = n.handleHook(t.Context(), sockRequest{Input: json.RawMessage(`{"hook_event_name":"PreCompact","session_id":"` + id + `"}`)})
 	if !strings.Contains(compaction.Load(n.dir, id), "guide.md:42") {
 		t.Fatal("missing PreCompact evidence")
+	}
+	n.compactIdle(proc)
+	if !strings.Contains(buf.String(), "/compact discussion") {
+		t.Fatal(buf.String())
+	}
+	n.contextCompacted(id)
+	st, _ := n.state.get(id)
+	evidence := compaction.Restore(compaction.Load(n.dir, id), st.CompactProfile)
+	recovery := prompts.RenderCompactRecovery(prompts.CompactRecovery{Language: "en", ID: st.RecoveryPending, Evidence: evidence})
+	block, _ := n.turnContext(id, contextAnswer{RecoveryID: st.RecoveryPending, Recovery: recovery})
+	const user = "<tag> Correction: check next.md:10"
+	msg := block + "\n" + user
+	if !strings.Contains(block, "guide.md:42") || transcript.DisplayUserPrompt(proto.Item{Text: msg}) != user || strings.TrimSpace(compat.StripContextBlocks(msg, "", true)) != user {
+		t.Fatal(msg)
+	}
+	line, _ := json.Marshal(map[string]any{"type": "user", "sessionId": id, "message": map[string]string{"content": msg}})
+	file := writeRefusalTranscript(t, n, id, string(line))
+	if !compaction.Capture(t.Context(), n.dir, id, file, st.CompactProfile) {
+		t.Fatal("second capture failed")
+	}
+	if got := compaction.Load(n.dir, id); strings.Contains(got, "guide.md:42") || !strings.Contains(got, "next.md:10") {
+		t.Fatal(got)
 	}
 }
 

@@ -30,7 +30,7 @@ func TestCompactCheckpoint(t *testing.T) {
 	f.WriteString(`{"type":"assistant","sessionId":"room","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"docs/plan.md","offset":45}}]}}` + "\n")
 	f.Close()
 	for p, want := range map[CompactionProfile]int{Delivery(): 4096, Discussion(): 10240} {
-		if p.Budget() != want || !Capture(dir, "room", file, p) {
+		if p.Budget() != want || !Capture(t.Context(), dir, "room", file, p) {
 			t.Fatal(p)
 		}
 		raw := Load(dir, "room")
@@ -43,7 +43,7 @@ func TestCompactCheckpoint(t *testing.T) {
 				t.Fatal(s, block)
 			}
 		}
-		if Capture(dir, "room", file+"missing", p) || Restore(strings.Repeat("界", want), p) != "" {
+		if Capture(t.Context(), dir, "room", file+"missing", p) || Restore(strings.Repeat("界", want), p) != "" {
 			t.Fatal("accepted invalid checkpoint")
 		}
 	}
