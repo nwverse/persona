@@ -265,8 +265,8 @@ func TestOnlyARevocationSeesWhatIsRevoked(t *testing.T) {
 }
 
 // writes are the Service's methods that write the bookings.
-var writes = []string{"write", "commit", "commitAll", "letHoldGo", "setHold", "giveUp", "settle", "gotInWhileStopping", "stopNow",
-	"Revoke", "revoke"}
+var writes = []string{"write", "commit", "commitAll", "letHoldGo", "letRevokedGo", "setHold", "giveUp", "settle",
+	"gotInWhileStopping", "stopNow", "Revoke", "revoke"}
 
 // No write's answer is dropped, and in a sweep each goes to wrote, which stops the sweep at one that failed: directly,
 // or through a variable that is given to wrote before it is assigned again. A revocation that cannot be kept stays
@@ -290,7 +290,7 @@ func TestASweepLooksAtEveryWrite(t *testing.T) {
 				t.Errorf("%s: %s drops the answer of %s", pos, f.name, name)
 				continue
 			case *ast.AssignStmt:
-				if id, ok := p.Lhs[0].(*ast.Ident); ok && id.Name == "_" {
+				if id, ok := p.Lhs[len(p.Lhs)-1].(*ast.Ident); ok && id.Name == "_" { // the error, last
 					t.Errorf("%s: %s drops the answer of %s", pos, f.name, name)
 					continue
 				}
@@ -305,7 +305,7 @@ func TestASweepLooksAtEveryWrite(t *testing.T) {
 					ok = true
 				}
 			case *ast.AssignStmt:
-				if id, isID := p.Lhs[0].(*ast.Ident); isID && toWroteBeforeReassigned(f.decl, id.Name, p) {
+				if id, isID := p.Lhs[len(p.Lhs)-1].(*ast.Ident); isID && toWroteBeforeReassigned(f.decl, id.Name, p) {
 					ok = true
 				}
 			}
@@ -422,6 +422,78 @@ func stepCalls(n ast.Node, names map[string]bool) []*ast.CallExpr {
 		}
 		if sel, ok := c.Fun.(*ast.SelectorExpr); ok && names[sel.Sel.Name] {
 			if id, ok := sel.X.(*ast.Ident); ok && id.Name == "sw" {
+				out = append(out, c)
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// What a revocation revokes only it drops: every hold let go because its provider's joining revokes it (a condition
+// that asks revoked) is let go through letRevokedGo, which leaves it to a pending revocation (revoking) and lets it go
+// itself only when none is pending. A join now that finds the assistant held once let one go around the revocation's
+// backoff, writing on every call while the store could not be written.
+func TestOnlyAPendingRevocationDropsWhatItRevokes(t *testing.T) {
+	fset, funcs := sourceFuncs(t)
+	seen := 0
+	for _, f := range funcs {
+		if f.key() == "Service.letRevokedGo" {
+			revoking, letGo := calls(f.decl, "revoking"), calls(f.decl, "letHoldGo")
+			if len(revoking) == 0 || len(letGo) == 0 || revoking[0].call.Pos() > letGo[0].call.Pos() {
+				t.Errorf("%s: letRevokedGo lets the hold go before asking whether its revocation is pending", fset.Position(f.decl.Pos()))
+			}
+			continue
+		}
+		ast.Inspect(f.decl.Body, func(n ast.Node) bool {
+			var cond []ast.Expr
+			var body []ast.Stmt
+			switch x := n.(type) {
+			case *ast.IfStmt:
+				cond, body = []ast.Expr{x.Cond}, x.Body.List
+			case *ast.CaseClause:
+				cond, body = x.List, x.Body
+			default:
+				return true
+			}
+			asksRevoked := false
+			for _, c := range cond {
+				asksRevoked = asksRevoked || len(callsIn(c, "revoked")) > 0
+			}
+			if !asksRevoked {
+				return true
+			}
+			for _, st := range body {
+				if len(callsIn(st, "letRevokedGo")) > 0 {
+					seen++
+				}
+				for _, c := range callsIn(st, "letHoldGo") {
+					t.Errorf("%s: %s lets a revoked hold go around letRevokedGo (a pending revocation's backoff)", fset.Position(c.Pos()), f.key())
+				}
+			}
+			return true
+		})
+	}
+	if seen < 2 {
+		t.Fatalf("found %d revoked holds let go: the check looks at nothing", seen)
+	}
+}
+
+// callsIn are the calls in n whose callee is named name.
+func callsIn(n ast.Node, name string) []*ast.CallExpr {
+	var out []*ast.CallExpr
+	ast.Inspect(n, func(x ast.Node) bool {
+		c, ok := x.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch f := c.Fun.(type) {
+		case *ast.SelectorExpr:
+			if f.Sel.Name == name {
+				out = append(out, c)
+			}
+		case *ast.Ident:
+			if f.Name == name {
 				out = append(out, c)
 			}
 		}

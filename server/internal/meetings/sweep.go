@@ -241,13 +241,14 @@ func (sw *sweep) holdState() {
 	case b.b.State == meetingwire.BindingUnknown:
 		sw.blocked = true
 		return
-	case revoked(b, true, h.Account, h.Gen) && s.revoking(h.Provider):
-		// Its revocation could not be kept: it lets the hold go when it is (revocations, paced), never written here
-		// meanwhile. The hold stays until then.
-		sw.blocked = true
-		return
 	case revoked(b, true, h.Account, h.Gen):
-		sw.wrote(s.letHoldGo(sw.ctx, *h)) // joining there is off, for another account or another generation
+		// Joining there is off, for another account or another generation: let go, unless its revocation could not be
+		// kept yet (then only it lets the hold go, paced, and the hold stays until then).
+		if pending, err := s.letRevokedGo(sw.ctx, *h); pending {
+			sw.blocked = true
+		} else {
+			sw.wrote(err)
+		}
 		return
 	}
 	now := s.clock()
@@ -392,6 +393,17 @@ func (s *Service) gotInWhileStopping(ctx context.Context, h hold) error {
 		}
 		return nil
 	})
+}
+
+// letRevokedGo lets hold h go, which its provider's joining revokes (off, another account or another generation), unless
+// that provider's revocation is pending: what a revocation revokes only it drops (revocations, paced by its backoff), so
+// nothing else writes for it meanwhile, and the hold stays until then (pending). Every revoked hold is let go here
+// (TestOnlyAPendingRevocationDropsWhatItRevokes).
+func (s *Service) letRevokedGo(ctx context.Context, h hold) (pending bool, err error) {
+	if s.revoking(h.Provider) {
+		return true, nil
+	}
+	return false, s.letHoldGo(ctx, h)
 }
 
 // letHoldGo lets hold h go while it is still the hold (state.letGo: its join kept to stop until the provider says it

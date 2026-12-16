@@ -705,7 +705,8 @@ func (s *Service) releaseIfFree(ctx context.Context) bool {
 	h := *snap.holder
 	b, ok := s.live(h.Provider)
 	if ok && b.b.State != meetingwire.BindingUnknown && revoked(b, true, h.Account, h.Gen) {
-		return s.letHoldGo(ctx, h) == nil
+		pending, err := s.letRevokedGo(ctx, h)
+		return !pending && err == nil
 	}
 	if !ok || b.b.State != meetingwire.BindingReady || (h.State == holdPending && (h.Booking != "" || s.asked(h.Key))) {
 		return false

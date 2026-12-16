@@ -91,3 +91,54 @@ func (p *tellRefused) TellOwner(ctx context.Context, account, text, key string) 
 	}
 	return p.fakeProvider.TellOwner(ctx, account, text, key)
 }
+
+// A join now that finds the assistant held by a revoked hold whose revocation is pending (it could not be written) leaves
+// that hold to the revocation: it is told the assistant is busy and writes nothing, rather than letting the hold go
+// itself on every call, around the revocation's backoff.
+func TestAJoinNowLeavesAPendingRevocationsHoldToIt(t *testing.T) {
+	r := newRig(t)
+	other := newFakeProvider()
+	other.id = "other"
+	r.host.mu.Lock()
+	r.host.providers = []meetingwire.Provider{r.p, other}
+	r.host.mu.Unlock()
+
+	host := &countingHost{fakeHost: r.host}
+	svc := r.over(host)
+
+	start := base.Add(time.Hour)
+	r.setCalendar(occ("ev-a", "", "Alpha", start, time.Hour, "111111111"))
+	r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "ev-a"})
+	r.at(start.Add(-4 * time.Minute)) // Alpha is handed over: it holds the assistant
+	if svc.kept().holder == nil {
+		t.Fatal("Alpha does not hold the assistant")
+	}
+
+	// Joining at the fake provider is switched off and on again (another generation), and the revocation cannot be
+	// written: it stays pending.
+	r.p.set(func(p *fakeProvider) { p.state = meetingwire.BindingOff })
+	r.p.set(func(p *fakeProvider) { p.state = meetingwire.BindingReady })
+	host.set(func(h *countingHost) { h.failAll = true })
+	t0 := start.Add(-3 * time.Minute)
+	r.clock.set(t0)
+	if err := svc.revoke(t.Context(), "fake"); err == nil {
+		t.Fatal("the revocation was written")
+	}
+	writesAfterRevoke := host.count()
+
+	// Five joins now at the other provider, within the revocation's backoff.
+	for i := range 5 {
+		r.clock.set(t0.Add(time.Duration(i+1) * time.Second))
+		j, err := svc.Join(t.Context(), meetingwire.MeetingJoinRequest{Provider: "other", Input: "999999999"})
+		if err != nil || j.State != meetingwire.MeetingJoinStateFailed || j.Reason != "busy" {
+			t.Fatalf("a join now while the revoked hold waits for its revocation = %+v, %v; want busy", j, err)
+		}
+	}
+	if len(other.joined()) != 0 {
+		t.Fatalf("the other provider was asked to join %d times", len(other.joined()))
+	}
+	extraWrites := host.count() - writesAfterRevoke
+	if extraWrites > 0 {
+		t.Fatalf("joins now wrote %d times while the revocation was pending, want none", extraWrites)
+	}
+}

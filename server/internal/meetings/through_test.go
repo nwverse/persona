@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -113,5 +114,106 @@ func TestJoinThroughLetsTheHoldGoAfterAFailedAsk(t *testing.T) {
 	if j, err := r.svc.Join(ctx, meetingwire.MeetingJoinRequest{Provider: "fake", Input: "222222222"}); err != nil ||
 		j.State != meetingwire.MeetingJoinStateJoined {
 		t.Fatalf("a join now after it: %+v %v", j, err)
+	}
+}
+
+// Joins now through a provider's own route (JoinThrough), joins now at two providers and a sweep handing over a due
+// booking and a due occurrence of a series, all at once, hold one meeting: one provider join is asked, never two at a
+// time, and one hold is kept.
+func TestJoinsAndASweepAtOnceHoldOneMeeting(t *testing.T) {
+	r := newRig(t)
+	other := newFakeProvider()
+	other.id = "other"
+	r.host.mu.Lock()
+	r.host.providers = []meetingwire.Provider{r.p, other}
+	r.host.mu.Unlock()
+
+	t0 := base.Add(time.Hour)
+	r.setCalendar(
+		occ("ev-once", "", "Once Sync", t0, time.Hour, "111111111"),
+		occ("ev-ser-1", "ser-1", "Daily Standup", t0.Add(time.Minute), 30*time.Minute, "222222222"),
+	)
+	r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "ev-once", Repeat: meetingwire.MeetingBookingRepeatOnce})
+	r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "ev-ser-1", Repeat: meetingwire.MeetingBookingRepeatSeries})
+
+	// Both bookings are due.
+	r.clock.set(t0.Add(-4 * time.Minute))
+
+	var (
+		activeJoins atomic.Int32
+		maxActive   atomic.Int32
+		throughWins atomic.Int32
+		newWins     atomic.Int32
+		wg          sync.WaitGroup
+		startGate   = make(chan struct{})
+	)
+	recordConcurrency := func() func() {
+		cur := activeJoins.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		return func() { activeJoins.Add(-1) }
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-startGate
+		r.svc.Sweep(t.Context())
+	}()
+
+	// Two joins through a provider's own route (the Feishu-only route's).
+	for _, m := range []string{"333333333", "444444444"} {
+		wg.Add(1)
+		go func(no string) {
+			defer wg.Done()
+			<-startGate
+			busy, err := r.svc.JoinThrough(t.Context(), "fake", meetingwire.JoinOrder{Meeting: no},
+				func(_ context.Context, order meetingwire.JoinOrder) (meetingwire.MeetingJoin, error) {
+					done := recordConcurrency()
+					defer done()
+					r.p.set(func(p *fakeProvider) { p.holds[order.JoinID] = meetingwire.HoldInMeeting })
+					return meetingwire.MeetingJoin{Provider: "fake", JoinID: order.JoinID, State: meetingwire.MeetingJoinStateJoined}, nil
+				})
+			if err == nil && !busy {
+				throughWins.Add(1)
+			}
+		}(m)
+	}
+
+	// Two joins now, one at each provider.
+	for _, req := range []meetingwire.MeetingJoinRequest{
+		{Provider: "fake", Input: "555555555"},
+		{Provider: "other", Input: "666666666"},
+	} {
+		wg.Add(1)
+		go func(req meetingwire.MeetingJoinRequest) {
+			defer wg.Done()
+			<-startGate
+			j, err := r.svc.Join(t.Context(), req)
+			if err == nil && (j.State == meetingwire.MeetingJoinStateJoined || j.State == meetingwire.MeetingJoinStateWaiting) {
+				newWins.Add(1)
+			}
+		}(req)
+	}
+
+	close(startGate)
+	wg.Wait()
+
+	if maxActive.Load() > 1 {
+		t.Fatalf("%d joins were asked at a time", maxActive.Load())
+	}
+	fakeJoins := len(r.p.joined())
+	otherJoins := len(other.joined())
+	totalWins := int(throughWins.Load()) + fakeJoins + otherJoins
+	if totalWins != 1 {
+		t.Fatalf("one meeting at a time: through %d, fake joins %d, other joins %d, joins now %d; want one in all",
+			throughWins.Load(), fakeJoins, otherJoins, newWins.Load())
+	}
+	if r.svc.kept().holder == nil {
+		t.Fatal("nothing holds the assistant")
 	}
 }
