@@ -155,7 +155,7 @@ func inboxTaskLinkInputsOf(it *InboxItem) taskapp.InboxTaskLinkInputs {
 }
 
 // inboxForeignPR says Inbox item `item` is a PR task t neither delivers nor came from (another task's business): one of
-// its links (inboxItemLinks) is such a PR.
+// its links is (inboxItemLinksNow: its thread's and those the forwarder reads, a merge request or a PR's mail included).
 func (s *Service) inboxForeignPR(ctx context.Context, t Todo, item string, links []string) bool {
 	return t.InboxItem != item && slices.ContainsFunc(links, func(raw string) bool {
 		ref, kind := inboxLinkRef(raw)
@@ -163,20 +163,13 @@ func (s *Service) inboxForeignPR(ctx context.Context, t Todo, item string, links
 	})
 }
 
-// inboxItemLinks are the links of Inbox item it (nil when gone) with its signal's thread url: every link the forwarder
-// reads off it (inboxForwardSourceLinks), a GitLab or self-hosted merge request or a PR's mail as well as a GitHub
-// thread. Under s.inbox.mu; inboxItemLinksNow takes it.
-func inboxItemLinks(it *InboxItem, url string) []string {
-	if it == nil {
-		return []string{url}
-	}
-	return append(inboxForwardSourceLinks(it), url)
-}
-
 func (s *Service) inboxItemLinksNow(item, url string) []string {
 	s.inbox.mu.Lock()
 	defer s.inbox.mu.Unlock()
-	return inboxItemLinks(s.inbox.items[item], url)
+	if it := s.inbox.items[item]; it != nil {
+		return append(inboxForwardSourceLinks(it), url)
+	}
+	return []string{url}
 }
 
 func (s *Service) inboxTaskDeliversPR(ctx context.Context, id, ref string) bool {

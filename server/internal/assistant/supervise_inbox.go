@@ -136,7 +136,7 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 			continue // the existing forwarding ledger owns high-confidence delivery; low confidence is a suggestion
 		}
 		if g, ok := inboxSignalOf(it, linked[it]); ok {
-			links[it.ID] = inboxItemLinks(it, g.Inbox.URL)
+			links[it.ID] = append(inboxForwardSourceLinks(it), g.Inbox.URL)
 			if r.needsUser && !afterAcceptance {
 				needsUserOut = append(needsUserOut, needsUserInboxWake{task: r.task, sig: g})
 				continue
@@ -183,7 +183,6 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 	b := &s.inbox
 	b.mu.Lock()
 	it := b.items[g.Inbox.Item]
-	links := inboxItemLinks(it, g.Inbox.URL)
 	b.mu.Unlock()
 	allowed, err := s.inboxVisibilityModelAllowed(ctx, it)
 	if err != nil || !allowed || !taskapp.InboxLinkAllowsAutomation(ctx, s.store(), g.Todo, g.Inbox.Item, "") {
@@ -192,7 +191,7 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 	in := *g.Inbox
 	g.Inbox = &in
 	if t, ok := s.todoNow(g.Todo); ok && taskOpen(t) {
-		if s.inboxForeignPR(ctx, t, in.Item, links) {
+		if s.inboxForeignPR(ctx, t, in.Item, s.inboxItemLinksNow(in.Item, in.URL)) {
 			return
 		}
 		v := t.Supervision
