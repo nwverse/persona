@@ -149,8 +149,9 @@ func TestDurableNavigationServedFromProjectionWithoutNodeCalls(t *testing.T) {
 // records bounded lazy backfill requests from the background worker.
 type backfillTrackingStore struct {
 	*pageStore
-	mu    sync.Mutex
-	calls []int
+	mu     sync.Mutex
+	calls  []int
+	called chan int
 }
 
 func (s *backfillTrackingStore) ConversationNavigationIndex(context.Context, string, string, string, int, bool, bool, []string, []string) (db.NavigationIndexResult, error) {
@@ -161,12 +162,18 @@ func (s *backfillTrackingStore) BackfillConversationNavigation(_ context.Context
 	s.mu.Lock()
 	s.calls = append(s.calls, limit)
 	s.mu.Unlock()
+	if s.called != nil {
+		select {
+		case s.called <- limit:
+		default:
+		}
+	}
 	return false, nil
 }
 
 func TestNavigationProjectionTriggersLazyBackgroundBackfill(t *testing.T) {
 	base := platformtest.NewBase(t)
-	st := &backfillTrackingStore{pageStore: newPageStore()}
+	st := &backfillTrackingStore{pageStore: newPageStore(), called: make(chan int, 1)}
 	base.SetStore(st)
 	base.SetDevices(assistantwire.Device{ID: "pc", Online: true, Reachable: true})
 	const sid = "lazy-backfill"
@@ -183,20 +190,12 @@ func TestNavigationProjectionTriggersLazyBackgroundBackfill(t *testing.T) {
 	if err != nil || !handled || len(out) == 0 {
 		t.Fatalf("fallback user inputs handled=%v err=%v out=%s", handled, err, out)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		st.mu.Lock()
-		calls := append([]int(nil), st.calls...)
-		st.mu.Unlock()
-		if len(calls) > 0 {
-			if calls[0] != 500 {
-				t.Fatalf("backfill limit = %d, want 500", calls[0])
-			}
-			break
+	select {
+	case limit := <-st.called:
+		if limit != 500 {
+			t.Fatalf("backfill limit = %d, want 500", limit)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("lazy backfill was not triggered in the background")
-		}
-		time.Sleep(2 * time.Millisecond)
+	case <-time.After(2 * time.Second):
+		t.Fatal("lazy backfill was not triggered in the background")
 	}
 }
