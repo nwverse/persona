@@ -144,7 +144,7 @@ func (s *Service) sideConversationRead(ctx context.Context, cfg Settings, id str
 		return "", true, false
 	}
 	if c, ok := s.session(ctx, machine, id); ok {
-		return listedSideStatus(c), true, false
+		return taskapp.SideConversationListedStatus(c), true, false
 	}
 	if d, ok := s.device(ctx, machine); !ok || !d.Online || !d.Reachable {
 		return "", true, false
@@ -155,7 +155,7 @@ func (s *Service) sideConversationRead(ctx context.Context, cfg Settings, id str
 	}
 	for _, c := range list {
 		if c.SessionID == id {
-			return listedSideStatus(c), true, false
+			return taskapp.SideConversationListedStatus(c), true, false
 		}
 	}
 	if _, deleted, err := s.deletedConversation(ctx, machine, id); err == nil && deleted {
@@ -170,10 +170,6 @@ func (s *Service) sideConversationRead(ctx context.Context, cfg Settings, id str
 	}
 	return "", true, false
 }
-
-// listedSideStatus is the status of a side conversation the machine returned ("gone"/"archived"/""), with the #33509
-// scan-gap guard; the decision itself lives in taskapp so the root package stays a thin wiring layer.
-func listedSideStatus(c proto.Session) string { return taskapp.SideConversationListedStatus(c) }
 
 // conversationAway: conversation id on its computer is not in a turn, as far as that computer can say: it is
 // listed and neither working nor starting (a turn may be the review itself, and what is queued behind a turn goes in
@@ -206,6 +202,11 @@ func (s *Service) conversationAway(ctx context.Context, cfg Settings, id string)
 		return true
 	}
 	return taskapp.SideRuntimeInventoryReady(id, "", list)
+}
+
+func (s *Service) restoreOriginAllowed(ctx context.Context, self string, t Todo, target string) bool {
+	cfg := s.settings(ctx)
+	return taskapp.PlanRestore(s.isMain(ctx, self), target != "", !t.closedForGood(), !s.supervisionRoleOf(ctx, target).IsLeader() && !s.isBackground(ctx, target), s.liveSideSupervisor(ctx, target), t.Supervision != nil && t.Supervision.Supervisor == cfg.Main, target == t.Origin) == taskapp.RestoreAllowed // #33509
 }
 
 func (s *Service) moveHandoverAsks(ctx context.Context, t Todo, side, to string) {

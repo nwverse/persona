@@ -77,12 +77,12 @@ func TestAwayFromList(t *testing.T) {
 
 func TestPlanRestore(t *testing.T) {
 	type facts struct {
-		callerMain, hasTarget, open, ordinarySide, targetLive, currentMain bool
+		callerMain, hasTarget, open, ordinarySide, targetLive, currentMain, targetIsOrigin bool
 	}
 	allow := func(mut func(*facts)) int {
-		f := facts{true, true, true, true, true, true}
+		f := facts{true, true, true, true, true, true, true}
 		mut(&f)
-		return PlanRestore(f.callerMain, f.hasTarget, f.open, f.ordinarySide, f.targetLive, f.currentMain)
+		return PlanRestore(f.callerMain, f.hasTarget, f.open, f.ordinarySide, f.targetLive, f.currentMain, f.targetIsOrigin)
 	}
 	if d := allow(func(*facts) {}); d != RestoreAllowed {
 		t.Fatalf("happy path = %d, want allowed", d)
@@ -96,6 +96,7 @@ func TestPlanRestore(t *testing.T) {
 		{"no target", func(f *facts) { f.hasTarget = false }, RestoreNoTarget},
 		{"closed", func(f *facts) { f.open = false }, RestoreClosed},
 		{"leader target", func(f *facts) { f.ordinarySide = false }, RestoreNotOrdinarySide},
+		{"non-origin target", func(f *facts) { f.targetIsOrigin = false }, RestoreNotOrdinarySide},
 		{"offline", func(f *facts) { f.targetLive = false }, RestoreTargetOffline},
 		{"reassigned", func(f *facts) { f.currentMain = false }, RestoreReassigned},
 	}

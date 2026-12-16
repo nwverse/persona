@@ -69,10 +69,11 @@ const (
 	RestoreReassigned
 )
 
-// PlanRestore decides whether one task may be returned to an ordinary side after a false gone
-// handover. The manager supplies established facts; the decision stays independent of the
-// database and locks so it is unit-testable.
-func PlanRestore(callerMain, hasTarget, open, ordinarySide, targetLive, stillMain bool) int {
+// PlanRestore decides whether one task may be returned to its original ordinary side after a
+// false gone handover. targetIsOrigin pins the return to the task's original conversation: a
+// main caller may not use this path to move a task to an arbitrary non-direction side. The
+// manager supplies established facts; the decision stays independent of the database and locks.
+func PlanRestore(callerMain, hasTarget, open, ordinarySide, targetLive, stillMain, targetIsOrigin bool) int {
 	switch {
 	case !callerMain:
 		return RestoreNotMainCaller
@@ -80,7 +81,7 @@ func PlanRestore(callerMain, hasTarget, open, ordinarySide, targetLive, stillMai
 		return RestoreNoTarget
 	case !open:
 		return RestoreClosed
-	case !ordinarySide:
+	case !ordinarySide || !targetIsOrigin:
 		return RestoreNotOrdinarySide
 	case !targetLive:
 		return RestoreTargetOffline
