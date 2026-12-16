@@ -28,8 +28,9 @@ var (
 	oncallSeverityFieldRe = lazyre.New(`(?i)^(?:severity|priority|alert[- ]?level|incident[- ]?level|告警级别|故障等级|事件等级|严重程度|优先级)\s*[:：]\s*(?:【|\[)?\s*(P[0-3]|SEV[- ]?[0-3]|S[0-3])\s*(?:\]|】)?\s*$`) // i18n-ignore
 	// Ticket or incident reference field inside an interactive card.
 	oncallTicketFieldRe = lazyre.New(`(?i)^(?:ticket|incident|case|oncall(?:\s+id)?|工单(?:号|编号)?|事件编号)\s*[:：]\s*([A-Za-z0-9#_-]{2,48})\b`) // i18n-ignore
-	// Recovery/resolved indicators in header titles.
-	oncallHeaderResolvedRe = lazyre.New(`(?i)(?:\b(?:resolved|recovered|restored|auto[- ]?resolved)\b|已恢复|已解决|恢复通知)`) // i18n-ignore
+	// Recovery/resolved indicators in header titles (ignoring negated phrases like "not resolved" / "unresolved").
+	oncallHeaderResolvedRe    = lazyre.New(`(?i)(?:\b(?:resolved|recovered|restored|auto[- ]?resolved)\b|已恢复|已解决|恢复通知)`) // i18n-ignore
+	oncallHeaderNotResolvedRe = lazyre.New(`(?i)\b(?:not\s+resolved|not\s+recovered|un[- ]?resolved)\b`)                 // i18n-ignore
 	// Recovery/resolved status field or standalone banner in card body (does not match prose like "Runbook: if not resolved in 10 min, escalate").
 	oncallBodyResolvedRe = lazyre.New(`(?i)(?:^\s*(?:status|state|alert[- ]?status|状态|当前状态)\s*[:：]\s*(?:resolved|recovered|closed|restored|auto[- ]?resolved|已恢复|已解决)\b|^\s*(?:【|\[)?\s*(?:resolved|recovered|restored|auto[- ]?resolved|已恢复|已解决|恢复通知)\s*(?:\]|】)?\s*$)`) // i18n-ignore
 )
@@ -308,7 +309,7 @@ func parseInteractiveCardOncall(root any) (connectorwire.OncallSeverity, string)
 	// 1. Inspect interactive card header title first (header severity and recovery status take precedence).
 	if header, ok := m["header"].(map[string]any); ok {
 		if title := cardStringValue(header["title"]); title != "" {
-			if oncallHeaderResolvedRe.MatchString(title) {
+			if oncallHeaderResolvedRe.MatchString(title) && !oncallHeaderNotResolvedRe.MatchString(title) {
 				return "", ""
 			}
 			if match := oncallHeaderSeverityRe.FindStringSubmatch(title); len(match) == 2 {
@@ -326,7 +327,10 @@ func parseInteractiveCardOncall(root any) (connectorwire.OncallSeverity, string)
 	}
 
 	// 2. Walk structured card elements in sorted key order so severity parsing never depends on Go map iteration order (R8).
+	// When the header carries no severity and the body declares multiple conflicting severities (e.g. P2 field + P0 button),
+	// fail safe by keeping the lowest severity (P2/P3 suppresses alerting; P0+P1 downgrades to P1) (L-5).
 	bodyHadSeverity := false
+	bodySuppressed := false
 	var walk func(v any)
 	walk = func(v any) {
 		if resolved {
@@ -336,7 +340,7 @@ func parseInteractiveCardOncall(root any) (connectorwire.OncallSeverity, string)
 		case map[string]any:
 			for _, key := range []string{"content", "text"} {
 				if s, ok := x[key].(string); ok {
-					scanStructuredCardLines(s, headerHadSeverity, &bodyHadSeverity, &sev, &ticket, &resolved)
+					scanStructuredCardLines(s, headerHadSeverity, &bodyHadSeverity, &bodySuppressed, &sev, &ticket, &resolved)
 				}
 			}
 			keys := make([]string, 0, len(x))
@@ -359,7 +363,7 @@ func parseInteractiveCardOncall(root any) (connectorwire.OncallSeverity, string)
 	if body, ok := m["body"]; ok {
 		walk(body)
 	}
-	if resolved {
+	if resolved || bodySuppressed {
 		return "", ""
 	}
 	return sev, ticket
@@ -379,7 +383,7 @@ func cardStringValue(v any) string {
 	return ""
 }
 
-func scanStructuredCardLines(text string, headerHadSeverity bool, bodyHadSeverity *bool, sev *connectorwire.OncallSeverity, ticket *string, resolved *bool) {
+func scanStructuredCardLines(text string, headerHadSeverity bool, bodyHadSeverity, bodySuppressed *bool, sev *connectorwire.OncallSeverity, ticket *string, resolved *bool) {
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(strings.ReplaceAll(raw, "**", ""))
 		if line == "" {
@@ -389,11 +393,20 @@ func scanStructuredCardLines(text string, headerHadSeverity bool, bodyHadSeverit
 			*resolved = true
 			return
 		}
-		if !headerHadSeverity && !*bodyHadSeverity {
+		if !headerHadSeverity && !*bodySuppressed {
 			if match := oncallSeverityFieldRe.FindStringSubmatch(line); len(match) == 2 {
 				if s, known := normalizeCardSeverity(match[1]); known {
-					*bodyHadSeverity = true
-					*sev = s
+					if !s.Known() {
+						// Any explicit P2/P3 body severity field wins fail-safe over higher body labels (L-5).
+						*bodyHadSeverity = true
+						*bodySuppressed = true
+						*sev = ""
+					} else if !*bodyHadSeverity {
+						*bodyHadSeverity = true
+						*sev = s
+					} else if *sev == connectorwire.OncallSeverityP0 && s == connectorwire.OncallSeverityP1 {
+						*sev = connectorwire.OncallSeverityP1
+					}
 				}
 			}
 		}

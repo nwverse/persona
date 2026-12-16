@@ -10,8 +10,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"mvdan.cc/sh/v3/syntax"
-
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -186,7 +184,7 @@ func classifyCallApproval(ix proto.Interaction) int {
 			return tierLow
 		}
 		if readOnlyToolRe.MatchString(tool) {
-			if p := extractToolPath(ix.ToolInput); p != "" && !pathWithinWorkspace(ix.Cwd, p) {
+			if !isSafeReadOnlyToolInput(ix.Cwd, ix.ToolInput) {
 				return tierHigh
 			}
 			return tierLow
@@ -295,64 +293,70 @@ func isSafeWorkspaceWritePath(cwd, target string) bool {
 	return true
 }
 
-// isSafeLocalTestOrBuildCommand parses cmd with the POSIX shell AST parser and allows ONLY
-// a single simple command (no pipes, chains, redirects, subshells, or expansions) from a strict
-// exact-argv local test whitelist.
+// isSafeReadOnlyToolInput ensures read-only tools (Read, Grep, Glob, LS) stay inside cwd,
+// never traverse outside via glob/pattern (L-6), and never auto-read hidden dot-files such as .env or .git/config.
+func isSafeReadOnlyToolInput(cwd string, raw json.RawMessage) bool {
+	if p := extractToolPath(raw); p != "" {
+		if !pathWithinWorkspace(cwd, p) || hasDotSegment(cwd, p) {
+			return false
+		}
+	}
+	for _, key := range []string{"pattern", "glob"} {
+		pat := extractToolInputField(raw, key)
+		if pat == "" {
+			continue
+		}
+		if strings.HasPrefix(pat, "/") || strings.HasPrefix(pat, "~") || filepath.IsAbs(pat) ||
+			pat == ".." || strings.Contains(pat, "..") || strings.ContainsRune(pat, '\x00') {
+			return false
+		}
+	}
+	return true
+}
+
+func hasDotSegment(cwd, target string) bool {
+	cleanTarget := filepath.Clean(strings.TrimSpace(target))
+	rel := cleanTarget
+	if cwd != "" {
+		cleanCwd := filepath.Clean(cwd)
+		resolved := cleanTarget
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Join(cleanCwd, resolved)
+		}
+		r, err := filepath.Rel(cleanCwd, resolved)
+		if err != nil {
+			return true
+		}
+		rel = r
+	}
+	if rel == "." {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg != "" && seg != "." && strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// isSafeLocalTestOrBuildCommand validates the RAW command string against a strict ASCII character
+// allowlist ([A-Za-z0-9 ._/=:-]) so bash/zsh cannot perform brace, glob, tilde, quote, variable,
+// comment, or escape expansion (MF-1), then splits on ASCII spaces and applies the exact argv whitelist.
 func isSafeLocalTestOrBuildCommand(cmd string) bool {
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" || utf8.RuneCountInString(cmd) > maxVoiceShellCommandRunes {
 		return false
 	}
-	if strings.ContainsAny(cmd, "\n\r;&|`><$()") {
-		return false
-	}
-	file, err := syntax.NewParser().Parse(strings.NewReader(cmd), "")
-	if err != nil || len(file.Stmts) != 1 {
-		return false
-	}
-	stmt := file.Stmts[0]
-	if stmt.Background || stmt.Negated || len(stmt.Redirs) > 0 {
-		return false
-	}
-	call, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok || len(call.Assigns) > 0 || len(call.Args) == 0 {
-		return false
-	}
-	words := make([]string, 0, len(call.Args))
-	for _, arg := range call.Args {
-		lit, ok := staticShellWord(arg)
-		if !ok {
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		isAllowedPunct := c == ' ' || c == '.' || c == '_' || c == '/' || c == '=' || c == ':' || c == '-'
+		if !isAlphaNum && !isAllowedPunct {
 			return false
 		}
-		words = append(words, lit)
 	}
-	return matchesLocalTestOrBuildArgv(words)
-}
-
-func staticShellWord(w *syntax.Word) (string, bool) {
-	if w == nil || len(w.Parts) == 0 {
-		return "", false
-	}
-	var b strings.Builder
-	for _, p := range w.Parts {
-		switch x := p.(type) {
-		case *syntax.Lit:
-			b.WriteString(x.Value)
-		case *syntax.SglQuoted:
-			b.WriteString(x.Value)
-		case *syntax.DblQuoted:
-			for _, dp := range x.Parts {
-				lit, ok := dp.(*syntax.Lit)
-				if !ok {
-					return "", false
-				}
-				b.WriteString(lit.Value)
-			}
-		default:
-			return "", false
-		}
-	}
-	return b.String(), true
+	return matchesLocalTestOrBuildArgv(strings.Fields(cmd))
 }
 
 // matchesLocalTestOrBuildArgv allows ONLY:

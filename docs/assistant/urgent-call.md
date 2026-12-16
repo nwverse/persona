@@ -45,9 +45,9 @@ A call that fails any of these goes out as a P0 push instead and is counted as `
 | Oncall card explicitly assigns or directly `@`-mentions the owner on that card (never `@all`, cc, or topic inheritance) | `not_addressed` |
 | Matter was not already handled in Persona before the push-first window elapsed | `already_handled` |
 | Owner is not currently active at a computer (`DesktopActive`) | `at_computer` |
-| Owner is not currently in a non-all-day calendar meeting or active recording | `in_meeting` |
+| Owner is not currently in a non-all-day calendar meeting (when a calendar snapshot is connected) or active recording | `in_meeting` |
 
-The call record keeps which rule matched (id and its text at the time). Oncall notices always push first and escalate to a call only if unhandled after the configured 2–5 minute window (default 3 minutes). Transient settings/store/dial failures keep the pending escalation with 30-second backoff (up to 3 attempts) before falling back to a P0 push.
+The call record keeps which rule matched (id and its text at the time). Oncall notices always push first and escalate to a call only if unhandled after the configured 2–5 minute window (default 3 minutes). Transient settings, runtime, store, or dial failures during either initial observation or due escalation keep the item with 30-second backoff (up to 3 attempts, respecting the 15-minute freshness window) before falling back to a P0 push (body-free when settings/exit-policy could not be read).
 
 ## Flow
 
@@ -135,8 +135,8 @@ review with the session's voice ([weekly-review.md](weekly-review.md) "On the iP
 
 In an answered outbound realtime call (`mode: "call"`), spoken approvals follow a server-enforced three-tier fail-closed policy:
 
-- **Low risk (direct after owner speaks)**: ordinary voice-answerable questions, manager-verified read-only commands (`ReadOnlyCommand`), and workspace-scoped read tools (`Read`, `Grep`, `Glob`, `LS`).
-- **Medium risk (verbatim target read-back + explicit "confirm" after reply-end)**: strictly AST-parsed exact local test commands (`go test` with in-workspace package paths and only `-run`, `-count`, `-v`, `-race`, `-short`, `-timeout`, `-cover` without path-bearing flag values, plus zero-argument `npm test`, `make test`, `cargo test`). Confirmation is bound to the active card ID, cleared on card switch, requires the speech gate on, and requires the owner's speech to begin strictly after the read-back reply ends (`reply-end`).
+- **Low risk (direct after owner speaks)**: ordinary voice-answerable questions, manager-verified read-only commands (`ReadOnlyCommand`), and workspace-scoped non-hidden read tools (`Read`, `Grep`, `Glob`, `LS`, rejecting absolute/`..` glob patterns and dot-prefixed paths such as `.env` or `.git/config`).
+- **Medium risk (verbatim target read-back + explicit "confirm" after reply-end)**: raw ASCII-only (`[A-Za-z0-9 ._/=:-]`, no quotes, braces, brackets, globs, or shell metacharacters) exact local test commands (`go test` with in-workspace package paths and only `-run`, `-count`, `-v`, `-race`, `-short`, `-timeout`, `-cover` without path-bearing flag values, plus zero-argument `npm test`, `make test`, `cargo test`). Confirmation is bound to the active card ID, cleared on card switch, requires the speech gate on, and requires the owner's speech to begin strictly after the read-back reply ends (`reply-end`).
 - **High risk (strictly on-screen only)**: all file writes (`Edit`, `Write`, `MultiEdit`, `NotebookEdit` — the hub cannot verify node-side symlink realpaths), all plans (`IxPlan`), delete, outward send, deploy, forms/secrets, hub-classified owner decisions (`DecisionClass`), private/owner-proposal/batch cards, and any command outside the exact local-test whitelist.
 
 After an ended call, the owner may rate once whether the call was worth it (`POST /api/v1/assistant/calls/{id}/feedback`). Two consecutive "push would have been enough" verdicts for the same rule automatically tighten that rule by one step and record an undoable entry (`POST /api/v1/assistant/urgent-call/undo-tighten`).

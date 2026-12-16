@@ -78,6 +78,9 @@ type Component struct {
 	runtimeMu sync.Mutex
 	// settingsMu serializes CAS read-modify-write updates to assistant.urgent_call settings (R10).
 	settingsMu sync.Mutex
+	// observeMu protects the bounded in-memory retry queue for oncall cards whose initial observation hit a transient store error (MF-2).
+	observeMu    sync.Mutex
+	observeRetry []pendingObserveRetry
 }
 
 // New is urgent calls on h, with the loop's wake-up the Service made in its New.

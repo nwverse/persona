@@ -360,9 +360,9 @@ func (s *Component) UndoAutoTightenEntry(ctx context.Context, entryID, ruleKey s
 		undone, undoneRule = false, ""
 		idx := -1
 		if entryID != "" {
+			// When a specific entry ID is requested and no longer exists, return not_found rather than undoing another entry (L-1).
 			idx = slices.IndexFunc(set.AutoTightenings, func(r assistantwire.UrgentCallAutoTighten) bool { return r.Entry == entryID })
-		}
-		if idx < 0 {
+		} else {
 			for i := len(set.AutoTightenings) - 1; i >= 0; i-- {
 				if ruleKey == "" || set.AutoTightenings[i].Rule == ruleKey {
 					idx = i

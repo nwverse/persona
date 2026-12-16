@@ -289,3 +289,25 @@ func TestOncallCardSeverityDeterministic(t *testing.T) {
 		t.Errorf("the same card parsed to different severities across runs: %v", seen)
 	}
 }
+
+func TestOncallConflictingBodySeveritiesFailSafe(t *testing.T) {
+	for _, tc := range []struct {
+		what, card string
+		want       connectorwire.OncallSeverity
+	}{
+		{"P2 field and P0 button suppress alert", `{"elements":[{"tag":"div","fields":[{"text":{"tag":"lark_md","content":"Severity: P2"}}],"extra":{"tag":"button","text":{"tag":"plain_text","content":"Severity: P0"}}}]}`, ""},
+		{"P2 then P0 in two fields suppress alert", `{"elements":[{"tag":"div","fields":[{"text":{"tag":"lark_md","content":"Severity: P2"}},{"text":{"tag":"lark_md","content":"Severity: P0"}}]}]}`, ""},
+		{"P0 and P1 in body downgrade to P1", `{"elements":[{"tag":"div","fields":[{"text":{"tag":"lark_md","content":"Severity: P0"}},{"text":{"tag":"lark_md","content":"Priority: P1"}}]}]}`, connectorwire.OncallSeverityP1},
+		{"negated 'not resolved' in P0 header still triggers P0", `{"header":{"title":{"tag":"plain_text","content":"[P0] Service still not resolved after 10 min"}},"elements":[]}`, connectorwire.OncallSeverityP0},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			var root any
+			if err := json.Unmarshal([]byte(tc.card), &root); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := parseInteractiveCardOncall(root); got != tc.want {
+				t.Errorf("%s: parsed severity %q, want %q", tc.what, got, tc.want)
+			}
+		})
+	}
+}

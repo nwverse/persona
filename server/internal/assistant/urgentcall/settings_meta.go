@@ -245,17 +245,18 @@ func (c *Component) SettingEntries(register func(
 			if err := json.Unmarshal(raw, &list); err != nil {
 				return "", "", "", nil, nil, errors.New("value must be a JSON array of Feishu bot app_id or open_bot_id strings")
 			}
-			next := normalizeStringList(list, 32, 80)
-			for _, id := range next {
-				if strings.HasPrefix(id, "ou_") {
-					return "", "", "", nil, nil, errors.New("human user open_id (ou_...) cannot be added as a trusted oncall bot")
-				}
+			next, verr := validateStringList(list, 32, 80, true)
+			if verr != nil {
+				return "", "", "", nil, nil, verr
 			}
 			set, err := c.Settings(ctx)
 			if err != nil {
 				return "", "", "", nil, nil, err
 			}
 			prev := set.OncallTrigger().TrustedSenders
+			if prev == nil {
+				prev = []string{}
+			}
 			if slices.Equal(prev, next) {
 				return settings.UrgentCallOncallTrustedSendersKey + " is unchanged.", "", "", nil, nil, nil
 			}
@@ -301,12 +302,18 @@ func (c *Component) SettingEntries(register func(
 			if err := json.Unmarshal(raw, &list); err != nil {
 				return "", "", "", nil, nil, errors.New("value must be a JSON array of Feishu chat_id strings")
 			}
-			next := normalizeStringList(list, 32, 80)
+			next, verr := validateStringList(list, 32, 80, false)
+			if verr != nil {
+				return "", "", "", nil, nil, verr
+			}
 			set, err := c.Settings(ctx)
 			if err != nil {
 				return "", "", "", nil, nil, err
 			}
 			prev := set.OncallTrigger().TrustedChats
+			if prev == nil {
+				prev = []string{}
+			}
 			if slices.Equal(prev, next) {
 				return settings.UrgentCallOncallTrustedChatsKey + " is unchanged.", "", "", nil, nil, nil
 			}
@@ -367,8 +374,7 @@ func (c *Component) SettingEntries(register func(
 			idx := -1
 			if target.Entry != "" {
 				idx = slices.IndexFunc(set.AutoTightenings, func(r assistantwire.UrgentCallAutoTighten) bool { return r.Entry == target.Entry })
-			}
-			if idx < 0 && target.Rule != "" {
+			} else if target.Rule != "" {
 				for i := len(set.AutoTightenings) - 1; i >= 0; i-- {
 					if set.AutoTightenings[i].Rule == target.Rule {
 						idx = i
@@ -380,12 +386,11 @@ func (c *Component) SettingEntries(register func(
 				return "", "", "", nil, nil, errors.New("no matching auto-tightening entry (get lists them)")
 			}
 			rec := set.AutoTightenings[idx]
-			beforeJSON, _ := json.Marshal(rec)
-			return "", string(beforeJSON), "undone",
+			beforeVal, afterVal := undoTightenPreview(rec)
+			return "", beforeVal, afterVal,
 				func(l i18n.Lang) string {
 					return i18n.T(l, "assistant-settings_tool.change_urgent_call_auto_tightenings_undo", i18n.Args{
-						"rule":   rec.Rule,
-						"action": string(rec.Action),
+						"effect": undoTightenEffectText(l, rec),
 					})
 				},
 				func(ctx context.Context) (string, error) {
@@ -400,6 +405,83 @@ func (c *Component) SettingEntries(register func(
 				}, nil
 		},
 	)
+}
+
+func undoTightenPreview(rec assistantwire.UrgentCallAutoTighten) (before, after string) {
+	switch rec.Action {
+	case assistantwire.UrgentTightenSeverityP0Only:
+		prev := rec.PreviousMinSeverity
+		if !prev.Known() {
+			prev = connectorwire.OncallSeverityP1
+		}
+		cur := rec.CurrentMinSeverity
+		if !cur.Known() {
+			cur = connectorwire.OncallSeverityP0
+		}
+		return "min_severity=" + string(cur), "min_severity=" + string(prev)
+	case assistantwire.UrgentTightenPushWindowLonger:
+		prev := rec.PreviousPushWindowMin
+		if prev < OncallPushWindowMin || prev > OncallPushWindowMax {
+			prev = OncallPushWindowDefault
+		}
+		cur := rec.CurrentPushWindowMin
+		if cur < OncallPushWindowMin || cur > OncallPushWindowMax {
+			cur = min(prev+1, OncallPushWindowMax)
+		}
+		return fmt.Sprintf("push_window_minutes=%d", cur), fmt.Sprintf("push_window_minutes=%d", prev)
+	case assistantwire.UrgentTightenQuietOverrideOff:
+		return "p0_break_quiet=false", "p0_break_quiet=true"
+	case assistantwire.UrgentTightenTriggerDisabled:
+		return "oncall.enabled=false", "oncall.enabled=true"
+	case assistantwire.UrgentTightenRuleDisabled:
+		return rec.Rule + "=disabled", rec.Rule + "=enabled"
+	default:
+		return rec.Rule, "restored"
+	}
+}
+
+// undoTightenEffectText formats a localized, concrete setting before -> after summary without exposing internal enum names (M-1).
+func undoTightenEffectText(l i18n.Lang, rec assistantwire.UrgentCallAutoTighten) string {
+	off := i18n.T(l, "assistant-settings_tool.urgent_call_state_off")
+	on := i18n.T(l, "assistant-settings_tool.urgent_call_state_on")
+	switch rec.Action {
+	case assistantwire.UrgentTightenSeverityP0Only:
+		prev := rec.PreviousMinSeverity
+		if !prev.Known() {
+			prev = connectorwire.OncallSeverityP1
+		}
+		cur := rec.CurrentMinSeverity
+		if !cur.Known() {
+			cur = connectorwire.OncallSeverityP0
+		}
+		return i18n.T(l, "assistant-settings_tool.change_urgent_call_oncall_min_severity", i18n.Args{
+			"before": string(cur), "after": string(prev),
+		})
+	case assistantwire.UrgentTightenPushWindowLonger:
+		prev := rec.PreviousPushWindowMin
+		if prev < OncallPushWindowMin || prev > OncallPushWindowMax {
+			prev = OncallPushWindowDefault
+		}
+		cur := rec.CurrentPushWindowMin
+		if cur < OncallPushWindowMin || cur > OncallPushWindowMax {
+			cur = min(prev+1, OncallPushWindowMax)
+		}
+		return i18n.T(l, "assistant-settings_tool.change_urgent_call_oncall_push_window_minutes", i18n.Args{
+			"before": strconv.Itoa(cur), "after": strconv.Itoa(prev),
+		})
+	case assistantwire.UrgentTightenQuietOverrideOff:
+		return i18n.T(l, "assistant-settings_tool.change_urgent_call_oncall_p0_break_quiet", i18n.Args{
+			"before": off, "after": on,
+		})
+	case assistantwire.UrgentTightenTriggerDisabled:
+		return i18n.T(l, "assistant-settings_tool.change_urgent_call_oncall_enabled", i18n.Args{
+			"before": off, "after": on,
+		})
+	default:
+		return i18n.T(l, "assistant-settings_tool.change_urgent_call_rule_reenable", i18n.Args{
+			"rule": rec.Rule,
+		})
+	}
 }
 
 // PrepareRuleChange validates an urgent_call.rules add/update/remove mutation and returns its approval card text and apply callback.

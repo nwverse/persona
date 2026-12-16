@@ -27,5 +27,5 @@
   "feedback_push_enough": "发推送就行",
   "feedback_saved_worth_it": "已记录：这通值得打。",
   "feedback_saved_push_enough": "已记录：发推送就行。",
-  "feedback_auto_tightened": "已自动收紧该规则，可在「设置 › 通知」中查看或撤销。"
+  "feedback_auto_tightened": "已自动收紧该规则，随时可在对话里让 Persona 帮你撤销。"
 }

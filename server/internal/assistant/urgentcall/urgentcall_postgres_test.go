@@ -13,15 +13,18 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
@@ -549,5 +552,281 @@ func TestPGOncallGatesAndZeroSentAtPushesOnly(t *testing.T) {
 				t.Fatalf("pushes=%d want %d", len(h.pushes), tc.wantPush)
 			}
 		})
+	}
+}
+
+type pgSettingEntry struct {
+	actions []string
+	get     func(context.Context) (string, error)
+	prepare func(ctx context.Context, action string, raw json.RawMessage) (string, string, string, func(i18n.Lang) string, func(context.Context) (string, error), error)
+}
+
+func pgCollectSettingEntries(c *Component) map[string]pgSettingEntry {
+	out := map[string]pgSettingEntry{}
+	c.SettingEntries(func(key string, actions []string, get func(context.Context) (string, error),
+		prepare func(ctx context.Context, action string, raw json.RawMessage) (string, string, string, func(i18n.Lang) string, func(context.Context) (string, error), error)) {
+		out[key] = pgSettingEntry{actions: actions, get: get, prepare: prepare}
+	})
+	return out
+}
+
+func pgReadStoredSettings(t *testing.T, database *db.DB) CallSettings {
+	t.Helper()
+	var set CallSettings
+	if _, err := database.Setting(t.Context(), SettingsKey, &set); err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
+
+func TestPGObserveSurvivesFailedSettingsRead(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, nil)
+	c, h := bootPGFlaky(t, database)
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	h.store.mu.Lock()
+	h.store.failSettingsNext = 1
+	h.store.mu.Unlock()
+	c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{freshOncallInput("lark:observe-settings", connectorwire.OncallSeverityP0, t0.Add(-time.Minute))}, t0)
+	c.processPendingEscalations(ctx, t0.Add(4*time.Minute))
+	if len(h.pushes) == 0 && len(pendingKeys(t, c)) == 0 && len(h.ringer.rings) == 0 {
+		t.Fatalf("failed settings read while observing fresh trusted P0 card dropped it completely")
+	}
+	c.processPendingEscalations(ctx, t0.Add(8*time.Minute))
+	if len(h.ringer.rings) != 1 {
+		t.Fatalf("retried observation did not escalate to call: rings=%d pushes=%d pending=%v", len(h.ringer.rings), len(h.pushes), pendingKeys(t, c))
+	}
+}
+
+func TestPGObserveSurvivesFailedRuntimeReadAndExhaustedSendsBodyFreePush(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, nil)
+	c, h := bootPGFlaky(t, database)
+	t0 := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	h.store.mu.Lock()
+	h.store.failRuntimeNext = 2
+	h.store.mu.Unlock()
+	c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{freshOncallInput("lark:observe-runtime", connectorwire.OncallSeverityP0, t0.Add(-time.Minute))}, t0)
+	c.processPendingEscalations(ctx, t0.Add(4*time.Minute))
+	if len(h.pushes) == 0 && len(pendingKeys(t, c)) == 0 && len(h.ringer.rings) == 0 {
+		t.Fatalf("failed runtime reads while observing fresh trusted P0 card dropped it completely")
+	}
+
+	// Exhausting observation retries sends a generic body-free P0 fallback push without leaking card text.
+	t.Run("exhausted retries send body-free P0 push", func(t *testing.T) {
+		db2 := openUrgentPG(t)
+		seedUrgentPGSettings(t, db2, nil)
+		c2, h2 := bootPGFlaky(t, db2)
+		t1 := time.Date(2026, 12, 16, 13, 30, 0, 0, time.UTC)
+		in := freshOncallInput("lark:observe-exhausted", connectorwire.OncallSeverityP0, t1.Add(-time.Minute))
+		in.Title, in.Summary, in.ChatName = "PrivateTitleABC", "PrivateSummaryABC", "PrivateChatABC"
+		h2.store.mu.Lock()
+		h2.store.failSettingsNext = maxObserveRetries
+		h2.store.mu.Unlock()
+		c2.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{in}, t1)
+		for i := 1; i < maxObserveRetries; i++ {
+			c2.processPendingEscalations(ctx, t1.Add(time.Duration(i)*observeRetryBackoff))
+		}
+		if len(h2.pushes) != 1 {
+			t.Fatalf("exhausted observation retries did not send fallback P0 push: pushes=%d", len(h2.pushes))
+		}
+		fb := h2.pushes[0]
+		if fb.Body != "" || strings.Contains(fb.Title, "PrivateTitleABC") || strings.Contains(fb.Title, "PrivateChatABC") {
+			t.Fatalf("fallback push leaked card text: %+v", fb)
+		}
+	})
+}
+
+func TestPGUndoCardNamesConcreteEffect(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, func(s *CallSettings) {
+		s.OncallP0BreakQuiet = true
+		tr := s.OncallTrigger()
+		tr.MinSeverity = connectorwire.OncallSeverityP0
+		tr.PushWindowMinutes = OncallPushWindowMax
+		s.Triggers[assistantwire.UrgentTriggerOncall] = tr
+	})
+	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	for _, id := range []string{"call_q1", "call_q2"} {
+		if err := database.InsertUrgentCall(ctx, db.UrgentCall{
+			ID: id, MachineID: "hub-box", Conversation: "main_conv",
+			Matter: "oncall:" + id, Title: "t", Why: WhyRule, RuleID: string(assistantwire.UrgentTriggerOncall),
+			State: CallEnded, Attempt: 1, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, _ := bootPGUrgent(t, database, time.UTC)
+	_, _ = c.RecordCallFeedback(ctx, "call_q1", assistantwire.CallFeedbackPushEnough, now)
+	r, err := c.RecordCallFeedback(ctx, "call_q2", assistantwire.CallFeedbackPushEnough, now)
+	if err != nil || r.AutoTightened == nil || r.AutoTightened.Action != assistantwire.UrgentTightenQuietOverrideOff {
+		t.Fatalf("setup: want quiet_override_off, got %+v %v", r, err)
+	}
+	e := pgCollectSettingEntries(c)[settings.UrgentCallAutoTighteningsKey]
+	_, _, after, card, apply, err := e.prepare(ctx, "remove", json.RawMessage(fmt.Sprintf(`{"id":%q}`, r.AutoTightened.Entry)))
+	if err != nil || card == nil || apply == nil {
+		t.Fatalf("remove prepare: %v", err)
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		text := card(lang)
+		if strings.Contains(text, "quiet_override_off") {
+			t.Errorf("lang=%s undo card exposed raw internal enum: %q", lang, text)
+		}
+	}
+	en := strings.ToLower(card(i18n.En) + " " + after)
+	if !strings.Contains(en, "quiet hours") || !strings.Contains(en, "p0_break_quiet=true") {
+		t.Errorf("undo card did not clearly state quiet-hours P0 effect: card=%q after=%q", card(i18n.En), after)
+	}
+	if _, err := apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pgReadStoredSettings(t, database).OncallP0BreakQuiet {
+		t.Fatalf("undo did not turn break-quiet back on")
+	}
+}
+
+func TestPGStaleUndoChangesNothing(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, func(s *CallSettings) {
+		s.Rules = append(s.Rules, Rule{ID: "r_example", Text: "Example production outage"})
+	})
+	now := time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC)
+	for i, rule := range []string{string(assistantwire.UrgentTriggerOncall), string(assistantwire.UrgentTriggerOncall), "r_example", "r_example"} {
+		id := fmt.Sprintf("call_s%d", i)
+		if err := database.InsertUrgentCall(ctx, db.UrgentCall{
+			ID: id, MachineID: "hub-box", Conversation: "main_conv",
+			Matter: "m:" + id, Title: "t", Why: WhyRule, RuleID: rule, State: CallEnded, Attempt: 1, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, _ := bootPGUrgent(t, database, time.UTC)
+	var first *assistantwire.UrgentCallAutoTighten
+	for i := range 4 {
+		r, err := c.RecordCallFeedback(ctx, fmt.Sprintf("call_s%d", i), assistantwire.CallFeedbackPushEnough, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.AutoTightened != nil && first == nil {
+			first = r.AutoTightened
+		}
+	}
+	if _, ok, err := c.UndoAutoTightenEntry(ctx, first.Entry, ""); err != nil || !ok {
+		t.Fatalf("first undo: %v %v", ok, err)
+	}
+	_, ok, err := c.UndoAutoTightenEntry(ctx, first.Entry, "")
+	left := pgReadStoredSettings(t, database).AutoTightenings
+	if err != nil || ok || len(left) != 1 {
+		t.Fatalf("repeated undo of %s modified another tightening: ok=%v err=%v remaining=%+v", first.Entry, ok, err, left)
+	}
+}
+
+func TestPGTrustedSendersRejectsInvalidValuesAndFormatsEmptyAsArray(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, nil)
+	c, _ := bootPGUrgent(t, database, time.UTC)
+	e := pgCollectSettingEntries(c)[settings.UrgentCallOncallTrustedSendersKey]
+
+	var tooMany []string
+	for i := range 40 {
+		tooMany = append(tooMany, fmt.Sprintf("cli_bot_%02d", i))
+	}
+	for _, tc := range []struct {
+		what string
+		list []string
+	}{
+		{"empty and blank strings", []string{"", "   ", "cli_example_oncall"}},
+		{"overlong entry", []string{"cli_example_oncall", "cli_" + strings.Repeat("x", 90)}},
+		{"more than 32 entries", tooMany},
+		{"1 MB entry", []string{strings.Repeat("y", 1<<20)}},
+		{"human open_id", []string{"ou_example_peer"}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			raw, _ := json.Marshal(tc.list)
+			if _, _, _, _, _, err := e.prepare(ctx, "set", raw); err == nil {
+				t.Errorf("%s: expected validation error, got nil", tc.what)
+			}
+		})
+	}
+
+	// Clearing trusted_senders renders [] (never null) in preview and card text.
+	_, _, after, card, apply, err := e.prepare(ctx, "set", json.RawMessage(`[]`))
+	if err != nil || after != "[]" || strings.Contains(card(i18n.En), "null") {
+		t.Fatalf("empty list preview = %q card = %q err = %v, want []", after, card(i18n.En), err)
+	}
+	if _, err := apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type pgLogCaptureHost struct {
+	*pgFlakyHost
+	mu    sync.Mutex
+	lines []string
+}
+
+func (h *pgLogCaptureHost) Logf(format string, args ...any) {
+	h.mu.Lock()
+	h.lines = append(h.lines, fmt.Sprintf(format, args...))
+	h.mu.Unlock()
+}
+
+func TestPGSettingChangesRequireOwnerCardAndLogsCarryNoCardText(t *testing.T) {
+	ctx := context.Background()
+	database := openUrgentPG(t)
+	seedUrgentPGSettings(t, database, nil)
+	c1, _ := bootPGUrgent(t, database, time.UTC)
+	c2, _ := bootPGUrgent(t, database, time.UTC)
+	_, _, _, _, applyA, errA := pgCollectSettingEntries(c1)[settings.UrgentCallOncallP0BreakQuietKey].prepare(ctx, "set", json.RawMessage(`true`))
+	_, _, _, _, applyB, errB := pgCollectSettingEntries(c2)[settings.UrgentCallOncallTrustedSendersKey].prepare(ctx, "set", json.RawMessage(`["cli_example_oncall","cli_example_second"]`))
+	_, _, _, _, applyC, errC := pgCollectSettingEntries(c2)[settings.UrgentCallOncallPushWindowKey].prepare(ctx, "set", json.RawMessage(`4`))
+	if errA != nil || errB != nil || errC != nil {
+		t.Fatal(errA, errB, errC)
+	}
+	if pgReadStoredSettings(t, database).OncallP0BreakQuiet {
+		t.Fatal("prepare must not mutate stored settings before approval card applies")
+	}
+	var wg sync.WaitGroup
+	for _, fn := range []func(context.Context) (string, error){applyA, applyB, applyC} {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = fn(ctx) }()
+	}
+	wg.Wait()
+	got := pgReadStoredSettings(t, database)
+	if !got.OncallP0BreakQuiet || len(got.OncallTrigger().TrustedSenders) != 2 || got.OncallTrigger().PushWindowMinutes != 4 {
+		t.Fatalf("concurrent setting writers lost updates: %+v", got)
+	}
+
+	// Verify logs never include card title, summary, chat name, or ticket.
+	_, inner := bootPGFlaky(t, database)
+	lh := &pgLogCaptureHost{pgFlakyHost: inner}
+	lc := New(lh)
+	t0 := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	secrets := []string{"SecretTitleXYZ", "SecretSummaryXYZ", "SecretChatXYZ", "TICKET-XYZ-9"}
+	in := freshOncallInput("lark:privacy", connectorwire.OncallSeverityP0, t0.Add(-time.Minute))
+	in.Title, in.Summary, in.ChatName, in.TicketRef = secrets[0], secrets[1], secrets[2], secrets[3]
+	lc.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{in}, t0)
+	lh.store.mu.Lock()
+	lh.store.failCallsNext = 3
+	lh.store.mu.Unlock()
+	for i := range 4 {
+		lc.processPendingEscalations(ctx, t0.Add(3*time.Minute+time.Duration(i)*escalationRetryBackoff))
+	}
+	lh.mu.Lock()
+	defer lh.mu.Unlock()
+	if len(lh.lines) == 0 {
+		t.Fatal("expected urgent-call log lines")
+	}
+	for _, line := range lh.lines {
+		for _, s := range secrets {
+			if strings.Contains(line, s) {
+				t.Errorf("log line leaked card text %q: %s", s, line)
+			}
+		}
 	}
 }

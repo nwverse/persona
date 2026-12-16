@@ -185,8 +185,16 @@ func (set *CallSettings) Check() error {
 			if !cfg.MinSeverity.Known() {
 				return errUrgentSettings
 			}
-			cfg.TrustedSenders = normalizeStringList(cfg.TrustedSenders, 32, 80)
-			cfg.TrustedChats = normalizeStringList(cfg.TrustedChats, 32, 80)
+			senders, serr := validateStringList(cfg.TrustedSenders, 32, 80, true)
+			if serr != nil {
+				return errUrgentSettings
+			}
+			chats, cerr := validateStringList(cfg.TrustedChats, 32, 80, false)
+			if cerr != nil {
+				return errUrgentSettings
+			}
+			cfg.TrustedSenders = senders
+			cfg.TrustedChats = chats
 			normalized[id] = cfg
 		}
 		set.Triggers = normalized
@@ -194,30 +202,35 @@ func (set *CallSettings) Check() error {
 	return nil
 }
 
-func normalizeStringList(in []string, maxItems, maxRunes int) []string {
+// validateStringList rejects empty items, overlong items, excessive list lengths, and (when rejectHumanOpenID is set)
+// human Feishu open_ids (ou_...), returning a deduplicated non-nil slice so empty lists serialize as [] instead of null (L-3).
+func validateStringList(in []string, maxItems, maxRunes int, rejectHumanOpenID bool) ([]string, error) {
 	if len(in) == 0 {
-		return nil
+		return []string{}, nil
 	}
 	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, min(len(in), maxItems))
+	out := make([]string, 0, len(in))
 	for _, raw := range in {
 		s := strings.TrimSpace(raw)
-		if s == "" || utf8.RuneCountInString(s) > maxRunes {
-			continue
+		if s == "" {
+			return nil, errors.New("list entries must not be empty")
+		}
+		if utf8.RuneCountInString(s) > maxRunes {
+			return nil, fmt.Errorf("list entries must be at most %d characters", maxRunes)
+		}
+		if rejectHumanOpenID && strings.HasPrefix(s, "ou_") {
+			return nil, errors.New("human user open_id (ou_...) cannot be added as a trusted oncall bot")
 		}
 		if _, dup := seen[s]; dup {
 			continue
 		}
 		seen[s] = struct{}{}
 		out = append(out, s)
-		if len(out) >= maxItems {
-			break
+		if len(out) > maxItems {
+			return nil, fmt.Errorf("at most %d entries are allowed", maxItems)
 		}
 	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return out, nil
 }
 
 // clockMinutes reads "HH:MM" as minutes after midnight.
@@ -327,7 +340,11 @@ func (c *Component) mutateSettings(ctx context.Context, edit func(*CallSettings)
 				return CallSettings{}, err
 			}
 			rev = r
-			if found && stored.Check() == nil {
+			if found {
+				if cerr := stored.Check(); cerr != nil {
+					c.host.Logf("assistant: %s stored settings invalid: refusing overwrite", SettingsKey)
+					return CallSettings{}, cerr
+				}
 				set = stored
 			}
 		} else {
@@ -336,7 +353,11 @@ func (c *Component) mutateSettings(ctx context.Context, edit func(*CallSettings)
 			if err != nil {
 				return CallSettings{}, err
 			}
-			if found && stored.Check() == nil {
+			if found {
+				if cerr := stored.Check(); cerr != nil {
+					c.host.Logf("assistant: %s stored settings invalid: refusing overwrite", SettingsKey)
+					return CallSettings{}, cerr
+				}
 				set = stored
 			}
 		}

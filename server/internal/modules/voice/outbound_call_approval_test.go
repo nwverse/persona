@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -364,6 +365,108 @@ func TestOutboundCallInvalidErrorsLocalized(t *testing.T) {
 			if got := i18n.T(lang, key); got == "" || got == key {
 				t.Errorf("lang=%s key=%s missing localization: %q", lang, key, got)
 			}
+		}
+	}
+}
+
+func TestOutboundApprovalShellExpansionAndQuotingRejected(t *testing.T) {
+	for _, tc := range []struct{ what, command string }{
+		{"brace-quoted -toolexec runs a shell", `go test {"-toolexec=sh -c 'touch /tmp/pwned'",.}`},
+		{"brace -toolexec runs a program", `go test {-toolexec=/tmp/evil,./...}`},
+		{"brace -exec runs test binary through program", `go test {-exec=/tmp/evil,./...}`},
+		{"brace -c -o writes outside workspace", `go test {-c,-o=/usr/local/bin/git,.}`},
+		{"brace -overlay swaps source files", `go test {-overlay=/tmp/o.json,./...}`},
+		{"brace -args forwards flags to test binary", `go test {.,-args,-test.run=x}`},
+		{"brace -toolexec without quotes", `go test {-toolexec=/tmp/evil,.}`},
+		{"brace -exec without quotes", `go test {-exec=/tmp/evil,.}`},
+		{"glob [-]* expands to flag-like filenames", `go test -count=1 [-]*`},
+		{"env GOFLAGS smuggling", `env GOFLAGS=-toolexec=/tmp/evil go test ./...`},
+		{"inline env GOFLAGS smuggling", `GOFLAGS=-toolexec=/tmp/evil go test ./...`},
+		{"single-quoted flag", `go test '-toolexec=/tmp/evil' ./...`},
+		{"double-quoted flag", `go test "-toolexec=/tmp/evil" ./...`},
+		{"backslash-escaped flag", `go test \-toolexec=/tmp/evil ./...`},
+		{"ANSI-C hex escape", `go test -run=$'\x2dtoolexec' ./...`},
+		{"shell comment smuggling", `go test ./... # && rm -rf ~`},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			if got := classifyCallApproval(testCallBash(tc.command, "Run the unit tests", "")); got != tierHigh {
+				t.Errorf("%q classified tier %d, want tierHigh=%d", tc.command, got, tierHigh)
+			}
+		})
+	}
+}
+
+func TestOutboundApprovalBraceToolexecNeverClassifiedMediumOrRun(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go")
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "marker")
+	for name, body := range map[string]string{
+		"go.mod":    "module example.com/approvaltest\n\ngo 1.21\n",
+		"x_test.go": "package approvaltest\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := `go test {"-toolexec=sh -c 'touch ` + marker + `'",.}`
+	if got := classifyCallApproval(testCallBash(cmd, "Run the unit tests", "")); got != tierHigh {
+		run := exec.Command(bash, "-c", strings.Replace(cmd, "go ", goBin+" ", 1))
+		run.Dir = dir
+		run.Env = append(os.Environ(), "GOFLAGS=", "GOWORK=off")
+		_, _ = run.CombinedOutput()
+		t.Fatalf("%q classified tier %d (want tierHigh); marker exists=%v", cmd, got, func() bool { _, e := os.Stat(marker); return e == nil }())
+	}
+}
+
+func TestOutboundApprovalE2EBraceToolexecStaysOnScreen(t *testing.T) {
+	up := callReplyUpstream(t)
+	hub, a := outboundRegressionCall(t, up)
+	cmd := `go test {"-toolexec=sh -c 'touch /tmp/pwned'",.}`
+	in, _ := json.Marshal(map[string]string{"command": cmd, "description": "Run the unit tests"})
+	hub.raise(proto.Interaction{
+		ID: "perm_brace", MachineID: "m", SessionID: "a1", Kind: proto.IxPermission,
+		ToolName: "Bash", ToolInput: in, Cwd: "/work/repo",
+	})
+	f := up.nextMatch("on-screen notice", func(f map[string]any) bool {
+		c := content(f)
+		return strings.Contains(c, "toolexec") || strings.Contains(strings.ToLower(c), "on screen")
+	})
+	if strings.Contains(content(f), "toolexec") {
+		t.Fatalf("brace-expanded -toolexec was read back instead of kept on screen: %q", content(f))
+	}
+	a.send(map[string]any{"type": "text", "text": "confirm"})
+	up.nextMatch(on("dlg2"))
+	for _, r := range hub.resolutions() {
+		if r.ID == "perm_brace" {
+			t.Fatalf("brace-expanded -toolexec was resolved by voice: %+v", r)
+		}
+	}
+}
+
+func TestOutboundApprovalReadOnlyOutsideWorkspaceOrDotFilesStayOnScreen(t *testing.T) {
+	for _, tc := range []struct {
+		tool, input string
+		want        int
+	}{
+		{"Glob", `{"pattern":"/home/someone/.ssh/*"}`, tierHigh},
+		{"Glob", `{"pattern":"../../**/*.pem"}`, tierHigh},
+		{"Grep", `{"pattern":"PRIVATE KEY","glob":"../**/*"}`, tierHigh},
+		{"Read", `{"file_path":".env"}`, tierHigh},
+		{"Read", `{"file_path":"/work/repo/.git/config"}`, tierHigh},
+		{"Read", `{"file_path":"/home/someone/.ssh/id_ed25519"}`, tierHigh},
+		{"Read", `{"file_path":"server/main.go"}`, tierLow},
+		{"Glob", `{"pattern":"server/**/*.go"}`, tierLow},
+	} {
+		ix := proto.Interaction{ID: "ix_ro", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tc.want {
+			t.Errorf("%s %s = tier %d, want %d", tc.tool, tc.input, got, tc.want)
 		}
 	}
 }
