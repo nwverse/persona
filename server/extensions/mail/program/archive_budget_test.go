@@ -13,23 +13,25 @@ import (
 )
 
 type budgetSource struct {
-	now     time.Time
-	reads   []string
-	refused bool
-	cancel  context.CancelFunc
+	now               time.Time
+	reads             []string
+	failure           error
+	discoveryDeadline time.Time
+	cancel            context.CancelFunc
 }
 
 func (s *budgetSource) ListAccounts() ([]MailAccount, error) {
 	return []MailAccount{{ID: "alpha"}, {ID: "beta"}}, nil
 }
 
-func (s *budgetSource) IntakeMailboxes(_ context.Context, id string) ([]string, error) {
+func (s *budgetSource) IntakeMailboxes(ctx context.Context, id string) ([]string, error) {
 	if s.cancel != nil {
 		s.cancel()
 		return nil, context.Canceled
 	}
-	if id == "alpha" && s.refused {
-		return nil, mailwire.ErrLoginRefused
+	if id == "alpha" && s.failure != nil {
+		s.discoveryDeadline, _ = ctx.Deadline()
+		return nil, s.failure
 	}
 	return []string{"INBOX", "Projects"}, nil
 }
@@ -66,7 +68,7 @@ func TestArchiveBudgetRotation(t *testing.T) {
 }
 
 func TestArchiveRefusedAccount(t *testing.T) {
-	s := &budgetSource{now: time.Now(), refused: true}
+	s := &budgetSource{now: time.Now(), failure: mailwire.ErrLoginRefused}
 	out, err := CollectArchive(t.Context(), s, "")
 	if err != nil || out.Failure != "login_refused" || !slices.Equal(s.reads, []string{"beta", portable.FolderKey("beta", "Projects")}) || out.Next == "" {
 		t.Fatalf("result: %+v %v reads %v", out, err, s.reads)
@@ -86,5 +88,16 @@ func TestArchiveDiscoveryCancellation(t *testing.T) {
 	out, err = CollectArchive(ctx, s, "{}")
 	if err != nil || !out.More || len(s.reads) != 0 || out.Next != "{}" {
 		t.Fatalf("deadline reserve: %+v %v", out, err)
+	}
+}
+
+func TestArchiveDiscoveryTimeoutIsolated(t *testing.T) {
+	s := &budgetSource{now: time.Now(), failure: context.DeadlineExceeded}
+	out, err := CollectArchive(t.Context(), s, "")
+	if err != nil || out.Failure != "timeout" || !slices.Equal(s.reads, []string{"beta", portable.FolderKey("beta", "Projects")}) || out.Next == "" {
+		t.Fatalf("result: %+v %v reads %v", out, err, s.reads)
+	}
+	if s.discoveryDeadline.IsZero() || time.Until(s.discoveryDeadline) > networkTimeout {
+		t.Fatal("discovery does not bound the lock wait")
 	}
 }

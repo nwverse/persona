@@ -139,14 +139,18 @@ func (r *archiveRotation) collect(parent context.Context, s ArchiveSource, curso
 		if stopped() {
 			break
 		}
-		boxes, err := s.IntakeMailboxes(ctx, a.ID.String())
+		// Include the wait for the account lock in discovery's allowance.
+		// The IMAP command timeout alone starts only after the lock is held.
+		discovery, done := context.WithTimeout(ctx, networkTimeout)
+		boxes, err := s.IntakeMailboxes(discovery, a.ID.String())
+		done()
 		if stopped() {
 			break
 		}
 		scan := &accountScan{account: a, code: readCode(err), discovered: err == nil}
 		scans = append(scans, scan)
 		note("folders", a.ID, scan.code)
-		if scan.code == "login_refused" {
+		if scan.code == "login_refused" || scan.code == "timeout" {
 			continue
 		}
 		if err != nil {
