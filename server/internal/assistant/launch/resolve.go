@@ -989,9 +989,9 @@ func resolveRuntimeChannel(
 					local.channel = machine.signedInStandIn
 				}
 				for {
-					rt, ch, _, ok := selectBestPair(machine, local, facts)
+					rt, ch, localNotice, ok := selectBestPair(machine, local, facts)
 					if ok && (requested.IsNone() || modelMatchesCandidates(unwrapModelQuery(requested), buildPairCandidatesNoAlts(machine, rt, ch))) {
-						return rt, ch, SourceLauncherDefault(), SourceLauncherDefault(), switchNotice(noNotice), nil
+						return rt, ch, SourceLauncherDefault(), SourceLauncherDefault(), switchNotice(localNotice), nil
 					}
 					if local.channel.IsNone() {
 						break

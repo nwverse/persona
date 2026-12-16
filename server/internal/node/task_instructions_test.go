@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func setupTaskCodexCLI(t *testing.T, n *Node) string {
@@ -238,10 +240,8 @@ custom() { claude --append-system-prompt "Existing policy" "$@"; }
 func TestTaskInstructionsClaudeStartKeepsFirstMessage(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	n, f, home := herdrNode(t)
-	path := filepath.Join(home, "bin", "forward")
-	writeScript(t, path, `#!/bin/sh
-exec claude "$@"`, 0700)
-	withScripts(t, map[string]string{"forward": path})
+	path := writeExecutable(t, filepath.Join(home, "bin", "forward"), "#!/bin/sh\nexec claude \"$@\"\n")
+	withScripts(t, map[string]string{"forward": fakeexe.Script(path)})
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	startPane(t, f, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	promptLands(t, f, home, cwd)
@@ -316,10 +316,8 @@ func TestTaskInstructionsResumeFallbackDoesNotDropPolicy(t *testing.T) {
 func TestTaskInstructionsBareResumeRefusesBeforeCreatingATerminal(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	n, f, home := herdrNode(t)
-	path := filepath.Join(home, "bin", "fallback")
-	writeScript(t, path, `#!/bin/sh
-exec claude --append-system-prompt "Existing policy" "$@"`, 0700)
-	withScripts(t, map[string]string{"fallback": path})
+	path := writeExecutable(t, filepath.Join(home, "bin", "fallback"), "#!/bin/sh\nexec claude --append-system-prompt \"Existing policy\" \"$@\"\n")
+	withScripts(t, map[string]string{"fallback": fakeexe.Script(path)})
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	writeUserLine(t, home, cwd, startID, "Original assignment")
 	n.state.put(startID, sessionState{Launcher: "fallback", Cwd: cwd, TaskInstructions: "Keep the scope", TaskInstructionChannel: "claude"})
