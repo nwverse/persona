@@ -72,6 +72,10 @@ func Submit(ctx context.Context, pane Pane, target, text string, opts ...Option)
 		path, off = o.anchor()
 	}
 	tr := newTranscript(path, off, text)
+	// Bounds a head scan when the path is discovered after the prompt is
+	// already persisted; the paste follows immediately, so this is the submit
+	// instant the row's timestamp is compared against.
+	tr.markPasted(time.Now())
 	classify := func(ansi string) Box { return classifyBox(ansi, o.own) }
 	d := newBridge(pane, target, text, o.read, classify, o.anchor, tr)
 	res := run(ctx, d, cfg, func(reason Reason, enters int) {
