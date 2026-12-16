@@ -99,14 +99,12 @@ func bucketToRecord(r db.UsageBucketRow) usageattrib.Record {
 			In: r.Input, CacheWrite: r.CacheWrite, CacheRead: r.CacheRead, Out: r.Output, Requests: r.Requests,
 		},
 	}
-	// The bucket's model is the Agent-reported model the usage was recorded
-	// against. It is evidence-level "usage_event" (not a response header), and
-	// the requested target/effort stay unknown until the dispatch slice writes
-	// same-request routing evidence.
-	if r.Model != "" {
-		rec.ServedModel = r.Model
-		rec.Evidence = usageattrib.EvidenceUsageEvent
-	}
+	// The bucket's Model is only the Agent-reported model the minute bucket was
+	// recorded against. It is NOT same-request served evidence: an aggregated
+	// bucket has no request identity and a gateway may rewrite the model, so
+	// served_model/effort must stay null (contract batch 11). The reported name
+	// is retained on Record.Model for honest model-dimension grouping.
+	rec.Evidence = usageattrib.EvidenceNone
 	return rec
 }
 
@@ -154,10 +152,10 @@ func shardRecordsForBucket(parent db.UsageBucketRow, shards []db.UsageSessionSha
 			// No correlation: never deterministically attributed.
 			rec.Association = usageattrib.AssocMachineTime
 		}
-		if s.Model != "" {
-			rec.ServedModel = s.Model
-			rec.Evidence = usageattrib.EvidenceUsageEvent
-		}
+		// A minute shard still lacks a request identity: its Model is the
+		// Agent-reported bucket name, not proven served_model. Keep it on
+		// Record.Model for grouping but leave ServedModel null and evidence none.
+		rec.Evidence = usageattrib.EvidenceNone
 		recs = append(recs, rec)
 	}
 	return recs, true

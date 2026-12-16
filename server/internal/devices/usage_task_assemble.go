@@ -76,7 +76,7 @@ func (d *Devices) buildTaskOutcomes(ctx context.Context, q usageTaskQuery, from,
 		}
 		a.missing.Cost += r.Tokens.Requests // no cost is stored for any row
 		key := modelKey{
-			requestedModel: r.RequestedModel, requestedEffort: r.RequestedEffort,
+			reportedModel: r.Model, requestedModel: r.RequestedModel, requestedEffort: r.RequestedEffort,
 			servedModel: r.ServedModel, servedEffort: r.ServedEffort, evidence: string(r.Evidence),
 		}
 		m := a.models[key]
@@ -219,6 +219,7 @@ func wireRates(r usageattrib.OutcomeRates) devicewire.UsageTaskRates {
 		ReworkRate:            wireRate(r.ReworkRate),
 		UpgradeResolutionRate: wireRate(r.UpgradeResolutionRate),
 		RouteFulfillmentRate:  wireRate(r.RouteFulfillmentRate),
+		CacheHitRate:          wireRate(r.CacheHitRate),
 		RouteUnknownRequests:  r.RouteUnknownRequests,
 		WaitReliability:       nil,
 	}

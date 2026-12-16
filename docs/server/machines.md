@@ -515,18 +515,23 @@ and report the reconciliation. They are owner-only and are off by default behind
   `missing_evidence`.
 - **Reconciliation**: for every token kind, `source_total = attributed + unattributed` with a zero `diff`; the answer
   carries the per-reason partitions. A web view must not publish task cost conclusions while `reconciled` is false.
-- **Rates**: first-pass, rework, upgrade-resolution and route-fulfilment rates carry numerator/denominator and a null
-  value at denominator zero. Durations and review/rework/escalation counts come from the existing supervision ledger and
-  `session_work_events` (`task_reviewed`, `rework_escalated`, `todo_reopened`, `handoff_taken`); events are retained 30
-  days, which covers the 1/3/7-day windows.
-- **Evidence gaps**: `machine_usage` stores the Agent-reported model but no same-request served model/effort and no
-  cost, so those fields are null and appear in `field_missing_rates`; native Antigravity step rows without a
-  correlation receipt are a `known_missing`/`unknown` coverage gap that is never added to the total. Magpie is only a
-  verification mirror and is deduplicated, never metered twice.
-- **Limits in v1**: aggregated buckets are the finest stored fact (request-level rows need the dispatch slice's
-  same-request evidence); task type/complexity/drill classification and per-attempt `action_key` arrive with the plan
-  and dispatch assembly, so they are `unknown` until then. The full wire contract lives in the dispatch scratch
-  `usage-contract.md` v1.1 and the route shapes are in `docs/protocol/protocol.md`.
+- **Rates**: first-pass, rework, upgrade-resolution, route-fulfilment and cache-hit rates carry
+  numerator/denominator and a null value at denominator zero. Cache hit uses the canonical
+  `cache_read / (input + cache_write + cache_read)` formula over attributed tokens. Durations and
+  review/rework/escalation counts come from the existing supervision ledger and `session_work_events`
+  (`task_reviewed`, `rework_escalated`, `todo_reopened`, `handoff_taken`); events are retained 30 days, which covers
+  the 1/3/7-day windows.
+- **Model evidence**: the Agent/transcript-reported model is exposed only as `reported_model` for model-dimension
+  grouping. Minute buckets and session shards have no request identity, so they are not proof of the gateway-served
+  model: `served_model`/`served_effort` stay null and `evidence` is `none` until a same-request receipt exists.
+  `machine_usage` stores the Agent-reported model but no same-request served model/effort and no cost, so those
+  fields are null and appear in `field_missing_rates`; native Antigravity step rows without a correlation receipt
+  are a `known_missing`/`unknown` coverage gap that is never added to the total. Magpie is only a verification
+  mirror and is deduplicated, never metered twice.
+- **Limits in v1**: minute session shards are the finest persisted session identity (request-level rows need the
+  dispatch slice's same-request evidence); task type/complexity/drill classification and per-attempt `action_key`
+  arrive with the plan and dispatch assembly, so they are `unknown` until then. The full wire contract lives in
+  the dispatch scratch `usage-contract.md` v1.2 and the route shapes are in `docs/protocol/protocol.md`.
 
 ### Backfill
 

@@ -239,7 +239,10 @@ type OutcomeRates struct {
 	ReworkRate            Rate
 	UpgradeResolutionRate Rate
 	RouteFulfillmentRate  Rate
-	RouteUnknownRequests  int
+	// CacheHitRate uses the repository's canonical formula
+	// cache_read / (input + cache_write + cache_read), over attributed tokens.
+	CacheHitRate         Rate
+	RouteUnknownRequests int
 }
 
 // MissingRate is one field's missing/expected pair.

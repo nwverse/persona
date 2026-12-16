@@ -17,13 +17,18 @@ func NewRate(num, den int) Rate {
 // First-pass: tasks with a first acceptance conclusion.
 // Rework: tasks with ≥1 quality rework over tasks with a completed first
 // acceptance. Upgrade resolution: handoffs with a known re-verification result.
+// Cache hit: cache_read / (input + cache_write + cache_read), the same formula
+// the usage docs and page use, summed over attributed task tokens.
 func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 	var firstConcluded, firstPass, firstAcceptedTotal int
 	var reworked int
 	var upgradesTotal, upgradesResolved int
 	var targeted, fulfilled, unknown int
+	var cacheRead, cacheDenominator int64
 
 	for _, t := range tasks {
+		cacheRead += t.Tokens.CacheRead
+		cacheDenominator += t.Tokens.In + t.Tokens.CacheWrite + t.Tokens.CacheRead
 		if t.FirstAcceptanceExists {
 			firstConcluded++
 			firstAcceptedTotal++
@@ -50,6 +55,7 @@ func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 		ReworkRate:            NewRate(reworked, firstAcceptedTotal),
 		UpgradeResolutionRate: NewRate(upgradesResolved, upgradesTotal),
 		RouteFulfillmentRate:  NewRate(fulfilled, targeted),
+		CacheHitRate:          NewRate(int(cacheRead), int(cacheDenominator)),
 		RouteUnknownRequests:  unknown,
 	}
 }

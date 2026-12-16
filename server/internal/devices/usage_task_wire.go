@@ -67,6 +67,9 @@ func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, 
 		modelAggs = append(modelAggs, m)
 	}
 	sort.Slice(modelAggs, func(i, j int) bool {
+		if modelAggs[i].key.reportedModel != modelAggs[j].key.reportedModel {
+			return modelAggs[i].key.reportedModel < modelAggs[j].key.reportedModel
+		}
 		if modelAggs[i].key.servedModel != modelAggs[j].key.servedModel {
 			return modelAggs[i].key.servedModel < modelAggs[j].key.servedModel
 		}
@@ -90,6 +93,7 @@ func acceptanceState(status string, exists, passed bool) string {
 
 func modelToWire(m *modelAgg) devicewire.UsageTaskModel {
 	w := devicewire.UsageTaskModel{
+		ReportedModel:   m.key.reportedModel,
 		RequestedModel:  m.key.requestedModel,
 		RequestedEffort: m.key.requestedEffort,
 		Evidence:        m.key.evidence,

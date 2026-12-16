@@ -284,3 +284,64 @@ func TestSessionShardPartialMinuteBindingNotAttributed(t *testing.T) {
 		t.Fatalf("partial-minute binding must not attribute, got %+v", ans.Tasks)
 	}
 }
+
+// TestReportedModelIsNotServedEvidence pins the reviewer finding: a minute
+// bucket/shard's Agent-reported model is not same-request served evidence. It
+// must surface as reported_model while served_model/served_effort stay null and
+// evidence is none, even when the model name is non-empty.
+func TestReportedModelIsNotServedEvidence(t *testing.T) {
+	minute := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	from := minute.Add(-time.Hour)
+	to := minute.Add(time.Hour)
+	link := minute.Add(-30 * time.Minute)
+	release := minute.Add(30 * time.Minute)
+	parent := db.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "gateway/rewritten-model", Agent: "claude",
+		Input: 100, Output: 10, Requests: 1}
+	st := &fakeTaskStore{
+		enabled: true,
+		buckets: []db.UsageBucketRow{parent},
+		shards: []db.UsageSessionShardRow{
+			{MachineID: "m1", Ts: minute, Model: "gateway/rewritten-model", Agent: "claude", SessionID: "s1",
+				Input: 100, Output: 10, Requests: 1},
+		},
+		agents: []db.TodoAgentRow{{TodoID: "t1", MachineID: "m1", SessionID: "s1", LinkedAt: link, ReleasedAt: &release}},
+		todos:  []db.TodoRow{{ID: "t1", CreatedAt: link, DoneAt: &release}},
+	}
+	d := newTaskTestDevices(st)
+	ans, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ans.Tasks) != 1 {
+		t.Fatalf("tasks=%d want 1", len(ans.Tasks))
+	}
+	task := ans.Tasks[0]
+	if len(task.Models) != 1 {
+		t.Fatalf("model rows=%d want 1: %+v", len(task.Models), task.Models)
+	}
+	m := task.Models[0]
+	if m.ReportedModel != "gateway/rewritten-model" {
+		t.Fatalf("reported_model=%q", m.ReportedModel)
+	}
+	if m.ServedModel != nil || m.ServedEffort != nil {
+		t.Fatalf("served fields must be null without same-request proof: %+v", m)
+	}
+	if m.Evidence != "none" {
+		t.Fatalf("evidence=%q want none", m.Evidence)
+	}
+	// Detail request row carries the same strict nulls.
+	detail, err := d.buildTaskDetail(context.Background(), "t1", usageTaskQuery{Days: 7}, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Requests) != 1 {
+		t.Fatalf("requests=%d", len(detail.Requests))
+	}
+	req := detail.Requests[0]
+	if req.ServedModel != nil || req.ServedEffort != nil {
+		t.Fatalf("detail served must be null: %+v", req)
+	}
+	if req.Evidence != "none" {
+		t.Fatalf("detail evidence=%q want none", req.Evidence)
+	}
+}

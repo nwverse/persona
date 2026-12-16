@@ -194,7 +194,7 @@ func TestReconcileClosesExactly(t *testing.T) {
 
 func TestRatesZeroDenominatorAndLayers(t *testing.T) {
 	tasks := []TaskFacts{
-		{FirstAcceptanceExists: true, FirstPassed: true},
+		{FirstAcceptanceExists: true, FirstPassed: true, Tokens: Tokens{In: 100, CacheWrite: 20, CacheRead: 880}},
 		{FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 1, Handoffs: 1, UpgradeResolutionKnown: true, UpgradeResolved: true},
 		{FirstAcceptanceExists: true, FirstPassed: false, QualityReworks: 2},
 		{FirstAcceptanceExists: false},
@@ -214,6 +214,12 @@ func TestRatesZeroDenominatorAndLayers(t *testing.T) {
 	}
 	if r.RouteFulfillmentRate.Value != nil {
 		t.Fatal("zero targeted denominator must be null")
+	}
+	if r.CacheHitRate.Numerator != 880 || r.CacheHitRate.Denominator != 1000 {
+		t.Fatalf("cache hit nums %+v", r.CacheHitRate)
+	}
+	if got := *r.CacheHitRate.Value; math.Abs(got-0.88) > 1e-9 {
+		t.Fatalf("cache hit value %v", got)
 	}
 }
 

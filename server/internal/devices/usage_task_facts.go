@@ -189,6 +189,7 @@ type taskUsageAgg struct {
 }
 
 type modelKey struct {
+	reportedModel   string
 	requestedModel  string
 	requestedEffort string
 	servedModel     string

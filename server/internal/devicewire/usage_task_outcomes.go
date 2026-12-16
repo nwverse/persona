@@ -67,13 +67,18 @@ type UsageTaskRates struct {
 	ReworkRate            UsageRate `json:"rework_rate"`
 	UpgradeResolutionRate UsageRate `json:"upgrade_resolution_rate"`
 	RouteFulfillmentRate  UsageRate `json:"route_fulfillment_rate"`
+	CacheHitRate          UsageRate `json:"cache_hit_rate"`
 	RouteUnknownRequests  int       `json:"route_unknown_requests"`
 	// WaitReliability is null until the wait slice ships independent evidence.
 	WaitReliability any `json:"wait_reliability"`
 }
 
-// UsageTaskModel is one requested/served model pair inside a task.
+// UsageTaskModel is one model dimension inside a task. ReportedModel is the
+// Agent/transcript-reported bucket name (the same key the usage page shows); it
+// is not proof of the model the gateway actually served. ServedModel/ServedEffort
+// are null without same-request evidence, never inferred from ReportedModel.
 type UsageTaskModel struct {
+	ReportedModel   string      `json:"reported_model,omitempty"`
 	RequestedModel  string      `json:"requested_model"`
 	RequestedEffort string      `json:"requested_effort"`
 	ServedModel     *string     `json:"served_model"`
