@@ -471,6 +471,42 @@ func TestConversationNavigationSameGenerationFullTailRewriteConsistency(t *testi
 		}
 	})
 
+	t.Run("retraction including earliest item", func(t *testing.T) {
+		items := []proto.Item{
+			historyItem("e1", 1, "one"), historyItem("e2", 2, "two"), historyItem("e3", 3, "three"),
+			historyItem("e4", 4, "four"), historyItem("e5", 5, "five"),
+		}
+		if err := d.PutConversationPage(ctx, ConversationPage{
+			MachineID: "box", SessionID: "tail-first", History: "h1", Revision: 1, ThroughSeq: 5, Tail: true, Items: items,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		kept := items[1:3]
+		if err := d.PutConversationPage(ctx, ConversationPage{
+			MachineID: "box", SessionID: "tail-first", History: "h1", ExpectedHistory: "h1", Revision: 2,
+			FromSeq: 0, ThroughSeq: 5, Tail: true, Items: kept,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := ids(kept)
+		if got := storedIDs("tail-first"); !slices.Equal(got, want) {
+			t.Fatalf("stored items after first-item retraction = %v, want %v", got, want)
+		}
+		if got := projectedIDs("tail-first"); !slices.Equal(got, want) {
+			t.Fatalf("projection after first-item retraction = %v, want %v", got, want)
+		}
+		if got := fullReadIDs("tail-first", 5); !slices.Equal(got, want) {
+			t.Fatalf("full read after first-item retraction = %v, want %v", got, want)
+		}
+		if got := navIndexIDs("tail-first", 5); !slices.Equal(got, want) {
+			t.Fatalf("navigation index after first-item retraction = %v, want %v", got, want)
+		}
+		backfillAll("tail-first")
+		if got := projectedIDs("tail-first"); !slices.Equal(got, want) {
+			t.Fatalf("backfill resurrected first-item retraction rows: projection = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("in-range retraction", func(t *testing.T) {
 		items := []proto.Item{
 			historyItem("r1", 1, "one"), historyItem("r2", 2, "two"), historyItem("r3", 3, "three"),
