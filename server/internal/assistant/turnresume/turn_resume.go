@@ -1,4 +1,4 @@
-package assistant
+package turnresume
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -27,8 +28,8 @@ const (
 // turnResumeLoop is active-only and deliberately slow: a live model request is
 // reported running by assistant.execution and is never claimed. The durable
 // ledger prevents overlapping managers from sending the same continuation.
-func (s *Service) turnResumeLoop(ctx context.Context) {
-	if s.turnLedger() == nil {
+func (c *Component) Loop(ctx context.Context) {
+	if c.ledger() == nil {
 		return
 	}
 	started := time.Now()
@@ -40,21 +41,21 @@ func (s *Service) turnResumeLoop(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		if !s.hello(ctx).Assistant.Standby {
-			s.turnResumeSweep(ctx, started)
+		if !c.host.Hello(ctx).Assistant.Standby {
+			c.Sweep(ctx, started)
 		}
 		timer.Reset(turnResumeScanEvery)
 	}
 }
 
-func (s *Service) turnResumeSweep(ctx context.Context, started time.Time) {
-	ledger := s.turnLedger()
+func (c *Component) Sweep(ctx context.Context, started time.Time) {
+	ledger := c.ledger()
 	if ledger == nil || ctx.Err() != nil {
 		return
 	}
 	rows, err := ledger.RecoverableTurns(ctx, "", "", turnResumeBatch)
 	if err != nil {
-		s.logf("turn resume: scan: %v", err)
+		c.host.Logf("turn resume: scan: %v", err)
 		return
 	}
 	for i := range rows {
@@ -71,7 +72,7 @@ func (s *Service) turnResumeSweep(ctx context.Context, started time.Time) {
 		if time.Since(t.UpdatedAt) < turnResumeMinAge {
 			continue
 		}
-		s.recoverOneTurn(ctx, t)
+		c.RecoverOne(ctx, t)
 	}
 }
 
@@ -88,7 +89,7 @@ const turnResumeScopePages = 6
 // fetchTurnResumeScope reads exchange pages from the tail until the owner's delivery id (or its
 // hash-verified text) is in scope or the page history is exhausted. A single turns:1 page can be
 // entirely an inserted supervisor round and hide the interrupted owner turn.
-func (s *Service) fetchTurnResumeScope(ctx context.Context, machineID, physicalSession string) ([]proto.Item, bool, bool) {
+func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession string) ([]proto.Item, bool, bool) {
 	var merged []proto.Item
 	seenID := map[string]bool{}
 	beforeSeq := 0
@@ -99,7 +100,7 @@ func (s *Service) fetchTurnResumeScope(ctx context.Context, machineID, physicalS
 		if beforeSeq > 0 {
 			params["before_seq"] = beforeSeq
 		}
-		raw, err := s.logicalPhysical(readOnlyPhysical(ctx), machineID, DeviceSessionItems, params)
+		raw, err := c.host.ReadOnlyPhysical(ctx, machineID, assistantwire.DeviceSessionItems, params)
 		if err != nil {
 			return nil, false, false
 		}
@@ -133,17 +134,17 @@ func (s *Service) fetchTurnResumeScope(ctx context.Context, machineID, physicalS
 	return merged, true, true
 }
 
-func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
-	ledger := s.turnLedger()
+func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
+	ledger := c.ledger()
 	if ledger == nil {
 		return
 	}
-	st, ok := s.store().(logicalConversationStore)
-	if !ok {
+	st := c.logicalStore()
+	if st == nil {
 		return
 	}
-	c, err := st.LogicalConversation(ctx, t.Machine, t.Session)
-	if err != nil || c == nil || c.Deleted || c.Epoch != t.Epoch {
+	conv, err := st.LogicalConversation(ctx, t.Machine, t.Session)
+	if err != nil || conv == nil || conv.Deleted || conv.Epoch != t.Epoch {
 		return
 	}
 	if ownerGen, stopGen, latest, cerr := ledger.ConversationTurnControls(ctx, t.Machine, t.Session); cerr == nil {
@@ -158,21 +159,21 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 	} else {
 		return
 	}
-	active, ok := c.Active()
+	active, ok := conv.Active()
 	if !ok || active.ID != t.SegmentID || active.MachineID != t.SegmentMachine || active.SessionID != t.SegmentSession {
 		_, _ = ledger.FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, db.TurnCancelled, db.TurnClaimEpoch)
 		return
 	}
-	if len(t.ConfigFingerprint) == 32 && string(t.ConfigFingerprint) != string(turnConfigFingerprint(c)) {
-		s.turnManual(ctx, t, "execution configuration changed since the interrupted turn")
+	if len(t.ConfigFingerprint) == 32 && string(t.ConfigFingerprint) != string(turnConfigFingerprint(conv)) {
+		c.manual(ctx, t, "execution configuration changed since the interrupted turn")
 		return
 	}
 	if active.Engine != "claude" && active.Launcher != "claude" {
-		s.turnManual(ctx, t, "only Claude transcripts are supported")
+		c.manual(ctx, t, "only Claude transcripts are supported")
 		return
 	}
 	var execution proto.AssistantExecution
-	raw, err := s.logicalPhysical(readOnlyPhysical(ctx), active.MachineID, "assistant.execution", map[string]any{"session_id": active.SessionID})
+	raw, err := c.host.ReadOnlyPhysical(ctx, active.MachineID, "assistant.execution", map[string]any{"session_id": active.SessionID})
 	if err != nil || json.Unmarshal(raw, &execution) != nil {
 		return // unknown liveness: do not start a second runtime
 	}
@@ -185,7 +186,7 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 			return
 		}
 	}
-	pageItems, hasMore, pageOK := s.fetchTurnResumeScope(ctx, active.MachineID, active.SessionID)
+	pageItems, hasMore, pageOK := c.fetchScope(ctx, active.MachineID, active.SessionID)
 	if !pageOK {
 		return
 	}
@@ -206,19 +207,19 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 	case transcript.TurnResumeEligible:
 		if t.State == db.TurnResuming {
 			if time.Since(t.UpdatedAt) > 30*time.Second {
-				s.turnManual(ctx, t, "continuation ended without a final answer")
+				c.manual(ctx, t, "continuation ended without a final answer")
 			}
 			return
 		}
 	case transcript.TurnResumeUnsafeTool,
 		transcript.TurnResumeNoOwner, transcript.TurnResumeBadBoundary, transcript.TurnResumeStopped:
-		s.turnManual(ctx, t, string(reason))
+		c.manual(ctx, t, string(reason))
 		return
 	default:
 		return // truncated/cut page or an unclassified state: retry on the next scan, do not burn the budget
 	}
 	if boundary.LastItemID() == "" || boundary.LastSeq() <= 0 {
-		s.turnManual(ctx, t, "missing checkpoint identity")
+		c.manual(ctx, t, "missing checkpoint identity")
 		return
 	}
 	publicLastItemID := active.ItemID(boundary.LastItemID())
@@ -242,13 +243,13 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 	if err != nil || claim == nil || claim.Reason != db.TurnClaimOK {
 		return
 	}
-	ctx = context.WithValue(ctx, turnResumeDispatchKey{}, &turnResumeDispatch{fence: fence, token: token})
+	ctx = context.WithValue(ctx, dispatchKey{}, &Dispatch{fence: fence, token: token})
 	dangling := make([]prompts.AssistantAnswerAgainDangling, 0, len(boundary.DanglingCalls()))
 	for _, call := range boundary.DanglingCalls() {
 		dangling = append(dangling, prompts.AssistantAnswerAgainDangling{Name: call.Name(), Summary: call.Summary()})
 	}
 	resumeText := prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{
-		Language:    s.lang(ctx).Name(),
+		Language:    c.host.Lang(ctx).Name(),
 		Interrupted: true,
 		Dangling:    dangling,
 	})
@@ -274,36 +275,36 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 		params["model"] = active.Model
 		params["effort"] = active.Effort
 	}
-	callErr := s.call(ctx, t.Machine, assistantwire.DeviceAssistantResumeTurn, params, nil)
+	callErr := c.host.Call(ctx, t.Machine, assistantwire.DeviceAssistantResumeTurn, params, nil)
 	if callErr != nil {
 		// An uncertain transport error may still have reached the node. The claim
 		// is never retried automatically; terminal reconciliation decides whether
 		// the continuation produced an answer.
-		s.logf("turn resume %s: dispatch failed: %v", short(t.Session), callErr)
+		c.host.Logf("turn resume %s: dispatch failed: %v", shortID(t.Session), callErr)
 		return
 	}
-	s.logf("turn resume %s: dispatched one continuation after %d verified tool calls", short(t.Session), boundary.ToolCalls())
+	c.host.Logf("turn resume %s: dispatched one continuation after %d verified tool calls", shortID(t.Session), boundary.ToolCalls())
 }
 
-func (s *Service) settleLedgerTurn(ctx context.Context, machine, physicalSession string, failed bool) {
-	ledger := s.turnLedger()
-	st, ok := s.store().(logicalConversationStore)
-	if ledger == nil || !ok {
+func (c *Component) SettleLedger(ctx context.Context, machine, physicalSession string, failed bool) {
+	ledger := c.ledger()
+	st := c.logicalStore()
+	if ledger == nil || st == nil {
 		return
 	}
 	roots, err := st.LogicalConversations(ctx)
 	if err != nil {
 		return
 	}
-	for _, c := range roots {
-		if c.Deleted {
+	for _, conv := range roots {
+		if conv.Deleted {
 			continue
 		}
-		active, ok := c.Active()
-		if !ok || !s.physicalSameMachine(active.MachineID, machine) || active.SessionID != physicalSession {
+		active, ok := conv.Active()
+		if !ok || !c.host.SameMachine(active.MachineID, machine) || active.SessionID != physicalSession {
 			continue
 		}
-		rows, err := ledger.RecoverableTurns(ctx, c.MachineID, c.SessionID, 10)
+		rows, err := ledger.RecoverableTurns(ctx, conv.MachineID, conv.SessionID, 10)
 		if err != nil {
 			return
 		}
@@ -313,28 +314,28 @@ func (s *Service) settleLedgerTurn(ctx context.Context, machine, physicalSession
 				if failed {
 					state, reason = db.TurnNeedsManual, "runtime turn failed; not an orphaned request"
 				}
-				_, _ = ledger.FinishTurnExecution(ctx, c.MachineID, c.SessionID, t.ClientMsgID, "", state, reason)
+				_, _ = ledger.FinishTurnExecution(ctx, conv.MachineID, conv.SessionID, t.ClientMsgID, "", state, reason)
 				continue
 			}
 			if failed {
-				s.turnManual(ctx, t, "continuation failed without a verified final answer")
+				c.manual(ctx, t, "continuation failed without a verified final answer")
 				continue
 			}
-			s.recoverOneTurn(ctx, t)
+			c.RecoverOne(ctx, t)
 		}
 		return
 	}
 }
 
-func (s *Service) turnManual(ctx context.Context, t db.TurnExecution, reason string) {
+func (c *Component) manual(ctx context.Context, t db.TurnExecution, reason string) {
 	if t.State == db.TurnNeedsManual {
 		return
 	}
-	if _, err := s.turnLedger().FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, db.TurnNeedsManual, reason); err != nil {
-		s.logf("turn resume %s: mark needs_manual: %v", short(t.Session), err)
+	if _, err := c.ledger().FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, db.TurnNeedsManual, reason); err != nil {
+		c.host.Logf("turn resume %s: mark needs_manual: %v", shortID(t.Session), err)
 		return
 	}
-	s.logf("turn resume %s: needs manual continuation: %s", short(t.Session), reason)
+	c.host.Logf("turn resume %s: needs manual continuation: %s", shortID(t.Session), reason)
 }
 
 func randomTurnToken() string {
@@ -343,15 +344,28 @@ func randomTurnToken() string {
 	return hex.EncodeToString(b[:])
 }
 
-type turnResumeDispatchKey struct{}
+type dispatchKey struct{}
 
-type turnResumeDispatch struct {
+// Dispatch is the claimed fence carried on the dispatch context.
+type Dispatch struct {
 	fence db.TurnResumeFence
 	token string
 }
 
-func turnResumeDispatchFrom(ctx context.Context) *turnResumeDispatch {
-	d, _ := ctx.Value(turnResumeDispatchKey{}).(*turnResumeDispatch)
+// Fence returns the claimed fence.
+func (d *Dispatch) Fence() db.TurnResumeFence { return d.fence }
+
+// Token returns the claim token.
+func (d *Dispatch) Token() string { return d.token }
+
+// WithDispatch stores the claimed dispatch fence on ctx.
+func WithDispatch(ctx context.Context, d *Dispatch) context.Context {
+	return context.WithValue(ctx, dispatchKey{}, d)
+}
+
+// DispatchFrom returns the claimed fence, or nil.
+func DispatchFrom(ctx context.Context) *Dispatch {
+	d, _ := ctx.Value(dispatchKey{}).(*Dispatch)
 	return d
 }
 
@@ -364,4 +378,30 @@ func turnConfigFingerprint(c *db.LogicalConversation) []byte {
 	raw := a.Engine + "\x00" + a.Launcher + "\x00" + a.Model + "\x00" + a.Effort + "\x00" + a.PermissionMode + "\x00" + route.Runtime + "\x00" + route.Channel
 	digest := sha256.Sum256([]byte(raw))
 	return digest[:]
+}
+
+func shortID(id string) string { return textfmt.Short(id) }
+
+// DispatchValid reports whether the carried dispatch matches the active segment
+// and epoch and still holds its durable claim fence.
+func DispatchValid(ctx context.Context, st any, d *Dispatch, segmentID string, epoch int64) bool {
+	if d == nil || d.Fence().SegmentID != segmentID || d.Fence().Epoch != epoch {
+		return false
+	}
+	l, ok := st.(Ledger)
+	if !ok {
+		return false
+	}
+	valid, err := l.TurnResumeDispatchCurrent(ctx, d.Fence(), d.Token())
+	return err == nil && valid
+}
+
+// RecordStop records a user Stop for a logical conversation when a ledger exists.
+func RecordStop(ctx context.Context, h Host, machine, session string) error {
+	if l := h.Store(); l != nil {
+		if led, ok := l.(Ledger); ok {
+			return led.RecordTurnStop(ctx, machine, session)
+		}
+	}
+	return nil
 }

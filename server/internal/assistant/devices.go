@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -136,28 +137,7 @@ func (s *Service) nodeAnswer(ctx context.Context, machine, method string, params
 		out, err := s.SendParams(ctx, SendParams{MachineID: machine, SessionID: p.SessionID, Params: map[string]any{}})
 		return out, true, err
 	case assistantwire.DeviceAssistantResumeCheck:
-		var req struct {
-			SessionID string `json:"session_id"`
-			OwnerID   string `json:"owner_client_msg_id"`
-			Token     string `json:"claim_token"`
-		}
-		if err := json.Unmarshal(params, &req); err != nil || req.SessionID == "" || req.OwnerID == "" || req.Token == "" {
-			return map[string]any{"allowed": false}, true, nil
-		}
-		ledger := s.turnLedger()
-		logicalStore, ok := s.store().(logicalConversationStore)
-		if ledger == nil || !ok {
-			return map[string]any{"allowed": false}, true, nil
-		}
-		logical, err := s.physicalLogicalConversation(ctx, logicalStore, machine, req.SessionID)
-		if err != nil || logical == nil || logical.Deleted {
-			return map[string]any{"allowed": false}, true, nil
-		}
-		allowed, err := ledger.TurnResumeCheckByToken(ctx, logical.MachineID, logical.SessionID, req.OwnerID, req.Token)
-		if err != nil {
-			return nil, true, err
-		}
-		return map[string]any{"allowed": allowed}, true, nil
+		return map[string]any{"allowed": turnresume.CheckAllowed(ctx, s.turnResumeHost(), machine, params)}, true, nil
 	case "assistant.context":
 		_ = json.Unmarshal(params, &p)
 		// The machine is the connection's, not anything in params. A guest conversation gets no snapshot: it is the

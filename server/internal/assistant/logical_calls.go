@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -255,7 +256,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		return nil, true, logicalRefusal(ctx, "message_id_required")
 	}
-	if method == assistantwire.DeviceAssistantResumeTurn && turnResumeDispatchFrom(ctx) == nil {
+	if method == assistantwire.DeviceAssistantResumeTurn && turnresume.DispatchFrom(ctx) == nil {
 		return nil, true, logicalRefusal(ctx, "unavailable")
 	}
 	navigation := method == proto.MethodSessionInputPreviews || method == proto.MethodSessionItemsWindow
@@ -357,10 +358,8 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			return logicalRefusal(ctx, "busy")
 		}
 		if method == "session.interrupt" {
-			if ledger := s.turnLedger(); ledger != nil {
-				if err := ledger.RecordTurnStop(ctx, machine, id); err != nil {
-					return err
-				}
+			if err := turnresume.RecordStop(ctx, s.turnResumeHost(), machine, id); err != nil {
+				return err
 			}
 		}
 		if clearIntent(current.Switch) != nil && method == "session.interrupt" {
@@ -550,12 +549,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		var e error
 		if method == assistantwire.DeviceAssistantResumeTurn {
-			dispatch := turnResumeDispatchFrom(ctx)
-			if dispatch == nil || dispatch.fence.SegmentID != active.ID || dispatch.fence.Epoch != current.Epoch {
-				return logicalRefusal(ctx, "conversation_changed")
-			}
-			valid, ferr := st.(turnResumeStore).TurnResumeDispatchCurrent(ctx, dispatch.fence, dispatch.token)
-			if ferr != nil || !valid {
+			if !turnresume.DispatchValid(ctx, st, turnresume.DispatchFrom(ctx), active.ID, current.Epoch) {
 				return logicalRefusal(ctx, "conversation_changed")
 			}
 		}
