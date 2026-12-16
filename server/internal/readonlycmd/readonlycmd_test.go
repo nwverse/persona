@@ -1102,3 +1102,191 @@ func TestReadonlyCmdReadlinkRealpathFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestReadonlyCmdTreeBundledFlags(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`tree -dL 2`,
+		`tree -aL 2 src`,
+		`tree -adL 3 src`,
+		`tree -aI node_modules src`,
+		`tree -dP '*.go' src`,
+		`tree -aL 2 -dI 'node_modules|.git' src`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe tree command to be allowed: %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`tree -dL 2 .env`,
+		`tree -aI node_modules ~/.ssh`,
+		`tree -dL`,
+		`tree -aI`,
+		`tree -Ifoo src`,
+		`tree -dLo out.txt`,
+		`tree -lL 2 src`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe tree command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyCmdPipedChecksumsKubeAndVersion(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`git show HEAD:go.sum | sha256sum`,
+		`cat src/main.go | sha1sum`,
+		`cat src/main.go | sha512sum`,
+		`cat src/main.go | md5sum`,
+		`cat src/main.go | shasum -a 256`,
+		`cat src/main.go | shasum --algorithm=256`,
+		`cat src/main.go | sha256sum -`,
+		`cat src/main.go | sha256sum -b -`,
+		`kubectl -n demo get pods`,
+		`kubectl --namespace=demo logs app --tail 10`,
+		`go version`,
+		`helm version`,
+		`terraform version`,
+		`gh version`,
+		`cargo version`,
+		`gcloud version`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+	for _, cmd := range []string{
+		`cat src/main.go | sha256sum .env`,
+		`cat src/main.go | sha256sum src/other.go`,
+		`cat src/main.go | sha256sum -c checksums.txt`,
+		`cat src/main.go | sha256sum -c`,
+		`cat src/main.go | shasum -c checksums.txt`,
+		`cat src/main.go | shasum --check`,
+		`cat src/main.go | shasum -a 256 -- -`,
+		`cat src/main.go | md5sum --check checksums.txt`,
+		`kubectl -n demo get secrets`,
+		`kubectl -n secret get pods`,
+		`kubectl --kubeconfig /tmp/prod get pods`,
+		`kubectl --kubeconfig ~/.kube/prod get pods`,
+		`kubectl -n demo delete pod web`,
+		`go version /bin/ls`,
+		`npm version`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyCmdDockerAndGitFlagsFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`git --no-replace-objects status`,
+		`git --no-literal-pathspecs diff`,
+		`git --no-lazy-fetch log -n 5`,
+		`git --no-advice status -sb`,
+		`git -v`,
+		`git --no-pager version`,
+		`git version --build-options`,
+		`docker ps -f status=running -l -s`,
+		`docker ps -n 5`,
+		`docker ps --last=5 --filter name=web`,
+		`docker images -f dangling=true`,
+		`docker logs --until 5m app`,
+		`docker inspect -f '{{.State.Status}}' app`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+	for _, cmd := range []string{
+		`git --no-replace-objects push`,
+		`git --no-advice -c core.pager=sh status`,
+		`git -Cserver status`,
+		`git version --unknown`,
+		`git version extra`,
+		`docker logs -f app`,
+		`docker logs --until bad app`,
+		`docker ps --filter bad`,
+		`docker inspect -f '{{.Config.Env}}' app`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyCmdGitSubmoduleRemoteCountObjectsBranchTagFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`git --glob-pathspecs status`,
+		`git --noglob-pathspecs diff -- '*.go'`,
+		`git --icase-pathspecs log -n 5`,
+		`git --bare log -n 5`,
+		`git branch -q`,
+		`git branch --quiet -a`,
+		`git branch --quiet --list 'feat/*'`,
+		`git tag --omit-empty -l 'v*'`,
+		`git remote show -n origin`,
+		`git remote show -n -- origin`,
+		`git count-objects`,
+		`git count-objects -v`,
+		`git count-objects -vH`,
+		`git count-objects --verbose --human-readable`,
+		`git submodule status`,
+		`git submodule --quiet status --cached --recursive`,
+		`git submodule status -- sub/mod`,
+		`git submodule summary`,
+		`git submodule summary --cached`,
+		`git submodule summary --files -n 5`,
+		`git submodule summary --summary-limit=10 HEAD`,
+		`git submodule summary --summary-limit 10 -- sub/mod`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+
+	for _, cmd := range []string{
+		`git --bare=1 log -n 5`,
+		`git branch -q new-branch`,
+		`git tag -q`,
+		`git remote show origin`,
+		`git remote show -n`,
+		`git remote show -n origin extra`,
+		`git remote show -n ../.env`,
+		`git count-objects extra`,
+		`git count-objects --unknown`,
+		`git submodule`,
+		`git submodule update --init`,
+		`git submodule foreach 'echo hi'`,
+		`git submodule status --unknown`,
+		`git submodule status ../.env`,
+		`git submodule summary -n bad`,
+		`git submodule summary --summary-limit=bad`,
+		`git submodule summary --summary-limit`,
+		`git submodule summary -- ../.env`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
