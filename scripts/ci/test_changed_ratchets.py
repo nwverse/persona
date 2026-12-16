@@ -963,6 +963,71 @@ class CoreUIGovernanceTests(CommandCase):
         self.write(web.LOCK, (ROOT / web.LOCK).read_text(encoding="utf-8"))
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_message_display_mode_requires_projected_switches_and_history(self):
+        chat = "web/src/views/chat/"
+        model, bar, reader = (chat + name for name in (
+            "message-display-mode.ts", "LeaderTimelineBar.tsx", "ReadOnlyChatView.tsx"))
+
+        def seed():
+            self.seed_header()
+            for path in (model, bar, reader):
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(bar, "shrink-0 border-b", "shrink-0 border-t")
+        self.edit(bar, "title={status}", 'title="Activity summary"')
+        self.edit(model, "enabled: chrome", "enabled:  chrome")
+        self.commit("Keep the projected modes and adjust the bar style and copy")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.edit(bar, "</Button>", "</Button><button onClick={forceMode}>Compact</button>")
+        self.edit(reader, "chatLines(tr.items, { collaborationRoles }",
+                  'chatLines(tr.items, { collaborationRoles, leaderTimelineMode: "focused" }')
+        self.edit(model, "chrome.showLeaderTimeline", "true")
+        self.commit("Try an extra switch, forced archive folding and a bypassed opt-in")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in (model, bar, reader):
+            self.assertTrue(any(line.startswith(path + ":") for line in error.splitlines()), error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_message_actions_keep_projection_and_reject_bare_entries(self):
+        chat = "web/src/views/chat/"
+        edits = {
+            "MessageActions.tsx": ("placements={footerPlacements}", "placements={undefined}"),
+            "ReplyBar.tsx": ("items.push(...pickActions);", 'items.push({key: "extra", onSelect: run});'),
+            "SelectionMenu.tsx": ("rows.map", "rawRows.map"),
+            "CommentBar.tsx": ("selectionMenuEntries(selectionPlacements.visible", "selectionMenuEntries(all"),
+            "Picking.tsx": ("visibleActions.map", "actions.map"),
+            "ExportImage.tsx": ("useCanPickMessages()", "true"),
+            "ExportDialog.tsx": ('<div className="space-y-3" data-export-dialog>',
+                                 '<div data-export-dialog><button onClick={openExport}>Export</button>'),
+        }
+
+        def seed():
+            self.seed_header()
+            for file in edits:
+                self.write(chat + file, (ROOT / (chat + file)).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(chat + "Picking.tsx", "gap-2 rounded", "gap-3 rounded")
+        self.edit(chat + "SelectionMenu.tsx", "label: row.label", "label: format(row.label)")
+        self.edit(chat + "ExportDialog.tsx", '{text("intro")}', '<span>{text("description")}</span>')
+        self.edit(chat + "ExportImage.tsx", 'data-testid="export-pick-in-chat"', 'title="Select messages"')
+        self.commit("Keep the managed actions and adjust spacing, copy and layout")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for file, (old, new) in edits.items():
+            self.edit(chat + file, old, new)
+        self.commit("Try bare menu and export actions and unfiltered selection lists")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for file in edits:
+            self.assertTrue(any(line.startswith(chat + file + ":") for line in error.splitlines()), error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_message_stream_and_body_keep_features_out_of_markdown_edits(self):
         stream = "web/src/views/chat/MessageStream.tsx"
         body = "web/src/ui/MessageBody.tsx"
