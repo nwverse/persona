@@ -1980,7 +1980,8 @@ func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machine
 taskLoop:
 	for _, t := range tasks {
 		var until time.Time
-		if p := t.Supervision.parking(); p != nil && slices.Contains(parkWaitingOn, p.WaitingOn) && p.Reason != "" {
+		if p := t.Supervision.parking(); p != nil && p.Reason != "" &&
+			(slices.Contains(parkWaitingOn, p.WaitingOn) || p.WaitingOn == parkTodoHandoff) {
 			until = p.Until
 		}
 		working := pendingWake[t.ID] || s.matterReviewActive(t, now)

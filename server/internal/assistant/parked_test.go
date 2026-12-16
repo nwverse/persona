@@ -850,6 +850,7 @@ func TestMatterReviewActiveDropsUnwokenParksPastUntil(t *testing.T) {
 		wantActive bool
 	}{
 		{"handoff_park", TaskReview{Verdict: reviewParked, WaitingOn: parkSomeoneElse, Reason: "waiting on receiver", At: at, Until: until, Handoff: &taskHandoff{ID: "h1"}}, false},
+		{"todo_handoff_park", TaskReview{Verdict: reviewParked, WaitingOn: parkTodoHandoff, Reason: "waiting on receiver", At: at, Until: until, Handoff: &taskHandoff{ID: "h2"}}, false},
 		{"todo_wait_park", TaskReview{Verdict: reviewParked, WaitingOn: parkExternalEvent, Reason: "release", At: at, Until: until, By: todoWaitReviewBy}, false},
 		{"due_resends_exhausted_undelivered", TaskReview{Verdict: reviewParked, WaitingOn: parkExternalEvent, Reason: "release", At: at, Until: until, DueAt: until, DueResends: maxParkedDueResends}, false},
 		{"plain_due_not_yet_sent", TaskReview{Verdict: reviewParked, WaitingOn: parkExternalEvent, Reason: "release", At: at, Until: until}, true},
