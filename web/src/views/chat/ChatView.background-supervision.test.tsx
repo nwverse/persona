@@ -2,7 +2,7 @@
 // Assistant background model rounds keep Send available without disabling foreground interruption.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item, Session } from "../../lib/types";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope } from "../../lib/ui-placements-wire";
@@ -26,24 +26,17 @@ const captured = vi.hoisted(() => ({
   placements: undefined as PublicPlacements | undefined,
 }));
 const transcript = vi.hoisted(() => ({ items: [] as Item[], loading: false, error: "", hasMore: false, streaming: "", streamEnded: false, streamEndedThrough: undefined as number | undefined }));
-vi.mock("./useTranscript", () => ({ useTranscript: () => transcript }));
+
 vi.mock("../../lib/ui-placements-client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/ui-placements-client")>()),
   usePublicUIPlacements: () => captured.placements,
 }));
-vi.mock("../../lib/store", async (importOriginal) => {
-  const store = await importOriginal<typeof import("../../lib/store")>();
-  return {
-    ...store,
-    getSession: () => captured.session,
-    useStore: <T,>(select: (s: ReturnType<typeof store.getState>) => T) =>
-      select({ ...store.getState(), conn: captured.conn, sessions: { hub: [captured.session] } }),
-  };
-});
 vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/panel")>(), usePanel: () => null }));
 vi.mock("../../lib/router", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/router")>(), useRoute: () => ({ name: "session", mid: "hub", id: "c1" }) }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
+const store = await import("../../lib/store");
+const feed = await import("./useTranscript");
 const { ChatView } = await import("./ChatView");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -53,14 +46,13 @@ const flush = async () => {
   await act(() => vi.dynamicImportSettled());
   for (let i = 0; i < 6; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
-beforeEach(async () => {
+beforeEach(() => {
   media.clear();
   localStorage.clear();
   captured.conn = "online";
   captured.placements = undefined;
   captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle", state: "idle" } as Session;
-  const { setOutbox } = await import("../../lib/store");
-  for (const key of Object.keys((await import("../../lib/store")).getState().outbox)) setOutbox(key, []);
+  for (const key of Object.keys(store.getState().outbox)) store.setOutbox(key, []);
   transcript.items = [{ id: "u1#0", seq: 1, role: "user", kind: "text", text: "What should I do today?", ts: "2026-11-13T01:00:00Z" }];
   transcript.loading = false;
   transcript.streaming = "";
@@ -75,10 +67,19 @@ afterEach(async () => {
   await act(async () => root.unmount());
   await flush();
   host.remove();
+  vi.restoreAllMocks();
+  store.reset();
   vi.unstubAllGlobals();
 });
 
 describe("Assistant background supervision composer (#21177)", () => {
+  beforeEach(() => {
+    vi.spyOn(feed, "useTranscript").mockReturnValue(transcript as ReturnType<typeof feed.useTranscript>);
+    vi.spyOn(store, "getSession").mockImplementation(() => captured.session);
+    vi.spyOn(store, "useStore").mockImplementation((select) =>
+      select({ ...store.getState(), conn: captured.conn, sessions: { hub: [captured.session] } }));
+  });
+
   const stopBtn = () => host.querySelector<HTMLButtonElement>('[data-testid="composer-stop"]');
   const dockInterrupt = () => host.querySelector<HTMLButtonElement>(`[data-running-status] button[aria-label="${t("chat-runningstatusbar.interrupt")}"]`);
   const composerInput = () => host.querySelector<HTMLTextAreaElement>("textarea");
@@ -297,140 +298,95 @@ describe("host-protected background Stop fallback (#33413)", () => {
   const dockInterrupt = () => host.querySelector<HTMLButtonElement>(`[data-running-status] button[aria-label="${t("chat-runningstatusbar.interrupt")}"]`);
   const visible = (el: Element | null) => el !== null && !el.closest('[hidden], [aria-hidden="true"]');
 
-  it("keeps Stop clickable in an embedded conversation when RunningStatusBar is hidden, then hides it on settle or missing permission", async () => {
-    let resolveInterrupt!: (res: Response) => void;
-    const fetchMock = vi.fn((url: string | URL | Request, _init?: RequestInit) => String(url).endsWith("/interrupt")
-      ? new Promise<Response>((resolve) => { resolveInterrupt = resolve; })
-      : Promise.resolve(new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })));
-    vi.stubGlobal("fetch", fetchMock);
-    captured.placements = hideRunningStatusBarPlacements();
-    captured.session = {
-      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
-      status: "working", state: "working", assistant: true,
-      capabilities: { send: true, interrupt: true },
-    } as Session;
-    transcript.items = [
-      { id: "bg#0", seq: 1, role: "user", kind: "text", text: "Check the report.", source: { kind: "supervision" } },
-    ];
-    transcript.streaming = "Checking report status...";
-    const render = () => act(() => root.render(<ChatView mid="hub" sid="c1" embedded />));
-    render();
+  // Feed the real store and transcript hook at their session, HTTP and live-delta boundaries.
+  async function openRound({ embedded = false, hidden = false, session = {} }: {
+    embedded?: boolean;
+    hidden?: boolean;
+    session?: Partial<Session>;
+  } = {}) {
+    if (hidden) captured.placements = hideRunningStatusBarPlacements();
+    const row: Session = {
+      ...captured.session, status: "working", state: "working", assistant: true,
+      capabilities: { send: true, interrupt: true }, ...session,
+    };
+    store.applyCompleteSessions([row], [], { conn: "online" });
+    const item: Item = { id: "bg#0", seq: 1, role: "user", kind: "text", text: "Check the report.", source: { kind: "supervision" } };
+    const requests: { url: string; method?: string }[] = [];
+    let settle!: (response: Response) => void;
+    const interrupt = new Promise<Response>((resolve) => { settle = resolve; });
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/interrupt")) {
+        requests.push({ url, method: init?.method });
+        return interrupt;
+      }
+      return Response.json(url.includes("/items?") ? { items: [item], to_seq: 1, has_more: false } : {});
+    });
+    const listener = vi.spyOn(store, "listenSession");
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" assistant={!embedded} embedded={embedded} />));
+    await flush();
+    const delta = listener.mock.calls.find(([mid, sid, l]) => mid === "hub" && sid === "c1" && l.delta)?.[2].delta;
+    assert.isDefined(delta);
+    await act(async () => delta("Checking report status..."));
     await flush();
 
+    async function clickStop() {
+      const stop = fallbackStop()!;
+      expect(visible(stop)).toBe(true);
+      await act(async () => stop.click());
+      const disabled = fallbackStop()?.disabled;
+      await act(async () => fallbackStop()?.click());
+      await act(async () => settle(Response.json({ settled: true })));
+      await flush();
+      // An idle row clears stopping immediately. The request still deduplicates on every row.
+      if (row.state === "working") expect(disabled).toBe(true);
+      expect(requests).toEqual([{ url: "/api/v1/sessions/hub/c1/interrupt", method: "POST" }]);
+    }
+    return { row, delta, clickStop };
+  }
+
+  it("keeps Stop clickable in an embedded conversation with the bar hidden until settlement or permission loss", async () => {
+    const { row, delta, clickStop } = await openRound({ embedded: true, hidden: true });
     expect(host.querySelector("[data-running-status]")).toBeNull();
-    expect(visible(fallbackStop())).toBe(true);
     expect(host.querySelectorAll('[data-testid="composer-stop"]')).toHaveLength(1);
+    await clickStop();
 
-    act(() => fallbackStop()!.click());
-    // A second click while the interrupt request is in flight cannot send a duplicate POST.
-    act(() => fallbackStop()?.click());
-    await flush();
-    const stops = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/v1/sessions/hub/c1/interrupt"));
-    expect(stops()).toHaveLength(1);
-    expect(stops()[0][1]?.method).toBe("POST");
-
-    await act(async () => resolveInterrupt(new Response('{"settled":true}', { status: 200, headers: { "Content-Type": "application/json" } })));
-    await flush();
-
-    // Disappears when the background round settles.
-    transcript.streaming = "";
-    transcript.streamEnded = true;
-    captured.session = { ...captured.session, status: "idle", state: "idle" };
-    render();
+    act(() => {
+      delta("");
+      store.applyCompleteSessions([{ ...row, status: "idle", state: "idle" }]);
+    });
     await flush();
     expect(fallbackStop()).toBeNull();
 
-    // Reappears only when active again, and disappears when interrupt capability is revoked.
-    transcript.streaming = "Checking report status again...";
-    transcript.streamEnded = false;
-    captured.session = { ...captured.session, status: "working", state: "working", capabilities: { send: true, interrupt: true } };
-    render();
+    act(() => store.applyCompleteSessions([row]));
     await flush();
     expect(visible(fallbackStop())).toBe(true);
-
-    captured.session = { ...captured.session, capabilities: { send: true, interrupt: false } };
-    render();
+    act(() => store.applyCompleteSessions([{ ...row, capabilities: { send: true, interrupt: false } }]));
     await flush();
     expect(fallbackStop()).toBeNull();
   });
 
-  it("keeps Stop clickable outside a collapsed narrow composer during streaming/status lag when RunningStatusBar is hidden", async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
-      new Response('{"settled":true}', { status: 200, headers: { "Content-Type": "application/json" } }));
-    vi.stubGlobal("fetch", fetchMock);
+  it("keeps Stop outside a collapsed narrow composer while streaming ahead of the session row", async () => {
     media.add(NARROW);
-    captured.placements = hideRunningStatusBarPlacements();
-    captured.session = {
-      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
-      status: "idle", state: "idle", assistant: true, background_working: true,
-      capabilities: { send: true, interrupt: true },
-    } as Session;
-    transcript.items = [
-      { id: "bg#0", seq: 1, role: "user", kind: "text", text: "Check the report.", source: { kind: "supervision" } },
-    ];
-    transcript.streaming = "Streaming while session row still reports idle...";
-
-    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
-    await flush();
-
+    const { clickStop } = await openRound({ hidden: true, session: { status: "idle", state: "idle", background_working: true } });
     expect(host.querySelector("[data-composer-collapsed-bar]")).not.toBeNull();
     expect(host.querySelector("[data-running-status]")).toBeNull();
-    expect(visible(fallbackStop())).toBe(true);
     expect(fallbackWrap()?.closest("[data-collapsible-composer]")).toBeNull();
-
-    act(() => fallbackStop()!.click());
-    await flush();
-    const stops = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/v1/sessions/hub/c1/interrupt"));
-    expect(stops).toHaveLength(1);
-    expect(stops[0][1]?.method).toBe("POST");
+    await clickStop();
   });
 
-  it("keeps Stop clickable when RunningStatusBar is visible but returns WaitingView during an active background round", async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
-      new Response('{"settled":true}', { status: 200, headers: { "Content-Type": "application/json" } }));
-    vi.stubGlobal("fetch", fetchMock);
-    captured.placements = undefined;
-    captured.session = {
-      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
-      status: "working", state: "working", state_since: "2026-11-13T01:00:00Z", assistant: true,
-      background_working: true, background_waiting: true,
+  it("keeps Stop clickable when the visible running bar shows WaitingView", async () => {
+    const { clickStop } = await openRound({ session: {
+      state_since: "2026-11-13T01:00:00Z", background_working: true, background_waiting: true,
       background: [{ id: "m1", kind: "monitor", description: "Waiting for checks", started_at: "2026-11-13T01:00:00Z" }],
-      capabilities: { send: true, interrupt: true },
-    } as Session;
-    transcript.items = [
-      { id: "bg#0", seq: 1, role: "user", kind: "text", text: "Check the report.", source: { kind: "supervision" } },
-    ];
-    transcript.streaming = "Streaming while monitor wait line is present...";
-
-    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
-    await flush();
-
+    } });
     expect(host.querySelector('[data-running-status="on"][data-running-background="waiting"]')).not.toBeNull();
     expect(dockInterrupt()).toBeNull();
-    expect(visible(fallbackStop())).toBe(true);
-
-    act(() => fallbackStop()!.click());
-    await flush();
-    const stops = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/v1/sessions/hub/c1/interrupt"));
-    expect(stops).toHaveLength(1);
-    expect(stops[0][1]?.method).toBe("POST");
+    await clickStop();
   });
 
-  it("does not render a duplicate fallback StopButton when RunningStatusBar is visible and not in WaitingView", async () => {
-    captured.placements = undefined;
-    captured.session = {
-      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
-      status: "working", state: "working", assistant: true,
-      capabilities: { send: true, interrupt: true },
-    } as Session;
-    transcript.items = [
-      { id: "bg#0", seq: 1, role: "user", kind: "text", text: "Check the report.", source: { kind: "supervision" } },
-    ];
-    transcript.streaming = "Checking report status...";
-
-    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
-    await flush();
-
+  it("leaves the regular visible running bar as the only interrupt control", async () => {
+    await openRound();
     expect(dockInterrupt()).not.toBeNull();
     expect(fallbackWrap()).toBeNull();
     expect(host.querySelector('[data-testid="composer-stop"]')).toBeNull();
