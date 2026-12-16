@@ -1932,6 +1932,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		if !linkedDone {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+			s.recordDispatchBinding(rctx, t, mid, sid)
 			if recErr := s.RecordSupervisedTaskActive(rctx, t.TodoID, mid, sid, s.runtimeBootEpoch()); recErr != nil {
 				s.logf("task %s: record active recovery checkpoint: %v", t.TodoID, recErr)
 			}

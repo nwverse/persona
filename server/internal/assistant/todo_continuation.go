@@ -248,6 +248,11 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 	if s.agentTasks(ctx) {
 		s.ensureSupervisor(ctx, todoID)
 	}
+	if req.dispatchCheck != nil {
+		if checkErr := req.dispatchCheck(ctx); checkErr != nil {
+			return s.finishOwnerHandoff(ctx, saved, handoffLaunchResult{status: http.StatusConflict, code: "dispatch_changed", err: checkErr})
+		}
+	}
 	stopped, err := s.stopContinuedTaskAgents(ctx, todo)
 	if err != nil {
 		return s.finishOwnerHandoff(ctx, saved, handoffLaunchResult{

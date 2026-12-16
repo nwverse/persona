@@ -76,3 +76,42 @@ func TestDispatchReceiptAndLease(t *testing.T) {
 		t.Fatal("stale proposal")
 	}
 }
+
+func TestDispatchExclusiveExecution(t *testing.T) {
+	n := 2
+	s := Seal(Snapshot{Todo: "t", Revision: "r", Attempt: "a", Requirements: "q", Policy: "v1", Phase: "execution", Kind: "complex_plan", Routes: []string{"first", "second"}, Current: "first", Trigger: "x", Failure: "f", Signal: "quality", Failures: &n})
+	raw := func(s Snapshot) []byte {
+		b, _ := json.Marshal(Proposal{1, s.Key, "r", "v1", "handoff", "second", "next"})
+		return b
+	}
+	g := Gate{Mode: "live", Handoff: true, Escalation: true, Authorized: true, Budget: true, SafePoint: true, Lease: "old", RequirementsAck: "q"}
+	ctx := context.Background()
+	for _, changed := range []bool{false, true} {
+		l := NewLease("old", "r", "q")
+		calls := 0
+		apply := func(s Snapshot) error {
+			_, err := l.Execute(ctx, s, raw(s), g, func(_ context.Context, p Proposal, key string) (string, error) {
+				calls++
+				if l.Current("old", "r", "q") {
+					t.Fatal("old session still owns writes")
+				}
+				if changed {
+					l.Advance("r2", "q2")
+				}
+				return "new", nil
+			})
+			return err
+		}
+		if (apply(s) != nil) != changed {
+			t.Fatal("transfer result")
+		}
+		if l.Current("new", "r", "q") == changed {
+			t.Fatal("new lease not fenced correctly")
+		}
+		s.Trigger = "same-failure"
+		if apply(Seal(s)) == nil || calls != 1 {
+			t.Fatal("duplicate transfer")
+		}
+		s.Trigger = "x"
+	}
+}

@@ -4,8 +4,6 @@
 package dispatchcontrol
 
 import (
-	"github.com/nwverse/persona/server/internal/assistantwire"
-
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -15,6 +13,8 @@ import (
 	"io"
 	"regexp"
 	"slices"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 type Snapshot = assistantwire.DispatchSnapshot

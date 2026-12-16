@@ -5,7 +5,9 @@ package assistant
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -77,6 +79,28 @@ func TestDispatchExistingArchitectureRole(t *testing.T) {
 	for kind, want := range map[string]string{"complex_plan": "architecture", "architecture": "architecture", "plan": "core", "research": "core", "unknown": ""} {
 		if got := dispatchRole(kind, "", tiers); got != want {
 			t.Errorf("%s got %q", kind, got)
+		}
+	}
+}
+
+func TestDispatchEvidenceBounds(t *testing.T) {
+	start := time.Unix(100, 0)
+	end := start.Add(time.Minute)
+	a := TodoAgent{MachineID: "box", SessionID: "sid", LinkedAt: start, ReleasedAt: &end}
+	want := dc.Receipt{Request: "req", Model: "model", Effort: "high"}
+	for _, tc := range []struct {
+		at           time.Time
+		source       string
+		got          dc.Receipt
+		valid, known bool
+	}{
+		{start, "header", want, true, true}, {end, "header", want, false, false},
+		{start, "usage_event", dc.Receipt{Request: "other", Model: "model"}, true, false},
+		{start, "session", want, true, false}, {start, "none", dc.Receipt{}, true, false},
+	} {
+		row, ok := dispatchEvidence(a, "todo", "attempt", "key", tc.at, want, tc.got, tc.source)
+		if ok != tc.valid || (row["served_model"] != nil) != tc.known || row["request_id"] == "req" {
+			t.Fatal(row)
 		}
 	}
 }

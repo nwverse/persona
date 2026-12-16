@@ -137,6 +137,7 @@ func (s *Service) startPolicy(ctx context.Context, t *PlanTask, params map[strin
 	if err != nil {
 		return nil
 	}
+	t.dispatchActionKey = q.Key
 	prior := t.Tier
 	evaluate := func(ctx context.Context, commit dc.Commit) (dc.Proposal, error) {
 		b, err := s.dispatchAdvice(ctx, cfg, q)
