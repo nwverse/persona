@@ -54,8 +54,8 @@ func TestPostToolUseGatedDelivery(t *testing.T) {
 	if done == nil || calls != 2 {
 		t.Fatal("missing pull or premature ack")
 	}
-	detail := out.(map[string]any)["hookSpecificOutput"].(map[string]any)
-	if detail["hookEventName"] != "PostToolUse" || detail["additionalContext"] != "allowed\n\nupdate" {
+	detail := out.(result).Output
+	if detail.Event != "PostToolUse" || detail.Text != "allowed\n\nupdate" {
 		t.Fatal(detail)
 	}
 	done()

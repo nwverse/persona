@@ -87,9 +87,11 @@ func (q *Queue) Attach(ctx context.Context, id, tool string, out any, owns func(
 	if owns == nil || !owns(id) || ctx.Err() != nil {
 		return out, nil
 	}
-	root, _ := out.(map[string]any)
-	detail, _ := root["hookSpecificOutput"].(map[string]any)
-	text, _ := detail["additionalContext"].(string)
+	receipt, ok := out.(result)
+	if out != nil && !ok {
+		return out, nil
+	}
+	text := receipt.Output.Text
 	if text != "" {
 		text += "\n\n"
 	}
@@ -105,8 +107,7 @@ func (q *Queue) Attach(ctx context.Context, id, tool string, out any, owns func(
 	if reply.Block == "" {
 		return out, nil
 	}
-	result := map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PostToolUse", "additionalContext": text + reply.Block}}
-	return result, func() {
+	return result{contextText{"PostToolUse", text + reply.Block}}, func() {
 		req.Receipt = reply.Receipt
 		for range 2 {
 			ack, stop := context.WithTimeout(context.Background(), time.Second)
