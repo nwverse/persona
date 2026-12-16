@@ -131,7 +131,7 @@ func (n *Node) existingClaudeDirsIn(pass *codexListPass) []string {
 // claudeDirResolver spends the list budget only while a probe is awaited: discovery scans the running claudes between
 // probes, and a slow scan must not leave a healthy directory reported unavailable (#32296).
 func (n *Node) claudeDirResolver() func(string) (string, error) {
-	remaining := n.dirProbes.listBudget()
+	remaining := n.dirProbes.ListBudget()
 	return func(dir string) (string, error) {
 		started := time.Now()
 		real, err := n.resolveReadableDir(dir, started.Add(remaining))
@@ -444,7 +444,7 @@ func (n *Node) healthProjectDirs() []string {
 }
 
 func (n *Node) projectDirsFor(roots []string) []string {
-	deadline := time.Now().Add(n.dirProbes.listBudget())
+	deadline := time.Now().Add(n.dirProbes.ListBudget())
 	var out, seen []string
 	for _, d := range roots {
 		p := filepath.Join(d, "projects")
@@ -700,7 +700,7 @@ func (n *Node) claudeSessionSearchDirsUncached() []string {
 		return []string{n.sessionScope.claude}
 	}
 	snapshot := n.claudeDirCandidates()
-	deadline := time.Now().Add(n.dirProbes.listBudget())
+	deadline := time.Now().Add(n.dirProbes.ListBudget())
 	own := n.lazyOwnPersona()
 	dirs := make([]string, 0, len(snapshot.candidates))
 	seen := make(map[string]bool, len(snapshot.candidates))

@@ -221,7 +221,7 @@ func (n *Node) agyUsageRoots() []string {
 	n.agyRoots.mu.Lock()
 	extra := append([]string(nil), n.agyRoots.extra...)
 	n.agyRoots.mu.Unlock()
-	deadline := time.Now().Add(n.dirProbes.listBudget())
+	deadline := time.Now().Add(n.dirProbes.ListBudget())
 	roots := append([]string{def}, n.agyT3ProfileRoots(deadline)...)
 	var out []string
 	seen := map[string]bool{}
