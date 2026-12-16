@@ -116,7 +116,7 @@ type refusalHost struct {
 }
 
 func (s refusalHost) Store() platform.Store     { return s.h.Store() }
-func (s refusalHost) Models() *models.Component { return s.h.Models() }
+func (s refusalHost) Models() convswitch.SwitchModels { return s.h.Models() }
 func (s refusalHost) Session(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	return s.h.Session(ctx, machine, sid)
 }
