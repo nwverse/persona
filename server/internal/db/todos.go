@@ -471,13 +471,16 @@ func (d *DB) TodoImageContents(ctx context.Context, todoID string) ([]TodoImage,
 
 // CreateTodo inserts a new todo and all of its images atomically.
 func (d *DB) CreateTodo(ctx context.Context, t TodoRow) error {
-	return d.Transaction(ctx, func(tx pgx.Tx) error { return CreateTodoTx(ctx, tx, t) })
+	return d.MatterTransaction(ctx, func(tx pgx.Tx) error { return CreateTodoTx(ctx, tx, t) })
 }
 
 // CreateTodoTx inserts a new todo and its images in a caller's transaction.
 func CreateTodoTx(ctx context.Context, tx pgx.Tx, t TodoRow) error {
 	if t.Appointment == nil {
-		return createTodo(ctx, tx, t)
+		if err := createTodo(ctx, tx, t); err != nil {
+			return err
+		}
+		return projectMatterTx(ctx, tx, t, true)
 	}
 	if t.ItemType != ItemTypePersonal || t.Origin != "" || t.DueAt == nil || t.DoneAt != nil {
 		return ErrAppointmentChanged
@@ -722,7 +725,7 @@ func sameMoment(a, b *time.Time) bool {
 // it is not there.
 func (d *DB) EditTodo(ctx context.Context, id string, e TodoEdit, updatedAt time.Time) (*TodoRow, error) {
 	var row *TodoRow
-	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+	err := d.MatterTransaction(ctx, func(tx pgx.Tx) error {
 		var err error
 		row, err = EditTodoTx(ctx, tx, id, e, updatedAt, d.todoState)
 		return err
@@ -797,6 +800,11 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 		cur.ReviewAt, cur.ExpiresAt, cur.ReviewIntervalSec, cur.LifecycleState, cur.LastReviewedAt, cur.ReviewCount)
 	if err != nil {
 		return nil, err
+	}
+	if e.PartOf != nil || e.ItemType != nil || e.Origin != nil || e.Done != nil {
+		if err := projectMatterTx(ctx, tx, *cur, false); err != nil {
+			return nil, err
+		}
 	}
 	if cur.DoneAt != nil && e.Done != nil && *e.Done && e.CloseGuard != nil {
 		if err := e.CloseGuard(); err != nil {

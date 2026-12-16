@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"slices"
 	"strconv"
 	"strings"
@@ -82,6 +83,7 @@ func reparkLimitForPolicy(modelLed bool) int {
 // sentence, until when, what kind of thing it waits on, and its unchanged reading count
 // (1: the initial reading; legacy records retain their consecutive-park budget).
 type Parked struct {
+	ownerDate        bool // validated against a current decision, never accepted from the caller
 	waitReading      *parkWaitReading
 	WatchStopped     bool                  `json:"watch_stopped,omitempty"`
 	WatchObservation *parkWatchObservation `json:"watch_observation,omitempty"`
@@ -144,6 +146,11 @@ func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.
 		until = unobservedExternalWait.String()
 	}
 	at, err := parseParkUntil(until, now)
+	if err != nil && p.WaitingOn == parkDate && e != nil && e.Target != "" {
+		if date, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(until)); parseErr == nil && date.After(now.Add(parkMax)) {
+			at, err = date, nil
+		}
+	}
 	if err != nil {
 		missing = append(missing, err.Error())
 	}
@@ -294,7 +301,7 @@ func (s *Service) parkedDueTold(ctx context.Context, list []superviseSignal) {
 // and not what the hub or an extension writes of a task's outcome (outcome, reported): none of those is what a task
 // parked for the owner or for someone else waits for, and its supervisor is not woken for them.
 func decisionEndsPark(source string) bool {
-	return source == db.DecisionManual || source == db.DecisionCard || source == db.DecisionThread
+	return gate.OwnerSource(source)
 }
 
 // parkWaitsForDecision: a task parked waiting on on waits for an answer (the owner's call, or someone else's), which

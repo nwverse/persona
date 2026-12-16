@@ -16,7 +16,7 @@ func (d *DB) CreateSourceTodo(ctx context.Context, scope, source, key string, ro
 	if strings.TrimSpace(scope) == "" || strings.TrimSpace(source) == "" || strings.TrimSpace(key) == "" {
 		return out, false, errors.New("source scope, source and source_key are required")
 	}
-	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+	err := d.MatterTransaction(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `INSERT INTO todo_source_keys (scope, source, source_key, todo_id)
             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, scope, source, key, row.ID)
 		if err != nil {

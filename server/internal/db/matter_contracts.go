@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -51,4 +53,72 @@ func (d *DB) AckMatterHandoff(ctx context.Context, step, to string, at time.Time
 		}
 		return err
 	})
+}
+
+// MatterTransaction fences the projection and its originating task mutation
+// together. Capture the lease before queuing for the connection.
+func (d *DB) MatterTransaction(ctx context.Context, write func(pgx.Tx) error) error {
+	lease := d.WriterLease()
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
+			return err
+		}
+		return write(tx)
+	})
+}
+
+// projectMatterTx runs inside the create/edit transaction, including splits.
+// A split is sticky. Finishing or moving one step cannot erase its history.
+func projectMatterTx(ctx context.Context, tx pgx.Tx, t TodoRow, creating bool) error {
+	if t.PartOf != "" {
+		if _, err := tx.Exec(ctx, `UPDATE matter_contracts SET self_contained=false,updated_at=now() WHERE todo_id=$1 AND self_contained`, t.PartOf); err != nil {
+			return err
+		}
+		if creating {
+			return nil
+		}
+	}
+	if t.PartOf != "" || t.Kind == KindConcern || t.ItemType == ItemTypePersonal || strings.HasPrefix(t.ID, "todo_ask_") || t.DoneAt != nil {
+		if creating {
+			return nil
+		}
+		return projectMatterReviewTx(ctx, tx, t.ID, true, nil)
+	}
+	if t.ItemType != ItemTypeTask && t.Origin == "" && t.PlanID == "" && t.Kind != ItemTypeTask && len(t.After) == 0 && t.WaitingKind == "" {
+		return nil
+	}
+	var due *time.Time
+	if creating {
+		due = t.DueAt
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO matter_contracts(todo_id,self_contained,owner_due_at)
+ VALUES ($1,NOT EXISTS(SELECT 1 FROM todos WHERE part_of=$1),$2)
+ ON CONFLICT (todo_id) DO UPDATE SET invariant_state='ok',updated_at=now()
+ WHERE matter_contracts.invariant_state='closed'`, t.ID, due)
+	return err
+}
+
+// Never infer an owner deadline from later estimates or ledger revisions.
+// Merged tasks, ordinary reviews and reopens share this lifecycle projection.
+func projectMatterReviewTx(ctx context.Context, tx pgx.Tx, id string, closed bool, ledger *TodoSupervisionRow) error {
+	if closed {
+		_, err := tx.Exec(ctx, `UPDATE matter_contracts SET invariant_state='closed',park_streak=0,updated_at=now() WHERE todo_id=$1 AND invariant_state<>'closed'`, id)
+		return err
+	}
+	var streak int
+	if ledger != nil && ledger.State == "parked" && len(ledger.Reviews) > 0 {
+		var reviews []struct {
+			Parks int `json:"parks"`
+		}
+		if err := json.Unmarshal(ledger.Reviews, &reviews); err != nil {
+			return err
+		}
+		if len(reviews) > 0 {
+			streak = max(0, reviews[len(reviews)-1].Parks)
+		}
+	}
+	_, err := tx.Exec(ctx, `UPDATE matter_contracts SET invariant_state=CASE WHEN invariant_state='closed' THEN 'ok' ELSE invariant_state END,
+ park_streak=$2,updated_at=now() WHERE todo_id=$1 AND (invariant_state='closed' OR park_streak<>$2)
+ AND EXISTS (SELECT 1 FROM todos WHERE id=$1 AND part_of='' AND item_type IS DISTINCT FROM 'personal')`, id, streak)
+	return err
 }

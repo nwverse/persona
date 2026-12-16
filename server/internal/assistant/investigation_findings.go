@@ -124,6 +124,7 @@ func (r *investigationFindings) current(t Todo, v *Supervision) bool {
 func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worker SessionRef, in []investigationFinding, now time.Time) (uint64, error) {
 	s.reviewDismissals.actions.acquire(t.ID)
 	defer s.reviewDismissals.actions.release(t.ID)
+	readonly := s.todoStages(ctx)[t.ID].Readonly
 	var version uint64
 	var blocked error
 	_, _, err := s.updateSupervisionGuardedAt(ctx, t.ID, now, func(cur Todo) bool {
@@ -133,6 +134,9 @@ func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worke
 		}
 		return true
 	}, func(v *Supervision) bool {
+		if v.Investigation == nil && readonly {
+			v.Investigation = &investigationFindings{}
+		}
 		if v.Investigation == nil {
 			if len(in) == 0 {
 				return false
@@ -170,6 +174,11 @@ func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worke
 		}
 		version++
 		r.Version, r.Round, r.ReportedAt, r.Worker, r.Stale = version, v.Round, now.UTC(), worker, false
+		// A later empty array cannot erase or confirm an earlier finding.
+		if len(r.Items) == 0 {
+			r.Confirmed = version
+			r.Items = []recordedFinding{}
+		}
 		v.Investigation = r
 		return true
 	})

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"slices"
 	"strings"
 	"sync"
@@ -251,7 +252,14 @@ func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix *proto.Inter
 			caller := s.autonomousCaller(ctx, ix.MachineID, ix.SessionID)
 			valid := !s.isPrivacySpaceOutbound(ctx, *ix) && s.ensureTodosLoaded(ctx) == nil
 			t, open := s.openTodoOfAgent(ix.MachineID, ix.SessionID)
-			return caller, t.ID, valid && (!open || !s.todoPolicyBlocked(ctx, ix.MachineID, t))
+			if !open || !valid {
+				return caller, "", valid
+			}
+			root, allowed := gate.Root(t.ID, func(id string) (string, bool) {
+				current, ok := s.todoNow(id)
+				return current.PartOf, ok && current.DoneAt == nil && !current.Cancelled() && !s.todoPolicyBlocked(ctx, ix.MachineID, current)
+			})
+			return caller, root, allowed
 		})
 	}
 	op := *operation

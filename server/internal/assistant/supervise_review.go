@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
@@ -158,7 +159,7 @@ func (s *Service) checkTaskReviewParkAdmission(ctx context.Context, t Todo, p Pa
 	c := s.fleet.interactions[p.Evidence.InteractionID]
 	ownerHasCard := p.Evidence.NextActor == "owner" && c != nil && c.told && !c.claimed
 	s.fleet.mu.Unlock()
-	if err := parkwatch.Admission(p.Evidence.NextActor, parkEvidenceHasExternalObject(p.Evidence), ownerHasCard); err != nil {
+	if err := parkwatch.Admission(p.Evidence.NextActor, p.ownerDate || parkEvidenceHasExternalObject(p.Evidence), ownerHasCard); err != nil {
 		return err
 	}
 	for _, a := range t.Agents {
@@ -484,8 +485,17 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	// A covered-by park is a wait on another task's terminal state, not the supervisor's own date postponement:
 	// #31238 keeps it out of the internal-delay consent card entirely.
 	coverPark := parkRequested && coverReg.targetID != ""
-	autonomousDelay := parkRequested && !coverPark && internalParkDelay(park) && s.autonomousParkDelay(ctx, self, t, &park)
-	parkDelayConsent := parkRequested && !coverPark && internalParkDelay(park) && !autonomousDelay
+	if parkRequested && !coverPark {
+		park.ownerDate, err = gate.Park(ctx, s.todoDB(), t.ID, park.WaitingOn, park.Evidence.Target, time.Now(), park.Until)
+		if err != nil {
+			return "", err
+		}
+		if park.ownerDate {
+			park.Evidence.NextActor = nextActorExternal
+		}
+	}
+	autonomousDelay := parkRequested && !coverPark && !park.ownerDate && internalParkDelay(park) && s.autonomousParkDelay(ctx, self, t, &park)
+	parkDelayConsent := parkRequested && !coverPark && !park.ownerDate && internalParkDelay(park) && !autonomousDelay
 	if parkDelayConsent {
 		// An internal date delay is not admitted silently. Turn this same call into a needs_user consent decision;
 		// the original park is kept on the review and appended only after the owner explicitly agrees.
@@ -537,6 +547,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if coverReg.targetID != "" {
 		gapDisposition = gapDisposition.withCoveredBy(coverReg.target)
 	}
+	readonly := verdict == reviewAccepted && s.todoStages(ctx)[t.ID].Readonly
 	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !a.UserCheck && t.DoneAt == nil {
 		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, gapDisposition); err != nil {
 			return "", err
@@ -655,7 +666,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if err != nil {
 			return "", err
 		}
-		if !internalParkDelay(park) {
+		if park.ownerDate || !internalParkDelay(park) {
 			if err := verifyParkTarget(t, target); err != nil {
 				return "", err
 			}
@@ -817,6 +828,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					(cur.InboxItem != t.InboxItem || cur.PlanID != t.PlanID || cur.Audience != t.Audience || !ownerDelivery.current(s, cur)) {
 					ownerResultChanged = true
 					return false
+				}
+				if verdict == reviewAccepted {
+					findingErr = s.acceptMatterStep(ctx, cur, readonly, gapDisposition, coverReg.targetID != "")
+					if findingErr != nil {
+						return false
+					}
 				}
 				if !(verdict == reviewCancelled && (currentInvestigationCancelAllowed(cur) || staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone))) {
 					findingErr = s.investigationTransitionErrorWithProbe(ctx, cur, cur.Supervision, park.Evidence, staleCheckedAgents, staleWorkersGone)
@@ -1530,10 +1547,35 @@ func followUpDecisionPiece(s *Service, ctx context.Context, self string, child T
 	return false
 }
 
+// acceptMatterStep runs under both writers. The two last siblings cannot
+// both observe each other as open. Review jobs only finish their own runs,
+// parent and coverage sweeps enqueue a lookback, and merge has its own target.
+func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, readonly bool, disposition acceptanceGapDisposition, covered bool) error {
+	if err := gate.RequireReport(readonly, false, cur.Supervision != nil && cur.Supervision.Investigation != nil); err != nil {
+		return err
+	}
+	if cur.PartOf == "" {
+		return nil
+	}
+	root, ok := s.todoNow(cur.PartOf)
+	if !ok {
+		return db.ErrTodoNotFound
+	}
+	if root.DoneAt != nil || root.Cancelled() || root.isConcern() || isAskTodo(root.ID) || effectiveTodoItemType(root, false) == db.ItemTypePersonal {
+		return nil
+	}
+	active := func(t Todo) bool {
+		return t.ID != cur.ID && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && !t.isConcern() && !isAskTodo(t.ID) && t.ItemType != db.ItemTypePersonal
+	}
+	carried := covered || disposition.followUpKnown && active(disposition.followUp) || todoHasActiveAgent(root) || slices.ContainsFunc(s.realPartOfChildren(root), active)
+	host, _ := s.store().(gate.Host)
+	return gate.Accept(ctx, host, root.ID, carried)
+}
+
 // validateFollowUpDisposition checks follow-up linkage and explicit follow_up_mode readiness inside the write lock.
 func validateFollowUpDisposition(s *Service, parent Todo, followUpID, mode string) (Todo, error) {
 	followUp, ok := s.todoNow(followUpID)
-	linked := ok && (followUp.PartOf == parent.ID || slices.Contains(followUp.After, parent.ID))
+	linked := ok && gate.Linked(parent.ID, parent.PartOf, followUp.PartOf, followUp.After)
 	ask, hasAsk := s.askCopy(followUp.ID)
 	validDecision := ok && hasAsk && decideAsk(&ask) && !ask.Superseded && !acceptAskStale(&ask, followUp)
 	fState := followUp.Supervision.state(followUp)

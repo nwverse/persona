@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"reflect"
 	"slices"
 	"strconv"
@@ -1352,6 +1353,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			if t, cancelled = s.rehomeWorker(ctx, t); cancelled {
 				return "Your task leader is gone and nobody is above it, so this task was cancelled. Stop here; the user is not asked.", errNoSupervisor
 			}
+		}
+	}
+	if a.Kind == upReportDone {
+		if err := gate.RequireReport(s.todoStages(ctx)[t.ID].Readonly, t.Supervision != nil && t.Supervision.Investigation != nil, a.Findings != nil); err != nil {
+			return "", err
 		}
 	}
 	if s.rolePipelineOn(ctx) && (a.Kind == upReportDone || a.Kind == upReportBlocked) {

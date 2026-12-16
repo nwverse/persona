@@ -166,7 +166,7 @@ func (e todoStateEdit) checkSupervision(prior *time.Time) error {
 
 // PutTodoSupervision commits a ledger change and any execution transition it describes together.
 func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error {
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
+	return d.MatterTransaction(ctx, func(tx pgx.Tx) error {
 		current, edit, err := lockTodoStateEdit(ctx, tx, r.TodoID, d.todoState)
 		if err != nil {
 			return err
@@ -352,7 +352,11 @@ func ReviewDoneTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, accepte
 // ReviewTodo checks the repository revision used to verify delivery, then commits the ledger, closure and result
 // notice together. The final guard runs after the tentative writes, so a refusal also rolls back the notice.
 func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, notice *FeedRow, expected TodoReviewGuard, guard func() error) (row *TodoRow, closed bool, err error) {
+	lease := d.WriterLease()
 	err = d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
+			return err
+		}
 		var err error
 		row, closed, err = reviewDoneTodo(ctx, tx, id, reason, accepted, at, ledger, expected, d.todoState)
 		if err != nil {

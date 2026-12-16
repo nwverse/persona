@@ -78,11 +78,13 @@ func TestMatterContractLifecycleAndWriterEpoch(t *testing.T) {
 	if err := d.AckMatterHandoff(ctx, "step", "receiver", now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.pool.Exec(ctx, "UPDATE todos SET done_at=now() WHERE id='root'"); err != nil {
+	done := true
+	if _, err := d.EditTodo(ctx, "root", TodoEdit{Done: &done}, now); err != nil {
 		t.Fatal(err)
 	}
 	check("closed", false)
-	if _, err := d.pool.Exec(ctx, "UPDATE todos SET done_at=NULL WHERE id='root'"); err != nil {
+	done = false
+	if _, err := d.EditTodo(ctx, "root", TodoEdit{Done: &done}, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	check("ok", false)

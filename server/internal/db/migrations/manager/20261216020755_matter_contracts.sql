@@ -20,35 +20,6 @@ CREATE TABLE matter_handoffs (
 
 CREATE INDEX IF NOT EXISTS todos_matter_children ON todos(part_of) WHERE part_of <> '';
 
--- Keep old and new writers on the same projection. Never refresh an owner's
--- deadline from an edit, a scope change or a reopen.
-CREATE FUNCTION project_matter_contract() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF NEW.part_of <> '' THEN
-        UPDATE matter_contracts SET self_contained = false, updated_at = now()
-        WHERE todo_id = NEW.part_of AND self_contained;
-    END IF;
-    IF NEW.part_of <> '' OR NEW.item_type = 'personal' OR NEW.kind = 'concern'
-        OR starts_with(NEW.id, 'todo_ask_') OR NEW.done_at IS NOT NULL THEN
-        UPDATE matter_contracts SET invariant_state = 'closed', updated_at = now()
-        WHERE todo_id = NEW.id AND invariant_state <> 'closed';
-    ELSIF NEW.item_type = 'task' OR NEW.origin <> '' OR NEW.plan_id <> '' OR NEW.kind = 'task'
-        OR cardinality(NEW.after_ids) > 0 OR NEW.waiting_kind <> ''
-        OR EXISTS (SELECT 1 FROM matter_contracts WHERE todo_id = NEW.id) THEN
-        INSERT INTO matter_contracts (todo_id, self_contained, owner_due_at)
-        VALUES (NEW.id, NOT EXISTS (SELECT 1 FROM todos WHERE part_of = NEW.id),
-            CASE WHEN TG_OP = 'INSERT' THEN NEW.due_at END)
-        ON CONFLICT (todo_id) DO UPDATE SET invariant_state = 'ok', updated_at = now()
-        WHERE matter_contracts.invariant_state = 'closed';
-    END IF;
-    RETURN NEW;
-END
-$$;
-
-CREATE TRIGGER matter_contract_lifecycle
-AFTER INSERT OR UPDATE OF part_of, done_at, item_type, origin, plan_id ON todos
-FOR EACH ROW EXECUTE FUNCTION project_matter_contract();
-
 -- Legacy tasks with a brief may have been rescheduled by either brief
 -- estimation or task_scope. Preserve that observation without asserting intent.
 INSERT INTO matter_contracts (todo_id, self_contained, owner_due_at, slip_log)
