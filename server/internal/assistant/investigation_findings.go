@@ -674,45 +674,37 @@ func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t T
 		}
 		return i18n.ErrEnglish("assistant-tasks.investigation_review_required")
 	}
-	gaps, parkCoversOne := s.investigationTransitionGaps(ctx, t, v, r, park)
-	if len(gaps) == 0 {
+	var missing []string
+	waitUsed, parkCoversOne := false, false
+	for _, f := range r.Items {
+		d := f.Disposition
+		switch {
+		case d.Done != "" && (s.findingDoneCovered(t, v, f.Next) || d.DoneScoped):
+			continue
+		case len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f):
+			continue
+		case d.NeedsUser != "" && s.investigationDecisionCovers(ctx, t, f):
+			continue
+		case d.Drop != "" && s.investigationDropRecorded(ctx, t.ID, f):
+			continue
+		case d.WaitTarget != "" && park != nil && park.NextActor == nextActorExternal && park.InteractionID == "" &&
+			!waitUsed && d.WaitTarget == park.Target:
+			waitUsed, parkCoversOne = true, true
+		default:
+			missing = append(missing, f.ID+" ("+f.Summary+")")
+		}
+	}
+	if gate.Disposed(len(r.Items), len(missing)) {
 		return nil
 	}
-	// #33522: an explicit supervisor park may leave findings open; automatic
-	// parks keep the strict #15578 rule. A verified external wait covers one.
 	if park != nil && (park.SupervisorInitiated || parkCoversOne) {
 		return nil
-	}
-	missing := make([]string, 0, len(gaps))
-	for _, g := range gaps {
-		missing = append(missing, g.Subject())
 	}
 	findings := strings.Join(missing, ", ")
 	if supervisor := s.investigationSupervisorName(ctx, v); supervisor != nil {
 		return i18n.ErrEnglish("assistant-tasks.investigation_findings_open_by_supervisor", i18n.Args{"supervisor": supervisor, "findings": findings})
 	}
 	return i18n.ErrEnglish("assistant-tasks.investigation_findings_open", i18n.Args{"findings": findings})
-}
-
-func (s *Service) investigationTransitionGaps(ctx context.Context, t Todo, v *Supervision, r *investigationFindings, park *ParkEvidence) ([]closeoutgate.Gap, bool) {
-	var gaps []closeoutgate.Gap
-	waitUsed, parkCoversOne := false, false
-	for _, f := range r.Items {
-		d := f.Disposition
-		if d.WaitTarget != "" && park != nil && park.NextActor == nextActorExternal && park.InteractionID == "" &&
-			!waitUsed && d.WaitTarget == park.Target {
-			waitUsed, parkCoversOne = true, true
-			continue
-		}
-		if d.Done != "" && (s.findingDoneCovered(t, v, f.Next) || d.DoneScoped) ||
-			len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f) ||
-			d.NeedsUser != "" && s.investigationDecisionCovers(ctx, t, f) ||
-			d.Drop != "" && s.investigationDropRecorded(ctx, t.ID, f) {
-			continue
-		}
-		gaps = append(gaps, closeoutgate.NewGap(closeoutgate.KindFindingOpen, f.ID, f.ID+" ("+f.Summary+")", f.Next, ""))
-	}
-	return gaps, parkCoversOne
 }
 
 // investigationAggregateError is the one-pass task_review closeout report.
