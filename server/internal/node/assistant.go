@@ -3000,7 +3000,7 @@ func (n *Node) RunnerSlot(id string) (<-chan struct{}, bool, bool) {
 }
 func (n *Node) ProcState(id string) (bool, bool, bool) {
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p == nil {
 		return false, false, false
