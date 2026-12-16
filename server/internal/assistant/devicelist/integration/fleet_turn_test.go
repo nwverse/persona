@@ -12,19 +12,39 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type fleetTurnHub struct {
-	assistant.Hub
 	reads     atomic.Int32
 	liveReads atomic.Int32
 }
 
+var _ assistant.Hub = (*fleetTurnHub)(nil)
+
 func (*fleetTurnHub) Hello(context.Context) (assistant.Hello, error) {
 	return assistant.Hello{}, nil
 }
+
+func (*fleetTurnHub) AppCall(context.Context, assistant.AppCall) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+func (*fleetTurnHub) CredentialRevoked(context.Context, string) (bool, error) {
+	return false, nil
+}
+
+func (*fleetTurnHub) NotifyRequest(context.Context, assistant.NotifyRequest) (assistant.NotifyResult, error) {
+	return assistant.NotifyResult{OK: true}, nil
+}
+
+func (*fleetTurnHub) Snapshot(context.Context, assistant.Snapshot) (assistant.SnapshotResult, error) {
+	return assistant.SnapshotResult{}, nil
+}
+
+func (*fleetTurnHub) InboxChanged(context.Context, assistantwire.InboxChanged) {}
 
 func (*fleetTurnHub) Tell(string, any) error { return nil }
 
