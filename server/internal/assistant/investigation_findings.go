@@ -439,10 +439,10 @@ func completedFollowUpActionMet(parent, target Todo, next string) bool {
 		!findingHandoffBound(parent, target, next) {
 		return false
 	}
-	if findingDoneWhenHas(target.Supervision.DoneWhen, next) {
-		return findingActionMet(target.Supervision, next)
+	if taskapp.FindingDoneWhenHas(target.Supervision.DoneWhen, next) {
+		return taskapp.FindingActionMet(target.Supervision.Criteria, next)
 	}
-	return target.DoneBy == db.DoneByReview && findingCriteriaSupervisorMet(target.Supervision)
+	return target.DoneBy == db.DoneByReview && taskapp.FindingCriteriaSupervisorMet(target.Supervision.Criteria)
 }
 
 func findingHandoffBound(parent, target Todo, next string) bool {
@@ -450,18 +450,8 @@ func findingHandoffBound(parent, target Todo, next string) bool {
 		target.Supervision == nil || target.Supervision.Supervisor == "" {
 		return false
 	}
-	return target.PartOf == parent.ID || findingDoneWhenHas(target.Supervision.DoneWhen, next) ||
-		findingTextBinding(target.Title, next) || findingTextBinding(target.Notes, next)
-}
-
-func findingTextBinding(text, next string) bool { return taskapp.FindingTextBinding(text, next) }
-
-func findingDoneWhenHas(doneWhen []string, next string) bool {
-	return taskapp.FindingDoneWhenHas(doneWhen, next)
-}
-
-func findingCriteriaSupervisorMet(v *Supervision) bool {
-	return v != nil && taskapp.FindingCriteriaSupervisorMet(v.Criteria)
+	return target.PartOf == parent.ID || taskapp.FindingDoneWhenHas(target.Supervision.DoneWhen, next) ||
+		taskapp.FindingTextBinding(target.Title, next) || taskapp.FindingTextBinding(target.Notes, next)
 }
 
 func (s *Service) findingFollowUpCovered(parent Todo, target Todo, next string) bool {
@@ -740,7 +730,7 @@ func (s *Service) findingCloseoutFacts(ctx context.Context, t Todo, v *Supervisi
 	switch {
 	case d.Done != "":
 		b.Done(d.Done)
-		scoped := findingDoneWhenHas(v.DoneWhen, f.Next)
+		scoped := taskapp.FindingDoneWhenHas(v.DoneWhen, f.Next)
 		b.Scope(scoped, findingActionMet(v, f.Next), s.findingDoneCovered(t, v, f.Next), d.DoneScoped)
 	case len(d.followUpIDs()) > 0:
 		for _, id := range d.followUpIDs() {
@@ -908,7 +898,7 @@ func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in 
 				}
 				target, _ = s.todoNow(id)
 			}
-			if target.ID != "" && target.Supervision != nil && !findingTextBinding(target.Notes, next) && !findingDoneWhenHas(target.Supervision.DoneWhen, next) {
+			if target.ID != "" && target.Supervision != nil && !taskapp.FindingTextBinding(target.Notes, next) && !taskapp.FindingDoneWhenHas(target.Supervision.DoneWhen, next) {
 				notes := strings.TrimRight(target.Notes, "\n")
 				if notes == "" {
 					notes = "Finding: " + next
@@ -991,7 +981,7 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 			}) {
 				continue // contradiction is reported as a gap below
 			}
-			if findingDoneWhenHas(v.DoneWhen, f.Next) {
+			if taskapp.FindingDoneWhenHas(v.DoneWhen, f.Next) {
 				v.applyChecks([]ReviewCheck{{Criterion: f.Next, Met: true, Evidence: d.Done}}, now, "supervisor:"+reviewer)
 				continue
 			}
