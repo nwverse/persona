@@ -302,3 +302,40 @@ func TestMergeLeavesALockedSummary(t *testing.T) {
 		t.Fatalf("status %q", p.Status)
 	}
 }
+
+func TestPromptContextCache(t *testing.T) {
+	e := testEngine(t, nil)
+	s := e.Store
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if e.PromptContext(ctx, 1, 1) != "" || s.prompt.Load() != nil {
+		t.Fatal("canceled scan published a digest")
+	}
+	if err := s.PutProject(&Project{Slug: "sample", Name: "Sample project", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	first := e.Prompt(1, 1)
+	hit := s.prompt.Load()
+	if !strings.Contains(first, "Sample project") || e.PromptContext(t.Context(), 1, 1) != first || hit != s.prompt.Load() {
+		t.Fatal("digest was not reused")
+	}
+	if err := s.PutSummary(KindProject, "sample", "Updated"); err != nil {
+		t.Fatal(err)
+	}
+	if hit == s.prompt.Load() {
+		t.Fatal("summary write retained digest")
+	}
+	e.Prompt(1, 1)
+	if _, err := e.DeleteProject("sample", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(e.Prompt(1, 1), "Sample project") {
+		t.Fatal("deleted project still present")
+	}
+	if err := s.PutChat(&Chat{ID: "sample", Name: "Sample chat"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(e.Prompt(1, 1), "Sample chat") || strings.Contains(e.Prompt(1, 0), "Sample chat") {
+		t.Fatal("chat write or limit ignored")
+	}
+}

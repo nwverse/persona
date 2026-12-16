@@ -223,6 +223,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		if err := os.RemoveAll(e.Store.path(KindChat, id)); err != nil {
 			return out, err
 		}
+		e.Store.prompt.Store(&promptSnapshot{})
 		e.Store.meta.drop(e.Store.path(KindChat, id, "meta.json"))
 		forgottenChats = append(forgottenChats, id)
 	}

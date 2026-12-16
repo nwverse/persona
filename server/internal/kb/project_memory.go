@@ -88,6 +88,7 @@ func (e *Engine) AppendProjectMemoryBatch(slug string, records []ProjectMemoryRe
 	if s.readOnly {
 		return ErrReadOnly
 	}
+	defer s.prompt.Store(&promptSnapshot{})
 	raw := make([][]byte, len(records))
 	ids := map[string]bool{}
 	for i, record := range records {

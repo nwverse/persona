@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -20,7 +21,8 @@ const inboxTwinPath = "/api/v1/settings/inbox-twin"
 func TestInboxTwinSettingsHTTP(t *testing.T) {
 	ctx := t.Context()
 	h := newTestManager(t)
-	h.store = newMemStore()
+	store := &batchInboxStore{memStore: newMemStore()}
+	h.store = store
 	h.cfg.Inbox.Agent.Enabled = true
 	h.cfg.Inbox.Agent.Concurrency = 3
 	var notifications []bool
@@ -32,7 +34,7 @@ func TestInboxTwinSettingsHTTP(t *testing.T) {
 		if err := json.Unmarshal(raw, &change); err != nil {
 			t.Fatal(err)
 		}
-		cfg, err := h.inboxConfigView(ctx)
+		cfg, err := h.readInboxConfig(ctx, true)
 		if err != nil || cfg.Agent.Enabled != change.Enabled {
 			t.Fatalf("notification before commit: config %v, change %v, error %v", cfg.Agent.Enabled, change.Enabled, err)
 		}
@@ -47,7 +49,7 @@ func TestInboxTwinSettingsHTTP(t *testing.T) {
 			out["writable"] != writable || out["restart_required"] != false {
 			t.Fatalf("%s %s: %d %v", method, body, code, out)
 		}
-		cfg, err := h.inboxConfigView(ctx)
+		cfg, err := h.readInboxConfig(ctx, true)
 		if err != nil || cfg.Agent.Enabled != enabled || cfg.Agent.Concurrency != 3 || !h.cfg.Inbox.Agent.Enabled {
 			t.Fatalf("live config: %+v, file config: %+v, error: %v", cfg.Agent, h.cfg.Inbox.Agent, err)
 		}
@@ -59,6 +61,10 @@ func TestInboxTwinSettingsHTTP(t *testing.T) {
 		}
 	}
 	check(http.MethodGet, "", true, "config", true)
+	before := store.calls
+	if _, err := h.readInboxConfig(ctx, true); err != nil || store.calls != before || before == 0 {
+		t.Fatal("expected cached batch")
+	}
 	check(http.MethodPut, `{"enabled":false}`, false, "database", true)
 	check(http.MethodGet, "", false, "database", true)
 	check(http.MethodPut, `{"enabled":true}`, true, "database", true)
@@ -179,13 +185,8 @@ func TestInboxTwinToolRequiresApproval(t *testing.T) {
 	}
 }
 
-func TestInboxTwinAutoStartAgentSettingsHTTPAndConfig(t *testing.T) {
-	ctx := t.Context()
-	h := newTestManager(t)
-	h.store = newMemStore()
-	h.cfg.Inbox.Agent.Enabled = true
-	var notifications []assistantwire.InboxTwinChanged
-	h.opts.Assistant = func(ctx context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
+func captureTwinChanges(t *testing.T, h *Manager, changes *[]assistantwire.InboxTwinChanged) {
+	h.opts.Assistant = func(_ context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
 		if method != assistantwire.MethodInboxTwinChanged {
 			t.Fatalf("unexpected method %q", method)
 		}
@@ -193,18 +194,37 @@ func TestInboxTwinAutoStartAgentSettingsHTTPAndConfig(t *testing.T) {
 		if err := json.Unmarshal(raw, &change); err != nil {
 			t.Fatal(err)
 		}
-		notifications = append(notifications, change)
+		*changes = append(*changes, change)
 		return json.RawMessage(`{}`), nil
 	}
+}
+
+type batchInboxStore struct {
+	*memStore
+	calls int
+}
+
+func (s *batchInboxStore) Settings(_ context.Context, keys []string) (map[string]json.RawMessage, error) {
+	s.calls++
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.settings), nil
+}
+
+func TestInboxTwinAutoStartAgentSettingsHTTPAndConfig(t *testing.T) {
+	ctx := t.Context()
+	h := newTestManager(t)
+	h.store = newMemStore()
+	h.cfg.Inbox.Agent.Enabled = true
+	var notifications []assistantwire.InboxTwinChanged
+	captureTwinChanges(t, h, &notifications)
 	mux := h.routes()
 
-	// Defaults: auto_start_agent=false, auto_start_delay_minutes=5.
 	code, out := call(t, mux, http.MethodGet, inboxTwinPath, h.cfg.Token, "")
 	if code != http.StatusOK || out["enabled"] != true || out["auto_start_agent"] != false || out["auto_start_delay_minutes"] != float64(5) || out["source"] != "config" {
 		t.Fatalf("GET defaults: %d %v", code, out)
 	}
 
-	// Partial PUT updates auto_start_agent and delay=0 (immediate) without altering enabled.
 	code, out = call(t, mux, http.MethodPut, inboxTwinPath, h.cfg.Token, `{"auto_start_agent":true,"auto_start_delay_minutes":0}`)
 	if code != http.StatusOK || out["enabled"] != true || out["auto_start_agent"] != true || out["auto_start_delay_minutes"] != float64(0) || out["source"] != "database" {
 		t.Fatalf("PUT auto_start + delay 0: %d %v", code, out)
@@ -330,21 +350,10 @@ func TestInboxTwinOffHoursConcurrencyDebounceHTTP(t *testing.T) {
 	h.cfg.Inbox.Agent.Concurrency = 3
 	h.cfg.Inbox.Agent.AutoStartOffHoursDelayMinutes = &cfgOffDelay
 	var notifications []assistantwire.InboxTwinChanged
-	h.opts.Assistant = func(_ context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
-		if method != assistantwire.MethodInboxTwinChanged {
-			t.Fatalf("unexpected assistant call %s", method)
-		}
-		var change assistantwire.InboxTwinChanged
-		if err := json.Unmarshal(params, &change); err != nil {
-			t.Fatal(err)
-		}
-		notifications = append(notifications, change)
-		return json.RawMessage(`{}`), nil
-	}
+	captureTwinChanges(t, h, &notifications)
 	mux := h.routes()
 	ctx := t.Context()
 
-	// Initial GET exposes config defaults including concurrency=3 and off-hours delay=2.
 	code, out := call(t, mux, http.MethodGet, inboxTwinPath, h.cfg.Token, "")
 	if code != http.StatusOK || out["auto_start_off_hours_only"] != false ||
 		out["auto_start_off_hours_delay_minutes"] != float64(2) ||
@@ -352,7 +361,6 @@ func TestInboxTwinOffHoursConcurrencyDebounceHTTP(t *testing.T) {
 		t.Fatalf("initial GET = %d %v", code, out)
 	}
 
-	// Partial PUT updates off-hours, concurrency, and group debounce.
 	code, out = call(t, mux, http.MethodPut, inboxTwinPath, h.cfg.Token,
 		`{"auto_start_agent":true,"auto_start_off_hours_only":true,"auto_start_off_hours_delay_minutes":1,"concurrency":5,"group_debounce_seconds":30}`)
 	if code != http.StatusOK || out["auto_start_off_hours_only"] != true ||
@@ -482,17 +490,7 @@ func TestInboxTwinSecondLevelDelayDMDebounceAndActiveCooldown(t *testing.T) {
 	h := newTestManager(t)
 	h.store = newMemStore()
 	var notifications []assistantwire.InboxTwinChanged
-	h.opts.Assistant = func(_ context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
-		if method == assistantwire.MethodInboxTwinChanged {
-			var ch assistantwire.InboxTwinChanged
-			if err := json.Unmarshal(params, &ch); err != nil {
-				t.Errorf("unmarshal InboxTwinChanged: %v", err)
-			}
-			notifications = append(notifications, ch)
-			return json.RawMessage(`{}`), nil
-		}
-		return json.RawMessage(`{}`), nil
-	}
+	captureTwinChanges(t, h, &notifications)
 	mux := h.routes()
 
 	// Defaults: 300s / 5m delay, 0s DM debounce, 180s active chat cooldown.

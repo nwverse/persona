@@ -3,11 +3,13 @@
 package assistant
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/kb"
 )
 
 func followingGateSnapshot(t *testing.T, h *inboxHub) string {
@@ -21,11 +23,17 @@ func followingGateSnapshot(t *testing.T, h *inboxHub) string {
 	return fitSnapshot(*h.Service.live.snap)
 }
 
-func TestSnapshotFollowingEnabledEmptyRendersExistingEmptyState(t *testing.T) {
-	h := newInboxHub(t)
+func TestTakeSnapshotReadsInboxBeforeKnowledge(t *testing.T) {
+	h, e := newInboxHubKB(t)
+	h.in.configHook = func() {
+		_ = e.Store.PutProject(&kb.Project{Slug: "sample", Name: "Sample project", Status: "active"})
+	}
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
 
 	text := followingGateSnapshot(t, h)
+	if !strings.Contains(h.Service.live.snap.KB, "Sample project") {
+		t.Fatal("knowledge read before inbox")
+	}
 	const want = "- 在跟的事：没有"
 	var sectionLines []string
 	for _, line := range strings.Split(text, "\n") {
@@ -66,5 +74,29 @@ func TestSnapshotFollowingStoreUnavailableOmitsSection(t *testing.T) {
 	text := followingGateSnapshot(t, h)
 	if strings.Contains(text, "- 在跟的事") {
 		t.Fatalf("an unavailable inbox store produced a Following up section instead of leaving it out:\n%s", text)
+	}
+}
+
+func TestInboxConfigUnlockedAndFresh(t *testing.T) {
+	h := newInboxHub(t)
+	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
+	b := &h.Service.inbox
+	h.in.configHook = func() {
+		if !b.cfgMu.TryLock() {
+			t.Fatal("locked during read")
+		}
+		b.cfgMu.Unlock()
+	}
+	h.Service.inboxConfig(t.Context())
+	b.cfgAt = b.cfgAt.Add(-inboxConfigFor)
+	h.in.configErr = errors.New("unavailable")
+	if _, err := h.Service.inboxConfigFresh(t.Context()); err == nil {
+		t.Fatal("accepted cached policy")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	h.in.configHook = func() { t.Fatal("called after cancellation") }
+	if !h.Service.inboxConfig(ctx).Agent.Enabled {
+		t.Fatal("lost cached switch")
 	}
 }
