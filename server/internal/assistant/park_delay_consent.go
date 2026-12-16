@@ -85,8 +85,7 @@ func internalParkDelay(p Parked) bool {
 	return parkwaitguard.InternalDateDelay(p.WaitingOn, actor, p.Reason, parkEvidenceHasExternalObject(p.Evidence))
 }
 
-// taskHasActiveBoundWake reports a durable wake owning the next step (#33716). It lives outside wait_until.go so
-// the external-wait guard does not textually collide with the dispatch-control wait changes in #33452.
+// taskHasActiveBoundWake reports a durable wake owning the next step (#33716); kept here to avoid wait_until.go conflicts.
 func taskHasActiveBoundWake(t Todo, now time.Time) bool {
 	r := latestAgentWaitReview(t)
 	aw := r != nil && taskapp.AgentWaitActive(r.AgentWait.Outcome, r.AgentWait.WakeSentAt, r.Until, now, r.AgentWait.Fallback, r.WatchStopped)
@@ -94,7 +93,6 @@ func taskHasActiveBoundWake(t Todo, now time.Time) bool {
 	return parkwaitguard.ActiveBoundWake(t.RemindAt != nil && t.RemindAt.After(now), aw, p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" && !p.WatchStopped)
 }
 
-// parkMisrouteRefusal guides a misrouted external-job wait to watch; "" for a genuine internal delay or bound wait.
 func parkMisrouteRefusal(a taskReviewArgs) string {
 	kind, actor, target, wake := "", "", "", ""
 	bound := false
