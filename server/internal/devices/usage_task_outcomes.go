@@ -24,16 +24,11 @@ func parsePositiveInt(s string) (int, error) {
 // Compile-time check: *db.DB satisfies the narrow read surface.
 var _ usageTaskStore = (*db.DB)(nil)
 
-// usageTaskSetting is the one field of the assistant settings profile the
-// task-outcomes switch reads. The Hub assembly registers the setting into
-// GET /api/v1/assistant; this backend only reads the same Store value and
-// never owns the key. Missing/unknown/read-failure all mean off.
-type usageTaskSetting struct {
-	UsageTaskOutcomes bool `json:"usage_task_outcomes"`
-}
-
-// usageTaskStore is the read surface the task-outcomes handler needs. *db.DB
-// satisfies it; tests supply a fake. It is intentionally narrow and read-only.
+// usageTaskStore is the data-read surface the task-outcomes handler needs.
+// The switch gate itself is the shared usageTaskOutcomesEnabled
+// (usage_task_outcomes_gate.go, aligned with the Hub dispatch assembly #33452)
+// and reads the same assistant profile through Store.Setting. *db.DB satisfies
+// this interface; tests supply a fake. It is intentionally narrow/read-only.
 type usageTaskStore interface {
 	Setting(ctx context.Context, key string, out any) (bool, error)
 	UsageBucketsRange(ctx context.Context, from, to time.Time, machines, models, agents, dirs []string) ([]db.UsageBucketRow, error)
@@ -85,20 +80,6 @@ func splitCSV(s string) []string {
 	return out
 }
 
-// usageTaskEnabled reads the switch. Any error or absence fails closed (off).
-func (d *Devices) usageTaskEnabled(ctx context.Context) bool {
-	st, ok := d.opts.Store.(usageTaskStore)
-	if !ok {
-		return false
-	}
-	var cfg usageTaskSetting
-	ok2, err := st.Setting(ctx, "assistant", &cfg)
-	if err != nil || !ok2 {
-		return false
-	}
-	return cfg.UsageTaskOutcomes
-}
-
 func (d *Devices) usageTaskOutcomeRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/usage/task-outcomes", d.handleTaskOutcomes)
 	mux.HandleFunc("GET /api/v1/usage/task-outcomes/detail", d.handleTaskOutcomeDetail)
@@ -107,7 +88,7 @@ func (d *Devices) usageTaskOutcomeRoutes(mux *http.ServeMux) {
 
 func (d *Devices) handleTaskOutcomes(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if !d.usageTaskEnabled(ctx) {
+	if !d.usageTaskOutcomesEnabled(ctx) {
 		writeErr(w, http.StatusNotFound, errors.New("task outcomes unavailable"))
 		return
 	}
@@ -132,7 +113,7 @@ func (d *Devices) handleTaskOutcomes(w http.ResponseWriter, r *http.Request) {
 
 func (d *Devices) handleTaskOutcomeDetail(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if !d.usageTaskEnabled(ctx) {
+	if !d.usageTaskOutcomesEnabled(ctx) {
 		writeErr(w, http.StatusNotFound, errors.New("task outcomes unavailable"))
 		return
 	}
@@ -162,7 +143,7 @@ func (d *Devices) handleTaskOutcomeDetail(w http.ResponseWriter, r *http.Request
 
 func (d *Devices) handleCoverageGaps(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if !d.usageTaskEnabled(ctx) {
+	if !d.usageTaskOutcomesEnabled(ctx) {
 		writeErr(w, http.StatusNotFound, errors.New("coverage gaps unavailable"))
 		return
 	}
