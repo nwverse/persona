@@ -2,18 +2,9 @@ package usageattrib
 
 import (
 	"sort"
-	"time"
-)
 
-// DedupStats reports cross-source deduplication.
-type DedupStats struct {
-	// Input is the number of records handed to the core.
-	Input int
-	// Removed is the number dropped as duplicates/mirrors.
-	Removed int
-	// RemovedBySource counts removed records by their source name.
-	RemovedBySource map[string]int
-}
+	"github.com/nwverse/persona/server/internal/usageattribwire"
+)
 
 // Deduplicate collapses the source universe to one fact per stable identity.
 //
@@ -62,7 +53,7 @@ func Deduplicate(records []Record) ([]Record, DedupStats) {
 			// Orphan mirror: treat its own key as canonical identity.
 			key := r.DedupKey
 			if key == "" {
-				key = "mirror:" + r.Source + ":" + r.RequestID
+				key = "mirror:" + r.Source + ":" + string(r.RequestID)
 			}
 			merge(key, r, &kept, byKey)
 			continue
@@ -154,23 +145,65 @@ func attributeOne(r Record, bindings []Binding) Result {
 		return res
 	}
 
-	// Level 1: session + interval match when a session identity exists.
+	// Level 1: session + interval match when a session identity exists. Minute
+	// shards additionally require the binding to cover the whole minute
+	// [Start, Start+60s) (batch 11), so a link that begins/ends mid-minute does
+	// not claim the whole shard.
 	if r.SessionID != "" {
 		var sessionMatches []Binding
 		for _, b := range bindings {
-			if b.MachineID == r.MachineID && b.SessionID == r.SessionID && b.Contains(r.Start) {
+			if b.MachineID != r.MachineID || b.SessionID != r.SessionID {
+				continue
+			}
+			if r.WholeMinute {
+				if b.CoversMinute(r.Start) {
+					sessionMatches = append(sessionMatches, b)
+				}
+				continue
+			}
+			if b.Contains(r.Start) {
 				sessionMatches = append(sessionMatches, b)
 			}
 		}
 		if len(sessionMatches) > 0 {
 			return decideMatches(r, sessionMatches, MatchSession)
 		}
+		// A session shard whose minute is not wholly covered stays ambiguous or
+		// unbound rather than falling through to machine-time guessing.
+		if r.WholeMinute {
+			var machineMatches []Binding
+			for _, b := range bindings {
+				if b.MachineID == r.MachineID && b.CoversMinute(r.Start) {
+					machineMatches = append(machineMatches, b)
+				}
+			}
+			if len(machineMatches) == 0 {
+				res.Reason = ReasonNoBinding
+				return res
+			}
+			todos := distinctTodos(machineMatches)
+			if len(todos) > 1 {
+				res.Reason = ReasonMultiBinding
+				res.Candidates = todos
+				return res
+			}
+			res.Reason = ReasonMissingEvidence
+			res.Candidates = todos
+			return res
+		}
 	}
 
-	// Level 2: aggregated machine/time buckets (the stored machine_usage rows
-	// carry no session column). Attribute only when exactly one todo binding on
-	// that machine covers the instant; overlap is multi_binding, no overlap is
-	// no_binding. This is a weaker match and is reflected in missing rates.
+	// No session identity: an aggregated machine/time bucket (the stored
+	// machine_usage rows carry no session column) can never be deterministically
+	// attributed to one task — even when exactly one binding happens to cover
+	// the instant, another concurrent session or an unbound session could own
+	// the tokens. Such records stay unattributed:
+	//   - no machine/time binding at all -> no_binding
+	//   - several distinct todos overlap  -> multi_binding (ambiguous)
+	//   - exactly one candidate but no correlation receipt -> missing_evidence
+	// The candidate is kept for coverage reporting but is never counted as
+	// attributed. Real attribution requires session/request identity from the
+	// metering source (the collection-point work tracked with this slice).
 	var machineMatches []Binding
 	for _, b := range bindings {
 		if b.MachineID == r.MachineID && b.Contains(r.Start) {
@@ -181,7 +214,16 @@ func attributeOne(r Record, bindings []Binding) Result {
 		res.Reason = ReasonNoBinding
 		return res
 	}
-	return decideMatches(r, machineMatches, MatchMachineTime)
+	todos := distinctTodos(machineMatches)
+	if len(todos) > 1 {
+		res.Reason = ReasonMultiBinding
+		res.Candidates = todos
+		return res
+	}
+	res.Reason = ReasonMissingEvidence
+	res.Candidates = todos
+	res.MatchLevel = MatchMachineTime
+	return res
 }
 
 // decideMatches applies the unique-vs-multi rule and stamps the match level on
@@ -205,9 +247,9 @@ func decideMatches(r Record, matches []Binding, level MatchLevel) Result {
 	return res
 }
 
-func distinctTodos(bs []Binding) []string {
-	seen := make(map[string]bool)
-	var out []string
+func distinctTodos(bs []Binding) []usageattribwire.TodoID {
+	seen := make(map[usageattribwire.TodoID]bool)
+	var out []usageattribwire.TodoID
 	for _, b := range bs {
 		if b.TodoID == "" || seen[b.TodoID] {
 			continue
@@ -215,32 +257,8 @@ func distinctTodos(bs []Binding) []string {
 		seen[b.TodoID] = true
 		out = append(out, b.TodoID)
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
-}
-
-// Reconciliation is the per-token-type partition proving
-// attributed + unattributed == source total.
-type Reconciliation struct {
-	Reconciled bool              `json:"reconciled"`
-	ByType     []TypePartition   `json:"by_token_type"`
-	Reasons    []ReasonPartition `json:"unattributed_reasons"`
-}
-
-// TypePartition is one token kind's three-way split.
-type TypePartition struct {
-	TokenType    string `json:"token_type"`
-	SourceTotal  int64  `json:"source_total"`
-	Attributed   int64  `json:"attributed"`
-	Unattributed int64  `json:"unattributed"`
-	Diff         int64  `json:"diff"`
-}
-
-// ReasonPartition aggregates unattributed records by reason.
-type ReasonPartition struct {
-	Reason   Reason `json:"reason"`
-	Requests int    `json:"requests"`
-	Tokens   Tokens `json:"tokens"`
 }
 
 // Reconcile builds the partition from attribution results. Every result is
@@ -305,11 +323,4 @@ func Reconcile(results []Result) Reconciliation {
 	}
 	out.Reconciled = ok
 	return out
-}
-
-// Window is a half-open UTC interval used for the day→UTC conversion at the
-// adapter boundary.
-type Window struct {
-	From time.Time
-	To   time.Time
 }

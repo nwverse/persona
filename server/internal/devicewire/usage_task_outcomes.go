@@ -1,10 +1,16 @@
 package devicewire
 
+import "github.com/nwverse/persona/server/internal/wireids"
+
 // Usage task outcomes (#33440) are the read-only task-dimension projection of
 // the same machine_usage source the usage pages read. The contract is
 // usage-contract.md v1.1 in the dispatch scratch directory; this file is the
 // wire shape. Token counts reuse UsageTokens' JSON names (in/cache_write/
 // cache_read/out/req) so the web page maps nothing.
+
+// UsageRequestID is a stable same-request identifier safe to expose; empty when
+// the source only has an aggregated bucket (no request identity).
+type UsageRequestID string
 
 // UsageTaskWindow is the resolved half-open window the answer covers.
 type UsageTaskWindow struct {
@@ -16,10 +22,10 @@ type UsageTaskWindow struct {
 
 // UsageTaskFilters echoes the filters applied.
 type UsageTaskFilters struct {
-	MachineID  string `json:"machine_id,omitempty"`
-	Model      string `json:"model,omitempty"`
-	Agent      string `json:"agent,omitempty"`
-	ProjectKey string `json:"project_key,omitempty"`
+	MachineID  wireids.MachineID `json:"machine_id,omitempty"`
+	Model      string            `json:"model,omitempty"`
+	Agent      string            `json:"agent,omitempty"`
+	ProjectKey string            `json:"project_key,omitempty"`
 }
 
 // UsageTokenPartition is one token kind's source/attributed/unattributed split.
@@ -102,7 +108,7 @@ type UsageTaskMissingFields struct {
 
 // UsageTask is one row of the task outcomes list and the detail's task block.
 type UsageTask struct {
-	TodoID            string                 `json:"todo_id"`
+	TodoID            wireids.TodoID         `json:"todo_id"`
 	Title             string                 `json:"title"`
 	ProjectKey        string                 `json:"project_key,omitempty"`
 	ProjectName       string                 `json:"project_name,omitempty"`
@@ -114,8 +120,8 @@ type UsageTask struct {
 	DispatchedAt      string                 `json:"dispatched_at,omitempty"`
 	DurationSeconds   int64                  `json:"duration_seconds"`
 	ActiveDurationSec int64                  `json:"active_duration_seconds"`
-	ParentTodoID      *string                `json:"parent_todo_id"`
-	ChildTodoIDs      []string               `json:"child_todo_ids"`
+	ParentTodoID      *wireids.TodoID        `json:"parent_todo_id"`
+	ChildTodoIDs      []wireids.TodoID       `json:"child_todo_ids"`
 	Attempts          int                    `json:"attempts"`
 	Requests          int                    `json:"requests"`
 	Tokens            UsageTokens            `json:"tokens"`
@@ -176,8 +182,8 @@ type UsageAttempt struct {
 
 // UsageMachineRef is the safe machine display reference.
 type UsageMachineRef struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	ID   wireids.MachineID `json:"id"`
+	Name string            `json:"name,omitempty"`
 }
 
 // UsageModelEffort is a requested target.
@@ -196,7 +202,7 @@ type UsageServed struct {
 // UsageRequest is one request-level evidence row in the detail view. Only the
 // safe request id and source name leave the manager.
 type UsageRequest struct {
-	RequestID       string             `json:"request_id"`
+	RequestID       UsageRequestID     `json:"request_id"`
 	Source          string             `json:"source"`
 	AttemptOrdinal  int                `json:"attempt_ordinal"`
 	StartedAt       string             `json:"started_at"`
@@ -229,7 +235,7 @@ type UsageTaskEvent struct {
 // UsageTaskDetail is GET /api/v1/usage/task-outcomes/detail body.
 type UsageTaskDetail struct {
 	SchemaVersion int                    `json:"schema_version"`
-	TodoID        string                 `json:"todo_id"`
+	TodoID        wireids.TodoID         `json:"todo_id"`
 	CutoffAt      string                 `json:"cutoff_at"`
 	Task          UsageTask              `json:"task"`
 	Attempts      []UsageAttempt         `json:"attempts"`
@@ -266,10 +272,10 @@ type UsageCoverageGap struct {
 
 // UsageGapSample is a safe sample reference.
 type UsageGapSample struct {
-	RequestID string `json:"request_id,omitempty"`
-	Source    string `json:"source,omitempty"`
-	StartedAt string `json:"started_at,omitempty"`
-	Note      string `json:"note,omitempty"`
+	RequestID UsageRequestID `json:"request_id,omitempty"`
+	Source    string         `json:"source,omitempty"`
+	StartedAt string         `json:"started_at,omitempty"`
+	Note      string         `json:"note,omitempty"`
 }
 
 // UsageMissingRate is one field's missing rate.

@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/usageattrib"
+	"github.com/nwverse/persona/server/internal/usageattribwire"
 )
 
 // taskEventKinds are the durable event kinds the outcome rates read. They are
@@ -30,9 +31,24 @@ func (d *Devices) loadAttribution(ctx context.Context, q usageTaskQuery, from, t
 	if err != nil {
 		return nil, nil, nil, usageattrib.Reconciliation{}, usageattrib.DedupStats{}, err
 	}
+	shards, err := st.UsageSessionShardsRange(ctx, from, to, q.Machines)
+	if err != nil {
+		// A manager without the shard table (old migration) still reconciles
+		// from aggregated buckets; session attribution is simply unavailable.
+		shards = nil
+	}
 	dirMap, err := d.dirMap(ctx)
 	if err != nil {
 		return nil, nil, nil, usageattrib.Reconciliation{}, usageattrib.DedupStats{}, err
+	}
+	// Index shards by parent bucket identity.
+	type parentKey struct {
+		machine, ts, model, launcher, agent, dir string
+	}
+	shardByParent := map[parentKey][]db.UsageSessionShardRow{}
+	for _, sh := range shards {
+		k := parentKey{sh.MachineID, sh.Ts.UTC().Format(time.RFC3339Nano), sh.Model, sh.Launcher, sh.Agent, sh.Dir}
+		shardByParent[k] = append(shardByParent[k], sh)
 	}
 	records := make([]usageattrib.Record, 0, len(rows))
 	for _, r := range rows {
@@ -42,6 +58,14 @@ func (d *Devices) loadAttribution(ctx context.Context, q usageTaskQuery, from, t
 				continue
 			}
 		}
+		k := parentKey{r.MachineID, r.Ts.UTC().Format(time.RFC3339Nano), r.Model, r.Launcher, r.Agent, r.Dir}
+		parentShards := shardByParent[k]
+		if recs, ok := shardRecordsForBucket(r, parentShards); ok {
+			records = append(records, recs...)
+			continue
+		}
+		// No trustworthy session split: keep the aggregated bucket, which the
+		// core leaves unattributed without session identity.
 		records = append(records, bucketToRecord(r))
 	}
 	records, dedup := usageattrib.Deduplicate(records)
@@ -65,7 +89,7 @@ func bucketToRecord(r db.UsageBucketRow) usageattrib.Record {
 	rec := usageattrib.Record{
 		Source:      "usage_bucket",
 		DedupKey:    "", // aggregated rows are already unique at their PK; never collapse across steps
-		MachineID:   r.MachineID,
+		MachineID:   usageattribwire.MachineID(r.MachineID),
 		Start:       r.Ts,
 		Model:       r.Model,
 		Agent:       r.Agent,
@@ -84,6 +108,59 @@ func bucketToRecord(r db.UsageBucketRow) usageattrib.Record {
 		rec.Evidence = usageattrib.EvidenceUsageEvent
 	}
 	return rec
+}
+
+// shardRecordsForBucket converts a parent bucket's session shards into core
+// records. It returns ok=false unless the shards conserve every parent count
+// (four token kinds + requests): a partial or malformed split must not become
+// attribution. Empty session shards are the node's unsplit remainder; they are
+// emitted without a session identity so the core leaves them unattributed, but
+// still counted once in reconciliation.
+func shardRecordsForBucket(parent db.UsageBucketRow, shards []db.UsageSessionShardRow) ([]usageattrib.Record, bool) {
+	if len(shards) == 0 {
+		return nil, false
+	}
+	var sum db.UsageSessionShardRow
+	for _, s := range shards {
+		sum.Input += s.Input
+		sum.CacheWrite += s.CacheWrite
+		sum.CacheRead += s.CacheRead
+		sum.Output += s.Output
+		sum.Requests += s.Requests
+	}
+	if sum.Input != parent.Input || sum.CacheWrite != parent.CacheWrite ||
+		sum.CacheRead != parent.CacheRead || sum.Output != parent.Output ||
+		sum.Requests != parent.Requests {
+		return nil, false
+	}
+	recs := make([]usageattrib.Record, 0, len(shards))
+	for _, s := range shards {
+		rec := usageattrib.Record{
+			Source:      "usage_session_shard",
+			MachineID:   usageattribwire.MachineID(s.MachineID),
+			SessionID:   usageattribwire.SessionID(s.SessionID),
+			Start:       s.Ts,
+			WholeMinute: true,
+			Model:       s.Model,
+			Agent:       s.Agent,
+			Dir:         s.Dir,
+			Association: usageattrib.AssocSession,
+			Tokens: usageattrib.Tokens{
+				In: s.Input, CacheWrite: s.CacheWrite, CacheRead: s.CacheRead,
+				Out: s.Output, Requests: s.Requests,
+			},
+		}
+		if s.SessionID == "" {
+			// No correlation: never deterministically attributed.
+			rec.Association = usageattrib.AssocMachineTime
+		}
+		if s.Model != "" {
+			rec.ServedModel = s.Model
+			rec.Evidence = usageattrib.EvidenceUsageEvent
+		}
+		recs = append(recs, rec)
+	}
+	return recs, true
 }
 
 // bindingsFromAgents turns todo_agents rows into half-open binding intervals,
@@ -130,7 +207,7 @@ func bindingsFromAgents(rows []db.TodoAgentRow, from, to time.Time) []usageattri
 			ce = to
 		}
 		out = append(out, usageattrib.Binding{
-			TodoID: a.TodoID, AttemptOrdinal: ordinal[k], MachineID: a.MachineID, SessionID: a.SessionID,
+			TodoID: usageattribwire.TodoID(a.TodoID), AttemptOrdinal: ordinal[k], MachineID: usageattribwire.MachineID(a.MachineID), SessionID: usageattribwire.SessionID(a.SessionID),
 			Start: cs, End: ce,
 		})
 	}

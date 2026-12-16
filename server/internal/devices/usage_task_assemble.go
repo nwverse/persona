@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/usageattrib"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // buildTaskOutcomes assembles the list answer from the shared usage universe.
@@ -20,7 +21,7 @@ func (d *Devices) buildTaskOutcomes(ctx context.Context, q usageTaskQuery, from,
 		CutoffAt:      usageattrib.RFC3339(time.Now().UTC()),
 		GeneratedAt:   usageattrib.RFC3339(time.Now().UTC()),
 		Filters: devicewire.UsageTaskFilters{
-			MachineID: firstOrEmpty(q.Machines), Model: firstOrEmpty(q.Models),
+			MachineID: wireids.MachineID(firstOrEmpty(q.Machines)), Model: firstOrEmpty(q.Models),
 			Agent: firstOrEmpty(q.Agents), ProjectKey: q.ProjectKey,
 		},
 		Rates: devicewire.UsageTaskRates{WaitReliability: nil},
@@ -54,10 +55,11 @@ func (d *Devices) buildTaskOutcomes(ctx context.Context, q usageTaskQuery, from,
 		if res.Reason != usageattrib.ReasonAttributed {
 			continue
 		}
-		a := aggs[res.TodoID]
+		todoKey := string(res.TodoID)
+		a := aggs[todoKey]
 		if a == nil {
 			a = &taskUsageAgg{models: map[modelKey]*modelAgg{}}
-			aggs[res.TodoID] = a
+			aggs[todoKey] = a
 		}
 		r := res.Record
 		a.tokens.Add(r.Tokens)
@@ -88,10 +90,10 @@ func (d *Devices) buildTaskOutcomes(ctx context.Context, q usageTaskQuery, from,
 	// Attempt ordinals present from bindings count distinct attempts per todo.
 	attemptSet := map[string]map[int]bool{}
 	for _, b := range bindings {
-		if attemptSet[b.TodoID] == nil {
-			attemptSet[b.TodoID] = map[int]bool{}
+		if attemptSet[string(b.TodoID)] == nil {
+			attemptSet[string(b.TodoID)] = map[int]bool{}
 		}
-		attemptSet[b.TodoID][b.AttemptOrdinal] = true
+		attemptSet[string(b.TodoID)][b.AttemptOrdinal] = true
 	}
 
 	// Parent/child tree from todos.part_of. Family tokens are the direct
@@ -139,8 +141,10 @@ func (d *Devices) buildTaskOutcomes(ctx context.Context, q usageTaskQuery, from,
 		f.FamilyTokens = family[todoID]
 		taskFacts = append(taskFacts, f)
 		tw := d.taskWireFromFacts(f, agg, factsBundle)
-		tw.ChildTodoIDs = append([]string{}, children[todoID]...)
-		sort.Strings(tw.ChildTodoIDs)
+		for _, child := range children[todoID] {
+			tw.ChildTodoIDs = append(tw.ChildTodoIDs, wireids.TodoID(child))
+		}
+		sort.Slice(tw.ChildTodoIDs, func(i, j int) bool { return tw.ChildTodoIDs[i] < tw.ChildTodoIDs[j] })
 		taskWires = append(taskWires, tw)
 	}
 

@@ -7,12 +7,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/usageattrib"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // taskWireFromFacts maps the core facts + per-task aggregate to the contract
 // v1.1 task element. Fields without evidence stay nil/zero rather than guessed.
 func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, b taskFactsBundle) devicewire.UsageTask {
-	t := b.todos[f.TodoID]
+	t := b.todos[string(f.TodoID)]
 	status := "delivered"
 	if t.DoneAt == nil {
 		status = "open"
@@ -26,7 +27,7 @@ func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, 
 		Status:            status,
 		DurationSeconds:   f.DurationSeconds,
 		ActiveDurationSec: f.ActiveSeconds,
-		ChildTodoIDs:      []string{},
+		ChildTodoIDs:      []wireids.TodoID{},
 		Attempts:          f.Attempts,
 		Requests:          f.Requests,
 		Tokens:            tokToWire(f.Tokens),
@@ -113,7 +114,7 @@ func modelToWire(m *modelAgg) devicewire.UsageTaskModel {
 func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTaskQuery, from, to time.Time) (devicewire.UsageTaskDetail, error) {
 	st := d.opts.Store.(usageTaskStore)
 	out := devicewire.UsageTaskDetail{
-		SchemaVersion: 1, TodoID: todoID,
+		SchemaVersion: 1, TodoID: wireids.TodoID(todoID),
 		CutoffAt: usageattrib.RFC3339(time.Now().UTC()),
 		Attempts: []devicewire.UsageAttempt{}, Requests: []devicewire.UsageRequest{},
 		Events: []devicewire.UsageTaskEvent{},
@@ -129,7 +130,7 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 	}
 	agg := &taskUsageAgg{models: map[modelKey]*modelAgg{}}
 	for _, res := range results {
-		if res.Reason != usageattrib.ReasonAttributed || res.TodoID != todoID {
+		if res.Reason != usageattrib.ReasonAttributed || string(res.TodoID) != todoID {
 			continue
 		}
 		agg.tokens.Add(res.Record.Tokens)
@@ -156,7 +157,7 @@ func bucketToRequest(res usageattrib.Result) devicewire.UsageRequest {
 		Attribution:     string(res.MatchLevel),
 	}
 	if r.RequestID != "" {
-		w.RequestID = r.RequestID
+		w.RequestID = devicewire.UsageRequestID(r.RequestID)
 	}
 	if !r.End.IsZero() {
 		w.EndedAt = usageattrib.RFC3339(r.End)
@@ -177,22 +178,22 @@ func attemptsFromBindings(todoID string, bindings []usageattrib.Binding, results
 		ordinal int
 		start   time.Time
 		end     time.Time
-		machine string
+		machine wireids.MachineID
 		tokens  usageattrib.Tokens
 	}
 	byOrd := map[int]*acc{}
 	for _, b := range bindings {
-		if b.TodoID != todoID {
+		if string(b.TodoID) != todoID {
 			continue
 		}
 		a := byOrd[b.AttemptOrdinal]
 		if a == nil {
-			a = &acc{ordinal: b.AttemptOrdinal, start: b.Start, end: b.End, machine: b.MachineID}
+			a = &acc{ordinal: b.AttemptOrdinal, start: b.Start, end: b.End, machine: wireids.MachineID(b.MachineID)}
 			byOrd[b.AttemptOrdinal] = a
 		}
 	}
 	for _, res := range results {
-		if res.Reason != usageattrib.ReasonAttributed || res.TodoID != todoID {
+		if res.Reason != usageattrib.ReasonAttributed || string(res.TodoID) != todoID {
 			continue
 		}
 		a := byOrd[res.Attempt]

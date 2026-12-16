@@ -32,6 +32,7 @@ var _ usageTaskStore = (*db.DB)(nil)
 type usageTaskStore interface {
 	Setting(ctx context.Context, key string, out any) (bool, error)
 	UsageBucketsRange(ctx context.Context, from, to time.Time, machines, models, agents, dirs []string) ([]db.UsageBucketRow, error)
+	UsageSessionShardsRange(ctx context.Context, from, to time.Time, machines []string) ([]db.UsageSessionShardRow, error)
 	ListAllTodoAgents(ctx context.Context) ([]db.TodoAgentRow, error)
 	ListTodos(ctx context.Context) ([]db.TodoRow, error)
 	ListTodoSupervision(ctx context.Context) ([]db.TodoSupervisionRow, error)

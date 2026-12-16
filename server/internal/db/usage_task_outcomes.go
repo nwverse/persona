@@ -58,3 +58,58 @@ func (d *DB) UsageBucketsRange(ctx context.Context, from, to time.Time, machines
 	}
 	return out, rows.Err()
 }
+
+// UsageSessionShardRow is one persisted node session decomposition of a minute
+// bucket (usage_session_shards). It carries the session identity the aggregated
+// machine_usage row lacks; task attribution matches it to todo_agents.
+type UsageSessionShardRow struct {
+	MachineID  string
+	Ts         time.Time
+	Model      string
+	Launcher   string
+	Agent      string
+	Dir        string
+	SessionID  string
+	Input      int64
+	CacheWrite int64
+	CacheRead  int64
+	Output     int64
+	Requests   int
+}
+
+// UsageSessionShardsRange reads session shards whose parent minute starts in
+// [from, to). They are a split of machine_usage and must never be summed as
+// additional usage.
+func (d *DB) UsageSessionShardsRange(ctx context.Context, from, to time.Time, machines []string) ([]UsageSessionShardRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT machine_id, ts, model, launcher, agent, dir, session_id,
+			input, cache_write, cache_read, output, requests
+		FROM usage_session_shards
+		WHERE ts >= $1 AND ts < $2
+		  AND ($3::text[] IS NULL OR machine_id = ANY($3))
+		ORDER BY ts, machine_id, session_id, model`,
+		from, to, machines)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UsageSessionShardRow
+	for rows.Next() {
+		var r UsageSessionShardRow
+		if err := rows.Scan(&r.MachineID, &r.Ts, &r.Model, &r.Launcher, &r.Agent, &r.Dir, &r.SessionID,
+			&r.Input, &r.CacheWrite, &r.CacheRead, &r.Output, &r.Requests); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// DeleteUsageSessionShardsBefore keeps shard retention aligned with the minute
+// rows; it is called by the same prune path as machine_usage.
+func (d *DB) DeleteUsageSessionShardsBefore(ctx context.Context, before time.Time) (int64, error) {
+	tag, err := d.pool.Exec(ctx, `DELETE FROM usage_session_shards WHERE ts < to_timestamp($1)`, before.Unix())
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/usageattrib"
+	"github.com/nwverse/persona/server/internal/usageattribwire"
 )
 
 // taskReviewLite is the small slice of assistant.TaskReview the usage
@@ -153,8 +154,8 @@ func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle) usageatt
 	retries, upgrades, handoffs, upKnown, upResolved := b.eventFacts(todoID)
 
 	f := usageattrib.TaskFacts{
-		TodoID: todoID, Title: t.Title,
-		ParentTodoID: t.PartOf,
+		TodoID: usageattribwire.TodoID(todoID), Title: t.Title,
+		ParentTodoID: usageattribwire.TodoID(t.PartOf),
 		Attempts:     agg.attempts, Requests: agg.requests,
 		Tokens: agg.tokens, FamilyTokens: agg.familyTokens,
 		FirstAcceptanceExists: firstExists, FirstPassed: firstPassed,

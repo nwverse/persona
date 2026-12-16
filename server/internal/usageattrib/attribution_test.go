@@ -12,7 +12,7 @@ func at(hour int) time.Time {
 
 func rec(source, key string, start time.Time, t Tokens) Record {
 	return Record{Source: source, DedupKey: key, Start: start, Tokens: t,
-		MachineID: "m1", SessionID: "s1", RequestID: "req-" + key, Association: AssocRequest}
+		MachineID: "m1", SessionID: "s1", RequestID: RequestID("req-" + key), Association: AssocRequest}
 }
 
 func TestDeduplicateMirrorAndHighestObservation(t *testing.T) {
@@ -88,8 +88,25 @@ func TestAttributeUniqueAndReasons(t *testing.T) {
 	if byKey["d"].Reason != ReasonMissingEvidence {
 		t.Fatalf("d = %+v", byKey["d"])
 	}
-	if byKey["e"].Reason != ReasonAttributed || byKey["e"].MatchLevel != MatchMachineTime {
+	// An aggregated machine/time bucket with no session identity is never
+	// deterministically attributed, even with exactly one covering binding:
+	// another concurrent/unbound session could own it. It stays
+	// missing_evidence with the sole candidate recorded.
+	if byKey["e"].Reason != ReasonMissingEvidence || byKey["e"].MatchLevel != MatchMachineTime ||
+		len(byKey["e"].Candidates) != 1 || byKey["e"].Candidates[0] != "t-parent" {
 		t.Fatalf("e = %+v", byKey["e"])
+	}
+}
+
+func TestAttributeMachineTimeNeverDeterministic(t *testing.T) {
+	start := at(10)
+	// Exactly one binding on the machine: still not attributable without a
+	// session/request correlation receipt.
+	bindings := []Binding{{TodoID: "t1", MachineID: "m1", Start: start.Add(-time.Hour), End: start.Add(time.Hour)}}
+	r := Record{Source: "machine_usage", DedupKey: "z", Start: start, MachineID: "m1"}
+	res := Attribute([]Record{r}, bindings)[0]
+	if res.Reason != ReasonMissingEvidence || res.TodoID != "" {
+		t.Fatalf("res = %+v: machine-time-only must not attribute", res)
 	}
 }
 
@@ -102,6 +119,22 @@ func TestAttributeMachineTimeMultiBinding(t *testing.T) {
 	r := Record{Source: "machine_usage", DedupKey: "z", Start: start, MachineID: "m1"}
 	res := Attribute([]Record{r}, bindings)[0]
 	if res.Reason != ReasonMultiBinding || len(res.Candidates) != 2 {
+		t.Fatalf("res = %+v", res)
+	}
+}
+
+// TestAttributeSessionUniqueIsDeterministic pins the positive path: a record
+// carrying machine+session identity inside exactly one binding is attributed
+// even when other machines/tasks exist.
+func TestAttributeSessionUniqueIsDeterministic(t *testing.T) {
+	start := at(10)
+	bindings := []Binding{
+		{TodoID: "t1", MachineID: "m1", SessionID: "s1", Start: start.Add(-time.Hour), End: start.Add(time.Hour)},
+		{TodoID: "t2", MachineID: "m1", SessionID: "s2", Start: start.Add(-time.Hour), End: start.Add(time.Hour)},
+	}
+	r := Record{Source: "transcript", DedupKey: "q", Start: start, MachineID: "m1", SessionID: "s1", RequestID: "req1"}
+	res := Attribute([]Record{r}, bindings)[0]
+	if res.Reason != ReasonAttributed || res.TodoID != "t1" || res.MatchLevel != MatchRequest {
 		t.Fatalf("res = %+v", res)
 	}
 }
