@@ -1,6 +1,5 @@
 import { cloneElement, isValidElement, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
-import { ReplyQuote, ReplyStreaming, rehypeLinkedCode } from "./ReplyBlocks";
 import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkMath from "remark-math";
@@ -30,7 +29,6 @@ import { LocalImageRun, ReplyImagesRun, useReplyImages } from "./reply-images-la
 import { AssistantCard, CARD_LANGUAGES, CardItem } from "./AssistantCard";
 import { assistantBlocks, cardTooLarge, type AssistantBlock } from "../lib/assistant-blocks";
 import { MachinePathLink, openPathRef, pathHref, prefixGlyph, textPaths, writtenText } from "./PathLinks";
-import { rehypeAgentEmbeds, rehypePathLinks, rehypeTableBreaks } from "./markdown-rehype";
 import { linkify, normalizeMath, hasMath } from "./markdown-syntax";
 import { usePathLinks } from "../lib/path-presence";
 import { StreamChunk } from "./stream/Chunk";
@@ -44,14 +42,16 @@ import { useThrottledText } from "./stream/throttle";
 import { whenIdle } from "./stream/idle";
 import { createWordFadeState, rememberShown, remainingMs, shownBefore, type WordFadeState } from "./stream/wordFade";
 import { getCompiledMarkdown, getPreparedMarkdown, markdownCache, markdownKey, rememberCompiledMarkdown, rememberPreparedMarkdown } from "./markdown-cache";
-import { applyOverrideRehype, compileMarkdownSync, markdownPrepKey, prepareMarkdown, type MarkdownCompileRequest } from "./markdown-compile";
-import type { RenderRoot } from "./markdown-ir";
-import { renderMarkdown } from "./markdown-render";
-import { compileInWorker, markdownWorkerSupported } from "./markdown-worker";
 import { MarkdownFileLinks, MarkdownOverride, MarkdownPartStart } from "./markdown-context";
 import { MarkdownText } from "./markdown-text";
 import "./markdown-links.css";
 import "./stream/stream.css";
+import { ReplyQuote, ReplyStreaming, rehypeLinkedCode } from "./ReplyBlocks";
+import { rehypeAgentEmbeds, rehypePathLinks, rehypeTableBreaks } from "./markdown-rehype";
+import { applyOverrideRehype, compileMarkdownSync, markdownPrepKey, prepareMarkdown, type MarkdownCompileRequest } from "./markdown-compile";
+import type { RenderRoot } from "./markdown-ir";
+import { renderMarkdown } from "./markdown-render";
+import { compileInWorker, markdownWorkerSupported } from "./markdown-worker";
 import { useBlockShare } from "./block-share";
 import { CodeTerminal, isShellLanguage } from "./code-terminal";
 

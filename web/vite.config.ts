@@ -374,6 +374,7 @@ export default defineConfig({
           idle: IDLE_PAGES,
           standalone: STANDALONE_CHUNK,
           mermaid: normalizePath(fileURLToPath(import.meta.resolve("mermaid"))),
+          named: { "agent-embed": [src("ui/ReplyBlocks.tsx"), src("lib/agent-embed.ts")] },
         }),
         assetFileNames: (asset) => ((asset.names ?? []).some((n) => n.startsWith("admin")) ? "admin/assets/[name]-[hash][extname]" : "assets/[name]-[hash][extname]"),
       },

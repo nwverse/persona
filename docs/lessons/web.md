@@ -2356,11 +2356,12 @@ over a flat colour in both themes before deciding a fade is invisible.
 ## Off-main-thread Markdown: keep the worker lazy and the first-screen chunk graph stable (2026-12-16)
 
 Moving Markdown compilation and lowlight highlighting into a Web Worker (`ui/markdown.worker.ts`, spawned by
-`ui/markdown-worker.ts` with `new Worker(new URL(...), { type: "module" })`) shrank first-screen bytes by 74 B, but an
-earlier draft raised the first-screen count by 38 B without touching a first-screen source file. Rolldown had renamed
-the shared `ReplyBlocks` + `lib/agent-embed` chunk after reordering `Markdown.tsx`'s imports, which changed the chunk
-names in the preload map measured by `src/startup-preload.ts` (`firstScreenBytes`). Keep imports of shared lazy
-dependencies in a stable order and compare the exact printed first-screen line, not just "the build passed". Keep the
+`ui/markdown-worker.ts` with `new Worker(new URL(...), { type: "module" })`) left first-screen bytes unchanged, but an
+earlier draft raised the first-screen count by tens of bytes without touching a first-screen source file. Rolldown had
+renamed or reordered the shared `ReplyBlocks` + `lib/agent-embed` chunk after reordering `Markdown.tsx`'s imports, which
+changed the chunk names in the preload map measured by `src/startup-preload.ts` (`firstScreenBytes`). Name shared
+lazy chunks explicitly in the `src/chunk-groups.ts` plan (`named`), keep their imports in a stable order, and compare
+the exact printed first-screen line, not just "the build passed". Keep the
 worker protocol plain structured-clone data (a compact HAST render IR, token IR, tiny control messages): functions such
 as page override rehype plugins stay on the main thread and run on the returned tree. Tests without `Worker` take the
 synchronous same-pipeline fallback; test the worker protocol with a fake `Worker` and the service directly
