@@ -628,6 +628,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		return "", errReplyPolicyDenied
 	}
 	b := &s.inbox
+	owner := s.hello(ctx).Owner
 	b.mu.Lock()
 	it := b.items[id]
 	if it == nil {
@@ -739,6 +740,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		b.mu.Unlock()
 		return "", errSuggestionStale
 	}
+	shadowSnap := s.snapshotInboxShadowLocked(it, owner, nil, g.Version, text, authorization.instruction)
 	b.settle(w)
 	b.mu.Unlock()
 	failed := s.saveWrites(ctx, []*inboxWrite{w}, "its on-demand reply suggestion")
@@ -807,6 +809,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	}
 	if publishedVersion != nil {
 		*publishedVersion = g.Version
+	}
+	if shadowSnap.Valid() {
+		s.shadowComposeInboxReply(ctx, shadowSnap)
 	}
 	return text, nil
 }
@@ -1199,12 +1204,14 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 		}
 		current := false
 		var attemptErr, policyErr error
+		var approvedHash string
 		var out InboxItem
 		if live != nil {
 			out = live.listed()
 		}
 		switch {
 		case attempt != nil:
+			approvedHash = attempt.approvedPayloadHash
 			if live == it && !configChanged {
 				attemptErr = b.replyAttemptConflict(it, attempt)
 				current = attemptErr == nil && replyPolicySendGate(it, attempt.Proposal, freshCfg.ReplyPolicy) == nil &&
@@ -1245,6 +1252,15 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 				return out, errReplyPolicyBlocked
 			}
 			return out, errSuggestionStale
+		}
+		if attempt != nil {
+			var selKey proto.SenderKey
+			if sel := inboxSelectedSenderFromCtx(ctx); sel != nil {
+				selKey = sel.key
+			}
+			if err := outboundvoice.VerifyApprovedPayloadHash(approvedHash, inboxDispatchPayloadHash(&c, selKey, text, mentions, changes)); err != nil {
+				return out, err
+			}
 		}
 	}
 	if fromCard {

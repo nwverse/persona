@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -91,21 +92,13 @@ var larkContextFromGate = func(ctx context.Context, n *Node, cfg proto.Assistant
 		if action, ok := matchLark(g.Rules, call); !ok || action != "allow" {
 			return nil, false
 		}
-		return gateContextRead(ctx, n, g, resource, id)
+		return gateContextRead(ctx, n, g, resource, id, c.Account)
 	}
 	return resolveGateCardContext(kind, chatID, messageID, read)
 }
 
-func normalizeGatePathPrefix(raw string) string {
-	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
-	if trimmed == "" {
-		return ""
-	}
-	return "/" + trimmed
-}
-
-func gateContextRead(ctx context.Context, n *Node, g proto.CommandGate, resource, id string) ([]byte, bool) {
-	prefix := normalizeGatePathPrefix(g.PathPrefix)
+func gateContextRead(ctx context.Context, n *Node, g proto.CommandGate, resource, id, account string) ([]byte, bool) {
+	prefix := execpolicy.GatePathPrefix(g.PathPrefix)
 	escapedSeg := "/" + resource + "/" + url.PathEscape(id)
 	if g.Relay {
 		if n == nil || n.peer == nil {
@@ -150,6 +143,9 @@ func gateContextRead(ctx context.Context, n *Node, g proto.CommandGate, resource
 	up.Path = basePath + "/" + resource + "/" + id
 	up.RawPath = escapedBase + escapedSeg
 	up.RawQuery = ""
+	if account != "" {
+		up.RawQuery = url.Values{"ol_account": {account}}.Encode()
+	}
 	up.Fragment = ""
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, up.String(), nil)

@@ -45,6 +45,9 @@ type record struct {
 	Mode          string    `json:"mode"`
 	Review        string    `json:"review,omitempty"`
 	OnReviewError string    `json:"on_review_error,omitempty"`
+	ReadOnly      bool      `json:"readonly_tools,omitempty"`
+	FullSession   bool      `json:"full_session,omitempty"`
+	VisitorRules  string    `json:"visitor_rules,omitempty"`
 	Revision      string    `json:"revision,omitempty"`
 	DecisionID    string    `json:"decision_id,omitempty"`
 	Question      string    `json:"question,omitempty"`
@@ -143,8 +146,12 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	if idleHours <= 0 {
 		idleHours = 24
 	}
+	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on.
+	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
 	if rec == nil || rec.SessionID == "" || time.Since(rec.At) > time.Duration(idleHours)*time.Hour ||
-		turn.WorkspaceRevision != "" || rec.WorkspaceRevision != "" {
+		turn.WorkspaceRevision != "" || rec.WorkspaceRevision != "" || turn.ReadOnlyTools != rec.ReadOnly ||
+		fullSession != rec.FullSession {
+		// Changing between isolated guest, read-only tier, workspace grant, and full Persona session starts fresh.
 		rec = &record{Key: k, ChatID: chatID, SenderID: senderID, SessionID: h.NewSessionID()}
 		b.records[k] = rec
 	}
@@ -152,6 +159,9 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	rec.RequestID, rec.State, rec.Mode = requestID, stateAsked, turn.Mode
 	rec.Started = false
 	rec.Review, rec.OnReviewError = turn.Review, turn.OnReviewError
+	rec.ReadOnly = turn.ReadOnlyTools
+	rec.FullSession = fullSession
+	rec.VisitorRules = strings.TrimSpace(turn.VisitorRules)
 	rec.WorkspaceRevision = turn.WorkspaceRevision
 	rec.WorkspaceFailures = 0
 	rec.WorkspaceCalls, rec.WorkspaceBytes = 0, 0
@@ -175,24 +185,41 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		s.supersedeDecision(ctx, supersededDecision, supersededRequest, turn, session)
 	}
 
-	ref, err := s.loadReference(ctx, turn)
-	if err != nil {
-		h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
-		return err
+	// A per-visitor rule text wins over the global owner note; empty means fall back to the global note.
+	ownerNote := turn.OwnerNote
+	if rules := strings.TrimSpace(turn.VisitorRules); rules != "" {
+		ownerNote = rules
 	}
-	workspace := turn.WorkspaceRevision != ""
-	prompt := prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
-		Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
-		Question: turn.Question, Empty: emptyQuestion(turn.Question), Projects: ref.projects,
-		Memories: ref.memories, Published: ref.published, OwnerNote: turn.OwnerNote,
-		Workspace: workspace, WorkspaceTools: turn.WorkspaceTools})
-	if isNew {
-		if workspace {
-			researchTools := append([]string{ReplyTool}, turn.WorkspaceTools...)
-			err = h.StartResearchGuest(ctx, machine, session, k, prompt, researchTools, models.PurposeLarkxGuest)
-		} else {
-			err = h.StartGuest(ctx, machine, session, k, prompt)
+	var prompt string
+	var err error
+	if fullSession {
+		prompt = prompts.RenderLarkxDMFullTurn(prompts.LarkxDMFullTurn{Owner: h.Owner(ctx),
+			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, RequestID: requestID,
+			Question: turn.Question, Empty: emptyQuestion(turn.Question), OwnerNote: ownerNote})
+	} else {
+		ref, refErr := s.loadReference(ctx, turn)
+		if refErr != nil {
+			h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
+			return refErr
 		}
+		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
+			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
+			Question: turn.Question, Empty: emptyQuestion(turn.Question), Projects: ref.projects,
+			Memories: ref.memories, Published: ref.published, OwnerNote: ownerNote,
+			ReadOnlyTools: turn.ReadOnlyTools, ReadOnlyToolNames: ReadOnlyToolNames,
+			Workspace: turn.WorkspaceRevision != "", WorkspaceTools: turn.WorkspaceTools})
+	}
+	actualSession := session
+	if isNew {
+		var tools []string
+		var purpose string
+		if !fullSession {
+			tools = StartToolNames(turn.ReadOnlyTools, turn.WorkspaceTools)
+			if len(tools) > 1 || turn.WorkspaceRevision != "" || turn.ReadOnlyTools {
+				purpose = models.PurposeLarkxGuest
+			}
+		}
+		actualSession, err = h.StartGuest(ctx, machine, session, k, prompt, tools, purpose, fullSession)
 	} else {
 		err = h.SendOnce(ctx, machine, session, prompt, "larkxdm:"+requestID)
 	}
@@ -204,14 +231,37 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		b.mu.Unlock()
 		return err
 	}
+	if actualSession != "" {
+		session = actualSession
+	}
 	b.mu.Lock()
 	if current := b.records[k]; current != nil && current.RequestID == requestID {
+		current.SessionID = session
 		current.Started = true
 		_ = b.save(ctx, h)
 	}
 	b.mu.Unlock()
 	h.Audit(ctx, "triggered", "", turn, session)
 	return nil
+}
+
+// HasFullSession reports whether session is an active opt-in full Persona conversation for a private-DM visitor.
+func (s *Service) HasFullSession(ctx context.Context, session string) bool {
+	if session == "" || s.host == nil {
+		return false
+	}
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.load(ctx, s.host); err != nil {
+		return false
+	}
+	for _, rec := range b.records {
+		if rec != nil && rec.FullSession && rec.SessionID == session {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) supersedeDecision(ctx context.Context, decisionID, oldRequest string, turn assistantwire.LarkxDMGuestTurn, session string) {

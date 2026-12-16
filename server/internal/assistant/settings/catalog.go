@@ -2,6 +2,7 @@ package settings
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -37,6 +38,20 @@ const (
 	// ReworkEscalationKey is the opt-in per-tier rework ladder (#31963); the validated document shape lives in
 	// internal/assistant/reworkescalation.Config, whose SettingKey is this same literal.
 	ReworkEscalationKey = "assistant.rework_escalation"
+	// TerminalCooldownKey is the terminal-model-unavailable cooldown document (#32524); the resolved config and
+	// validation live in internal/assistant/models.
+	TerminalCooldownKey = "assistant.model_terminal_cooldown"
+	// VisualEvidenceAnyPathKey permits task_review screenshot paths anywhere on the manager host after the
+	// content/size/symlink/credential checks. Default off; the historical fixed roots stay the default.
+	VisualEvidenceAnyPathKey = "assistant.visual_evidence_any_path"
+	// Urgent-call oncall trigger & auto-tightening settings declared in the manager settings catalog and settingsmeta.
+	UrgentCallOncallEnabledKey        = "assistant.urgent_call.oncall.enabled"
+	UrgentCallOncallP0BreakQuietKey   = "assistant.urgent_call.oncall.p0_break_quiet"
+	UrgentCallOncallPushWindowKey     = "assistant.urgent_call.oncall.push_window_minutes"
+	UrgentCallOncallMinSeverityKey    = "assistant.urgent_call.oncall.min_severity"
+	UrgentCallOncallTrustedSendersKey = "assistant.urgent_call.oncall.trusted_senders"
+	UrgentCallOncallTrustedChatsKey   = "assistant.urgent_call.oncall.trusted_chats"
+	UrgentCallAutoTighteningsKey      = "assistant.urgent_call.auto_tightenings"
 )
 
 // promptSlimTierNote ends the catalog entry of each prompt-slimming switch (autonomy.PromptSlimSetting).
@@ -50,6 +65,18 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 	}
 	entry.Key, entry.Actions = key, actions
 	return entry
+}
+
+// CatalogKeys returns every key described by the manager settings catalog, sorted. It lets guards verify that each
+// catalog entry is actually bound to the settings tool instead of remaining catalog-only.
+func CatalogKeys() []string {
+	catalog := managerCatalog()
+	keys := make([]string, 0, len(catalog))
+	for key := range catalog {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
@@ -69,9 +96,36 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
 			Value: "true or false (default false)",
 		},
-		AgentNotesDispatchKey:      LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchKey}, i18n.En),
-		AgentNotesDispatchBytesKey: LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchBytesKey}, i18n.En),
-		AgentBackgroundSearchKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentBackgroundSearchKey}, i18n.En),
+		"assistant.watch_stall_guard": {
+			Title: "Watch stall guard",
+			About: "on (the default): a command watch or parked external wait that runs past its maximum wait, or keeps returning the same reading past the no-change limit, wakes its supervisor with the elapsed time, bound and latest reading; if the supervisor does not act within the escalation window, the main conversation is told once. off: watches behave exactly as before (hit and repeated-failure wakes only). Per-watch max_wait_s / stall_after_s override the defaults; -1 disables one detector for that watch.",
+			Value: "true or false (default true)",
+		},
+		"assistant.watch_max_wait_minutes": {
+			Title: "Watch default maximum wait (minutes)",
+			About: "Default outer bound for a command watch or parked wait, independent of the park until. 1-1440; nil or an invalid value uses 240 minutes; 0 disables the default maximum-wait detector (per-watch max_wait_s still applies).",
+			Value: "integer minutes 0-1440 (default 240)",
+		},
+		"assistant.watch_stall_after_minutes": {
+			Title: "Watch unchanged-reading limit (minutes)",
+			About: "A successful watch whose output hash stays unchanged for this long is reported as stalled before the maximum wait. 1-1440; nil or an invalid value uses 90 minutes; 0 disables the unchanged-reading detector by default (per-watch stall_after_s still applies).",
+			Value: "integer minutes 0-1440 (default 90)",
+		},
+		"assistant.watch_stall_escalate_minutes": {
+			Title: "Watch stall supervisor escalation (minutes)",
+			About: "How long the woken supervisor may leave a watch stall unhandled before the main conversation receives the escalation once. 1-120; nil or an invalid value uses 30 minutes.",
+			Value: "integer minutes 1-120 (default 30)",
+		},
+		AgentNotesDispatchKey:             LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchKey}, i18n.En),
+		AgentNotesDispatchBytesKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchBytesKey}, i18n.En),
+		AgentBackgroundSearchKey:          LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentBackgroundSearchKey}, i18n.En),
+		UrgentCallOncallEnabledKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallEnabledKey}, i18n.En),
+		UrgentCallOncallP0BreakQuietKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallP0BreakQuietKey}, i18n.En),
+		UrgentCallOncallPushWindowKey:     LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallPushWindowKey}, i18n.En),
+		UrgentCallOncallMinSeverityKey:    LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallMinSeverityKey}, i18n.En),
+		UrgentCallOncallTrustedSendersKey: LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallTrustedSendersKey}, i18n.En),
+		UrgentCallOncallTrustedChatsKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallTrustedChatsKey}, i18n.En),
+		UrgentCallAutoTighteningsKey:      LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallAutoTighteningsKey}, i18n.En),
 		"assistant.space_local_review_enabled": {
 			Title: "Quick draft review in private spaces",
 			About: "off (the default): nothing changes. on: conversations inside an isolated space (the health space, or one whose information stays out of the knowledge base and is confirmed before it leaves) may ask the plan review model for one stateless, tool-free second look at a draft they pass, only in a turn the user sent; nothing else is sent, nothing is stored, and no outbound confirmation is raised because the draft never leaves the space",
@@ -98,6 +152,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"advisory: runs calibrated voice lint and shows all findings as collapsed non-blocking soft hints without locking Allow or blocking standing grants. " +
 				"strict: enforces blocking acknowledgement on remaining high-precision fact/polarity/commitment hard blocks while keeping calibrated heuristics non-blocking",
 			Value: `"off", "advisory" or "strict" (default "off")`,
+		},
+		"assistant.outbound_compose_mode": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_compose_mode"),
+			About: "off (the default, or follows manager.json's assistant.outbound_compose_mode until changed here): disables stateless outbound message composition. " +
+				"shadow: runs the stateless outbound composer and dialect/integrity guards asynchronously in the background and logs anonymous telemetry with zero visible card changes. " +
+				"enforce: enables composed outbound drafts subject to deterministic integrity guards and automatic fallback to baseline",
+			Value: `"off", "shadow" or "enforce" (default "off")`,
 		},
 		"modules": {
 			Title: "Built-in modules",
@@ -127,6 +188,24 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"(.claude/skills/persona-ext-guides/references/ and .agents/skills/persona-ext-guides/references/), and leave compact index lines in CLAUDE.md and AGENTS.md. " +
 				"Older nodes and write/conflict errors fall back automatically to full inline instructions; switching back to inline removes the managed reference directory",
 			Value: `"inline" (default) or "indexed"`,
+		},
+		CompactInstructionsModeKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_compact_instructions_mode"),
+			About: "default (the upstream template, unchanged): the additional instruction appended to /compact and the runtime compact prompts. " +
+				"custom: use assistant.compact_instructions_custom verbatim. none: send a bare /compact and use the runtime's built-in compact prompt. " +
+				"Applies to the main conversation and direction leaders alike on the next context load",
+			Value: `"default" (default), "custom" or "none"`,
+		},
+		CompactInstructionsCustomKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_compact_instructions_custom"),
+			About: "The owner's own additional compact instruction text, used only when assistant.compact_instructions_mode is custom. " +
+				"Up to 16 KiB; it is appended to /compact and embedded in CLAUDE.md verbatim",
+			Value: "a string up to 16384 bytes",
+		},
+		CompactSummaryMaxBytesKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_compact_summary_max_bytes"),
+			About: "Delivery limit in UTF-8 bytes. Zero removes the limit. Discussions use 10240. Ignored in custom and none modes",
+			Value: "0 for no limit, or 256–65536. Default 4096",
 		},
 		"assistant.conversation_topics_context": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_conversation_topics_context"),
@@ -320,6 +399,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: `{"enabled":bool,"idle_failure":bool,"top_action":"retry_top"|"owner","excluded_kinds":[…],` +
 				`"ladders":{"<tier>":["retry"|"effort+"|"next"|"stay",…]}}; an empty document is the off default`,
 		},
+		TerminalCooldownKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_terminal_cooldown"),
+			About: "Pause background requests to a model that answers with a deterministic unsupported/unavailable " +
+				"terminal error, then probe once after the cooldown and resume if it works again. enabled (default true) " +
+				"gates the pause; match strict (default) trips only on strong unavailable wording, broad keeps the shipped " +
+				"trigger set; notify (default true) sends the owner one reminder per period. cooldown is a Go duration " +
+				"from 1m to 2h (default 15m); the operator PERSONA_MODEL_TERMINAL_COOLDOWN override still wins for the term",
+			Value: `{"enabled":bool,"match":"strict"|"broad","notify":bool,"cooldown":"15m"}; omitted fields keep the current value`,
+		},
 		"assistant.autopull_idle_directions": {
 			Title: "Idle direction autopull",
 			About: "off by default (false). Active only when assistant.orchestration_policy is autonomous and " +
@@ -443,6 +531,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Display only: no conversations, to-dos, or sessions are altered",
 			Value: "true or false",
 		},
+		VisualEvidenceAnyPathKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_visual_evidence_any_path"),
+			About: "off (the default): task_review screenshot paths are limited to the task agent workspace, the hub artifact root " +
+				"and the manager scratch directory. on: any absolute path on this computer is admitted after magic-byte image checks " +
+				"(PNG, JPEG, WebP, GIF, BMP), the 5 MiB cap, symlink/directory/empty-file refusal and credential-location denial " +
+				"(.ssh, .env, keys/certificates, the Persona data directory except its assistant scratch tree). Validated bytes are " +
+				"copied into the task's private evidence store",
+			Value: "true or false (default false)",
+		},
 		"assistant.meeting_attendance_default": {
 			Title: "Persona in recorded meetings",
 			About: "the role a meeting recording on the phone pre-selects (the user can still change it when it starts): off (the " +
@@ -545,6 +642,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"now is not available. Needs tmux on that computer; when the interactive start fails the conversation runs in print mode " +
 				"and says why (Settings › Assistant › Runs on), trying again 10 minutes later. Applies to each conversation's next " +
 				"start; a running idle one restarts with its next message",
+			Value: "true or false",
+		},
+		"assistant.tui_submit_confirm": {
+			Title: "Confirm messages submitted to interactive Claude Code",
+			About: "on (the default): after pasting a message into interactive Claude Code and pressing Enter, Persona waits about three seconds and checks that the input box cleared and the transcript received the message. If the Enter was lost, it sends Enter again without re-pasting, up to three times; if that fails it marks the message undelivered instead of leaving the conversation showing thinking. off: the previous box-only check. Applies to interactive Claude Code conversations from the next message",
 			Value: "true or false",
 		},
 		"assistant.load_all_tools": {
@@ -1062,6 +1164,9 @@ var CardTitleKeys = map[string]string{
 	"assistant.notes":                               "title_notes",
 	PromptRuntimeSlimKey:                            "title_prompt_runtime_slim",
 	ExtensionInstructionsModeKey:                    "title_extension_instructions_mode",
+	CompactInstructionsModeKey:                      "title_compact_instructions_mode",
+	CompactInstructionsCustomKey:                    "title_compact_instructions_custom",
+	CompactSummaryMaxBytesKey:                       "title_compact_summary_max_bytes",
 	"assistant.conversation_topics_context":         "title_conversation_topics_context",
 	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
 	"assistant.main_tasks_quiet":                    "title_main_tasks_quiet",
@@ -1107,9 +1212,14 @@ var CardTitleKeys = map[string]string{
 	"assistant.chat_reply_relay_muted_chats":        "title_chat_reply_relay_muted_chats",
 	"assistant.interject_background":                "title_interject_background",
 	"assistant.claude_interactive":                  "title_claude_interactive",
+	"assistant.tui_submit_confirm":                  "title_tui_submit_confirm",
 	"assistant.follow_defaults_across_agents":       "title_follow_defaults_across_agents",
 	"assistant.agent_tasks":                         "title_agent_tasks",
 	"assistant.wait_until":                          "title_wait_until",
+	"assistant.watch_stall_guard":                   "title_watch_stall_guard",
+	"assistant.watch_max_wait_minutes":              "title_watch_max_wait_minutes",
+	"assistant.watch_stall_after_minutes":           "title_watch_stall_after_minutes",
+	"assistant.watch_stall_escalate_minutes":        "title_watch_stall_escalate_minutes",
 	"assistant.space_local_review_enabled":          "title_space_local_review",
 	"assistant.task_lessons":                        "title_task_lessons",
 	"assistant.accept_goal_landing_check":           "title_accept_goal_landing_check",
@@ -1117,6 +1227,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.handoff_requires_structure":          "title_handoff_requires_structure",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
+	"assistant.outbound_compose_mode":               "title_outbound_compose_mode",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
 	"assistant.memory_applicability":                "title_memory_applicability",
 	"assistant.memory_handoff_standing":             "title_memory_handoff_standing",
@@ -1146,6 +1257,7 @@ var CardTitleKeys = map[string]string{
 	ScheduleConclusionRelayKey:                      "title_schedule_conclusion_relay",
 	ScheduleLauncherFallbackKey:                     "title_schedule_launcher_fallback",
 	ReworkEscalationKey:                             "title_rework_escalation",
+	TerminalCooldownKey:                             "title_terminal_cooldown",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",
 	"assistant.cross_space_borrow_enabled":          "title_cross_space_borrow",
 	PromptWorkerSlimKey:                             "title_prompt_worker_slim",
@@ -1164,9 +1276,17 @@ var CardTitleKeys = map[string]string{
 	"assistant.memory_extension_standing_bytes":     "title_memory_extension_standing_bytes",
 	"assistant.recent_task_chats":                   "title_recent_task_chats",
 	"assistant.sidebar_derived_nav":                 "title_sidebar_derived_nav",
+	VisualEvidenceAnyPathKey:                        "title_visual_evidence_any_path",
 	"assistant.admission":                           "title_admission",
 	"tasks.trust":                                   "title_task_trust",
 	"assistant.dashboards":                          "title_dashboards",
+	UrgentCallOncallEnabledKey:                      "title_urgent_call_oncall_enabled",
+	UrgentCallOncallP0BreakQuietKey:                 "title_urgent_call_oncall_p0_break_quiet",
+	UrgentCallOncallPushWindowKey:                   "title_urgent_call_oncall_push_window_minutes",
+	UrgentCallOncallMinSeverityKey:                  "title_urgent_call_oncall_min_severity",
+	UrgentCallOncallTrustedSendersKey:               "title_urgent_call_oncall_trusted_senders",
+	UrgentCallOncallTrustedChatsKey:                 "title_urgent_call_oncall_trusted_chats",
+	UrgentCallAutoTighteningsKey:                    "title_urgent_call_auto_tightenings",
 }
 
 func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) assistantwire.Setting {
@@ -1183,6 +1303,14 @@ func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) 
 	case AgentBackgroundSearchKey:
 		entry.Title = i18n.T(lang, prefix+"title_agent_background_search")
 		entry.About = i18n.T(lang, prefix+"about_agent_background_search")
+	case UrgentCallOncallEnabledKey, UrgentCallOncallP0BreakQuietKey, UrgentCallOncallPushWindowKey,
+		UrgentCallOncallMinSeverityKey, UrgentCallOncallTrustedSendersKey, UrgentCallOncallTrustedChatsKey,
+		UrgentCallAutoTighteningsKey:
+		suffix := strings.ReplaceAll(strings.TrimPrefix(entry.Key, "assistant."), ".", "_")
+		entry.Title = i18n.T(lang, prefix+"title_"+suffix)
+		entry.About = i18n.T(lang, prefix+"about_"+suffix)
+		entry.Value = i18n.T(lang, prefix+"value_"+suffix)
+		return entry
 	default:
 		return entry
 	}

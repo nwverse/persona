@@ -290,10 +290,19 @@ only the prompt and the answer travel.
     `toolPermission: "strict"`, `allowNonWorkspaceAccess: false`, `disableSlashCommands: true`, `statusLine`/`title`
     disabled, and `permissions.deny` covering `command(*)`, `read_file(*)`, `write_file(*)`, `read_url(*)`,
     `execute_url(*)`, `mcp(*)`, and `unsandboxed(*)`), `--disable-slash-commands`, and `--input-format stream-json --output-format stream-json`
-    so the prompt is fed on stdin as a single NDJSON user turn. An isolated `HOME` inside the temporary directory symlinks
-    only read-only auth/runtime assets (`antigravity-oauth-token`, `installation_id`, `bin`, `builtin`, plus macOS
-    `Library/Keychains` when present; read-only copy fallback on Windows) so global `~/.gemini/config/` hooks/MCP are never
-    loaded and zero session files or SQLite rows are written to the user's real `~/.gemini/antigravity-cli/`.
+    so the prompt is fed on stdin as a single NDJSON user turn. Each run gets a fresh agy folder of its own inside the
+    temporary directory (deleted afterwards) that links only the sign-in files (`antigravity-oauth-token` and the unified
+    pair), `installation_id` and `builtin` (read-only copy fallback on Windows), so global `~/.gemini/config/` hooks,
+    MCP servers and skills and `~/.agents/skills` are never loaded and zero session files or SQLite rows are written to
+    the user's real `~/.gemini/antigravity-cli/`. agy gets the folder by flag and keeps the user's `HOME`: the hidden
+    top-level `--gemini_dir` for `agy -p`, `--gemini-dir` for `agy acp`; shell launchers get it on their command line
+    and pass it on, and the login shell, a wrapper's `$HOME` paths and the macOS keychain sign-in resolve as usual. Whether
+    an agy takes the flag is asked once per binary (path, mtime, size) or per shell launcher for an hour with
+    `agy acp --help` (`server/internal/node/agygeminidir`; at most 10 seconds and a quarter of the request's remaining
+    time, so a wrapper that hangs cannot use up the run's own time); an agy that does not list it, or refuses it at run time (`flags provided but not defined`, which
+    also drops the cached answer), gets the folder as `HOME/.gemini` under a replaced `HOME` (and `USERPROFILE` on
+    Windows) with a macOS `Library/Keychains` link, as before. The auto-updater stays off through
+    `AGY_CLI_DISABLE_AUTO_UPDATE=true`, so no `last_check.timestamp` is written ahead of time.
     When the installed `agy` advertises native per-session `systemPrompt.append` over `agy acp`, the node reuses
     on-demand isolated warm `agy acp` workers (`--include-default-customizations=false --disable-telemetry`, `mcpServers: []`,
     per-session `session/new._meta.antigravity.systemPrompt.append`, immediate per-session cleanup after `session/close`,
@@ -395,27 +404,37 @@ and undo. Settings clients use a full device credential and name the Manager in 
 ### Switch all models
 
 Settings › Models offers one **Switch all models** action when the inheritance catalog includes `switch_all: true`
-(both the Hub and the selected Manager support it). It changes the **defaults only**: the three everyday defaults
-(`assistant`, `agent.new`, `kb`), and on request the explicit overrides under them, the scheduled tasks' own model
-fields and the active profile's Agent presets. Uses that inherit follow without a write. Voice plugins, the
-independent review models and per-conversation picks are never written by the switch itself. The shared types and
-samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/model-switch-all/commands.json`.
+(both the Hub and the selected Manager support it). It changes the **defaults only**: the conversation and Agent
+defaults (`assistant`, `agent.new`), plus background processing (`kb`) only when opted in (`include_background`), and on
+request the explicit overrides under the defaults being switched, the scheduled tasks' own model fields and the active
+profile's Agent presets. Background processing (`kb` and any explicit overrides rooted under it such as `inbox.triage`,
+`agent.delegate`, `translate`, `meeting.minutes`, `owner_words.triage` and extension API purposes) stays unchanged by
+default because its high-frequency calls can trigger rate limits or risk controls on sign-in subscription launchers.
+Uses that inherit follow without a write. Voice plugins, the independent review models and per-conversation picks are
+never written by the switch itself. The shared types and samples live in `schema/wire/model-switch-all.schema.json` and
+`spec/fixtures/model-switch-all/commands.json`.
 
 - `GET /api/v1/model-config/switch-sources` lists the sources the switch can name, grouped as `launcher` (a launcher
   on your computers), `managed` (a launcher or channel added in Persona) and `api` (a direct API or extension
-  connection), with each source's models and thinking levels, and sets `balanced: true` when the Manager accepts
-  balanced-pool switches (`sources`). `health` comes from the provider's saved status only; nothing is probed.
+  connection), with each source's models and thinking levels, sets `balanced: true` when the Manager accepts
+  balanced-pool switches (`sources`), and sets `background_opt_in: true` when the Manager keeps background processing
+  (`kb`) unchanged by default and accepts `include_background` to opt in. `health` comes from the provider's saved status
+  only; nothing is probed.
 - `POST /api/v1/model-config/switch-all` takes `provider`, an optional `model` and `effort`, optional `sources`
   (2–3 distinct `{provider, model?, effort?}` entries with at least two launcher or managed sources for a balanced
-  pool), `include_overrides`, `include_tiers`, `tiers_mode`, `follow_defaults`, `clear_routine_overrides`, `dry_run`
+  pool), `include_background` (off by default; clients omit it unless the Manager advertises `background_opt_in: true`
+  and the user opts in, so older Managers decoding strictly with `RejectUnknownMembers` continue to work during rolling
+  upgrades, and older clients omitting it leave `kb` and `kb`-rooted overrides untouched),
+  `include_overrides`, `include_tiers`, `tiers_mode`, `follow_defaults`, `clear_routine_overrides`, `dry_run`
   and `expected_revision` from the inheritance catalog. It uses the same full device credential and `X-Persona-Manager`
   header as the override commands. Each target is checked the way a single edit is (the model ID, the final screening
-  binding, the connection) and then with the override reset's compatibility evaluator. A target that fails is listed in
-  `skipped` with a localized reason (`already_matches`, `incompatible`, `read_only`, `triage_in_use`,
-  `launcher_required`, `invalid_model`, `no_active_profile`, `balanced_kept`, `keeps_its_agent`, `pinned_direction`,
-  `pinned_conversation`). A default whose change would leave an inheriting use unable to run, or break a plugin that
-  needs information screening, is skipped rather than failing the switch. A dry run writes nothing and returns the
-  projected revision.
+  binding, the connection) and then with the override reset's compatibility evaluator. A target that fails or stays
+  excluded by default is listed in `skipped` with a localized reason (`already_matches`, `incompatible`, `read_only`,
+  `triage_in_use`, `launcher_required`, `invalid_model`, `no_active_profile`, `balanced_kept`, `background_kept`,
+  `keeps_its_agent`, `pinned_direction`, `pinned_conversation`). Even when `include_overrides` is on, explicit overrides
+  under `kb` stay skipped as `background_kept` unless `include_background` is also on. A default whose change would leave
+  an inheriting use unable to run, or break a plugin that needs information screening, is skipped rather than failing the
+  switch. A dry run writes nothing and returns the projected revision.
 - **Balanced pool mode (`sources`).** Omitting `sources` keeps the single-source switch unchanged. With 2–3 `sources`,
   each default and override takes the first compatible source in `sources`, and Agent presets (`include_tiers` is always
   included) become cross-family, remaining-quota-paced balanced pools (`ModelTier.Balanced`, `candidate_policy: pace`,
@@ -459,7 +478,9 @@ samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/mo
   Both also say each source's health (`health_note`) and remaining quota (`quota_left_percent`) where it is chosen,
   offer a Single source / Balanced pool mode switch when `switch-sources` advertises `balanced: true` (picking 2–3
   sources with at least two launchers or managed sources, showing the auto-created profile notice and balanced pool
-  candidates in the preview), offer an off-by-default "Also replace balanced pools" sub-option (`tiers_mode: "all"`,
+  candidates in the preview), show the off-by-default "Also switch background processing models" option only when
+  `switch-sources` advertises `background_opt_in: true` and omit `include_background` from the request JSON whenever it
+  is not supported or not opted in, offer an off-by-default "Also replace balanced pools" sub-option (`tiers_mode: "all"`,
   otherwise `keep_balanced`) under "Also switch the active profile's Agent presets" in single-source mode (enabled
   only when Agent presets are checked, omitted in Balanced pool mode, and noted in the preview when preset changes
   will replace balanced pools), fold out the preview's `conversations` with their role, model, pick `source` and
@@ -616,7 +637,12 @@ The assistant can read and change the four independently stored background API c
 
 To choose a provider, set `value` to an ID from `purpose.provider_ids`, as in
 `{"action":"set","key":"model_config.kb","value":"launcher.example"}`. A different provider clears the old model, effort,
-and permission mode, as in Model Settings. For `model_config.inbox.triage`, `model_config.agent.delegate`, and
+and permission mode, as in Model Settings. The same four groups also accept a sparse object
+`{"provider"?, "model"?, "effort"?}` with only the fields to change (#33251), for example
+`{"action":"set","key":"model_config.kb","value":{"provider":"launcher.example","model":"model-id","effort":"low"}}`;
+the provider may be omitted to tune model/effort on the current provider, and a named model must be in that provider's
+advertised model list while a named effort must be one the model advertises. The refusal lists the valid choices and
+creates no card. For `model_config.inbox.triage`, `model_config.agent.delegate`, and
 `model_config.translate`, `value: null` clears that row's model override and follows its default again. The phone card
 shows the effective model before and after the change. On approval, the manager rechecks the row revision,
 compatibility and the effective model the card showed.

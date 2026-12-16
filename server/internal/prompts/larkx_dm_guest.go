@@ -19,10 +19,13 @@ type LarkxDMGuestTurn struct {
 	// Workspace marks a scoped read-only research request: the guest receives the listed workspace_* tools.
 	Workspace      bool
 	WorkspaceTools []string
-	Projects       []LarkxDMGuestSource
-	Memories       []LarkxDMGuestSource
-	Published      []LarkxDMGuestSource
-	OwnerNote      string
+	// ReadOnlyTools marks the standard read-only hub tool tier (KB/task/todo/agent reads).
+	ReadOnlyTools     bool
+	ReadOnlyToolNames []string
+	Projects          []LarkxDMGuestSource
+	Memories          []LarkxDMGuestSource
+	Published         []LarkxDMGuestSource
+	OwnerNote         string
 }
 
 // HasContext tells the template whether any owner-selected material exists.
@@ -33,6 +36,22 @@ func (d LarkxDMGuestTurn) HasContext() bool {
 // RenderLarkxDMGuestTurn renders one isolated visitor turn.
 func RenderLarkxDMGuestTurn(d LarkxDMGuestTurn) string {
 	return render("assistant/larkx_dm_guest_turn", d)
+}
+
+// LarkxDMFullTurn is one visitor turn routed into an opt-in ordinary Persona conversation.
+type LarkxDMFullTurn struct {
+	Owner     string
+	Language  string
+	Max       int
+	RequestID string
+	Question  string
+	Empty     bool
+	OwnerNote string
+}
+
+// RenderLarkxDMFullTurn renders one full-session visitor turn.
+func RenderLarkxDMFullTurn(d LarkxDMFullTurn) string {
+	return render("assistant/larkx_dm_full_turn", d)
 }
 
 // LarkxDMReview is the cheap model's output-boundary review prompt.

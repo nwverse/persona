@@ -70,7 +70,7 @@ func (n *Node) assistantProfileSelection(ctx context.Context, id, launcher, aske
 		st, _ := n.state.get(id)
 		selected = st.ConfigDir
 		n.mu.Lock()
-		p := n.procs[id]
+		p := n.processes.Session(id)
 		n.mu.Unlock()
 		running := false
 		if p != nil {
@@ -294,7 +294,7 @@ func (n *Node) assistantAuthProfile(ctx context.Context, launcher, conversation,
 			selected = st.ConfigDir
 		}
 		n.mu.Lock()
-		p := n.procs[conversation]
+		p := n.processes.Session(conversation)
 		n.mu.Unlock()
 		running := false
 		if p != nil {
@@ -445,10 +445,13 @@ func (n *Node) legacyAssistantProfile(ctx context.Context, launcher string) (str
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := loginShell(ctx, localEnvironmentRead("CLAUDE_CONFIG_DIR", "__PERSONA_LEGACY_PROFILE__"))
+	killGroupOnCancel(cmd)
 	if out, err := cmd.Output(); err == nil {
 		if value, ok := markedLine(string(out), "__PERSONA_LEGACY_PROFILE__"); ok {
 			dir = value
 		}
+	} else if ctx.Err() != nil {
+		return "", ctx.Err()
 	}
 	if dir == "" {
 		return "default", nil

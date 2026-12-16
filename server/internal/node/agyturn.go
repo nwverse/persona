@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/node/agypromptnotice"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -36,14 +37,15 @@ func nextAgyPreviews(previous map[string]agyPreview, rows []proto.Session) map[s
 }
 
 type agyTurnEvidence struct {
-	inputDigest string
-	inputAt     time.Time
-	inputSeq    int
-	lastSeq     int
-	replyAt     time.Time
-	lastTextAt  time.Time
-	finalSeq    int
-	lastText    string
+	inputDigest  string
+	inputAt      time.Time
+	inputSeq     int
+	lastSeq      int
+	replyAt      time.Time
+	lastTextAt   time.Time
+	finalSeq     int
+	cancelledSeq int
+	lastText     string
 	// activity / activityAt / activityWords: the newest landed tool call no assistant text or new prompt came after
 	// (transcript.Activity's wording and transcript.ActivityWords' quoted words), for the row's step-level progress
 	// while a terminal agy writes its reply (#26900). Bounded where they are read, so a long call costs a line.
@@ -88,8 +90,10 @@ func classifyAgyTurnErrorKind(text string) string {
 // summarizeAgyTurn uses the same explicit inputs, visible assistant text, and trailing error steps as the pane history.
 // It also keeps the newest landed tool call the row shows as its activity, in transcript.Activity's wording.
 func summarizeAgyTurn(steps []agyStep) agyTurnEvidence {
-	var input, reply, final, turnErrStep *agyStep
+	steps = agyPrepareInputs(steps, nil)
+	var input, reply, final, turnErrStep, promptErrStep *agyStep
 	var afterWork, turnErrAfterWork, inCompactTurn bool
+	var cancelledSeq int
 	var out agyTurnEvidence
 	// activity is the newest tool call no assistant text or new prompt came after (as transcript.trackActivity keeps
 	// LastTool): a reported step lands within the list's next pass, without any polling of its own. Only the call
@@ -105,22 +109,42 @@ func summarizeAgyTurn(steps []agyStep) agyTurnEvidence {
 			// A system wake or a new input invalidates earlier terminal turn evidence.
 			// A standalone /compact command keeps the prior reply preview intact, including if agy emits a
 			// post-checkpoint PLANNER_RESPONSE inside the /compact turn.
-			if (step.Source == "" || step.Source == "USER_EXPLICIT") && isAgyCompactCommand(agyUserText(step.Content)) {
+			text := agyUserText(step.Content)
+			explicit := step.Source == "" || step.Source == "USER_EXPLICIT"
+			if explicit && step.Steered && !isAgyCompactCommand(text) {
+				if step.PromptNotice != nil && step.PromptNotice.Err() != nil && strings.TrimSpace(step.PromptNotice.Err().TurnError()) != "" {
+					promptErrStep = step
+				}
+				continue
+			}
+			if explicit && isAgyCompactCommand(text) {
 				inCompactTurn = true
-				input, final, turnErrStep = step, nil, nil
+				input, final, turnErrStep, promptErrStep, cancelledSeq = step, nil, nil, nil, 0
 				afterWork, turnErrAfterWork = false, false
 				clearActivity()
 				continue
 			}
 			inCompactTurn = false
-			input, reply, final, turnErrStep = nil, nil, nil, nil
+			input, reply, final, turnErrStep, promptErrStep, cancelledSeq = nil, nil, nil, nil, nil, 0
 			afterWork, turnErrAfterWork = false, false
 			clearActivity()
-			if step.Source == "" || step.Source == "USER_EXPLICIT" {
+			if explicit {
 				input = step
+				if step.PromptNotice != nil && step.PromptNotice.Err() != nil && strings.TrimSpace(step.PromptNotice.Err().TurnError()) != "" {
+					promptErrStep = step
+				}
 			}
 		case "PLANNER_RESPONSE":
-			final, turnErrStep, turnErrAfterWork = nil, nil, false
+			final, turnErrStep, turnErrAfterWork, cancelledSeq = nil, nil, false, 0
+			if failure := agypromptnotice.PlannerFailure(step.Status, step.Error, step.Content); failure.Kind() != "" {
+				clearActivity()
+				if failure.Kind() == agypromptnotice.FailureError {
+					turnErrStep, turnErrAfterWork = step, afterWork
+				} else {
+					cancelledSeq = step.seq
+				}
+				continue
+			}
 			if strings.TrimSpace(step.Content) != "" {
 				if !inCompactTurn {
 					reply = step
@@ -141,16 +165,17 @@ func summarizeAgyTurn(steps []agyStep) agyTurnEvidence {
 				actStep, actCall = step, call
 			}
 		case "GENERIC":
-			final = nil
+			final, cancelledSeq = nil, 0
 			afterWork = true
 		case "ERROR_MESSAGE":
 			final = nil
+			clearActivity()
 			if isAgyCancelledErrorStep(*step) || isAgyInterruptedStep(*step) {
+				cancelledSeq = step.seq
 				continue
 			}
 			turnErrStep = step
 			turnErrAfterWork = afterWork
-			clearActivity() // an error's words came after the call
 		case "SYSTEM_MESSAGE":
 			final = nil
 		case "CHECKPOINT":
@@ -172,6 +197,13 @@ func summarizeAgyTurn(steps []agyStep) agyTurnEvidence {
 			out.lastTextAt = edited
 		}
 	}
+	if turnErrStep == nil && promptErrStep != nil {
+		e := promptErrStep.PromptNotice.Err()
+		turnErrStep = &agyStep{Error: e.TurnError(), TurnError: &agyStepTurnError{TurnError: e.TurnError(),
+			TurnErrorKind: e.TurnErrorKind(), TurnErrorCode: e.TurnErrorCode(), TurnErrorResetsAt: e.TurnErrorResetsAt(),
+			TurnErrorAfterWork: e.TurnErrorAfterWork(), TurnErrorResumes: e.TurnErrorResumes()}}
+		turnErrAfterWork = afterWork
+	}
 	if turnErrStep != nil {
 		out.noteTurnError(turnErrStep, turnErrAfterWork)
 	}
@@ -184,6 +216,7 @@ func summarizeAgyTurn(steps []agyStep) agyTurnEvidence {
 		out.replyAt, _ = time.Parse(time.RFC3339Nano, final.CreatedAt)
 		out.finalSeq = final.seq
 	}
+	out.cancelledSeq = cancelledSeq
 	return out
 }
 
@@ -266,25 +299,15 @@ func (n *Node) applyAgyTurnEvidence(s *proto.Session, conversation string, turn 
 	s.LastText = turn.lastText
 	n.applyAgyActivity(s, turn)
 	if s.Status != proto.StatusWorking && (turn.turnError != "" || turn.turnErrorKind != "") {
-		if s.TurnError == "" {
-			s.TurnError = turn.turnError
-		}
-		if s.TurnErrorKind == "" {
-			s.TurnErrorKind = turn.turnErrorKind
-		}
-		if s.TurnErrorCode == "" {
-			s.TurnErrorCode = turn.turnErrorCode
-		}
+		s.TurnError = firstNonEmpty(s.TurnError, turn.turnError)
+		s.TurnErrorKind = firstNonEmpty(s.TurnErrorKind, turn.turnErrorKind)
+		s.TurnErrorCode = firstNonEmpty(s.TurnErrorCode, turn.turnErrorCode)
 		if s.TurnErrorResetsAt == nil && turn.turnErrorResetsAt != nil {
 			t := *turn.turnErrorResetsAt
 			s.TurnErrorResetsAt = &t
 		}
-		if !s.TurnErrorAfterWork {
-			s.TurnErrorAfterWork = turn.turnErrorAfterWork
-		}
-		if !s.TurnErrorResumes {
-			s.TurnErrorResumes = turn.turnErrorResumes
-		}
+		s.TurnErrorAfterWork = s.TurnErrorAfterWork || turn.turnErrorAfterWork
+		s.TurnErrorResumes = s.TurnErrorResumes || turn.turnErrorResumes
 	}
 	n.mu.Lock()
 	report := n.agyReports[s.PaneID]
@@ -296,7 +319,7 @@ func (n *Node) applyAgyTurnEvidence(s *proto.Session, conversation string, turn 
 	}
 	switch s.Status {
 	case proto.StatusWorking:
-		s.NativeTurnVerified = report.event == "PreInvocation" && turn.finalSeq <= report.invocationSteps
+		s.NativeTurnVerified = report.event == "PreInvocation" && turn.finalSeq <= report.invocationSteps && turn.cancelledSeq <= report.invocationSteps
 	case proto.StatusDone:
 		s.NativeTurnVerified = report.event == "Stop" && report.settled && turn.finalSeq > report.invocationSteps &&
 			!turn.replyAt.IsZero() && !turn.replyAt.After(report.at)

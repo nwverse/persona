@@ -14,6 +14,34 @@ import (
 
 const draftMax = 3000
 
+// ReplyCallBySession handles larkx_guest_reply from an opt-in full Persona session backed by a DM record.
+func (s *Service) ReplyCallBySession(ctx context.Context, session, name string, args json.RawMessage) proto.ToolResult {
+	if name != ReplyTool {
+		return proto.TextResult("unknown tool "+name, true)
+	}
+	if session == "" || s.host == nil {
+		return proto.TextResult("no waiting private-chat request", true)
+	}
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	if err := b.load(ctx, s.host); err != nil {
+		b.mu.Unlock()
+		return proto.TextResult("reply unavailable", true)
+	}
+	var k string
+	for rk, rec := range b.records {
+		if rec != nil && rec.FullSession && rec.SessionID == session {
+			k = rk
+			break
+		}
+	}
+	b.mu.Unlock()
+	if k == "" {
+		return proto.TextResult("no waiting private-chat request", true)
+	}
+	return s.ReplyCall(ctx, k, session, name, args)
+}
+
 // ReplyCall is the guest's only tool. It reviews before any transport call. Shadow records a draft, all_confirm and
 // sensitive auto drafts raise an owner decision, and request/session state makes delivery idempotent.
 func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args json.RawMessage) proto.ToolResult {
@@ -81,6 +109,8 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 	if questionreview := reviewRules(question); questionreview.Action == "confirm" && review.Action == "allow" {
 		review = reviewDecision{Action: "confirm", Reason: "sensitive_question_" + questionreview.Reason}
 	}
+	// reviewPolicy "rules" is the configurable no-model path: regex rules remain the floor. "model_and_rules" also
+	// runs the cheap review model; the phase-two small-model output filter hooks into reviewModel below.
 	if mode == "auto" && review.Action == "allow" && reviewPolicy == "model_and_rules" {
 		modelreview, err := s.reviewModel(ctx, question, text)
 		if err != nil {

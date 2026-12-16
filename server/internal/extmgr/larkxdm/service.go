@@ -38,6 +38,9 @@ type config struct {
 	memory           []string
 	mainSummaries    []string
 	ownerNote        string
+	visitorRules     []visitorRule
+	readonlyTools    bool
+	fullSession      bool
 	review           string
 	reviewError      string
 	hourly           int
@@ -47,6 +50,13 @@ type config struct {
 	idleHours        int
 	workspaceEnabled bool
 	workspaceGrants  []workspaceGrant
+}
+
+// visitorRule is one sender+chat-specific rules text. An empty Chat matches every direct chat of that sender.
+type visitorRule struct {
+	Sender string `json:"sender_id"`
+	Chat   string `json:"chat_id"`
+	Rules  string `json:"rules"`
 }
 
 type descriptor struct {

@@ -15,11 +15,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/actionbatch"
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	"github.com/nwverse/persona/server/internal/assistant/checkpointfork"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
@@ -35,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
@@ -86,7 +90,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	if s.storeFn.Load() != nil {
 		cfg = s.settings(ctx)
 	}
-	tools := prompts.WireTools(toolNames, cfg.collaborationRolesOn())
+	tools := prompts.WireToolsWithWorkspaceFork(toolNames, cfg.collaborationRolesOn(), cfg.workspaceCheckpointRewindOn())
 	for i := range tools {
 		switch {
 		case tools[i].Name == "task_plan" && s.poolsOn():
@@ -97,6 +101,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 			tools[i].Description, tools[i].InputSchema = tr.Description, tr.InputSchema
 		}
 	}
+	tools = append(tools, toolsNamed(actionbatchhost.Tools())...)
 	// The history importer's tools are listed while its module is in the build and switched on. The importer's own
 	// readiness is not a listing gate: a module that is on but not started yet still owns these names, and a call
 	// before it starts answers its own module-state refusal.
@@ -106,7 +111,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	if ownerReplyApprovalOn(cfg) {
 		tools = append(tools, toolsNamed([]string{ownerActionPrepareTool})...)
 	}
-	tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run", "todo_evidence_add"})...)
+	tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack"})...)
 	tools = append(tools, toolsNamed(toolfold.TaskKernelToolNames)...)
 	if s.urgentcall().On(ctx) {
 		tools = append(tools, toolsNamed([]string{"urgent_call"})...)
@@ -223,7 +228,8 @@ func (s *Service) appTool(ctx context.Context, app string, call ToolCall, args j
 	return res
 }
 
-func (s *Service) runTool(ctx context.Context, machine, self, name string, args json.RawMessage) (string, error) {
+func (s *Service) runTool(ctx context.Context, machine, self, name string, args json.RawMessage) (res string, err error) {
+	defer func() { s.tasks.sendFailures.ObserveToolCall(self, name, args, res, err, time.Now()) }()
 	if slices.Contains(healthToolNames, name) && s.agentCallerSpace(ctx, machine, self) != SpaceHealth {
 		return "", errors.New(name + " is only available in a known Health conversation")
 	}
@@ -246,6 +252,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.knowledge.HistoryTool(ctx, name, args)
 	}
 	switch name {
+	case checkpointfork.ToolName:
+		return s.checkpointFork().Tool(ctx, machine, self, args)
 	case "decision_record", "decisions_query":
 		return s.toolEntries(ctx, machine, self, name, args)
 	case "rulebook_read":
@@ -266,6 +274,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolAskUser(ctx, machine, self, args)
 	case "ask_user_withdraw":
 		return s.toolAskUserWithdraw(ctx, machine, self, args)
+	case actionbatch.Tool:
+		if s.isInboxOrigin(ctx, machine, self, false) {
+			return "", errors.New("Inbox cannot propose external sends")
+		}
+		return s.fleet.batchDelivery.Propose(ctx, s.lang(ctx), machine, self, args, s.devs, s.nodeCall, s.waitInteraction)
 	case ownerActionPrepareTool:
 		return s.toolOwnerActionPrepare(ctx, machine, self, args)
 	case "view_show", "view_update", "view_get":
@@ -710,7 +723,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				if strings.TrimSpace(a.ResumeTodoID) != "" {
 					return "", errors.New("todo_id on agent_send only works with resume: send again with resume true and resume_why")
 				}
-				return "", stoppedRefusal(c)
+				return "", taskapp.StoppedRefusal(agentLabel(c))
 			}
 			resume = cleanWhy(a.ResumeWhy)
 			if resume == "" && s.modelLedOrchestration(ctx) {
@@ -1087,45 +1100,18 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", waitErr
 		}
 		var a struct {
-			Machine           string             `json:"machine"`
-			Cwd               string             `json:"cwd"`
-			Workspace         *TaskWorkspace     `json:"workspace"`
-			Prompt            string             `json:"prompt"`
-			TodoID            string             `json:"todo_id"`
-			AgentNotes        []string           `json:"agent_notes"`
-			DistinctFrom      []TaskDistinctFrom `json:"distinct_from"`
-			SkipProjectMemory bool               `json:"skip_project_memory"`
-			ModelAliases      proto.ModelAliases `json:"model_aliases"`
-			Launcher          string             `json:"launcher"`
-			Runtime           string             `json:"runtime"`
-			Channel           string             `json:"channel"`
-			Model             string             `json:"model"`
-			Effort            string             `json:"effort"`
-			Speed             string             `json:"speed"`
-			Capability        string             `json:"capability"`
-			PermissionMode    string             `json:"permission_mode"`
-			Tier              string             `json:"tier"`
-			Pool              string             `json:"pool"`
-			Host              string             `json:"host"` // agy (the Antigravity companion) or an engine host; "": the hub's choice (start_host.go)
-			Worktree          struct {
-				Branch string `json:"branch"`
-			} `json:"worktree"`
-			Ultracode bool   `json:"ultracode"`
-			AgyMode   string `json:"agy_mode"`
-			// Attachments: the user's pictures and files, by their paths on this conversation's computer (#2437).
-			Attachments []string `json:"attachments"`
-			// SecretEnv: environment variables the Agent gets from secret providers, by reference, after the user
-			// approves on the phone (secret_handoff.go).
-			SecretEnv map[string]string `json:"secret_env"`
-			// RolePipeline: start this Agent as the first stage of a collaboration-role pipeline. The Agent's first
-			// prompt is that stage's prompt; the durable document is written once the Agent is linked.
-			RolePipeline *assistantwire.RolePipelinePlanSpec `json:"role_pipeline"`
+			assistantwire.AgentStartInput
+			DistinctFrom []TaskDistinctFrom `json:"distinct_from"`
 		}
 		if err := checkSecretEnvArg(args); err != nil {
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", errors.New("invalid agent_start arguments; no agent was started")
+		}
+		grant, err := readAccess(s).Grant(ctx, s.canonical(machine), self, true, a.ReadScopes)
+		if err != nil {
+			return "", err
 		}
 		if err := a.ModelAliases.Validate(); err != nil {
 			return "", err
@@ -1147,11 +1133,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		a.Pool = strings.TrimSpace(a.Pool)
 		var rolePipeline *assistantwire.RolePipelineStartRequest
 		if a.RolePipeline != nil && a.RolePipeline.Enabled && s.rolePipelineOn(ctx) {
-			in, enabled := rolePipelineStartRequest(a.RolePipeline, s.collaborationRoles(ctx))
+			in, enabled := rolepipeline.StartRequest(a.RolePipeline, s.collaborationRoles(ctx))
 			if enabled {
-				preview, err := normalizeRolePipeline("agent-start", a.Prompt, in, maxReworkRoundsOf(s.settings(ctx)), time.Now(), s.collaborationRoles(ctx))
+				preview, err := rolepipeline.Normalize("agent-start", a.Prompt, in, maxReworkRoundsOf(s.settings(ctx)), time.Now(), s.collaborationRoles(ctx))
 				if err != nil {
 					return "", fmt.Errorf("the role pipeline is not valid; no agent was started: %w", err)
+				}
+				if preview.Stages[0].PersonalAgent != nil {
+					return "", errors.New("use a task plan or the task pipeline to start with a personal Agent; no terminal was started")
 				}
 				a.Prompt = preview.Stages[0].Prompt
 				rolePipeline = &in
@@ -1162,11 +1151,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return "", err
 		}
-		targetTodo, err := s.resolveAgentStartTodo(ctx, self, a.TodoID, a.Prompt)
+		targetTodo, err := s.resolveAgentStartTodo(ctx, self, string(a.TodoID), a.Prompt)
 		if err != nil {
 			return "", err
 		}
-		a.TodoID = targetTodo.ID
 		intent.TodoID = targetTodo.ID
 		if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, []PlanTask{intent}, s.modelLedOrchestration(ctx)); err != nil {
 			return "", err
@@ -1217,7 +1205,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
 		a.Cwd = proto.ExpandHome(a.Cwd, am.Home)
-		if !dispatch.spaceWorkspace() && !dispatch.scratchWorkspace() && assistantWorkspace(am, a.Cwd) {
+		if !dispatch.spaceWorkspace() && !dispatch.scratchWorkspace() && s.agentWorkdirBlocked(ctx, am, a.Cwd) {
 			return "", i18n.Err("rpc-errors.agent_assistant_workspace")
 		}
 		if dispatch.spaceWorkspace() || dispatch.scratchWorkspace() {
@@ -1252,9 +1240,29 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		decision := newPlacement(am.ID, "enforce")
 		ctx = context.WithValue(ctx, placementKey{}, decision)
 		var fit models.StartAgent
-		resolved, tierChoice, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
+		req := models.LaunchResolveReq{
 			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, DirectionID: s.callerDirection(ctx, self), Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},
-		})
+		}
+		resolved, tierChoice, err := s.models().ResolveLaunch(ctx, req)
+		// Resolve a failed default on the actual destination before confirmation.
+		// Never use the failed pair itself when no suitable machine was found.
+		note := ""
+		if failed := models.HealthBlockedLauncher(err); failed != "" && draftIn.Launcher == "" && a.Pool == "" && !dispatch.spaceWorkspace() {
+			admCfg := s.admissionSettings(ctx)
+			if alt, why, moved := s.models().HealthDetour(ctx, am, failed, func(cand Device) bool {
+				if key, args, err := admissionline.CheckTaskDedicatedMachine(firstNonEmpty(cand.Name, cand.ID), admCfg, cand.ID, s.canonical, nil); err != nil {
+					s.placementHit(ctx, cand.ID, key, args)
+					return false
+				}
+				return true
+			}); moved {
+				decision.markPending(alt.ID)
+				a.Cwd, am, note = models.Rehome(a.Cwd, am, alt), alt, why
+				req.Draft.Machine, req.Draft.Workdir = am.ID, a.Cwd
+				resolved, tierChoice, err = s.models().ResolveLaunch(ctx, req)
+			}
+		}
+		decision.Reason = note
 		if err != nil {
 			if len(decision.candidate(am.ID).Hits) > 0 {
 				decision.ReasonKey = "launcher_missing"
@@ -1263,6 +1271,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
+		resolved.DelegatedReadScopes = grant
 		tier := resolved.Preset
 		if err := checkAliasAgent(a.ModelAliases, fit); err != nil {
 			return "", err
@@ -1305,11 +1314,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.AgyMode != "" && fit.Agent == agentprompt.Antigravity {
 			where += " · agy_mode=" + a.AgyMode
 		}
-		// A managed Space worker on the Space host stays inside that Space and inherits its categories: the owner's
+		// A Space worker on the Space host stays inside that Space and inherits its categories: the owner's
 		// current request is the confirmation, so do not ask again. Another computer, another Space and every outward
 		// send keep the existing boundary check.
-		internalSpaceStart := dispatch.spaceWorkspace() && callerSpace != "" && dispatch.Workspace != nil &&
-			dispatch.Workspace.Space == callerSpace && s.canonical(am.ID) == s.canonical(dispatch.Machine) &&
+		ownManaged := dispatch.spaceWorkspace() && dispatch.Workspace.Space == callerSpace
+		ownWorkdir := (dispatch.Workspace == nil || dispatch.Workspace.Mode == workspaceNone) && s.spaceSlugAt(ctx, am, a.Cwd) == callerSpace
+		internalSpaceStart := callerSpace != "" && (ownManaged || ownWorkdir) && s.canonical(am.ID) == s.canonical(dispatch.Machine) &&
 			s.canonical(am.ID) == s.canonical(machine) && s.verifiedOwnerRequestTurn(ctx, machine, self)
 		if !internalSpaceStart {
 			target := ""
@@ -1346,40 +1356,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Ultracode {
 			params["ultracode"] = true
 		}
-		// A launcher that failed its health check here runs on a machine where it works (launcher_health_check.go).
 		picked := gated
 		launcher := s.models().StartLauncher(ctx, picked)
-		alt, note, moved := am, "", false
-		if a.Pool == "" && !proto.IsAgyAccountLauncher(launcher) {
-			admCfg := s.admissionSettings(sctx)
-			alt, note, moved = s.models().HealthDetour(ctx, am, launcher, func(cand Device) bool {
-				if key, args, err := admissionline.CheckTaskDedicatedMachine(firstNonEmpty(cand.Name, cand.ID), admCfg, cand.ID, s.canonical, nil); err != nil {
-					s.placementHit(ctx, cand.ID, key, args)
-					return false
-				}
-				return true
-			})
-		}
-		decision.Reason = note
-		if moved {
-			decision.markPending(alt.ID)
-			a.Cwd = models.Rehome(a.Cwd, am, alt)
-			params["cwd"], am = a.Cwd, alt
-			detourDraft := draftIn
-			detourDraft.Machine, detourDraft.Workdir = alt.ID, a.Cwd
-			reResolved, rePick, rerr := s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
-				Draft: detourDraft, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, Target: &alt, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},
-			})
-			if rerr != nil {
-				return "", fmt.Errorf("%w; no agent was started", rerr)
-			}
-			if !resolved.SameExplicitChoices(reResolved) {
-				return "", fmt.Errorf("detour computer %s cannot preserve explicit launch choices; no agent was started", alt.Name)
-			}
-			resolved, tierChoice = reResolved, rePick
-			picked = cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
-			prompt = s.withRoleInstruction(ctx, fit.Agent, a.Prompt, tierChoice)
-		}
 		s.models().ApplyResolvedToParams(sctx, resolved, params)
 		companion := resolved.Host == "companion" && strings.TrimSpace(a.Host) == ""
 		prompt = agentprompt.ApplyAgyMode(fit.Agent, a.AgyMode, prompt)
@@ -1450,7 +1428,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if s.settings(sctx).NotesEnabled() && self != "" {
 			if _, guest, err := s.guestOf(sctx, machine, self); err == nil && !guest {
-				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, a.TodoID, a.AgentNotes, params["prompt"].(string))
+				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, targetTodo.ID, a.AgentNotes, params["prompt"].(string))
 			}
 		}
 		// The user's attachments, after any detour: to the machine the agent starts on (#2437).

@@ -647,13 +647,7 @@ func askConversations(t *testing.T, s *Service, method, params string, out any) 
 	return json.Unmarshal(b, out)
 }
 
-func convCode(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
-}
+func convCode(err error) string { return codeOf(err) }
 
 // conversationSwitchTestSettle waits until no sweep goroutine is advancing a conversation, so a test can change
 // logicalSwitchPrepareLimit without racing one.
@@ -681,6 +675,10 @@ type memConvSwitchTerminalStore struct {
 	feedMu   sync.Mutex
 	feedByID map[string]db.FeedRow
 	feed     map[string][]db.FeedRow
+}
+
+func (s *memConvSwitchTerminalStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	return s.Store.(*memStore).UpdateSetting(ctx, key, edit)
 }
 
 func (m *memConvSwitchTerminalStore) AppendFeed(_ context.Context, row db.FeedRow) error {
@@ -1399,8 +1397,8 @@ func newNoticeBus(t *testing.T, s *Service) *noticeBus {
 
 func (n *noticeBus) hello() {
 	n.t.Helper()
-	n.b.client.OnConnecting()
-	if err := n.b.onHello(json.RawMessage(`{}`)); err != nil {
+	_, hello := n.b.client.OnConnecting()
+	if err := hello(json.RawMessage(`{}`)); err != nil {
 		n.t.Fatal(err)
 	}
 }

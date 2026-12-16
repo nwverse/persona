@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 // A slow shell and a delayed CLI acknowledgment must not trip the startup deadline.
@@ -23,10 +24,7 @@ func TestAssistantColdStartSlowShell(t *testing.T) {
 	f := cliTest(t)
 	writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), `if [[ "$ZSH_EXECUTION_STRING" = *'__PERSONA_ASSISTANT_SHELL_READY__'* ]]; then echo 'shell plugin initialization' >&2; sleep 12; fi`+"\n")
 	script := strings.Replace(fakeCLI, "while IFS= read -r line; do", "sleep 4\nwhile IFS= read -r line; do", 1)
-	writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script)
-	if err := os.Chmod(filepath.Join(os.Getenv("HOME"), "bin", "claude"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script, 0o700)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -84,7 +82,7 @@ fi
 fi
 `
 	// The new profile's sign-in check runs claude auth status as an assistant (#14458): answer it before counting starts.
-	writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLIAuthStatus+prefix+fakeCLI)
+	fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLIAuthStatus+prefix+fakeCLI, 0o700)
 	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", text, nil, "acceptEdits", "high", cliExec())
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +120,7 @@ func TestAssistantColdStartTimeoutStages(t *testing.T) {
 				script = "echo '{\"type\":\"system\",\"subtype\":\"init\"}'\n" + script
 			}
 			// As in testAssistantColdStartControlTimeoutRetries: the sign-in check is no start.
-			writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLIAuthStatus+script)
+			fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLIAuthStatus+script, 0o700)
 			_, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "acceptEdits", "high", cliExec())
 			var re *rpc.Error
 			if !errors.As(err, &re) || re.Code != "assistant_control_failed" {
@@ -160,7 +158,7 @@ func TestAssistantColdStartTimeoutStages(t *testing.T) {
 
 // Stopping an assistant during interactive-shell initialization must kill the shell rather than send SIGTERM alone:
 // interactive zsh/bash ignore SIGTERM, so a dying rc-file child would let the shell continue and launch claude after
-// stop(). And connection-end / fixture cleanup must wait for already-retired processes too, not only n.procs.
+// stop(). And connection-end / fixture cleanup must wait for already-retired processes too, not only the process directory.
 func TestAssistantColdStartStopLeavesNoLateWriter(t *testing.T) {
 	t.Run("shell_init_stop_does_not_launch_claude", func(t *testing.T) {
 		f := cliTest(t)
@@ -174,7 +172,7 @@ func TestAssistantColdStartStopLeavesNoLateWriter(t *testing.T) {
 			`if [[ "$ZSH_EXECUTION_STRING" = *'__PERSONA_ASSISTANT_SHELL_READY__'* ]]; then echo shell >> "$CLI_FAKE_DIR/shell-starts"; sleep 30; fi`+"\n")
 		script := fakeCLIAuthStatus +
 			"if [ \"$PERSONA_ASSISTANT\" = 1 ]; then echo start >> \"$CLI_FAKE_DIR/starts\"; echo late > late-write; fi\nread line\nsleep 30\n"
-		writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script)
+		fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script, 0o700)
 
 		cwd := t.TempDir()
 		_, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "hello", nil, "acceptEdits", "high", cliExec())
@@ -226,7 +224,7 @@ while IFS= read -r line; do
 done
 while :; do sleep 0.05; done
 `
-		writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script)
+		fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script, 0o700)
 
 		cwd := t.TempDir()
 		id, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "hello", nil, "acceptEdits", "high", cliExec())
@@ -239,7 +237,7 @@ while :; do sleep 0.05; done
 			t.Fatal("missing running process")
 		}
 
-		// Retire p via stopAssistantProcess (removes it from n.procs before it exits).
+		// Retire p via stopAssistantProcess (removes it from the process directory before it exits).
 		f.n.stopAssistantProcess(id)
 
 		// Connection-end shutdown must still wait for the retired process to finish exiting.
@@ -409,7 +407,7 @@ func TestAssistantPreStartDeadlineRefusesWithoutStarting(t *testing.T) {
 	}{{"no_settings_deadline", "", "", false}, {"with_settings_deadline", "acceptEdits", "high", false}, {"pre_start_canceled", "", "", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := cliTest(t)
-			writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+slowAuth)
+			fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+slowAuth, 0o700)
 			if _, err := f.n.keptProbe(context.Background(), "claude"); err != nil {
 				t.Fatal(err)
 			}
@@ -463,6 +461,10 @@ func TestAssistantControlPastDeadlineKeepsStage(t *testing.T) {
 	if _, err := p.controlAnswer(cancelled, map[string]any{"subtype": "set_permission_mode"}); err != context.Canceled {
 		t.Fatalf("cancelled = %#v", err)
 	}
+	n := codexTestNode(t)
+	if _, err := n.spawnClaudeWith("conv-cancel", t.TempDir(), "claude", false, false, spawnRound{}, modelExecution{StartupContext: cancelled}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("spawnClaudeWith with canceled StartupContext = %v, want context.Canceled", err)
+	}
 }
 
 func TestAssistantColdStartRoundFallbackKeepsRequestedSettings(t *testing.T) {
@@ -480,7 +482,7 @@ func TestAssistantColdStartRoundFallbackKeepsRequestedSettings(t *testing.T) {
   exit 0 ;;
 esac
 ` + fakeCLI
-	writeFile(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script)
+	fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script, 0o700)
 	out := sendRound(t, n, "timeout-round")
 	if out["context"] != roundKept || out["why"] != roundWhyStartFailed {
 		t.Fatalf("round fallback = %v", out)

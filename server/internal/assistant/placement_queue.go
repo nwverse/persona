@@ -16,10 +16,12 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -884,24 +886,16 @@ func (s *Service) assignPendingPlacementWith(
 		return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
 	}
 	resolvedLauncher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
+	if mode := dispatchcap.TaskWorkspaceMode(candidate.Capability, resolved, candidate.CallerPermission, candidate.Readonly); mode != "" && !candidate.preservePermission {
+		candidate.Permission, candidate.preservePermission = mode, true
+	}
 	configuredMode := resolved.ConfiguredLegacyMode()
 	if !candidate.preservePermission {
 		if candidate.CallerPermission != nil {
 			candidate.Permission = *candidate.CallerPermission
 			candidate.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 		}
-		switch {
-		case candidate.Readonly:
-			if fit.AllowAll() {
-				candidate.Permission = "bypassPermissions"
-			}
-		case configuredMode != "" && fit.SupportsPermissionMode(configuredMode):
-			if candidate.Permission == "" {
-				candidate.Permission = configuredMode
-			}
-		case fit.AllowAllOver(candidate.Permission):
-			candidate.Permission = "bypassPermissions"
-		}
+		candidate.Permission = dispatchcap.TaskDefault(fit, candidate.Readonly, candidate.Permission, configuredMode, nil)
 	}
 	takesModes := models.StartTakesModes(fit.Agent)
 	if !takesModes {
@@ -1023,7 +1017,7 @@ func (s *Service) assignPendingPlacementWith(
 	casResult := "not_pending"
 	currentVersion := 0
 	currentMachine := ""
-	if err := s.patchPlanTask(ctx, planID, idx, func(live *PlanTask) {
+	applyPatch := func(live *PlanTask) {
 		if live.TodoID != pt.TodoID {
 			casResult = "not_found"
 			return
@@ -1043,22 +1037,11 @@ func (s *Service) assignPendingPlacementWith(
 			return
 		}
 		wasRetry = live.Queue.Retry
-		live.Machine = candidate.Machine
-		live.ForceMachine = candidate.ForceMachine
-		live.ForceReason = candidate.ForceReason
-		live.Cwd = candidate.Cwd
-		live.Repo = candidate.Repo
-		live.Workspace = candidate.Workspace
-		live.WorkspaceResolved = candidate.WorkspaceResolved
-		live.WorkspaceInferred = candidate.WorkspaceInferred
-		live.Launcher = candidate.Launcher
-		live.Model = candidate.Model
-		live.Effort = candidate.Effort
-		live.Speed = candidate.Speed
-		live.Tier = candidate.Tier
-		live.Permission = candidate.Permission
-		live.Why = candidate.Why
-		live.Placement = pl
+		live.Machine, live.ForceMachine, live.ForceReason = candidate.Machine, candidate.ForceMachine, candidate.ForceReason
+		live.Cwd, live.Repo, live.Workspace = candidate.Cwd, candidate.Repo, candidate.Workspace
+		live.WorkspaceResolved, live.WorkspaceInferred = candidate.WorkspaceResolved, candidate.WorkspaceInferred
+		live.Launcher, live.Model, live.Effort, live.Speed, live.Tier = candidate.Launcher, candidate.Model, candidate.Effort, candidate.Speed, candidate.Tier
+		live.Permission, live.Why, live.Placement = candidate.Permission, candidate.Why, pl
 		if blocked {
 			q := s.blockerWaitQueue(ctx, readiness.refs())
 			q.Retry = wasRetry
@@ -1069,7 +1052,33 @@ func (s *Service) assignPendingPlacementWith(
 			live.Queue = nil
 		}
 		casResult = "ok"
-	}); err != nil {
+	}
+	if !candidate.OwnerStarted {
+		var patchErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			revBlocked, standingRev, revErr := standingRevocationBlocksTask(ctx, s, candidate)
+			if revErr != nil {
+				return nil, fmt.Errorf("read standing authorizations: %w", revErr)
+			}
+			if revBlocked {
+				return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "standing_revoked",
+					err: errors.New("standing authorization was revoked for this computer and directory; owner confirmation is required")}
+			}
+			casResult = "not_pending"
+			patchErr = s.patchPlanTaskWithStandingRevision(ctx, planID, idx, standingRev, applyPatch)
+			if errors.Is(patchErr, db.ErrSettingRevisionConflict) {
+				if attempt == 0 {
+					continue
+				}
+				return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "standing_revoked",
+					err: errors.New("standing authorizations changed during placement; owner confirmation is required")}
+			}
+			break
+		}
+		if patchErr != nil {
+			return nil, patchErr
+		}
+	} else if err := s.patchPlanTask(ctx, planID, idx, applyPatch); err != nil {
 		return nil, err
 	}
 	switch casResult {

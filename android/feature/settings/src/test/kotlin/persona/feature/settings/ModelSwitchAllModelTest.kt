@@ -3,6 +3,7 @@ package persona.feature.settings
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
+import persona.core.contracts.JsonCodec
 import persona.core.contracts.api.ModelRestoreOutcome
 import persona.core.contracts.generated.*
 
@@ -28,6 +29,8 @@ class ModelSwitchAllModelTest {
         assertFalse(apply.dryRun)
         assertEquals("rev-1", apply.expectedRevision)
         assertEquals(false, apply.followDefaults)
+        assertNull(apply.includeBackground)
+        assertFalse(JsonCodec.encodeToString(ModelSwitchAllRequest.serializer(), apply).contains("include_background"))
         assertEquals(false, apply.includeOverrides)
         assertNull(apply.model)
         assertEquals(ModelOverrideUndoReceipt("receipt-1"), m.state.value.applied?.undoReceipt)
@@ -308,5 +311,76 @@ class ModelSwitchAllModelTest {
         m.setIncludeTiers(false)
         assertFalse(m.state.value.choice.includeTiers)
         assertFalse(m.state.value.choice.replaceBalancedTiers)
+    }
+
+    @Test fun includeBackgroundDefaultsOffOmitsFieldAndPropagatesToBothModesWhenOptedIn() = runTest {
+        val hub = SwitchAllFakeHub()
+        val m = model(hub)
+        m.loadSources()
+        assertTrue(m.state.value.backgroundOptInSupported)
+        assertFalse(m.state.value.choice.includeBackground)
+
+        m.pickSource("launcher.claude")
+        m.preview()
+        val defaultReq = hub.requests.last()
+        assertNull(defaultReq.includeBackground)
+        assertFalse(JsonCodec.encodeToString(ModelSwitchAllRequest.serializer(), defaultReq).contains("include_background"))
+        assertEquals(ModelSwitchSkipCode.BackgroundKept, m.state.value.preview?.skipped?.single()?.code)
+
+        // Balanced mode with includeBackground off also omits include_background in serialized JSON.
+        m.pickMode(ModelSwitchAllMode.Balanced)
+        m.toggleBalancedSource("launcher.claude")
+        m.toggleBalancedSource("launcher.codex")
+        m.preview()
+        val defaultBalancedReq = hub.requests.last()
+        assertNull(defaultBalancedReq.includeBackground)
+        assertFalse(JsonCodec.encodeToString(ModelSwitchAllRequest.serializer(), defaultBalancedReq).contains("include_background"))
+
+        // Opting in sends include_background: true in both single-source and balanced modes.
+        m.pickMode(ModelSwitchAllMode.Single)
+        m.setIncludeBackground(true)
+        assertNull(m.state.value.preview)
+        m.preview()
+        val optedInSingle = hub.requests.last()
+        assertEquals(true, optedInSingle.includeBackground)
+        assertTrue(JsonCodec.encodeToString(ModelSwitchAllRequest.serializer(), optedInSingle).contains("\"include_background\":true"))
+
+        m.pickMode(ModelSwitchAllMode.Balanced)
+        m.preview()
+        val optedInBalanced = hub.requests.last()
+        assertEquals(true, optedInBalanced.includeBackground)
+        assertTrue(JsonCodec.encodeToString(ModelSwitchAllRequest.serializer(), optedInBalanced).contains("\"include_background\":true"))
+
+        // Turning it off again omits include_background once more.
+        m.setIncludeBackground(false)
+        m.preview()
+        val optedOutReq = hub.requests.last()
+        assertNull(optedOutReq.includeBackground)
+        assertFalse(JsonCodec.encodeToString(ModelSwitchAllRequest.serializer(), optedOutReq).contains("include_background"))
+    }
+
+    @Test fun olderManagerWithoutBackgroundOptInBlocksToggleAndOmitsIncludeBackground() = runTest {
+        val hub = SwitchAllFakeHub().apply { backgroundOptInSupported = null }
+        val m = model(hub)
+        m.loadSources()
+        assertFalse(m.state.value.backgroundOptInSupported)
+
+        // Attempt to turn on includeBackground is ignored when the Manager does not advertise background_opt_in.
+        m.setIncludeBackground(true)
+        assertFalse(m.state.value.choice.includeBackground)
+
+        m.pickSource("launcher.claude")
+        m.preview()
+        val singleReq = hub.requests.last()
+        assertNull(singleReq.includeBackground)
+        assertFalse(JsonCodec.encodeToString(ModelSwitchAllRequest.serializer(), singleReq).contains("include_background"))
+
+        m.pickMode(ModelSwitchAllMode.Balanced)
+        m.toggleBalancedSource("launcher.claude")
+        m.toggleBalancedSource("launcher.codex")
+        m.preview()
+        val balancedReq = hub.requests.last()
+        assertNull(balancedReq.includeBackground)
+        assertFalse(JsonCodec.encodeToString(ModelSwitchAllRequest.serializer(), balancedReq).contains("include_background"))
     }
 }

@@ -73,11 +73,17 @@ abstract class ModelSwitchAllShotsBase(private val lang: String) {
         scrollTo("error")
         rule.onNodeWithTag("switch-all-error").assertExists()
         capture("conflict")
+        scrollTo("option-background")
+        rule.onNodeWithTag("switch-all-include-background").assertExists()
+        capture("options-background")
         scrollTo("actions")
         rule.onNodeWithTag("switch-all-preview").performClick()
         rule.waitForIdle()
         scrollTo("preview-header")
         capture("preview")
+        scrollTo("background-skip-default-kb")
+        rule.onNodeWithTag("switch-all-background-skip-kb").assertExists()
+        capture("preview-background-kept")
         scrollTo("actions")
         rule.onNodeWithTag("switch-all-apply").assertIsEnabled()
         rule.onNodeWithTag("switch-all-apply").performClick()
@@ -289,6 +295,21 @@ abstract class ModelSwitchAllShotsBase(private val lang: String) {
         rule.waitForIdle()
         scrollTo("option-tiers")
         rule.onNodeWithTag("switch-all-replace-balanced-tiers").assertDoesNotExist()
+    }
+
+    @Test fun olderManagerHidesBackgroundOptInSwitch() {
+        val hub = SwitchAllFakeHub().apply { backgroundOptInSupported = null }
+        val model = ModelSwitchAllModel(hub, { hub.revision }, {})
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                Box(Modifier.testTag("shot").fillMaxSize().background(PersonaTheme.palette.background)) { ModelSwitchAllPage(model) {} }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNode(hasScrollToKeyAction()).performScrollToKey("options-header")
+        rule.waitForIdle()
+        rule.onNodeWithTag("switch-all-include-background").assertDoesNotExist()
+        rule.onNodeWithTag("switch-all-option-0").assertExists()
     }
 
     private fun balancedModeLabel() = when (lang) { "ja" -> "バランス使用"; "zh" -> "平衡使用"; else -> "Balanced pool" } // i18n-ignore: the shown label

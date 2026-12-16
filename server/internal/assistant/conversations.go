@@ -444,7 +444,8 @@ type relayBook struct {
 	// msgFailedAt: by conversation and relayMsgID, when each queued message last failed with a retryable error. Keeps
 	// multi-message queues from ping-ponging past relayRetryGap once every eligible message has tried and failed (#17592),
 	// while still letting a never-failed message try once without waiting on an earlier failed head (#10194). In memory.
-	msgFailedAt map[string]map[string]time.Time
+	msgFailedAt        map[string]map[string]time.Time
+	deliveredSupervise supervisequeue.DeliveredTracker // guards retirement forwarding against concurrent delivery
 	// msgBackoff: by conversation and relayMsgID, exponential retry backoff overriding relayRetryGap for repeated
 	// permanent RPC errors before relayPermanentMaxRetries retires the message. In memory.
 	msgBackoff map[string]map[string]time.Duration
@@ -486,6 +487,7 @@ type relayBook struct {
 	laterTrack keptwatch.CarryTrack
 	now        func() time.Time
 	setup      supervisequeue.SetupTracker
+	offline    supervisequeue.OfflineTracker
 }
 
 // ownerTurn is one conversation's owner-turn gate (#6394).
@@ -2064,7 +2066,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		}
 		fanoutAccepted = true
 		s.spawnReported(self, c.SessionID)
-		s.holdConversationInTurn(ctx, c.SessionID, msg)
+		s.holdConversationInTurn(ctx, c.MachineID, c.SessionID, msg)
 		s.publish(ctx) // the receiver shows it waiting above its composer
 		if running {
 			s.drainIfIdle(ctx, c.MachineID, c.SessionID)
@@ -2119,7 +2121,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return i18n.T(lang, "assistant-conversations.relay_pending_confirmation", i18n.Args{"name": name, "note": back}), nil
 	}
 	if interject {
-		s.holdConversationInTurn(ctx, c.SessionID, msg)
+		s.holdConversationInTurn(ctx, c.MachineID, c.SessionID, msg)
 		s.drainIfIdle(ctx, c.MachineID, c.SessionID)
 	} else {
 		s.drainAfter(c.MachineID, c.SessionID, relayRetryGap)

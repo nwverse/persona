@@ -43,14 +43,28 @@ func (s *testStore) PutSetting(_ context.Context, key string, value any) error {
 	return nil
 }
 
+type testStartCall struct {
+	machine     string
+	sessionID   string
+	key         string
+	prompt      string
+	tools       []string
+	purpose     string
+	fullSession bool
+}
+
 type testHost struct {
-	store       *testStore
-	sends       []map[string]any
-	audits      []string
-	decisions   int
-	withdrawn   []string
-	starts      []string
-	backgrounds []string
+	store         *testStore
+	sends         []map[string]any
+	audits        []string
+	decisions     int
+	withdrawn     []string
+	starts        []string
+	startReqs     []testStartCall
+	researchTools [][]string
+	backgrounds   []string
+	nextSessionID func() string
+	startReturnID func(testStartCall) string
 }
 
 func (h *testHost) Store() Store                     { return h.store }
@@ -63,14 +77,23 @@ func (h *testHost) Owner(context.Context) string   { return "owner" }
 func (h *testHost) Locale(context.Context) string  { return "zh-CN" }
 func (h *testHost) Lang(context.Context) i18n.Lang { return "zh-Hans" }
 func (h *testHost) Logf(string, ...any)            {}
-func (h *testHost) NewSessionID() string           { return "sess_new" }
-func (h *testHost) StartGuest(_ context.Context, _, id, key, prompt string) error {
-	h.starts = append(h.starts, prompt)
-	return nil
+func (h *testHost) NewSessionID() string {
+	if h.nextSessionID != nil {
+		return h.nextSessionID()
+	}
+	return "sess_new"
 }
-func (h *testHost) StartResearchGuest(_ context.Context, _, id, key, prompt string, _ []string, _ string) error {
+func (h *testHost) StartGuest(_ context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
+	req := testStartCall{machine: machine, sessionID: id, key: key, prompt: prompt, tools: append([]string(nil), tools...), purpose: purpose, fullSession: fullSession}
 	h.starts = append(h.starts, prompt)
-	return nil
+	h.startReqs = append(h.startReqs, req)
+	if !fullSession && (len(tools) > 1 || purpose != "") {
+		h.researchTools = append(h.researchTools, append([]string(nil), tools...))
+	}
+	if h.startReturnID != nil {
+		return h.startReturnID(req), nil
+	}
+	return id, nil
 }
 func (h *testHost) SendOnce(_ context.Context, _, session, text, clientMessageID string) error {
 	h.starts = append(h.starts, text)
@@ -159,6 +182,37 @@ func TestLarkxDMSensitiveQuestionWithSafeAnswerIsHeld(t *testing.T) {
 	}
 	if got := s.book.records[rec.Key]; got.State != stateReview || got.Reason != "sensitive_question_possible_credential" {
 		t.Fatalf("sensitive question was not held: %+v", got)
+	}
+}
+
+func TestLarkxDMAutoRulesOnlySendsWithoutModelReview(t *testing.T) {
+	s, h, rec := newTestService("auto")
+	rec.Review = "rules" // the existing configurable switch: no model review, regex rules remain
+	called := false
+	s.SetReviewForTest(func(context.Context, string, string) (reviewDecision, error) {
+		called = true
+		return reviewDecision{Action: "block", Reason: "should_not_run"}, nil
+	})
+	res := call(s, rec, "A safe answer with a date 2026-12-15 and source project-a.")
+	if res.IsError || len(h.sends) != 1 {
+		t.Fatalf("rules-only should send after regex rules: res=%+v sends=%d", res, len(h.sends))
+	}
+	if called {
+		t.Fatal("the model review must not run when review policy is rules")
+	}
+}
+
+func TestLarkxDMAutoModelReviewStillRunsByDefault(t *testing.T) {
+	s, h, rec := newTestService("auto")
+	rec.Review = "model_and_rules"
+	called := false
+	s.SetReviewForTest(func(context.Context, string, string) (reviewDecision, error) {
+		called = true
+		return reviewDecision{Action: "allow"}, nil
+	})
+	res := call(s, rec, "A safe answer.")
+	if res.IsError || len(h.sends) != 1 || !called {
+		t.Fatalf("default path must run model review: res=%+v sends=%d called=%v", res, len(h.sends), called)
 	}
 }
 
