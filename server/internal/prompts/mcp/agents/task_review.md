@@ -20,7 +20,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
           },
           "url": {
             "type": "string",
-            "description": "URL/path"
+            "description": "A public http(s) URL, or an absolute .md/.markdown/.txt report path (or file:// URL) strictly inside the manager scratch directory, the configured artifact root or the owner .scratch directory. The hub copies such a report into task-private storage and turns it into a rendered report page; out-of-root, missing or unsupported paths are rejected instead of dropped."
           }
         }
       }
@@ -115,7 +115,7 @@ Review tasks. Use evidence.wake_on for replies. Rules: persona-work references/t
     },
     "until": {
       "type": "string",
-      "description": "duration/RFC3339"
+      "description": "Up to 14 days. For a later date use waiting_on=date and evidence.target with the owner decision ID matching the RFC3339 date."
     },
     "recheck_url_if_approval_required": {
       "type": "string",
