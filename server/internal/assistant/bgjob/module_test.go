@@ -103,7 +103,7 @@ func TestSupervisedJobsTools(t *testing.T) {
 		}
 	}
 	f.caller = leader
-	if _, err := m.call(ctx, "bgjob_register", json.RawMessage(`{"probe_kind":"extension_rpc"}`)); err == nil || !strings.Contains(err.Error(), "probe_unsupported") {
+	if _, err := m.call(ctx, "bgjob_register", json.RawMessage(`{"title":"Sync","probe_kind":"extension_rpc","probe_target":"demo","probe_spec":{"job_key":"one"}}`)); err == nil || !strings.Contains(err.Error(), "probe_unsupported") {
 		t.Fatal(err)
 	}
 	ref := `{"job_id":"` + string(f.j.ID) + `"`
@@ -149,7 +149,7 @@ func TestSupervisedJobsTools(t *testing.T) {
 		t.Fatal("acknowledged episode notified")
 	}
 	// No authorization path may ask the owner to approve internal monitoring.
-	for _, file := range []string{"tools.go", "module.go", "digest.go"} {
+	for _, file := range []string{"tools.go", "module.go", "extensions.go", "digest.go"} {
 		tree, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -371,7 +371,7 @@ func (f *fixture) ProbeJob(context.Context, string, w.ProbeSpec) (w.JobSnapshot,
 	return f.snapshots[0], f.readErr
 }
 func (f *fixture) WakeSupervisedJobs(_ context.Context, h w.JobHint) error {
-	if f.j.ProbeTarget == h.ExtensionID && f.j.ProbeSpec.JobKey == h.JobKey {
+	if f.j.ProbeTarget == string(h.ExtensionID) && f.j.ProbeSpec.JobKey == h.JobKey {
 		f.j.NextPollAt = time.Now()
 	}
 	return nil
@@ -420,5 +420,31 @@ func TestSupervisedJobsExtensionRegistration(t *testing.T) {
 			t.Fatal(f.j)
 		}
 		f.snapshots[0].State = w.StateRunning
+	}
+}
+
+func TestReadToolRegistrationPolicy(t *testing.T) {
+	f := &fixture{snapshots: []w.JobSnapshot{{State: w.StateRunning}}}
+	m := WithExtensions(f, f, &f)
+	args := json.RawMessage(`{"title":"Sync","probe_kind":"extension_read_tool","probe_target":"demo","probe_spec":{"job_key":"one","tool":"sync_status","probe_args":{}}}`)
+	for _, caller := range []w.Caller{
+		{Session: "ordinary", Trusted: true, MainSpace: true},
+		{Session: "guest", Trusted: true, Leader: true, MainSpace: true, Guest: true},
+		{Session: "tainted", Trusted: true, Main: true, Tainted: true},
+		{Session: "space", Trusted: true, Leader: true},
+	} {
+		f.caller = caller
+		if _, err := m.call(t.Context(), "bgjob_register", args); !errors.Is(err, errDenied) || f.reads != 0 {
+			t.Fatal(caller, err)
+		}
+	}
+	f.caller = w.Caller{Session: "main", Main: true, Trusted: true}
+	f.readErr = errors.New("probe_unsupported")
+	if _, err := m.call(t.Context(), "bgjob_register", args); err != f.readErr || f.j.ID != "" {
+		t.Fatal(err, f.j)
+	}
+	f.readErr = nil
+	if _, err := m.call(t.Context(), "bgjob_register", args); err != nil || f.reads != 2 {
+		t.Fatal(err)
 	}
 }

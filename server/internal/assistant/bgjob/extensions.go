@@ -3,8 +3,9 @@ package bgjob
 import (
 	"context"
 	"errors"
-	w "github.com/nwverse/persona/server/internal/bgjobwire"
 	"strings"
+
+	w "github.com/nwverse/persona/server/internal/bgjobwire"
 )
 
 type ExtensionProbes interface {

@@ -96,14 +96,8 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 	var j w.Job
 	if name == "bgjob_register" {
 		var a registration
-		if len(args) > 4096 || json.Unmarshal(args, &a) != nil {
-			return "", errInvalid
-		}
 		if decode(args, &a) != nil {
 			return "", errInvalid
-		}
-		if err := m.validateProbe(ctx, c, a); err != nil {
-			return "", err
 		}
 		var id [6]byte
 		if _, err := rand.Read(id[:]); err != nil {
@@ -112,6 +106,9 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 		j = w.Job{ID: w.JobID("bgj_" + hex.EncodeToString(id[:])), SupervisorID: c.Session, ProbeKind: a.Kind, ProbeTarget: a.Target, ProbeSpec: a.Spec,
 			PollIntervalSec: 60, StepTimeoutSec: 900, MaxRestSec: 86400, EscalateAfterSec: 1800, RequireCursorMove: true, Enabled: true, ObservedState: w.StateUnknown, AlertState: "healthy", CreatedAt: now, UpdatedAt: now}
 		if err := a.apply(&j); err != nil {
+			return "", err
+		}
+		if err := m.validateProbe(ctx, c, a); err != nil {
 			return "", err
 		}
 	} else {

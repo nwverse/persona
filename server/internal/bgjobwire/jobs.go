@@ -4,8 +4,9 @@
 package bgjobwire
 
 import (
-	"encoding/json"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 type JobState string
@@ -54,12 +55,16 @@ type JobsStatusResult struct {
 	Jobs []JobSnapshot `json:"jobs"`
 }
 
-type JobHint struct{ ExtensionID, JobKey string }
+type ExtensionID string
+type JobHint struct {
+	ExtensionID ExtensionID
+	JobKey      string
+}
 type ProbeSpec struct {
-	Args   json.RawMessage `json:"probe_args,omitempty"`
-	Source string          `json:"source,omitempty"`
-	JobKey string          `json:"job_key,omitempty"`
-	Tool   string          `json:"tool,omitempty"`
+	Args   wire.MCPToolArguments `json:"probe_args,omitempty"`
+	Source string                `json:"source,omitempty"`
+	JobKey string                `json:"job_key,omitempty"`
+	Tool   string                `json:"tool,omitempty"`
 }
 
 // Job is the persisted manager projection. Revision guards an observation

@@ -44,14 +44,17 @@ func TestJobsStatusIsolation(t *testing.T) {
 	g := jobGate{busy: make(chan struct{}, 1)}
 	var active atomic.Int32
 	var wg sync.WaitGroup
+	started := make(chan struct{}, 6)
+	release := make(chan struct{})
 	for range 6 {
 		wg.Go(func() {
+			started <- struct{}{}
 			_, err := g.run(t.Context(), func(ctx context.Context) (w.JobSnapshot, error) {
 				d, ok := ctx.Deadline()
 				if !ok || time.Until(d) > 8*time.Second || time.Until(d) < 7*time.Second || active.Add(1) != 1 {
 					t.Error("deadline or overlap")
 				}
-				time.Sleep(time.Millisecond)
+				<-release
 				active.Add(-1)
 				return w.JobSnapshot{}, nil
 			})
@@ -60,6 +63,10 @@ func TestJobsStatusIsolation(t *testing.T) {
 			}
 		})
 	}
+	for range 6 {
+		<-started
+	}
+	close(release)
 	wg.Wait()
 	calls := 0
 	for range 4 {

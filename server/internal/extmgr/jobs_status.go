@@ -40,7 +40,7 @@ func (p *jobProbes) changed(id string, data json.RawMessage) {
 	if len(data) > 4096 || json.Unmarshal(data, &a) != nil || a.JobKey == "" || len(a.JobKey) > 128 || strings.TrimSpace(a.JobKey) != a.JobKey || strings.ContainsAny(a.JobKey, "|\r\n\x00") {
 		return
 	}
-	hint := w.JobHint{ExtensionID: id, JobKey: a.JobKey}
+	hint := w.JobHint{ExtensionID: w.ExtensionID(id), JobKey: a.JobKey}
 	ch := p.channel()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -153,13 +153,13 @@ func statusTool(ctx context.Context, t offeredTool, spec w.ProbeSpec, call statu
 	}
 	args := spec.Args
 	if args == nil {
-		args = json.RawMessage("{}")
+		args = wire.MCPToolArguments("{}")
 	}
 	if !validStatusArgs(t.item.InputSchema, args) {
 		return w.JobSnapshot{}, errJobArgs
 	}
 	ctx = connector.WithToolCallScope(ctx, true, false)
-	params := wire.MCPToolCallParams{Contribution: t.item.ID, Args: wire.MCPToolArguments(args)}
+	params := wire.MCPToolCallParams{Contribution: t.item.ID, Args: args}
 	var out wire.MCPToolCallResult
 	if err := call(ctx, extwire.MCPToolsCallMethod, params, &out); err != nil {
 		return w.JobSnapshot{}, err
