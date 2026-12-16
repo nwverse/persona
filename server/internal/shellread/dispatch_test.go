@@ -1,6 +1,9 @@
 package shellread
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestStaticDispatch(t *testing.T) {
 	for _, s := range []string{"./tool --help", "/tmp/x --help", "~/bin/run --version", "tool --help > out", "tool --help $(touch x)", "tool $FLAGS", "cat x &", "(ls)", "while true;do ls;done", "LANG=x bash -c 'echo hi' > out", "PATH=x cat x", "f(){ ls; }", "tool <input"} {
@@ -160,6 +163,12 @@ func TestStreamFilterAndTreeReadsReadOnlyForms(t *testing.T) {
 		{"tree", "-L", "2", "-I", "node_modules", "--dirsfirst"},
 		{"tree", "-L2", "-P", "*.go", "--noreport", "--gitignore", "--prune", "--si", "--du"},
 		{"tree", "--", "src"},
+		{"tree", "-dL", "2"},
+		{"tree", "-aL", "2", "src"},
+		{"tree", "-adL", "3", "src"},
+		{"tree", "-aI", "node_modules", "src"},
+		{"tree", "-dP", "*.go", "src"},
+		{"tree", "-aL", "2", "-dI", "node_modules|.git", "src"},
 	}
 	for _, w := range allowedTree {
 		if !TreeReads(w) {
@@ -173,6 +182,16 @@ func TestStreamFilterAndTreeReadsReadOnlyForms(t *testing.T) {
 		{"tree", "-l"},
 		{"tree", "-I"},
 		{"tree", "-P"},
+		{"tree", "-dL"},
+		{"tree", "-dL", "abc"},
+		{"tree", "-aI"},
+		{"tree", "-aI", "-o", "out.txt"},
+		{"tree", "-Ifoo"},
+		{"tree", "-Pfoo"},
+		{"tree", "-dLo", "out.txt"},
+		{"tree", "-lL", "2"},
+		{"tree", "-RL", "2"},
+		{"tree", "-oL", "2"},
 	}
 	for _, w := range refusedTree {
 		if TreeReads(w) {
@@ -368,6 +387,89 @@ func TestProcessAndContainerQueryFalsePositives(t *testing.T) {
 	} {
 		if !Command(cmd) {
 			t.Errorf("Command(%q) = false, want true", cmd)
+		}
+	}
+}
+
+func TestStreamFilterRipgrepAndGrepFlagsFalsePositives(t *testing.T) {
+	allowed := [][]string{
+		{"rg", "-S", "needle"},
+		{"rg", "--smart-case", "needle"},
+		{"rg", "-N", "needle"},
+		{"rg", "--no-line-number", "needle"},
+		{"rg", "-I", "-H", "needle"},
+		{"rg", "-P", "foo(?=bar)"},
+		{"rg", "--pcre2", "foo(?=bar)"},
+		{"rg", "-a", "needle"},
+		{"rg", "--text", "needle"},
+		{"rg", "-U", "foo\\nbar"},
+		{"rg", "--multiline", "foo\\nbar"},
+		{"rg", "--no-heading", "--trim", "--column", "needle"},
+		{"rg", "--json", "--count-matches", "needle"},
+		{"rg", "--color", "never", "needle"},
+		{"rg", "--color", "ansi", "needle"},
+		{"rg", "--color=always", "needle"},
+		{"rg", "-SN", "-C", "2", "needle"},
+		{"grep", "-a", "needle"},
+		{"grep", "--text", "needle"},
+		{"grep", "-P", "foo(?=bar)"},
+		{"grep", "--perl-regexp", "foo(?=bar)"},
+		{"grep", "-H", "needle"},
+		{"grep", "--color=always", "needle"},
+	}
+	for _, w := range allowed {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+	}
+
+	refused := [][]string{
+		{"rg", "-E", "utf-8", "needle"},
+		{"rg", "-h", "needle"},
+		{"rg", "-L", "needle"},
+		{"rg", "-f", "pats.txt"},
+		{"rg", "--pre=sh", "needle"},
+		{"rg", "--color", "invalid", "needle"},
+		{"rg", "--color", "never", "needle", "file.txt"},
+		{"rg", "--color"},
+		{"grep", "--color", "never", "needle"},
+		{"grep", "-S", "needle"},
+		{"grep", "-N", "needle"},
+		{"grep", "-a", "needle", "file.txt"},
+	}
+	for _, w := range refused {
+		if StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = true, want false", w)
+		}
+	}
+}
+
+func TestReadOnlyCommandLookup(t *testing.T) {
+	for want, commands := range map[bool][]string{
+		true: {
+			`command -V ol`,
+			`command -p -v ol`,
+			`command -pv ol`,
+			`command -pV ol`,
+			`command -vp ol`,
+			`command -v -p ol`,
+			`command -v -- ol`,
+			`command -pv op`,
+			`command -p -v op`,
+			`command -pv lark-cli`,
+		},
+		false: {
+			`command -p op read op://vault/item/field`,
+			`command -x -v op`,
+			`command -p ol POST /messages '{"text":"hi"}'`,
+			`command -p ol --help`,
+			`command -- -v ol`,
+		},
+	} {
+		for _, cmd := range commands {
+			if got := CommandLookup(strings.Fields(cmd)); got != want {
+				t.Errorf("%q: lookup = %v, want %v", cmd, got, want)
+			}
 		}
 	}
 }

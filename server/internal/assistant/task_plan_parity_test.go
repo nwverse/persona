@@ -39,8 +39,8 @@ func TestDispatchPlanTypeRoundTrip(t *testing.T) {
 func TestDispatchOutcomesSwitchIndependent(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
 	setSettings(t, s, func(v *Settings) { v.Main = "main-1"; v.MachineID = "server" })
-	plancheck.UsageSwitch(t, func(body string) (int, []byte) {
-		rec := putAssistantSettingsReq(s, body, true)
+	plancheck.UsageSwitch(t, func(body string, targeted bool) (int, []byte) {
+		rec := putAssistantSettingsReq(s, body, targeted)
 		return rec.Code, rec.Body.Bytes()
 	})
 	if _, err := s.setDispatchMode(t.Context(), json.RawMessage(`{"mode":"live","projects":["p"],"provider":"dispatch-policy"}`)); err == nil {

@@ -32,22 +32,32 @@ func PlanTypes(t *testing.T, schemaBytes []byte, roundTrip func(string) (string,
 		}
 	}
 }
-func UsageSwitch(t *testing.T, request func(string) (int, []byte)) {
+func UsageSwitch(t *testing.T, request func(string, bool) (int, []byte)) {
 	put := func(body string) map[string]any {
-		code, data := request(body)
+		code, data := request(body, true)
 		var result map[string]any
 		if code != 200 || json.Unmarshal(data, &result) != nil {
 			t.Fatalf("status %d: %.200s", code, data)
 		}
 		return result
 	}
+	previous := false
 	for _, v := range []struct {
 		body string
 		want bool
 	}{{"{}", false}, {`{"usage_task_outcomes":true}`, true}, {"{}", true}, {`{"usage_task_outcomes":false}`, false}} {
+		if v.body != "{}" {
+			if code, _ := request(v.body, false); code != 400 {
+				t.Fatalf("untargeted usage change returned %d, want 400", code)
+			}
+			if got := put("{}")["usage_task_outcomes"]; got != previous {
+				t.Fatalf("rejected usage change mutated the flag to %v", got)
+			}
+		}
 		if got := put(v.body)["usage_task_outcomes"]; got != v.want {
 			t.Fatalf("usage flag %v want %v", got, v.want)
 		}
+		previous = v.want
 	}
 
 }

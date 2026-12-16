@@ -10,6 +10,7 @@ extensions/lark/larkauth/internal/wire
 extensions/lark/syncalgo/internal/wire
 extensions/knowledge-history/bgjobwire
 extensions/mail/internal/wire
+internal/agentexec
 internal/agentviewwire
 internal/aiwire
 internal/assistant/askround/askroundwire
@@ -17,6 +18,7 @@ internal/assistant/dispatchwaitwire
 internal/assistant/todo/timeline/timelinewire
 internal/assistantwire
 internal/bgjobwire
+internal/hooks/hookwire
 internal/buswire
 internal/changelogwire
 internal/cliwire
