@@ -358,7 +358,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			return logicalRefusal(ctx, "busy")
 		}
 		if method == "session.interrupt" {
-			if err := turnresume.RecordStop(ctx, s.turnResumeHost(), machine, id); err != nil {
+			if err := turnresume.RecordStop(ctx, s, machine, id); err != nil {
 				return err
 			}
 		}
