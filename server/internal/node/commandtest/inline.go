@@ -1,4 +1,4 @@
-package node
+package commandtest
 
 import (
 	"os"
@@ -10,7 +10,7 @@ import (
 // (#8148): lark-cli named in a here-document program, a one-command group or a note, a command path from ~ or $HOME,
 // arithmetic read as a subshell. And the writes that must still ask. Only the classifier and the approval adapters
 // see these strings; nothing runs them. The conversation is in bypass mode (assertAssistantBypassClassification).
-func TestLarkProgramsAsWritten(t *testing.T) {
+func LarkProgramsAsWritten(t *testing.T, check Check) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	if err := os.MkdirAll(filepath.Join(home, "reports"), 0o755); err != nil {
@@ -71,7 +71,7 @@ func TestLarkProgramsAsWritten(t *testing.T) {
 		{"dynamic command inside arithmetic", `n=$(( $($CMD) + 1 ))`, 1},
 		{"send inside arithmetic", `n=$(( $(lark-cli im +messages-send --text hi | wc -l) + 1 ))`, 1},
 	} {
-		t.Run(tc.name, func(t *testing.T) { assertAssistantBypassClassification(t, tc.command, tc.cards) })
+		t.Run(tc.name, func(t *testing.T) { check(t, tc.command, tc.cards) })
 	}
 }
 
@@ -79,7 +79,7 @@ func TestLarkProgramsAsWritten(t *testing.T) {
 // python reads no option after `-`, so they are sys.argv data, and the shell expands nothing in the program (#23867,
 // a narrow exception to #23638's static segment check). Every other shape still asks. Each command names lark-cli (in
 // the process list), so an opaque python segment would ask; the conversation is in bypass mode.
-func TestLarkStdinProgramDataArguments(t *testing.T) {
+func LarkStdinProgramDataArguments(t *testing.T, check Check) {
 	const (
 		reader = "import sys\nfor p in sys.argv[1:]:\n    print(open(p,encoding='utf-8').read()[-200:])\n"
 		procs  = "\nps -eo pid,args 2>/dev/null | grep -e 'lark-cli' | grep -v grep | head"
@@ -111,6 +111,6 @@ func TestLarkStdinProgramDataArguments(t *testing.T) {
 		{"variable in a wrapper before -", quoted(`timeout "$T" python3 - /tmp/tasks/a.output`), 1},
 		{"variable as the interpreter", quoted(`"$PY" - /tmp/tasks/a.output`), 1},
 	} {
-		t.Run(tc.name, func(t *testing.T) { assertAssistantBypassClassification(t, tc.command, tc.cards) })
+		t.Run(tc.name, func(t *testing.T) { check(t, tc.command, tc.cards) })
 	}
 }

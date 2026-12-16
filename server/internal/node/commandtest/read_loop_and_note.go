@@ -1,4 +1,4 @@
-package node
+package commandtest
 
 import (
 	"os"
@@ -15,7 +15,7 @@ import (
 //  4. Dynamic/sensitive flags, variable flag names, dynamic bare positionals/post-boolean args, and literal-loop
 //     bindings into subcommands/api methods/--as/synthesized flags still card.
 //  5. HOME overrides before ~/ targets and dangling-symlink directory components still card.
-func TestLarkGatePost15922Hardening(t *testing.T) {
+func LarkGatePost15922Hardening(t *testing.T, check Check) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	dir := t.TempDir()
@@ -66,7 +66,7 @@ func TestLarkGatePost15922Hardening(t *testing.T) {
 			if symlinkErr != nil && strings.Contains(tc.command, dangling) {
 				t.Skipf("symlink creation unavailable: %v", symlinkErr)
 			}
-			assertAssistantBypassClassification(t, tc.command, tc.cards)
+			check(t, tc.command, tc.cards)
 		})
 	}
 }

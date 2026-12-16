@@ -1,4 +1,4 @@
-package node
+package commandtest
 
 import (
 	"os"
@@ -11,7 +11,7 @@ import (
 // nothing runs them. The helper's lark-cli knows `docs +fetch` (read) and `docs +create` (write) and says it has no
 // `im messages get` (#10845); anything else lark-cli gives no risk for, which counts as a write. The conversation is in bypass mode, where a classified
 // ordinary write runs (larkBypassSafe) and sending a message still asks.
-func TestLarkCardsOnlyForWrites(t *testing.T) {
+func LarkCardsOnlyForWrites(t *testing.T, check Check) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	if err := os.MkdirAll(filepath.Join(home, "reports"), 0o755); err != nil {
@@ -87,6 +87,6 @@ func TestLarkCardsOnlyForWrites(t *testing.T) {
 		{"untrusted PATH", `PATH=/nonexistent/tools:$PATH lark-cli docs +fetch --doc-id a`, 1},
 		{"untrusted PATH beside a login shell one", `export PATH="/opt/login/bin:/nonexistent/tools:$PATH"; lark-cli docs +fetch --doc-id a`, 1},
 	} {
-		t.Run(tc.name, func(t *testing.T) { assertAssistantBypassClassification(t, tc.command, tc.cards) })
+		t.Run(tc.name, func(t *testing.T) { check(t, tc.command, tc.cards) })
 	}
 }
