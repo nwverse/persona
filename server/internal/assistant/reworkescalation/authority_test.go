@@ -68,12 +68,12 @@ func TestStallEvidenceConfirmation(t *testing.T) {
 		want bool
 		code string
 	}{
-		{"two healthy same-stretch windows", StallEvidence{Windows: 2, ObservationHealthy: true, SameStretch: true}, true, "confirmed"},
-		{"single window", StallEvidence{Windows: 1, ObservationHealthy: true, SameStretch: true}, false, "single_window_unconfirmed"},
-		{"observation fault is unknown", StallEvidence{Windows: 3, ObservationHealthy: false, SameStretch: true}, false, "observation_fault_unknown"},
-		{"active wait freezes", StallEvidence{Windows: 3, ObservationHealthy: true, SameStretch: true, ActiveWait: true}, false, "active_wait_frozen"},
-		{"real progress clears", StallEvidence{Windows: 3, ObservationHealthy: true, SameStretch: true, ProgressObserved: true}, false, "real_progress_cleared"},
-		{"new stretch resets", StallEvidence{Windows: 5, ObservationHealthy: true, SameStretch: false}, false, "stretch_changed_reset"},
+		{"two healthy same-stretch windows", NewStallEvidence(2, true, false, false, true), true, "confirmed"},
+		{"single window", NewStallEvidence(1, true, false, false, true), false, "single_window_unconfirmed"},
+		{"observation fault is unknown", NewStallEvidence(3, false, false, false, true), false, "observation_fault_unknown"},
+		{"active wait freezes", NewStallEvidence(3, true, true, false, true), false, "active_wait_frozen"},
+		{"real progress clears", NewStallEvidence(3, true, false, true, true), false, "real_progress_cleared"},
+		{"new stretch resets", NewStallEvidence(5, true, false, false, false), false, "stretch_changed_reset"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,7 +96,7 @@ func TestAdapterBuildsObservationWithQualityPrecedence(t *testing.T) {
 		NewQualityReview("rework", "substantive_new", true, "f-beta", "beta", "", 2),
 	}
 	n, ids, complete := CountQualityFailures(reviews)
-	stall := StallEvidence{Windows: 3, ObservationHealthy: true, SameStretch: true}
+	stall := NewStallEvidence(3, true, false, false, true)
 	obs := NewObservation().WithTodo("t").WithTrigger("trig-2").WithFailure(ids[1]).
 		WithSignal(SignalQuality).WithQualityFailures(n)
 	e := Evaluate(nil, obs)
