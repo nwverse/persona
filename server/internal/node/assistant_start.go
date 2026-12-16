@@ -557,8 +557,6 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	var mounts assistantwire.AssistantMCPMounts
 	privateMCP := false
 	if execution.TurnResumeToolsDisabled {
-		// The fenced continuation reuses the resumed transcript; every tool result is already in it, so the
-		// process mounts no MCP server and exposes no built-in tool (turnresume.ClaudeToolArgs).
 		args = append(args, turnresume.ClaudeToolArgs()...)
 	} else {
 		mounts = n.preparedMCPMounts(cwd)
