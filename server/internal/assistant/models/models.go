@@ -162,8 +162,7 @@ func AgentsOverride(id string) bool { return id == PurposeAgent }
 
 const PurposeMain = "assistant.main"
 
-// LockModels takes the model configuration's lock (models.mu): the settings tool's model entries, the entity graph and
-// the schedule's model edits hold it while they read and write the configuration with the models' Locked methods.
+// LockModels protects model configuration while the settings tool and the schedule use the Locked methods.
 func (c *Component) LockModels() { c.models.Mu.Lock() }
 
 // UnlockModels releases lockModels.
