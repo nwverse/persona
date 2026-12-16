@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -161,7 +160,7 @@ func (s *Service) getChatReplyMutedChats(ctx context.Context) (string, error) {
 		b.WriteString("- (none)\n")
 		return strings.TrimRight(b.String(), "\n"), nil
 	}
-	relayOn := relaypriority.ChatReplyRelayOn(cfg.ChatReplyRelay)
+	relayOn := cfg.ChatReplyRelay != nil && *cfg.ChatReplyRelay
 	for _, c := range recent {
 		status := "active"
 		switch {
