@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
@@ -432,6 +433,8 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 	case "assistant.lark":
 		out, err := s.assistantLark(ctx, machine)
 		return out, true, err
+	case nodeproto.DeliveryConfirmed:
+		return s.fleet.batchDelivery.Confirmed(machine, params), true, nil
 	case proto.MethodLarkSent: // a write the gate proxy forwarded and the API took (node/gateproxy.go)
 		if s.ext == nil {
 			return nil, true, errors.New("lark.sent: no extensions, there is no ledger")
@@ -525,6 +528,13 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				out["tools"] = marked
 				if folded {
 					out["folding"] = true
+					if !p.Assistant && !guest && session != "" {
+						mid := s.canonical(machine)
+						task, _ := s.taskOf(ctx, mid, session)
+						if policy := s.todoPolicy(ctx, task); !policy.HideFromExtensions && !policy.DenyMainRead {
+							out["read_hints"] = readAccess(s).Hints(ctx, mid, session, tools, visibility)
+						}
+					}
 				}
 			} else {
 				out["tools"] = s.withToolLoading(listCtx, listed, tools, deferring)

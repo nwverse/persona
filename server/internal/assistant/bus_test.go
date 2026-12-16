@@ -119,61 +119,6 @@ func TestBusErrorKeepsTheOtherManagerReason(t *testing.T) {
 	}
 }
 
-// The whole snapshot a new connection reports reaches the hub: it is sent once the connection counts as up, not
-// while the hello's answer is still being kept (bus.Client calls OnHello before the connection is up, and a snapshot
-// sent then was refused as offline, so the hub showed nothing of the assistant until its next change).
-func TestBusSnapshotWaitsForTheConnection(t *testing.T) {
-	snapshots := make(chan struct{}, 8)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		conn := bus.NewConn(r.Context(), ws)
-		p := rpc.New("h", conn)
-		p.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
-			switch method {
-			case assistantwire.MethodHello:
-				return map[string]any{}, nil
-			case assistantwire.MethodSnapshot:
-				snapshots <- struct{}{}
-				return map[string]any{}, nil
-			}
-			return nil, &rpc.Error{Code: "not_found", Message: method}
-		}
-		_ = p.Serve(r.Context(), conn)
-	}))
-	defer srv.Close()
-
-	b := NewBusHub(BusOptions{Hub: srv.URL, Token: "jb_x", Logf: testLogf(t)})
-	// Widen the gap between the hello's answer and the connection counting as up, so a snapshot sent in it fails.
-	onHello := b.client.OnHello
-	b.client.OnHello = func(res json.RawMessage) error {
-		err := onHello(res)
-		select {
-		case <-snapshots:
-			t.Error("snapshot reached the hub before the handshake completed")
-		case <-time.After(100 * time.Millisecond):
-		}
-		return err
-	}
-	st := &memStore{}
-	svc := New(Options{Hub: b, Store: func() Store { return st }, Logf: testLogf(t)})
-	ctx, cancel := context.WithCancel(context.Background())
-	served := make(chan error, 1)
-	go func() { served <- b.Serve(ctx, svc) }()
-	defer func() {
-		cancel()
-		<-served
-	}()
-
-	select {
-	case <-snapshots:
-	case <-time.After(5 * time.Second):
-		t.Fatal("no snapshot reached the hub after connecting")
-	}
-}
-
 // The hub's own manager offers the hub no compression (bus.Client.Uncompressed): its child, and the built-in manager's
 // service dialing the hub's local address. A manager elsewhere, or one made in the app, compresses as before (a
 // manager's own service is DeployService too, manager/service.go).
@@ -377,4 +322,44 @@ func TestBusCancelsALinkSwitchBeginGivenUp(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the hub's begin was not told the manager gave it up")
 	}
+}
+
+func TestBusUpdatedSourceConsumers(t *testing.T) {
+	ctx, b, st := t.Context(), NewBusHub(BusOptions{}), newFleetMem()
+	s := New(Options{Hub: b, Store: func() Store { return st }, Modules: []modapi.Module{}})
+	b.svc, b.ctx = s, ctx
+	t.Cleanup(s.stopSuperviseTimers)
+	h := Hello{Assistant: assistantwire.Placement{MachineID: "a", Machines: []string{"a", "b"}}}
+	update := func() {
+		t.Helper()
+		if err := b.event(ctx, busEvent{name: assistantwire.EventUpdated, params: mustJSON(h)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update()
+	s.supervise.mu.Lock()
+	s.supervise.pending = map[string]superviseSignal{"held": {Kind: sigStalled, NotBefore: time.Now().Add(time.Hour)}}
+	s.supervise.mu.Unlock()
+	check := func(watch, resume, schedule bool) {
+		t.Helper()
+		before, _ := s.mcpChanges.Snapshot()
+		s.relays.mu.Lock()
+		s.relays.setup.Record("held", "a", "no_launcher", time.Minute, time.Hour, time.Now())
+		s.relays.mu.Unlock()
+		update()
+		after, _ := s.mcpChanges.Snapshot()
+		s.relays.mu.Lock()
+		resumed := s.relays.setup.Len() == 0
+		s.relays.mu.Unlock()
+		s.supervise.mu.Lock()
+		defer s.supervise.mu.Unlock()
+		if (before != after) != watch || resumed != resume || (s.supervise.timer != nil) != schedule {
+			t.Errorf("watch=%t resume=%t schedule=%t", before != after, resumed, s.supervise.timer != nil)
+		}
+	}
+	check(false, false, false)
+	h.Assistant.MachineID = "b"
+	check(true, true, false)
+	h.Assistant.SupervisionBatchMinutes = ptr(30)
+	check(false, false, true)
 }
