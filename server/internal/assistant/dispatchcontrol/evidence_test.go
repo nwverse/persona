@@ -42,3 +42,37 @@ func TestDispatchEvidenceBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchInitialPresetBoundaries(t *testing.T) {
+	p := &assistantwire.ModelProfile{ID: "economy", Tiers: map[string]assistantwire.ModelTier{
+		"architecture": {Candidates: []assistantwire.TierCandidate{{Launcher: "agy", Model: "gemini-4-neon-xhigh"}, {Launcher: "codex", Model: "codex/gpt-6.3-astra"}}},
+		"core":         {Launcher: "claude", Model: "seed"},
+	}}
+	for _, tc := range []struct {
+		kind     string
+		explicit bool
+		want     string
+	}{
+		{"complex_plan", false, "neon_xhigh"}, {"research", false, ""}, {"plan", false, "seed"}, {"architecture", true, ""}, {"unknown", false, ""},
+	} {
+		q := Initial(Snapshot{Kind: tc.kind, Locked: tc.explicit}, Config{}, p, nil)
+		if tc.want == "" {
+			if !q.Locked {
+				t.Fatal(q)
+			}
+		} else if q.Locked || len(q.Routes) == 0 || q.Routes[0] != tc.want {
+			t.Fatal(q)
+		}
+	}
+	delete(p.Tiers, "architecture")
+	if q := Initial(Snapshot{Kind: "complex_plan"}, Config{}, p, nil); !q.Locked || len(q.Routes) != 0 {
+		t.Fatal(q)
+	}
+}
+
+func TestDispatchChangedPresetFallsBack(t *testing.T) {
+	p := &assistantwire.ModelProfile{Tiers: map[string]assistantwire.ModelTier{"architecture": {Launcher: "agy", Model: "other"}}}
+	if q := Initial(Snapshot{Kind: "architecture"}, Config{}, p, nil); !q.Locked || len(q.Routes) != 0 {
+		t.Fatal(q)
+	}
+}

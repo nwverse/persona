@@ -75,7 +75,15 @@ func (s *Executor) checkedDispatchBrief(ctx context.Context, x Execution, c Conf
 func (s *Executor) Evaluate(ctx context.Context, x Execution, raw string, ordinary Commit) (Proposal, error) {
 	q := x.snapshot
 	c, err := Parse([]byte(raw))
-	if err != nil || c.Mode == "off" || c.Mode == "live" && !x.isolated || q.Phase != "execution" || q.Policy != "v1" || q.Key != WithActionKey(q).Key || !slices.Equal(q.Routes, c.Routes[q.Kind]) {
+	if err != nil || c.Mode == "off" || c.Mode == "live" && !x.isolated || q.Phase != "execution" || q.Policy != "v1" || q.Key != WithActionKey(q).Key {
+		return Proposal{}, ErrRejected
+	}
+	profile, err := s.profile(ctx)
+	if err != nil || profile == nil {
+		return Proposal{}, ErrRejected
+	}
+	allowed := Initial(Snapshot{Kind: q.Kind}, c, profile, nil)
+	if !q.Locked && (allowed.Locked || !slices.Equal(q.Routes, allowed.Routes)) {
 		return Proposal{}, ErrRejected
 	}
 	call, cancel := context.WithTimeout(ctx, time.Second)
@@ -114,8 +122,8 @@ func (s *Executor) Evaluate(ctx context.Context, x Execution, raw string, ordina
 			}
 			return g.Lease, ordinary(ctx, q, p, g, key)
 		}
-		profile, err := s.profile(ctx)
-		if err != nil || profile == nil {
+		latest, err := s.profile(ctx)
+		if err != nil || latest == nil || Initial(Snapshot{Kind: q.Kind}, c, latest, nil).Revision != allowed.Revision {
 			return "", ErrRejected
 		}
 		prior, err := s.routing(ctx, q.Todo)

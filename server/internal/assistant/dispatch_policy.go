@@ -394,14 +394,15 @@ func (s *Service) dispatchSnapshot(ctx context.Context, t *PlanTask, c dc.Config
 	}
 	attempt := fmt.Sprintf("%d.%d", run.ReopenEpoch, run.RunEpoch)
 	lock := t.Model != "" || t.Launcher != "" || t.Effort != "" || t.Channel != "" || t.Runtime != "" || t.Pool != "" || t.RolePipeline != nil || kind == "unknown" || kind == "research"
-	return dc.WithActionKey(dc.Snapshot{Todo: t.TodoID, Revision: dc.Digest(t.planID, attempt, material.Revision(), kind), Requirements: material.Revision(), Attempt: attempt, Policy: "v1", Phase: "initial", Kind: kind, Routes: append([]string{}, c.Routes[kind]...), Signal: "none", Locked: lock}), nil
+	profile, err := s.ReworkProfile(ctx)
+	return dc.Initial(dc.Snapshot{Todo: t.TodoID, Revision: dc.Digest(t.planID, attempt, material.Revision(), kind), Requirements: material.Revision(), Attempt: attempt, Policy: "v1", Phase: "initial", Kind: kind, Signal: "none", Locked: lock}, c, profile, err), nil
 }
 
 func (s *Service) initialDispatch(ctx context.Context, t *PlanTask, params map[string]any) func(string, string, string, string) {
 	if t.planID == "" || t.run == nil || s.ext == nil {
 		return nil
 	}
-	return dc.Start(ctx, s.ext, t.Tier, s.getDispatchMode, func(ctx context.Context, c dc.Config) (dc.Snapshot, error) {
+	return dc.Start(ctx, s.ext, t.Tier, nil, s.getDispatchMode, func(ctx context.Context, c dc.Config) (dc.Snapshot, error) {
 		q, err := s.dispatchSnapshot(ctx, t, c)
 		if err == nil {
 			t.dispatchActionKey = q.Key

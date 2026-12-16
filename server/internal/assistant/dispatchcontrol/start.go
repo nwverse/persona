@@ -26,7 +26,7 @@ func Advice(ctx context.Context, ext any, c Config, q Snapshot) ([]byte, error) 
 }
 
 // Start observes in production. Only the isolated harness supplies a route writer.
-func Start(ctx context.Context, ext any, prior string, read func(context.Context) (string, error), snapshot func(context.Context, Config) (Snapshot, error), emit func(string, string, string, map[string]any), route func(context.Context, Snapshot, Proposal) error) func(string, string, string, string) {
+func Start(ctx context.Context, ext any, prior string, permit func(context.Context, Snapshot) Gate, read func(context.Context) (string, error), snapshot func(context.Context, Config) (Snapshot, error), emit func(string, string, string, map[string]any), route func(context.Context, Snapshot, Proposal) error) func(string, string, string, string) {
 	ctx, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
 	defer cancel()
 	raw, err := read(ctx)
@@ -47,7 +47,17 @@ func Start(ctx context.Context, ext any, prior string, read func(context.Context
 		if err != nil {
 			return Proposal{}, err
 		}
-		g := Gate{Mode: cfg.Mode, Route: cfg.Route, Lease: q.Attempt, Authorized: len(cfg.Projects) > 0, Budget: len(q.Routes) > 0}
+		g := Gate{Mode: cfg.Mode}
+		if cfg.Mode == "live" {
+			if permit == nil {
+				return Proposal{}, ErrRejected
+			}
+			g = permit(ctx, q)
+			g.Mode, g.Route = cfg.Mode, cfg.Route
+			if g.Lease != q.Attempt {
+				return Proposal{}, ErrRejected
+			}
+		}
 		return Apply(ctx, q, b, g, commit)
 	}
 	audit := func(mid, sid, model, effort string, p Proposal, err error) {
@@ -84,8 +94,11 @@ func Start(ctx context.Context, ext any, prior string, read func(context.Context
 		if err != nil || latest.Key != key || ctx.Err() != nil {
 			return ErrRejected
 		}
+		fresh := permit(ctx, latest)
+		if !fresh.Authorized || !fresh.Budget || fresh.Lease != g.Lease {
+			return ErrRejected
+		}
 		return route(ctx, q, p)
-
 	})
 	return func(mid, sid, model, effort string) { audit(mid, sid, model, effort, p, err) }
 }
@@ -121,4 +134,35 @@ func Role(kind, configured string, tiers map[string]assistantwire.ModelTier) str
 		return ""
 	}
 	return role
+}
+
+// Initial projects the active collaboration preset onto policy aliases. A
+// stale settings alias cannot create a candidate absent from the profile.
+func Initial(q Snapshot, c Config, profile *assistantwire.ModelProfile, err error) Snapshot {
+	q.Routes = []string{}
+	if err != nil || profile == nil || q.Locked {
+		q.Locked = true
+		return WithActionKey(q)
+	}
+	role := Role(q.Kind, "", profile.Tiers)
+	aliases := map[string][]string{
+		"architecture": {"neon_xhigh", "astra"}, "core": {"seed", "sol_max"},
+		"dev": {"seed", "sol_max"}, "review": {"seed", "sol_max"},
+		"design": {"neon_high", "opus_5_5"}, "diagnose": {"seed", "neon_high"},
+	}[role]
+	list := profile.Tiers[role].List()
+	configured, restricted := c.Routes[q.Kind]
+	for i, a := range aliases {
+		if i >= len(list) || list[i].Launcher == "" || list[i].Model == "" || restricted && (i >= len(configured) || configured[i] != a) || c.Roles[a] != "" && c.Roles[a] != role {
+			break
+		}
+		if role == "architecture" && (i == 0 && (list[i].Launcher != "agy" || list[i].Model != "gemini-4-neon-xhigh") || i == 1 && (list[i].Launcher != "codex" || list[i].Model != "codex/gpt-6.3-astra")) {
+			break
+		}
+		q.Routes = append(q.Routes, a)
+	}
+	q.Locked = len(q.Routes) == 0 || q.Kind == "research"
+	b, _ := json.Marshal(list)
+	q.Revision = Digest(q.Revision, profile.ID, role, string(b))
+	return WithActionKey(q)
 }
