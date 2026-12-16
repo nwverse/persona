@@ -532,8 +532,12 @@ type superviseBook struct {
 	inboxReminders inboxReminderReader
 	// investigationWakes bounds repeated supervisor wakes when owner Pass/Close/Delete
 	// hits the same unconfirmed or stale investigation findings version. Protected by mu.
-	investigationWakes map[string]investigationWakeRecord
+	investigationWakes      map[string]investigationWakeRecord
+	closeoutRejectMu        sync.Mutex
+	lastCloseoutRejectSweep time.Time
 }
+
+const closeoutRejectSweepEvery = time.Minute
 
 type investigationWakeRecord struct {
 	key string
@@ -1752,6 +1756,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.sweepParentCloseout(ctx)
 	s.sweepCoveredByLookbacks(ctx)
 	s.sweepStaleTodos(ctx, now)
+	s.sweepCloseoutRejectionReminders(ctx, now)
 	if err := s.replayPRStatusClaims(ctx); err != nil {
 		s.logf("PR status: replay observations: %v", err)
 	}

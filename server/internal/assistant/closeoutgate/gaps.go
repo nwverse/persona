@@ -44,6 +44,17 @@ func (g Gap) Subject() string   { return g.subject }
 func (g Gap) Next() string      { return g.next }
 func (g Gap) Fix() string       { return g.fix }
 
+// followUpFact is one follow-up target's live state.
+type followUpFact struct {
+	id           string
+	known        bool
+	open         bool
+	supervised   bool
+	linked       bool
+	boundNext    bool
+	completedMet bool
+}
+
 // Facts is the live fact set for one finding. Fields are unexported with a
 // builder so the package stays free of exported-field records while callers in
 // the assistant root still construct it readably.
@@ -52,17 +63,12 @@ type Facts struct {
 
 	hasDone, doneEvidenceNonEmpty         bool
 	hasFollowUp                           bool
-	followUpID                            string
-	followUpKnown                         bool
-	followUpOpen                          bool
-	followUpSupervised                    bool
-	followUpLinked                        bool
-	followUpBoundNext                     bool
-	followUpCompletedMet                  bool
+	followUps                             []followUpFact
 	hasDecision, decisionOK               bool
 	hasDrop, dropOK                       bool
 	doneScoped, doneCriteriaMet           bool
 	doneFollowUpCovered, doneFindingBound bool
+	doneContradiction                     bool
 }
 
 // FactsBuilder constructs Facts.
@@ -78,10 +84,10 @@ func (b *FactsBuilder) Done(evidence string) *FactsBuilder {
 }
 func (b *FactsBuilder) FollowUp(id string, known, open, supervised, linked, boundNext, completedMet bool) *FactsBuilder {
 	b.f.hasFollowUp = true
-	b.f.followUpID, b.f.followUpKnown = id, known
-	b.f.followUpOpen, b.f.followUpSupervised = open, supervised
-	b.f.followUpLinked, b.f.followUpBoundNext = linked, boundNext
-	b.f.followUpCompletedMet = completedMet
+	b.f.followUps = append(b.f.followUps, followUpFact{
+		id: id, known: known, open: open, supervised: supervised,
+		linked: linked, boundNext: boundNext, completedMet: completedMet,
+	})
 	return b
 }
 func (b *FactsBuilder) Decision(ok bool) *FactsBuilder {
@@ -92,6 +98,10 @@ func (b *FactsBuilder) Drop(ok bool) *FactsBuilder { b.f.hasDrop, b.f.dropOK = t
 func (b *FactsBuilder) Scope(scoped, criteriaMet, followCovered, findingBound bool) *FactsBuilder {
 	b.f.doneScoped, b.f.doneCriteriaMet = scoped, criteriaMet
 	b.f.doneFollowUpCovered, b.f.doneFindingBound = followCovered, findingBound
+	return b
+}
+func (b *FactsBuilder) Contradiction() *FactsBuilder {
+	b.f.doneContradiction = true
 	return b
 }
 func (b *FactsBuilder) Build() Facts { return b.f }
@@ -139,6 +149,10 @@ func ForFinding(f Facts) []Gap {
 
 	switch {
 	case f.hasDone:
+		if f.doneContradiction {
+			add(KindDoneEvidenceWeak,
+				fmt.Sprintf("Finding %q conflicts with a met: false check for %q; remove the contradiction before recording done_evidence.", f.id, f.next))
+		}
 		if !f.doneEvidenceNonEmpty {
 			add(KindDoneEvidenceWeak,
 				fmt.Sprintf("Re-send the disposition for %q with non-empty done_evidence (what was observed and where).", f.id))
@@ -153,26 +167,23 @@ func ForFinding(f Facts) []Gap {
 			}
 		}
 	case f.hasFollowUp:
-		switch {
-		case !f.followUpKnown:
-			add(KindFollowUpUnbound,
-				fmt.Sprintf("follow_up_todo_id %q does not exist. Create the independent follow-up to-do first (todo_create with part_of=<this task>) and pass its id.", f.followUpID))
-		default:
-			if !f.followUpLinked {
+		for _, fu := range f.followUps {
+			if !fu.known {
 				add(KindFollowUpUnbound,
-					fmt.Sprintf("Link follow-up %q to this task: todo_update/todo_create with part_of=<this task id> (or an after prerequisite). The structured disposition auto-sets part_of when the to-do is open and supervised.", f.followUpID))
+					fmt.Sprintf("follow_up_todo_id %q does not exist. Create the independent follow-up to-do first (todo_create with part_of=<this task>) and pass its id.", fu.id))
+				continue
 			}
-			if !f.followUpSupervised || (!f.followUpOpen && !f.followUpCompletedMet) {
+			if !fu.supervised || (!fu.open && !fu.completedMet) {
 				add(KindFollowUpUnsupervised,
-					fmt.Sprintf("Follow-up %q must be open with a supervisor (or completed and supervisor-verified). Supervise it with task_plan/task_review and keep it open until its exact next action is done.", f.followUpID))
+					fmt.Sprintf("Follow-up %q must be open with a supervisor (or completed and supervisor-verified). Supervise it with task_plan/task_review and keep it open until its exact next action is done.", fu.id))
 			}
-			if f.followUpOpen && !f.followUpBoundNext && !f.followUpCompletedMet {
+			if fu.open && !fu.boundNext && !fu.completedMet {
 				add(KindFollowUpUnbound,
-					fmt.Sprintf("Follow-up %q must carry the exact next action %q in its part_of/done_when/title/notes. The structured disposition auto-appends it to the follow-up notes when it is open and supervised.", f.followUpID, f.next))
+					fmt.Sprintf("Follow-up %q must carry the exact next action %q in its part_of/done_when/title/notes. The structured disposition auto-appends it to the follow-up notes when it is open and supervised.", fu.id, f.next))
 			}
-			if !f.followUpOpen && !f.followUpCompletedMet {
+			if !fu.open && !fu.completedMet {
 				add(KindFollowUpUnsupervised,
-					fmt.Sprintf("Completed follow-up %q does not prove the exact next action %q: give it a supervisor-met criterion or a bound completion.", f.followUpID, f.next))
+					fmt.Sprintf("Completed follow-up %q does not prove the exact next action %q: give it a supervisor-met criterion or a bound completion.", fu.id, f.next))
 			}
 		}
 	case f.hasDecision:

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/closeoutgate"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
@@ -999,6 +1000,9 @@ func taskHealth(t Todo, agents []proto.Session, now time.Time) (string, int) {
 		// Its agent never started: stored done (#1077) but nothing was done. Only the supervisor can retry it, so it
 		// heads the list rather than sitting among the finished ones.
 		return "启动失败，待你处理（重试只有你能做）", 0 // i18n-ignore: the snapshot is the assistant's prompt
+	}
+	if v.Investigation != nil && v.Investigation.Rejections.AwaitingAction() {
+		return closeoutgate.HealthLabel(v.Investigation.Rejections.Count()), 0
 	}
 	if t.DoneAt != nil {
 		return "", 8

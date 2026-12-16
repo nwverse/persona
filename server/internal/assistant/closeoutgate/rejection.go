@@ -26,6 +26,7 @@ type Rejection struct {
 	count      int
 	lastReason string
 	lastAt     time.Time
+	handledAt  time.Time
 	remindedAt time.Time
 }
 
@@ -75,7 +76,28 @@ func (r *Rejection) Record(reason string, now time.Time) {
 	r.count++
 	r.lastReason = reason
 	r.lastAt = now.UTC()
+	r.handledAt = time.Time{}
 	r.remindedAt = time.Time{}
+}
+
+// NoteAction records a successful new supervisor disposition after a
+// rejection. It clears the pending-reminder state so the ten-minute clock
+// restarts only if the next closeout is refused again.
+func (r *Rejection) NoteAction(now time.Time) {
+	if r == nil || r.count == 0 {
+		return
+	}
+	r.handledAt = now.UTC()
+	r.remindedAt = time.Time{}
+}
+
+// AwaitingAction reports whether the latest rejection still has no newer
+// supervisor disposition, so the snapshot must show the waiting health line.
+func (r *Rejection) AwaitingAction() bool {
+	if r == nil || r.count <= 0 || r.lastAt.IsZero() {
+		return false
+	}
+	return r.handledAt.IsZero() || r.handledAt.Before(r.lastAt)
 }
 
 // MarkReminded records that the round's single reminder was sent.
@@ -86,18 +108,27 @@ func (r *Rejection) MarkReminded(now time.Time) {
 	r.remindedAt = now.UTC()
 }
 
-// DueForReminder reports whether the round's one reminder is due at now.
+// DueForReminder reports whether the round's one reminder is due at now: at
+// least ReminderDelay elapsed since the last rejection with no newer
+// disposition, and the round has not been reminded.
 func (r *Rejection) DueForReminder(now time.Time) bool {
-	if r == nil {
+	if r == nil || r.count <= 0 || r.lastAt.IsZero() {
 		return false
 	}
-	return ReminderDue(r.count, r.lastAt, r.remindedAt, now)
+	if !r.handledAt.IsZero() && r.handledAt.After(r.lastAt) {
+		return false // a new disposition answered the rejection
+	}
+	if !r.remindedAt.IsZero() {
+		return false
+	}
+	return !now.Before(r.lastAt.Add(ReminderDelay))
 }
 
 type rejectionWire struct {
 	Count      int       `json:"count"`
 	LastReason string    `json:"last_reason,omitempty"`
 	LastAt     time.Time `json:"last_at"`
+	HandledAt  time.Time `json:"handled_at,omitzero"`
 	RemindedAt time.Time `json:"reminded_at,omitzero"`
 }
 
@@ -106,7 +137,7 @@ func (r *Rejection) MarshalJSON() ([]byte, error) {
 	if r == nil {
 		return []byte("null"), nil
 	}
-	return json.Marshal(rejectionWire{Count: r.count, LastReason: r.lastReason, LastAt: r.lastAt, RemindedAt: r.remindedAt})
+	return json.Marshal(rejectionWire{Count: r.count, LastReason: r.lastReason, LastAt: r.lastAt, HandledAt: r.handledAt, RemindedAt: r.remindedAt})
 }
 
 // UnmarshalJSON implements json.Unmarshaler.
@@ -115,7 +146,7 @@ func (r *Rejection) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	r.count, r.lastReason, r.lastAt, r.remindedAt = w.Count, w.LastReason, w.LastAt, w.RemindedAt
+	r.count, r.lastReason, r.lastAt, r.handledAt, r.remindedAt = w.Count, w.LastReason, w.LastAt, w.HandledAt, w.RemindedAt
 	return nil
 }
 

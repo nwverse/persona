@@ -561,6 +561,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !a.UserCheck && t.DoneAt == nil {
+		// Investigation findings gate first (#33522): one complete list, before ordinary acceptance gaps.
+		if t.Supervision != nil && t.Supervision.Investigation != nil {
+			if ferr := s.investigationAggregateError(ctx, t, t.Supervision, a.Checks); ferr != nil {
+				s.recordCloseoutRejection(ctx, t.ID, ferr.Error(), time.Now())
+				return "", ferr
+			}
+		}
 		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, gapDisposition); err != nil {
 			return "", err
 		}
@@ -852,6 +859,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					if findingErr != nil {
 						return false
 					}
+				}
+				if park.Evidence != nil {
+					park.Evidence.SupervisorInitiated = verdict == reviewParked
 				}
 				if !(verdict == reviewCancelled && (currentInvestigationCancelAllowed(cur) || staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone))) {
 					findingErr = s.investigationTransitionErrorWithProbe(ctx, cur, cur.Supervision, park.Evidence, staleCheckedAgents, staleWorkersGone)

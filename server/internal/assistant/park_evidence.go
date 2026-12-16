@@ -43,6 +43,10 @@ type ParkEvidence struct {
 	RecordedBy    string                        `json:"recorded_by,omitempty"`
 	Reply         *connectorwire.LarkReplyWatch `json:"reply,omitempty"`
 	WakeOn        *schedule.TaskWakeOn          `json:"wake_on,omitempty"`
+	// SupervisorInitiated is transient: true only for an explicit supervisor
+	// task_review park (#33522 allows open findings to stay parked); automatic
+	// parks keep the strict #15578 rule. Never persisted.
+	SupervisorInitiated bool `json:"-"`
 }
 
 func (e *ParkEvidence) isScheduledRecheck() bool {
