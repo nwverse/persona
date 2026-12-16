@@ -480,6 +480,9 @@ func TestSearchCoverageTextP95Budget(t *testing.T) {
 			start := time.Now()
 			text, n, ids, cut := e.SearchCoverageText(tierPerfTerm, kind, true, 10, nil)
 			samples[i] = time.Since(start)
+			if kind == "" && (!strings.Contains(text, "[original]") || !strings.Contains(text, "[derived]")) {
+				t.Fatal("a full layer starved the other layer")
+			}
 			if !cut || n != 500 || len(ids) > 50 || len(text) > 8192 || strings.Count(text, "\n") != 10 {
 				t.Fatalf("kind=%q count=%d ids=%d bytes=%d cut=%t", kind, n, len(ids), len(text), cut)
 			}

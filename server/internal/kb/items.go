@@ -708,7 +708,7 @@ func (s *searcher) scan(p string) {
 			return
 		}
 		if s.match(l) && !s.skipped(l) {
-			s.coverage.match(rel)
+			s.coverage.match(rel, t.raw)
 			if len(s.hits) >= s.limit {
 				continue
 			}

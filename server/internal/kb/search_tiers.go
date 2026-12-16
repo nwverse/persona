@@ -156,15 +156,31 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 	sort.SliceStable(ordered, func(i, j int) bool { return searchFileTier(ordered[i].rel) < searchFileTier(ordered[j].rel) })
 
 	var out []tieredHit
-	var kept [2]int
-	bothFull := func() bool {
+	// Reserve a counting budget for each layer. A common term in derived
+	// summaries must not stop the search before reaching original records.
+	scanCap := perLayerCap
+	if coverage != nil {
+		scanCap = coverage.maxCount
+		if kindFilter == "" {
+			scanCap /= 2
+		}
+	}
+	var scanned [2]int
+	remaining := func(layer int) int {
+		n := scanCap - scanned[layer]
 		if coverage != nil {
-			return coverage.full()
+			return min(n, coverage.maxCount-coverage.total)
+		}
+		return n
+	}
+	bothFull := func() bool {
+		if coverage.full() {
+			return true
 		}
 		if kindFilter != "" && kindFilter != KindProject && kindFilter != KindTopic {
-			return kept[layerOriginal] >= perLayerCap
+			return scanned[layerOriginal] >= scanCap
 		}
-		return kept[layerOriginal] >= perLayerCap && kept[layerDerived] >= perLayerCap
+		return scanned[layerOriginal] >= scanCap && scanned[layerDerived] >= scanCap
 	}
 	scanFile := func(p string) {
 		rel, err := filepath.Rel(e.Store.Dir, p)
@@ -183,7 +199,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 			return
 		}
 		layer := searchLayerOf(rel)
-		if coverage.full() || coverage == nil && kept[layer] >= perLayerCap {
+		if remaining(layer) == 0 {
 			return
 		}
 		t, _, ok := e.searchText(p, gen, recording)
@@ -198,13 +214,11 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 			recency = hitRecency(rel, p)
 		}
 		if proximityMode {
-			rem := perLayerCap - kept[layer]
-			if coverage != nil {
-				rem = coverage.maxCount - coverage.total
-			}
+			rem := remaining(layer)
 			for _, snippet := range proximitySnippets(t, ws, skips, rem) {
-				coverage.match(rel)
-				if kept[layer] >= perLayerCap {
+				coverage.match(rel, t.raw)
+				scanned[layer]++
+				if scanned[layer] > perLayerCap {
 					continue
 				}
 				out = append(out, tieredHit{
@@ -214,21 +228,21 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 					WindowHits: len(ws),
 					Recency:    recency,
 				})
-				kept[layer]++
 			}
 			return
 		}
 		if needRankMeta {
 			lines := nonEmptyLines(t, skips)
 			for i, ln := range lines {
-				if coverage.full() || coverage == nil && kept[layer] >= perLayerCap {
+				if remaining(layer) == 0 {
 					return
 				}
 				if !hasAny(ln.folded, ws) {
 					continue
 				}
-				coverage.match(rel)
-				if kept[layer] >= perLayerCap {
+				coverage.match(rel, t.raw)
+				scanned[layer]++
+				if scanned[layer] > perLayerCap {
 					continue
 				}
 				out = append(out, tieredHit{
@@ -238,26 +252,25 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 					WindowHits: windowWordHits(lines, i, ws),
 					Recency:    recency,
 				})
-				kept[layer]++
 			}
 			return
 		}
 		for _, l := range strings.Split(t.raw, "\n") {
-			if coverage.full() || coverage == nil && kept[layer] >= perLayerCap {
+			if remaining(layer) == 0 {
 				return
 			}
 			if !match(l) || lineSkipped(l, skips) {
 				continue
 			}
-			coverage.match(rel)
-			if kept[layer] >= perLayerCap {
+			coverage.match(rel, t.raw)
+			scanned[layer]++
+			if scanned[layer] > perLayerCap {
 				continue
 			}
 			out = append(out, tieredHit{
 				Hit:   Hit{Path: rel, Line: clip(strings.TrimSpace(l), 300)},
 				Layer: layer,
 			})
-			kept[layer]++
 		}
 	}
 
@@ -300,7 +313,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 					skipMask[i] = true
 					return
 				}
-				if coverage.full() || coverage == nil && kept[searchLayerOf(d.rel)] >= perLayerCap {
+				if remaining(searchLayerOf(d.rel)) == 0 {
 					skipMask[i] = true
 					return
 				}
@@ -322,7 +335,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 	}
 
 	scanEnts(ordered)
-	if kindFilter == "" {
+	if kindFilter == "" && scanned[layerOriginal] < scanCap {
 		for _, dir := range extraDirs {
 			_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 				if err != nil {
@@ -332,8 +345,8 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 					return filepath.SkipDir // .git and the like, as SearchRankedFiltered does
 				}
 				if !d.IsDir() && strings.HasSuffix(p, ".md") {
-					if bothFull() {
-						return filepath.SkipAll // both buckets are full: stop this walk entirely
+					if scanned[layerOriginal] >= scanCap {
+						return filepath.SkipAll // extra notes only supply original records
 					}
 					scanFile(p)
 				}
@@ -341,10 +354,10 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 			})
 		}
 	}
-	if messages && (kindFilter == "" || kindFilter == KindChat) {
+	if scanned[layerOriginal] < scanCap && messages && (kindFilter == "" || kindFilter == KindChat) {
 		scanEnts(o.days)
 	}
-	if kindFilter == "" {
+	if kindFilter == "" && scanned[layerOriginal] < scanCap {
 		scanEnts(o.moments)
 	}
 	return out

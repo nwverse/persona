@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -78,7 +79,6 @@ func (it Item) bodyChanged(old *Item) bool {
 
 // searchCoverage counts visible matches before ranking without retaining unbounded snippets.
 type searchCoverage struct {
-	store    *Store
 	total    int
 	maxCount int
 	ids      []string
@@ -89,7 +89,7 @@ const maxBodylessIDs = 50
 
 func (c *searchCoverage) full() bool { return c != nil && c.total >= c.maxCount }
 
-func (c *searchCoverage) match(rel string) {
+func (c *searchCoverage) match(rel, raw string) {
 	if c == nil {
 		return
 	}
@@ -102,13 +102,24 @@ func (c *searchCoverage) match(rel string) {
 		return
 	}
 	c.seen[rel] = true
-	if it, ok := c.store.Item(kind, id); ok && it.MetadataOnly() {
+	// Use the same snapshot that matched. Reopening by ID could observe a
+	// later version, and would perform a second disk read for every hit.
+	var it Item
+	if json.Unmarshal([]byte(raw), &it) != nil {
+		return
+	}
+	it.Kind = kind
+	it.normalizeBody()
+	if it.ID == "" {
+		it.ID = id
+	}
+	if it.MetadataOnly() {
 		c.ids = append(c.ids, it.ID)
 	}
 }
 
 func (e *Engine) SearchCoverageText(query, kind string, messages bool, limit int, skipPath func(string) bool, skip ...func(string) bool) (string, int, []string, bool) {
-	c := &searchCoverage{store: e.Store, maxCount: max(10*limit, 500), ids: []string{}, seen: map[string]bool{}}
+	c := &searchCoverage{maxCount: max(10*limit, 500), ids: []string{}, seen: map[string]bool{}}
 	if kind != "" {
 		hits := e.searchKindCovered(c, query, kind, messages, limit, skipPath, skip...)
 		if len(hits) > 0 {
