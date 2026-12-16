@@ -21,6 +21,7 @@ function isAbortError(error: unknown): boolean {
 
 /** Shared by the Messages detail and extensions with a Messages connector. */
 export function useIMessageSettings(client: ScopedAssistantClient, enabled: boolean, onChanged: () => void) {
+  const [stateClient, setStateClient] = useState(client);
   const [st, setSt] = useState<IMessageStatus | null>(null);
   const [busy, setBusy] = useState<BusyKind>("");
   const [confirm, setConfirm] = useState(false);
@@ -50,6 +51,7 @@ export function useIMessageSettings(client: ScopedAssistantClient, enabled: bool
       const l = life.current;
       return l.live && l.scopeSeq === scopeSeq && l.reqSeq === reqSeq;
     };
+    if (!currentRead()) return;
     const onError = (e: unknown) => {
       if (!currentRead()) return;
       if (isAbortError(e) && abortRetries > 0) {
@@ -91,6 +93,7 @@ export function useIMessageSettings(client: ScopedAssistantClient, enabled: bool
       l.scopeSeq += 1;
       l.reqSeq += 1;
       l.busy = "";
+      setStateClient(client);
       setSt(null);
       setBusy("");
       setConfirm(false);
@@ -116,6 +119,7 @@ export function useIMessageSettings(client: ScopedAssistantClient, enabled: bool
       if (pending.kind === "ai") {
         void pending.promise.then(
           (next) => {
+            if (pendingWrites.get(client.key) === pending) pendingWrites.delete(client.key);
             if (!currentRead()) return;
             l.busy = "";
             setBusy("");
@@ -125,6 +129,7 @@ export function useIMessageSettings(client: ScopedAssistantClient, enabled: bool
             onChangedRef.current();
           },
           (e) => {
+            if (pendingWrites.get(client.key) === pending) pendingWrites.delete(client.key);
             if (!currentRead()) return;
             l.busy = "";
             setBusy("");
@@ -135,6 +140,7 @@ export function useIMessageSettings(client: ScopedAssistantClient, enabled: bool
       } else {
         void pending.promise.then(
           (res) => {
+            if (pendingWrites.get(client.key) === pending) pendingWrites.delete(client.key);
             if (!currentRead()) return;
             l.busy = "";
             setBusy("");
@@ -145,6 +151,7 @@ export function useIMessageSettings(client: ScopedAssistantClient, enabled: bool
             runRead(client, scopeSeq, reqSeq, true);
           },
           (e) => {
+            if (pendingWrites.get(client.key) === pending) pendingWrites.delete(client.key);
             if (!currentRead()) return;
             l.busy = "";
             setBusy("");
@@ -155,6 +162,8 @@ export function useIMessageSettings(client: ScopedAssistantClient, enabled: bool
         );
       }
     } else {
+      l.busy = "";
+      setBusy("");
       runRead(client, scopeSeq, reqSeq, false);
     }
 
@@ -165,89 +174,101 @@ export function useIMessageSettings(client: ScopedAssistantClient, enabled: bool
     };
   }, [client, enabled, runRead]);
 
-  const ai = enabled ? st?.ai : undefined;
-  const canDelete = ai === false && !busy;
+  const active = enabled && stateClient === client;
+  const ai = active ? st?.ai : undefined;
+  const shownBusy: BusyKind = active ? busy : "";
+  const shownConfirm = active && confirm;
+  const shownDeleted = active ? deleted : "";
+  const shownError = active ? error : "";
+  const canDelete = ai === false && !shownBusy;
 
   const setAI = async (on: boolean) => {
     const l = life.current;
     if (!l.live || !enabled || l.client !== client || ai === undefined || l.busy || pendingWrites.has(client.key)) return;
     const scopeSeq = l.scopeSeq;
+    const reqSeq = ++l.reqSeq;
     const clientKey = client.key;
-    const stillHere = () => l.live && l.scopeSeq === scopeSeq;
-    l.reqSeq += 1;
+    const stillHere = () => l.live && l.scopeSeq === scopeSeq && l.reqSeq === reqSeq;
     l.busy = "ai";
     setBusy("ai");
     let entry: PendingIMessageWrite | undefined;
+    let next: IMessageStatus;
     try {
       const promise = setIMessageAI(on, client);
       entry = { kind: "ai", promise };
       pendingWrites.set(clientKey, entry);
-      const next = await promise;
-      if (!stillHere()) return;
-      setSt(next);
-      setDeleted("");
-      setError("");
-      onChangedRef.current();
+      next = await promise;
     } catch (e) {
-      if (!stillHere()) return;
-      setError(t("settings-hubconnector.imessage_ai_failed", { error: errorText(e) }));
-    } finally {
-      if (entry && pendingWrites.get(clientKey) === entry) {
-        pendingWrites.delete(clientKey);
-      }
+      if (entry && pendingWrites.get(clientKey) === entry) pendingWrites.delete(clientKey);
       if (stillHere()) {
         l.busy = "";
         setBusy("");
+        setError(t("settings-hubconnector.imessage_ai_failed", { error: errorText(e) }));
       }
+      return;
     }
+    if (entry && pendingWrites.get(clientKey) === entry) pendingWrites.delete(clientKey);
+    if (!stillHere()) return;
+    l.busy = "";
+    setBusy("");
+    setSt(next);
+    setDeleted("");
+    setError("");
+    onChangedRef.current();
   };
 
   const remove = async () => {
     const l = life.current;
     if (!l.live || !enabled || l.client !== client || ai !== false || l.busy || pendingWrites.has(client.key)) return;
     const scopeSeq = l.scopeSeq;
+    const reqSeq = ++l.reqSeq;
     const clientKey = client.key;
-    const stillHere = () => l.live && l.scopeSeq === scopeSeq;
-    l.reqSeq += 1;
+    const stillHere = () => l.live && l.scopeSeq === scopeSeq && l.reqSeq === reqSeq;
     l.busy = "delete";
     setBusy("delete");
     let entry: PendingIMessageWrite | undefined;
+    let res: ConnectorDeleted;
     try {
       const promise = deleteIMessageData(client);
       entry = { kind: "delete", promise };
       pendingWrites.set(clientKey, entry);
-      const res = await promise;
-      if (!stillHere()) return;
-      setDeleted(deletedLine(res));
-      setError("");
-      setConfirm(false);
-      onChangedRef.current();
+      res = await promise;
     } catch (e) {
-      if (!stillHere()) return;
-      setError(t("settings-hubconnector.imessage_delete_failed", { error: errorText(e) }));
-      setConfirm(false);
-    } finally {
-      if (entry && pendingWrites.get(clientKey) === entry) {
-        pendingWrites.delete(clientKey);
-      }
+      if (entry && pendingWrites.get(clientKey) === entry) pendingWrites.delete(clientKey);
       if (stillHere()) {
         l.busy = "";
         setBusy("");
+        setError(t("settings-hubconnector.imessage_delete_failed", { error: errorText(e) }));
+        setConfirm(false);
       }
+      return;
     }
+    if (entry && pendingWrites.get(clientKey) === entry) pendingWrites.delete(clientKey);
+    if (!stillHere()) return;
+    l.busy = "";
+    setBusy("");
+    setDeleted(deletedLine(res));
+    setError("");
+    setConfirm(false);
+    onChangedRef.current();
   };
 
   return {
     ai,
-    busy,
-    deleted,
-    error,
-    confirm,
+    busy: shownBusy,
+    deleted: shownDeleted,
+    error: shownError,
+    confirm: shownConfirm,
     canDelete,
     load,
     onAI: (on: boolean) => void setAI(on),
-    onDelete: () => { if (canDelete && !life.current.busy) setConfirm(true); },
-    onCancel: () => { if (busy !== "delete" && life.current.busy !== "delete") setConfirm(false); },
+    onDelete: () => {
+      const l = life.current;
+      if (canDelete && l.live && enabled && l.client === client && !l.busy && !pendingWrites.has(client.key)) {
+        setConfirm(true);
+      }
+    },
+    onCancel: () => { if (shownBusy !== "delete" && life.current.busy !== "delete") setConfirm(false); },
     onConfirm: () => void remove(),
   };
 }

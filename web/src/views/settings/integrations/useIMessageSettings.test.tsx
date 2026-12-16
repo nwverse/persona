@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, StrictMode } from "react";
+import { act, Activity, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setToken } from "../../../lib/api";
@@ -362,5 +362,218 @@ describe("useIMessageSettings", () => {
     // Settle original deferred to avoid unhandled rejection.
     putA.resolve({ machine: "mac-a", status: "ok", ai: true });
     await flush();
+  });
+
+  it("ignores late setAI and delete rejections after switching assistants and masks stale state on the first render frame", async () => {
+    const snapshots: Array<{ clientKey: string; ai: boolean | undefined; busy: string; confirm: boolean; error: string }> = [];
+    function SpyHarness({ client, enabled = true, onChanged }: { client: ScopedAssistantClient; enabled?: boolean; onChanged: () => void }) {
+      latest = useIMessageSettings(client, enabled, onChanged);
+      snapshots.push({ clientKey: client.key, ai: latest.ai, busy: latest.busy, confirm: latest.confirm, error: latest.error });
+      return null;
+    }
+
+    mockApi.status
+      .mockResolvedValueOnce({ machine: "mac-a", status: "ok", ai: false })
+      .mockResolvedValueOnce({ machine: "mac-b", status: "ok", ai: false })
+      .mockResolvedValueOnce({ machine: "mac-a", status: "ok", ai: false });
+    const putA = deferred<IMessageStatus>();
+    mockApi.setAI.mockReturnValueOnce(putA.promise);
+    const onChanged = vi.fn();
+
+    await act(async () => {
+      root.render(<SpyHarness client={clientA} onChanged={onChanged} />);
+    });
+    await flush();
+
+    act(() => {
+      latest.onDelete();
+    });
+    expect(latest.confirm).toBe(true);
+    act(() => {
+      latest.onAI(true);
+    });
+    expect(latest.busy).toBe("ai");
+
+    snapshots.length = 0;
+    await act(async () => {
+      root.render(<SpyHarness client={clientB} onChanged={onChanged} />);
+    });
+    // First render frame on clientB (before passive effect runs) must already mask clientA state.
+    expect(snapshots[0]).toEqual({ clientKey: clientB.key, ai: undefined, busy: "", confirm: false, error: "" });
+    await flush();
+
+    await act(async () => {
+      putA.reject(new Error("late put failure"));
+    });
+    expect(latest.error).toBe("");
+    expect(latest.ai).toBe(false);
+
+    // Late delete rejection from clientB after switching back to clientA must not leak.
+    const delB = deferred<ConnectorDeleted>();
+    mockApi.del.mockReturnValueOnce(delB.promise);
+    act(() => {
+      latest.onDelete();
+    });
+    act(() => {
+      latest.onConfirm();
+    });
+    await act(async () => {
+      root.render(<SpyHarness client={clientA} onChanged={onChanged} />);
+    });
+    await flush();
+
+    await act(async () => {
+      delB.reject(new Error("late delete failure"));
+    });
+    expect(latest.error).toBe("");
+    expect(latest.ai).toBe(false);
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it("reconciles in-flight delete writes across A -> B -> A switches (both success and failure)", async () => {
+    mockApi.status
+      .mockResolvedValueOnce({ machine: "mac-a", status: "ok", ai: false })
+      .mockResolvedValueOnce({ machine: "mac-b", status: "ok", ai: true })
+      .mockResolvedValueOnce({ machine: "mac-a", status: "ok", ai: false })
+      .mockResolvedValueOnce({ machine: "mac-b", status: "ok", ai: true })
+      .mockResolvedValueOnce({ machine: "mac-a", status: "ok", ai: false });
+    const delOk = deferred<ConnectorDeleted>();
+    const delFail = deferred<ConnectorDeleted>();
+    mockApi.del.mockReturnValueOnce(delOk.promise).mockReturnValueOnce(delFail.promise);
+    const onChanged = vi.fn();
+
+    await act(async () => {
+      root.render(<Harness client={clientA} onChanged={onChanged} />);
+    });
+    await flush();
+
+    act(() => {
+      latest.onDelete();
+    });
+    act(() => {
+      latest.onConfirm();
+    });
+    await act(async () => {
+      root.render(<Harness client={clientB} onChanged={onChanged} />);
+    });
+    await flush();
+    await act(async () => {
+      root.render(<Harness client={clientA} onChanged={onChanged} />);
+    });
+    await flush();
+    expect(latest.busy).toBe("delete");
+
+    await act(async () => {
+      delOk.resolve({ chats: 2, people: 1, inbox: 4 });
+    });
+    await flush();
+    expect(latest.busy).toBe("");
+    expect(latest.deleted).not.toBe("");
+    expect(latest.ai).toBe(false);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+
+    // Now test failure branch across A -> B -> A.
+    act(() => {
+      latest.onDelete();
+    });
+    act(() => {
+      latest.onConfirm();
+    });
+    await act(async () => {
+      root.render(<Harness client={clientB} onChanged={onChanged} />);
+    });
+    await flush();
+    await act(async () => {
+      root.render(<Harness client={clientA} onChanged={onChanged} />);
+    });
+    await flush();
+
+    await act(async () => {
+      delFail.reject(new Error("delete refused"));
+    });
+    await flush();
+    expect(latest.busy).toBe("");
+    expect(latest.error).toContain("delete refused");
+    expect(latest.ai).toBe(false);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles Activity hide/show effect replay without sticking busy or double-firing onChanged, and lets onChanged trigger load", async () => {
+    mockApi.status.mockResolvedValue({ machine: "mac-a", status: "ok", ai: false });
+    const put1 = deferred<IMessageStatus>();
+    const put2 = deferred<IMessageStatus>();
+    mockApi.setAI.mockReturnValueOnce(put1.promise).mockReturnValueOnce(put2.promise);
+    const onChanged = vi.fn(() => {
+      latest.load(true);
+    });
+
+    await act(async () => {
+      root.render(
+        <Activity mode="visible">
+          <Harness client={clientA} onChanged={onChanged} />
+        </Activity>,
+      );
+    });
+    await flush();
+
+    // Case 1 (P1-1): write settles while effects are cleaned up by Activity hide, then Activity reveals same (client, enabled).
+    act(() => {
+      latest.onAI(true);
+    });
+    expect(latest.busy).toBe("ai");
+
+    await act(async () => {
+      root.render(
+        <Activity mode="hidden">
+          <Harness client={clientA} onChanged={onChanged} />
+        </Activity>,
+      );
+    });
+    await act(async () => {
+      put1.resolve({ machine: "mac-a", status: "ok", ai: true });
+    });
+    expect(onChanged).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root.render(
+        <Activity mode="visible">
+          <Harness client={clientA} onChanged={onChanged} />
+        </Activity>,
+      );
+    });
+    await flush();
+    expect(latest.busy).toBe("");
+
+    // Case 2 (P1-2 + P2-1): Activity hides and reveals while write is still in flight; settlement fires onChanged once and allows load(true).
+    const statusCallsBefore = mockApi.status.mock.calls.length;
+    act(() => {
+      latest.onAI(true);
+    });
+    expect(latest.busy).toBe("ai");
+
+    await act(async () => {
+      root.render(
+        <Activity mode="hidden">
+          <Harness client={clientA} onChanged={onChanged} />
+        </Activity>,
+      );
+    });
+    await act(async () => {
+      root.render(
+        <Activity mode="visible">
+          <Harness client={clientA} onChanged={onChanged} />
+        </Activity>,
+      );
+    });
+    await flush();
+    expect(latest.busy).toBe("ai");
+
+    await act(async () => {
+      put2.resolve({ machine: "mac-a", status: "ok", ai: true });
+    });
+    await flush();
+    expect(latest.busy).toBe("");
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(mockApi.status.mock.calls.length).toBeGreaterThan(statusCallsBefore);
   });
 });
