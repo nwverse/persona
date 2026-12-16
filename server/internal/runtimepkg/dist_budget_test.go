@@ -677,8 +677,8 @@ func TestDistBudget(t *testing.T) {
 	// (516,844 B -> 516,893 B, exact measured size).
 	// Persisting bounded atomic `.persona-prompt-retries` receipts and aligning `withoutRetriedInputs` retry
 	// blockers across `integrations/antigravity/{src/prompt-notice.ts,src/prompt-session.ts,lib/runtime.js}`
-	// (#33783) adds 1,002 B packed (516,893 B -> 517,895 B, exact measured size).
-	const budget = 517_895
+	// (#33783) adds 998 B packed (516,893 B -> 517,891 B, exact measured size).
+	const budget = 517_891
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
