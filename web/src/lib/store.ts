@@ -1539,12 +1539,9 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
     case "sessions_delta": {
       const mid = msg.machine_id as string;
       sessionsChanged(mid);
-      const list = applySessionDelta(
-        state.sessions[mid] ?? [],
-        (msg.upsert as Session[]) ?? [],
-        (msg.remove as string[]) ?? [],
-      );
-      set({ sessions: { ...state.sessions, [mid]: list }, ...syncAssistant(mid, list) });
+      const upsert = (msg.upsert as Session[]) ?? [];
+      const list = applySessionDelta(state.sessions[mid] ?? [], upsert, (msg.remove as string[]) ?? []);
+      set({ sessions: { ...state.sessions, [mid]: list }, ...syncAssistant(mid, upsert) });
       break;
     }
     case "session": {

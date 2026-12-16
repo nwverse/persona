@@ -889,6 +889,21 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       expect(groupLinks("reading")).toContain("c-plain");
     });
 
+    it("does not replay stale tags from another row when moving a newly grouped chat", async () => {
+      await push("c-plain", { tags: [] });
+      await openMenu("c-plain");
+      await choose(t("conversation-groups.new_group"));
+      await enter(editor("new")!.querySelector("input")!, "reading");
+      expect(chat("c-plain").tags).toEqual(["reading"]);
+      await openMenu("c-plain");
+      await choose(t("conversation-groups.move_to_group"));
+      await push("c-trip", working);
+      expect(chat("c-plain").tags).toEqual(["reading"]);
+      await choose("trip");
+      expect(writes).toHaveLength(2);
+      expect(groupLinks("trip")).toContain("c-plain");
+    });
+
     it("keeps the open move submenu usable through a status push", async () => {
       await openMenu("c-plain");
       await choose(t("conversation-groups.move_to_group"));
