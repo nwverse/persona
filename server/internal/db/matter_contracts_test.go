@@ -1,9 +1,12 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestMatterContractBackfill(t *testing.T) {
@@ -95,6 +98,22 @@ func TestMatterContractLifecycleAndWriterEpoch(t *testing.T) {
 	fresh, err := other.TakeoverManagerWriterLease(ctx, "replacement", time.Minute)
 	if err != nil || fresh == nil || fresh.Epoch <= lease.Epoch {
 		t.Fatal(err)
+	}
+	for _, scoped := range []bool{false, true} {
+		create := func(tx pgx.Tx) error {
+			return CreateTodoTx(ctx, tx, TodoRow{ID: "stale", Title: "Stale", ItemType: ItemTypeTask, CreatedAt: now, UpdatedAt: now})
+		}
+		if scoped {
+			err = d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error { return create(tx) })
+		} else {
+			err = d.Transaction(ctx, create)
+		}
+		if !errors.Is(err, ErrWriterLeaseLost) {
+			t.Fatalf("caller-owned transaction escaped fencing: %v", err)
+		}
+		if _, err := other.GetTodo(ctx, "stale"); !errors.Is(err, ErrTodoNotFound) {
+			t.Fatalf("stale task survived rollback: %v", err)
+		}
 	}
 	if err := d.RegisterMatterHandoff(ctx, "step", "lead", "new"); !errors.Is(err, ErrWriterLeaseLost) {
 		t.Fatalf("stale transfer: %v", err)

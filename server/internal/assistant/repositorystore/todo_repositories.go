@@ -181,7 +181,7 @@ func writeTodoRepositoriesTx(ctx context.Context, tx pgx.Tx, set repository.Task
 }
 
 func (d *Store) CreateTodoWithRepositories(ctx context.Context, t db.TodoRow, in repository.CreateBindings) error {
-	return d.MatterTransaction(ctx, func(tx pgx.Tx) error {
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
 		return CreateTodoWithRepositoriesTx(ctx, tx, t, in)
 	})
 }

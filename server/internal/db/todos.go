@@ -471,7 +471,7 @@ func (d *DB) TodoImageContents(ctx context.Context, todoID string) ([]TodoImage,
 
 // CreateTodo inserts a new todo and all of its images atomically.
 func (d *DB) CreateTodo(ctx context.Context, t TodoRow) error {
-	return d.MatterTransaction(ctx, func(tx pgx.Tx) error { return CreateTodoTx(ctx, tx, t) })
+	return d.Transaction(ctx, func(tx pgx.Tx) error { return CreateTodoTx(ctx, tx, t) })
 }
 
 // CreateTodoTx inserts a new todo and its images in a caller's transaction.
@@ -725,7 +725,7 @@ func sameMoment(a, b *time.Time) bool {
 // it is not there.
 func (d *DB) EditTodo(ctx context.Context, id string, e TodoEdit, updatedAt time.Time) (*TodoRow, error) {
 	var row *TodoRow
-	err := d.MatterTransaction(ctx, func(tx pgx.Tx) error {
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
 		var err error
 		row, err = EditTodoTx(ctx, tx, id, e, updatedAt, d.todoState)
 		return err

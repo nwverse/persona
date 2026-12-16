@@ -55,21 +55,12 @@ func (d *DB) AckMatterHandoff(ctx context.Context, step, to string, at time.Time
 	})
 }
 
-// MatterTransaction fences the projection and its originating task mutation
-// together. Capture the lease before queuing for the connection.
-func (d *DB) MatterTransaction(ctx context.Context, write func(pgx.Tx) error) error {
-	lease := d.WriterLease()
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
-			return err
-		}
-		return write(tx)
-	})
-}
-
 // projectMatterTx runs inside the create/edit transaction, including splits.
 // A split is sticky. Finishing or moving one step cannot erase its history.
 func projectMatterTx(ctx context.Context, tx pgx.Tx, t TodoRow, creating bool) error {
+	if err := checkProjectionWriter(ctx, tx); err != nil {
+		return err
+	}
 	if t.PartOf != "" {
 		if _, err := tx.Exec(ctx, `UPDATE matter_contracts SET self_contained=false,updated_at=now() WHERE todo_id=$1 AND self_contained`, t.PartOf); err != nil {
 			return err
@@ -101,6 +92,9 @@ func projectMatterTx(ctx context.Context, tx pgx.Tx, t TodoRow, creating bool) e
 // Never infer an owner deadline from later estimates or ledger revisions.
 // Merged tasks, ordinary reviews and reopens share this lifecycle projection.
 func projectMatterReviewTx(ctx context.Context, tx pgx.Tx, id string, closed bool, ledger *TodoSupervisionRow) error {
+	if err := checkProjectionWriter(ctx, tx); err != nil {
+		return err
+	}
 	if closed {
 		_, err := tx.Exec(ctx, `UPDATE matter_contracts SET invariant_state='closed',park_streak=0,updated_at=now() WHERE todo_id=$1 AND invariant_state<>'closed'`, id)
 		return err
