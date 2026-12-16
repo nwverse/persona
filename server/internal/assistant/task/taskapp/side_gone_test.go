@@ -46,14 +46,29 @@ func TestSideConversationListedStatus(t *testing.T) {
 	}
 }
 
-func TestConfirmMissingSamples(t *testing.T) {
-	if !ConfirmMissingSamples(true, true) {
-		t.Fatal("a complete list and a fresh authoritative missing probe must confirm gone")
+func TestConfirmRepeatedAbsence(t *testing.T) {
+	ready := []proto.Session{{SessionID: "conv1", Assistant: true}}
+	live := []proto.Session{{SessionID: "side1", Assistant: true}}
+	if !ConfirmRepeatedAbsence("side1", ready, ready, true) {
+		t.Fatal("two consecutive ready lists omitting id plus a missing probe must confirm")
 	}
-	for _, pair := range [][2]bool{{false, true}, {true, false}, {false, false}} {
-		if ConfirmMissingSamples(pair[0], pair[1]) {
-			t.Fatalf("samples %v must not confirm gone", pair)
-		}
+	cases := []struct {
+		name          string
+		first, second []proto.Session
+		probeMissing  bool
+	}{
+		{"probe not missing", ready, ready, false},
+		{"first list incomplete", nil, ready, true},
+		{"second list incomplete", ready, nil, true},
+		{"id reappears in first", live, ready, true},
+		{"id reappears in second", ready, live, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if ConfirmRepeatedAbsence("side1", tc.first, tc.second, tc.probeMissing) {
+				t.Fatalf("%s must not confirm repeated absence", tc.name)
+			}
+		})
 	}
 }
 

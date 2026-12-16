@@ -161,11 +161,8 @@ func (s *Service) sideConversationRead(ctx context.Context, cfg Settings, id str
 	if _, deleted, err := s.deletedConversation(ctx, machine, id); err == nil && deleted {
 		return "gone", true, false
 	}
-	// Two independent fresh-and-complete absence samples: the complete list plus the node's
-	// fresh sessions.exists probe. A stale/failed probe is unknown and fails closed (#33509).
-	listReady := taskapp.SideRuntimeInventoryReady(id, "", list)
-	probeMissing := s.probeUnlistedSession(ctx, machine, id, false) == sessionPresenceMissing
-	if taskapp.ConfirmMissingSamples(listReady, probeMissing) {
+	list2, _ := s.sessions(ctx, machine) // second consecutive fresh complete list (#33509)
+	if taskapp.ConfirmRepeatedAbsence(id, list, list2, s.probeUnlistedSession(ctx, machine, id, false) == sessionPresenceMissing) {
 		return "gone", true, true
 	}
 	return "", true, false
@@ -206,11 +203,9 @@ func (s *Service) conversationAway(ctx context.Context, cfg Settings, id string)
 
 func (s *Service) restoreOriginAllowed(ctx context.Context, self string, t Todo, target string) bool {
 	cfg := s.settings(ctx)
-	role := s.supervisionRoleOf(ctx, target)
-	machine := s.directionMachine(ctx, cfg, target)
-	c, ok := s.session(ctx, machine, target)
-	live := target != "" && machine != "" && ok && c.Assistant && !c.IsDeleted() && !c.Archived
-	return taskapp.PlanRestore(s.isMain(ctx, self), target != "", !t.closedForGood(), !role.IsLeader() && !role.IsBackground(), live, t.Supervision != nil && t.Supervision.Supervisor == cfg.Main, target == t.Origin) == taskapp.RestoreAllowed // #33509
+	c, ok := s.session(ctx, s.directionMachine(ctx, cfg, target), target)
+	r := s.supervisionRoleOf(ctx, target)
+	return taskapp.PlanRestore(s.isMain(ctx, self), target != "", !t.closedForGood(), !r.IsLeader() && !r.IsBackground(), ok && c.Assistant && !c.IsDeleted() && !c.Archived, t.Supervision != nil && t.Supervision.Supervisor == cfg.Main, target == t.Origin) == taskapp.RestoreAllowed // #33509
 }
 
 func (s *Service) moveHandoverAsks(ctx context.Context, t Todo, side, to string) {

@@ -32,12 +32,28 @@ func SideConversationListedStatus(c proto.Session) string {
 	return ListedSideStatus(c)
 }
 
-// ConfirmMissingSamples decides whether two independent fresh-and-complete samples both prove
-// the id absent. listReady is the assembled list being complete enough for this runtime;
-// probeMissing is the authoritative node sessions.exists result (false also when the probe was
-// stale/failed, which fails closed). One stale or partial sample therefore never hands work over.
-func ConfirmMissingSamples(listReady, probeMissing bool) bool {
-	return listReady && probeMissing
+// SideRow returns the listed row for id, if present.
+func SideRow(list []proto.Session, id string) (proto.Session, bool) {
+	for _, c := range list {
+		if c.SessionID == id {
+			return c, true
+		}
+	}
+	return proto.Session{}, false
+}
+
+// ConfirmRepeatedAbsence decides whether repeated fresh complete inventories prove id absent.
+// Two consecutive runtime-ready lists must both omit id, and the authoritative node
+// sessions.exists probe must confirm missing (it answers only from a sub-freshness inventory).
+// One stale/partial list, a failed probe, or the id reappearing between samples fails closed, so
+// work moves only after repeated complete lists agree (#33509).
+func ConfirmRepeatedAbsence(id string, first, second []proto.Session, probeMissing bool) bool {
+	if !probeMissing || !SideRuntimeInventoryReady(id, "", first) || !SideRuntimeInventoryReady(id, "", second) {
+		return false
+	}
+	_, inFirst := SideRow(first, id)
+	_, inSecond := SideRow(second, id)
+	return !inFirst && !inSecond
 }
 
 // AwayFromList reports whether an id present in a listed inventory is out of turn: it is an
