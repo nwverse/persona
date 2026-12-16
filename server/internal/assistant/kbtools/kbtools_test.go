@@ -176,8 +176,9 @@ func TestKBListRanksAndStamps(t *testing.T) {
 		}
 	}
 	got = h.tool(t, ctx, "kb_list", `{"kind":"events"}`)
-	want = "- ev-launch · Launch review <|0>  2026-12-04 04:00 https://example.org/launch\n" +
-		"- ev-undated · Someday <|0>  \n"
+	eventInfo := ` {"body_state":"","body_bytes":0,"stale":false,"metadata_only":false}`
+	want = "- ev-launch · Launch review <|0>  2026-12-04 04:00 https://example.org/launch" + eventInfo + "\n" +
+		"- ev-undated · Someday <|0>  " + eventInfo + "\n"
 	if got != want {
 		t.Fatalf("kb_list events:\n%q\nwant:\n%q", got, want)
 	}
@@ -192,7 +193,7 @@ func TestKBListRanksAndStamps(t *testing.T) {
 	if err := h.e.Store.PutItem(&kb.Item{Kind: kb.KindMeeting, ID: "mt-retro", Title: "Retro", At: when}); err != nil {
 		t.Fatal(err)
 	}
-	if got := h.tool(t, ctx, "kb_list", `{"kind":"meetings"}`); got != "- mt-retro · Retro <|0>  2026-12-04 04:00\n" {
+	if got := h.tool(t, ctx, "kb_list", `{"kind":"meetings"}`); got != "- mt-retro · Retro <|0>  2026-12-04 04:00"+strings.Replace(eventInfo, "false}", "true}", 1)+"\n" {
 		t.Fatalf("kb_list meetings: %q", got)
 	}
 }
@@ -308,18 +309,18 @@ func TestKBGetNamesTheRecordingsAtAnItem(t *testing.T) {
 	want := "\nRecorded at it (kb_get kind=recordings for the minutes and the transcript):\n" +
 		"- rec-private · Sync, private 2026-12-02 11:00 1min mac\n" +
 		"- rec-public · Sync, public 2026-12-02 10:00 30min iphone minutes\n"
-	if got := c.recordingsAt(ctx, h.e, kb.KindEvent, "ev-sync"); got != want {
+	if got := c.recordingsAt(ctx, h.e, kb.KindEvent, "ev-sync"); stripRecordingInfo(t, got) != want {
 		t.Fatalf("recordings at the item:\n%q\nwant:\n%q", got, want)
 	}
 	room := "\nRecorded at it (kb_get kind=recordings for the minutes and the transcript):\n" +
 		"- rec-public · Sync, public 2026-12-02 10:00 30min iphone minutes\n"
-	if got := c.recordingsAt(meetingtools.WithRoomScope(ctx), h.e, kb.KindEvent, "ev-sync"); got != room {
+	if got := c.recordingsAt(meetingtools.WithRoomScope(ctx), h.e, kb.KindEvent, "ev-sync"); stripRecordingInfo(t, got) != room {
 		t.Fatalf("recordings at the item under a room's scope:\n%q\nwant:\n%q", got, room)
 	}
 	if got := c.recordingsAt(ctx, h.e, kb.KindEvent, "ev-none"); got != "" {
 		t.Fatalf("recordings at an item with none: %q", got)
 	}
-	if got := h.tool(t, ctx, "kb_get", `{"kind":"events","id":"ev-sync"}`); !strings.Contains(got, "Weekly sync") || !strings.Contains(got, want) {
+	if got := h.tool(t, ctx, "kb_get", `{"kind":"events","id":"ev-sync"}`); !strings.Contains(got, "Weekly sync") || !strings.Contains(stripRecordingInfo(t, got), want) {
 		t.Fatalf("kb_get of the item:\n%s", got)
 	}
 	if asked := h.Asked(); len(asked) != 0 {
@@ -638,3 +639,19 @@ func TestKBUpdateLinksAndMerges(t *testing.T) {
 }
 
 func searchBody(out string) string { _, body, _ := strings.Cut(out, "\n"); return body }
+
+func stripRecordingInfo(t *testing.T, s string) string {
+	t.Helper()
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "- rec-") {
+			continue
+		}
+		prefix, info, ok := strings.Cut(line, " {")
+		if !ok || !json.Valid([]byte("{"+info)) || !strings.Contains(info, `"minutes":{"body_state":"no_minutes"}`) {
+			t.Fatalf("missing recording info: %q", line)
+		}
+		lines[i] = prefix
+	}
+	return strings.Join(lines, "\n")
+}

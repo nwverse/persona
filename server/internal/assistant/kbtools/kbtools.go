@@ -63,14 +63,15 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 	case "kb_list":
 		var a struct {
 			Kind, Tag       string
-			IncludeUntitled bool `json:"include_untitled,omitempty"`
+			BodyState       []string `json:"body_state,omitempty"`
+			IncludeUntitled bool     `json:"include_untitled,omitempty"`
 			Limit           int
 		}
 		_ = json.Unmarshal(args, &a)
 		if a.Limit <= 0 {
 			a.Limit = 30
 		}
-		items := e.List(a.Kind, a.Tag, a.IncludeUntitled)
+		items := e.ListByBodyState(a.Kind, a.Tag, a.IncludeUntitled, a.BodyState)
 		if a.Kind == kb.KindDoc && c.host.OutwardReader(ctx) {
 			filtered := items[:0]
 			for _, it := range items {

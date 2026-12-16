@@ -215,7 +215,7 @@ func (c *Component) kbListRPC(ctx context.Context, list assistantwire.KBListPara
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	all := e.List(list.Kind.String(), "", list.IncludeUntitled)
+	all := e.ListByBodyState(list.Kind.String(), "", list.IncludeUntitled, list.BodyState)
 	items := kb.Tagged(all, list.Tag)
 	if list.Kind == kb.KindDoc {
 		grant := c.kbRPCReaderGrant(ctx)

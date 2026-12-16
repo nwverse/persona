@@ -437,3 +437,24 @@ func TestKBAvailabilityCodes(t *testing.T) {
 		t.Fatalf("empty: %d %s", rec.Code, rec.Body)
 	}
 }
+
+func TestKBRPCBodyStateBeforePaging(t *testing.T) {
+	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+	for _, it := range []*kb.Item{{Kind: kb.KindDoc, ID: "one", BodyState: "pending_sync"}, {Kind: kb.KindDoc, ID: "two", Title: "Two", BodyState: "truncated"}, {Kind: kb.KindDoc, ID: "three", Title: "Three", Content: "body"}} {
+		if err := e.Store.PutItem(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(e.List(kb.KindDoc, "")) != 2 || len(e.List(kb.KindDoc, "", true)) != 3 {
+		t.Fatal("untitled visibility")
+	}
+	out, ok, err := s.Request(context.Background(), assistantwire.MethodKBList, json.RawMessage(`{"kind":"docs","include_untitled":true,"body_state":["pending_sync","truncated"],"limit":1}`))
+	if !ok || err != nil {
+		t.Fatal(err)
+	}
+	page := out.(assistantwire.KBListResult)
+	if page.Total != 2 || len(page.Items) != 1 || page.NextOffset == nil || *page.NextOffset != 1 || page.Items[0].BodyState == "" || page.Items[0].BodyState == "complete" {
+		t.Fatal(page)
+	}
+}

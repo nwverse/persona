@@ -746,6 +746,11 @@ func Rank(list []Entry) {
 // List returns the entities of a kind as ranked entries; tag filters to those carrying it. The meetings leave out the
 // other join entries of a meeting a recording carries (meetingFold), so every list shows that meeting once.
 func (e *Engine) List(kind, tag string, includeUntitled ...bool) []Entry {
+	return e.ListByBodyState(kind, tag, len(includeUntitled) > 0 && includeUntitled[0], nil)
+}
+
+// ListByBodyState filters at enumeration time, before ranking and paging.
+func (e *Engine) ListByBodyState(kind, tag string, includeUntitled bool, states []string) []Entry {
 	var out []Entry
 	has := func(t []string) bool {
 		if tag == "" {
@@ -782,7 +787,7 @@ func (e *Engine) List(kind, tag string, includeUntitled ...bool) []Entry {
 			fold = e.meetingFold(items)
 		}
 		for _, it := range items {
-			if has(it.Tags) && (it.Title != "" || len(includeUntitled) > 0 && includeUntitled[0]) && !fold.folds(it.ID) {
+			if has(it.Tags) && (it.Title != "" || includeUntitled) && (len(states) == 0 || slices.Contains(states, it.BodyState)) && !fold.folds(it.ID) {
 				out = append(out, itemEntry(kind, it))
 			}
 		}

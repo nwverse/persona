@@ -192,3 +192,26 @@ func TestKBItemSourcesNeedReadyConnectors(t *testing.T) {
 		t.Fatalf("sources after cancellation: %+v", got)
 	}
 }
+
+type watermarkSource struct{ itemsOnlySource }
+
+func (*watermarkSource) Status(context.Context) connector.Status {
+	var st connector.Status
+	_ = json.Unmarshal([]byte(`{"state":"ok","sync_health":[{"channel":"docs","stage":"incremental","state":"degraded","coverage_14d":0,"pending":4,"livelock":true,"future":1}]}`), &st)
+	return st
+}
+
+func TestKBConnectorWatermark(t *testing.T) {
+	h := newTestManager(t)
+	h.connectors = connector.NewRegistry(nil)
+	if err := h.addConnector(&watermarkSource{}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := h.KBSyncIncidents(context.Background())
+	for _, i := range got {
+		if i.Source == "example" && i.Health.Channel == "docs" && i.Health.Pending != nil && *i.Health.Pending == 4 && i.Health.Coverage14d != nil && *i.Health.Coverage14d == 0 && i.Health.Livelock != nil && *i.Health.Livelock {
+			return
+		}
+	}
+	t.Fatalf("missing watermark: %+v", got)
+}

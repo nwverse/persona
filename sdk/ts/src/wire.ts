@@ -6593,6 +6593,12 @@ export function syncSubject(raw: string): SyncSubject {
  * Latest synchronization outcome for one stage of a source or one of its accounts or bindings.
  */
 export interface SyncHealth {
+  /** Stable channel slug without account information. */
+  channel?: string;
+  /** Fraction covered over the last fourteen days. */
+  coverage_14d?: number;
+  pending?: number;
+  livelock?: boolean;
   subject?: SyncSubject;
   stage: SyncStage;
   state: SyncState;
@@ -8747,6 +8753,8 @@ export interface KBHandle {
  */
 export interface KBListParams {
   kind: KBKind;
+  /** Match any listed body state before pagination. An empty list allows all states. */
+  body_state?: string[];
   include_untitled?: boolean;
   tag?: string;
   /** 0 is 30. */

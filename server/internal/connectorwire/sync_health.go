@@ -70,6 +70,10 @@ const (
 // SyncHealth is the latest outcome of one source stage. Notification times survive recovery;
 // compared to FailureSince, they can also identify notices already sent within the active incident.
 type SyncHealth struct {
+	Channel       string       `json:"channel,omitempty"`
+	Coverage14d   *float64     `json:"coverage_14d,omitempty"`
+	Pending       *int         `json:"pending,omitempty"`
+	Livelock      *bool        `json:"livelock,omitempty"`
 	Subject       SyncSubject  `json:"subject,omitempty"`
 	Stage         SyncStage    `json:"stage"`
 	State         SyncState    `json:"state"`

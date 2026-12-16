@@ -123,6 +123,7 @@
       "additionalProperties": false,
       "properties": {
         "kind": {"$ref": "#/$defs/KBKind"},
+        "body_state": {"type": "array", "items": {"type": "string"}, "description": "Match any listed body state before pagination. An empty list allows all states."},
         "include_untitled": {"type": "boolean"},
         "tag": {"type": "string"},
         "limit": {"type": "integer", "minimum": 0, "maximum": 200, "description": "0 is 30."},

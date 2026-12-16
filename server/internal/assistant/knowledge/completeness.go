@@ -74,7 +74,7 @@ func RecordingInfo(e *kb.Engine, d *kb.Detail) string {
 		gaps = r.Coverage.Gaps
 	}
 	recState := "pending_sync"
-	if r.Segments > 0 || len(d.Segments) > 0 || d.Recent != "" {
+	if r.Complete && (r.Segments > 0 || len(d.Segments) > 0 || d.Recent != "") {
 		recState = "complete"
 	}
 	if len(gaps) > 0 {

@@ -122,6 +122,7 @@ type KBConflict struct {
 }
 
 type KBListParams struct {
+	BodyState       []string     `json:"body_state,omitempty"`
 	IncludeUntitled bool         `json:"include_untitled,omitempty"`
 	Kind            KBEntityKind `json:"kind"`
 	Tag             string       `json:"tag,omitempty"`

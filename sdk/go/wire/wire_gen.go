@@ -6603,6 +6603,12 @@ func (v SyncSubject) String() string { return string(v) }
 
 // SyncHealth: latest synchronization outcome for one stage of a source or one of its accounts or bindings.
 type SyncHealth struct {
+	// Stable channel slug without account information.
+	Channel string `json:"channel,omitempty"`
+	// Fraction covered over the last fourteen days.
+	Coverage14d   *float64     `json:"coverage_14d,omitempty"`
+	Pending       *int         `json:"pending,omitempty"`
+	Livelock      *bool        `json:"livelock,omitempty"`
 	Subject       SyncSubject  `json:"subject,omitempty"`
 	Stage         SyncStage    `json:"stage"`
 	State         SyncState    `json:"state"`
@@ -8443,9 +8449,11 @@ type KBHandle struct {
 
 // KBListParams: kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed).
 type KBListParams struct {
-	Kind            string `json:"kind"`
-	IncludeUntitled bool   `json:"include_untitled,omitempty"`
-	Tag             string `json:"tag,omitempty"`
+	Kind string `json:"kind"`
+	// Match any listed body state before pagination. An empty list allows all states.
+	BodyState       []string `json:"body_state,omitempty"`
+	IncludeUntitled bool     `json:"include_untitled,omitempty"`
+	Tag             string   `json:"tag,omitempty"`
 	// 0 is 30.
 	Limit  int `json:"limit,omitempty"`
 	Offset int `json:"offset,omitempty"`

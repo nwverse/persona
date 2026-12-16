@@ -195,7 +195,7 @@ func (e *Engine) projectSources(p *Project, catalog func() map[string]kbwire.Pro
 	}
 	for _, ref := range p.Items {
 		if kind, id, ok := strings.Cut(ref, "/"); ok && slices.Contains([]string{KindDoc, KindMeeting, KindEvent}, kind) {
-			if item, ok := e.Store.Item(kind, id); ok && !item.MetadataOnly() {
+			if item, ok := e.Store.Item(kind, id); ok {
 				if key, link := canonicalSourceURL(item.URL); key != "" {
 					add(kbwire.ProjectSource{ID: key, URL: link}, ref)
 					continue
