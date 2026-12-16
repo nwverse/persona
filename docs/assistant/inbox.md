@@ -430,10 +430,11 @@ a summary up to 40 characters, and a short reason:
     the owner (a Lark `at_me` unless its position is provably sorted already, so an empty or unreadable position counts
     as new; a document or moment mention; a connector's rule tier `action`; a connector's `mention`); a line naming the
     owner or one of their aliases (`owner_aliases`, NFKC-normalized and case-folded, as whole words); a reply to, or a
-    message in the topic of, a message the owner wrote (the Lark plugin's `(id=…, 回复 …, 话题 …)` notes) or a line whose
-    sender carries the plugin's `（@了我）` note. Names and notes are looked for in every line that came since the last
-    sort: the item remembers the hashes of the conversation's lines its last sort covered (its newest 1024), so a
-    repeated line does not hide what came between, and an edited line is new.
+    message in the topic of, a message the owner wrote (the reply and topic notes the Lark plugin ends each context line
+    with) or a line whose sender carries the plugin's @-me note (see the tier criteria's markers above). Names and notes
+    are looked for in every line that came since the last sort: the item remembers the hashes of the conversation's lines
+    its last sort covered (its newest 1024), so a repeated line does not hide what came between, and an edited line is
+    new.
   - **Group chatter keeps the grade**: in a group chat whose own rules grade the activity FYI or noise (the hub's Lark
     rules, or a connector's own rule tier; a connector that gives none leaves it to the model), with none of the above
     and no `@all`, the item keeps its grade by rule with no model call; that is saved like a sort (`triaged_at`, a stale
