@@ -297,10 +297,7 @@ func TestDriftCheckFailureLoopConvergeAndEscalate(t *testing.T) {
 			putTodo(s, todo)
 			agent := todo.Agents[0]
 			s.supervise.progress.mu.Lock()
-			w := s.supervise.progress.watchLocked([2]string{agent.MachineID, agent.SessionID}, now)
-			w.Since = since
-			w.Calls = 6
-			w.Waits = 6
+			s.supervise.progress.watchLocked([2]string{agent.MachineID, agent.SessionID}, since).Restart(since)
 			s.supervise.progress.mu.Unlock()
 
 			s.signal(superviseSignal{Todo: todo.ID, Kind: sigNoProgress, Key: noProgressKey(agent.SessionID, since), Machine: agent.MachineID,

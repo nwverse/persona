@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -756,13 +757,20 @@ func TestMatterWatchPostgres(t *testing.T) {
 	root.Agents = cover.Agents
 	check(now, "ok", machineSessions{"server": {list: []proto.Session{{MachineID: "server", SessionID: "new", Starting: true}}}})
 	check(now, "ok", machineSessions{"server": {err: context.DeadlineExceeded}})
+	e.f.mu.Lock()
+	e.f.sessionsFail["box"] = 100
+	e.f.mu.Unlock()
+	root.Agents = []TodoAgent{{MachineID: "box", SessionID: "new"}}
+	cache := machineSessions{}
+	check(now, "ok", cache)
+	if len(cache) != 0 {
+		t.Fatal("short read leaked into shared cache")
+	}
 	root.Agents = nil
 	check(now, "violation", nil)
 	pending := func(to string) superviseSignal {
 		t.Helper()
-		s.supervise.mu.Lock()
-		defer s.supervise.mu.Unlock()
-		for _, g := range s.supervise.pending {
+		for _, g := range storedSupervisePending(t, s) {
 			if g.matterWake() && g.To == to {
 				return g
 			}
@@ -771,9 +779,19 @@ func TestMatterWatchPostgres(t *testing.T) {
 		return superviseSignal{}
 	}
 	g := pending("lead")
-	if entry, ok := s.digestEntry(ctx, g, ""); !ok || entry.ID != root.ID {
+	entry, ok := s.digestEntry(ctx, g, "")
+	if !ok || entry.ID != root.ID {
 		t.Fatal(entry, g)
 	}
+	s.supervise.dedupMu.Lock()
+	for i, want := range []int{1, 0} {
+		out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(time.Duration(i)*time.Hour))
+		if err != nil || len(out) != want {
+			t.Error(out, err)
+		}
+		s.ackSupervisionDedupLocked(ctx, []superviseSignal{g})
+	}
+	s.supervise.dedupMu.Unlock()
 	setSettings(t, s, func(v *Settings) { v.Main = "main" })
 	check(now.Add(29*time.Minute), "violation", nil)
 	check(now.Add(30*time.Minute), "escalated", nil)

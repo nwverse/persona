@@ -50,10 +50,10 @@ func (b *progressBook) watchLocked(k [2]string, now time.Time) *supervisepure.Sp
 	}
 	w := b.m[k]
 	if w == nil {
-		w = &supervisepure.SpinWatch{Since: now}
+		w = supervisepure.NewSpinWatch(now)
 		b.m[k] = w
 	}
-	w.Seen = now
+	w.MarkSeen(now)
 	return w
 }
 
@@ -81,7 +81,7 @@ func (s *Service) observeProgressForTask(t Todo, c proto.Session, now time.Time)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.watchLocked([2]string{c.MachineID, c.SessionID}, now)
-	bindPostPR(w, t)
+	w.BindDelivery(openDeliveryPR(t))
 	w.Observe(c, now, taskprojection.WorkflowRunning)
 }
 
@@ -93,7 +93,7 @@ func (s *Service) lastProgressAt(machine, session string) time.Time {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if w := b.m[[2]string{machine, session}]; w != nil {
-		return w.ProgressAt
+		return w.Latest(time.Time{}, false)
 	}
 	return time.Time{}
 }
@@ -118,10 +118,7 @@ func (s *Service) progressReported(machine, session string, evidence, step int, 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.watchLocked([2]string{machine, session}, now)
-	if evidence > 0 || step > w.Step {
-		w.Restart(now)
-	}
-	w.Step = max(w.Step, step)
+	w.Report(now, evidence, step)
 }
 
 // progressSessions forgets the watches of machine's sessions the list no longer has, and of any not seen for long.
@@ -135,13 +132,13 @@ func (s *Service) progressSessions(d DeviceSessions, now time.Time) {
 	b := &s.supervise.progress
 	b.mu.Lock()
 	for k, w := range b.m {
-		if k[0] == d.MachineID && !listed[k[1]] || now.Sub(w.Seen) > superviseSpinIdle {
+		if k[0] == d.MachineID && !listed[k[1]] || w.Expired(now, superviseSpinIdle) {
 			delete(b.m, k)
 		}
 	}
 	for _, c := range d.Sessions {
 		if w := b.m[[2]string{d.MachineID, c.SessionID}]; w != nil {
-			w.Seen = now
+			w.MarkSeen(now)
 		}
 	}
 	b.mu.Unlock()
@@ -149,7 +146,7 @@ func (s *Service) progressSessions(d DeviceSessions, now time.Time) {
 
 // noProgressKey names a stretch: the session and when it began.
 func noProgressKey(session string, since time.Time) string {
-	return session + "@" + since.UTC().Format(time.RFC3339Nano)
+	return supervisepure.SpinKey(session, since)
 }
 
 // noProgressSignal: c, an agent of supervised task t, works but has only waited since its last progress.
@@ -161,33 +158,19 @@ func (s *Service) noProgressSignal(t Todo, c proto.Session, now time.Time) (supe
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.watchLocked([2]string{c.MachineID, c.SessionID}, now)
-	bindPostPR(w, t)
+	w.BindDelivery(openDeliveryPR(t))
 	w.Observe(c, now, taskprojection.WorkflowRunning)
 	if taskprojection.AliveBackgroundWork(c, now) {
 		return superviseSignal{}, false
 	}
 	expect := t.Supervision.ExpectMinutes
-	after := supervisepure.SpinAfter(expect)
-	if w.PostPR {
-		after = supervisePostPRSpin
-	}
-	if w.Calls < superviseSpinCalls || w.Waits*5 < w.Calls*4 || now.Sub(w.Since) < after ||
-		now.Sub(w.LastCall) > stallAfter(expect) {
+	since, calls, waits, ok := w.Check(now, superviseSpinCalls, supervisepure.SpinAfter(expect), supervisePostPRSpin, stallAfter(expect))
+	if !ok {
 		return superviseSignal{}, false
 	}
-	g := superviseSignal{Todo: t.ID, Kind: sigNoProgress, Key: noProgressKey(c.SessionID, w.Since), Machine: c.MachineID,
-		Session: c.SessionID, Minutes: int(now.Sub(w.Since).Minutes()), Calls: w.Calls, Waits: w.Waits, Detail: w.TopLines(3)}
+	g := superviseSignal{Todo: t.ID, Kind: sigNoProgress, Key: noProgressKey(c.SessionID, since), Machine: c.MachineID,
+		Session: c.SessionID, Minutes: int(now.Sub(since).Minutes()), Calls: calls, Waits: waits, Detail: w.TopLines(3)}
 	return g, true
-}
-
-// bindPostPR makes the watch describe this task before observing its new activity. A watch is per session, so a task
-// with no recorded PR must clear any post-PR state left by another task sharing the session.
-func bindPostPR(w *supervisepure.SpinWatch, t Todo) {
-	if openDeliveryPR(t) {
-		w.PostPR, w.PostPRTask = true, t.ID
-		return
-	}
-	w.PostPR, w.PostPRTask = false, ""
 }
 
 // openDeliveryPR reports whether t has a delivery PR whose current state is open or not yet known.
@@ -211,5 +194,5 @@ func (s *Service) noProgressHolds(g superviseSignal) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w := b.m[[2]string{g.Machine, g.Session}]
-	return w != nil && noProgressKey(g.Session, w.Since) == g.Key
+	return w != nil && w.Matches(g.Key, g.Session)
 }
