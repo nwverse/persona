@@ -23,18 +23,36 @@ var (
 )
 
 type jobProbes struct {
-	gates  sync.Map
-	once   sync.Once
-	hints  chan w.JobHint
-	mu     sync.Mutex
-	recent map[w.JobHint]time.Time
+	gates   sync.Map
+	once    sync.Once
+	hints   chan w.JobHint
+	mu      sync.Mutex
+	buckets map[string]*hintBucket
+}
+
+type hintBucket struct {
+	pending int
+	next    time.Time
+	keys    map[string]time.Time
 }
 
 func (p *jobProbes) channel() chan w.JobHint {
-	p.once.Do(func() { p.hints = make(chan w.JobHint, 128); p.recent = make(map[w.JobHint]time.Time) })
+	p.once.Do(func() { p.hints = make(chan w.JobHint, 128); p.buckets = make(map[string]*hintBucket) })
 	return p.hints
 }
 func (h *Manager) JobHints() <-chan w.JobHint { return h.jobProbes.channel() }
+
+// Return a queue slot when a hint leaves the channel, even if the job
+// was removed or the manager cannot write. Cooldowns remain in force.
+func (h *Manager) JobHintConsumed(id w.ExtensionID) {
+	p := &h.jobProbes
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if b := p.buckets[string(id)]; b != nil && b.pending > 0 {
+		b.pending--
+	}
+}
+
 func (p *jobProbes) changed(id string, data json.RawMessage) {
 	var a w.JobsStatusParams
 	if len(data) > 4096 || json.Unmarshal(data, &a) != nil || a.JobKey == "" || len(a.JobKey) > 128 || strings.TrimSpace(a.JobKey) != a.JobKey || strings.ContainsAny(a.JobKey, "|\r\n\x00") {
@@ -45,28 +63,38 @@ func (p *jobProbes) changed(id string, data json.RawMessage) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if now.Before(p.recent[hint]) {
+	b := p.buckets[id]
+	if b == nil {
+		b = &hintBucket{keys: make(map[string]time.Time)}
+		p.buckets[id] = b
+	}
+	if b.pending >= 16 || now.Before(b.next) || now.Before(b.keys[a.JobKey]) {
 		return
 	}
-	if len(p.recent) >= cap(ch) {
-		for k, end := range p.recent {
-			if !now.Before(end) {
-				delete(p.recent, k)
-			}
-		}
-		if len(p.recent) >= cap(ch) {
-			return
+	for key, until := range b.keys {
+		if !now.Before(until) {
+			delete(b.keys, key)
 		}
 	}
+
 	select {
 	case ch <- hint:
-		p.recent[hint] = now.Add(time.Second)
+		b.pending++
+		b.next = now.Add(time.Second)
+		b.keys[a.JobKey] = now.Add(5 * time.Second)
 	default:
 	}
 }
 
+// A backoff is evidence of a failed read, never of a disabled provider.
+type jobBackoff struct{ until time.Time }
+
+func (b jobBackoff) Error() string         { return "probe_backoff" }
+func (b jobBackoff) RetryAfter() time.Time { return b.until }
+
 type jobGate struct {
 	busy     chan struct{}
+	schemas  statusSchemas
 	timeouts int
 	until    time.Time
 }
@@ -79,18 +107,25 @@ func (g *jobGate) run(parent context.Context, read func(context.Context) (w.JobS
 	case g.busy <- struct{}{}:
 		defer func() { <-g.busy }()
 	case <-ctx.Done():
-		return unavailableJob()
+		return w.JobSnapshot{}, errJobRead
 	}
-	if time.Now().Before(g.until) || ctx.Err() != nil {
-		return unavailableJob()
+	if ctx.Err() != nil {
+		return w.JobSnapshot{}, errJobRead
+	}
+	if time.Now().Before(g.until) {
+		return w.JobSnapshot{}, jobBackoff{g.until}
 	}
 	// Proc strikes only when its own timer fires before the caller's deadline.
 	s, err := read(host.WithCallTimeout(ctx, 15*time.Second))
+	if parent.Err() != nil {
+		return w.JobSnapshot{}, parent.Err()
+	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		g.timeouts++
 		if g.timeouts >= 3 {
 			g.until = time.Now().Add(10 * time.Minute)
 			g.timeouts = 0
+			return w.JobSnapshot{}, jobBackoff{g.until}
 		}
 		return w.JobSnapshot{}, errJobRead
 	}
@@ -109,14 +144,38 @@ func (g *jobGate) run(parent context.Context, read func(context.Context) (w.JobS
 }
 
 func (h *Manager) ProbeJob(ctx context.Context, id string, spec w.ProbeSpec) (w.JobSnapshot, error) {
-	if h.extensions == nil || h.extensions.reg == nil || h.extensions.reg.SnapshotExact(id) == nil {
+	if spec.Tool != "" {
+		if _, _, marked := connector.ToolCallScopeOf(ctx); !marked || !h.extensionCallAllowed(ctx, true) {
+			return w.JobSnapshot{}, errJobUnsupported
+		}
+	}
+	var result w.JobsStatusResult
+	return h.probe(ctx, id, spec, &result)
+}
+
+// ProbeJobs reads the whole extension once for a group of due RPC jobs.
+func (h *Manager) ProbeJobs(ctx context.Context, id string) (w.JobsStatusResult, error) {
+	var result w.JobsStatusResult
+	s, err := h.probe(ctx, id, w.ProbeSpec{}, &result)
+	if err == nil && s.State == w.StateUnavailable {
+		result.Jobs = []w.JobSnapshot{s}
+	}
+	return result, err
+}
+
+func (h *Manager) probe(ctx context.Context, id string, spec w.ProbeSpec, result *w.JobsStatusResult) (w.JobSnapshot, error) {
+	if h.extensions == nil || h.extensions.reg == nil {
+		return unavailableJob()
+	}
+	p := h.extensions.reg.SnapshotExact(id)
+	if p == nil || !p.Record.Enabled || p.Problem != "" || p.Manifest == nil {
 		return unavailableJob()
 	}
 	v, _ := h.jobProbes.gates.LoadOrStore(id, &jobGate{busy: make(chan struct{}, 1)})
-	return v.(*jobGate).run(ctx, func(ctx context.Context) (w.JobSnapshot, error) {
-		p := h.extensions.reg.SnapshotExact(id)
+	g := v.(*jobGate)
+	return g.run(ctx, func(ctx context.Context) (w.JobSnapshot, error) {
 		hp := h.extensions.runtimeAt(id)
-		if p == nil || !p.Record.Enabled || p.Problem != "" || p.Manifest == nil || hp == nil || hp.proc == nil || !hp.recordUpdatedAt.Equal(p.Record.UpdatedAt) || !hp.proc.Ready() && !hp.proc.Spec().OnCall {
+		if hp == nil || hp.proc == nil || !hp.recordUpdatedAt.Equal(p.Record.UpdatedAt) || !hp.proc.Ready() && !hp.proc.Spec().OnCall || !sameExtensionRevision(h.extensions.reg.SnapshotExact(id), p) {
 			return unavailableJob()
 		}
 		if spec.Tool != "" {
@@ -124,30 +183,59 @@ func (h *Manager) ProbeJob(ctx context.Context, id string, spec w.ProbeSpec) (w.
 			if !ok || !sameExtensionRevision(t.ext, p) {
 				return w.JobSnapshot{}, errJobUnsupported
 			}
-			return statusTool(ctx, t, spec, hp.proc.Call)
+			return g.schemas.statusTool(ctx, t, spec, hp.proc.Call)
 		}
-		return jobStatus(ctx, spec.JobKey, hp.proc.Call)
+		return jobStatus(ctx, spec.JobKey, hp.proc.Call, result)
 	})
 }
 
 type statusCall func(context.Context, string, any, any) error
 
-func jobStatus(ctx context.Context, key string, call statusCall) (w.JobSnapshot, error) {
-	var out w.JobsStatusResult
-	if err := call(ctx, "jobs.status", w.JobsStatusParams{JobKey: key}, &out); err != nil {
+func jobStatus(ctx context.Context, key string, call statusCall, result *w.JobsStatusResult) (w.JobSnapshot, error) {
+	var raw json.RawMessage
+	if err := call(ctx, "jobs.status", w.JobsStatusParams{JobKey: key}, &raw); err != nil {
 		return w.JobSnapshot{}, err
 	}
-	for _, s := range out.Jobs {
-		if s.JobKey == key {
-			return checkedSnapshot(s)
-		}
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(raw, &envelope) != nil {
+		return w.JobSnapshot{}, errJobRead
 	}
-	return w.JobSnapshot{}, errJobRead
+	items := []json.RawMessage{raw}
+	jobs, batch := envelope["jobs"]
+	if batch && json.Unmarshal(jobs, &items) != nil {
+		return w.JobSnapshot{}, errJobRead
+	}
+	// Decode each entry independently: an invalid timestamp in one job
+	// must not invalidate the other observations in a batch.
+	for _, item := range items {
+		var s w.JobSnapshot
+		if json.Unmarshal(item, &s) != nil {
+			continue
+		}
+		if !batch && s.JobKey == "" {
+			s.JobKey = key
+		}
+		if s.JobKey == "" || key != "" && s.JobKey != key {
+			continue
+		}
+		s, err := checkedSnapshot(s)
+		if err != nil {
+			continue
+		}
+		if key != "" {
+			return s, nil
+		}
+		result.Jobs = append(result.Jobs, s)
+	}
+	if len(result.Jobs) == 0 {
+		return w.JobSnapshot{}, errJobRead
+	}
+	return w.JobSnapshot{}, nil
 }
 
 // Call the read protocol directly. Never issue a review ticket or route
 // through general tool dispatch, even if a contribution changes access.
-func statusTool(ctx context.Context, t offeredTool, spec w.ProbeSpec, call statusCall) (w.JobSnapshot, error) {
+func (cache *statusSchemas) statusTool(ctx context.Context, t offeredTool, spec w.ProbeSpec, call statusCall) (w.JobSnapshot, error) {
 	if t.item.Access != wire.MCPToolAccessRead || string(t.item.ID) != spec.Tool || !strings.HasSuffix(spec.Tool, "_status") {
 		return w.JobSnapshot{}, errJobUnsupported
 	}
@@ -155,17 +243,16 @@ func statusTool(ctx context.Context, t offeredTool, spec w.ProbeSpec, call statu
 	if args == nil {
 		args = wire.MCPToolArguments("{}")
 	}
-	if !validStatusArgs(t.item.InputSchema, args) {
+	if !cache.validStatusArgs(t, args) {
 		return w.JobSnapshot{}, errJobArgs
 	}
-	ctx = connector.WithToolCallScope(ctx, true, false)
 	params := wire.MCPToolCallParams{Contribution: t.item.ID, Args: args}
 	var out wire.MCPToolCallResult
 	if err := call(ctx, extwire.MCPToolsCallMethod, params, &out); err != nil {
 		return w.JobSnapshot{}, err
 	}
 	var s w.JobSnapshot
-	if json.Unmarshal([]byte(out.Text), &s) != nil || s.JobKey != "" && s.JobKey != spec.JobKey {
+	if len(out.Text) > 64<<10 || json.Unmarshal([]byte(out.Text), &s) != nil || s.JobKey != "" && s.JobKey != spec.JobKey {
 		return w.JobSnapshot{}, errJobRead
 	}
 	s.JobKey = spec.JobKey

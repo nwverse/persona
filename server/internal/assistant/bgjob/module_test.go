@@ -30,8 +30,8 @@ type fixture struct {
 func (f *fixture) JobCaller(context.Context) w.Caller { return f.caller }
 func (f *fixture) JobStore() Store                    { return f }
 func (f *fixture) JobReady(context.Context) bool      { return !f.standby }
-func (f *fixture) JobRoute(context.Context, string) (string, string, bool) {
-	return "main", "", f.private
+func (f *fixture) JobRoute(context.Context, string) (string, string, bool, bool) {
+	return "main", "", f.private, !f.private
 }
 func (f *fixture) JobSignal(kind, to string, wake w.Wake) bool {
 	f.targets = append(f.targets, to)
@@ -307,7 +307,7 @@ func TestSupervisedJobsSnoozeAndReadback(t *testing.T) {
 	f.snapshots[0].State = w.StateRunning
 	// A stale batch still reports failure. A forced read before escalation sees recovery.
 	stale := []w.JobSnapshot{{JobKey: "logs", State: w.StateFailed, ReasonCode: "read_failed"}}
-	if err := m.poll(ctx, f, f.j, stale, now.Add(time.Hour), false); err != nil {
+	if err := m.poll(ctx, f, f.j, stale, now.Add(time.Hour), false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.wakes) != 1 || f.j.IncidentOpenedAt != nil || f.j.AckUntil != nil {
@@ -365,7 +365,12 @@ func TestSupervisedJobsRestRespectsSlowPolling(t *testing.T) {
 	}
 }
 
-func (f *fixture) JobHints() <-chan w.JobHint { return nil }
+func (f *fixture) ProbeJobs(context.Context, string) (w.JobsStatusResult, error) {
+	f.reads++
+	return w.JobsStatusResult{Jobs: f.snapshots}, f.readErr
+}
+func (f *fixture) JobHintConsumed(w.ExtensionID) {}
+func (f *fixture) JobHints() <-chan w.JobHint    { return nil }
 func (f *fixture) ProbeJob(context.Context, string, w.ProbeSpec) (w.JobSnapshot, error) {
 	f.reads++
 	return f.snapshots[0], f.readErr
@@ -380,7 +385,9 @@ func TestSupervisedJobsExtensionRegistration(t *testing.T) {
 	ctx := t.Context()
 	_, f := registered(t)
 	keys := map[string]bool{f.j.DedupKey: true}
-	m := WithExtensions(f, f, &f)
+	var b Binding
+	b.Bind(f)
+	m := WithExtensions(f, f, &b)
 	f.snapshots = []w.JobSnapshot{{State: w.StateRunning, Summary: "Bearer abcdefghijklmnopqrstuvwxyz", ActionHint: strings.Repeat("a", 300)}}
 	for _, kind := range []string{"extension_rpc", "extension_read_tool"} {
 		f.j = w.Job{}
@@ -425,7 +432,9 @@ func TestSupervisedJobsExtensionRegistration(t *testing.T) {
 
 func TestReadToolRegistrationPolicy(t *testing.T) {
 	f := &fixture{snapshots: []w.JobSnapshot{{State: w.StateRunning}}}
-	m := WithExtensions(f, f, &f)
+	var b Binding
+	b.Bind(f)
+	m := WithExtensions(f, f, &b)
 	args := json.RawMessage(`{"title":"Sync","probe_kind":"extension_read_tool","probe_target":"demo","probe_spec":{"job_key":"one","tool":"sync_status","probe_args":{}}}`)
 	for _, caller := range []w.Caller{
 		{Session: "ordinary", Trusted: true, MainSpace: true},

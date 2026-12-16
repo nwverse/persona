@@ -4,27 +4,67 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
+	"github.com/nwverse/persona/server/internal/connector"
 )
 
 type ExtensionProbes interface {
 	ProbeJob(context.Context, string, w.ProbeSpec) (w.JobSnapshot, error)
+	ProbeJobs(context.Context, string) (w.JobsStatusResult, error)
 	JobHints() <-chan w.JobHint
+	JobHintConsumed(w.ExtensionID)
 }
 
-// SetExtensions runs after construction and before the kernel starts.
-func WithExtensions[T any](h Host, history History, provider *T) Module {
-	m := New(h, history)
-	m.extensions = func() ExtensionProbes { e, _ := any(*provider).(ExtensionProbes); return e }
-	return m
+// Binding publishes the current provider independently of Service startup.
+// The loop reloads it at every tick, including after a late bind.
+type Binding struct {
+	current atomic.Pointer[ExtensionProbes]
+}
+
+func (b *Binding) Bind(provider any) {
+	e, _ := provider.(ExtensionProbes)
+	b.current.Store(&e)
+}
+func WithExtensions(h Host, history History, b *Binding) Module {
+	return Module{host: h, history: history, extensions: b}
 }
 func (m Module) probes() ExtensionProbes {
-	if m.extensions == nil {
-		return nil
+	if m.extensions != nil {
+		if p := m.extensions.current.Load(); p != nil {
+			return *p
+		}
 	}
-	return m.extensions()
+	return nil
 }
+
+func Parent(chain []string) string {
+	if len(chain) == 0 {
+		return ""
+	}
+	return chain[0]
+}
+
+func (m Module) drain(ctx context.Context, first w.JobHint, hints <-chan w.JobHint, e ExtensionProbes) {
+	e.JobHintConsumed(first.ExtensionID)
+	seen := map[w.JobHint]bool{first: true}
+	for range 31 {
+		select {
+		case h := <-hints:
+			e.JobHintConsumed(h.ExtensionID)
+			seen[h] = true
+		default:
+			goto apply
+		}
+	}
+apply:
+	for h := range seen {
+		m.wake(ctx, h)
+	}
+}
+
 func (m Module) wake(ctx context.Context, h w.JobHint) {
 	if !m.host.JobReady(ctx) {
 		return
@@ -69,6 +109,9 @@ func (m Module) validateProbe(ctx context.Context, c w.Caller, a registration) e
 	if !validPart(a.Target) || !validPart(p.JobKey) || p.Source != "" {
 		return errInvalid
 	}
+	if p.Tool != "" {
+		ctx = connector.WithToolCallScope(ctx, c.Main || c.MainSpace, c.Guest)
+	}
 	s, err := e.ProbeJob(ctx, a.Target, p)
 	if err != nil {
 		return err
@@ -77,4 +120,72 @@ func (m Module) validateProbe(ctx context.Context, c w.Caller, a registration) e
 		return errors.New("unavailable")
 	}
 	return nil
+}
+
+// Cache both successes and failures for one scan. Confirmation reads use
+// a second cache so an urgent observation is never its own confirmation.
+type roundReads struct {
+	provider ExtensionProbes
+	counts   map[string]int
+	results  map[readKey]batchResult
+}
+type readKey struct {
+	target string
+	retry  bool
+}
+type batchResult struct {
+	result w.JobsStatusResult
+	err    error
+}
+
+func newRoundReads(e ExtensionProbes, jobs []w.Job) *roundReads {
+	r := &roundReads{provider: e, counts: map[string]int{}, results: map[readKey]batchResult{}}
+	for _, j := range jobs {
+		if j.Enabled && j.ProbeKind == "extension_rpc" && j.ObservedState != w.StateCompleted {
+			r.counts[j.ProbeTarget]++
+		}
+	}
+	return r
+}
+func (r *roundReads) read(ctx context.Context, j w.Job, retry bool) (w.JobSnapshot, error) {
+	if j.ProbeKind == "extension_read_tool" {
+		if j.ProbeSpec.Tool == "" {
+			return w.JobSnapshot{}, errInvalid
+		}
+		return r.provider.ProbeJob(connector.WithToolCallScope(ctx, true, false), j.ProbeTarget, j.ProbeSpec)
+	}
+	if j.ProbeSpec.Tool != "" {
+		return w.JobSnapshot{}, errInvalid
+	}
+	if r.counts[j.ProbeTarget] < 2 {
+		return r.provider.ProbeJob(ctx, j.ProbeTarget, j.ProbeSpec)
+	}
+	key := readKey{j.ProbeTarget, retry}
+	b, ok := r.results[key]
+	if !ok {
+		b.result, b.err = r.provider.ProbeJobs(ctx, j.ProbeTarget)
+		r.results[key] = b
+	}
+	if b.err != nil {
+		return w.JobSnapshot{}, b.err
+	}
+	s, ok := sample(b.result.Jobs, j.ProbeSpec.JobKey)
+	if !ok {
+		return w.JobSnapshot{}, errors.New("missing_job_snapshot")
+	}
+	return s, nil
+}
+
+func scheduleRetry(j *w.Job, until time.Time) {
+	j.NextPollAt = until
+	if j.IncidentOpenedAt == nil || j.EscalatedAt != nil {
+		return
+	}
+	due := j.IncidentOpenedAt.Add(time.Duration(j.EscalateAfterSec) * time.Second)
+	if j.AckUntil != nil && j.AckUntil.After(due) {
+		due = *j.AckUntil
+	}
+	if due.After(j.UpdatedAt) && due.Before(until) {
+		j.NextPollAt = due
+	}
 }

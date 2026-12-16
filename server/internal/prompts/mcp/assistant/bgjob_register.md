@@ -1,4 +1,4 @@
-Watch kb_history or an extension job.{{template "shared/mcp_language" .}}
+source/job_key[+tool]. Redact. shadow=mute{{template "shared/mcp_language" .}}
 
 ```json
 {

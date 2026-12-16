@@ -1,6 +1,6 @@
 {
   "name": "bgjob_register",
-  "description": "Watch kb_history or an extension job.",
+  "description": "source/job_key[+tool]. Redact. shadow=mute",
   "input_schema": {
     "type": "object",
     "required": [
