@@ -10,31 +10,15 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// CompactionProfile has an unknown zero value for peers predating the contract.
-type CompactionProfile struct{ name string }
+type CompactionProfile = assistantwire.CompactionProfile
 
-func Delivery() CompactionProfile                        { return CompactionProfile{"ops_delivery"} }
-func Discussion() CompactionProfile                      { return CompactionProfile{"open_discussion"} }
-func (p CompactionProfile) Known() bool                  { return p == Delivery() || p == Discussion() }
-func (p CompactionProfile) MarshalText() ([]byte, error) { return []byte(p.name), nil }
-func (p *CompactionProfile) UnmarshalText(b []byte) error {
-	*p = CompactionProfile{string(b)}
-	if !p.Known() {
-		*p = CompactionProfile{}
-	}
-	return nil
-}
-
-func (p CompactionProfile) Budget() int {
-	if p == Discussion() {
-		return 10240
-	}
-	return 4096
-}
+func Delivery() CompactionProfile   { return assistantwire.DeliveryProfile() }
+func Discussion() CompactionProfile { return assistantwire.DiscussionProfile() }
 
 func Select(delivery bool) CompactionProfile {
 	if delivery {

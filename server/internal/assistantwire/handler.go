@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -272,12 +271,12 @@ type ContextResult struct {
 	Recovery   string `json:"recovery,omitempty"`
 	// CompactInstructions is non-nil whenever the hub intentionally supplies an instruction, including the empty
 	// string of "none" mode. Recovery-only answers leave it nil so an older node keeps its cached instruction (#32648).
-	CompactProfile      compaction.CompactionProfile `json:"compact_profile,omitzero"`
-	CompactInstructions *string                      `json:"compact_instructions,omitempty"`
-	Text                string                       `json:"text"`
-	Revision            int64                        `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
-	ViewErrors          string                       `json:"view_errors,omitempty"`
-	Receipts            []ViewErrorReceipt           `json:"view_error_receipts,omitempty"`
+	CompactProfile      CompactionProfile  `json:"compact_profile,omitzero"`
+	CompactInstructions *string            `json:"compact_instructions,omitempty"`
+	Text                string             `json:"text"`
+	Revision            int64              `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
+	ViewErrors          string             `json:"view_errors,omitempty"`
+	Receipts            []ViewErrorReceipt `json:"view_error_receipts,omitempty"`
 }
 
 // ViewErrorReceipt names the reported errors of one reply as they were read: an ack whose digest no longer matches
