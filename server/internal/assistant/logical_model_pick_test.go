@@ -110,3 +110,17 @@ func TestAgyLauncherPickRequiresResumeReceipt(t *testing.T) {
 		})
 	}
 }
+
+// A conversation that never switched segments keeps its pick in the book. A pick out of the managed private profile its
+// session runs in is refused as a pick of another engine is, for a switch with a handoff, and the book stays as it was.
+func TestModelPickOutOfManagedProfileNeedsHandoff(t *testing.T) {
+	s, f := pickFixture(t)
+	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Agent: "claude", Launcher: "gw"})
+	r := putPick(t, s, "main", `{"launcher":"claude"}`)
+	if _, kept := s.models().ModelPickOf(t.Context(), "server", "main"); r.Code != http.StatusConflict || kept || !strings.Contains(r.Body.String(), `"reason":"explicit_switch_required"`) {
+		t.Fatalf("pick out of the managed profile: %d %s, kept %v", r.Code, r.Body.String(), kept)
+	}
+	if r := putPick(t, s, "main", `{"launcher":"gw","model":"m1"}`); r.Code != http.StatusOK {
+		t.Fatalf("a pick on its own connection: %d %s", r.Code, r.Body.String())
+	}
+}

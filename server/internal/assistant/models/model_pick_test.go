@@ -152,7 +152,8 @@ func TestModelPickErrorsAreTranslated(t *testing.T) {
 	st := s.host.Store().(*platformtest.MemStore)
 	st.FailKey(ModelPicksKey, errors.New("database down"))
 	s.modelPicks = ModelPickBook{}
-	if r := appRequestM8(t, s, "PUT", "/api/v1/assistant/conversations/main/model", `{"launcher":"claude"}`, "zh-Hans"); r.Code != http.StatusInternalServerError || !strings.Contains(r.Body.String(), "模型") {
+	// A pick on main's own connection reaches the book (native claude would leave gw's private profile).
+	if r := appRequestM8(t, s, "PUT", "/api/v1/assistant/conversations/main/model", `{"launcher":"gw","model":"m1"}`, "zh-Hans"); r.Code != http.StatusInternalServerError || !strings.Contains(r.Body.String(), "模型") {
 		t.Fatalf("unreadable book: %d %s", r.Code, r.Body.String())
 	}
 }

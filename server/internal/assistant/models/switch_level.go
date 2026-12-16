@@ -135,6 +135,23 @@ func (d ExecDecl) canResumeAcrossChannels(runtime, fromChannel, toChannel string
 	return true
 }
 
+// LeavesPrivateProfile reports whether moving a Claude Code conversation in place from before, on a managed
+// connection, to after crosses the node's private profile boundary (canResumeAcrossChannels, node/assistant_config_dir.go):
+// after cannot resume the transcript in the managed private profile, so the move takes a handoff, as ClassifySwitch
+// says, never a pick saved in place that every send would refuse with assistant_launcher_profile_switch. A launcher
+// the declarations cannot read is no managed API-key connection, the only kind the node resumes such a transcript on.
+func (d ExecDecl) LeavesPrivateProfile(before, after ConversationExecution) bool {
+	from, ok := d.switchSpec(before)
+	if !ok || from.Runtime != "claude" || d.Channels[from.Channel].Kind != proto.ChannelManaged {
+		return false
+	}
+	to, ok := d.switchSpec(after)
+	if !ok {
+		return after.Launcher != "" && after.Launcher != before.Launcher
+	}
+	return to.Runtime == from.Runtime && to.Channel != from.Channel && !d.canResumeAcrossChannels(to.Runtime, from.Channel, to.Channel)
+}
+
 // NormalExecution is e as a fence compares it: its spec filled from its launcher and its model canonical, so a
 // session row (the wire model it ran) and a kept target (the canonical one) of the same execution compare equal.
 func (d ExecDecl) NormalExecution(e ConversationExecution) ConversationExecution {

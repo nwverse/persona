@@ -415,7 +415,7 @@ func (s *Service) beginLogicalSwitchWithBinding(ctx context.Context, machine, id
 	if health, bad := s.models().LauncherUnusable(ctx, p.MachineID, p.Launcher); bad {
 		return nil, s.logicalUnhealthyTargetRefusal(ctx, p.MachineID, p.Launcher, health)
 	}
-	p.ConfigDir, err = s.conversationSwitchConfigDir(ctx, target.Engine, p.ConfigDir)
+	p.ConfigDir, err = s.models().SwitchConfigDir(ctx, target.Engine, p.ConfigDir)
 	if err != nil {
 		return nil, err
 	}
@@ -1021,7 +1021,11 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			// A failed receipt lookup leaves the earlier prepare unconfirmed. Only
 			// a definite failure of the initial prepare can reject it here.
 			if err != nil && method == "assistant.segment.prepare" && logicalNotTaken(err) {
-				return s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, "preparation refused", err)
+				reason, refusal := "preparation refused", (*rpc.Error)(nil)
+				if clear != nil && errors.As(busError(err), &refusal) && refusal.Code == proto.TurnErrorNotLoggedIn {
+					reason = clearNotLoggedIn // a Clear keeps the node's reason for its receipt (directionClearReceipt)
+				}
+				return s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, reason, err)
 			}
 			s.notesSendOutcome(ctx, notes, true) // the node runs the prepared policy, or may (in doubt)
 			notes = nil
@@ -1192,24 +1196,6 @@ func (s *Service) isZeroTurnEmptyTail(ctx context.Context, c *db.LogicalConversa
 	return (emptyPage || missingTranscript || offlineAllowed) && s.isZeroTurnPreparedSegment(ctx, c, source)
 }
 
-// conversationSwitchConfigDir preserves an explicit per-switch profile. When none is
-// requested, it returns the assistant profile only for the native Claude Code launcher.
-// Runtime/external Claude adapters reject config_dir; sending one there would turn a valid
-// switch into a prepare failure.
-func (s *Service) conversationSwitchConfigDir(ctx context.Context, engine, requested string) (string, error) {
-	if engine != "claude" {
-		return "", nil
-	}
-	if requested != "" {
-		return requested, nil
-	}
-	binding, err := s.models().ResolveModel(ctx, "assistant")
-	if err != nil {
-		return "", err
-	}
-	return binding.ConfigDir, nil
-}
-
 func (s *Service) beginZeroTurnRecoverySwitch(ctx context.Context, st logicalConversationStore, c *db.LogicalConversation, active logwire.Segment) (*db.LogicalConversation, error) {
 	launcher := active.Launcher
 	if launcher == "" {
@@ -1229,7 +1215,7 @@ func (s *Service) beginZeroTurnRecoverySwitch(ctx context.Context, st logicalCon
 	if role && !target.SupervisionPolicy {
 		return nil, s.supervisionRuntimeRefusal(ctx, active.MachineID)
 	}
-	configDir, err := s.conversationSwitchConfigDir(ctx, target.Engine, "")
+	configDir, err := s.models().SwitchConfigDir(ctx, target.Engine, "")
 	if err != nil {
 		return nil, err
 	}

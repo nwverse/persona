@@ -33,6 +33,7 @@ const (
 	clearIneligible           = "segment_clear_ineligible"
 	clearEpochChanged         = "segment_clear_epoch_changed"
 	clearUnavailable          = "segment_clear_unavailable"
+	clearNotLoggedIn          = "segment_clear_not_logged_in" // the node refused the new conversation's signed-out profile
 )
 
 type directionClearConfirmation struct {
@@ -119,7 +120,7 @@ func clearRefusal(ctx context.Context, out assistantwire.DirectionClearResponse,
 	if code == assistantwire.CodeConversationBusy {
 		key = "busy"
 	}
-	out.Message = i18n.T(i18n.From(ctx), "assistant-conversation_segments."+key)
+	out.Message = i18n.T(i18n.From(ctx), "assistant-conversation_segments."+key, i18n.Args{"launcher": out.Launcher})
 	return out
 }
 
@@ -303,6 +304,11 @@ func (s *Service) clearDirection(ctx context.Context, id string, p assistantwire
 	if target.Launcher == "" {
 		return clearRefusal(ctx, out, clearUnavailable), nil
 	}
+	// A pick saved in place out of a managed private profile left sends refused; Clear moves on where it last ran.
+	signedOut := target.Launcher
+	if ran, known := s.physicalDevices().Session(machine, session); known && s.models().SignedOutFallback(ctx, machine, target.Launcher, ran.Launcher) {
+		target.Launcher, target.Runtime, target.Channel, target.Model, target.Effort = ran.Launcher, "", "", "", ""
+	}
 	check, err := s.logicalTarget(ctx, machine, target.Launcher)
 	if err != nil {
 		return out, err
@@ -310,7 +316,7 @@ func (s *Service) clearDirection(ctx context.Context, id string, p assistantwire
 	if !check.SupervisionPolicy {
 		return out, s.supervisionRuntimeRefusal(ctx, machine)
 	}
-	target.ConfigDir, err = s.conversationSwitchConfigDir(ctx, check.Engine, "")
+	target.ConfigDir, err = s.models().SwitchConfigDir(ctx, check.Engine, "")
 	if err != nil {
 		return out, err
 	}
@@ -344,6 +350,10 @@ func (s *Service) clearDirection(ctx context.Context, id string, p assistantwire
 	}
 	s.logicalChanged()
 	c.Switch = &op
+	if signedOut != target.Launcher {
+		text := i18n.T(s.lang(ctx), "assistant-conversation_segments.clear_signed_out_notice", i18n.Args{"launcher": signedOut, "fallback": target.Launcher})
+		_, _ = s.appendFeedOnce(ctx, "clear-signed-out-"+operation, id, feedNotice, "", noticeBody{Text: text})
+	}
 	return s.directionClearReceipt(ctx, st, c, &op, out)
 }
 
@@ -378,7 +388,10 @@ func (s *Service) directionClearReceipt(ctx context.Context, st logicalSwitchSto
 		if a, ok := c.Active(); ok && s.supportsDirectionClear(a.MachineID) {
 			out.State, _ = s.directionClearTurn(ctx, a.MachineID, a.SessionID)
 		}
-		out = clearRefusal(ctx, out, clearStoredCode(op.Error))
+		if out.Code = clearStoredCode(op.Error); out.Code == clearNotLoggedIn {
+			out.Launcher = clearIntent(op).Target.Launcher // which connection's sign-in the refusal is about
+		}
+		out = clearRefusal(ctx, out, out.Code)
 	}
 	return out, nil
 }
@@ -414,7 +427,7 @@ func (s *Service) directionClearInProgress(ctx context.Context, machine, id stri
 func clearStoredCode(reason string) string {
 	switch reason {
 	case clearConfirmationExpired, clearTurnChanged, clearTurnUnverified, clearInteractionPending, clearInterruptUnconfirmed,
-		clearUnsupported, clearIneligible, assistantwire.CodeConversationBusy, string(assistantwire.SegmentBackground):
+		clearUnsupported, clearIneligible, assistantwire.CodeConversationBusy, string(assistantwire.SegmentBackground), clearNotLoggedIn:
 		return reason
 	default:
 		return clearUnavailable
