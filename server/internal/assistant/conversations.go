@@ -1145,10 +1145,8 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
 	params := map[string]any{"session_id": to, "text": text, "message_source": source, "resume_only": true, holdPushesParam: hold,
 		"once_id": onceID} // every try of it under one id: the node sends it once (relay_once.go)
-	interruptAttempted := msg.InterruptAttempted || relaypriority.DigestSignalsInterruptAttempted(msg.Signals)
-	if iv, set := relaypriority.RelayInterjectParam(msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now()), interruptAttempted); set {
-		params["interject_background"] = iv
-	}
+	relaypriority.ApplyRelayInterject(params, msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now()),
+		msg.InterruptAttempted || relaypriority.DigestSignalsInterruptAttempted(msg.Signals))
 	pick, kept, err := s.models().ReadModelPick(ctx, machine, to)
 	if err != nil {
 		return superviseRoundReply{}, false, err // unknown is not permission to use a process that still has an older ordinary connection

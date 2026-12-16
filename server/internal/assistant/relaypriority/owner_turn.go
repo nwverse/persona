@@ -135,6 +135,14 @@ func SuppressInterject(guardOn, ownerTurnActive, interject, owner bool) bool {
 	return interject && !owner && guardOn && ownerTurnActive
 }
 
+// ApplyRelayInterject resolves and writes the interject_background param in one
+// leaf call, keeping the root send path thin (#33624 root-line ratchet).
+func ApplyRelayInterject(params map[string]any, interject, owner, guardOn, ownerTurnActive, interruptAlreadyAttempted bool) {
+	if value, set := RelayInterjectParam(interject, owner, guardOn, ownerTurnActive, interruptAlreadyAttempted); set {
+		params["interject_background"] = value
+	}
+}
+
 // RelayInterjectParam resolves the explicit interject_background value a relay
 // must carry to the node call layer, re-evaluating the guard at send time (the
 // gate can arm in the gap between digest construction and the send). The
