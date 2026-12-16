@@ -123,7 +123,7 @@ func (c *pagePatchWrite) writePagePatch(ctx context.Context, st PageStore, p *db
 	if err != nil {
 		return "", err
 	}
-	if len(in.Items) == 0 && in.ExpectedVersion == nil && in.IdempotencyKey == "" {
+	if len(in.Items) == 0 && in.ExpectedVersion == nil && in.IdempotencyKey == "" && in.ReplyToAction == "" {
 		reading, err := patchReading(p.Watch, in.Reading)
 		if err != nil {
 			return "", err
@@ -133,7 +133,7 @@ func (c *pagePatchWrite) writePagePatch(ctx context.Context, st PageStore, p *db
 			ByKind: writer.Kind, ByMachine: writer.Machine, BySession: writer.Session,
 		})
 	}
-	update := db.AssistantPageUpdate{ID: p.ID, Expected: expected, By: writer, At: time.Now()}
+	update := db.AssistantPageUpdate{ID: p.ID, Expected: expected, By: writer, At: time.Now(), ReplyToAction: in.ReplyToAction}
 	apply := func(view, watch json.RawMessage) (json.RawMessage, json.RawMessage, error) {
 		reading, err := patchReading(watch, in.Reading)
 		if err != nil {
@@ -194,7 +194,11 @@ func patchIdentity(in pageToolInput, writer db.AssistantPageWriter) ([]byte, []b
 	if in.IdempotencyKey == "" {
 		return nil, nil, nil
 	}
-	raw, err := json.Marshal([]any{writer.Kind, writer.Machine, writer.Session, in.ExpectedVersion, in.Items, in.Reading, in.Note, in.AlertText})
+	parts := []any{writer.Kind, writer.Machine, writer.Session, in.ExpectedVersion, in.Items, in.Reading, in.Note, in.AlertText}
+	if in.ReplyToAction != "" {
+		parts = append(parts, in.ReplyToAction)
+	}
+	raw, err := json.Marshal(parts)
 	if err != nil {
 		return nil, nil, err
 	}

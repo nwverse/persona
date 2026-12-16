@@ -167,59 +167,63 @@ func (e todoStateEdit) checkSupervision(prior *time.Time) error {
 // PutTodoSupervision commits a ledger change and any execution transition it describes together.
 func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error {
 	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		current, edit, err := lockTodoStateEdit(ctx, tx, r.TodoID, d.todoState)
+		return d.PutTodoSupervisionTx(ctx, tx, r)
+	})
+}
+
+func (d *DB) PutTodoSupervisionTx(ctx context.Context, tx pgx.Tx, r TodoSupervisionRow) error {
+	current, edit, err := lockTodoStateEdit(ctx, tx, r.TodoID, d.todoState)
+	if err != nil {
+		return err
+	}
+	if err := edit.checkRun(r.StateGuard.Run); err != nil {
+		return err
+	}
+	if err := edit.checkSupervision(r.StateGuard.PriorAt); err != nil {
+		return err
+	}
+	if delivery := r.StateGuard.Delivery; delivery != nil {
+		if delivery.RepoRevision != nil && edit.record.RepoRevision != *delivery.RepoRevision {
+			return ErrTodoRepositoryRevision
+		}
+		if err := delivery.checkDelivery(ctx, tx, r.TodoID); err != nil {
+			return err
+		}
+	}
+	var change TodoStateRecord
+	answer := r.StateGuard.AnswerAskID
+	if !edit.completed() && edit.record.ExecutionState != "start_failed" {
+		change, err = d.todoState.SupervisionChange(edit.row, r)
 		if err != nil {
 			return err
 		}
-		if err := edit.checkRun(r.StateGuard.Run); err != nil {
-			return err
+		if answer == "" && change.ExecutionState != "" {
+			answer = edit.record.AskID // the supervisor's ledger can explicitly supersede the observed wait
 		}
-		if err := edit.checkSupervision(r.StateGuard.PriorAt); err != nil {
-			return err
+	}
+	if answer != "" && edit.record.AskID == "" {
+		live, checkErr := liveDecisionAsk(ctx, tx, d.settingsTable(), edit.row, edit.record.Lifecycle, answer, true)
+		if checkErr != nil {
+			return checkErr
 		}
-		if delivery := r.StateGuard.Delivery; delivery != nil {
-			if delivery.RepoRevision != nil && edit.record.RepoRevision != *delivery.RepoRevision {
-				return ErrTodoRepositoryRevision
-			}
-			if err := delivery.checkDelivery(ctx, tx, r.TodoID); err != nil {
-				return err
-			}
+		if live {
+			// Execution moved on with a handoff while this owner decision stayed open. The ledger change below
+			// answers that exact decision; don't require the transient execution axis still to carry its ask.
+			answer = ""
 		}
-		var change TodoStateRecord
-		answer := r.StateGuard.AnswerAskID
-		if !edit.completed() && edit.record.ExecutionState != "start_failed" {
-			change, err = d.todoState.SupervisionChange(edit.row, r)
-			if err != nil {
-				return err
-			}
-			if answer == "" && change.ExecutionState != "" {
-				answer = edit.record.AskID // the supervisor's ledger can explicitly supersede the observed wait
-			}
-		}
-		if answer != "" && edit.record.AskID == "" {
-			live, checkErr := liveDecisionAsk(ctx, tx, d.settingsTable(), edit.row, edit.record.Lifecycle, answer, true)
-			if checkErr != nil {
-				return checkErr
-			}
-			if live {
-				// Execution moved on with a handoff while this owner decision stayed open. The ledger change below
-				// answers that exact decision; don't require the transient execution axis still to carry its ask.
-				answer = ""
-			}
-		}
-		if err := edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r}); err != nil {
-			return err
-		}
-		if run := r.StateGuard.ExternalRun; run != nil {
-			if err := putTodoExternalRunReviewTx(ctx, tx, current, *run, r.UpdatedAt); err != nil {
-				return err
-			}
-		}
-		if r.StateGuard.DirectionID != nil {
-			_, err = tx.Exec(ctx, `UPDATE todos SET direction_id = $2, direction_stored = true WHERE id = $1 AND (NOT $3 OR direction_id = '')`, r.TodoID, *r.StateGuard.DirectionID, r.StateGuard.DirectionIfEmpty)
-		}
+	}
+	if err := edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r}); err != nil {
 		return err
-	})
+	}
+	if run := r.StateGuard.ExternalRun; run != nil {
+		if err := putTodoExternalRunReviewTx(ctx, tx, current, *run, r.UpdatedAt); err != nil {
+			return err
+		}
+	}
+	if r.StateGuard.DirectionID != nil {
+		_, err = tx.Exec(ctx, `UPDATE todos SET direction_id = $2, direction_stored = true WHERE id = $1 AND (NOT $3 OR direction_id = '')`, r.TodoID, *r.StateGuard.DirectionID, r.StateGuard.DirectionIfEmpty)
+	}
+	return err
 }
 
 // CheckTodoAsk verifies an exact outstanding ask before sending an answer to an Agent.

@@ -25,6 +25,24 @@ type Write struct {
 	at time.Time
 }
 
+func (w Write) CreateWithReceipt(ctx context.Context, op *db.Operation, id string, store any, ledger *db.TodoSupervisionRow, create func() error) error {
+	return op.CreateTodo(ctx, w.tx, func() (string, error) {
+		if err := create(); err != nil {
+			return "", err
+		}
+		if ledger == nil {
+			return id, nil
+		}
+		writer, ok := store.(interface {
+			PutTodoSupervisionTx(context.Context, pgx.Tx, db.TodoSupervisionRow) error
+		})
+		if !ok {
+			return "", errors.New("transactional supervision unavailable")
+		}
+		return id, writer.PutTodoSupervisionTx(ctx, w.tx, *ledger)
+	})
+}
+
 func Transact(ctx context.Context, store Store, at time.Time, apply func(Write) error) error {
 	return store.Transaction(ctx, func(tx pgx.Tx) error {
 		return apply(Write{tx: tx, at: at.UTC().Truncate(time.Microsecond)})

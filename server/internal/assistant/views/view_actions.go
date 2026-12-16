@@ -349,6 +349,10 @@ func writeHTMLAction(w http.ResponseWriter, a db.AssistantViewActionRow, in html
 }
 
 func ViewReplyMessage(root *wire.View, key string, in ViewActionInput) (string, json.RawMessage, error) {
+	return viewReplyMessage(root, key, in, "")
+}
+
+func viewReplyMessage(root *wire.View, key string, in ViewActionInput, replyTo string) (string, json.RawMessage, error) {
 	page := root
 	if in.Page != "" {
 		detail, ok := root.Pages[in.Page]
@@ -433,7 +437,11 @@ func ViewReplyMessage(root *wire.View, key string, in ViewActionInput) (string, 
 	if err != nil {
 		return "", nil, err
 	}
-	payload, err := json.Marshal(map[string]any{"values": values})
+	data := map[string]any{"values": values}
+	if replyTo != "" {
+		data["reply_to_action"] = replyTo
+	}
+	payload, err := json.Marshal(data)
 	if err != nil {
 		return "", nil, err
 	}

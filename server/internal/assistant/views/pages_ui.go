@@ -241,6 +241,7 @@ func (st PageState) Encode() string {
 
 // pageRequest is one request to the pages.
 type pageRequest struct {
+	op       *db.Operation
 	s        *Component
 	st       PageStore
 	l        i18n.Lang
@@ -255,6 +256,10 @@ type pageRequest struct {
 
 // PageUI answers a request to draw ui, or an action on it.
 func (c *Component) PageUI(ctx context.Context, l i18n.Lang, ui string, in wire.UIRequest, device string) (extension.ActionResult, error) {
+	return c.pageUI(ctx, l, ui, in, device, nil)
+}
+
+func (c *Component) pageUI(ctx context.Context, l i18n.Lang, ui string, in wire.UIRequest, device string, op *db.Operation) (extension.ActionResult, error) {
 	if !c.DashboardsOn(ctx) {
 		return extension.ActionResult{}, pagesRefusal(http.StatusNotFound, "not_found", "off")
 	}
@@ -270,7 +275,7 @@ func (c *Component) PageUI(ctx context.Context, l i18n.Lang, ui string, in wire.
 	}
 	now := time.Now()
 	c.LogPageRefreshes(ctx, now)
-	r := &pageRequest{s: c, st: st, l: l.Or(c.host.Lang(ctx)), version: min(max(version, 1), extension.UIVersion), platform: platform, device: device, in: in,
+	r := &pageRequest{s: c, st: st, op: op, l: l.Or(c.host.Lang(ctx)), version: min(max(version, 1), extension.UIVersion), platform: platform, device: device, in: in,
 		state: readPageState(in.State), now: now, loc: c.host.Location(ctx)}
 	switch {
 	case ui == PagesIndex:
@@ -444,6 +449,7 @@ func (r *pageRequest) pageResult(ctx context.Context, p *db.AssistantPageRow, su
 // ownerAction is one of the owner's own actions on page id, asked from ui (the index or a page): pin, unpin, rename,
 // remove (to Recently removed, with a line on the index to undo it), restore and delete (for good).
 func (r *pageRequest) ownerAction(ctx context.Context, from, action, id string) (extension.ActionResult, error) {
+	ctx = db.WithPageOperation(ctx, r.op)
 	if !PageIDPattern.MatchString(id) {
 		return extension.ActionResult{}, pagesRefusal(http.StatusNotFound, "not_found", "not_found")
 	}

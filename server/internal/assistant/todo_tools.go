@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/db"
@@ -415,6 +416,12 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 // ---- writing ----
 
 func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
+	return topology.RunCreate(ctx, s.id, s.store(), args, func(op *db.Operation) (string, error) {
+		return s.createToolTodo(ctx, machine, self, args, op)
+	})
+}
+
+func (s *Service) createToolTodo(ctx context.Context, machine, self string, args json.RawMessage, op *db.Operation) (string, error) {
 	var a struct {
 		Title              string          `json:"title"`
 		Notes              string          `json:"notes"`
@@ -545,8 +552,8 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	plan.PartOf, plan.After = links.PartOf, links.After
 	row := newPlannedTodo(title, strings.TrimSpace(a.Notes), plan)
 	row.Kind = kind
-	if t, ok := s.openTodoLike(title, kind, plan); ok {
-		if err := checkTodoCreateRetry(ctx, s.listTodoBlockers, t, row, bindings, blockers); err != nil {
+	if t, ok := s.openTodoLike(title, kind, plan); op == nil && ok {
+		if err := topology.CheckCreateRetry(ctx, s.listTodoBlockers, todoRowOf(t), row, bindings, blockers); err != nil {
 			return "", err
 		}
 		return "Already there, not created again: " + saved(t, ""), nil
@@ -583,7 +590,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		row.OwnerRequested = true
 		row.OwnerPriorityOverride = row.Priority == db.PriorityLow
 	}
-	t, duplicate, err := s.insertToolTodo(ctx, row, plan, bindings, blockers)
+	t, duplicate, err := s.insertToolTodo(ctx, row, plan, bindings, blockers, op, leader)
 	if err != nil {
 		return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
 	}
@@ -596,9 +603,11 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	case kind == db.KindConcern:
 		return "Concern recorded (it stays open until you report its outcome with concern_report): " + saved(t, ""), nil
 	case leader:
-		t, err = s.assignNewDirectionTodo(ctx, t)
-		if err != nil {
-			return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
+		if op == nil {
+			t, err = s.assignNewDirectionTodo(ctx, t)
+			if err != nil {
+				return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
+			}
 		}
 		if replenishTurn {
 			s.recordAutopullReplenishTodoCreated(ctx, self, t.ID)

@@ -494,8 +494,9 @@ func (d *DB) countPagesWrite(ctx context.Context, tx pgx.Tx, at time.Time) error
 
 // AssistantPageUpdate replaces a page's contents (and optionally its watch).
 type AssistantPageUpdate struct {
-	ID       string
-	Expected int64
+	ReplyToAction string
+	ID            string
+	Expected      int64
 	// View replaces the page's View; may be empty only when Watch or ClearWatch is set, in which case the existing
 	// View is kept.
 	View json.RawMessage
@@ -631,6 +632,11 @@ func (d *DB) updateAssistantPage(ctx context.Context, u AssistantPageUpdate, pat
 		if err := writeAssistantPageVersion(ctx, tx, row, u.By, u.At); err != nil {
 			return err
 		}
+		if u.ReplyToAction != "" {
+			if err := settlePageOperation(ctx, tx, u, row.Version); err != nil {
+				return err
+			}
+		}
 		if patch != nil {
 			if err := patch.finish(ctx, tx, row, u.By); err != nil {
 				return err
@@ -758,7 +764,7 @@ func (d *DB) DeclineAssistantPage(ctx context.Context, offerView string, at time
 // PinAssistantPage pins or unpins a kept page; at most AssistantPagesPinnedMost are pinned.
 func (d *DB) PinAssistantPage(ctx context.Context, id string, pin bool, at time.Time) (p *AssistantPageRow, changed bool, err error) {
 	at = at.UTC().Truncate(time.Microsecond)
-	err = d.pagesTx(ctx, true, func(tx pgx.Tx) error {
+	err = d.pageMutationTx(ctx, id, true, func(tx pgx.Tx) error {
 		old, err := lockAssistantPage(ctx, tx, id)
 		if err != nil {
 			return err
@@ -803,7 +809,7 @@ func (d *DB) RenameAssistantPage(ctx context.Context, id, title, device string, 
 		return nil, false, err
 	}
 	at = at.UTC().Truncate(time.Microsecond)
-	err = d.pagesTx(ctx, true, func(tx pgx.Tx) error {
+	err = d.pageMutationTx(ctx, id, true, func(tx pgx.Tx) error {
 		old, err := lockAssistantPage(ctx, tx, id)
 		if err != nil {
 			return err
@@ -851,7 +857,7 @@ func (d *DB) RemoveAssistantPageWithReason(ctx context.Context, id, by, reason s
 		return nil, false, fmt.Errorf("a removal's reason has at most %d characters", AssistantPageReasonMost)
 	}
 	at = at.UTC().Truncate(time.Microsecond)
-	err = d.pagesTx(ctx, true, func(tx pgx.Tx) error {
+	err = d.pageMutationTx(ctx, id, true, func(tx pgx.Tx) error {
 		old, err := lockAssistantPage(ctx, tx, id)
 		if err != nil {
 			return err
@@ -890,7 +896,7 @@ func trimRecentlyRemoved(ctx context.Context, tx pgx.Tx) error {
 // ErrAssistantPageNotFound.
 func (d *DB) RestoreAssistantPage(ctx context.Context, id string, at time.Time) (p *AssistantPageRow, changed bool, err error) {
 	at = at.UTC().Truncate(time.Microsecond)
-	err = d.pagesTx(ctx, true, func(tx pgx.Tx) error {
+	err = d.pageMutationTx(ctx, id, true, func(tx pgx.Tx) error {
 		old, err := lockAssistantPage(ctx, tx, id)
 		if err != nil {
 			return err
@@ -936,7 +942,7 @@ func (d *DB) DeleteAssistantPage(ctx context.Context, id string) (bool, error) {
 // and returns whether it was deleted and the routine_id it had bound ("" if none) so the caller can delete the
 // routine. Only a removed page can be deleted (ErrAssistantPageNotGone); a page gone already reports false, "".
 func (d *DB) DeleteAssistantPageWithRoutine(ctx context.Context, id string) (deleted bool, routineID string, err error) {
-	err = d.pagesTx(ctx, false, func(tx pgx.Tx) error {
+	err = d.pageMutationTx(ctx, id, false, func(tx pgx.Tx) error {
 		old, err := lockAssistantPage(ctx, tx, id)
 		if errors.Is(err, ErrAssistantPageNotFound) {
 			return nil

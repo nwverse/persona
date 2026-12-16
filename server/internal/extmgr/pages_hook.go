@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -66,7 +67,12 @@ func (h *Manager) pagesUI(w http.ResponseWriter, r *http.Request) {
 		writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
 		return
 	}
-	var in wire.UIRequest
+	var in struct {
+		wire.UIRequest
+		Key      string          `json:"origin_op_id"`
+		Digest   json.RawMessage `json:"payload_sha"`
+		Expected json.RawMessage `json:"expected_version"`
+	}
 	if !readExtensionJSON(w, r, &in) {
 		return
 	}
@@ -79,7 +85,28 @@ func (h *Manager) pagesUI(w http.ResponseWriter, r *http.Request) {
 			lang = h.requestLang(r)
 		}
 	}
-	res, err := h.opts.Pages.UI(r.Context(), lang, r.PathValue("ui"), in, principalOf(r.Context()).ID)
+	device := principalOf(r.Context())
+	var res any
+	var err error
+	if in.Key == "" {
+		res, err = h.opts.Pages.UI(r.Context(), lang, r.PathValue("ui"), in.UIRequest, device.ID)
+	} else {
+		handler, ok := h.opts.Pages.(interface {
+			PageOperation(context.Context, i18n.Lang, string, wire.UIRequest, string, string, string, *int64) (json.RawMessage, error)
+		})
+		if !ok || device.Role != roleFull || device.Extension != "" {
+			writeExtensionResponseError(w, r, http.StatusForbidden, "forbidden", errNoExtension)
+			return
+		}
+		var digest string
+		var expected *int64
+		if len(in.Digest) != 0 && json.Unmarshal(in.Digest, &digest) != nil ||
+			len(in.Expected) != 0 && json.Unmarshal(in.Expected, &expected) != nil {
+			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid operation fields"))
+			return
+		}
+		res, err = handler.PageOperation(r.Context(), lang, r.PathValue("ui"), in.UIRequest, device.ID, in.Key, digest, expected)
+	}
 	var pe *PagesError
 	switch {
 	case errors.As(err, &pe):

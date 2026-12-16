@@ -71,6 +71,9 @@ func (c *Component) kickPages() {
 
 // tap is the owner tapping one of page p's own actions.
 func (r *pageRequest) tap(ctx context.Context, p *db.AssistantPageRow) (extension.ActionResult, error) {
+	if err := r.op.CheckVersion(p.Version); err != nil {
+		return extension.ActionResult{}, err
+	}
 	root, err := wire.ParseStoredAgentPage(p.View)
 	if err != nil {
 		return r.pageResult(ctx, p, "", pageWord(r.l, "changed"))
@@ -108,14 +111,19 @@ func (r *pageRequest) tap(ctx context.Context, p *db.AssistantPageRow) (extensio
 	case selected.Push != nil:
 		return r.pageResult(ctx, p, selected.Push.Page, "")
 	}
-	text, _, err := ViewReplyMessage(root, extmgrPagesView(p.ID), wire.ViewActionInput{Action: selected.ID, Page: sub, Values: r.in.Values,
-		Confirmed: true, ExpectedVersion: p.Version})
+	id := db.NewAssistantPageActionID()
+	var replyTo string
+	if r.op != nil {
+		replyTo = id
+	}
+	text, _, err := viewReplyMessage(root, extmgrPagesView(p.ID), wire.ViewActionInput{Action: selected.ID, Page: sub, Values: r.in.Values,
+		Confirmed: true, ExpectedVersion: p.Version}, replyTo)
 	if err != nil {
 		return extension.ActionResult{}, &extmgr.PagesError{Status: http.StatusBadRequest, Code: "bad_request", Err: err}
 	}
-	a, created, err := r.st.BeginAssistantPageAction(ctx, db.AssistantPageActionRow{ID: db.NewAssistantPageActionID(), PageID: p.ID,
+	a, created, err := r.st.BeginAssistantPageAction(ctx, db.AssistantPageActionRow{ID: id, PageID: p.ID,
 		Action: selected.ID, SubPage: sub, Values: r.in.Values, PageVersion: p.Version, Text: text, MessageID: "page-tap-" + randomHex(16),
-		Device: r.device, At: r.now, Exposure: r.state.Exposure})
+		Device: r.device, At: r.now, Exposure: r.state.Exposure, Operation: r.op})
 	switch {
 	case errors.Is(err, db.ErrAssistantPageTapRate):
 		return r.pageResult(ctx, p, sub, pageWord(r.l, "tap_rate"))
