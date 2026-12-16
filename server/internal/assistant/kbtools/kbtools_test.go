@@ -533,8 +533,8 @@ func TestKBSearchPrivateProfileForAnOutwardReader(t *testing.T) {
 	}
 }
 
-// kb_search reads the chats' messages unless it is told not to, and answers with at most 40 lines when it is given
-// no limit, and with at most 200 whatever limit it is given.
+// The per-chat cap uses the effective page size, including the default
+// and maximum. Messages stay enabled by default in mixed and scoped searches.
 func TestKBSearchMessagesAndLimits(t *testing.T) {
 	h := newHost(t)
 	ctx := context.Background()

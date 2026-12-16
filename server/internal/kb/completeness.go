@@ -82,7 +82,7 @@ type searchCoverage struct {
 	total    int
 	maxCount int
 	ids      []string
-	seen     map[string]bool
+	lastPath string
 }
 
 const maxBodylessIDs = 50
@@ -96,11 +96,14 @@ func (c *searchCoverage) match(rel, raw string) {
 	if !c.full() {
 		c.total++
 	}
-	if len(c.ids) >= maxBodylessIDs {
+	// Each file contributes one contiguous group of lines. Check its
+	// snapshot once, including when earlier files filled the count.
+	if c.lastPath == rel || len(c.ids) >= maxBodylessIDs {
 		return
 	}
+	c.lastPath = rel
 	kind, id, ok := entryOf(rel)
-	if !ok || (kind != KindDoc && kind != KindMeeting && kind != KindEvent) || c.seen[rel] {
+	if !ok || (kind != KindDoc && kind != KindMeeting && kind != KindEvent) {
 		return
 	}
 
@@ -116,13 +119,12 @@ func (c *searchCoverage) match(rel, raw string) {
 		it.ID = id
 	}
 	if it.MetadataOnly() {
-		c.seen[rel] = true
 		c.ids = append(c.ids, it.ID)
 	}
 }
 
 func (e *Engine) SearchCoverageText(query, kind string, messages bool, limit int, skipPath func(string) bool, skip ...func(string) bool) (string, int, []string, bool) {
-	c := &searchCoverage{maxCount: max(10*limit, 500), ids: []string{}, seen: map[string]bool{}}
+	c := &searchCoverage{maxCount: max(10*limit, 500), ids: []string{}}
 	report := e.searchTieredCovered(c, query, kind, messages, limit, skipPath, skip...)
 	return formatScopedSearch(report, kind), c.total, c.ids, c.full() || c.total > len(report.Hits)
 }

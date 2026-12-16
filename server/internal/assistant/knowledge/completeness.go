@@ -17,17 +17,14 @@ func BodyInfo(x kb.Entry) string {
 		return ""
 	}
 	it := kb.Item{Kind: x.Kind, BodyState: x.BodyState, BodyBytes: x.BodyBytes, BodyFetchedAt: x.BodyFetchedAt, BodySourceUpdatedAt: x.BodySourceUpdatedAt, ModifiedAt: x.ModifiedAt}
-	// Keep the computed signals. Exact source timestamps stay in kb_get.
-	stale := it.Stale()
-	it.BodyFetchedAt, it.BodySourceUpdatedAt, it.ModifiedAt = time.Time{}, time.Time{}, time.Time{}
-	return renderBodyInfo(it, stale)
+	return renderBodyInfo(it, true)
 }
 
 func bodyInfo(it kb.Item) string {
-	return renderBodyInfo(it, it.Stale())
+	return renderBodyInfo(it, false)
 }
 
-func renderBodyInfo(it kb.Item, stale bool) string {
+func renderBodyInfo(it kb.Item, list bool) string {
 	if it.BodyState == "" && it.Content != "" {
 		it.BodyState = "complete"
 	}
@@ -36,6 +33,11 @@ func renderBodyInfo(it kb.Item, stale bool) string {
 	}
 	if it.BodySourceUpdatedAt.IsZero() {
 		it.BodySourceUpdatedAt = it.ModifiedAt
+	}
+	stale := it.Stale()
+	if list {
+		// Preserve the stale signal and leave the exact timestamps to kb_get.
+		it.BodyFetchedAt, it.BodySourceUpdatedAt = time.Time{}, time.Time{}
 	}
 	raw, _ := json.Marshal(struct {
 		State    string    `json:"body_state"`
@@ -162,7 +164,8 @@ func RecordingListInfo(e *kb.Engine, r *kb.Recording, paused string) string {
 		}
 	}
 	info := recordingCoverage(r, &m, &recap, paused, false)
-	// Keep gap counts on the list. The intervals belong in kb_get.
+	// Keep short coverage objects intact. Replace long gap arrays with
+	// counts before encoding. The intervals remain available in kb_get.
 	if gaps, ok := info["gaps"].([]recordingwire.CoverageGap); ok && len(gaps) > 0 {
 		delete(info, "gaps")
 		info["gap_count"] = len(gaps)
@@ -171,10 +174,12 @@ func RecordingListInfo(e *kb.Engine, r *kb.Recording, paused string) string {
 		delete(info, "transcription_gaps")
 		info["transcription_gap_count"] = len(gaps)
 	}
-	delete(info, "minutes_state")
 	raw, _ := json.Marshal(info)
 	if len(raw) > 200 {
-		info["paused"] = paused != ""
+		delete(info, "minutes_state")
+		if len(paused) > 24 {
+			info["paused"] = "…"
+		}
 		raw, _ = json.Marshal(info)
 	}
 	return string(raw)

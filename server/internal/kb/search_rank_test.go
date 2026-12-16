@@ -93,9 +93,70 @@ func TestSearchDiversityBeyondCoverage(t *testing.T) {
 
 func TestSearchLateFieldWithinEntity(t *testing.T) {
 	e, dir := tierTestEngine(t)
-	tierWrite(t, dir, "projects/notes/meta.json", tierRepeatLine("entry", "orbit", 600)+"  \"name\": \"orbit\"\n")
+	tierWrite(t, dir, "projects/notes/meta.json", "{\n"+strings.Repeat("  \"note\": \"orbit\",\n", 600)+"  \"name\": \"orbit\"\n}")
 	out, n, _, cut := e.SearchCoverageText("orbit", KindProject, true, 1, nil)
 	if !cut || n != 500 || !strings.Contains(out, `"name": "orbit"`) {
 		t.Fatal(out, n, cut)
+	}
+}
+
+// Compare ten mixed queries before and after indexing. An archived
+// conversation alone fills the bounded counter before any document is read.
+func TestSearchMixedRecallWithAndWithoutIndex(t *testing.T) {
+	e, dir := tierTestEngine(t)
+	now := time.Now().UTC()
+	e.SetClock(func() time.Time { return now })
+	day := now.AddDate(0, 0, -1).Format(time.DateOnly)
+	for _, q := range inversionWords {
+		tierWrite(t, dir, "chats/"+q+"/messages/"+day+".md", tierRepeatLine("thread", q, 550))
+		tierWrite(t, dir, "recordings/"+q+"/minutes.md", "minutes "+q+"\n")
+		tierWrite(t, dir, "projects/"+q+"/summary.md", "summary "+q+"\n")
+		if err := e.Store.PutItem(&Item{Kind: KindDoc, ID: q, Title: q, ModifiedAt: now, BodyState: "pending_sync"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 10 {
+		tierWrite(t, dir, fmt.Sprintf("projects/archive-%d/log.md", i), strings.Repeat(strings.Join(inversionWords, " ")+"\n", 10))
+	}
+	if err := ageFiles(dir, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{}
+	for _, indexed := range []bool{false, true} {
+		if indexed {
+			if _, err := e.UpdateSearchIndex(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			e = &Engine{Store: e.Store}
+			e.SetClock(func() time.Time { return now })
+		}
+		for _, q := range inversionWords {
+			out, n, ids, cut := e.SearchCoverageText(q, "", true, 20, nil)
+			if n != 500 || !cut || len(ids) != 1 || ids[0] != q || strings.Count(out, "\n") != 20 || !strings.HasPrefix(out, "[original] docs/"+q+".json: ") {
+				t.Fatalf("%s: %d %v %t\n%s", q, n, ids, cut, out)
+			}
+			for _, prefix := range []string{"chats/" + q + "/messages/", "projects/" + q + "/summary.md", "recordings/" + q + "/minutes.md"} {
+				if !strings.Contains(out, prefix) {
+					t.Fatalf("%s missing %s:\n%s", q, prefix, out)
+				}
+			}
+			if indexed && out != want[q] {
+				t.Fatalf("index changed %s:\n%s\n%s", q, want[q], out)
+			}
+			want[q] = out
+		}
+		t.Logf("indexed=%t: %d mixed queries retained all four kinds", indexed, len(want))
+	}
+}
+
+func TestSearchChatCapAvoidsOlderReads(t *testing.T) {
+	e, dir := tierTestEngine(t)
+	for i := range 40 {
+		day := time.Now().UTC().AddDate(0, 0, -i).Format(time.DateOnly)
+		tierWrite(t, dir, "chats/busy/messages/"+day+".md", tierRepeatLine("thread", "orbit", 510))
+	}
+	out, n, _, cut := e.SearchCoverageText("orbit", KindChat, true, 20, nil)
+	if !cut || n != 500 || strings.Count(out, "\n") != 3 || e.find.reads.Load() != 1 {
+		t.Fatalf("read %d files, %d candidates: %s", e.find.reads.Load(), n, out)
 	}
 }

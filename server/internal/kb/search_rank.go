@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"math"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -55,7 +56,7 @@ func searchEntity(rel string) (kind, entity string) {
 		id, _, _ := strings.Cut(rest, "/")
 		return kind, rel[:len(kind)+1+len(id)]
 	case KindDoc, KindMeeting, KindEvent:
-		return kind, strings.TrimSuffix(strings.TrimSuffix(rel, ".json"), ".md")
+		return kind, strings.TrimSuffix(rel, filepath.Ext(rel))
 	default:
 		return "", rel
 	}
@@ -76,22 +77,32 @@ type searchBucket struct {
 
 // Keep at most limit hits per kind and layer, replacing weaker candidates
 // even when the page or the entity is full. Only retained snippets own bytes.
-func (b *searchBucket) offer(h tieredHit, limit, entityCap int) {
+func (b *searchBucket) replacement(h tieredHit, limit, entityCap int) int {
 	n := len(b.hits)
-	if n == limit && compareHits(h, b.hits[n-1]) >= 0 {
-		return
+	if n >= limit && compareHits(h, b.hits[limit-1]) >= 0 {
+		return -1
 	}
 	drop := n
 	if b.counts[h.entity] == entityCap {
-		for drop--; b.hits[drop].entity != h.entity; drop-- {
+		drop = n - 1
+		for b.hits[drop].entity != h.entity {
+			drop--
 		}
 		if compareHits(h, b.hits[drop]) >= 0 {
-			return
+			return -1
 		}
 	} else if n == limit {
 		drop--
 	}
-	if drop < n {
+	return drop
+}
+
+func (b *searchBucket) offer(h tieredHit, limit, entityCap int) {
+	drop := b.replacement(h, limit, entityCap)
+	if drop < 0 {
+		return
+	}
+	if drop < len(b.hits) {
 		id := b.hits[drop].entity
 		b.counts[id]--
 		if b.counts[id] == 0 {

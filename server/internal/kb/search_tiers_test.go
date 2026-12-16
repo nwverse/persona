@@ -248,7 +248,6 @@ func TestSearchTieredSmallLimitKeepsAnOriginal(t *testing.T) {
 		if o < 1 || d > limit/2 {
 			t.Fatalf("limit %d: counts original=%d derived=%d; want at least one original and derived <= %d", limit, o, d, limit/2)
 		}
-
 	}
 }
 
