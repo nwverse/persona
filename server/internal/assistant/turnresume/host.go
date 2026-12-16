@@ -47,15 +47,13 @@ type Host interface {
 	IsAssistantRow(row proto.Session) bool
 	AdoptOrdinary(ctx context.Context, machine, id string, row proto.Session) (*db.LogicalConversation, error)
 	LogicalChanged()
-	MainRoute(ctx context.Context) (mainChat, machine string)
+	MainRoute(ctx context.Context) (string, string)
 	DefaultLauncher(ctx context.Context) string
 	LauncherAgent(ctx context.Context, machine, launcher string) string
 }
 
-// Edges are the root-only capabilities the recovery needs beyond platform.Base.
-// The root injects existing Service method values directly, so the root package
-// declares one compact constructor rather than one wrapper method per edge.
-type Edges struct {
+// edges are the root-only capabilities the recovery needs beyond platform.Base.
+type edges struct {
 	ReadOnlyPhysical            func(ctx context.Context, machine, method string, params any) (json.RawMessage, error)
 	SameMachine                 func(a, b string) bool
 	PhysicalLogicalConversation func(ctx context.Context, st ports.LogicalConversationStore, machine, session string) (*db.LogicalConversation, error)
@@ -63,14 +61,44 @@ type Edges struct {
 	IsAssistantRow              func(row proto.Session) bool
 	AdoptOrdinary               func(ctx context.Context, st ports.LogicalConversationStore, machine, id string, row proto.Session, known, offlineSource bool) (*db.LogicalConversation, error)
 	LogicalChanged              func()
-	MainRoute                   func(ctx context.Context) (mainChat, machine string)
+	MainRoute                   func(ctx context.Context) (string, string)
 	DefaultLauncher             func(ctx context.Context) string
 	LauncherAgent               func(ctx context.Context, machine, launcher string) string
 }
 
+// Option sets one injected root edge.
+type Option func(*edges)
+
+func WithReadOnlyPhysical(f func(ctx context.Context, machine, method string, params any) (json.RawMessage, error)) Option {
+	return func(e *edges) { e.ReadOnlyPhysical = f }
+}
+func WithSameMachine(f func(a, b string) bool) Option { return func(e *edges) { e.SameMachine = f } }
+func WithPhysicalLogicalConversation(f func(ctx context.Context, st ports.LogicalConversationStore, machine, session string) (*db.LogicalConversation, error)) Option {
+	return func(e *edges) { e.PhysicalLogicalConversation = f }
+}
+func WithHistorySession(f func(ctx context.Context, machine, sid string) (proto.Session, bool)) Option {
+	return func(e *edges) { e.HistorySession = f }
+}
+func WithIsAssistantRow(f func(row proto.Session) bool) Option {
+	return func(e *edges) { e.IsAssistantRow = f }
+}
+func WithAdoptOrdinary(f func(ctx context.Context, st ports.LogicalConversationStore, machine, id string, row proto.Session, known, offlineSource bool) (*db.LogicalConversation, error)) Option {
+	return func(e *edges) { e.AdoptOrdinary = f }
+}
+func WithLogicalChanged(f func()) Option { return func(e *edges) { e.LogicalChanged = f } }
+func WithMainRoute(f func(ctx context.Context) (string, string)) Option {
+	return func(e *edges) { e.MainRoute = f }
+}
+func WithDefaultLauncher(f func(ctx context.Context) string) Option {
+	return func(e *edges) { e.DefaultLauncher = f }
+}
+func WithLauncherAgent(f func(ctx context.Context, machine, launcher string) string) Option {
+	return func(e *edges) { e.LauncherAgent = f }
+}
+
 type funcHost struct {
 	platform.Base
-	e Edges
+	e edges
 }
 
 func (h funcHost) ReadOnlyPhysical(ctx context.Context, m, method string, p any) (json.RawMessage, error) {
@@ -97,7 +125,13 @@ func (h funcHost) LauncherAgent(ctx context.Context, m, l string) string {
 }
 
 // NewHost builds a Host from the shared platform base and injected root edges.
-func NewHost(base platform.Base, e Edges) Host { return funcHost{Base: base, e: e} }
+func NewHost(base platform.Base, opts ...Option) Host {
+	var e edges
+	for _, opt := range opts {
+		opt(&e)
+	}
+	return funcHost{Base: base, e: e}
+}
 
 // Component is the turn-resume recovery; it holds no mutable state.
 type Component struct{ host Host }

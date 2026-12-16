@@ -224,20 +224,20 @@ func (h settingsHost) TierPermissionModes(ctx context.Context, launcher string) 
 }
 
 func (s *Service) turnResumeHost() turnresume.Host {
-	return turnresume.NewHost(s, turnresume.Edges{
-		ReadOnlyPhysical: func(ctx context.Context, m, method string, p any) (json.RawMessage, error) {
+	return turnresume.NewHost(s,
+		turnresume.WithReadOnlyPhysical(func(ctx context.Context, m, method string, p any) (json.RawMessage, error) {
 			return s.logicalPhysical(readOnlyPhysical(ctx), m, method, p)
-		},
-		SameMachine:                 s.physicalSameMachine,
-		PhysicalLogicalConversation: s.physicalLogicalConversation,
-		HistorySession:              s.historySession,
-		IsAssistantRow:              s.isAssistantRow,
-		AdoptOrdinary:               s.adoptLogicalSwitchSource,
-		LogicalChanged:              s.logicalChanged,
-		MainRoute:                   s.mainRouteForResume,
-		DefaultLauncher:             s.assistantDefaultLauncher,
-		LauncherAgent:               func(ctx context.Context, m, l string) string { return s.models().LauncherAgent(ctx, m, l) },
-	})
+		}),
+		turnresume.WithSameMachine(s.physicalSameMachine),
+		turnresume.WithPhysicalLogicalConversation(s.physicalLogicalConversation),
+		turnresume.WithHistorySession(s.historySession),
+		turnresume.WithIsAssistantRow(s.isAssistantRow),
+		turnresume.WithAdoptOrdinary(s.adoptLogicalSwitchSource),
+		turnresume.WithLogicalChanged(s.logicalChanged),
+		turnresume.WithMainRoute(s.mainRouteForResume),
+		turnresume.WithDefaultLauncher(s.assistantDefaultLauncher),
+		turnresume.WithLauncherAgent(func(ctx context.Context, m, l string) string { return s.models().LauncherAgent(ctx, m, l) }),
+	)
 }
 
 func (s *Service) mainRouteForResume(ctx context.Context) (string, string) {
