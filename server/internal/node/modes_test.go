@@ -669,7 +669,7 @@ func TestSetModesRestartGuardsActiveAndReplacedProcess(t *testing.T) {
 			return n.hookFlights.enter(id)
 		}},
 		{name: "assistantLife held", set: func(n *Node, _ *assistantProc) func() {
-			return n.assistantSessions().Life().Take(id)
+			return n.assistantExec().Life().Take(id)
 		}},
 	}
 

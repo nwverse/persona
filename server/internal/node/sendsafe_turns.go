@@ -8,9 +8,9 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
 
-func (n *Node) execution() *sessionexec.Directory { return n.assistantSessions().Execution() }
+func (n *Node) execution() *sessionexec.Directory { return n.assistantExec().Execution() }
 
-func (n *Node) assistantSessions() *assistant.Sessions { return &n.switches().sessions }
+func (n *Node) assistantExec() *assistant.Sessions { return &n.switches().sessions }
 
 // Wait outside the input reservation. A start supplies its own first prompt.
 func (n *Node) inputTurn(ctx context.Context, id string) (func(), error) {

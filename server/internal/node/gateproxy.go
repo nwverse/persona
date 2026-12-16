@@ -169,7 +169,8 @@ func (n *Node) gates() *gateProxy {
 		p = n.gp
 		n.mu.Unlock()
 	}
-	if p.cur.Load() != n && (n.logical == nil || n.logical.Current()) {
+	// Direct callers without Serve have no logical connection to bind the proxy.
+	if n.logical == nil && p.cur.Load() != n {
 		p.cur.Bind(n)
 	}
 	return p

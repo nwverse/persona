@@ -70,7 +70,7 @@ func TestIdleCompactionRelayWaitIsBoundedAndRetryable(t *testing.T) {
 	unlocked := make(chan struct{})
 	go func() {
 		typing := n.execution().Writes().Take(p.id)
-		life := n.assistantSessions().Life().Take(p.id)
+		life := n.assistantExec().Life().Take(p.id)
 		life()
 		typing()
 		close(unlocked)
@@ -93,7 +93,7 @@ func TestIdleCompactionRelayWaitIsBoundedAndRetryable(t *testing.T) {
 	}))
 	stop()
 	typing := n.execution().Writes().Take(p.id)
-	life := n.assistantSessions().Life().Take(p.id)
+	life := n.assistantExec().Life().Take(p.id)
 	err := n.idleCompactBeforeInput(retryCtx, p)
 	life()
 	typing()

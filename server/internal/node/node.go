@@ -867,6 +867,9 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 			n.onTerminalEvent(event, params)
 		}
 	}
+	// Existing runners can call their gate before the first new session starts.
+	// Bind once here so an old callback cannot switch a resident proxy back.
+	defer n.gates().cur.Bind(n).Release()
 	n.fsw.start(ctx, func(c fsChanged) { _ = n.peer.Notify(methodFsChanged, c) })
 	defer n.fsw.close()
 	if local != nil {

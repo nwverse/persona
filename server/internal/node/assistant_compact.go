@@ -65,7 +65,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		ctx, finish = n.beginExternalStartup(ctx, id)
 		defer finish()
 	}
-	defer n.assistantSessions().Life().Take(id)() // not while a send or a restore has this conversation's process (model_restore.go)
+	defer n.assistantExec().Life().Take(id)() // not while a send or a restore has this conversation's process (model_restore.go)
 	// As in assistantSend, a start after pruning the only, refused turn counts as starting only while it can still come up.
 	drop := func() {}
 	defer func() {

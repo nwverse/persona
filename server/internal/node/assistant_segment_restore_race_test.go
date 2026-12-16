@@ -144,7 +144,7 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 	}
 
 	// Holding assistantLife alone on an active non-retired segment must also allow restore.
-	unlockLife := n.assistantSessions().Life().Take(sid)
+	unlockLife := n.assistantExec().Life().Take(sid)
 	defer unlockLife()
 	if _, err := nodeCall(t, n, "assistant.segment.restore", map[string]any{
 		"session_id":    sid,
@@ -414,7 +414,7 @@ func TestSegmentRestoreOnRetiredSegmentStillProtectedBySessionLocks(t *testing.T
 		t.Fatal("refused restore under typing lock lifted retirement")
 	}
 
-	unlockLife := n.assistantSessions().Life().Take(sid)
+	unlockLife := n.assistantExec().Life().Take(sid)
 	if _, err := nodeCall(t, n, "assistant.segment.restore", map[string]any{
 		"session_id":    sid,
 		"segment_epoch": 4,

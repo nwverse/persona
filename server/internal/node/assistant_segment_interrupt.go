@@ -229,7 +229,7 @@ func (n *Node) assistantSegmentTurn(ctx context.Context, method string, raw json
 		return busy()
 	}
 	defer unlock()
-	life, ok := n.assistantSessions().Life().TryTake(id)
+	life, ok := n.assistantExec().Life().TryTake(id)
 	if !ok {
 		return busy()
 	}

@@ -162,3 +162,18 @@ func TestStopRequiresRetirementBeforeAllowingSupervisorResume(t *testing.T) {
 		t.Fatal("restart closed a terminal")
 	}
 }
+
+func TestReplacementWhileWaitingForStartup(t *testing.T) {
+	var d Directory
+	old := d.Connect(t.Context())
+	lease := Admission{}.On(old)
+	release, err := d.Begin(t.Context(), "waiting", lease, func() error {
+		// Startup can drive the first prompt itself and replace the manager.
+		d.Writes().Take("waiting")()
+		d.Connect(t.Context())
+		return nil
+	})
+	if release != nil || !errors.Is(err, context.Canceled) || !d.Input().Idle("waiting", 0) {
+		t.Fatalf("replaced startup committed or retained the input slot: %v", err)
+	}
+}

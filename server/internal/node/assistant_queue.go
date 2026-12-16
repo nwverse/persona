@@ -148,7 +148,7 @@ func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int) (a
 	// Nor while the process is taken or let go (assistantLife: a round's process retiring, assistant_round.go
 	// roundSettled): between the last cancel and the first write again nothing is queued and it may look settled, and
 	// the messages cancelled would be written into a process let go.
-	defer n.assistantSessions().Life().Take(id)()
+	defer n.assistantExec().Life().Take(id)()
 	p, err := n.assistantQueueProc(id)
 	if err != nil {
 		return assistantQueueEdit{}, err
@@ -289,7 +289,7 @@ func (n *Node) assistantCancelSupervisionRPC(ctx context.Context, p cancelSuperv
 // on claude has none.
 func (n *Node) assistantCancelSupervision(ctx context.Context, id string) (int, error) {
 	defer n.execution().Writes().Take(id)() // not while a message is on its way in
-	defer n.assistantSessions().Life().Take(id)()
+	defer n.assistantExec().Life().Take(id)()
 	n.mu.Lock()
 	p := n.processes.Session(id)
 	n.mu.Unlock()

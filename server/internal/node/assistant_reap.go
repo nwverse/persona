@@ -362,7 +362,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 	}
 	// Not while a send, a restore or the user's compaction has this conversation (assistantLife), and only on the same
 	// process, still idle: the next sweep tries again.
-	unlock, ok := n.assistantSessions().Life().TryTake(p.id)
+	unlock, ok := n.assistantExec().Life().TryTake(p.id)
 	if !ok {
 		return
 	}
@@ -533,7 +533,7 @@ func (n *Node) sweepAssistants() {
 // reapIdleProcess releases one reapable process if no operation holds assistantLife, p is still registered for id,
 // and p has not become active again since sweepAssistants inspected it.
 func (n *Node) reapIdleProcess(id string, p *assistantProc) {
-	unlock, ok := n.assistantSessions().Life().TryTake(id)
+	unlock, ok := n.assistantExec().Life().TryTake(id)
 	if !ok {
 		return
 	}

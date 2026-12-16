@@ -540,6 +540,7 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	defer r.end()
 	old := r.node.Load()
 	first := old.logical
+	gate := old.gates().cur.Snapshot()
 	d := old.execution()
 	if err := d.Deliveries().Once("accepted", func() error { return nil }); err != nil {
 		t.Fatal(err)
@@ -558,6 +559,9 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	next := r.node.Load()
 	if old == next || first.Current() || first.Release() || !next.logical.Current() {
 		t.Fatal("stale manager still owns the connection")
+	}
+	if gate.Current() || gate.Release() || old.gates().cur.Load() != next {
+		t.Fatal("stale callback retook the gate")
 	}
 	if next.execution() != d {
 		t.Fatal("replacement lost the resident session directory")

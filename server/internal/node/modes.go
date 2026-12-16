@@ -1652,7 +1652,7 @@ func (n *Node) syncAssistantModes(ctx context.Context, p *assistantProc) error {
 // stopIdleForModeRestart stops p only if no operation holds assistantLife and p is still the registered, idle process
 // for id. It reports whether p was stopped and whether the process directory[id] already moved on from p.
 func (n *Node) stopIdleForModeRestart(id string, p *assistantProc) (stopped, replaced bool) {
-	unlock, ok := n.assistantSessions().Life().TryTake(id)
+	unlock, ok := n.assistantExec().Life().TryTake(id)
 	if !ok {
 		n.mu.Lock()
 		replaced = n.processes.Session(id) != p

@@ -627,7 +627,7 @@ func TestRouteEpochCompatibilityAcrossVersions(t *testing.T) {
 	}
 	n := new(Node)
 	route := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "local"}
-	n.advanceRouteFence("s", route, "mgr:2")
+	n.execution().Routes().Advance("s", route, "mgr:2")
 	for _, raw := range []string{`{"session_id":"s"}`, `{"session_id":"s","route_epoch":""}`, `{"session_id":"s","route_epoch":"mgr:2"}`} {
 		if _, err := n.admitSession(t.Context(), "s", json.RawMessage(raw)); err != nil {
 			t.Fatalf("%s: %v", raw, err)

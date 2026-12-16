@@ -159,7 +159,7 @@ func (n *Node) assistantConversationAgent(ctx context.Context, id string, st ses
 }
 
 func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
-	defer n.assistantSessions().Life().Take(id)()
+	defer n.assistantExec().Life().Take(id)()
 
 	n.mu.Lock()
 	p := n.processes.Session(id)
@@ -277,7 +277,7 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 }
 
 // prepareClaudePendingRewind consumes any persisted pending rewind state before spawning a Claude assistant turn.
-// Caller holds n.execution().Writes().Take(id) and n.assistantSessions().Life().Take(id).
+// Caller holds n.execution().Writes().Take(id) and n.assistantExec().Life().Take(id).
 func (n *Node) prepareClaudePendingRewind(ctx context.Context, id string, p *assistantProc) (round spawnRound, forceFresh bool, backupPath, origPath string, err error) {
 	if n.state == nil {
 		return spawnRound{}, false, "", "", nil
