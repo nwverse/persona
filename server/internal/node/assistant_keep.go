@@ -169,6 +169,12 @@ func (k *assistantKeeper) keep(owner *Node, procs map[string]*assistantProc) (st
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	// handOverAssistants holds owner.mu. Preserve recognition of existing gate and CLI commands, but none of their allows.
+	// A first failure can arrive between keep and adopt. Share the same
+	// recovery table even when the conversation had no failure at disconnect.
+	if owner.recoveries == nil {
+		owner.recoveries = map[string]*assistantTurnRecovery{}
+	}
+	source := &recoverySource{&owner.mu, owner.recoveries}
 	owner.policy.Invalidate()
 	snapshot := owner.policy.Snapshot()
 	k.policy = &snapshot
@@ -176,7 +182,7 @@ func (k *assistantKeeper) keep(owner *Node, procs map[string]*assistantProc) (st
 	for id, p := range procs {
 		if (p.agent == "claude" || p.agent == "codex" || p.agent == traexAgent) && p.attributable() {
 			k.procs[id] = p
-			k.recoveryOwners[id] = &recoverySource{&owner.mu, owner.recoveries}
+			k.recoveryOwners[id] = source
 		} else {
 			k.rememberPendingTaskStopLocked(p)
 			keepLaunch(&k.launches, p)
