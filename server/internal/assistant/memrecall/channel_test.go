@@ -15,10 +15,10 @@ func TestChannelIsolation(t *testing.T) {
 		project string
 		want    []string
 	}{
-		{Query{Channel: Work}, "", []string{"general", "work", "noise"}},
-		{Query{Personal: true}, "", []string{a, b, "fact", "general"}},
-		{Query{Tag: "生活"}, "", []string{"fact", a, b, "general"}}, // i18n-ignore
-		{Query{Channel: Portrait}, "demo", []string{"noise", "general", "work"}},
+		{Query{channel: routeWork}, "", []string{"general", "work", "noise"}},
+		{Query{personal: true}, "", []string{a, b, "fact", "general"}},
+		{Query{tag: "生活"}, "", []string{"fact", a, b, "general"}}, // i18n-ignore
+		{Query{channel: routePortrait}, "demo", []string{"noise", "general", "work"}},
 	} {
 		got := selectedRawIDs(tc.q.Select(false, entries, tc.project, "", nil, "", 3072, nil))
 		if !slices.Equal(got, tc.want) {
@@ -37,7 +37,7 @@ func TestExactSpaceAndRenderedBudget(t *testing.T) {
 		makeRecallEntry("origin", "ok", "world", nil, 700, 3).WithOrigin("life"),
 	}
 	for _, budget := range []int{768, 770} {
-		got := selectedRawIDs((Query{Channel: Life, Tag: short}).Select(true, entries, "", "", nil, "", budget, nil))
+		got := selectedRawIDs((Query{channel: routeLife, tag: short}).Select(true, entries, "", "", nil, "", budget, nil))
 		want := []string{"exact"}
 		if budget == 770 {
 			want = append(want, "origin")
@@ -64,16 +64,16 @@ func TestExplicitPersonalTerms(t *testing.T) {
 
 func TestSpaceIntentUsesVisibleExactTracks(t *testing.T) {
 	entries := []RecallEntry{makeRecallEntry("fact", "fact", "world", []string{"space:demo", "track:life"}, 620, 0)}
-	if (Query{}).InSpace("demo", true, entries).route("", "") != Life {
+	if (Query{}).InSpace("demo", true, entries).route("", "") != routeLife {
 		t.Fatal("missing life context")
 	}
-	if (Query{}).InSpace("dem", true, entries).route("", "") != Auto {
+	if (Query{}).InSpace("dem", true, entries).route("", "") != routeAuto {
 		t.Fatal("prefix selected a channel")
 	}
-	if (Query{}).InSpace("demo", true, entries).route("project", "") != Work {
+	if (Query{}).InSpace("demo", true, entries).route("project", "") != routeWork {
 		t.Fatal("project did not win")
 	}
-	if (Query{Channel: All}).InSpace("demo", true, entries).route("", "") != All {
+	if (Query{channel: routeAll}).InSpace("demo", true, entries).route("", "") != routeAll {
 		t.Fatal("explicit channel lost")
 	}
 }

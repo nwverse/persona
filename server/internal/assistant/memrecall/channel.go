@@ -7,58 +7,71 @@ import (
 	"strings"
 )
 
-// Channel applies only to explicit extension recall. Visibility is checked before selection.
-type Channel string
+// Only the query parser accepts external channel names. The zero value
+// uses automatic routing for callers that omit the channel.
+type channel struct{ name string }
 
-const (
-	Auto     Channel = "auto"
-	Work     Channel = "work"
-	Portrait Channel = "portrait"
-	Life     Channel = "life"
-	People   Channel = "people"
-	All      Channel = "all"
+var (
+	routeAuto     = channel{}
+	routeWork     = channel{"work"}
+	routePortrait = channel{"portrait"}
+	routeLife     = channel{"life"}
+	routePeople   = channel{"people"}
+	routeAll      = channel{"all"}
 )
 
-func (c Channel) Valid() bool {
-	switch c {
-	case "", Auto, Work, Portrait, Life, People, All:
-		return true
-	}
-	return false
-}
-
 type Query struct {
-	Tag      string
-	Channel  Channel
-	Personal bool
+	tag      string
+	channel  channel
+	personal bool
 }
 
-func intent(tag string) Channel {
+func Automatic(tag string) Query { return Query{tag: tag} }
+
+func ParseQuery(tag, requested string, personal, projectScoped bool) (Query, bool) {
+	q := Automatic(tag)
+	q.personal = personal
+	switch requested {
+	case "", "auto":
+	case routeWork.name, routePortrait.name, routeLife.name, routePeople.name, routeAll.name:
+		q.channel = channel{requested}
+	default:
+		return Query{}, false
+	}
+	if projectScoped {
+		q.channel = routeWork
+	}
+	return q, true
+}
+
+func (q Query) Tag() string { return q.tag }
+
+func intent(tag string) channel {
 	switch strings.ToLower(strings.Join(strings.Fields(tag), " ")) {
 	case "personal", "portrait", "profile", "user profile", "个人", "画像", "用户侧写", "用户画像", "個人", "プロフィール", "ユーザー像": // i18n-ignore
-		return Portrait
+		return routePortrait
 	case "life", "personal life", "生活", "日常生活", "暮らし": // i18n-ignore
-		return Life
+		return routeLife
 	case "people", "人物", "人际关系", "人間関係": // i18n-ignore
-		return People
+		return routePeople
 	}
-	return Auto
+	return routeAuto
 }
 
-func (q Query) route(slug, name string) Channel {
+func (q Query) route(slug, name string) channel {
 	if NormalizeProject(slug) != "" || strings.TrimSpace(name) != "" {
-		return Work
+		return routeWork
 	}
-	if q.Channel != "" && q.Channel != Auto {
-		return q.Channel
+	if q.channel != routeAuto {
+		return q.channel
 	}
-	if c := intent(q.Tag); c != Auto {
+	if c := intent(q.tag); c != routeAuto {
 		return c
 	}
-	if q.Personal {
-		return Portrait
+	if q.personal {
+		return routePortrait
 	}
-	return Auto
+	return routeAuto
 }
 
 var spaceSelector = regexp.MustCompile(`^space:[a-z0-9][a-z0-9-]{0,63}$`)
@@ -75,10 +88,10 @@ func (e RecallEntry) matchesSpace(term string) bool {
 // InSpace infers a default only from visible, exactly scoped evidence.
 // Mixed spaces retain ordinary ranking. Explicit queries and bindings win.
 func (q Query) InSpace(space string, known bool, entries []RecallEntry) Query {
-	if !known || space == "" || q.route("", "") != Auto {
+	if !known || space == "" || q.route("", "") != routeAuto {
 		return q
 	}
-	inferred := Auto
+	inferred := routeAuto
 	for _, e := range entries {
 		if !e.matchesSpace("space:" + space) {
 			continue
@@ -87,12 +100,12 @@ func (q Query) InSpace(space string, known bool, entries []RecallEntry) Query {
 			return q
 		}
 		if slices.Contains(e.tags, "track:life") {
-			inferred = Life
-		} else if inferred == Auto && slices.Contains(e.tags, "track:portrait") {
-			inferred = Portrait
+			inferred = routeLife
+		} else if inferred == routeAuto && slices.Contains(e.tags, "track:portrait") {
+			inferred = routePortrait
 		}
 	}
-	q.Channel = inferred
+	q.channel = inferred
 	return q
 }
 
@@ -103,18 +116,18 @@ const renderedCardMax = 768
 func (q Query) Select(snr bool, entries []RecallEntry, slug, name string, ledger *TurnRecallLedger, session string, budget int, norm func(string) string) []SelectedEntry {
 	c := q.route(slug, name)
 	var terms, spaces []string
-	for _, term := range UniqueQueryTerms(q.Tag) {
+	for _, term := range UniqueQueryTerms(q.tag) {
 		if strings.HasPrefix(term, "space:") {
 			spaces = append(spaces, term)
 		} else {
 			terms = append(terms, term)
 		}
 	}
-	if c == Auto {
+	if c == routeAuto {
 		c = intent(strings.Join(terms, " "))
 	}
-	personal := c == Portrait || c == Life || c == People
-	if personal && intent(strings.Join(terms, " ")) != Auto {
+	personal := c == routePortrait || c == routeLife || c == routePeople
+	if personal && intent(strings.Join(terms, " ")) != routeAuto {
 		terms = nil
 	}
 	var filtered []RecallEntry
@@ -125,10 +138,10 @@ func (q Query) Select(snr bool, entries []RecallEntry, slug, name string, ledger
 		portrait := strings.HasPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(e.rawID)), memoryExtensionIDPrefix), "portrait:") || slices.Contains(e.tags, "track:portrait")
 		life := slices.Contains(e.tags, "track:life")
 		work := slices.Contains(e.tags, "track:work")
-		if (personal || c == All || portrait || life) && len(e.text) > renderedCardMax {
+		if (personal || c == routeAll || portrait || life) && len(e.text) > renderedCardMax {
 			continue
 		}
-		if c == Work && (portrait || life && !work) {
+		if c == routeWork && (portrait || life && !work) {
 			continue
 		}
 		if personal {
@@ -136,7 +149,7 @@ func (q Query) Select(snr bool, entries []RecallEntry, slug, name string, ledger
 				continue
 			}
 		}
-		if personal || c == All {
+		if personal || c == routeAll {
 			hits, _, _ := ScoreEntry(e.MatchText(), e.facet, e.tags, e.categories, terms)
 			if len(terms) > 0 && hits == 0 {
 				continue
@@ -146,14 +159,14 @@ func (q Query) Select(snr bool, entries []RecallEntry, slug, name string, ledger
 			if personal && (portrait || life || person) {
 				priority++
 			}
-			if c == Portrait && portrait || c == Life && life || c == People && person {
+			if c == routePortrait && portrait || c == routeLife && life || c == routePeople && person {
 				priority++
 			}
 			e.priority = hits*3 + priority
 		}
 		filtered = append(filtered, e)
 	}
-	if !personal && c != All {
+	if !personal && c != routeAll {
 		return SelectRecallOrRecent(snr, filtered, strings.Join(terms, " "), slug, name, ledger, session, budget, norm)
 	}
 	slices.SortStableFunc(filtered, func(a, b RecallEntry) int {

@@ -183,12 +183,14 @@ func (c *Component) Tool(ctx context.Context, machine, session, name string, arg
 	if name == "decisions_query" {
 		var p struct {
 			proto.AssistantEntriesParams
-			Channel memrecall.Channel `json:"channel"`
+			Channel string `json:"channel"`
 		}
 		if err := strictParams(name, args, &p); err != nil {
 			return "", err
 		}
-		if !p.Channel.Valid() {
+		personalScope := p.Scope != nil && p.Scope.Personal != nil && *p.Scope.Personal
+		q, valid := memrecall.ParseQuery(p.Tag, p.Channel, personalScope, p.Scope != nil && len(p.Scope.Project) > 0)
+		if !valid {
 			return "", conversationsInvalid(name, "invalid channel")
 		}
 		p.Type = "decision"
@@ -214,13 +216,6 @@ func (c *Component) Tool(ctx context.Context, machine, session, name string, arg
 			if p.By != "" || p.Trust != "" || (p.Status != "" && p.Status != "active") {
 				memoryOmitted = "ledger_filters"
 			} else {
-				q := RecallQuery{Tag: p.Tag, Channel: p.Channel}
-				if p.Scope != nil {
-					q.Personal = p.Scope.Personal != nil && *p.Scope.Personal
-					if len(p.Scope.Project) > 0 {
-						q.Channel = memrecall.Work
-					}
-				}
 				recalled = c.host.RecallExtensionMemory(ctx, machine, session, p.Project, q)
 			}
 			if len(recalled) > 0 {

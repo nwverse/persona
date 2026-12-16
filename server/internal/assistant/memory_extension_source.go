@@ -346,7 +346,7 @@ func (s *Service) nonLeaderProjectContext(ctx context.Context, machine, session,
 
 // recallExtensionMemory recalls extension memory entries for session with an optional explicit project slug.
 func (s *Service) recallExtensionMemory(ctx context.Context, session, tag, project string) []recalledMemory {
-	return s.recallExtensionMemoryFor(ctx, session, memrecall.Query{Tag: tag}, project, "")
+	return s.recallExtensionMemoryFor(ctx, session, memrecall.Automatic(tag), project, "")
 }
 
 // recallExtensionMemoryFor recalls extension memory entries for session (scene 2), applying visibility checks, unchanged memoryRecallMax byte budget, and thin delegation to memrecall (legacy linear scoring by default, or tiered SNR/quota selection when PERSONA_MEMRECALL_SNR is enabled).

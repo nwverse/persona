@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -147,7 +148,7 @@ func (h *fakeHost) RecallMemory(_ context.Context, session string, entries []pro
 }
 func (h *fakeHost) RecallExtensionMemory(_ context.Context, machine, session, project string, q RecallQuery) []proto.AssistantEntry {
 	h.query = q
-	h.call("RecallExtensionMemory %s %s %q %q", machine, session, project, q.Tag)
+	h.call("RecallExtensionMemory %s %s %q %q", machine, session, project, q.Tag())
 	return h.extension
 }
 func (h *fakeHost) JournalMemory(_ context.Context, session, role, scene string, entries []proto.AssistantEntry) {
@@ -746,11 +747,12 @@ func TestQueryChannels(t *testing.T) {
 		r := newRig()
 		args := json.RawMessage(`{"channel":"` + channel + `","scope":{"personal":true}}`)
 		_, err := r.c.Tool(context.Background(), "box", "conv-main", "decisions_query", args)
+		want, _ := memrecall.ParseQuery("", channel, true, false)
 		if channel == "invalid" {
 			if err == nil {
 				t.Fatal("unknown channel accepted")
 			}
-		} else if err != nil || !r.host.query.Personal || string(r.host.query.Channel) != channel {
+		} else if err != nil || r.host.query != want {
 			t.Fatalf("%s: %+v %v", channel, r.host.query, err)
 		}
 	}
