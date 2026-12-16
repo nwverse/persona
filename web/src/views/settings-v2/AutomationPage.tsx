@@ -94,6 +94,8 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   cache_keepalive_minutes?: number;
   cache_keepalive_max?: number;
   work_guide?: boolean;
+  /** Task outcomes entry in usage details (#33451); absent from older hubs (row hidden). */
+  usage_task_outcomes?: boolean;
 }
 
 const MAX_ARCHIVE_DAYS = 3650;
@@ -1162,6 +1164,25 @@ function AutomationPageInner({
           />
           {/* Opt-in per-tier rework escalation ladder: its own manager-scoped JSON document and save lifecycle (#31963). */}
           <ReworkEscalationCard disabled={readOnly} requester={scopedApi} />
+          {/* Task outcomes in Resources → Token usage: independent of dispatch_mode, off by default (#33451/#33440). */}
+          {typeof info.usage_task_outcomes === "boolean" && (
+            <Row
+              anchor="usage-task-outcomes"
+              label={t("settings-assistantsettings.usage_task_outcomes")}
+              hint={t("settings-assistantsettings.usage_task_outcomes_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.usage_task_outcomes}
+                disabled={readOnly || busyField === "usage_task_outcomes"}
+                onChange={(on) => void patchOptimistic("usage_task_outcomes", { usage_task_outcomes: on }, {
+                  confirmKey: "usage_task_outcomes",
+                  unconfirmedKey: "settings-assistantsettings.save_failed",
+                })}
+                label={t("settings-assistantsettings.usage_task_outcomes")}
+              />
+            </Row>
+          )}
           {typeof info.claude_interactive === "boolean" && (
             <Row
               anchor="claude-interactive"

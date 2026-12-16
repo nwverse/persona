@@ -1575,6 +1575,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   hide_leader_view_bar?: UILabChoice;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
+  /** Owner switch for the usage page's task outcomes section (#33451); off/absent hides it and issues no queries. */
+  usage_task_outcomes?: boolean;
   dictation_transcription_mode?: "auto" | "hub" | "device";
   dictation_transcription_extension?: string;
   dictation_transcription_ready?: boolean;

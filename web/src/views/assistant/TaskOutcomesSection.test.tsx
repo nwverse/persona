@@ -1,0 +1,201 @@
+// @vitest-environment jsdom
+// Task outcomes (#33451): off/unknown switch mounts nothing and issues no request; on it renders reconciliation,
+// rates with sample counts, unknown evidence and opens the detail dialog. The hub owns attribution; these tests
+// pin the Web contract and the zero-intrusion closed state.
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const hub = vi.hoisted(() => ({
+  calls: [] as string[],
+  enabled: true,
+  outcomes: true,
+  detail: true,
+  gaps: true,
+  reconcile: true,
+}));
+
+vi.mock("../../lib/api", async (orig) => {
+  const real = await orig<typeof import("../../lib/api")>();
+  return {
+    ...real,
+    api: (path: string) => {
+      hub.calls.push(path.split("?")[0]);
+      if (path.startsWith("/usage/task-outcomes/detail")) {
+        if (!hub.detail) return Promise.reject(new real.ApiError(404, "off", {}));
+        return Promise.resolve({ usage: DETAIL_FIXTURE });
+      }
+      if (path.startsWith("/usage/task-outcomes")) {
+        if (!hub.outcomes) return Promise.reject(new real.ApiError(404, "off", {}));
+        return Promise.resolve({ usage: OUTCOMES_FIXTURE });
+      }
+      if (path.startsWith("/usage/coverage-gaps")) {
+        if (!hub.gaps) return Promise.reject(new real.ApiError(404, "off", {}));
+        return Promise.resolve({ usage: GAPS_FIXTURE });
+      }
+      return Promise.reject(new Error(`unexpected ${path}`));
+    },
+  };
+});
+
+// The section reads the global assistant profile through the store; pin just the selector it uses.
+vi.mock("../../lib/store", () => ({
+  useStore: (sel: (s: { assistant: { usage_task_outcomes?: boolean } | null }) => unknown) =>
+    sel({ assistant: { usage_task_outcomes: hub.enabled } }),
+}));
+
+import { TaskOutcomesSection } from "./TaskOutcomesSection";
+
+const OUTCOMES_FIXTURE = {
+  schema_version: 1,
+  cutoff_at: "2026-12-16T07:59:51Z",
+  reconciliation: {
+    reconciled: true,
+    by_token_type: [
+      { token_type: "input", source_total: 120000, attributed: 98000, unattributed: 22000, diff: 0 },
+      { token_type: "output", source_total: 30000, attributed: 27000, unattributed: 3000, diff: 0 },
+    ],
+    unattributed_reasons: [
+      { reason: "no_binding", requests: 41, tokens: { input: 9000, output: 1200 } },
+      { reason: "missing_evidence", requests: 7, tokens: { input: 4000, output: 600 } },
+    ],
+    duplicates_removed: 12,
+  },
+  totals: { tasks: 2, delivered: 1, open: 1, attributed_tokens: { input: 98000 } },
+  rates: {
+    first_pass_rate: { value: 0.6, numerator: 3, denominator: 5 },
+    rework_rate: { value: null, numerator: 0, denominator: 0 },
+    upgrade_resolution_rate: { value: 1, numerator: 2, denominator: 2 },
+    route_fulfillment_rate: { value: 0.8, numerator: 40, denominator: 50 },
+    route_unknown_requests: 6,
+  },
+  tasks: [
+    {
+      todo_id: "t_1", title: "Complex architecture task", task_type: "architecture", nature: "real",
+      status: "delivered", duration_seconds: 1800,
+      tokens: { input: 12000, cache_read: 90000, cache_write: 2000, output: 4000 },
+      models: [{
+        requested_model: "gemini-4-neon-xhigh", requested_effort: "xhigh",
+        served_model: null, served_effort: null, evidence: "missing", requests: 1,
+        tokens: { input: 1000, output: 200 },
+      }],
+      outcome: { first_pass: false, quality_reworks: 1, upgrades: 1, handoffs: 1 },
+    },
+  ],
+  open_tasks: [
+    {
+      todo_id: "t_2", title: "Open frontend task", task_type: "frontend", nature: "real",
+      status: "open", duration_seconds: 600, tokens: { input: 1000, output: 200 },
+      models: [{
+        requested_model: "gpt-6.2-sol-max", requested_effort: "max",
+        served_model: "gpt-6.2-sol-max", served_effort: "max", evidence: "header", requests: 3,
+      }],
+    },
+  ],
+};
+
+const GAPS_FIXTURE = {
+  gaps: [{ source: "native_agy", kind: "served_model_missing", status: "unknown", estimated_requests: null }],
+  field_missing_rates: [{ field: "served_model", expected: 50, missing: 6, rate: 0.12 }],
+};
+
+const DETAIL_FIXTURE = {
+  todo_id: "t_1",
+  task: OUTCOMES_FIXTURE.tasks[0],
+  attempts: [{
+    attempt_id: "a_1", phase: "initial", started_at: "2026-12-16T02:40:00Z",
+    requested: { model: "gemini-4-neon-xhigh", effort: "xhigh" },
+    served: { model: null, effort: null, evidence: "none" },
+    tokens: { input: 12000, cache_read: 90000, output: 4000 },
+  }],
+  requests: [{
+    request_id: "r_safe_1", source: "relay_log", started_at: "2026-12-16T02:41:00Z",
+    tokens: { input: 1000, output: 200 }, requested_model: "gemini-4-neon-xhigh", evidence: "none",
+  }],
+  events: [{ at: "2026-12-16T03:10:00Z", kind: "quality_rework", detail: { reason_code: "acceptance" } }],
+};
+
+let root: Root;
+let host: HTMLDivElement;
+
+beforeEach(() => {
+  hub.calls = [];
+  hub.enabled = true;
+  hub.outcomes = true;
+  hub.detail = true;
+  hub.gaps = true;
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  globalThis.ResizeObserver ??= class { observe() {} disconnect() {} unobserve() {} } as unknown as typeof ResizeObserver;
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+});
+
+async function show(node: React.ReactNode) {
+  await act(async () => root.render(node));
+  await act(async () => {});
+}
+
+describe("TaskOutcomesSection gate", () => {
+  it("mounts nothing and issues no query when the switch is off", async () => {
+    hub.enabled = false;
+    await show(<TaskOutcomesSection range={2} />);
+    expect(host.querySelector("[data-task-outcomes]")).toBeNull();
+    expect(hub.calls).toEqual([]);
+  });
+
+  it("stays fully hidden when the hub answers 404 (old hub or server-side switch off)", async () => {
+    hub.outcomes = false;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(hub.calls).toContain("/usage/task-outcomes"));
+    await act(async () => {});
+    expect(host.querySelector("[data-task-outcomes]")).toBeNull();
+  });
+});
+
+describe("TaskOutcomesSection on", () => {
+  it("shows reconciliation, rates with fractions and unknown evidence", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-reconcile=ok]")).not.toBeNull());
+    const text = host.textContent ?? "";
+    expect(text).toContain("已对平");
+    expect(text).toContain("125K"); // attributed input+output rows sum
+    expect(text).toContain("60%"); // 3/5 first pass
+    expect(text).toContain("不可计算"); // 0/0 rework
+    expect(text).toContain("已证实");
+    expect(text).toContain("缺回执");
+    // task type and agent kind are distinct labels
+    expect(text).toContain("复杂架构");
+    expect(text).toContain("前端");
+    // coverage unknown is never zero-filled into totals
+    expect(host.querySelector("[data-coverage-line]")).not.toBeNull();
+    expect(text).toContain("未知");
+  });
+
+  it("opens the detail dialog with attempts and request evidence", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-task-row=t_1]")!.click());
+    await vi.waitFor(() => expect(document.querySelector("[role=dialog] [data-task-detail]")).not.toBeNull());
+    const dlg = document.querySelector("[role=dialog]")!.textContent ?? "";
+    expect(dlg).toContain("第 a_1 次执行");
+    expect(dlg).toContain("gemini-4-neon-xhigh");
+    expect(dlg).toContain("r_safe_1");
+    expect(dlg).toContain("质量返工");
+  });
+
+  it("filters to drills and open tasks", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    const openChip = [...host.querySelectorAll<HTMLButtonElement>("[data-filter]")].find((b) => b.dataset.filter === "open")!;
+    await act(async () => openChip.click());
+    expect(host.querySelector("[data-task-row=t_1]")).toBeNull();
+    expect(host.querySelector("[data-task-row=t_2]")).not.toBeNull();
+  });
+});
