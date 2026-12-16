@@ -38,6 +38,16 @@ func screeningPurpose(id string) bool {
 	return id == "inbox.triage" || TriageOperation(id) && !assistantwire.PurposeCanDisable(id)
 }
 
+// requireUsableScreening is requireUsableTriage for screening use id (screeningPurpose) as it would resolve after the
+// change next holds.
+func (next modelEvaluator) requireUsableScreening(id string) error {
+	binding, err := next.resolve(id, nil)
+	if err != nil {
+		return err
+	}
+	return next.c.requireUsableTriage(next.ctx, binding)
+}
+
 func (next modelEvaluator) checkProfileTriage(live modelEvaluator, launcherEdits bool) error {
 	_, editsKB := next.overlay["kb"]
 	b, editsTriage := next.overlay["inbox.triage"]

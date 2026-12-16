@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -123,4 +124,28 @@ func TestScreeningOperationsGuardedPostgres(t *testing.T) {
 	requireOverrideStatus(t, r.reset(r.catalog().OverridesRevision, assistantwire.ModelOverrideScopeKindPurpose,
 		assistantwire.PurposeInboxTriageItem, false), http.StatusUnprocessableEntity, "triage_model_in_use")
 	r.unchanged(assistantwire.PurposeInboxTriageItem, before)
+}
+
+// Undoing a reset is guarded the same way: restoring single-item sorting or routing onto a connection that can't be
+// called while plugins need screening answers 422 triage_model_in_use with the plugins, and nothing changes.
+func TestScreeningOperationsRestoreGuardedPostgres(t *testing.T) {
+	for _, op := range []string{assistantwire.PurposeInboxTriageItem, assistantwire.PurposeInboxTriageRoute} {
+		r, launchers, _ := sortingEditRig(t)
+		r.binding(op, assistantwire.ModelBinding{Provider: "launcher.triage-spare"})
+		reset := r.resetResult(r.reset(r.catalog().OverridesRevision, assistantwire.ModelOverrideScopeKindPurpose, op, false))
+		if reset.UndoReceipt == "" {
+			t.Fatalf("%s: no undo receipt: %+v", op, reset)
+		}
+		keyless := launchers[1]
+		keyless.KeySealed = ""
+		r.put(LaunchersManagedKey, []StoredLauncher{launchers[0], keyless, launchers[2]})
+		r.h.triagePlugins = []string{"Mail"}
+		before := r.row(op)
+		w := r.restore(reset.UndoReceipt)
+		requireOverrideStatus(t, w, http.StatusUnprocessableEntity, "triage_model_in_use")
+		if !strings.Contains(w.Body.String(), `"plugins":["Mail"]`) {
+			t.Fatalf("%s: no plugins in %s", op, w.Body)
+		}
+		r.unchanged(op, before)
+	}
 }

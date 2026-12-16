@@ -671,16 +671,25 @@ with no migration of the usage table and nothing new for clients to learn. The f
   connection and model.
 - **One circuit while on Sorting's model** (`models/triage_circuit.go`). Each operation keeps an error-rate window of
   its own, for failures that are its own (an answer cut short, a request the provider refuses as it is). While it runs
-  on Sorting's own provider and model it also follows Sorting's circuit: when Sorting's is open its calls go to
-  Sorting's fallbacks, or fail fast or pass through as Sorting's do; its successes and its failures that say something
-  about the provider (upstream errors, timeouts, refused keys, rate limits) count in Sorting's window as well, so an
-  outage opens the circuit for Sorting and every operation after as many failures as before the split; and once
-  Sorting's open time is over, an operation's call is the probe that closes or reopens it. An operation the owner gave
-  a model of its own has only its own window.
+  on Sorting's own provider and model it goes by Sorting's circuit first, as Sorting's own calls do:
+  - Sorting's circuit open, or its half-open probe already out: the call goes to Sorting's fallbacks, or fails fast or
+    passes through as Sorting's do. The fallback route is counted on Sorting's circuit, which the operation's row then
+    shows;
+  - Sorting's open time over: one call, Sorting's or an operation's, takes Sorting's probe to the primary and the rest
+    go to the fallbacks meanwhile. A held connection (a quota or busy pause) or an offline computer puts the probe off
+    until the hold ends and sends the call to the fallbacks. The probe's success closes Sorting's circuit, a provider
+    failure opens it again, and a failure that is the request's own gives the probe back. A probe that never came back
+    is taken again once overdue;
+  - Sorting's circuit closed: the operation's own circuit decides, and its calls, its own probes included, count in
+    Sorting's window too when they succeed or fail for a reason that says something about the provider (upstream
+    errors, timeouts, refused keys, rate limits), so an outage opens the circuit for Sorting and every operation after
+    as many failures as before the split.
+
+  An operation the owner gave a model of its own has only its own circuit.
 - **Override.** Each operation has its own record, edited like any other purpose
   (`PATCH /api/v1/model-config/purposes/{id}`). One set to a connection of its own with no effort does not think, as
   Sorting does not. Clearing the override follows Sorting again. Single items and routing are what plugins that need
-  screening run on, so, as for Sorting, an edit or a reset that would leave them on a model that can't be called is
+  screening run on, so, as for Sorting, an edit, a reset or an undo that would leave them on a model that can't be called is
   refused with 422 `triage_model_in_use` while such plugins are installed.
 - **Switching off.** `{"revision": n, "disabled": true}` switches an operation off, `false` or `null` back on. A request
   that changes nothing else only saves the switch and is not validated, so a connection removed since the operation's
