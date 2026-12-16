@@ -602,12 +602,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/schedules.automation-toolbar", "core/schedules.new-routine", "core/schedules.run-routine",
         "core/schedules.skip-next", "core/schedules.edit-routine", "core/schedules.delete-routine",
-        "core/schedules.remove-watch", "core/schedules.refresh-subscriptions", "core/schedules.filter-sources"),
+        "core/schedules.remove-watch", "core/schedules.refresh-subscriptions", "core/schedules.filter-sources",
+        "core/schedules.usage-task-outcomes"),
       migratedHosts: [
         "web/src/views/assistant/Routines.tsx",
         "web/src/views/assistant/ExternalWatches.tsx",
         "web/src/views/subscriptions/SubscriptionsPage.tsx",
         "web/src/views/subscriptions/SourcesGraph.tsx",
+        "web/src/views/settings-v2/AutomationPage.tsx",
       ],
     },
   ],
