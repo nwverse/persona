@@ -323,24 +323,13 @@ func GeminiOfProc(args, env []byte) string {
 	return filepath.Join(filepath.Clean(string(m[1])), ".gemini")
 }
 
-// Outcome is what one quota read gave.
-type Outcome int
-
-const (
-	// Failed: no quota; the read is tried again on the source.
-	Failed Outcome = iota
-	// Answered: a quota.
-	Answered
-	// OutOfTime: the read ran out of time or was cancelled; it is not tried again.
-	OutOfTime
-)
-
 // Read runs read on the usage-only directory for source under root (read's gemini is that directory), or on the
 // source itself (gemini "") when root or source is "", when the source's token is due for renewal, or when the
-// directory can't be made. A usage-only read that gives no quota is read again on the source. fellBack reports that
-// the usage-only read failed while the source read answered: the caller then reads on the source alone for a while.
+// directory can't be made. read reports whether it got a quota, and whether it ran out of time or was cancelled. A
+// usage-only read with no quota that did not run out of time is read again on the source. fellBack reports that the
+// usage-only read failed while the source read answered: the caller then reads on the source alone for a while.
 // The links are placed again right after the usage-only read, since agy renews a token by replacing its link.
-func Read(root, source string, now time.Time, read func(gemini string) Outcome) (fellBack bool) {
+func Read(root, source string, now time.Time, read func(gemini string) (answered, outOfTime bool)) (fellBack bool) {
 	if root == "" || source == "" || TokenDue(filepath.Join(source, "antigravity-cli"), now) {
 		read("")
 		return false
@@ -353,10 +342,14 @@ func Read(root, source string, now time.Time, read func(gemini string) Outcome) 
 		read("")
 		return false
 	}
-	got := read(own)
+	answered, outOfTime := read(own)
 	Prepare(root, source)
 	mu.Unlock()
-	return got == Failed && read("") == Answered
+	if answered || outOfTime {
+		return false
+	}
+	answered, _ = read("")
+	return answered
 }
 
 // Memory is what the quota reads remember per launcher between rounds: the ~/.gemini its agy was seen with, and until

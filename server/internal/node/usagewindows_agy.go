@@ -783,15 +783,10 @@ func probeAgyWrapperUsageCLI(ctx context.Context, launcher agyUsageLauncher) (ac
 	if agyWrapperState.dirs.UsageOnly(key, agyUsageNow()) {
 		source = launcher.gemini
 	}
-	if agyusagedir.Read(launcher.usageRoot, source, agyUsageNow(), func(gemini string) agyusagedir.Outcome {
+	if agyusagedir.Read(launcher.usageRoot, source, agyUsageNow(), func(gemini string) (bool, bool) {
 		started := time.Now()
 		account, result = runAgyUsageCLI(ctx, launcher, gemini)
-		if result == agyUsageCLIRead && len(account.Windows) > 0 {
-			return agyusagedir.Answered
-		} else if ctx.Err() != nil || time.Since(started) >= agyUsageCLITimeout {
-			return agyusagedir.OutOfTime
-		}
-		return agyusagedir.Failed
+		return result == agyUsageCLIRead && len(account.Windows) > 0, ctx.Err() != nil || time.Since(started) >= agyUsageCLITimeout
 	}) {
 		agyWrapperState.dirs.SourceOnly(key, agyUsageNow().Add(agyUsageCLIRetry))
 	}

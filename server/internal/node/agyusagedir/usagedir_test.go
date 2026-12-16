@@ -369,9 +369,9 @@ func TestReadRunsOnTheUsageOnlyDirectoryAndFallsBack(t *testing.T) {
 	own := Path(root, source)
 	token := filepath.Join(own, "antigravity-cli", legacyToken)
 	var calls []string
-	reader := func(outcomes ...Outcome) func(string) Outcome {
+	reader := func(outcomes ...string) func(string) (bool, bool) {
 		calls = nil
-		return func(gemini string) Outcome {
+		return func(gemini string) (bool, bool) {
 			calls = append(calls, gemini)
 			if gemini != "" { // agy renews by replacing the link
 				_ = os.Remove(token)
@@ -379,22 +379,22 @@ func TestReadRunsOnTheUsageOnlyDirectoryAndFallsBack(t *testing.T) {
 			}
 			got := outcomes[0]
 			outcomes = outcomes[1:]
-			return got
+			return got == "answered", got == "out of time"
 		}
 	}
 	for _, c := range []struct {
 		name       string
 		root, src  string
-		outcomes   []Outcome
+		outcomes   []string
 		want       []string
 		wantFellBk bool
 	}{
-		{"answered on the usage-only directory", root, source, []Outcome{Answered}, []string{own}, false},
-		{"failed there, answered on the source", root, source, []Outcome{Failed, Answered}, []string{own, ""}, true},
-		{"failed on both", root, source, []Outcome{Failed, Failed}, []string{own, ""}, false},
-		{"out of time is not read again", root, source, []Outcome{OutOfTime}, []string{own}, false},
-		{"no root", "", source, []Outcome{Answered}, []string{""}, false},
-		{"no known source", root, "", []Outcome{Answered}, []string{""}, false},
+		{"answered on the usage-only directory", root, source, []string{"answered"}, []string{own}, false},
+		{"failed there, answered on the source", root, source, []string{"failed", "answered"}, []string{own, ""}, true},
+		{"failed on both", root, source, []string{"failed", "failed"}, []string{own, ""}, false},
+		{"out of time is not read again", root, source, []string{"out of time"}, []string{own}, false},
+		{"no root", "", source, []string{"answered"}, []string{""}, false},
+		{"no known source", root, "", []string{"answered"}, []string{""}, false},
 	} {
 		if got := Read(c.root, c.src, now, reader(c.outcomes...)); got != c.wantFellBk || strings.Join(calls, "|") != strings.Join(c.want, "|") {
 			t.Fatalf("%s: fellBack %v, calls %q", c.name, got, calls)
@@ -404,7 +404,7 @@ func TestReadRunsOnTheUsageOnlyDirectoryAndFallsBack(t *testing.T) {
 		}
 	}
 	due := sourceFixture(t, now.Add(5*time.Minute))
-	if Read(root, due, now, reader(Answered)); strings.Join(calls, "|") != "" {
+	if Read(root, due, now, reader("answered")); strings.Join(calls, "|") != "" {
 		t.Fatalf("a token due for renewal was read on %q", calls)
 	}
 	assertMissing(t, Path(root, due))
