@@ -17,10 +17,17 @@ func BodyInfo(x kb.Entry) string {
 		return ""
 	}
 	it := kb.Item{Kind: x.Kind, BodyState: x.BodyState, BodyBytes: x.BodyBytes, BodyFetchedAt: x.BodyFetchedAt, BodySourceUpdatedAt: x.BodySourceUpdatedAt, ModifiedAt: x.ModifiedAt}
-	return bodyInfo(it)
+	// Keep the computed signals. Exact source timestamps stay in kb_get.
+	stale := it.Stale()
+	it.BodyFetchedAt, it.BodySourceUpdatedAt, it.ModifiedAt = time.Time{}, time.Time{}, time.Time{}
+	return renderBodyInfo(it, stale)
 }
 
 func bodyInfo(it kb.Item) string {
+	return renderBodyInfo(it, it.Stale())
+}
+
+func renderBodyInfo(it kb.Item, stale bool) string {
 	if it.BodyState == "" && it.Content != "" {
 		it.BodyState = "complete"
 	}
@@ -37,7 +44,7 @@ func bodyInfo(it kb.Item) string {
 		Metadata bool      `json:"metadata_only"`
 		Fetched  time.Time `json:"body_fetched_at,omitzero"`
 		Updated  time.Time `json:"body_source_updated_at,omitzero"`
-	}{it.BodyState, it.BodyBytes, it.Stale(), it.MetadataOnly(), it.BodyFetchedAt, it.BodySourceUpdatedAt})
+	}{it.BodyState, it.BodyBytes, stale, it.MetadataOnly(), it.BodyFetchedAt, it.BodySourceUpdatedAt})
 	return string(raw)
 }
 
@@ -154,7 +161,22 @@ func RecordingListInfo(e *kb.Engine, r *kb.Recording, paused string) string {
 			recap = *v
 		}
 	}
-	raw, _ := json.Marshal(recordingCoverage(r, &m, &recap, paused, false))
+	info := recordingCoverage(r, &m, &recap, paused, false)
+	// Keep gap counts on the list. The intervals belong in kb_get.
+	if gaps, ok := info["gaps"].([]recordingwire.CoverageGap); ok && len(gaps) > 0 {
+		delete(info, "gaps")
+		info["gap_count"] = len(gaps)
+	}
+	if gaps, ok := info["transcription_gaps"].([][2]float64); ok {
+		delete(info, "transcription_gaps")
+		info["transcription_gap_count"] = len(gaps)
+	}
+	delete(info, "minutes_state")
+	raw, _ := json.Marshal(info)
+	if len(raw) > 200 {
+		info["paused"] = paused != ""
+		raw, _ = json.Marshal(info)
+	}
 	return string(raw)
 }
 

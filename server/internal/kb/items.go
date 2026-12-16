@@ -747,6 +747,12 @@ func (e *Engine) List(kind, tag string, includeUntitled ...bool) []Entry {
 
 // ListByBodyState filters at enumeration time, before ranking and paging.
 func (e *Engine) ListByBodyState(kind, tag string, includeUntitled bool, states []string) []Entry {
+	return e.ListForTool(kind, tag, includeUntitled, states, true)
+}
+
+// ListForTool skips resolving linked project sources for navigation rows.
+// Other readers keep the full entry contract through ListByBodyState.
+func (e *Engine) ListForTool(kind, tag string, includeUntitled bool, states []string, provenance bool) []Entry {
 	var out []Entry
 	has := func(t []string) bool {
 		if tag == "" {
@@ -761,7 +767,7 @@ func (e *Engine) ListByBodyState(kind, tag string, includeUntitled bool, states 
 	}
 	switch kind {
 	case KindProject:
-		return e.listProjectEntries(has)
+		return e.listProjectEntries(has, provenance)
 	case KindChat:
 		for _, c := range e.Store.Chats() {
 			if has(c.Tags) {
@@ -800,10 +806,13 @@ func (e *Engine) ListByBodyState(kind, tag string, includeUntitled bool, states 
 	return out
 }
 
-func (e *Engine) listProjectEntries(has func([]string) bool) []Entry {
+func (e *Engine) listProjectEntries(has func([]string) bool, provenance bool) []Entry {
 	e.Store.metaMu.Lock()
 	defer e.Store.metaMu.Unlock()
 	catalog := e.projectSourceLookup()
+	if !provenance {
+		catalog = nil
+	}
 	var out []Entry
 	for _, project := range e.Store.Projects() {
 		if has(project.Tags) && project.Live() {
