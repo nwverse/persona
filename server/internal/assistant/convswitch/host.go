@@ -37,8 +37,7 @@ type SwitchModels interface {
 	ExecDecl(context.Context) models.ExecDecl
 	SameExecutionNow(context.Context, models.ConversationExecution, models.ConversationExecution) bool
 	ChatTargetExecution(context.Context, assistantwire.ChatModelSwitchReq, models.ConversationExecution) (models.ConversationExecution, []proto.ExecutionSpec, error)
-	LimitFallbackStillAllowed(context.Context, string) bool
-	AgyFallbackStillAllowed(context.Context, string, string, proto.Session) (bool, bool)
+	LimitFallbackStillAllowed(context.Context, models.ConversationExecution, models.ConversationExecution, proto.Session) (allowed, known bool)
 }
 
 // Host is what the switch book takes from the rest of the assistant: the platform's base and routes, and what it asks
@@ -64,12 +63,8 @@ type Host interface {
 	// DirectionMachine is Service.directionMachineNow: the computer hosting conversation id, by the settings as they
 	// are (1 uses).
 	DirectionMachine(ctx context.Context, id string) string
-	// FailoverEligibleOffline is Service.isFailoverEligibleOffline: an offline machine's conversation a failover may
-	// still move (1 uses).
-	FailoverEligibleOffline(ctx context.Context, machine string, sid string) bool
-	// GatewayFallbackStillStopped is Service.gatewayFallbackStillStopped: a gateway fallback's failed turn still
-	// stands (1 uses).
-	GatewayFallbackStillStopped(ctx context.Context, machine string, sid string, c proto.Session, failedAt time.Time) bool
+	// LimitFallbackStatus holds busy quota switches before a live or resume pick can commit.
+	LimitFallbackStatus(context.Context, ConversationSwitchItem, proto.Session, ConversationSwitchFallback) (valid, held bool)
 	// HistoryWake is Service.historyWake: the history loop looks again (3 uses).
 	HistoryWake()
 	// KnownSpace is Service.knownSpace: the conversation space of the tool's caller (1 uses).
@@ -85,8 +80,6 @@ type Host interface {
 	// MachineID is the assistant's own machine (its settings' MachineID), where a switch looks for a conversation no
 	// machine was named for (2 uses).
 	MachineID(ctx context.Context) string
-	// MachinePhysicallyOffline is Service.machinePhysicallyOffline (1 uses).
-	MachinePhysicallyOffline(ctx context.Context, machine string) bool
 	Models() SwitchModels
 	// Refusal is logicalRefusal: the logical switch's refusal with code, which the apps and tools read as the
 	// switch's own (2 uses).

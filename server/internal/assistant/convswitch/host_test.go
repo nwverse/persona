@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,10 +37,8 @@ func (fakeHost) ConversationSwitchBlocked(string, string, proto.Session, bool) b
 
 func (fakeHost) DirectionMachine(context.Context, string) string { return "" }
 
-func (fakeHost) FailoverEligibleOffline(context.Context, string, string) bool { return false }
-
-func (fakeHost) GatewayFallbackStillStopped(context.Context, string, string, proto.Session, time.Time) bool {
-	return false
+func (fakeHost) LimitFallbackStatus(context.Context, ConversationSwitchItem, proto.Session, ConversationSwitchFallback) (bool, bool) {
+	return false, false
 }
 
 func (fakeHost) HistoryWake() {}
@@ -55,8 +52,6 @@ func (fakeHost) LinkDown(error) bool { return false }
 func (fakeHost) LogicalChanged() {}
 
 func (fakeHost) MachineID(context.Context) string { return "" }
-
-func (fakeHost) MachinePhysicallyOffline(context.Context, string) bool { return false }
 
 func (fakeHost) Models() SwitchModels { return nil }
 
