@@ -241,7 +241,7 @@ func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 		return out, kbGetRenderInfo{raw: raw, transcriptStart: start, fit: fit}
 	}
 	if r.section == "messages" && r.limit == 0 && r.offset == 0 && r.kind == kb.KindRecording {
-		raw := renderKBGetMessages(r.kind, d, 0, 0, r.loc)
+		raw := RecordingInfo(r.e, d) + "\n" + renderKBGetMessages(r.kind, d, 0, 0, r.loc)
 		if r.hideLocalPath {
 			raw = stripKBGetPathHeader(raw, d.Path)
 		}
