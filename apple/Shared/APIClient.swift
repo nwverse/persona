@@ -2250,6 +2250,13 @@ nonisolated struct APIClient: Sendable {
         var meetingGlossary: [String]?
         var meetingTranscriptionExtension: String?
         var meetingTranscriptionReady: Bool?
+        /// Hub dictation (#18439, docs/protocol/protocol.md "Dictation"), all nil from a hub without it: where the
+        /// composer's mic transcribes (`auto`, `hub` or `device`), which contribution (`""` follows the meetings'), and
+        /// whether it can now (read-only). The mic streams to `GET /api/v1/assistant/dictation` only while not `device`
+        /// and ready (`HubDictationWire.available`), else it stays on the device.
+        var dictationTranscriptionMode: String?
+        var dictationTranscriptionExtension: String?
+        var dictationTranscriptionReady: Bool?
         /// The manager that answered (its identity, the default's included): what a write that must name its manager
         /// names (the session-name settings, #7005). nil from an older hub.
         var manager: String?
@@ -2342,6 +2349,9 @@ nonisolated struct APIClient: Sendable {
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"
             case meetingTranscriptionReady = "meeting_transcription_ready"
+            case dictationTranscriptionMode = "dictation_transcription_mode"
+            case dictationTranscriptionExtension = "dictation_transcription_extension"
+            case dictationTranscriptionReady = "dictation_transcription_ready"
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"
             case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
@@ -3231,6 +3241,23 @@ nonisolated struct APIClient: Sendable {
     /// Antigravity's options (~/.gemini/antigravity-cli/settings.json), the same shape as Claude's.
     func agySettings(machine: String) async throws -> [ClaudeSetting] {
         try await get("/api/v1/machines/\(machine)/agy-settings", as: ClaudeSettingsResponse.self).settings
+    }
+    private func agyProfilesPath(_ machine: String) -> String {
+        "/api/v1/machines/\(TodosLogic.pathComponent(machine))/agy-profiles"
+    }
+    func agyProfiles(machine: String) async throws -> AgyProfilesList {
+        try await getDecodedOffMain(agyProfilesPath(machine))
+    }
+    func addAgyProfile(machine: String, body: AgyProfileAddBody) async throws -> AgyProfilesList {
+        try await post(agyProfilesPath(machine), body: body)
+    }
+    func patchAgyProfiles(machine: String, body: AgyProfilesPatchBody) async throws -> AgyProfilesList {
+        let data = try await request("PATCH", agyProfilesPath(machine), body: body)
+        return try JSON.decoder.decode(AgyProfilesList.self, from: data)
+    }
+    func deleteAgyProfile(machine: String, id: String) async throws -> AgyProfilesList {
+        let data = try await request("DELETE", agyProfilesPath(machine), query: ["id": id])
+        return try JSON.decoder.decode(AgyProfilesList.self, from: data)
     }
     func setAgySetting(machine: String, key: String, value: JSONValue) async throws -> [ClaudeSetting] {
         try JSON.decoder.decode(ClaudeSettingsResponse.self, from: try await request("PUT", "/api/v1/machines/\(machine)/agy-settings",

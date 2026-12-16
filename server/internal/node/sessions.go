@@ -13,8 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agyplan"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -446,9 +448,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 							s.TurnErrorResumes = runtimeRow.TurnErrorResumes
 						}
 					}
-					if s.Plan == nil && runtimeRow.Plan != nil {
-						s.Plan = runtimeRow.Plan.Clone()
-					}
+					s.Plan = agyplan.Fresher(s.Plan, runtimeRow.Plan)
 					// The companion has already applied the native rewind cut.
 					agyBackgroundTasks{running: runtimeRow.Background, ended: runtimeRow.BackgroundEnded()}.apply(&s)
 					n.agyRuntimeTaskLogs(&s, agyConversations[id], pass)
@@ -485,6 +485,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					if len(u.subagents) > 0 {
 						s.Subagents = agysubagent.Apply(s.SessionID, agyStopped(s.Status), u.subagents, now)
 					}
+					s.Plan = agyplan.Fresher(s.Plan, u.plan)
 				} else if s.LastText == "" && companionPreview.text != "" && n.agyConversation(id, a.PaneID) == conversation {
 					s.LastText = companionPreview.text
 				}
@@ -907,7 +908,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	if (s.Agent == "" || s.Agent == "claude") && s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
 		s.BypassAvailable, _ = n.canBypassKnownIn(nil, s.SessionID, pass) // modes.go claudeCanBypass
 	} else {
-		s.BypassAvailable = n.hooks.canBypass(s.SessionID)
+		s.BypassAvailable = n.hooks.CanBypass(s.SessionID)
 	}
 	if !s.AgentIntroduced() && s.IsAgentIntroduced() {
 		s.SetAgentIntroduced(true)
@@ -1038,16 +1039,18 @@ func (n *Node) recordStartSubagent(s *proto.Session, parentSID, parentMID, origi
 }
 
 func snippet(s string) string {
-	return nodekit.HookSnippet(s, 200)
+	return snippetLimit(s, 200)
 }
 
 // approvalContextText is the assistant's explanation attached to a permission card as its background. It keeps
 // more of the message than the one-line preview (the card folds the rest), but stays bounded for the wire and store.
 func approvalContextText(last string) string {
-	return nodekit.HookSnippet(last, approvalContextMaxRunes)
+	return snippetLimit(last, approvalContextMaxRunes)
 }
 
 const approvalContextMaxRunes = 1200
+
+func snippetLimit(s string, most int) string { return hooks.Snippet(s, most) }
 
 const (
 	pollFailBackoffFirst = 2 * time.Second

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/node/readonlyguard"
+	"github.com/nwverse/persona/server/internal/hooks/readonlyguard"
 )
 
 func TestClaudePowerShellPreferencesPreserveUserPolicy(t *testing.T) {

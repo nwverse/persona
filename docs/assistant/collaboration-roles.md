@@ -70,8 +70,32 @@ task's word and tone, as the task's row and header do, and mark that stage stopp
 
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
-running Agent, the dialog says that starting sends Stage 1's instructions to that same Agent; the Start button is the
-confirmation. There is no permanent button in the chat header.
+running Agent, the dialog explains that Stage 1 goes to that same Agent by default unless an Ensemble Agent is
+selected. There is no permanent button in the chat header.
+
+### Personal Agents in a pipeline
+
+In the Web stage composer, choose a role, then reopen its menu and pick a new or existing writable
+conversation under **Ensemble**. A paired owner can search longer lists by name. Choosing the same role
+again restores its configured runtime without resetting the contract. The optional
+`personal_agent` field identifies the account by `account_id` and optionally a `session_key`. It changes the
+executor, not the role or its evidence requirements. Stages requiring an isolated local worktree, including
+implementation, stay on terminal Agents. A read-only instruction in a personal conversation is not a local
+filesystem sandbox. Only share material the chosen service should see.
+
+The composer reads `GET /api/v1/assistant/collaboration-roles?personal_agents=1` separately so discovery cannot
+hold up ordinary role selection. The manager checks availability against the live connector again before sending.
+A paired owner's direct start can initiate the first turn. Later stages and plan starts wait for **Send to Agent**
+unless the existing session has a background follow lease. This action posts the displayed `expected_revision`
+to `POST /api/v1/todos/{id}/pipeline/dispatch`. The connector still makes the final authorization and confirmation
+decision. Neither a saved device ID nor a fallback terminal can authorize a later turn.
+
+Each turn hands over the task title, bounded notes, stage instructions and relevant previous evidence. The manager
+stores the dispatch before sending, polls the chosen session and accepts only a complete assistant JSON receipt
+with the matching turn ID. A normal chat reply, a stale turn or an idle status cannot pass a stage. The same
+contract, commit check, rework budget and supervisor review apply. A role switch keeps the conversation but retires
+the old turn; a cancellation stops tracking without deleting the conversation. If delivery is uncertain, check the
+conversation before retrying. No receipt within 24 hours moves the pipeline to Needs you.
 
 ### Receipts and progression
 
@@ -120,13 +144,18 @@ The stage persists one strongly typed `verify_seats` entry per seat:
 When the pipeline advances to the stage it locks the commit the preceding commit-producing stage accepted
 (`last_produced_head`) on every seat, releases the previous stage's Agent, and starts one independent session per
 seat concurrently through the unified `/model-roles` resolution: each seat uses its role's real launcher, runtime,
-channel, model and effort, is forced into read-only plan mode, and receives the English single-source seat prompt
-naming its own `@role` and the exact commit SHA. The task's compact summary (`role_pipeline.stages[].verify_seats`)
-projects each seat's role and live state for the rails.
+channel, model and effort, is forced into read-only plan mode with `enforce_readonly=true`, and receives the English
+single-source seat prompt naming its own `@role` and the exact commit SHA. Each seat is persisted and linked to the
+to-do as soon as its own start returns, so an early report is supervised while sibling starts are in flight. Before
+the previous stage's Agent is released, its session is recorded in `stage_sessions`, so rework or a later stage can
+hand off from it. The task's compact summary (`role_pipeline.stages[].verify_seats`) projects each seat's role and
+live state for the rails.
 
 Each seat reports through `report_to_supervisor` (routed to the seat by its session) or the REST receipt route
 (optionally naming `seat_role`, or claiming the next outstanding seat when omitted). A receipt is accepted only for
-an outstanding seat, with a verdict of `pass` or `changes` and the exact locked commit SHA; a different or short SHA,
+an outstanding seat, with a verdict of `pass` or `changes` and the exact locked commit SHA; it is also checked
+against the stage's `artifact` and `summary` contract fields, and the accepted attempt keeps `artifact_ref` and the
+summary (so `last_artifact` projects it). A different or short SHA, a missing required artifact or summary evidence,
 an invalid verdict, a duplicate report or a receipt from outside the group's sessions is refused. Receipts are applied
 under compare-and-set retries, so concurrent seats never lose an update.
 
@@ -145,15 +174,21 @@ The group reduces deterministically:
 
 On a later rework round, entering the stage resets its seats to `pending` and locks the new upstream commit on every
 seat. The persisted document is the state across Manager restarts: a seat that already has a session is not started
-again, and its persisted timeout still degrades it. The stage composer offers the group only on `review`/`verify`
-stages as an optional addition (default single role), and the full rail, compact rail and direction strip show
-compact seat state pills only when a stage carries several `verify_seats`. Everything stays behind the
-`collaboration_roles` Labs switch.
+again, startup re-arms the remaining bounded timeout for persisted `pending`/`running` seats (expiring overdue seats
+immediately), and a timeout degrades the seat to `failed`. When the `collaboration_roles` Labs switch is off, startup
+recovery, list hydration and seat timer arming/expiry all return before reading or rewriting persisted pipelines, so no
+timer, session release or Agent dispatch runs while the feature is switched off. Cancelling the pipeline or otherwise
+leaving the runnable state refuses in-flight seat starts, releases their already-started sessions, and never writes
+them into the terminal document. The stage composer offers the group only on `review`/`verify` stages as an optional
+addition (default single role); changing the primary role keeps a unique legal seat list of two to four roles. The
+full rail, compact rail and direction strip show compact seat state pills only when a stage carries several `verify_seats`, and disable
+hot-swap while the current stage is a parallel group. Everything stays behind the `collaboration_roles` Labs switch.
 
 ### In-task role hot-swap
 
 `hot-swap` changes the current stage's role (and optionally its runtime, model or launcher) without opening a session:
-the workspace, the worktree and the permission ceiling stay. The agent already working the task receives a compact
+the workspace, the worktree and the permission ceiling stay. The server refuses to hot-swap a parallel verification
+stage, and the rails disable the control while that stage is current. The agent already working the task receives a compact
 handoff with the previous stage's last accepted conclusion and any open rework findings; `handoff_sent` records whether
 the node confirmed the send. Side sessions keep working as before.
 

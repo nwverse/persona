@@ -9,7 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/node/readonlyguard"
+	"github.com/nwverse/persona/server/internal/hooks/readonlyguard"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -225,4 +225,12 @@ func writeGeneratedFiles(dir string, files []generatedFile) error {
 	// The skills the agents Persona starts load, by version (agentplugin.go): the current one is written beside the
 	// previous, which sessions started before keep using.
 	return assistantskills.WritePlugin(filepath.Join(dir, agentPluginGroup))
+}
+
+// writeClaudeConfig writes the files the sessions Persona starts load (hooks, MCP, skills; generatedFiles).
+// The shared mcp.json follows the connection's current hub-capability snapshot: until the authenticated hub's
+// features arrive (and for an old hub that does not announce persona_contracts_v1) it keeps the dual legacy
+// registration, exactly as agentAllowedToolsWith reads the same snapshot for the Agent --allowedTools list.
+func (n *Node) writeClaudeConfig() error {
+	return writeGeneratedConfig(n.dir, n.bin, !n.hubSupportsPersonaContracts())
 }
