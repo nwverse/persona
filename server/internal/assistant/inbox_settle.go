@@ -210,7 +210,7 @@ func (s *Service) settleInbox(ctx context.Context) {
 			evidence := ownerResponseCandidate(it) && b.settleSeen[it.ID] != it.OwnerResponse.Position
 			skip := !evidence && !b.settleCandidateLocked(it)
 			b.mu.Unlock()
-			if skip {
+			if skip || s.models().PurposeDisabled(ctx, purposeTriageRecheck) { // switched off during the pass: the rest wait
 				continue
 			}
 			judge := s.settleOne
