@@ -738,7 +738,7 @@ func startAfterReread(e *entry, p Page, from, to int) (reread bool, floor, base 
 	if len(p.items) == 0 {
 		return false, 0, 0, false, nil
 	}
-	base = frontier
+	base = committed
 	return true, max(base, from), base, false, nil
 }
 
@@ -750,7 +750,13 @@ func finishAfterReread(e *entry, p Page, reread bool, to, oldCoveredTo, base int
 	frontier := unreplacedFrontier(e)
 	if reread {
 		if to > frontier {
-			frontier = to
+			provenDurableTo := to
+			if p.committedToSeq != nil && *p.committedToSeq < provenDurableTo {
+				provenDurableTo = *p.committedToSeq
+			}
+			if provenDurableTo > frontier {
+				frontier = provenDurableTo
+			}
 		}
 		e.projectionFrontier, e.projectionFrontierSet = frontier, true
 		if p.moreAfter {
