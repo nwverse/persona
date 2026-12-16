@@ -16,6 +16,10 @@ func TestRecurringPromises(t *testing.T) {
 		reply, name, input string
 		want               int
 	}{
+		{"我会每天 18:00 核查进度。", "schedule_followup", `{"cron":"0 9 * * *"}`, 1},
+		{"I will review hourly.", "schedule_followup", `{"every":"24h"}`, 1},
+		{"I will review monthly.", "schedule_followup", `{"cron":"0 9 1 * *"}`, 0},
+		{"I'll handle these:\n- Review status\n- Send update\nI'll check daily.", "task_plan", `{"tasks":[{},{}]}`, 1},
 		{"我会每天核查进度。", "schedule_followup", `{"at":"1d"}`, 1},
 		{"我会每日跟进。", "schedule_followup", `{"every":"7d"}`, 1},
 		{"我会每周复查。", "schedule_followup", `{"every":"7d"}`, 0},
@@ -36,8 +40,8 @@ func TestRecurringPromises(t *testing.T) {
 		{"私が毎週確認しません。", "", "", 0},
 	} {
 		m, _, h := testModule(t, tc.reply, promiseTestItems(tc.name, tc.input, false), true)
-		m.Check(t.Context(), "box", "receipt")
-		m.Check(t.Context(), "box", "receipt")
+		m.Check(t.Context(), "box", "main")
+		m.Check(t.Context(), "box", "main")
 		if h.count() != tc.want {
 			t.Errorf("%s %s: got %d want %d", tc.reply, tc.input, h.count(), tc.want)
 		}

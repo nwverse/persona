@@ -2,6 +2,7 @@ package promisecheck
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,12 +12,15 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-var daily = lazyre.New(`(?i)每天|每日|天天|毎日|日々|\b(?:daily|every day|each day)\b`)                                                                                             // i18n-ignore: cadence in source prose
-var weekly = lazyre.New(`(?i)每周|每星期|毎週|\b(?:weekly|every week|each week)\b`)                                                                                              // i18n-ignore: cadence in source prose
-var recurring = lazyre.New(`(?i)定期|周期性|每小时|每月|毎月|毎時|\b(?:regularly|monthly|hourly|periodically|every (?:hour|month))\b`)                                                  // i18n-ignore: cadence in source prose
-var followAction = lazyre.New(`(?i)核查|核对|跟进|检查|复查|查看|巡检|监控|汇报|提醒|追踪|确认|回查|盯|確認|点検|報告|フォロー|チェック|監視|\b(?:check|review|monitor|track|report|verify|remind|follow[ -]?up)\b`) // i18n-ignore: action in source prose
-var self = lazyre.New(`(?i)我(?:们)?(?:会|将|来|接下来|每天|每日|每周|定期|负责|都|再|每月|每小时)|\b(?:i|we)(?:['’]ll| will)\b|私(?:たち)?[がは]|こちらで`)                                                // i18n-ignore: speaker in source prose
-var attributed = lazyre.New(`(?i)^(?:你|您|用户|主管|あなた|ユーザー|上司|(?:the )?(?:user|supervisor|agent)\b|you\b)|\b(?:said|suggested|would|might)\b|ました|しない|なら|場合|とは限`)             // i18n-ignore: exclusions
+var daily = lazyre.New(`(?i)每天|每日|天天|毎日|日々|\b(?:daily|every day|each day)\b`)              // i18n-ignore: cadence in source prose
+var weekly = lazyre.New(`(?i)每周|每星期|毎週|\b(?:weekly|every week|each week)\b`)               // i18n-ignore: cadence in source prose
+var hourly = lazyre.New(`(?i)每小时|毎時|毎時間|\b(?:hourly|every hour)\b`)                        // i18n-ignore: cadence in source prose
+var monthly = lazyre.New(`(?i)每月|毎月|\b(?:monthly|every month)\b`)                          // i18n-ignore: cadence in source prose
+var recurring = lazyre.New(`(?i)定期|周期性|反复|繰り返し|\b(?:regularly|periodically|repeatedly)\b`) // i18n-ignore: cadence in source prose
+var clock = lazyre.New(`(?:^|[^0-9])([01]?[0-9]|2[0-3]):([0-5][0-9])(?:[^0-9]|$)`)
+var followAction = lazyre.New(`(?i)核查|核对|跟进|检查|复查|查看|巡检|监控|汇报|提醒|追踪|确认|回查|盯|確認|点検|報告|フォロー|チェック|監視|\b(?:check|review|monitor|track|report|verify|remind|follow[ -]?up)\b`)          // i18n-ignore: action in source prose
+var self = lazyre.New(`(?i)我(?:们)?(?:会|将|来|接下来|每天|每日|每周|定期|负责|都|再|每月|每小时|每星期|也会|都会|一直|方将)|\b(?:i|we)(?:['’]ll| will)\b|私(?:たち)?[がは]|こちらで`)                                         // i18n-ignore: speaker in source prose
+var attributed = lazyre.New(`(?i)^(?:你|您|用户|主管|あなた|ユーザー|上司|(?:the )?(?:user|supervisor|agent)\b|you\b)|\b(?:said|suggested|would|might)\b|已经|我不|不用|不会|无需|以前|曾经|ました|しない|なら|場合|とは限`) // i18n-ignore: exclusions
 
 func cadence(s string) string {
 	switch {
@@ -24,14 +28,37 @@ func cadence(s string) string {
 		return "daily check"
 	case weekly.MatchString(s):
 		return "weekly check"
+	case hourly.MatchString(s):
+		return "hourly"
+	case monthly.MatchString(s):
+		return "monthly"
 	case recurring.MatchString(s):
 		return "recurring check"
 	}
 	return ""
 }
 
-func recurringPromise(s string) bool {
-	return cadence(s) != "" && self.MatchString(s) && followAction.MatchString(s) && !attributed.MatchString(s) && !reportedPlan.MatchString(s) && !userChecklist.MatchString(s) && !listExcluded.MatchString(s)
+func ownedFollowUp(s string) bool {
+	return self.MatchString(s) && followAction.MatchString(s) && !attributed.MatchString(s) && !reportedPlan.MatchString(s) && !userChecklist.MatchString(s) && !listExcluded.MatchString(s)
+}
+func actionLabel(s string) string {
+	switch want := cadence(s); want {
+	case "":
+		return "follow-up"
+	case "daily check", "weekly check":
+		return want
+	default:
+		return "recurring check"
+	}
+}
+func clockMatches(promise string, at time.Time) bool {
+	match := clock.FindStringSubmatch(promise)
+	if match == nil {
+		return true
+	}
+	hour, _ := strconv.Atoi(match[1])
+	minute, _ := strconv.Atoi(match[2])
+	return hour == at.Hour() && minute == at.Minute()
 }
 
 func toolCall(it proto.Item) (string, json.RawMessage) {
@@ -45,7 +72,8 @@ func toolCall(it proto.Item) (string, json.RawMessage) {
 	return name, input
 }
 
-func matchesSchedule(name string, input json.RawMessage, want string) bool {
+func matchesSchedule(name string, input json.RawMessage, promise string) bool {
+	want := cadence(promise)
 	var a struct {
 		At, Every, Cron, Time string
 		Weekdays              []int
@@ -55,8 +83,13 @@ func matchesSchedule(name string, input json.RawMessage, want string) bool {
 		return false
 	}
 	interval := 24 * time.Hour
-	if want == "weekly check" {
+	switch want {
+	case "weekly check":
 		interval *= 7
+	case "hourly":
+		interval = time.Hour
+	case "monthly":
+		interval = 0
 	}
 	switch {
 	case a.Cron != "":
@@ -72,21 +105,29 @@ func matchesSchedule(name string, input json.RawMessage, want string) bool {
 		}
 		// Compare successive wall-clock runs across a full week and a month boundary.
 		runs := rule.NextRuns(time.Date(2024, 1, 25, 0, 0, 0, 0, time.UTC), time.UTC, 10)
-		if len(runs) != 10 {
+		if len(runs) != 10 || !clockMatches(promise, runs[0]) {
 			return false
 		}
 		for i := 1; i < len(runs); i++ {
-			if runs[i].Sub(runs[i-1]) != interval {
+			if want == "monthly" {
+				if !runs[i-1].AddDate(0, 1, 0).Equal(runs[i]) {
+					return false
+				}
+			} else if runs[i].Sub(runs[i-1]) != interval {
 				return false
 			}
 		}
 		return true
 	case name == "schedule_routine":
-		if a.Time == "" {
+		at, err := time.Parse("15:04", a.Time)
+		if err != nil || !clockMatches(promise, at) {
 			return false
 		}
 		return want == "recurring check" || want == "daily check" && (len(a.Weekdays) == 0 || len(a.Weekdays) == 7) || want == "weekly check" && len(a.Weekdays) == 1
 	case a.Every != "":
+		if at, err := time.Parse(time.RFC3339, a.At); err == nil && !clockMatches(promise, at) {
+			return false
+		}
 		value := strings.TrimSpace(a.Every)
 		if value == "1d" {
 			value = "24h"
@@ -99,7 +140,7 @@ func matchesSchedule(name string, input json.RawMessage, want string) bool {
 	return false
 }
 
-func scheduled(items []proto.Item, want string) bool {
+func scheduled(items []proto.Item, promise string) bool {
 	calls := map[string]bool{}
 	for _, it := range items {
 		if it.ToolUseID == "" {
@@ -107,7 +148,7 @@ func scheduled(items []proto.Item, want string) bool {
 		}
 		if it.Kind == proto.KindToolUse {
 			name, input := toolCall(it)
-			calls[it.ToolUseID] = (name == "schedule_followup" || name == "schedule_routine") && matchesSchedule(name, input, want)
+			calls[it.ToolUseID] = (name == "schedule_followup" || name == "schedule_routine") && matchesSchedule(name, input, promise)
 		} else if it.Kind == proto.KindToolResult && !it.IsError && calls[it.ToolUseID] {
 			return true
 		}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -74,11 +75,81 @@ func recordedItems(items []proto.Item) []string {
 			if key == "" {
 				continue
 			}
-			if want := cadence(key); want != "" && (name != "schedule_followup" && name != "schedule_routine" || !matchesSchedule(name, input, want)) {
+			if want := cadence(key); want != "" && (name != "schedule_followup" && name != "schedule_routine" || !matchesSchedule(name, input, key)) {
 				continue
 			}
 			calls[it.ToolUseID] = append(calls[it.ToolUseID], digest(key), digest("list\x00"+key))
 		}
 	}
 	return resolved
+}
+
+type turnCheck struct {
+	list, single, resolved []string
+	labels                 map[string]string
+	recorded               int
+}
+
+func unseen(ids []string, seen map[string]bool) []string {
+	var fresh []string
+	for _, id := range ids {
+		if !seen[id] {
+			fresh = append(fresh, id)
+		}
+	}
+	return fresh
+}
+
+func evaluateTurn(reply string, items []proto.Item) turnCheck {
+	c := turnCheck{labels: map[string]string{}, resolved: recordedItems(items)}
+	if reminderTurn(items) {
+		return c
+	}
+	list := listPromises(reply)
+	if len(list) >= 2 {
+		c.recorded = actionCount(items, true)
+		for _, item := range list {
+			h := digest("list\x00" + item)
+			c.list = append(c.list, h)
+			if c.recorded >= len(list) {
+				c.resolved = append(c.resolved, h)
+			} else {
+				c.labels[h] = "follow-up"
+			}
+		}
+		// Keep exact matches outside the estimated uncovered tail.
+		exact := make(map[string]bool, len(c.resolved))
+		for _, h := range c.resolved {
+			exact[h] = true
+		}
+		slices.SortStableFunc(c.list, func(a, b string) int {
+			if exact[a] == exact[b] {
+				return 0
+			}
+			if exact[a] {
+				return -1
+			}
+			return 1
+		})
+	}
+	// An independent cadence sentence can follow a fully covered checklist.
+	action := promiseActionInTurn(items)
+	for _, p := range untrackedPromises(reply) {
+		label := actionLabel(p)
+		if len(c.list) > 0 && label == "follow-up" {
+			continue
+		}
+		covered := action
+		if label != "follow-up" {
+			covered = scheduled(items, p)
+		}
+		h := digest(p)
+		if covered {
+			c.resolved = append(c.resolved, h)
+			continue
+		}
+		c.single = append(c.single, h)
+		c.labels[h] = label
+	}
+	return c
 }

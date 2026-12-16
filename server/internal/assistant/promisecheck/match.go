@@ -48,17 +48,18 @@ func untrackedPromises(reply string) []string {
 		if reportedSpeechPattern.MatchString(line) {
 			continue
 		}
-		for _, sentence := range strings.FieldsFunc(line, func(r rune) bool { return strings.ContainsRune("。！!", r) }) { // i18n-ignore: sentence punctuation in source prose
+		for _, sentence := range strings.FieldsFunc(line, func(r rune) bool { return strings.ContainsRune("。！!.", r) }) { // i18n-ignore: sentence punctuation in source prose
 			sentence = strings.TrimSpace(sentence)
 			lower := strings.ToLower(sentence)
 			if conditionalPromisePattern.MatchString(lower) || strings.ContainsAny(sentence, "?？") || promiseNegated(lower) { // i18n-ignore: conditional/question punctuation in source prose
 				continue
 			}
 			match := promisePattern.FindString(sentence)
-			if recurringPromise(sentence) || self.MatchString(sentence) && strings.Contains(sentence, "します") && followAction.MatchString(sentence) && !attributed.MatchString(sentence) && !listExcluded.MatchString(sentence) { // i18n-ignore: Japanese affirmative
-				match = strings.TrimSuffix(sentence, ".")
-			} else if cadence(sentence) != "" && (attributed.MatchString(sentence) || reportedPlan.MatchString(sentence) || listExcluded.MatchString(sentence) || userChecklist.MatchString(sentence)) {
-				continue
+			if cadence(sentence) != "" || strings.Contains(sentence, "します") { // i18n-ignore: Japanese affirmative
+				if !ownedFollowUp(sentence) {
+					continue
+				}
+				match = sentence
 			}
 			if match == "" {
 				match = casualPromisePattern.FindString(sentence)

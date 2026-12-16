@@ -3,7 +3,6 @@ package promisecheck
 import (
 	"context"
 	"crypto/sha256"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -86,43 +85,8 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 		return
 	}
 	st, _ := store.(receiptStore)
-	var resolved []string
-	if st != nil {
-		resolved = recordedItems(items)
-	}
-	var promises []string
-	if !reminderTurn(items) {
-		promises = listPromises(reply)
-	}
-	k := len(promises)
-	recorded := 0
-	labels := map[string]string{}
-	var candidates []string
-	add := func(key, label string, covered bool) {
-		h := digest(key)
-		if covered {
-			resolved = append(resolved, h)
-			return
-		}
-		candidates = append(candidates, h)
-		labels[h] = label
-	}
-	if k >= 2 {
-		recorded = actionCount(items, true)
-		for _, item := range promises {
-			add("list\x00"+item, "follow-up", recorded >= k)
-		}
-	} else if !reminderTurn(items) {
-		action := promiseActionInTurn(items)
-		for _, p := range untrackedPromises(reply) {
-			label, covered := "follow-up", action
-			if want := cadence(p); want != "" {
-				label, covered = want, scheduled(items, want)
-			}
-			add(p, label, covered)
-		}
-	}
-	if len(candidates) == 0 && (st == nil || len(resolved) == 0) {
+	check := evaluateTurn(reply, items)
+	if len(check.labels) == 0 && (st == nil || len(check.resolved) == 0) {
 		return
 	}
 	m.mu.Lock()
@@ -141,18 +105,11 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 	if seen == nil {
 		seen = map[string]bool{}
 	}
-	var fresh []string
-	for _, h := range candidates {
-		if !seen[h] {
-			fresh = append(fresh, h)
-		}
-	}
-	gap := len(fresh)
-	if k >= 2 {
-		gap = min(gap, max(0, k-recorded))
-	}
+	list := unseen(check.list, seen)
+	single := unseen(check.single, seen)
+	gap := min(len(list), max(0, len(check.list)-check.recorded))
 	role := "main"
-	if gap > 0 {
+	if gap+len(single) > 0 {
 		if seat, ok := m.seats.ActiveSupervisor(ctx, session); ok {
 			role = "direction"
 			if seat.IsSpace() {
@@ -162,53 +119,58 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 	}
 	if st != nil {
 		pending := map[string]string{}
-		// Carrier counts estimate the gap only. Keep a bounded set of
-		// candidate references and mark all observed items seen below.
-		for _, h := range fresh[len(fresh)-gap:] {
-			pending[h] = labels[h]
-			if role == "space" {
-				pending[h] = ""
+		// List coverage is an estimate. Prefer references without an exact
+		// title match, and never consume a separate recurring sentence.
+		for _, group := range [][]string{list[len(list)-gap:], single} {
+			for _, h := range group {
+				pending[h] = check.labels[h]
+				if role == "space" {
+					pending[h] = ""
+				}
 			}
 		}
-		if err := st.ApplyPromiseReceipts(ctx, scope, session, pending, resolved); err != nil {
-			m.base.Logf("promise check: receipt store unavailable")
-			return
+		if len(pending)+len(check.resolved) > 0 {
+			if err := st.ApplyPromiseReceipts(ctx, scope, session, pending, check.resolved); err != nil {
+				m.base.Logf("promise check: receipt store unavailable")
+				return
+			}
 		}
 	}
-	if gap == 0 {
+	if gap+len(single) == 0 {
 		return
 	}
-	// Persist before queuing: a failed enqueue rolls back the receipt for a later retry.
-	for _, h := range fresh {
+	for _, h := range list {
+		seen[h] = true
+	}
+	for _, h := range single {
 		seen[h] = true
 	}
 	if err := store.PutSetting(ctx, key, seen); err != nil {
 		return
 	}
-	if k >= 2 {
-		// Writes are a proxy, not an item mapping. Cap the estimated gap
-		// at the number of newly observed items on a partial replay.
-
+	if gap > 0 {
 		m.detections++
 		m.untracked += uint64(gap)
-		slices.Sort(fresh)
-		fingerprint := sha256.Sum256([]byte(key + strings.Join(fresh, "")))
+		slices.Sort(list)
+		fingerprint := sha256.Sum256([]byte(key + strings.Join(list, "")))
 		m.base.Logf("promise_check shadow session_role=%s K=%d M=%d untracked_count=%d fingerprint_hash=%x matched_rule=first_person_list detections_total=%d untracked_total=%d",
-			role, k, recorded, gap, fingerprint, m.detections, m.untracked)
+			role, len(check.list), check.recorded, gap, fingerprint, m.detections, m.untracked)
+	}
+	if len(single) == 0 {
 		return
 	}
 	text := prompts.RenderPromiseCheckReminder(string(m.base.Lang(ctx)))
-	for _, h := range fresh {
-		if labels[h] != "follow-up" {
+	for _, h := range single {
+		if check.labels[h] != "follow-up" {
 			text = prompts.RenderCadenceCheck(string(m.base.Lang(ctx)))
 			break
 		}
 	}
 	if err := m.host.QueueReminder(ctx, machine, session, text); err != nil {
-		for _, h := range fresh {
+		for _, h := range single {
 			delete(seen, h)
 		}
 		_ = store.PutSetting(ctx, key, seen)
-		m.base.Logf("promise check reminder: %v", err)
+		m.base.Logf("promise check: reminder admission failed")
 	}
 }
