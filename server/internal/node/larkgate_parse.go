@@ -9,9 +9,9 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/execpolicy"
+	"github.com/nwverse/persona/server/internal/hooks/readonlyguard"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
-	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/shellread"
