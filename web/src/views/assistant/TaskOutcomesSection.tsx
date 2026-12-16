@@ -256,7 +256,8 @@ export function TaskOutcomesSection({ range }: { range: number }) {
 
   // Switching window invalidates the open detail: its evidence belongs to the previous slice.
   useEffect(() => { setOpenId(null); }, [days]);
-  const handleRetry = useCallback(() => { setOpenId(null); retry(); }, [retry]);
+  // Any reload clears the list data first; close a stale detail together with it.
+  useEffect(() => { if (!data) setOpenId(null); }, [data]);
 
   const allTasks = useMemo(() => {
     if (!data) return [];
@@ -313,7 +314,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
         {failed && !data ? (
           <div className="flex flex-col items-center gap-2 py-6" data-load-failed>
             <span className="text-meta text-ink-3">{t("dispatch.load_failed")}</span>
-            <button type="button" className="text-label text-accent" onClick={handleRetry}>{t("tokencalendar.retry")}</button>
+            <button type="button" className="text-label text-accent" onClick={retry}>{t("tokencalendar.retry")}</button>
           </div>
         ) : !data ? (
           <div className="py-8"><Loading /></div>
