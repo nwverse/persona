@@ -663,15 +663,15 @@ func (s *Service) investigationAggregateError(ctx context.Context, t Todo, v *Su
 	if !r.current(t, v) || r.Confirmed != r.Version {
 		return nil
 	}
-	gaps := s.investigationFindingGaps(ctx, t, v, r, checks)
+	gaps := s.investigationFindingGaps(ctx, t, v, r.Items, checks)
 	if len(gaps) == 0 {
 		return nil
 	}
 	return errors.New(closeoutgate.Aggregate(closeoutgate.Gap{}, gaps, nil))
 }
-func (s *Service) investigationFindingGaps(ctx context.Context, t Todo, v *Supervision, r *investigationFindings, checks []ReviewCheck) []closeoutgate.Gap {
+func (s *Service) investigationFindingGaps(ctx context.Context, t Todo, v *Supervision, items []recordedFinding, checks []ReviewCheck) []closeoutgate.Gap {
 	var gaps []closeoutgate.Gap
-	for _, f := range r.Items {
+	for _, f := range items {
 		gaps = append(gaps, closeoutgate.ForFinding(s.findingCloseoutFacts(ctx, t, v, f, checks))...)
 	}
 	return gaps
@@ -914,46 +914,34 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 			return false
 		}
 		now := time.Now().UTC()
-		// Auto-scope done_evidence: append the exact next action to done_when
-		// while the six-criterion cap allows it; otherwise bind the evidence to
-		// the finding itself (finding-scoped) so large investigations close.
 		for i := range v.Investigation.Items {
 			f := &v.Investigation.Items[i]
-			d := f.Disposition
-			if d.Done == "" {
+			if f.Disposition.Done == "" {
 				continue
 			}
-			if slices.ContainsFunc(checks, func(c ReviewCheck) bool {
-				return sameCriterion(c.Criterion, f.Next) && !c.Met
-			}) {
-				continue // contradiction is reported as a gap below
-			}
-			if taskapp.FindingDoneWhenHas(v.DoneWhen, f.Next) {
-				v.applyChecks([]ReviewCheck{{Criterion: f.Next, Met: true, Evidence: d.Done}}, now, "supervisor:"+reviewer)
+			contradiction := slices.ContainsFunc(checks, func(c ReviewCheck) bool { return sameCriterion(c.Criterion, f.Next) && !c.Met })
+			plan := closeoutgate.PlanDoneScope(taskapp.FindingDoneWhenHas(v.DoneWhen, f.Next), closeoutgate.CapacityAvailable(len(v.DoneWhen)), contradiction)
+			if plan.Skip() {
 				continue
 			}
-			if closeoutgate.CapacityAvailable(len(v.DoneWhen)) {
-				v.DoneWhen = append(v.DoneWhen, f.Next)
-				v.applyChecks([]ReviewCheck{{Criterion: f.Next, Met: true, Evidence: d.Done}}, now, "supervisor:"+reviewer)
-				boundNotes = append(boundNotes, f.Next)
-			} else {
+			if plan.MarkScoped() {
 				f.Disposition.DoneScoped = true
+				continue
 			}
+			if plan.AppendCriterion() {
+				v.DoneWhen = append(v.DoneWhen, f.Next)
+				boundNotes = append(boundNotes, f.Next)
+			}
+			v.applyChecks([]ReviewCheck{{Criterion: f.Next, Met: true, Evidence: f.Disposition.Done}}, now, "supervisor:"+reviewer)
 		}
-		// A findings review records the dispositions submitted in THIS call; it
-		// does not force every finding to be resolved yet (the closeout gate
-		// does that). Validate every submitted disposition at once.
 		current, _ = s.todoNow(t.ID)
-		var submitted []recordedFinding
+		submitted := make([]recordedFinding, 0, len(in.Dispositions))
 		for _, d := range in.Dispositions {
 			if i := slices.IndexFunc(v.Investigation.Items, func(x recordedFinding) bool { return x.ID == d.ID }); i >= 0 {
 				submitted = append(submitted, v.Investigation.Items[i])
 			}
 		}
-		var gaps []closeoutgate.Gap
-		for _, f := range submitted {
-			gaps = append(gaps, closeoutgate.ForFinding(s.findingCloseoutFacts(ctx, current, v, f, checks))...)
-		}
+		gaps := s.investigationFindingGaps(ctx, current, v, submitted, checks)
 		if len(gaps) > 0 {
 			problem = errors.New(closeoutgate.Aggregate(closeoutgate.Gap{}, gaps, nil))
 			return false
