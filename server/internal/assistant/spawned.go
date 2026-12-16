@@ -117,7 +117,7 @@ func (s *Service) assistantTurnSettled(ctx context.Context, machine, sid string)
 	s.spawnedTurnSettled(ctx, sess, failed)
 	s.recoverCardWakes(ctx, machine, sess)
 	s.turnResumeComponent().SettleLedger(ctx, machine, sess.SessionID, failed)
-	s.recoverMissingReply(ctx, machine, sess)
+	s.missingReply().Recover(ctx, machine, sess)
 	if !failed {
 		s.inboxPostEvery(ctx, machine, sid) // a task set to put every run in the Inbox (inbox_post.go)
 	}
