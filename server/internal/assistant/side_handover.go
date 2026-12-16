@@ -206,7 +206,17 @@ func (s *Service) conversationAway(ctx context.Context, cfg Settings, id string)
 
 func (s *Service) restoreOriginAllowed(ctx context.Context, self string, t Todo, target string) bool {
 	cfg := s.settings(ctx)
-	return taskapp.PlanRestore(s.isMain(ctx, self), target != "", !t.closedForGood(), !s.supervisionRoleOf(ctx, target).IsLeader() && !s.isBackground(ctx, target), s.liveSideSupervisor(ctx, target), t.Supervision != nil && t.Supervision.Supervisor == cfg.Main, target == t.Origin) == taskapp.RestoreAllowed // #33509
+	role := s.supervisionRoleOf(ctx, target)
+	ordinary := !role.IsLeader() && !role.IsBackground()
+	live := false
+	if target != "" { // unified-registry role plus a live physical assistant row (no frozen side predicate)
+		if machine := s.directionMachine(ctx, cfg, target); machine != "" {
+			if c, ok := s.session(ctx, machine, target); ok {
+				live = c.Assistant && !c.IsDeleted() && !c.Archived
+			}
+		}
+	}
+	return taskapp.PlanRestore(s.isMain(ctx, self), target != "", !t.closedForGood(), ordinary, live, t.Supervision != nil && t.Supervision.Supervisor == cfg.Main, target == t.Origin) == taskapp.RestoreAllowed // #33509
 }
 
 func (s *Service) moveHandoverAsks(ctx context.Context, t Todo, side, to string) {
