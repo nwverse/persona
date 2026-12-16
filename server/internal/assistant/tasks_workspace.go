@@ -210,12 +210,6 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 		}
 		return i18n.Err("assistant-tasks_workspace.space_workdir_required")
 	}
-	if owner.Slug != "" {
-		if requested != "" && (!hasMachine || !s.sameMachine(m.ID, hostMachine.ID)) {
-			return i18n.Err("assistant-tasks_workspace.space_host_required")
-		}
-		s.pinSpaceTaskToHost(ctx, hostMachine, t)
-	}
 	result := dispatchworkspaceadapt.Resolve(dispatchworkspaceadapt.Record{
 		CallerSpace: caller, SpaceDir: spaceDir, Cwd: cwd, Workspace: workspace,
 		ForeignSpace: owner.Slug,
@@ -239,6 +233,12 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 		return i18n.Err("assistant-tasks_workspace.space_dir_unknown")
 	default:
 		return i18n.Err("assistant-tasks_workspace.space_system_path")
+	}
+	if owner.Slug != "" {
+		if requested != "" && (!hasMachine || !s.sameMachine(m.ID, hostMachine.ID)) {
+			return i18n.Err("assistant-tasks_workspace.space_host_required")
+		}
+		s.pinSpaceTaskToHost(ctx, hostMachine, t)
 	}
 	switch result.Mode {
 	case "space":

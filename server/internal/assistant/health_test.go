@@ -184,16 +184,21 @@ func TestHealthSpaceTasksAndRefusals(t *testing.T) {
 	}
 }
 
-// What leaves the health space leaves with the user knowing (docs/assistant/health.md "Outbound", #3194): notify_user says there is
-// news, not the news; a hand-off to a coding agent is confirmed on the phone each time; the schedule tools see only
-// the space's own tasks. The assistant's own conversations are as before.
+// Health confirms outward handoffs but a verified request can start in its own work directory.
 func TestHealthSpaceOutbound(t *testing.T) {
 	ctx := context.Background()
 	f := healthHub()
-	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "code-0000-0000", Cwd: "/home/me/src/app", Agent: "claude",
-		Status: proto.StatusIdle, Title: "app"})
-	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "health-agent", Cwd: "/home/me/.persona/health/work", Agent: "claude",
-		Status: proto.StatusIdle, Title: "health Agent"})
+	home := t.TempDir()
+	f.devices[0].DataDir = home + "/" + compat.StateDir
+	if err := os.MkdirAll(f.devices[0].DataDir+"/health/work", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f.devices[0].DataDir, home+"/.persona"); err != nil {
+		t.Fatal(err)
+	}
+	alias := home + "/.persona/health/work"
+	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "code-0000-0000", Cwd: "/home/me/src/app", Agent: "claude", Status: proto.StatusIdle, Title: "app"})
+	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "health-agent", Cwd: "/home/me/.persona/health/work", Agent: "claude", Status: proto.StatusIdle, Title: "health Agent"})
 	s := newTestService(t, f)
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-0000-0000" })
 
@@ -227,7 +232,7 @@ func TestHealthSpaceOutbound(t *testing.T) {
 	}
 
 	attestScheduleOwnerTurn(t, s, f, "server", "sleep-000-0000", "Start an agent in this space")
-	if out, failed := spaceTool(t, s, "sleep-000-0000", "agent_start", `{"machine":"server","cwd":"/home/me/.persona/health/work","prompt":"Read the report"}`); failed || len(f.starts) != 1 || f.starts[0]["cwd"] != "/home/me/.persona/health/work" {
+	if out, failed := spaceTool(t, s, "sleep-000-0000", "agent_start", fmt.Sprintf(`{"machine":"server","cwd":%q,"prompt":"Read the report"}`, alias)); failed || len(f.starts) != 1 || f.starts[0]["cwd"] != alias {
 		t.Fatalf("expected an in-place start without a second confirmation: %s, starts %v", out, f.starts)
 	}
 	attestScheduleOwner(t, s, "server", "sleep-000-0000")

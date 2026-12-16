@@ -4,12 +4,10 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/compat"
-
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -24,8 +22,7 @@ func TestDispatchRefusesAssistantWorkspace(t *testing.T) {
 				if tool == "task_plan" {
 					input = map[string]any{"tasks": []any{args}}
 				}
-				raw, _ := json.Marshal(input)
-				_, err := s.runTool(context.Background(), "server", "conv9", tool, raw)
+				_, err := s.runTool(context.Background(), "server", "conv9", tool, mustJSON(input))
 				var message *i18n.Message
 				if !errors.As(err, &message) || message.Key != "rpc-errors.agent_assistant_workspace" {
 					t.Fatalf("expected readable workspace refusal, got %v", err)
@@ -43,13 +40,10 @@ func TestAutoTaskRefusesAssistantWorkspaceBeforeQueue(t *testing.T) {
 		t.Run(cwd, func(t *testing.T) {
 			s, f := newTaskService(t)
 			f.devices = []Device{{ID: "box", Home: "/home/me", DataDir: "/state", Reachable: true}}
-			args, err := json.Marshal(map[string]any{"tasks": []map[string]any{
+			args := mustJSON(map[string]any{"tasks": []map[string]any{
 				{"title": "Read the source", "prompt": "Read the source", "goal": "Summarize the source", "readonly": true, "cwd": cwd},
 			}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = s.toolTaskPlan(t.Context(), "conv9", args)
+			_, err := s.toolTaskPlan(t.Context(), "conv9", args)
 			var message *i18n.Message
 			if !errors.As(err, &message) || message.Key != "rpc-errors.agent_assistant_workspace" {
 				t.Fatalf("expected a submission error, got %v", err)

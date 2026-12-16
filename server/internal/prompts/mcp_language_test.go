@@ -446,6 +446,11 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
 			t.Fatal(err)
 		}
+		for _, variant := range []MCPTool{tool, SOTATool(name, "")} {
+			if !strings.Contains(variant.Description, "scope=space") && !strings.Contains(string(variant.InputSchema), "scope=space") {
+				t.Errorf("%s lacks space guidance", name)
+			}
+		}
 		scope := schema.Properties["scope"]
 		if scope.Type != "string" || !slices.Equal(scope.Enum, []string{"own", "space", "main", "all"}) || schema.Properties["space"].Type != "string" || slices.Contains(schema.Required, "scope") || slices.Contains(schema.Required, "space") {
 			t.Errorf("%s: invalid optional filters: %s", name, tool.InputSchema)
@@ -481,6 +486,28 @@ func TestTaskReviewSchemaContract(t *testing.T) {
 	for _, lang := range []string{"", "en", "zh-Hans", "ja"} {
 		var schema any
 		tool := Tool("task_review", lang)
+		if !strings.HasPrefix(tool.Description, "Review tasks.") || !strings.Contains(tool.Description, "Rules: persona-work references/task-review.md") {
+			t.Errorf("%s: missing review instructions", lang)
+		}
+		var fields struct {
+			Properties map[string]struct{ Description string }
+		}
+		if err := json.Unmarshal(tool.InputSchema, &fields); err != nil {
+			t.Fatal(err)
+		}
+		props := fields.Properties
+		fallback := "else note"
+		if lang == "ja" {
+			fallback = "他はメモ"
+		}
+		if !strings.Contains(props["note"].Description, fallback) || props["reason"].Description != "one sentence" || props["deadline"].Description != "needs reversible" {
+			t.Errorf("%s: note, reason or deadline guidance lost", lang)
+		}
+		for _, text := range []string{"watch: read-only check", "match_regex=Go RE2", "max_wait_s", "stall_after_s"} {
+			if !strings.Contains(props["evidence"].Description, text) {
+				t.Errorf("%s: missing %q", lang, text)
+			}
+		}
 		if lang == "" {
 			raw, err := json.Marshal(map[string]any{"name": tool.Name, "description": tool.Description, "input_schema": tool.InputSchema})
 			if err != nil {

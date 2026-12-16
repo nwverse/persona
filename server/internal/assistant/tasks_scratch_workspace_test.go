@@ -381,8 +381,12 @@ func TestSpaceWorkspaceMachineSelection(t *testing.T) {
 				t.Fatalf("got %v, want %s", err, key)
 			}
 		}
-		for _, suffix := range []string{"", "/notes"} {
+		for _, suffix := range []string{"", "/notes", "/work/.claude", "/work/CLAUDE.md"} {
 			wantError(plan(`"machine":"host-a","cwd":"/home/me/.persona/tracks/example-space`+suffix+`"`), "space_workdir_required")
+		}
+		bad := PlanTask{Cwd: "/home/me/.persona/tracks/example-space/work", Workspace: &TaskWorkspace{Mode: workspaceScratch}}
+		if err := s.normalizeDispatchWorkspace(ctx, host, chat, &bad); err == nil || bad.Machine != "" || bad.MachinePolicy != "" {
+			t.Fatalf("scratch with cwd: %v, placement=%+v", err, bad)
 		}
 		const target = `"machine":"remote-b","readonly":true,"user_requested":true`
 		wantError(plan(target+`,"workspace":{"none":true}`), "none_requires_cwd")

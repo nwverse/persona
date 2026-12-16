@@ -1,4 +1,4 @@
-{{if .Sota}}Find Persona conversations by title, tags, or last message. Results give IDs in newest activity order and mark this conversation.{{else}}Find Persona chats by title, last message or tag. Newest first with IDs, status and previews. Current chat marked. Set scope=space with a space slug.{{template "shared/mcp_language" .}}{{end}}
+{{if .Sota}}Find chats by title, tag or last message. Newest IDs first. Current chat marked.{{else}}List chats, newest first with IDs, status and previews. Current chat marked.{{template "shared/mcp_language" .}}{{end}}
 
 ```json
 {
@@ -10,11 +10,11 @@
     },
     "tag": {
       "type": "string",
-      "description": "exact tag to match"
+      "description": "exact tag"
     },
     "include_archived": {
       "type": "boolean",
-      "description": "include archived conversations (marked as such)"
+      "description": "include marked archives"
     },
     "former_main": {
       "type": "boolean",
@@ -34,7 +34,8 @@
       ]
     },
     "space": {
-      "type": "string"
+      "type": "string",
+      "description": "slug for scope=space (default scope: own)"
     }
   }
 }

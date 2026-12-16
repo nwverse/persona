@@ -1,4 +1,4 @@
-{{if .Sota}}List scheduled follow-ups and routines with IDs and end times.{{else}}List follow-ups and routines by ID.{{template "shared/mcp_language" .}}{{end}}
+{{if .Sota}}List follow-ups and routines with IDs. Default own. scope=space + slug.{{else}}List follow-ups/routines. Default own. scope=space + space slug.{{template "shared/mcp_language" .}}{{end}}
 
 ```json
 {

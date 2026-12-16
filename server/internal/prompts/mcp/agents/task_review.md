@@ -1,4 +1,4 @@
-evidence.wake_on. persona-work references/task-review.md{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -20,7 +20,7 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
           },
           "url": {
             "type": "string",
-            "description": "Public HTTP(S) or absolute .md/.markdown/.txt (file://) under manager scratch/artifact root/owner .scratch only. Private copy+page or fail."
+            "description": "Public HTTP(S) or abs .md/.markdown/.txt (file://) in manager scratch/artifact root/owner .scratch"
           }
         }
       }
@@ -64,7 +64,7 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
     },
     "quality_defect": {
       "type": "boolean",
-      "description": "substantive_new: missed check/worker fault"
+      "description": "substantive_new: unmet goal/worker fault"
     },
     "checks": {
       "type": "array",
@@ -82,7 +82,7 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
     },
     "note": {
       "type": "string",
-      "description": "{{if eq .Lang "en"}}English rework. 1-sentence reason{{else if eq .Lang `ja`}}rework は日本語の指示、他はメモ。reason は1文{{else}}Chinese rework. 1-sentence reason{{end}}"
+      "description": "{{if eq .Lang "en"}}Rework in English, else note{{else if eq .Lang `ja`}}rework は日本語の指示、他はメモ{{else}}Rework in Chinese, else note{{end}}"
     },
     "outcome": {
       "type": "string",
@@ -93,7 +93,8 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
       "maxLength": 120
     },
     "reason": {
-      "type": "string"
+      "type": "string",
+      "description": "one sentence"
     },
     "evidence_detail": {
       "type": "string",
@@ -110,7 +111,7 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
     "waiting_on": {
       "type": "string",
       "enum": ["someone_else", "external_event", "date"],
-      "description": "parked req. someone_else: prefer wake_on. until max 14d unless date+evidence.target=matching RFC3339 owner decision ID"
+      "description": "parked req. someone_else prefers wake_on. 14d max unless date+evidence.target=RFC3339 owner decision ID"
     },
     "until": {
       "type": "string"
@@ -127,7 +128,7 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
     },
     "prior_decision": {
       "type": "string",
-      "description": "owner/date or none. new_context=Δ"
+      "description": "owner decision/date or none"
     },
     "new_context": {
       "type": "string"
@@ -159,7 +160,7 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
           }
         }
       },
-      "description": "best first. grants_execute=default writes"
+      "description": "best first. grants_execute=writes. can_wait=briefing"
     },
     "cost_of_waiting": {
       "type": "string",
@@ -173,7 +174,7 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
     },
     "deadline": {
       "type": "string",
-      "description": "if reversible. can_wait=briefing"
+      "description": "needs reversible"
     },
     "also_done": {
       "type": "array",
@@ -184,7 +185,7 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
       "type": "boolean",
       "description": "silent"
     },
-    "delivery_review_key": { "type":"string", "description":"redelivery" },
+    "delivery_review_key": { "type":"string", "description":"changed delivery" },
     "user_check": {
       "type": "boolean"
     },
@@ -234,7 +235,7 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
             "stall_after_s": {"type": "integer", "minimum": -1, "maximum": 2592000},
             "trigger": {"type": "string", "enum": ["exit_code", "changed", "match", "match_any", "match_regex"]},
             "exit_code": {"type": "integer", "enum": [0, 1]},
-            "match": {"type": "string", "maxLength": 2048, "description": "{{template "shared/watch_match" .}}"},
+            "match": {"type": "string", "maxLength": 2048},
             "match_any": {"type":"array","items":{"type":"string"}},
             "match_regex": {"type":"string"}
           }
@@ -286,7 +287,7 @@ evidence.wake_on. persona-work references/task-review.md{{template "shared/propo
           }
         }
       },
-      "description": "owner=card ID/needs_user. ready=PR. Group wake_on needs from. reply=exact lark-cli IDs. Read-only RE2 wake: max_wait_s(0=4h)/stall_after_s(same hash,0=90m),-1=off"
+      "description": "owner=card ID/needs_user. ready=PR. Group wake_on needs from. reply=lark-cli IDs. watch: read-only check, match_regex=Go RE2, match={{template "shared/watch_match" .}}. max_wait_s/stall_after_s(same hash): 0=4h/90m,-1=off"
     }
   }
 }

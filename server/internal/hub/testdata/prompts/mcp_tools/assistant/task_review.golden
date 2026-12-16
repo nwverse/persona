@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "evidence.wake_on. persona-work references/task-review.md 方案/建议：开落地子待办或发卡问是否落地。",
+  "description": "Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
   "input_schema": {
     "type": "object",
     "required": [
@@ -23,7 +23,7 @@
             },
             "url": {
               "type": "string",
-              "description": "Public HTTP(S) or absolute .md/.markdown/.txt (file://) under manager scratch/artifact root/owner .scratch only. Private copy+page or fail."
+              "description": "Public HTTP(S) or abs .md/.markdown/.txt (file://) in manager scratch/artifact root/owner .scratch"
             }
           }
         }
@@ -103,7 +103,7 @@
       },
       "quality_defect": {
         "type": "boolean",
-        "description": "substantive_new: missed check/worker fault"
+        "description": "substantive_new: unmet goal/worker fault"
       },
       "checks": {
         "type": "array",
@@ -172,7 +172,7 @@
       },
       "note": {
         "type": "string",
-        "description": "Chinese rework. 1-sentence reason"
+        "description": "Rework in Chinese, else note"
       },
       "outcome": {
         "type": "string",
@@ -186,7 +186,8 @@
         "maxLength": 120
       },
       "reason": {
-        "type": "string"
+        "type": "string",
+        "description": "one sentence"
       },
       "evidence_detail": {
         "type": "string",
@@ -225,7 +226,7 @@
           "external_event",
           "date"
         ],
-        "description": "parked req. someone_else: prefer wake_on. until max 14d unless date+evidence.target=matching RFC3339 owner decision ID"
+        "description": "parked req. someone_else prefers wake_on. 14d max unless date+evidence.target=RFC3339 owner decision ID"
       },
       "until": {
         "type": "string"
@@ -242,7 +243,7 @@
       },
       "prior_decision": {
         "type": "string",
-        "description": "owner/date or none. new_context=Δ"
+        "description": "owner decision/date or none"
       },
       "new_context": {
         "type": "string"
@@ -309,7 +310,7 @@
             }
           }
         },
-        "description": "best first. grants_execute=default writes"
+        "description": "best first. grants_execute=writes. can_wait=briefing"
       },
       "cost_of_waiting": {
         "type": "string",
@@ -323,7 +324,7 @@
       },
       "deadline": {
         "type": "string",
-        "description": "if reversible. can_wait=briefing"
+        "description": "needs reversible"
       },
       "also_done": {
         "type": "array",
@@ -338,7 +339,7 @@
       },
       "delivery_review_key": {
         "type": "string",
-        "description": "redelivery"
+        "description": "changed delivery"
       },
       "user_check": {
         "type": "boolean"
@@ -468,8 +469,7 @@
               },
               "match": {
                 "type": "string",
-                "maxLength": 2048,
-                "description": "字面量子串"
+                "maxLength": 2048
               },
               "match_any": {
                 "type": "array",
@@ -630,7 +630,7 @@
             }
           }
         },
-        "description": "owner=card ID/needs_user. ready=PR. Group wake_on needs from. reply=exact lark-cli IDs. Read-only RE2 wake: max_wait_s(0=4h)/stall_after_s(same hash,0=90m),-1=off"
+        "description": "owner=card ID/needs_user. ready=PR. Group wake_on needs from. reply=lark-cli IDs. watch: read-only check, match_regex=Go RE2, match=字面量子串. max_wait_s/stall_after_s(same hash): 0=4h/90m,-1=off"
       }
     }
   }

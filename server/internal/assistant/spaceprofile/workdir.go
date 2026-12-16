@@ -153,6 +153,13 @@ func judgeInsideSpace(clean, spaceDir string, root WorkdirRoot) WorkdirVerdict {
 	}
 	allowedRoot := pathJoin(spaceDir, root.workdirRoot)
 	if isSameOrDescendant(clean, allowedRoot) {
+		// Check relative components after matching either state directory name.
+		for _, part := range strings.Split(strings.TrimPrefix(clean, spaceDir+"/"), "/") {
+			switch strings.ToLower(part) {
+			case ".space", ".claude", ".agents", "claude.md", "agents.md", "space.md":
+				return WorkdirVerdictRejectOutsideSpaceWorkdir()
+			}
+		}
 		return WorkdirVerdictAllow()
 	}
 	return WorkdirVerdictRejectOutsideSpaceWorkdir()

@@ -1,6 +1,6 @@
 {
   "name": "list_followups",
-  "description": "List follow-ups and routines by ID.",
+  "description": "List follow-ups/routines. Default own. scope=space + space slug.",
   "input_schema": {
     "type": "object",
     "properties": {

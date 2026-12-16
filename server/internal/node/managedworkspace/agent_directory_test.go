@@ -33,3 +33,42 @@ func TestAgentDirectoryStateAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentDirectoryMissingSuffix(t *testing.T) {
+	state := filepath.Join(t.TempDir(), ".persona")
+	work := filepath.Join(state, "tracks", "space-a", "work")
+	if err := os.MkdirAll(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(work, "dangling")
+	if err := os.Symlink(filepath.Join("..", "notes", "future"), link); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(filepath.Separator)
+	for _, path := range []string{link, link + sep, link + sep + "sub", work + sep + "missing" + sep + ".." + sep + "notes"} {
+		if _, err := resolveAgentDirectory(path); err == nil {
+			t.Errorf("resolved unsafe suffix %q", path)
+		}
+		if _, _, blocked := CheckAgentDirectory(path, state, state); !blocked {
+			t.Errorf("allowed %q", path)
+		}
+	}
+	if _, _, blocked := CheckAgentDirectory(work+sep+".."+sep+"notes", state, state); !blocked {
+		t.Fatal("allowed traversal outside work")
+	}
+	if _, _, blocked := CheckAgentDirectory(filepath.Join(work, "new", "sub"), state, state); blocked {
+		t.Fatal("ordinary missing suffix was refused")
+	}
+}
+
+func TestAgentDirectorySpaceBoundaries(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "custom-state")
+	for _, rel := range []string{"health", "health-m-ab12", "tracks/space-a", "tracks/space-ab", "tracks-m-ab12/space-a"} {
+		for child, wantBlocked := range map[string]bool{"": true, "notes/new": true, "work": false, "WoRk/sub": false, "work-old": true, "runners": true} {
+			path := filepath.Join(state, rel, child)
+			if _, _, blocked := CheckAgentDirectory(path, state, state); blocked != wantBlocked {
+				t.Errorf("%s blocked=%v, want %v", path, blocked, wantBlocked)
+			}
+		}
+	}
+}

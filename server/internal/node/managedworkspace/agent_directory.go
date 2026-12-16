@@ -37,12 +37,17 @@ func resolveAgentDirectory(path string) (string, error) {
 		if !os.IsNotExist(err) {
 			return "", err
 		}
-		// A dangling link is not a missing component we can safely append.
-		if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
+		// A trailing separator forces Lstat to follow a directory link on
+		// POSIX. Strip it before deciding that a component is really absent.
+		trimmed := strings.TrimRightFunc(path, func(r rune) bool { return r < 128 && os.IsPathSeparator(uint8(r)) })
+		if trimmed == "" || trimmed == filepath.VolumeName(path) {
 			return "", err
 		}
-		parent, leaf := filepath.Split(strings.TrimRightFunc(path, func(r rune) bool { return r < 128 && os.IsPathSeparator(uint8(r)) }))
-		if parent == path || leaf == "" || leaf == ".." {
+		if _, statErr := os.Lstat(trimmed); !os.IsNotExist(statErr) {
+			return "", err
+		}
+		parent, leaf := filepath.Split(trimmed)
+		if parent == trimmed || leaf == "" || leaf == ".." || (parent == "" && (filepath.IsAbs(path) || filepath.VolumeName(path) != "")) {
 			return "", err
 		}
 		suffix = filepath.Join(leaf, suffix)
@@ -54,7 +59,8 @@ func resolveAgentDirectory(path string) (string, error) {
 }
 
 // protectedSpaceDirectory checks the default layout on the destination,
-// including custom state roots. Only work and its descendants host agents.
+// including custom state roots. The RPC carries no trusted workdir_root,
+// so the node enforces the default work directory even for custom profiles.
 func protectedSpaceDirectory(path string, states ...string) bool {
 	if path == "" {
 		return false
@@ -76,7 +82,7 @@ func protectedSpaceDirectory(path string, states ...string) bool {
 				space = true
 			}
 		}
-		if space && child != "work" {
+		if space && !strings.EqualFold(child, "work") {
 			return true
 		}
 		child = filepath.Base(dir)

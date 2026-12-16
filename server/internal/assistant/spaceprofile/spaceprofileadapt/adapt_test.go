@@ -1,11 +1,14 @@
 package spaceprofileadapt_test
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
 
@@ -122,6 +125,37 @@ func TestSpaceWorkdirRootGuard(t *testing.T) {
 			if cat.JudgeWorkdir(root+suffix).Allows() != allowed {
 				t.Errorf("%s: want allowed=%v", root+suffix, allowed)
 			}
+		}
+	}
+}
+
+func TestCatalogPreservesStateAlias(t *testing.T) {
+	home := t.TempDir()
+	state, alias := filepath.Join(home, compat.StateDir), filepath.Join(home, ".persona")
+	if err := os.MkdirAll(filepath.Join(state, "tracks", "space-a", "work"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(state, alias); err != nil {
+		t.Fatal(err)
+	}
+	var cat spaceprofileadapt.Catalog
+	cat.SetDataDir(filepath.ToSlash(state))
+	cat.AddStateDir(".persona")
+	cat.AddStateDir(compat.StateDir)
+	cat.Add(spaceprofileadapt.Record{Slug: "space-a", DirName: "tracks/space-a"})
+	for _, root := range []string{state, alias} {
+		cwd := filepath.ToSlash(filepath.Join(root, "tracks", "space-a", "work"))
+		if owner, v := cat.JudgeWorkdirForCaller(cwd, "space-a"); owner.Slug != "space-a" || !v.Allows() {
+			t.Errorf("rejected %s: %+v, %v", cwd, owner, v)
+		}
+		if _, v := cat.JudgeWorkdirForCaller(cwd, ""); !v.Rejected() {
+			t.Errorf("main accepted %s", cwd)
+		}
+		if _, v := cat.JudgeWorkdirForCaller(cwd+"/.claude", "space-a"); !v.Rejected() {
+			t.Errorf("accepted control directory under %s", cwd)
+		}
+		if owner, v := cat.JudgeWorkdirForCaller(filepath.ToSlash(filepath.Join(root, "tracks", "space-ab", "work")), "space-a"); owner.Slug != "space-ab" || !v.Rejected() {
+			t.Errorf("prefix collision under %s", root)
 		}
 	}
 }
