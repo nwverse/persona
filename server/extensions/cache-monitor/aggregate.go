@@ -18,12 +18,42 @@ var windows = [...]window{{"1h", time.Hour}, {"24h", 24 * time.Hour}, {"7d", 7 *
 
 const coldInput = 50_000
 
+// lowHitInput is the large-prompt floor for the "static prefix only" failure
+// mode: a request that carries a big history/tool payload but re-reads only a
+// small anchored prefix. Observed on the Seed relay in 2026-12: inputs of
+// 350k-575k tokens with cache_read pinned to the system+tools anchor
+// (16k-29k) and cache_write 0, while the adjacent small turn re-read 380k+.
+const lowHitInput = 100_000
+
+// lowHitRatio is the maximum cache-read share of the cacheable prompt that a
+// low-hit large request may show. 0.2 stays far below the ~0.99 share of a
+// healthy continuation and well above the ~0.05-0.07 observed breakage.
+const lowHitRatio = 0.2
+
 type metrics struct {
 	steps, input, write, read, cold, coldInput int64
+	lowHit, lowHitInput                        int64
 }
 
 func addCount(a, b int64) int64 {
 	return a + min(b, math.MaxInt64-a)
+}
+
+// lowHitLarge reports a large prompt whose cache read covers only a small
+// fraction of the cacheable input. Unlike cold (which needs a known gap and
+// CacheRead==0), this catches the anchored-prefix break where some tokens are
+// read but the bulk of the history is billed as fresh input and no write is
+// recorded. First requests are included by design; callers that need
+// break-vs-first-turn must combine this with gap/session continuity.
+func lowHitLarge(entry wire.MachineUsageEntry) bool {
+	if entry.Input < lowHitInput {
+		return false
+	}
+	cacheable := entry.Input + entry.CacheRead + entry.CacheWrite
+	if cacheable <= 0 {
+		return false
+	}
+	return float64(entry.CacheRead) < lowHitRatio*float64(cacheable)
 }
 
 func (m *metrics) add(entry wire.MachineUsageEntry, cold bool) {
@@ -34,6 +64,10 @@ func (m *metrics) add(entry wire.MachineUsageEntry, cold bool) {
 	if cold {
 		m.cold++
 		m.coldInput = addCount(m.coldInput, entry.Input)
+	}
+	if lowHitLarge(entry) {
+		m.lowHit++
+		m.lowHitInput = addCount(m.lowHitInput, entry.Input)
 	}
 }
 

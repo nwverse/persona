@@ -41,6 +41,48 @@ func TestWindowsAndColdWakeBoundaries(test *testing.T) {
 	}
 }
 
+func TestLowHitLargeAnchoredPrefix(test *testing.T) {
+	// 2026-12 Seed relay breakage: 353k fresh input, only the 28.6k
+	// system+tools anchor read, zero cache write. Old cold detector missed it
+	// because CacheRead != 0 and GapMs may be absent.
+	anchored := wire.MachineUsageEntry{Input: 353_707, CacheRead: 28_638, CacheWrite: 0}
+	if !lowHitLarge(anchored) {
+		test.Fatal("anchored-prefix large request must be low-hit")
+	}
+	// Healthy continuation: 377k read against ~380k cacheable prompt.
+	warm := wire.MachineUsageEntry{Input: 2_971, CacheRead: 377_032, CacheWrite: 0}
+	if lowHitLarge(warm) {
+		test.Fatal("warm continuation must not be low-hit")
+	}
+	// Large but almost fully read is not low-hit.
+	mostlyCached := wire.MachineUsageEntry{Input: 1_875, CacheRead: 201_706}
+	if lowHitLarge(mostlyCached) {
+		test.Fatal("mostly cached large prompt must not be low-hit")
+	}
+	// Small prompts stay out even at zero read (ordinary first turns).
+	small := wire.MachineUsageEntry{Input: 40_000, CacheRead: 0}
+	if lowHitLarge(small) {
+		test.Fatal("sub-threshold prompt must not be low-hit")
+	}
+	// Zero denominator guard.
+	if lowHitLarge(wire.MachineUsageEntry{}) {
+		test.Fatal("empty entry must not be low-hit")
+	}
+
+	entries := []wire.MachineUsageEntry{
+		{Engine: "claude", AgeMs: 60_000, Input: 353_707, CacheRead: 28_638},
+		{Engine: "claude", AgeMs: 60_000, Input: 2_971, CacheRead: 377_032},
+		{Engine: "claude", AgeMs: 60_000, Input: 574_588, CacheRead: 0},
+	}
+	sample := aggregate(entries, time.Hour)
+	if sample.total.lowHit != 2 {
+		test.Fatalf("low-hit count = %d, want 2: %+v", sample.total.lowHit, sample.total)
+	}
+	if sample.total.lowHitInput != 353_707+574_588 {
+		test.Fatalf("low-hit input = %d", sample.total.lowHitInput)
+	}
+}
+
 func TestLocalizedProtocolViews(test *testing.T) {
 	gap := int64(60000)
 	snapshot := &wire.MachineUsageSnapshot{Truncated: true, Entries: []wire.MachineUsageEntry{
