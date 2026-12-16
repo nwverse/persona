@@ -360,7 +360,7 @@ func TestInboxSettleGroup(t *testing.T) {
 			if tc.change != nil {
 				tc.change(it)
 			}
-			h.Service.noteGroupWhy("lark", map[bool]string{true: "the model is off"}[tc.name == "chatter, no grouping model"])
+			h.Service.inbox.pace.Related("lark", "chat:F1", "1061", tc.name != "chatter, no grouping model") // who related its batches
 			h.settleAndWait()
 			mu.Lock()
 			calls := *n

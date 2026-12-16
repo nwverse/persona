@@ -73,8 +73,13 @@ func TestAdmissionBackoff(t *testing.T) {
 				state, why = inboxcontext.TriageFailed, "the model failed"
 			}
 		}
-		b.Admitted("plugin:1", state, why, "Bob: hi\n", asked, clock.Now())
+		if state == "" && asked {
+			b.Admitted("plugin:1", "Bob: hi\n", nil, true)() // let in, its row saved
+		} else {
+			b.Held("plugin:1", state, why, asked, clock.Now())
+		}
 	}
+	defer SetClock(clock.Now)()
 	// One collection round a minute for 63 minutes of outage: asked at 0, 1, 2, 4, 8, 16, 32 and 62 minutes.
 	for range 63 {
 		round()
@@ -107,16 +112,16 @@ func TestAdmissionBackoff(t *testing.T) {
 func TestAdmissionCountsOnlyCalls(t *testing.T) {
 	clock := newClock()
 	b := &Book{jitter: func() float64 { return 0.5 }}
-	b.Admitted("plugin:1", inboxcontext.TriageFailed, "500", "", true, clock.Now())
-	b.Admitted("plugin:1", inboxcontext.TriageFailed, "500", "", true, clock.Now()) // fails 2: until +1m
+	b.Held("plugin:1", inboxcontext.TriageFailed, "500", true, clock.Now())
+	b.Held("plugin:1", inboxcontext.TriageFailed, "500", true, clock.Now()) // fails 2: until +1m
 	t1 := clock.Now().Add(59 * time.Second)
 	state, why, held := b.AdmitHeld("plugin:1", t1)
 	if !held {
 		t.Fatal("not held")
 	}
-	b.Admitted("plugin:1", state, why, "", false, clock.Now().Add(61*time.Second)) // the round ends after the hold did
-	b.Admitted("plugin:2", inboxcontext.TriagePaused, "busy", "", true, clock.Now())
-	b.Admitted("plugin:2", inboxcontext.TriageUnconfigured, "no model", "", true, clock.Now())
+	b.Held("plugin:1", state, why, false, clock.Now().Add(61*time.Second)) // the round ends after the hold did
+	b.Held("plugin:2", inboxcontext.TriagePaused, "busy", true, clock.Now())
+	b.Held("plugin:2", inboxcontext.TriageUnconfigured, "no model", true, clock.Now())
 	h, _ := b.held.get("plugin:1")
 	if h.fails != 2 || h.until != clock.Now().Add(time.Minute) {
 		t.Fatalf("a held round counted as a failure: %+v", h)
@@ -127,7 +132,7 @@ func TestAdmissionCountsOnlyCalls(t *testing.T) {
 }
 
 // A failing external routing event is retried 1, 2, 4… minutes later up to the cap; a failure in another stage, or in
-// the same stage after it went through (RouteDone), starts from the least wait again (H2); a call the model never got
+// the same stage after it went through (Route with no error), starts from the least wait again (H2); a call the model never got
 // (no model, a held connection) waits the least without counting.
 func TestRouteBackoff(t *testing.T) {
 	clock := newClock()
@@ -149,7 +154,7 @@ func TestRouteBackoff(t *testing.T) {
 	}
 	b.RouteRetry("event:1", "triage", fail, clock.Now())
 	b.RouteRetry("event:1", "triage", fail, clock.Now())
-	b.RouteDone("event:1", "triage")
+	_, _ = b.Route("event:1", "triage", nil, clock.Now()) // it went through
 	if at := b.RouteRetry("event:1", "triage", fail, clock.Now()); at.Sub(clock.Now()) != RouteLeast {
 		t.Fatalf("a triage failure after triage went through waits %v", at.Sub(clock.Now()))
 	}
@@ -209,7 +214,7 @@ func TestBookMapsAreBounded(t *testing.T) {
 		id := "item:" + strconv.Itoa(i)
 		b.Sorted(id, "Bob: hi\n", clock.Now())
 		b.RouteRetry(id, "triage", errors.New("x"), clock.Now())
-		b.Admitted(id, inboxcontext.TriageFailed, "x", "", true, clock.Now())
+		b.Held(id, inboxcontext.TriageFailed, "x", true, clock.Now())
 	}
 	if b.sorts.len() != maxTracked || b.routed.len() != maxTracked || b.held.len() != maxTracked {
 		t.Fatalf("sizes %d %d %d, want %d", b.sorts.len(), b.routed.len(), b.held.len(), maxTracked)
@@ -228,10 +233,105 @@ func TestBookMapsAreBounded(t *testing.T) {
 		for i := range maxTracked {
 			id := "again:" + strconv.Itoa(i)
 			b.RouteRetry(id, "watch", errors.New("x"), clock.Now())
-			b.RouteDone(id, "watch")
+			_, _ = b.Route(id, "watch", nil, clock.Now()) // it went through
 		}
 	}
 	if len(b.routed.order) > 2*maxTracked+1 || b.routed.len() > maxTracked {
 		t.Fatalf("after churn: order %d, size %d", len(b.routed.order), b.routed.len())
+	}
+}
+
+// Each delivery an external plan makes is a success of its own (N4): after five failed owner deliveries, the owner
+// delivery that goes through ends the run, so the first failure of the FYI delivery after it waits the least, not the
+// cap. A success of one stage leaves another stage's run as it is, so a step that fails after each triage still backs
+// off.
+func TestRouteSuccessEndsItsStagesRun(t *testing.T) {
+	clock, b := newClock(), &Book{jitter: func() float64 { return 0.5 }}
+	fail := errors.New("delivery failed")
+	for range 5 {
+		if _, err := b.Route("event:1", "deliver", fail, clock.Now()); err != fail {
+			t.Fatalf("the error was not passed on: %v", err)
+		}
+	}
+	if retry, err := b.Route("event:1", "deliver", nil, clock.Now()); err != nil || !retry.IsZero() {
+		t.Fatalf("a success: %v %v", retry, err)
+	}
+	if retry, _ := b.Route("event:1", "deliver", fail, clock.Now()); retry.Sub(clock.Now()) != RouteLeast {
+		t.Fatalf("the first failure after a delivery went through waits %v, want %v", retry.Sub(clock.Now()), RouteLeast)
+	}
+	var waits []time.Duration
+	for range 4 {
+		_, _ = b.Route("event:2", "selection", nil, clock.Now())
+		_, _ = b.Route("event:2", "triage", nil, clock.Now())
+		retry, _ := b.Route("event:2", "plan", fail, clock.Now())
+		waits = append(waits, retry.Sub(clock.Now()))
+	}
+	if !slices.Equal(waits, []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute}) {
+		t.Fatalf("a plan that fails after each triage waits %v", waits)
+	}
+}
+
+// Only an item that is held back counts its failures (N5): one a rule tier let in records none, and its admission's
+// commit ends any backoff it had.
+func TestOnlyAHeldItemBacksOff(t *testing.T) {
+	clock, b := newClock(), &Book{jitter: func() float64 { return 0.5 }}
+	b.Held("plugin:1", inboxcontext.TriageFailed, "500", true, clock.Now())
+	b.Held("plugin:1", inboxcontext.TriageFailed, "500", true, clock.Now())
+	b.Admitted("plugin:1", "", nil, false)() // a rule tier let it in, its row saved
+	if _, _, held := b.AdmitHeld("plugin:1", clock.Now()); held {
+		t.Fatal("an item let in by its rule tier is still held")
+	}
+	b.Held("plugin:1", inboxcontext.TriageFailed, "500", true, clock.Now()) // handed in again later, it fails once
+	if _, _, held := b.AdmitHeld("plugin:1", clock.Now().Add(10*time.Second)); held {
+		t.Fatal("its first failure after it was let in waits: the earlier ones still count")
+	}
+	_ = b.Admitted("plugin:2", "Bob: hi\n", nil, true) // answered, but the row failed: nothing counts
+	if _, ok := b.sorts.get("plugin:2"); ok {
+		t.Fatal("an admission whose row failed counts as a sort")
+	}
+}
+
+// How far the grouping model read is kept per conversation (N6): a batch the rules related in one group leaves
+// another's as it was, a newer message than the model's last batch is not read by it, nor is one a later rules batch
+// reached, nor one at an unreadable position.
+func TestModelReadIsPerConversation(t *testing.T) {
+	b := &Book{}
+	b.Related("lark", "chat:A", "100", true)
+	b.Related("lark", "chat:B", "200", false) // B's batch went by rules
+	a, other := b.ModelRead("lark", "chat:A"), b.ModelRead("lark", "chat:B")
+	for pos, want := range map[string]bool{"99": true, "100": true, "101": false, "om_1": false} {
+		if a(pos) != want {
+			t.Errorf("chat A at %s: %v, want %v", pos, a(pos), want)
+		}
+	}
+	if other("150") {
+		t.Error("a conversation only the rules related reads as the model's")
+	}
+	b.Related("lark", "chat:A", "120", false) // the model is off: the next batch goes by rules
+	if a := b.ModelRead("lark", "chat:A"); a("110") || !a("99") {
+		t.Error("a batch the rules related after the model's reads as the model's, or the model's earlier one no more")
+	}
+	b.Related("lark", "chat:A", "150", true) // the model is back
+	if a := b.ModelRead("lark", "chat:A"); a("110") || !a("130") {
+		t.Error("the rules' batch before the model's last one reads as the model's")
+	}
+}
+
+// Unpace turns the admission and routing backoffs off, for a replay of the Inbox before them.
+func TestUnpace(t *testing.T) {
+	clock, b := newClock(), &Book{jitter: func() float64 { return 0.5 }}
+	for range 3 {
+		b.Held("plugin:1", inboxcontext.TriageFailed, "500", true, clock.Now())
+		b.RouteRetry("event:1", "triage", errors.New("x"), clock.Now())
+	}
+	restore := Unpace()
+	_, _, held := b.AdmitHeld("plugin:1", clock.Now())
+	retry := b.RouteRetry("event:1", "triage", errors.New("x"), clock.Now())
+	restore()
+	if held || retry.Sub(clock.Now()) != RouteLeast {
+		t.Fatalf("unpaced: held %v, retry in %v", held, retry.Sub(clock.Now()))
+	}
+	if _, _, held := b.AdmitHeld("plugin:1", clock.Now()); !held {
+		t.Fatal("restore did not bring the backoff back")
 	}
 }

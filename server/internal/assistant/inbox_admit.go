@@ -140,7 +140,6 @@ func (s *Service) admit(ctx context.Context, batch *inboxBatch, todo []*InboxIte
 	b.mu.Lock()
 	for i, it := range todo {
 		v := verdicts[i]
-		b.pace.Admitted(it.ID, v.state, v.why, v.seen, v.asked, triagepace.Now()) // a held one was no call: it counts nothing
 		fallback := b.ruleTier(it)
 		switch {
 		case v.state == triageExcluded:
@@ -155,6 +154,7 @@ func (s *Service) admit(ctx context.Context, batch *inboxBatch, todo []*InboxIte
 		case v.state != triageBehind && fallback != "":
 			it.Tier, it.Reason, it.ResponseTier = fallback, b.byRules(), ""
 		default:
+			b.pace.Held(it.ID, v.state, v.why, v.asked, triagepace.Now()) // a held one was no call: it counts nothing
 			src := batch.from[it.ID]
 			x := held[src]
 			x.Waiting++
@@ -180,7 +180,7 @@ func (s *Service) admit(ctx context.Context, batch *inboxBatch, todo []*InboxIte
 		b.items[it.ID] = it
 		w := newWrite(it)
 		b.settle(w)
-		in = append(in, w)
+		w.paced, in = b.pace.Admitted(it.ID, v.seen, it.Lark, v.state == ""), append(in, w) // once its row is saved
 	}
 	in = b.reconcileAdmittedExternalEntityStateLocked(in, rc, time.Now())
 	changed := s.recordHeld(batch, held)

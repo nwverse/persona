@@ -175,11 +175,11 @@ func settleLater(anchor, contextText, last, start, settledOf string, msgs []Sett
 // SettleConcernsOwner says whether what came after an event (past its settle floor, and past seen, the newest position
 // the model was last asked about; "" none) concerns the owner, so that a recheck asks the model whether the event is
 // over: in a direct chat any such message; in a group the owner's own, one from whoever wrote the event's messages, one
-// that replies to or sits in the thread of them or of the owner's messages (following a chain of replies), or one
-// named finds the owner's name in. others makes every later message count, for a group whose new messages no grouping
-// model reads (it would not see a third party close the event). Anything else is the group's own talk: the event keeps
-// its grade and no model is asked.
-func SettleConcernsOwner(anchor, contextText, last, start, settledOf, seen string, group, others bool, msgs []SettleMessage, named func(string) bool) bool {
+// that replies to or sits in the thread of them or of the owner's messages (following a chain of replies), one named
+// finds the owner's name in, or one no grouping model read: read says whether one read the message at a position (nil:
+// none reads this group's batches), and a message it did not read counts, since it would not see a third party close
+// the event. Anything else is the group's own talk: the event keeps its grade and no model is asked.
+func SettleConcernsOwner(anchor, contextText, last, start, settledOf, seen string, group bool, read func(pos string) bool, msgs []SettleMessage, named func(string) bool) bool {
 	ours, later := settleLater(anchor, contextText, last, start, settledOf, msgs)
 	askers := map[string]bool{}
 	for _, m := range msgs {
@@ -198,18 +198,19 @@ func SettleConcernsOwner(anchor, contextText, last, start, settledOf, seen strin
 		if seen != "" && !PositionAfter(m.pos, seen) {
 			continue
 		}
-		if !group || others || m.mine || askers[m.sender] || targeted || named(m.text) {
+		if !group || read == nil || !read(m.pos) || m.mine || askers[m.sender] || targeted || named(m.text) {
 			return true
 		}
 	}
 	return false
 }
 
-// The notes the Lark plugin ends a context line with, and how it writes the owner and an @ of the owner: matched,
-// never shown.
+// The notes the Lark plugin ends a context message with, the time a message starts with ("[MM-DD hh:mm] " from the
+// plugin, an RFC 3339 one from lark-cli), and how they write the owner and an @ of the owner: matched, never shown.
 var (
 	contextNoteRe = lazyre.New(`\(id=([^,()\s]+)((?:,[^,()]*)*)\)\s*$`)
 	replyNoteRe   = lazyre.New(`^\s*(?:回复|话题)\s+(\S+)$`) // i18n-ignore: the connector's own words, matched, never shown
+	contextTimeRe = lazyre.New(`^\[(?:\d{2}-\d{2} \d{2}:\d{2}|\d{4}-\d{2}-\d{2}T[^\]\s]*)\] `)
 )
 
 const (
@@ -241,32 +242,60 @@ func KnownReadError(code string) string {
 	return assistantwire.ReadFailed
 }
 
-// AddressesOwner says whether a line of fresh (lines of contextText new since the item was last sorted) is aimed at
-// the owner by the conversation's own notes: it replies to, or sits in the topic of, a message the owner wrote in
-// contextText (the Lark plugin's "(id=…, 回复 …, 话题 …)"; the owner's lines are the ones whose sender is 我), or its
-// sender's note says it @s the owner (我 in "（@了我）").
+// AddressesOwner says whether a message with a line in fresh (lines of contextText new since the item was last sorted)
+// is aimed at the owner by the conversation's own notes: it replies to, or sits in the topic of, a message the owner
+// wrote in contextText or one in a chain of replies under such a message (the Lark plugin's "(id=…, 回复 …, 话题 …)" at
+// the end of a message, which may span lines; the owner's messages are the ones whose sender is 我), or its sender's
+// note says it @s the owner (我 in "（@了我）", before the plugin's "：" or lark-cli's ": ").
 func AddressesOwner(contextText, fresh string) bool {
 	if strings.TrimSpace(fresh) == "" {
 		return false
 	}
-	mine := map[string]bool{}
-	for _, line := range strings.Split(contextText, "\n") {
-		if id, _ := contextNote(line); id != "" && ownLine(line) {
-			mine[id] = true
-		}
-	}
+	isFresh := map[string]bool{}
 	for _, line := range strings.Split(fresh, "\n") {
-		if sender, _, ok := strings.Cut(stripTime(line), senderColon); ok && strings.Contains(sender, atOwnerNote) {
+		isFresh[line] = true
+	}
+	ours := map[string]bool{} // the owner's messages and the replies chained under them
+	for _, msg := range contextMessages(contextText) {
+		id, targets := contextNote(msg[len(msg)-1])
+		isNew := slices.ContainsFunc(msg, func(line string) bool { return isFresh[line] })
+		targeted := slices.ContainsFunc(targets, func(t string) bool { return ours[t] })
+		if isNew && (targeted || strings.Contains(contextSender(msg[0]), atOwnerNote)) {
 			return true
 		}
-		_, targets := contextNote(line)
-		for _, t := range targets {
-			if mine[t] {
-				return true
-			}
+		if id != "" && (targeted || ownLine(msg[0])) {
+			ours[id] = true
 		}
 	}
 	return false
+}
+
+// contextMessages is contextText's messages, each its lines that say something: a line that starts with a time starts
+// a message, and a line without one goes on the message before it when that one started with a time (else it is a
+// message of its own).
+func contextMessages(contextText string) [][]string {
+	var out [][]string
+	for _, line := range strings.Split(contextText, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if n := len(out); n > 0 && !contextTimeRe.MatchString(line) && contextTimeRe.MatchString(out[n-1][0]) {
+			out[n-1] = append(out[n-1], line)
+			continue
+		}
+		out = append(out, []string{line})
+	}
+	return out
+}
+
+// contextSender is who a message's first line says wrote it, with the notes after the name: what comes before its
+// first colon (the plugin's "：" or lark-cli's ":"), its time left out.
+func contextSender(line string) string {
+	rest := stripTime(line)
+	if i := strings.IndexAny(rest, ":"+senderColon); i >= 0 {
+		return rest[:i]
+	}
+	return ""
 }
 
 // contextNote is a context line's own id and the messages its note says it replies to or sits in the topic of.

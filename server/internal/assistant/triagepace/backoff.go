@@ -1,10 +1,12 @@
 package triagepace
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // The backoffs of failed asks. Admission: a new item the hub holds back because the model failed on it and it has no
@@ -43,50 +45,86 @@ func Backoff(fails int, least, most time.Duration, jitter float64) time.Duration
 	return min(wait+time.Duration((jitter-0.5)*0.2*float64(wait)), most)
 }
 
+// unpaced turns the admission and routing backoffs off (Unpace).
+var unpaced atomic.Bool
+
+// Unpace turns the backoffs of held-back new items and of external routing events off until restore is called: every
+// held item is asked again every round and a failed routing event is tried again RouteLeast later, as the Inbox did
+// before them, so a replay can measure the two side by side. For tests, like SetClock.
+func Unpace() (restore func()) {
+	prev := unpaced.Swap(true)
+	return func() { unpaced.Store(prev) }
+}
+
 // AdmitHeld says whether held-back new item id still waits out the backoff of its failed asks at now, with the last
 // failure's state and words, which the hub keeps showing for it (GET /api/v1/inbox triage) meanwhile.
 func (b *Book) AdmitHeld(id string, now time.Time) (state, why string, held bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h, ok := b.held.get(id)
-	if !ok || !now.Before(h.until) {
+	if !ok || !now.Before(h.until) || unpaced.Load() {
 		return "", "", false
 	}
 	return h.state, h.why, true
 }
 
-// Admitted records how asking the model about new item id went at now: asked says the model was called, seen is the
-// conversation it was given. An answer (state "") ends its backoff and is the item's first sort (Sorted); a failed or
-// slow call (inboxcontext.TriageFailed, TriageTimeout) is asked again the next round the first time in a row, then
-// waits AdmitLeast, doubling up to AdmitMost. Anything that made no call (the item was held by its backoff, no model,
-// a held connection) changes nothing.
-func (b *Book) Admitted(id, state, why, seen string, asked bool, now time.Time) {
+// Held records that new item id is held back after the model was asked about it at now (asked; one held by its
+// backoff, or with no model or a held connection, made no call and changes nothing) and failed or was too slow
+// (inboxcontext.TriageFailed, TriageTimeout): it is asked again the next round the first time in a row, then waits
+// AdmitLeast, doubling up to AdmitMost. Only an item that is held back counts: one a rule tier let in is not.
+func (b *Book) Held(id, state, why string, asked bool, now time.Time) {
+	if !asked || state != inboxcontext.TriageFailed && state != inboxcontext.TriageTimeout {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	switch {
-	case !asked:
-	case state == "":
+	h, _ := b.held.get(id)
+	h = fail(h, now, AdmitMost, "", state, why)
+	h.until = now // the first failure in a row: the next round asks again
+	if h.fails > 1 {
+		h.until = now.Add(Backoff(h.fails-1, AdmitLeast, AdmitMost, b.draw()))
+	}
+	b.held.put(id, h)
+}
+
+// Admitted is the commit of new item id's admission, run once its row is saved: its backoff ends, and when sorted (the
+// model answered about seen, the conversation it was given; lark the item's Lark details) that is its first sort
+// (Sort). Admitted by a rule tier or unsorted, it records no sort.
+func (b *Book) Admitted(id, seen string, lark *assistantwire.InboxLark, sorted bool) (commit func()) {
+	sort := b.Sort(id, seen, lark)
+	return func() {
+		b.mu.Lock()
 		b.held.del(id)
-		b.sorts.put(id, sorting{at: now, lines: hashLines(seen)})
-	case state == inboxcontext.TriageFailed || state == inboxcontext.TriageTimeout:
-		h, _ := b.held.get(id)
-		h = fail(h, now, AdmitMost, "", state, why)
-		h.until = now // the first failure in a row: the next round asks again
-		if h.fails > 1 {
-			h.until = now.Add(Backoff(h.fails-1, AdmitLeast, AdmitMost, b.draw()))
+		b.mu.Unlock()
+		if sorted {
+			sort()
 		}
-		b.held.put(id, h)
 	}
 }
 
-// RouteRetry is when external routing event key is tried again after it failed at now in stage (selection, watch,
-// triage, plan, deliver) with err: RouteLeast after the first failure in a row of that stage, doubling up to
-// RouteMost. A failure in another stage than the last one starts a run of its own, and a call the model never got (no
-// model set up, a held connection) waits RouteLeast without counting.
+// Route records how stage (selection, watch, triage, plan, deliver, or a later step's own name) of external routing
+// event key went at now and passes err on, with when to try the event again after a failure. A success ends a run of
+// failures of that stage, so its next failure waits RouteLeast again (each delivery a plan makes is a success of its
+// own). A failure waits RouteLeast after the first in a row of its stage, doubling up to RouteMost; one in another
+// stage than the last starts a run of its own, and a call the model never got (no model set up, a held connection)
+// waits RouteLeast without counting.
+func (b *Book) Route(key, stage string, err error, now time.Time) (retry time.Time, _ error) {
+	if err == nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if h, ok := b.routed.get(key); ok && h.stage == stage {
+			b.routed.del(key)
+		}
+		return time.Time{}, nil
+	}
+	return b.RouteRetry(key, stage, err, now), err
+}
+
+// RouteRetry is Route for a failure: when external routing event key is tried again after err at now in stage.
 func (b *Book) RouteRetry(key, stage string, err error, now time.Time) time.Time {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if ai.IsNotConfigured(err) || ai.IsPaused(err) {
+	if ai.IsNotConfigured(err) || ai.IsPaused(err) || unpaced.Load() {
 		return now.Add(RouteLeast)
 	}
 	h, _ := b.routed.get(key)
@@ -96,13 +134,39 @@ func (b *Book) RouteRetry(key, stage string, err error, now time.Time) time.Time
 	return h.until
 }
 
-// RouteDone records that stage of external routing event key went through: a later failure of that stage starts
-// again from RouteLeast.
-func (b *Book) RouteDone(key, stage string) {
+// readTo is how far the grouping model and the rules related a group conversation: the newest position of the last
+// batch the model related and of the last one the rules did, and gap, the newest position of a batch the rules related
+// before the model's last one ("" none).
+type readTo struct{ model, rules, gap string }
+
+// Related records that a batch of group conversation thread of connector, through position last, was related by the
+// grouping model (byModel) or else by rules (the connector's fallback, structural grouping, or none: a batch withheld
+// or waiting for the model).
+func (b *Book) Related(connector, thread, last string, byModel bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if h, ok := b.routed.get(key); ok && h.stage == stage {
-		b.routed.del(key)
+	r, _ := b.groups.get(connector + "\x00" + thread)
+	switch {
+	case !byModel:
+		r.rules = last
+	case r.rules != "" && !inboxcontext.PositionAfter(r.rules, last):
+		r.model, r.gap = last, r.rules // the rules' batches came before this one
+	default:
+		r.model = last
+	}
+	b.groups.put(connector+"\x00"+thread, r)
+}
+
+// ModelRead is whether the grouping model read the message at a position of group conversation thread of connector:
+// it is at or before the model's last batch and after any batch the rules related before that. A message newer than
+// the model's last batch, in a batch the rules related, or at an unreadable position was not read by it.
+func (b *Book) ModelRead(connector, thread string) func(pos string) bool {
+	b.mu.Lock()
+	r, _ := b.groups.get(connector + "\x00" + thread)
+	b.mu.Unlock()
+	return func(pos string) bool {
+		return decimal(pos) && decimal(r.model) && !inboxcontext.PositionAfter(pos, r.model) &&
+			(r.gap == "" || decimal(r.gap) && inboxcontext.PositionAfter(pos, r.gap))
 	}
 }
 

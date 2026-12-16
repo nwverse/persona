@@ -5,24 +5,29 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/triagepace"
 )
 
 // A synthetic day of an owner's Inbox, replayed twice through the assistant's own Inbox (InboxCollected: triage,
-// admission of a plugin's new items, the recheck of open "Needs you" items) with a model that counts its calls and the
-// pacing's fake clock: once with the pacing off for triage (inbox.triage_cooldown_minutes 0, which asks about every
-// change as the Inbox did before) and the recheck every 20 minutes as before, once with the defaults. What is aimed at
-// the owner is decided by the day's generator (a direct message, an @ of the owner with or without a position, the
-// owner's name or an alias in any width, a reply to or in the topic of the owner's own message, a review request), not
-// by the rules under test; each must reach the model in the round it arrives. The old recheck and admission are
-// counted from the same rounds and reads (the recheck asked about any newer message, the admission asked every held
-// item every round). The model is down from 13:00 to 14:00.
+// admission of a plugin's new items, the grouping of a group chat's batches into events, the recheck of open "Needs
+// you" items) with a model that counts its calls and the pacing's fake clock: once as the Inbox asked before the
+// pacing (inbox.triage_cooldown_minutes 0, which asks about every change; the recheck every 20 minutes; the backoffs of
+// held-back new items off, triagepace.Unpace, so every held item is asked every round), once with the defaults. What
+// is aimed at the owner is decided by the day's generator (a direct message, an @ of the owner with or without a
+// position, the owner's name or an alias in any width, a reply to or in the topic of the owner's own message, a review
+// request), not by the rules under test; each must reach the model in the round it arrives. The old recheck is counted
+// from the same reads (it asked whenever a newer message than the one it last asked about was there), per event. The
+// model is down from 13:00 to 14:00.
 
-// replayConvo is one conversation of the day and how it talks.
+// replayConvo is one conversation of the day and how it talks; a grouped one's messages are related to events by the
+// grouping model, and its open "Needs you" events are rechecked.
 type replayConvo struct {
 	name, source, kind string
-	group              bool
+	group, grouped     bool
 	perHour            float64
 	from, to           int // hours
 	atMe, named, reply float64
@@ -45,6 +50,8 @@ var day = []replayConvo{
 	{name: "plugin-1", source: "plugin", kind: "comment", perHour: 0.5, from: 13, to: 17, start: 13},
 	{name: "plugin-2", source: "plugin", kind: "comment", perHour: 0.5, from: 13, to: 17, start: 13},
 	{name: "plugin-3", source: "plugin", kind: "comment", perHour: 0.5, from: 9, to: 12, start: 9},
+	{name: "standup", source: groupSource, kind: "group", group: true, grouped: true, perHour: 6, from: 9, to: 19, atMe: 0.04,
+		named: 0.03, reply: 0.05, mine: 0.06},
 }
 
 // replayMsg is one message of the day; aimed says the generator made it aimed at the owner.
@@ -99,10 +106,15 @@ func replayMessages() []replayMsg {
 	return out
 }
 
-// replayCount is what one replay counted.
+// replayCount is what one replay counted: the triage calls with the model up and down, the admission calls, the
+// recheck calls of direct chats and of the grouped chat (and how many the old rule would have made on the same reads),
+// the grouping calls, the messages aimed at the owner and those not sorted in the round they came, and the reads of
+// direct and grouped chats.
 type replayCount struct {
-	triage, triageOutage, admission, recheck, oldRecheck, oldAdmission, aimed, late, reads int
-	lateWhy                                                                                []string
+	triage, triageOutage, admission, group, aimed, late    int
+	recheckDM, recheckGroup, oldRecheckDM, oldRecheckGroup int
+	readsDM, readsGroup                                    int
+	lateWhy                                                []string
 }
 
 func replay(t *testing.T, s settings) replayCount {
@@ -112,39 +124,67 @@ func replay(t *testing.T, s settings) replayCount {
 	outageFrom, outageTo := dayStart.Add(13*time.Hour), dayStart.Add(14*time.Hour)
 	var convs []*convo
 	for _, c := range day {
-		if c.source == "lark" {
+		switch {
+		case c.grouped:
+			convs = append(convs, e.groupedChat(c.name))
+		case c.source == "lark":
 			convs = append(convs, e.larkChat(c.name, c.kind, c.group))
-		} else {
+		default:
 			convs = append(convs, e.thread(c.source, c.name, c.kind, ""))
 		}
 	}
 	aimed := map[string]bool{}
 	tokenConvo := map[string]int{}
 	ownLast := map[int]string{}
+	var aimedMu sync.Mutex // the model reads aimed while the Inbox's passes run
+	isAimed := func(text string) bool {
+		aimedMu.Lock()
+		defer aimedMu.Unlock()
+		for _, tok := range tokenRe.FindAllString(text, -1) {
+			if aimed[tok] {
+				return true
+			}
+		}
+		return false
+	}
 	e.model.set(func(m *model) {
 		m.tier = func(user string) string {
-			for _, tok := range tokenRe.FindAllString(user, -1) {
-				if aimed[tok] {
-					return "action"
-				}
+			if isAimed(user) {
+				return "action"
 			}
 			return "fyi"
 		}
+		m.relate = func(user string) string {
+			for _, c := range convs {
+				if c.grouped && strings.Contains(user, c.thread) {
+					return c.relateAnswer(isAimed)
+				}
+			}
+			return "{}"
+		}
 	})
-	// The old recheck asked about any message newer than the last one it asked about.
+	// The old recheck asked about an event whenever a message newer than the last one it asked about was there.
 	var count replayCount
-	oldSeen := map[*convo]string{}
+	oldSeen := map[string]string{}
 	e.hub.onRead = func(c *convo, anchor string) {
 		newest, after := "", false
-		for _, m := range c.around() {
+		for _, m := range c.aroundOf(anchor, 5) {
 			if after {
 				newest = m.Pos
 			}
 			after = after || m.ID == anchor
 		}
-		if newest != "" && newest != oldSeen[c] {
-			oldSeen[c] = newest
-			count.oldRecheck++
+		key := c.thread + "\x00" + anchor
+		if !c.grouped {
+			key = c.thread // a direct chat is one item: its anchor moves with it
+		}
+		if newest != "" && newest != oldSeen[key] {
+			oldSeen[key] = newest
+			if c.grouped {
+				count.oldRecheckGroup++
+			} else {
+				count.oldRecheckDM++
+			}
 		}
 	}
 	var rounds []time.Duration
@@ -181,15 +221,16 @@ func replay(t *testing.T, s settings) replayCount {
 				ownLast[m.convo] = id
 			}
 			if m.aimed {
+				aimedMu.Lock()
 				aimed[tok] = true
+				aimedMu.Unlock()
 				urgent = append(urgent, tok)
 			}
 		}
 		e.model.set(func(m *model) { m.down = !now.Before(outageFrom) && now.Before(outageTo) })
 		for i, c := range convs {
 			if day[i].source == "plugin" && c.last > 0 && !e.stored(c) {
-				count.oldAdmission++ // the old admission asked every held item every round
-				held[now] = append(held[now], i)
+				held[now] = append(held[now], i) // not let in yet: a call about it this round is its admission
 			}
 		}
 		e.round()
@@ -213,19 +254,40 @@ func replay(t *testing.T, s settings) replayCount {
 			count.triage++
 		}
 	}
-	count.recheck = e.model.recheck
+	for _, c := range e.model.rechecks {
+		if slices.ContainsFunc(c.tokens, func(tok string) bool { return day[tokenConvo[tok]].grouped }) {
+			count.recheckGroup++
+		} else {
+			count.recheckDM++
+		}
+	}
+	count.group = e.model.group
 	e.model.mu.Unlock()
-	count.reads = int(e.hub.reads.Load())
+	e.hub.mu.Lock()
+	for i, c := range convs {
+		if day[i].grouped {
+			count.readsGroup += e.hub.readsOf[c.thread]
+		} else {
+			count.readsDM += e.hub.readsOf[c.thread]
+		}
+	}
+	e.hub.mu.Unlock()
 	return count
 }
 
 func TestReplayDayThroughTheInbox(t *testing.T) {
-	before := replay(t, settings{"inbox_triage_cooldown_minutes": 0, "inbox_recheck_minutes": 20})
+	before := func() replayCount { // as the Inbox asked before the pacing: no cooldown, the old recheck, no backoffs
+		defer triagepace.Unpace()()
+		return replay(t, settings{"inbox_triage_cooldown_minutes": 0, "inbox_recheck_minutes": 20})
+	}()
 	after := replay(t, nil)
 	for _, r := range []replayCount{before, after} {
 		if r.aimed == 0 || r.late != 0 {
 			t.Errorf("%d messages aimed at the owner, %d not sorted in the round they arrived: %s", r.aimed, r.late,
 				strings.Join(r.lateWhy, "; "))
+		}
+		if r.readsGroup == 0 {
+			t.Errorf("the grouped chat's events were never rechecked (%d reads)", r.readsGroup)
 		}
 	}
 	type line struct {
@@ -235,8 +297,9 @@ func TestReplayDayThroughTheInbox(t *testing.T) {
 	lines := []line{
 		{"triage, model up", before.triage, after.triage},
 		{"triage, model down 13-14h", before.triageOutage, after.triageOutage},
-		{"admission of new plugin items", before.oldAdmission, after.admission},
-		{"recheck", before.oldRecheck, after.recheck},
+		{"admission of new plugin items", before.admission, after.admission},
+		{"recheck, direct chats", before.oldRecheckDM, after.recheckDM},
+		{"recheck, grouped chat", before.oldRecheckGroup, after.recheckGroup},
 	}
 	total := line{name: "total"}
 	for _, l := range lines {
@@ -244,11 +307,13 @@ func TestReplayDayThroughTheInbox(t *testing.T) {
 		total.after += l.after
 		t.Logf("%-32s before %4d  after %4d  (%+.0f%%)", l.name, l.before, l.after, pct(l.before, l.after))
 	}
-	t.Logf("%-32s before %4d  after %4d  (%+.0f%%); %d messages aimed at the owner, none late; recheck reads %d → %d; "+
-		"production admission asks before (with backoff already on) %d", total.name, total.before, total.after,
-		pct(total.before, total.after), after.aimed, before.reads, after.reads, before.admission)
-	if after.triage >= before.triage || total.after >= total.before {
-		t.Errorf("no drop: triage %d → %d, total %d → %d", before.triage, after.triage, total.before, total.after)
+	t.Logf("%-32s before %4d  after %4d  (%+.0f%%); %d messages aimed at the owner, %d and %d late", total.name,
+		total.before, total.after, pct(total.before, total.after), after.aimed, before.late, after.late)
+	t.Logf("grouping calls (not paced, the same in both) %d and %d; recheck reads of direct chats %d → %d, of the "+
+		"grouped chat %d → %d", before.group, after.group, before.readsDM, after.readsDM, before.readsGroup, after.readsGroup)
+	if after.triage >= before.triage || after.recheckGroup >= before.oldRecheckGroup || total.after >= total.before {
+		t.Errorf("no drop: triage %d → %d, grouped recheck %d → %d, total %d → %d", before.triage, after.triage,
+			before.oldRecheckGroup, after.recheckGroup, total.before, total.after)
 	}
 }
 

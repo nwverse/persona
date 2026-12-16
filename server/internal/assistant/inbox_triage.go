@@ -50,7 +50,7 @@ func (s *Service) triageInbox(ctx context.Context) {
 	if !b.triaging.TryLock() {
 		return
 	}
-	now, cooldown, owner := triagepace.Now(), triagepace.Cooldown(s.settings(ctx).InboxPaceSettings), append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...)
+	now, cooldown, owner, rules := triagepace.Now(), triagepace.Cooldown(s.settings(ctx).InboxPaceSettings), append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...), strings.TrimSpace(s.inboxConfig(ctx).Rules) != ""
 	b.mu.Lock()
 	var todo, stale, ruled []*InboxItem
 	var kept []*inboxWrite
@@ -69,12 +69,12 @@ func (s *Service) triageInbox(ctx context.Context) {
 				}
 				continue
 			}
-			move := triagepace.NewMove(it.Kind, it.Preview, it.Context, it.Last, it.TriagedAt).Lark(it.Lark).MailDirect(it.Mail != nil && it.Mail.Direct)
+			move := triagepace.NewMove(it.Kind, it.Preview, it.Context, it.Last, it.TriagedAt).Lark(it.Lark).MailDirect(it.Mail != nil && it.Mail.Direct).Graded(it.Tier, rules || strings.TrimSpace(it.Rules) != "")
 			if step := b.pace.Triage(it.ID, move.Rule(b.ruleTier(it), it.Connector != nil && it.Connector.RuleTier == "").Pending(it.RuleOf != ""), owner, cooldown, now); step.Keeps() {
 				w := beginWrite(it) // a group's FYI or noise: the grade stands by rule, saved as a sort is, with no model
 				it.TriagedAt, it.RuleOf = it.Last, ""
 				b.settle(w)
-				kept = append(kept, w)
+				w.paced, kept = b.pace.Keep(it.ID, move), append(kept, w) // the pacing counts it once the row is saved
 			} else if step.Asks() { // else it waits out its cooldown: a pass after that asks
 				todo = append(todo, it)
 			}
@@ -123,9 +123,10 @@ func (s *Service) triageInbox(ctx context.Context) {
 	}()
 }
 
-// WaitInbox waits for s's background triage, admission and settle passes started so far: a test that drives the Inbox
-// from outside the package (InboxCollected) reads what they did after it.
+// WaitInbox waits for s's background grouping, triage, admission and settle passes started so far: a test that drives
+// the Inbox from outside the package (InboxCollected) reads what they did after it.
 func WaitInbox(s *Service) {
+	s.inbox.grouping.wg.Wait() // the batches being related, which may sort and save items too
 	for _, pass := range []*sync.Mutex{&s.inbox.triaging, &s.inbox.admitting, &s.inbox.settling} {
 		pass.Lock()
 		pass.Unlock() //nolint:staticcheck // waiting for the pass
@@ -177,7 +178,7 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 		}
 		return nil
 	case v.state == "":
-		b.pace.Sorted(it.ID, v.seen, triagepace.Now()) // committed: the cooldown counts from here, and these lines are seen
+		w.paced = b.pace.Sort(it.ID, v.seen, it.Lark) // once saved: the cooldown counts from then, and these lines are seen
 		if !keepsWords(it) && (it.TitleBy != TitleByAssistant || it.TriagedAt != last) {
 			it.Summary = v.summary
 		}

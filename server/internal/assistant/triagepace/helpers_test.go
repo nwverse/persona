@@ -81,6 +81,7 @@ func pass(b *Book, model *fakeModel, threads []*thread, owner []string, cooldown
 		}
 		switch step := b.Triage(t.id, t.asMove(), owner, cooldown, now); {
 		case step.Keeps():
+			b.Keep(t.id, t.asMove())() // its row saved
 			t.sorted = t.pos
 		case step.Asks():
 			seen := t.context

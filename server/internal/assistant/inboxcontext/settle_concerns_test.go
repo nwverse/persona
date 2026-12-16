@@ -16,8 +16,8 @@ func namesLex(text string) bool { return strings.Contains(strings.ToLower(text),
 
 // The recheck asks the model only when a later message concerns the owner: in a group a reply to the event, a message
 // of whoever wrote it, the owner's own, a reply in a chain under the event or under the owner's message, or one naming
-// the owner; in a direct chat any message; with others (no grouping model reads the group) any message. The group's
-// own talk asks nothing.
+// the owner; in a direct chat any message; with others (no grouping model reads the group) any message, and any message
+// newer than the last batch the grouping model read (readTo; N6). The group's own talk the model read asks nothing.
 func TestSettleConcernsOwner(t *testing.T) {
 	event := msg("m100", "Asker", "@Alex Example can you deploy?", "", false)
 	cases := []struct {
@@ -46,38 +46,66 @@ func TestSettleConcernsOwner(t *testing.T) {
 		{"a third party closes it, no grouping model", true, true, "", []SettleMessage{msg("m101", "Dana", "already deployed, no need", "", false)}, true},
 		{"a third party closes it, the grouping model reads it", true, false, "", []SettleMessage{msg("m101", "Dana", "already deployed, no need", "", false)}, false},
 		{"only what the model saw", true, true, "101", []SettleMessage{msg("m101", "Dana", "ok", "", false)}, false},
+		// N6: what came after the grouping model's last batch is not read by it, whatever it read before.
+		{"a third party closes it after the model's last batch", true, false, "", []SettleMessage{msg("m101", "Dana", "already deployed, no need", "", false)}, true},
+		{"chatter the model read", true, false, "", []SettleMessage{msg("m101", "Bob", "lunch at noon?", "", false)}, false},
 	}
+	readTo := map[string]string{ // the newest position the grouping model read (else every one)
+		"a third party closes it after the model's last batch": "100", "chatter the model read": "101"}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			msgs := append([]SettleMessage{event}, tc.later...)
-			if got := SettleConcernsOwner("m100", "(id=m100)", "100", "", "", tc.seen, tc.group, tc.others, msgs, namesLex); got != tc.want {
+			to := readTo[tc.name]
+			read := func(pos string) bool { return to == "" || PositionAfter(to, pos) || pos == to }
+			if tc.others {
+				read = nil
+			}
+			if got := SettleConcernsOwner("m100", "(id=m100)", "100", "", "", tc.seen, tc.group, read, msgs, namesLex); got != tc.want {
 				t.Fatalf("SettleConcernsOwner = %v, want %v", got, tc.want)
 			}
 		})
 	}
 }
 
-// AddressesOwner reads the Lark plugin's notes: a reply to or in the topic of the owner's own message, and the
-// sender's "@ me" note, among the lines new since the last sort only.
+// AddressesOwner reads the Lark plugin's notes: a reply to or in the topic of the owner's own message or to a reply
+// chained under it, and the sender's "@ me" note, in the messages new since the last sort only (N2: lark-cli's ": ",
+// a chain of replies, a message over several lines).
 func TestAddressesOwner(t *testing.T) {
 	ctx := "飞书群「Team」里的一件事：\n" +
 		"[12-14 09:00] Alice：can someone look (id=om_1)\n" +
 		"[12-14 09:01] 我：I will take the rollout (id=om_2, 回复 om_1)\n" +
 		"[12-14 09:02] Bob：lunch? (id=om_3)\n"
 	for fresh, want := range map[string]bool{
-		"[12-14 09:03] Carol：done on my side (id=om_4, 回复 om_2)":       true,
-		"[12-14 09:03] Carol：following up (id=om_4, 回复 om_3, 话题 om_2)": true,
-		"[12-14 09:03] Carol（@了我）：hi (id=om_4)":                        true,
-		"[12-14 09:03] Carol：replying to Alice (id=om_4, 回复 om_1)":     false,
-		"[12-14 09:03] Carol：plain chatter (id=om_4)":                  false,
+		"[12-14 09:03] Carol：done on my side (id=om_4, 回复 om_2)":                         true,
+		"[12-14 09:03] Carol：following up (id=om_4, 回复 om_3, 话题 om_2)":                   true,
+		"[12-14 09:03] Carol（@了我）：hi (id=om_4)":                                          true,
+		"[12-14 09:03] Carol：replying to Alice (id=om_4, 回复 om_1)":                       false,
+		"[12-14 09:03] Carol：plain chatter (id=om_4)":                                    false,
+		"[2026-12-16T09:03:00Z] ReleaseBot（@了我）: please approve the deploy":              true,
+		"[2026-12-16T09:03:00Z] ReleaseBot: the deploy is out, @了我 is not a sender note": false,
 		"": false,
 	} {
-		if got := AddressesOwner(ctx, fresh); got != want {
+		if got := AddressesOwner(ctx+fresh+"\n", fresh); got != want {
 			t.Errorf("AddressesOwner(%q) = %v, want %v", fresh, got, want)
 		}
 	}
-	if !AddressesOwner("我（10-30 07:58）：在吗 (id=a1)\n", "张三：回你 (id=a2, 回复 a1)") {
+	if !AddressesOwner("我（10-30 07:58）：在吗 (id=a1)\n张三：回你 (id=a2, 回复 a1)\n", "张三：回你 (id=a2, 回复 a1)") {
 		t.Error("the older owner-line form was not read")
+	}
+	chain := ctx + "[12-14 09:03] Carol：checking staging (id=om_4, 回复 om_2)\n"
+	for _, tc := range []struct {
+		name, context, fresh string
+		want                 bool
+	}{
+		{"a reply to a reply to the owner", chain, "[12-14 09:04] Dana：staging passed, go ahead (id=om_5, 回复 om_4)", true},
+		{"a reply to a reply to someone else", chain, "[12-14 09:04] Dana：sure (id=om_5, 回复 om_3)", false},
+		{"a reply to the owner's message over two lines", "[12-14 09:01] 我：two things:\n1. rollout 2. rollback (id=om_2)\n",
+			"[12-14 09:03] Carol：doing #2 now (id=om_3, 回复 om_2)", true},
+		{"a new message over two lines that replies", ctx, "[12-14 09:04] Dana：see\nabove (id=om_5, 回复 om_2)", true},
+	} {
+		if got := AddressesOwner(tc.context+tc.fresh+"\n", tc.fresh); got != tc.want {
+			t.Errorf("%s: AddressesOwner = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

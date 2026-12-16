@@ -226,6 +226,7 @@ func (b *inboxBook) drop(id string) {
 	b.replies.Delete(id)
 	b.telling.Delete(id)
 	b.handingOff.Delete(id)
+	b.pace.Forget(id)
 }
 
 // touched stamps a new per-id parent/done mutation generation under b.mu: a rollback checks its stamp to tell its

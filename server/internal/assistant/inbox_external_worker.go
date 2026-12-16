@@ -119,14 +119,14 @@ func (s *Service) routeReadyExternalInbox(ctx context.Context, store externalInb
 			selWork.WatchOnly = true
 		}
 		selection, err := s.externalSelection(ctx, store, selWork)
-		if err != nil {
-			failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.Key, s.inbox.pace.RouteRetry(ev.Key, "selection", err, now), ev.Plan, false))
+		if retry, err := s.inbox.pace.Route(ev.Key, "selection", err, now); err != nil { // a success ends its stage's run
+			failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.Key, retry, ev.Plan, false))
 			continue
 		}
 		ready.selection = selection
 		if len(selection.Watches()) > 0 && (watchOnly || tier == TierAction || ev.EntityState.IsTerminal()) {
-			if err := s.deliverExternalWatches(ctx, store, now, ev, selection.Watches()); err != nil {
-				failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.Key, s.inbox.pace.RouteRetry(ev.Key, "watch", err, now), ev.Plan, false))
+			if retry, err := s.inbox.pace.Route(ev.Key, "watch", s.deliverExternalWatches(ctx, store, now, ev, selection.Watches()), now); err != nil {
+				failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.Key, retry, ev.Plan, false))
 				continue
 			}
 		}
@@ -389,7 +389,7 @@ func (s *Service) triageExternalInboxBatch(ctx context.Context, store externalIn
 	}
 	var failures []error
 	for i, ev := range group {
-		s.inbox.pace.RouteDone(ev.work.Key, "triage") // answered: a later triage failure of it starts again from the least wait
+		_, _ = s.inbox.pace.Route(ev.work.Key, "triage", nil, now) // answered: a later triage failure starts again from the least wait
 		tier, err := s.externalInboxGate(ctx, store, ev.work, cfg.Visibility)
 		if err != nil {
 			failures = append(failures, err)
@@ -403,13 +403,13 @@ func (s *Service) triageExternalInboxBatch(ctx context.Context, store externalIn
 			selWork := ev.work
 			selWork.WatchOnly = true
 			sel, err := s.externalSelection(ctx, store, selWork)
-			if err != nil {
-				failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.work.Key, s.inbox.pace.RouteRetry(ev.work.Key, "selection", err, now), ev.work.Plan, false))
+			if retry, err := s.inbox.pace.Route(ev.work.Key, "terminal selection", err, now); err != nil {
+				failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.work.Key, retry, ev.work.Plan, false))
 				continue
 			}
 			if len(sel.Watches()) > 0 {
-				if err := s.deliverExternalWatches(ctx, store, now, ev.work, sel.Watches()); err != nil {
-					failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.work.Key, s.inbox.pace.RouteRetry(ev.work.Key, "watch", err, now), ev.work.Plan, false))
+				if retry, err := s.inbox.pace.Route(ev.work.Key, "terminal watch", s.deliverExternalWatches(ctx, store, now, ev.work, sel.Watches()), now); err != nil {
+					failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.work.Key, retry, ev.work.Plan, false))
 					continue
 				}
 			}
@@ -417,8 +417,8 @@ func (s *Service) triageExternalInboxBatch(ctx context.Context, store externalIn
 			continue
 		}
 		plan, err := externalPlanFromVerdict(ev.work, ev.selection, verdicts[i])
-		if err != nil {
-			failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.work.Key, s.inbox.pace.RouteRetry(ev.work.Key, "plan", err, now), nil, false))
+		if retry, err := s.inbox.pace.Route(ev.work.Key, "plan", err, now); err != nil {
+			failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.work.Key, retry, nil, false))
 			continue
 		}
 		// Policy and visibility can change while the model is answering.
@@ -442,8 +442,8 @@ func (s *Service) triageExternalInboxBatch(ctx context.Context, store externalIn
 			continue
 		}
 		if (tier == TierAction || ev.work.EntityState.IsTerminal()) && len(ev.selection.Watches()) > 0 {
-			if err := s.deliverExternalWatches(ctx, store, now, ev.work, ev.selection.Watches()); err != nil {
-				failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.work.Key, s.inbox.pace.RouteRetry(ev.work.Key, "watch", err, now), nil, false))
+			if retry, err := s.inbox.pace.Route(ev.work.Key, "action watch", s.deliverExternalWatches(ctx, store, now, ev.work, ev.selection.Watches()), now); err != nil {
+				failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.work.Key, retry, nil, false))
 				continue
 			}
 		}

@@ -841,8 +841,9 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"came meanwhile is sorted at once. A direct message, an @ of the owner, a message naming the owner or one of " +
 				"their aliases (owner_aliases), or a reply to or in the thread of the owner's own message is sorted at once. " +
 				"In a group chat whose rules grade the activity FYI or noise, with none of these and no @all, the item keeps " +
-				"its grade by rule with no model call. 0 turns this pacing off: every change is sorted again and nothing is " +
-				"kept by rule. Applies from the next Inbox round",
+				"its grade by rule with no model call, unless it is in \"Needs you\" or the owner set triage rules of their " +
+				"own (inbox.rules or its source's): those wait out the cooldown and are then sorted. 0 turns this pacing " +
+				"off: every change is sorted again and nothing is kept by rule. Applies from the next Inbox round",
 			Value: "a whole number from 0 to 1440 minutes",
 		},
 		"inbox.recheck_minutes": {
@@ -851,9 +852,10 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"(answered or closed in its source). The triage model is asked only when a message newer than what it last " +
 				"saw concerns the owner: any message of a direct chat; in a group the owner's own, one from whoever wrote " +
 				"the item's messages, a reply to or in the thread of them or of the owner's messages (following reply " +
-				"chains), or one naming the owner or an alias. When no grouping model reads the group's new messages (it is " +
-				"off or failing), any newer message counts, so a third party closing it is seen. Otherwise the item keeps " +
-				"its grade. Applies from the next pass",
+				"chains), or one naming the owner or an alias. Any message the group's grouping model did not read (it is " +
+				"off or failing, or the message came after its last batch) counts too, so a third party closing it is seen. " +
+				"Otherwise the item keeps its grade. A recheck the model failed on, including one of the owner's own reply " +
+				"in the source, is tried again after this interval. Applies from the next pass",
 			Value: "a whole number from 5 to 1440 minutes",
 		},
 		"assistant.pr_events_route_to_agent": {

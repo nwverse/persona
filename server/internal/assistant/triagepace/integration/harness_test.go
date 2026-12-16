@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
@@ -27,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const ownerName = "Alex Example"
@@ -65,22 +68,26 @@ func (c *clock) Set(at time.Time) {
 
 var tokenRe = regexp.MustCompile(`#k[0-9]+`)
 
-// model is the triage model: an HTTP endpoint that counts its calls, notes when a triage call first showed each
-// message (by the token every test message carries) and answers from what it is shown.
+// model is the triage model: an HTTP endpoint that counts its calls, notes when a triage or grouping call first
+// showed each message (by the token every test message carries) and answers from what it is shown.
 type model struct {
-	mu      sync.Mutex
-	clock   *clock
-	triage  int // calls with the triage prompt
-	recheck int // calls with the recheck (settled) prompt
-	other   int // any other call (drafts, folders…): counted apart
-	seen    map[string]time.Time
-	calls   []call // the triage calls, in order
-	down    bool
-	tier    func(user string) string // the tier a triage prompt gets ("" fyi)
-	hold    chan struct{}            // when set, the next triage call waits for it to close
-	holding chan struct{}            // gets a value when a call starts waiting on hold
-	during  func()                   // when set, runs while the next triage call is answered
-	url     string
+	mu       sync.Mutex
+	clock    *clock
+	triage   int // calls with the triage prompt
+	recheck  int // calls with the recheck (settled) prompt
+	group    int // calls with the grouping prompt (relating a batch of a group conversation to its events)
+	other    int // any other call (drafts, folders…): counted apart
+	seen     map[string]time.Time
+	calls    []call // the triage calls, in order
+	rechecks []call // the recheck calls, in order
+	groups   []call // the grouping calls, in order
+	down     bool
+	tier     func(user string) string // the tier a triage prompt gets ("" fyi)
+	relate   func(user string) string // the answer to a grouping prompt (nil: none, the call fails)
+	hold     chan struct{}            // when set, the next triage call waits for it to close
+	holding  chan struct{}            // gets a value when a call starts waiting on hold
+	during   func()                   // when set, runs while the next triage call is answered
+	url      string
 }
 
 func newModel(t *testing.T, c *clock) *model {
@@ -111,18 +118,28 @@ func (m *model) serve(rw http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.Contains(req.System, `"state":"replied`):
 		m.recheck++
+		m.rechecks = append(m.rechecks, call{at: m.clock.Now(), tokens: tokenRe.FindAllString(user, -1)})
 		m.mu.Unlock()
+	case strings.Contains(req.System, `"assign"`): // the grouping prompt (prompts/inbox/group.md)
+		m.group++
+		m.groups = append(m.groups, call{at: m.clock.Now(), tokens: tokenRe.FindAllString(user, -1)})
+		m.see(user)
+		relate, down := m.relate, m.down
+		m.mu.Unlock()
+		if down || relate == nil {
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusInternalServerError)
+			_, _ = rw.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"example failure"}}`))
+			return
+		}
+		reply = relate(user)
 	case !strings.Contains(req.System, `"tier":"action|fyi|noise"`):
 		m.other++
 		m.mu.Unlock()
 	default:
 		m.triage++
 		m.calls = append(m.calls, call{at: m.clock.Now(), tokens: tokenRe.FindAllString(user, -1)})
-		for _, tok := range tokenRe.FindAllString(user, -1) {
-			if _, ok := m.seen[tok]; !ok {
-				m.seen[tok] = m.clock.Now()
-			}
-		}
+		m.see(user)
 		hold, holding, during, down := m.hold, m.holding, m.during, m.down
 		m.hold, m.during = nil, nil
 		tier := "fyi"
@@ -147,6 +164,15 @@ func (m *model) serve(rw http.ResponseWriter, r *http.Request) {
 	}
 	rw.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(rw).Encode(map[string]any{"content": []map[string]any{{"type": "text", "text": reply}}})
+}
+
+// see notes the first time a sorting call (triage or grouping) showed each message of user. Under m.mu.
+func (m *model) see(user string) {
+	for _, tok := range tokenRe.FindAllString(user, -1) {
+		if _, ok := m.seen[tok]; !ok {
+			m.seen[tok] = m.clock.Now()
+		}
+	}
 }
 
 func (m *model) counts() (triage, recheck int) {
@@ -186,12 +212,14 @@ type settleMsg struct {
 }
 
 // hub is the hub as the Inbox needs it here: hello (the owner and the model), the default Inbox settings, and the
-// Lark connector's messages_around for the recheck, answered from the conversations the test holds.
+// Lark connector's messages_around for the recheck, answered from the conversations the test holds. The grouping
+// connector has no group.fallback: a batch the model does not relate waits for it.
 type hub struct {
 	mu      sync.Mutex
 	hello   w.Hello
 	threads map[string]*convo
 	reads   atomic.Int32
+	readsOf map[string]int                // messages_around reads by thread
 	onRead  func(c *convo, anchor string) // when set, sees every messages_around read
 }
 
@@ -203,12 +231,15 @@ func (h *hub) Hello(context.Context) (w.Hello, error) {
 
 func (h *hub) AppCall(_ context.Context, call w.AppCall) (json.RawMessage, error) {
 	switch call.Method {
+	case w.InboxGroupFallback:
+		return nil, &rpc.Error{Code: "unsupported", Message: "no group.fallback"}
 	case w.InboxGroupTool:
 		var p struct {
 			Call connector.GroupToolCall `json:"call"`
 		}
 		var args struct {
 			Message string `json:"message"`
+			N       int    `json:"n"`
 		}
 		if err := json.Unmarshal(call.Params, &p); err != nil {
 			return nil, err
@@ -216,6 +247,10 @@ func (h *hub) AppCall(_ context.Context, call w.AppCall) (json.RawMessage, error
 		_ = json.Unmarshal(p.Call.Args, &args)
 		h.mu.Lock()
 		c, onRead := h.threads[p.Call.Thread], h.onRead
+		if h.readsOf == nil {
+			h.readsOf = map[string]int{}
+		}
+		h.readsOf[p.Call.Thread]++
 		h.mu.Unlock()
 		if c == nil {
 			return nil, errors.New("no such thread")
@@ -224,7 +259,7 @@ func (h *hub) AppCall(_ context.Context, call w.AppCall) (json.RawMessage, error
 		if onRead != nil {
 			onRead(c, args.Message)
 		}
-		raw, _ := json.Marshal(map[string]any{"messages": c.around()})
+		raw, _ := json.Marshal(map[string]any{"messages": c.aroundOf(args.Message, args.N)})
 		return json.Marshal(map[string]string{"result": string(raw)})
 	}
 	return json.RawMessage(`{}`), nil
@@ -250,6 +285,7 @@ type env struct {
 	svc   *assistant.Service
 	st    *repositorystore.Store
 	db    *db.DB
+	obs   *pgx.Conn // a session of its own on the same database, for what a test does below the Inbox
 	hub   *hub
 	model *model
 	clock *clock
@@ -264,7 +300,7 @@ func newEnv(t *testing.T, s settings) *env {
 	if os.Getenv(dbtest.Env) == "" {
 		t.Skip("requires " + dbtest.Env)
 	}
-	database, _, _ := pooltest.OpenObserved(t, pooltest.Migrated(t, db.ManagerSet, true))
+	database, obs, _ := pooltest.OpenObserved(t, pooltest.Migrated(t, db.ManagerSet, true))
 	st := repositorystore.New(database)
 	doc := map[string]any{"machine_id": "server", "timezone": "UTC", "owner_aliases": []string{"Lex", "ＡＢＣ"}}
 	for k, v := range s {
@@ -281,7 +317,7 @@ func newEnv(t *testing.T, s settings) *env {
 	}
 	h := &hub{threads: map[string]*convo{}, hello: w.Hello{Owner: ownerName, Locale: "en",
 		Models: w.HubModels{AI: aiwire.Config{BaseURL: m.url, APIKeyFile: key, Model: "synthetic-model"}}}}
-	e := &env{t: t, st: st, db: database, hub: h, model: m, clock: c}
+	e := &env{t: t, st: st, db: database, obs: obs, hub: h, model: m, clock: c}
 	e.svc = e.start()
 	return e
 }
@@ -306,20 +342,24 @@ func (e *env) start() *assistant.Service {
 	return svc
 }
 
-// round is one collection round with every conversation's newest state, and the background passes it starts.
+// round is one collection round with every conversation's newest state, and the background passes it starts; then,
+// when a grouped conversation has new messages, the round its grouping connector hands their batch in (relate).
 func (e *env) round() {
 	e.t.Helper()
 	e.collect()
 	assistant.WaitInbox(e.svc)
+	if e.relate() {
+		assistant.WaitInbox(e.svc)
+	}
 }
 
-// collect is a round without waiting for the passes it starts.
+// collect is a round of the conversations that are no grouped ones, without waiting for the passes it starts.
 func (e *env) collect() {
 	e.t.Helper()
 	bySource := map[string]*w.InboxSource{}
 	var order []string
 	for _, c := range e.convs {
-		if c.last == 0 {
+		if c.last == 0 || c.grouped {
 			continue
 		}
 		src := bySource[c.source]
@@ -338,6 +378,27 @@ func (e *env) collect() {
 	if err := e.svc.InboxCollected(e.t.Context(), round); err != nil {
 		e.t.Fatal(err)
 	}
+}
+
+// relate is the round of the grouping connector (source larkg, which declares group): each grouped conversation's
+// batch of new messages from others not related yet. It comes after the round of the other sources, so a recheck in
+// that round reads a conversation whose newest messages no grouping model read yet, as it does when the model is still
+// relating them. It says whether there was a batch.
+func (e *env) relate() bool {
+	e.t.Helper()
+	src := w.InboxSource{ID: groupSource, Name: "Lark", Group: true}
+	for _, c := range e.convs {
+		if t, ok := c.batch(); ok {
+			src.Things = append(src.Things, t)
+		}
+	}
+	if len(src.Things) == 0 {
+		return false
+	}
+	if err := e.svc.InboxCollected(e.t.Context(), w.InboxRound{Round: "poll", Sources: []w.InboxSource{src}}); err != nil {
+		e.t.Fatal(err)
+	}
+	return true
 }
 
 // item is the stored row of the item conversation c made, from the database.
@@ -376,12 +437,18 @@ func (e *env) stored(c *convo) bool {
 
 var token atomic.Int64
 
-// convo is one conversation of a source: a Lark chat (source lark, migrated items), a built-in connector's thread
-// (source gh) or a plugin connector's thread (source plugin, triaged before it is admitted).
+// groupSource is the grouping connector of the grouped conversations: the Lark chats whose new messages come as
+// batches the hub relates to events (docs/assistant/inbox.md "Event grouping").
+const groupSource = "larkg"
+
+// convo is one conversation of a source: a Lark chat (source lark, migrated items; grouped, source larkg: batches the
+// grouping model relates to events), a built-in connector's thread (source gh) or a plugin connector's thread (source
+// plugin, triaged before it is admitted).
 type convo struct {
 	source, thread, kind, title string
 	lark                        *w.InboxLark
 	rule                        string // the connector's fallback rule tier (extra rule_tier)
+	rules                       string // the source's own triage rules for it (the thing's rules)
 	feed, first                 string
 	pos, last                   int // the newest message's position, and the newest from someone else (the move)
 	lines                       []string
@@ -389,12 +456,23 @@ type convo struct {
 	at                          time.Time
 	preview, sender, replyTo    string
 	started                     time.Time
+	grouped                     bool
+	others                      []int // a grouped conversation's messages from others, as indexes into msgs and lines
+	batchMu                     sync.Mutex
+	placed, handed              int // how many of others the grouping model related, and how many the last batch held
 }
 
 func (e *env) larkChat(thread, kind string, group bool) *convo {
 	c := &convo{source: "lark", thread: "chat:" + thread, kind: kind, title: "Chat " + thread, feed: thread, pos: 100,
 		lark: &w.InboxLark{AccountID: 1, FeedID: thread, IsGroup: group}}
 	e.add(c)
+	return c
+}
+
+// groupedChat is a Lark group chat whose new messages come as batches for the grouping model (groupSource).
+func (e *env) groupedChat(thread string) *convo {
+	c := e.larkChat(thread, "group", true)
+	c.source, c.grouped = groupSource, true
 	return c
 }
 
@@ -448,6 +526,7 @@ func (c *convo) say(at time.Time, sender, text string, o msgOpt) (tok, id string
 		Text: text + " " + tok, ReplyTo: o.replyTo, Mine: o.mine})
 	if !o.mine { // the owner's own messages are no move of the conversation: the connector hands others'
 		c.preview, c.sender, c.replyTo, c.at, c.last = text+" "+tok, sender, id, at, c.pos
+		c.others = append(c.others, len(c.msgs)-1)
 	}
 	if c.lark != nil {
 		if o.atMe {
@@ -485,7 +564,70 @@ func (c *convo) thing() connector.InboxThing {
 	case c.rule != "":
 		t.Extra = &connector.ThingExtra{RuleTier: c.rule}
 	}
+	t.Rules = c.rules
 	return t
+}
+
+// batch is a grouped conversation's batch of others' messages the grouping model has not related yet: its id names
+// the newest, so the same batch handed again (the model was down) is the same batch until a message joins it.
+func (c *convo) batch() (connector.InboxThing, bool) {
+	c.batchMu.Lock()
+	defer c.batchMu.Unlock()
+	if !c.grouped || c.placed == len(c.others) {
+		return connector.InboxThing{}, false
+	}
+	c.handed = len(c.others)
+	var ids, lines []string
+	for _, i := range c.others[c.placed:] {
+		ids, lines = append(ids, c.msgs[i].ID), append(lines, c.lines[i])
+	}
+	newest := c.msgs[c.others[len(c.others)-1]]
+	lark, _ := json.Marshal(w.InboxLark{AccountID: c.lark.AccountID, FeedID: c.feed, IsGroup: true})
+	return connector.InboxThing{Thread: c.thread, Kind: c.kind, Title: c.title, Sender: c.sender, Preview: c.preview,
+		Context: strings.Join(lines, "\n"), At: c.at, Last: newest.Pos,
+		Group: &connector.ThingGroup{Batch: c.thread + "@" + newest.Pos, New: ids},
+		Extra: &connector.ThingExtra{Source: "lark", Account: "feishu", AccountName: "Lark", Count: 1, StartedAt: c.started,
+			Lark: lark}}, true
+}
+
+// relateAnswer is the grouping model's answer for the batch c handed last: each message aimed at the owner (aimed, by
+// its text) a "Needs you" event of its own, the rest one FYI event of the group's talk. The batch counts as related.
+func (c *convo) relateAnswer(aimed func(text string) bool) string {
+	type assign struct {
+		Message string `json:"message"`
+		Event   string `json:"event"`
+	}
+	type event struct {
+		Event   string `json:"event"`
+		Title   string `json:"title"`
+		Summary string `json:"summary"`
+		Tier    string `json:"tier"`
+		Reason  string `json:"reason"`
+	}
+	var out struct {
+		Assign []assign `json:"assign"`
+		Events []event  `json:"events"`
+	}
+	c.batchMu.Lock()
+	defer c.batchMu.Unlock()
+	talk := ""
+	for _, i := range c.others[c.placed:c.handed] {
+		m := c.msgs[i]
+		if aimed(m.Text) {
+			ev := "new:" + strconv.Itoa(len(out.Events)+1)
+			out.Assign = append(out.Assign, assign{m.ID, ev})
+			out.Events = append(out.Events, event{ev, "Asked of the owner", "an example", "action", "an example"})
+			continue
+		}
+		if talk == "" {
+			talk = "new:" + strconv.Itoa(len(out.Events)+1)
+			out.Events = append(out.Events, event{talk, "Group talk", "an example", "fyi", "an example"})
+		}
+		out.Assign = append(out.Assign, assign{m.ID, talk})
+	}
+	c.placed = c.handed
+	raw, _ := json.Marshal(out)
+	return string(raw)
 }
 
 func (c *convo) owns(it assistant.InboxItem) bool {
@@ -495,7 +637,15 @@ func (c *convo) owns(it assistant.InboxItem) bool {
 	return it.Connector != nil && it.Connector.Thread == c.thread && it.Source == c.source && it.DoneAt == nil
 }
 
-// around is the conversation as messages_around answers it: its newest eleven messages.
-func (c *convo) around() []settleMsg {
-	return c.msgs[max(len(c.msgs)-11, 0):]
+// aroundOf is the conversation as messages_around answers it: n messages either side of anchor (n 5 when not given),
+// or the newest 2n+1 when anchor is not one of its messages.
+func (c *convo) aroundOf(anchor string, n int) []settleMsg {
+	if n <= 0 {
+		n = 5
+	}
+	i := slices.IndexFunc(c.msgs, func(m settleMsg) bool { return m.ID == anchor })
+	if i < 0 {
+		return c.msgs[max(len(c.msgs)-2*n-1, 0):]
+	}
+	return c.msgs[max(i-n, 0):min(i+n+1, len(c.msgs))]
 }

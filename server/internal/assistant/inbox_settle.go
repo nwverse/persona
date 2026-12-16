@@ -310,9 +310,9 @@ func (s *Service) settleOne(ctx context.Context, it *InboxItem) (*inboxWrite, bo
 	if newest == "" || newest == asked { // nothing after the event, or the model already said "open" to exactly these
 		return nil, false
 	}
-	// What concerns the owner, or anything when no grouping model reads the group's new batches (it would see a close).
+	// What concerns the owner, or anything no grouping model read in the group's batches (it would see a close).
 	if !inboxcontext.SettleConcernsOwner(snap.anchor, snap.context, snap.last, snap.start, snap.settledOf, asked, snap.group,
-		!s.inbox.grouping.byModel(snap.connector), settleIn(msgs), triagepace.Named(append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...))) {
+		s.inbox.pace.ModelRead(snap.connector, snap.thread), settleIn(msgs), triagepace.Named(append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...))) {
 		return nil, false // nothing after it concerns the owner (a group's own talk): it keeps its grade, no model asked
 	}
 	allowed, visibilityErr = s.inboxVisibilityModelAllowed(ctx, it)

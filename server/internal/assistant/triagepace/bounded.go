@@ -5,15 +5,15 @@ import (
 	"slices"
 )
 
-// maxTracked is how many ids each map of the Book holds; past it the id that came in first is dropped.
+// maxTracked is how many ids each map of the Book holds; past it the id put least recently is dropped.
 const maxTracked = 4096
 
-// bounded is a map of at most maxTracked ids that drops the one that came in first when a new one would pass the
+// bounded is a map of at most maxTracked ids that drops the one put least recently when a new one would pass the
 // bound, in constant time on average: an id dropped is only asked about sooner (its cursor starts over, its backoff
-// resets), never later. Its zero value is ready. Under the Book's mu.
+// resets), never later, and an item that keeps moving stays. Its zero value is ready. Under the Book's mu.
 type bounded[T any] struct {
 	m     map[string]boundedEntry[T]
-	order []boundedKey // ids in the order they came in, each with the sequence of the entry it was added with
+	order []boundedKey // ids in the order they were put, each with the sequence of the entry it was put with
 	seq   uint64
 }
 
@@ -34,14 +34,11 @@ func (b *bounded[T]) get(id string) (T, bool) {
 
 func (b *bounded[T]) len() int { return len(b.m) }
 
-// put sets id's value; an id already there keeps its place in the order.
+// put sets id's value and makes it the newest: its older place in the order is passed over (its sequence is not the
+// entry's any more).
 func (b *bounded[T]) put(id string, v T) {
 	if b.m == nil {
 		b.m = map[string]boundedEntry[T]{}
-	}
-	if e, ok := b.m[id]; ok {
-		b.m[id] = boundedEntry[T]{v: v, seq: e.seq}
-		return
 	}
 	b.seq++
 	b.m[id] = boundedEntry[T]{v: v, seq: b.seq}
