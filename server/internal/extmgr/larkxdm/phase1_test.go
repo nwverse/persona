@@ -37,9 +37,9 @@ func TestParseConfigPhaseOneVisitorRulesAndToggles(t *testing.T) {
 	}
 }
 
-func TestParseConfigKeepsLegacySummaryKeysParsedButNotInTurn(t *testing.T) {
+func TestParseConfigKeepsSelectedSummaryKeys(t *testing.T) {
 	cfg := parseConfig([]byte(`{"guest_dm_project_summaries":["p1"],"guest_dm_topic_summaries":["t1"]}`))
 	if len(cfg.projects) != 1 || len(cfg.topics) != 1 {
-		t.Fatalf("legacy keys should still parse for compatibility: %+v", cfg)
+		t.Fatalf("selected summary keys should parse: %+v", cfg)
 	}
 }

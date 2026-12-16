@@ -3,6 +3,7 @@ package larkxdm
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -29,7 +30,7 @@ func phase1Message(id, sender, chat string) json.RawMessage {
 		`","chat_id":"` + chat + `","trigger":"agent","request_id":"` + id + `"}}`)
 }
 
-func TestReceivePhaseOneTurnCarriesRulesTogglesAndNoSummarySlugs(t *testing.T) {
+func TestReceivePhaseOneTurnCarriesRulesTogglesAndSummarySlugs(t *testing.T) {
 	raw := json.RawMessage(`{
 		"guest_dm_enabled": true, "guest_dm_mode": "auto",
 		"guest_dm_allowed_senders": ["u1"], "guest_dm_allowed_chats": ["oc1"],
@@ -53,8 +54,11 @@ func TestReceivePhaseOneTurnCarriesRulesTogglesAndNoSummarySlugs(t *testing.T) {
 	if !turn.ReadOnlyTools || turn.Review != "rules" {
 		t.Fatalf("readonly/review not carried: %+v", turn)
 	}
-	if len(turn.ProjectSlugs) != 0 || len(turn.TopicSlugs) != 0 {
-		t.Fatalf("hand-written summary slugs must not be injected: %+v", turn)
+	if got := strings.Join(turn.ProjectSlugs, ","); got != "p1" {
+		t.Fatalf("project slugs = %v, want [p1]", turn.ProjectSlugs)
+	}
+	if got := strings.Join(turn.TopicSlugs, ","); got != "t1" {
+		t.Fatalf("topic slugs = %v, want [t1]", turn.TopicSlugs)
 	}
 	if turn.OwnerNote != "GLOBAL" {
 		t.Fatalf("global note should still be passed for fallback: %q", turn.OwnerNote)

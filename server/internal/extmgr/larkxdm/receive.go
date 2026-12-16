@@ -261,13 +261,15 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 		return true, nil
 	}
 	expiresAt := time.Now().Add(30 * time.Minute)
-	// Phase one stops injecting the hand-written project/topic summary lists: the read-only tool tier lets the
-	// visitor query the live knowledge base. The old keys stay parsed for config compatibility but are not injected.
+	// The owner-selected summary lists stay as a bounded deterministic baseline: the phase-one read-only tier lets
+	// visitors query the live knowledge base, while explicitly selected summaries remain available when live reads
+	// are absent or refused.
 	visitorRules := cfg.rulesFor(m.Guest.SenderID, m.ChatID)
 	turn := assistantwire.LarkxDMGuestTurn{
 		RequestID: assistantwire.LarkxDMRequestID(m.ID), MessageID: assistantwire.LarkxDMRequestID(m.ID),
 		ChatID: assistantwire.LarkxDMRequestChatID(m.ChatID), SenderID: assistantwire.LarkxDMSenderID(m.Guest.SenderID),
 		Question: strings.TrimSpace(m.Text), Mode: cfg.mode,
+		ProjectSlugs: cfg.projects, TopicSlugs: cfg.topics,
 		MemoryFiles: cfg.memory, MainSummaries: cfg.mainSummaries, OwnerNote: cfg.ownerNote,
 		VisitorRules: visitorRules, ReadOnlyTools: cfg.readonlyTools,
 		Review:        cfg.review,
