@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// cacheEnv points the user cache folder (or, with cache false, none at all) and the temp folder at fresh folders,
-// and forgets the per-process temp folders made so far.
+// cacheEnv points the user cache folder (or, with cache false, none at all) and the temp folder at fresh folders.
 func cacheEnv(t *testing.T, cache bool) (cacheDir, tmp string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -37,19 +37,12 @@ func cacheEnv(t *testing.T, cache bool) (cacheDir, tmp string) {
 			t.Skip("this system has a user cache folder without HOME")
 		}
 	}
-	reset := func() {
-		processTempMu.Lock()
-		clear(processTempDirs)
-		processTempMu.Unlock()
-	}
-	reset()
-	t.Cleanup(reset)
 	return cacheDir, tmp
 }
 
 func TestPrivateCacheDirIsTheUsersOwn(t *testing.T) {
 	cache, _ := cacheEnv(t, true)
-	dir, err := privateCacheDir("things")
+	dir, err := localpath.PrivateCacheDir("things")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,14 +64,14 @@ func TestPrivateCacheDirRefusesAnOpenFolder(t *testing.T) {
 	if err := os.Chmod(open, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if dir, err := privateCacheDir("things"); err == nil {
+	if dir, err := localpath.PrivateCacheDir("things"); err == nil {
 		t.Fatalf("used %s, which others can write to", dir)
 	}
 	elsewhere := t.TempDir()
 	if err := os.Symlink(elsewhere, filepath.Join(cache, "persona", "linked")); err != nil {
 		t.Fatal(err)
 	}
-	if dir, err := privateCacheDir("linked"); err == nil {
+	if dir, err := localpath.PrivateCacheDir("linked"); err == nil {
 		t.Fatalf("used %s through a symlink", dir)
 	}
 }
@@ -94,7 +87,7 @@ func TestPrivateCacheDirFallbackIsThisProcesss(t *testing.T) {
 	if err := os.Chmod(planted, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	dir, err := privateCacheDir("things")
+	dir, err := localpath.PrivateCacheDir("things")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +97,7 @@ func TestPrivateCacheDirFallbackIsThisProcesss(t *testing.T) {
 	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
 		t.Fatalf("dir mode %v (%v), want 0700", st.Mode(), err)
 	}
-	if again, err := privateCacheDir("things"); err != nil || again != dir {
+	if again, err := localpath.PrivateCacheDir("things"); err != nil || again != dir {
 		t.Fatalf("second call %s (%v), want the same %s", again, err, dir)
 	}
 }
@@ -199,7 +192,7 @@ func TestFileCachesWithoutUserCacheAreThisProcesss(t *testing.T) {
 		t.Fatalf("blob %+v, %v", blob, err)
 	}
 	for name, path := range map[string]string{"convert": pdf.Path, "blobs": blob.Path} {
-		if dir, err := privateCacheDir(name); err != nil || filepath.Dir(path) != dir {
+		if dir, err := localpath.PrivateCacheDir(name); err != nil || filepath.Dir(path) != dir {
 			t.Fatalf("%s at %s, want in this process's %s (%v)", name, path, dir, err)
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"io"
 	"log"
 	"os"
@@ -747,7 +748,7 @@ func New(version string) (*Node, error) {
 	n.state = newState()
 	n.ports.kick = make(chan struct{}, 1)
 	go sweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
-	if cacheDir, err := privateCacheDir("transcript-index"); err == nil {
+	if cacheDir, err := localpath.PrivateCacheDir("transcript-index"); err == nil {
 		diskindex.ConfigureRoot(cacheDir, diskindex.DefaultMaxBytes)
 	}
 	return n, nil
@@ -4522,24 +4523,7 @@ func writeAtomic(path string, r io.Reader) error {
 	return err
 }
 
-// shellQuote makes s one word that reads back as s in the shells a node runs commands in or types them into: the sh
-// family and fish. Safe characters stay bare; anything else is single-quoted, with each quote and each backslash put
-// outside the quotes, backslash-escaped. Inside single quotes fish still takes \' and \\ as escapes, so a backslash
-// before a quote used to keep the quotes open there and run the rest of a first message as commands (#2867); outside
-// quotes every one of these shells reads \' and \\ alike.
-func shellQuote(s string) string {
-	if s != "" && strings.IndexFunc(s, func(r rune) bool {
-		return !(r == '/' || r == '.' || r == '-' || r == '_' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z')
-	}) < 0 {
-		return s
-	}
-	return "'" + shellQuoteEscapes.Replace(s) + "'"
-}
-
-// shellQuoteEscapes closes shellQuote's quotes around each quote and backslash in the text (one pass, so the
-// replacements are not escaped again): anyShellQuote's scheme (devices/deploy.go) for the sh family and fish, with
-// csh's `!` left as it is.
-var shellQuoteEscapes = strings.NewReplacer(`'`, `'\''`, `\`, `'\\'`)
+func shellQuote(s string) string { return osproc.ShellQuote(s) }
 
 // herdrVersion is the herdr host's version ("" without one): node.info's herdr_version.
 func (n *Node) herdrVersion(ctx context.Context) string {

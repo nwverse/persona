@@ -21,6 +21,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // previewBrowserEnv names a browser to use instead of looking for one.
@@ -115,10 +117,10 @@ func executable(p string) bool {
 }
 
 // previewProfileDir is the browser's own profile: a sign-in to the dev app is still there next time. It holds those
-// sign-ins, so it is a private cache folder of this user (privateCacheDir): never a fixed name in the shared temp
+// sign-ins, so it is a private cache folder of this user (localpath.PrivateCacheDir): never a fixed name in the shared temp
 // folder, where another local user could make it first and read them.
 var previewProfileDir = func() (string, error) {
-	return privateCacheDir("preview-browser")
+	return localpath.PrivateCacheDir("preview-browser")
 }
 
 // browserArgs are the switches the browser runs with: headless, CDP over the pipe, its own profile, nothing that
@@ -148,7 +150,7 @@ type previewBrowser struct {
 	cdp     *cdpConn
 	stop    func() // ends the process and its children
 	exited  chan struct{}
-	stderr  *tailBuffer
+	stderr  *osproc.TailBuffer
 	mu      sync.Mutex
 	pages   map[string]*previewTab // by CDP session
 	targets map[string]*previewTab // by target id
@@ -321,7 +323,7 @@ func startPreviewBrowser(ctx context.Context) (*previewBrowser, error) {
 
 // connectBrowser starts the browser with args and waits for it to answer: what it says it is.
 func connectBrowser(ctx context.Context, bin browserBin, args []string) (*previewBrowser, browserVersion, error) {
-	b := &previewBrowser{name: bin.name, exited: make(chan struct{}), stderr: &tailBuffer{},
+	b := &previewBrowser{name: bin.name, exited: make(chan struct{}), stderr: &osproc.TailBuffer{},
 		pages: map[string]*previewTab{}, targets: map[string]*previewTab{}}
 	r, w, stop, err := launchBrowser(bin.path, args, b.stderr, b.exited)
 	if err != nil {
@@ -380,7 +382,7 @@ func crashReason(stderr string) string {
 			before = append(before, l)
 		}
 	}
-	reason := lastLines(stderr, 4)
+	reason := osproc.LastLines(stderr, 4)
 	if len(before) > 0 {
 		reason = strings.Join(before[max(0, len(before)-4):], "\n")
 	}

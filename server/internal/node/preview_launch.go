@@ -24,6 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/localport"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // launchFile is where a project keeps its dev servers, under its folder.
@@ -256,7 +258,7 @@ func (n *Node) previewServersRPC(ctx context.Context, params json.RawMessage) (a
 		res.Error = err.Error()
 		return res, nil
 	}
-	pctx, cancel := context.WithTimeout(ctx, portProbeWait+time.Second)
+	pctx, cancel := context.WithTimeout(ctx, localport.Wait+time.Second)
 	defer cancel()
 	var wg sync.WaitGroup
 	for i := range servers {
@@ -266,10 +268,10 @@ func (n *Node) previewServersRPC(ctx context.Context, params json.RawMessage) (a
 		wg.Add(1)
 		go func(s *previewServer) {
 			defer wg.Done()
-			pr := probePort(pctx, s.Port, "")
-			s.Listening, s.Title = pr.http || pr.title != "", pr.title
+			pr := localport.Probe(pctx, s.Port, "")
+			s.Listening, s.Title = pr.HTTP || pr.Title != "", pr.Title
 			if !s.Listening { // something that is not HTTP (yet): it listens all the same
-				if c, err := dialPort(pctx, s.Port, ""); err == nil {
+				if c, err := localport.Dial(pctx, s.Port, ""); err == nil {
 					c.Close()
 					s.Listening = true
 				}
@@ -383,11 +385,11 @@ func launchCommand(s *previewServer) string {
 		sort.Strings(keys)
 		words = append(words, "env")
 		for _, k := range keys {
-			words = append(words, shellQuote(k+"="+s.Env[k]))
+			words = append(words, osproc.ShellQuote(k+"="+s.Env[k]))
 		}
 	}
 	for _, w := range s.Command {
-		words = append(words, shellQuote(w))
+		words = append(words, osproc.ShellQuote(w))
 	}
 	return strings.Join(words, " ")
 }

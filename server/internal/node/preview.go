@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/localport"
 	"github.com/nwverse/persona/server/internal/preview"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -256,7 +257,7 @@ func (n *Node) previewOpenRPC(ctx context.Context, params json.RawMessage) (any,
 		return nil, fmt.Errorf("preview.open: bad path %q", p.Path)
 	}
 	dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	c, err := dialPort(dctx, p.Port, "")
+	c, err := localport.Dial(dctx, p.Port, "")
 	cancel()
 	if err != nil {
 		return nil, &rpc.Error{Code: "port_gone", Message: fmt.Sprintf("nothing is listening on port %d", p.Port)}

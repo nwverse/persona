@@ -1,4 +1,4 @@
-package node
+package localpath
 
 import (
 	"fmt"
@@ -9,12 +9,12 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
-// privateCacheDir is <user cache>/persona/<name>, for files of this user only (images sent to an agent, a server's
+// PrivateCacheDir is <user cache>/persona/<name>, for files of this user only (images sent to an agent, a server's
 // log). It is made 0700 and refused when it is a symlink, not a directory, or (where the system has owners and modes)
 // another user's or open to group or others. Without a user cache folder (no HOME) it is a folder of this process's
 // own in the temp folder, made by os.MkdirTemp: never a fixed name there, which another local user could create first
 // and so read or swap what the node writes.
-func privateCacheDir(name string) (string, error) {
+func PrivateCacheDir(name string) (string, error) {
 	base, err := os.UserCacheDir()
 	if err != nil {
 		return processTempDir(name)
