@@ -53,18 +53,6 @@ func (w *Whitelist) Authorize(ctx context.Context, cond Condition) error {
 // AllowBackgroundTask is the whitelist key helper for the background-task completion adapter.
 func AllowBackgroundTask(taskID string) string { return KindBackground + ":" + taskID }
 
-// BackgroundCompletion is the hub-side fact a background task completion registry reports. The adapter maps it to
-// an Event without the package knowing about the registry's storage.
-type BackgroundCompletion struct {
-	TaskID        string
-	TodoID        string
-	Generation    int
-	SourceEventID string
-	// State is the terminal registry state (done/failed/cancelled); Value carries a stable state string.
-	State  string
-	Cursor string
-}
-
 // BackgroundEvent maps one registered background-task completion fact to the wait event. The hub calls this only
 // for tasks it registered through Register with KindBackground. A terminal state (done/failed/cancelled) is the
 // match target; the caller supplies the same stable state string as the registration target.
@@ -75,7 +63,7 @@ func BackgroundEvent(c BackgroundCompletion, now time.Time) Event {
 		SourceEventID: c.SourceEventID,
 		Now:           now,
 		Observation: Observation{
-			Condition: Condition{Kind: KindBackground, Reference: c.TaskID, Trigger: TriggerMatch, Target: c.State},
+			Condition: Condition{Kind: KindBackground, Reference: string(c.TaskID), Trigger: TriggerMatch, Target: c.State},
 			Cursor:    c.Cursor,
 			Value:     c.State,
 			ReadAt:    now,

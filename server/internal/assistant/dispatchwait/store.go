@@ -120,7 +120,7 @@ func cloneRecord(r *Record) *Record {
 	}
 	cp := *r
 	if r.ConsumedEvents != nil {
-		cp.ConsumedEvents = append([]string(nil), r.ConsumedEvents...)
+		cp.ConsumedEvents = append([]EventID(nil), r.ConsumedEvents...)
 	}
 	cp.Condition = r.Condition
 	return &cp
