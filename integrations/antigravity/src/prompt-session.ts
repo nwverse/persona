@@ -183,6 +183,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { contextWrapped, findContextBlocks, findLeadingContextBlocks, hasContextKind } from "../../runtime-sdk/lib/compat.js";
 import { inspectImage } from "./media-guard.js";
 import { cleanUserText, isCompactCommand } from "./map.js";
+import { promptTextDigest } from "./prompt-notice.js";
 import { explicitInput, lastRelevantStep } from "./turn-lifecycle.js";
 import type { TurnStep } from "./turn-lifecycle.js";
 
@@ -259,7 +260,8 @@ interface RetryTurn {
 interface RetryMarker {
   base: number;
   inputCount: number;
-  text: string;
+  text?: string;
+  textHash?: string;
   startedAt: number;
   retriedAt: number;
   endedAt: number;
@@ -313,12 +315,31 @@ function emptyPrompt(turn: RetryTurn, result: PromptResult | undefined, steps: r
       ["ERROR", "CANCELLED", "CANCELED"].includes((step.status ?? "").replace(/^CORTEX_STEP_STATUS_/, "")));
 }
 
+function isFailedPlannerRetryBlocker(step: TurnStep): boolean {
+  if (step.type !== "PLANNER_RESPONSE") return false;
+  const status = String(step.status ?? "").trim().toUpperCase().replace(/^CORTEX_STEP_STATUS_/, "");
+  const err = (step as { error?: unknown }).error;
+  return status === "ERROR" || status === "CANCELLED" || status === "CANCELED" ||
+    (typeof err === "string" ? err !== "" : err != null && err !== "");
+}
+
 export function createPromptRetries(options: {
   exported: (id: string) => readonly TurnStep[];
   signInRequired: RegExp;
   delayMs: number;
+  loadRetries?: (id: string) => RetryMarker[] | undefined;
+  persistRetries?: (id: string, retries: readonly RetryMarker[]) => void;
 }) {
   const promptRetries = new Map<string, RetryMarker[]>();
+
+  function retriesFor(id: string): RetryMarker[] | undefined {
+    const existing = promptRetries.get(id);
+    if (existing) return existing;
+    const loaded = options.loadRetries?.(id);
+    if (!loaded?.length) return undefined;
+    promptRetries.set(id, loaded);
+    return loaded;
+  }
 
   function transient401(error: unknown) {
     if (!error) return false;
@@ -329,7 +350,7 @@ export function createPromptRetries(options: {
   }
 
   function withoutRetriedInputs(id: string, steps: TurnStep[]) {
-    const retries = promptRetries.get(id);
+    const retries = retriesFor(id);
     if (!retries) return steps;
     const hidden = new Set<TurnStep>();
     for (const retry of retries) {
@@ -343,15 +364,26 @@ export function createPromptRetries(options: {
         const at = Date.parse(step.created_at!);
         if (!Number.isNaN(at) && (!atOrAfter(at, retry.startedAt) || at > retry.endedAt)) break;
         if (input) {
-          if (comparablePromptText(step.content) !== retry.text) break;
+          if ((step as { steered?: boolean }).steered === true) break;
+          const cmp = comparablePromptText(step.content);
+          const matchesText = retry.text !== undefined
+            ? cmp === retry.text
+            : retry.textHash !== undefined && promptTextDigest(cmp) === retry.textHash;
+          if (!matchesText) break;
           if (first) {
             if (atOrAfter(at, retry.retriedAt)) hidden.add(step);
             break;
           }
           first = true;
         } else {
-          if (exportedWork(step)) break;
-          if (step.type === "ERROR_MESSAGE" && at <= retry.retriedAt && transient401(step)) hidden.add(step);
+          if (exportedWork(step) || isFailedPlannerRetryBlocker(step)) break;
+          if (step.type === "ERROR_MESSAGE") {
+            if (!Number.isNaN(at) && at <= retry.retriedAt && transient401(step)) {
+              hidden.add(step);
+            } else {
+              break;
+            }
+          }
         }
       }
     }
@@ -397,9 +429,19 @@ export function createPromptRetries(options: {
     if (cancelled()) return;
     const settled = promptSteps(id, turn);
     if (authRetry ? promptWork(turn, settled) : !emptyPrompt(turn, result, settled)) return;
-    const marker = { base: turn.exportedBaseMax, inputCount: turn.inputCount, text: comparablePromptText(turn.userText),
-      startedAt: Date.parse(turn.startedIso), retriedAt: Date.now(), endedAt: Infinity };
-    promptRetries.set(id, [...promptRetries.get(id) ?? [], marker]);
+    const text = comparablePromptText(turn.userText);
+    const marker: RetryMarker = {
+      base: turn.exportedBaseMax,
+      inputCount: turn.inputCount,
+      text,
+      textHash: promptTextDigest(text),
+      startedAt: Date.parse(turn.startedIso),
+      retriedAt: Date.now(),
+      endedAt: Infinity,
+    };
+    const next = [...retriesFor(id) ?? [], marker];
+    promptRetries.set(id, next);
+    options.persistRetries?.(id, next);
     turn.streamingText = turn.pendingThought = "";
     turn.activeThoughtStep = null;
     try {
@@ -409,8 +451,9 @@ export function createPromptRetries(options: {
         : outcome;
     } finally {
       marker.endedAt = Date.now();
+      options.persistRetries?.(id, promptRetries.get(id) ?? next);
     }
   }
 
-  return { promptRetries, withoutRetriedInputs, retryPrompt };
+  return { promptRetries, promptRetriesFor: retriesFor, withoutRetriedInputs, retryPrompt };
 }

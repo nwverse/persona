@@ -26,7 +26,8 @@ var (
 	agyQuoteKinds = []string{"quote", "quoted-message", "forward"}
 	// The only attributed <persona-context> kinds injected into Antigravity params.context by
 	// server/internal/node/assistant_runtime.go (emitted as persona-context:///typed.txt).
-	agyTypedContextKinds = []string{"compaction-recovery", "skill-instructions"}
+	agyTypedContextKinds       = []string{"compaction-recovery", "skill-instructions"}
+	agyCompactionRecoveryKinds = []string{"compaction-recovery"}
 )
 
 var (
@@ -199,6 +200,71 @@ func CleanAgyUserText(raw string) string {
 		body = agyStripPhantomCompactTail(body)
 	}
 	return body
+}
+
+// StripAgyCompactionRecovery removes strictly balanced, nested-name-checked standalone
+// kind="compaction-recovery" context blocks from cleaned Antigravity user text, matching
+// integrations/antigravity/src/prompt-session.ts stripCompactionRecovery.
+func StripAgyCompactionRecovery(s string) string {
+	if !HasContextTag(s) {
+		return s
+	}
+	tokens := scanContextTags(s, false, true)
+	if len(tokens) < 2 {
+		return s
+	}
+	type frame struct {
+		idx     int
+		tainted bool
+	}
+	type block struct {
+		start, end int
+		attrs      string
+	}
+	var stack []frame
+	var blocks []block
+	for i, tok := range tokens {
+		if !tok.isClose {
+			stack = append(stack, frame{idx: i})
+			continue
+		}
+		if len(stack) == 0 {
+			continue
+		}
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		open := tokens[top.idx]
+		bad := top.tainted || open.rawName != tok.rawName
+		for len(blocks) > 0 && blocks[len(blocks)-1].start >= open.start {
+			blocks = blocks[:len(blocks)-1]
+		}
+		if bad {
+			if len(stack) > 0 {
+				stack[len(stack)-1].tainted = true
+			}
+			continue
+		}
+		blocks = append(blocks, block{start: open.start, end: tok.end, attrs: open.attrs})
+	}
+	var out strings.Builder
+	prev := 0
+	changed := false
+	for _, b := range blocks {
+		if b.start < prev || !agyHasContextKind(b.attrs, agyCompactionRecoveryKinds, true) {
+			continue
+		}
+		if !changed {
+			out.Grow(len(s))
+			changed = true
+		}
+		out.WriteString(s[prev:b.start])
+		prev = b.end
+	}
+	if !changed {
+		return s
+	}
+	out.WriteString(s[prev:])
+	return out.String()
 }
 
 type agyContextTag struct {

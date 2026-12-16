@@ -6,13 +6,20 @@ import { test } from 'node:test'
 import { stepsToItems, transcriptStateEvidence } from '../lib/map.js'
 import {
   MAX_PROMPT_NOTICES,
+  MAX_PROMPT_RETRIES,
   PROMPT_NOTICES,
+  PROMPT_RETRIES,
   parsePromptNotices,
+  parsePromptRetries,
   promptTextDigest,
   readPromptNotices,
+  readPromptRetries,
   serializePromptNotices,
+  serializePromptRetries,
   writePromptNotices,
+  writePromptRetries,
 } from '../lib/prompt-notice.js'
+import { createPromptRetries } from '../lib/prompt-session.js'
 
 const AT = '2026-01-01T00:00:00Z'
 const user = (step_index, content, extra = {}) => ({ step_index, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: AT, content, ...extra })
@@ -166,6 +173,129 @@ test('prompt notice receipts persist atomically, bound their size and never foll
       startedAt: 2000, textHash: promptTextDigest('p'), notice: { text: 'API Error: replaced', ts: AT },
     }]])), false)
     assert.match(readFileSync(target, 'utf8'), /API Error: target/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('prompt retry receipts persist atomically, bound their size, refuse symlinks and reload into withoutRetriedInputs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-prompt-retries-'))
+  try {
+    assert.equal(writePromptRetries(dir, []), true)
+    const path = join(dir, PROMPT_RETRIES)
+    assert.equal(lstatSync(path).mode & 0o777, 0o600)
+
+    const many = []
+    for (let i = 1; i <= MAX_PROMPT_RETRIES + 5; i++) {
+      many.push({
+        base: i - 1,
+        inputCount: i,
+        text: `prompt ${i}`,
+        startedAt: i * 1000,
+        retriedAt: i * 1000 + 500,
+        endedAt: i === MAX_PROMPT_RETRIES + 5 ? Infinity : i * 1000 + 900,
+      })
+    }
+    assert.equal(writePromptRetries(dir, many), true)
+    const raw = readFileSync(path, 'utf8')
+    assert.ok(Buffer.byteLength(raw) <= 64 * 1024)
+    const parsed = parsePromptRetries(raw)
+    assert.equal(parsed.length, MAX_PROMPT_RETRIES)
+    assert.equal(parsed[0].inputCount, 6)
+    assert.equal(parsed.at(-1).endedAt, Infinity)
+    assert.deepEqual(readPromptRetries(dir), parsed)
+
+    // Symlink retry file is neither read nor replaced.
+    const target = join(dir, 'retry-target.json')
+    writeFileSync(target, serializePromptRetries([{ base: -1, inputCount: 1, text: 'target', startedAt: 1000, retriedAt: 1500, endedAt: 2000 }]))
+    const linkDir = join(dir, 'retry-linked')
+    mkdirSync(linkDir)
+    symlinkSync(target, join(linkDir, PROMPT_RETRIES))
+    assert.deepEqual(readPromptRetries(linkDir), [])
+    assert.equal(writePromptRetries(linkDir, [{ base: -1, inputCount: 1, text: 'replaced', startedAt: 2000, retriedAt: 2500, endedAt: 3000 }]), false)
+    assert.match(readFileSync(target, 'utf8'), new RegExp(promptTextDigest('target')))
+
+    // retryPrompt persists marker (first open-ended, then with finite endedAt) and cold reload hides retry duplicate.
+    const liveDir = join(dir, 'live')
+    mkdirSync(liveDir)
+    const baseMs = Date.parse('2026-01-01T00:00:00.000Z')
+    const exported = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date(baseMs).toISOString(), content: 'Retry me.' },
+    ]
+    const persistCalls = []
+    const harness = createPromptRetries({
+      exported: () => exported,
+      signInRequired: /$^/,
+      delayMs: 0,
+      loadRetries: () => readPromptRetries(liveDir),
+      persistRetries: (_id, list) => {
+        persistCalls.push(list.map(m => ({ ...m })))
+        writePromptRetries(liveDir, list)
+      },
+    })
+    const turn = {
+      userText: 'Retry me.',
+      streamingText: '',
+      exportedBaseMax: -1,
+      inputCount: 1,
+      priorPending: [],
+      liveSteps: [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Retry me.' }],
+      startedIso: new Date(baseMs).toISOString(),
+      activeThoughtStep: null,
+      pendingThought: '',
+    }
+    await harness.retryPrompt('s1', turn, {
+      result: { stopReason: 'end_turn' },
+      cancelled: () => false,
+      closeError: () => undefined,
+      allowAuthRetry: false,
+      send: async () => {
+        exported.push({
+          step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+          created_at: new Date(Date.now()).toISOString(), content: 'Retry me.',
+        })
+        exported.push({
+          step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE',
+          created_at: new Date(Date.now()).toISOString(), content: 'Recovered.',
+        })
+        return { result: { stopReason: 'end_turn' } }
+      },
+    })
+    assert.equal(persistCalls.length, 2)
+    assert.equal(persistCalls[0][0].endedAt, Infinity)
+    assert.equal(Number.isFinite(persistCalls[1][0].endedAt), true)
+
+    const reloaded = createPromptRetries({
+      exported: () => exported,
+      signInRequired: /$^/,
+      delayMs: 0,
+      loadRetries: () => readPromptRetries(liveDir),
+    })
+    assert.deepEqual(reloaded.withoutRetriedInputs('s1', exported).map(s => s.step_index), [0, 2])
+
+    // Intervening steered input, non-401 error, and failed PLANNER_RESPONSE stop matching.
+    const r = createPromptRetries({ exported: () => [], signInRequired: /$^/, delayMs: 0 })
+    r.promptRetries.set('s2', [{ base: -1, inputCount: 1, textHash: promptTextDigest('Retry me.'), startedAt: baseMs, retriedAt: baseMs + 2000, endedAt: baseMs + 5000 }])
+    const withSteer = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date(baseMs).toISOString(), content: 'Retry me.' },
+      { step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', steered: true, status: 'DONE', created_at: new Date(baseMs + 2500).toISOString(), content: 'Retry me.' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date(baseMs + 3000).toISOString(), content: 'Retry me.' },
+    ]
+    assert.deepEqual(r.withoutRetriedInputs('s2', withSteer).map(s => s.step_index), [0, 1, 2])
+
+    const withNon401 = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date(baseMs).toISOString(), content: 'Retry me.' },
+      { step_index: 1, type: 'ERROR_MESSAGE', source: 'MODEL', status: 'ERROR', created_at: new Date(baseMs + 1000).toISOString(), error: '500 backend failed' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date(baseMs + 2500).toISOString(), content: 'Retry me.' },
+    ]
+    assert.deepEqual(r.withoutRetriedInputs('s2', withNon401).map(s => s.step_index), [0, 1, 2])
+
+    const withFailedPlanner = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date(baseMs).toISOString(), content: 'Retry me.' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'CORTEX_STEP_STATUS_ERROR', created_at: new Date(baseMs + 1000).toISOString(), content: '' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date(baseMs + 2500).toISOString(), content: 'Retry me.' },
+    ]
+    assert.deepEqual(r.withoutRetriedInputs('s2', withFailedPlanner).map(s => s.step_index), [0, 1, 2])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

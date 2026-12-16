@@ -90,7 +90,6 @@ func classifyAgyTurnErrorKind(text string) string {
 // summarizeAgyTurn uses the same explicit inputs, visible assistant text, and trailing error steps as the pane history.
 // It also keeps the newest landed tool call the row shows as its activity, in transcript.Activity's wording.
 func summarizeAgyTurn(steps []agyStep) agyTurnEvidence {
-	steps = agyPrepareInputs(steps, nil)
 	var input, reply, final, turnErrStep, promptErrStep *agyStep
 	var afterWork, turnErrAfterWork, inCompactTurn bool
 	var cancelledSeq int
@@ -112,6 +111,9 @@ func summarizeAgyTurn(steps []agyStep) agyTurnEvidence {
 			text := agyUserText(step.Content)
 			explicit := step.Source == "" || step.Source == "USER_EXPLICIT"
 			if explicit && step.Steered && !isAgyCompactCommand(text) {
+				inCompactTurn, turnErrAfterWork = false, false
+				final, turnErrStep, cancelledSeq = nil, nil, 0
+				clearActivity()
 				if step.PromptNotice != nil && step.PromptNotice.Err() != nil && strings.TrimSpace(step.PromptNotice.Err().TurnError()) != "" {
 					promptErrStep = step
 				}

@@ -76,6 +76,19 @@ func ReadSteered(root *os.Root) *Steered {
 	return &Steered{entries: entries}
 }
 
+// MatchesClientMsgID reports whether clientMsgID matches a persisted steered-input entry.
+func (s *Steered) MatchesClientMsgID(clientMsgID string) bool {
+	if s == nil || clientMsgID == "" {
+		return false
+	}
+	for _, entry := range s.entries {
+		if entry.clientMsgID != "" && entry.clientMsgID == clientMsgID {
+			return true
+		}
+	}
+	return false
+}
+
 // Matches reports whether an explicit input ordinal, comparable prompt text or client message id is marked steered.
 func (s *Steered) Matches(ordinal int, text, clientMsgID string) bool {
 	if s == nil {

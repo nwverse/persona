@@ -452,53 +452,40 @@ func (s agyStep) wakeKey() string {
 	return agyDigest(strings.Join([]string{index, s.Type, identity, fallback}, "\n"))
 }
 
-func agyExportedWork(step agyStep) bool {
-	if step.Type == "GENERIC" || step.Type == "CHECKPOINT" || len(step.ToolCalls) > 0 {
-		return true
+// agyPrepareInputs filters companion-confirmed automatic retry duplicates and marks steered explicit inputs,
+// matching the companion's withoutRetriedInputs/steeredInputFor projection so notice ordinals and turn boundaries stay aligned.
+func agyPrepareInputs(steps []agyStep, steered *agyinput.Steered, retries *agyinput.Retries) []agyStep {
+	if len(steps) == 0 || (steered == nil && retries == nil) {
+		return steps
 	}
-	return step.Type == "PLANNER_RESPONSE" && strings.TrimSpace(step.Content) != ""
-}
-
-// agyPrepareInputs marks steered explicit inputs and hides automatic-retry duplicate USER_INPUT steps, matching the
-// companion's withoutRetriedInputs/steeredInputFor projection so notice ordinals and turn boundaries stay aligned.
-func agyPrepareInputs(steps []agyStep, steered *agyinput.Steered) []agyStep {
-	out := make([]agyStep, 0, len(steps))
-	ordinal := 0
-	ownerText, ownerID := "", ""
-	hasOwner, work, changed := false, true, false
-	for _, step := range steps {
-		if step.Type == "USER_INPUT" && (step.Source == "" || step.Source == "USER_EXPLICIT") {
-			raw := agyUserText(step.Content)
-			compact := isAgyCompactCommand(raw)
-			cmp := agypromptnotice.ComparableText(raw)
-			ordinal++
-			marked := step.Steered || !compact && steered.Matches(ordinal, cmp, step.ClientMsgID)
-			if !compact && !marked && hasOwner && !work && cmp == ownerText &&
-				(ownerID == "" || step.ClientMsgID == "" || step.ClientMsgID == ownerID) {
-				ordinal--
-				changed = true
-				continue
+	var hidden []bool
+	if retries != nil {
+		desc := make([]agyinput.RetryStep, len(steps))
+		for i, step := range steps {
+			idx := step.seq - 1
+			if step.Index != nil {
+				idx = *step.Index
 			}
-			if !marked {
-				if compact {
-					hasOwner, work = false, true
-				} else {
-					hasOwner, ownerText, ownerID, work = true, cmp, step.ClientMsgID, false
-				}
-			} else if !step.Steered {
-				step.Steered = true
-				step.rendered = step.renderedHash()
-				changed = true
-			}
-			out = append(out, step)
+			desc[i] = agyinput.ClassifyRetryStep(idx, step.Type, step.Source, step.Status, step.CreatedAt, step.Error, step.Content, step.ClientMsgID, len(step.ToolCalls) > 0, step.Steered, steered)
+		}
+		hidden = retries.Hidden(desc)
+	}
+	out, ordinal, changed := make([]agyStep, 0, len(steps)), 0, len(hidden) > 0
+	for i, step := range steps {
+		if len(hidden) > 0 && hidden[i] {
 			continue
 		}
-		if agyExportedWork(step) {
-			work = true
+		if step.Type == "USER_INPUT" && (step.Source == "" || step.Source == "USER_EXPLICIT") {
+			raw := agyUserText(step.Content)
+			ordinal++
+			if !step.Steered && !isAgyCompactCommand(raw) && steered.Matches(ordinal, agypromptnotice.ComparableText(raw), step.ClientMsgID) {
+				step.Steered, changed = true, true
+				step.rendered = step.renderedHash()
+			}
 		}
 		out = append(out, step)
 	}
-	if !changed && len(out) == len(steps) {
+	if !changed {
 		return steps
 	}
 	return out
@@ -604,8 +591,8 @@ func mapAgySteps(steps []agyStep, fallback time.Time, receipts map[string]bool) 
 				steered := step.Steered && !compact
 				if !steered {
 					flushPendingNotice(lastSeq)
-					delivered, notified = "", false
 				}
+				delivered, notified = "", false
 				if compact {
 					add("0", "system", proto.KindNotice, transcript.CompactNotice).ClientMsgID = step.ClientMsgID
 					break

@@ -265,3 +265,55 @@ func TestCleanAgyUserTextZeroAllocPlain(t *testing.T) {
 		}
 	}
 }
+
+func TestStripAgyCompactionRecovery(t *testing.T) {
+	nestedReal := `<persona-context kind="compaction-recovery" checkpoint="cp-1">Summary <persona-context kind="note">inner</persona-context> end</persona-context>`
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "plain text untouched",
+			input: "Explain this",
+			want:  "Explain this",
+		},
+		{
+			name:  "strips standalone compaction-recovery with nested tag",
+			input: "Explain\n\n" + nestedReal,
+			want:  "Explain\n\n",
+		},
+		{
+			name:  "keeps data-kind quote",
+			input: `Explain <persona-context kind="quote" data-kind='compaction-recovery'>keep</persona-context>`,
+			want:  `Explain <persona-context kind="quote" data-kind='compaction-recovery'>keep</persona-context>`,
+		},
+		{
+			name:  "keeps quoted greater-than in title attribute",
+			input: `Explain <persona-context kind="quote" title='x kind="compaction-recovery" > y'>keep</persona-context>`,
+			want:  `Explain <persona-context kind="quote" title='x kind="compaction-recovery" > y'>keep</persona-context>`,
+		},
+		{
+			name:  "keeps Kelvin sign attribute",
+			input: "Explain <persona-context Kind=\"compaction-recovery\">keep</persona-context>",
+			want:  "Explain <persona-context Kind=\"compaction-recovery\">keep</persona-context>",
+		},
+		{
+			name:  "keeps mismatched nested canonical and legacy tags",
+			input: `Explain <persona-context kind="compaction-recovery"><persona-context>inner</jarvis-context></persona-context>`,
+			want:  `Explain <persona-context kind="compaction-recovery"><persona-context>inner</jarvis-context></persona-context>`,
+		},
+		{
+			name:  "unclosed outer recovery before real recovery preserves prose",
+			input: "Explain\n<persona-context kind='compaction-recovery'>open\nKeep prose\n" + nestedReal,
+			want:  "Explain\n<persona-context kind='compaction-recovery'>open\nKeep prose\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StripAgyCompactionRecovery(tc.input); got != tc.want {
+				t.Fatalf("StripAgyCompactionRecovery() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
