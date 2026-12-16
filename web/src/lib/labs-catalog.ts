@@ -4,7 +4,8 @@ export const COLLABORATION_WORKSPACE_LABS_ID = "collaboration_workspace";
 export const ASSISTANT_LABS = ["timeline_highlights", "agents_highlights", COLLABORATION_WORKSPACE_LABS_ID] as const;
 export const UI_LABS = [
   "focused_directions", "task_detail_tabs", "rpg_role_icons", "main_context_menu",
-  "todo_detail_layout", "verify_drawer", "review_report", "sidebar_keep_place", "code_projects", "health_main_chat",
+  "todo_detail_layout", "verify_drawer", "review_report", "sidebar_keep_place", "code_projects",
+  "hide_leader_view_bar", "health_main_chat",
 ] as const;
 export type UILabId = (typeof UI_LABS)[number];
 

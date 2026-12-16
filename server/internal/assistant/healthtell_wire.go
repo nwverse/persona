@@ -14,16 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Tell Health's side of the root package (#7891, internal/assistant/healthtell): the component on first use, whose
-// route service.go's New binds, the Host it reaches the rest of the assistant through, and the failure push with its
-// card source.
-
-// healthTellRef is the Service's healthTells field: Tell Health, made at its first use.
 type healthTellRef = atomic.Pointer[healthtell.Component]
 
-// healthTell is the Service's Tell Health (internal/assistant/healthtell). A Service gets it at its first use, a
-// Service a test builds as a literal too, with the idle wake and the free lock the Service's own fields had before the
-// move.
+// healthTell constructs the component lazily, including for services built as test literals.
 func (s *Service) healthTell() *healthtell.Component {
 	if c := s.healthTells.Load(); c != nil {
 		return c

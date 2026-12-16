@@ -1572,6 +1572,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   health_main_chat?: UILabChoice;
   sidebar_keep_place?: UILabChoice;
   code_projects?: UILabChoice;
+  /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */
+  hide_leader_view_bar?: UILabChoice;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
   dictation_transcription_mode?: "auto" | "hub" | "device";

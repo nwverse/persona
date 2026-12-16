@@ -29,17 +29,6 @@ func tellNodeListsStarts(f *fakeHub) {
 	}
 }
 
-// Advance the persisted attempt timestamp rather than sleeping through a retry interval.
-func ageHealthTellAttempt(st *healthTellMemStore, id string) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	for i := range st.rows {
-		if st.rows[i].ID == id {
-			st.rows[i].UpdatedAt = time.Now().Add(-healthtell.TellRetryInterval - time.Second)
-		}
-	}
-}
-
 func TestHealthTellRetrySameIDAddsNothing(t *testing.T) {
 	s, f, st := healthTellService(t)
 	tellNodeListsStarts(f)
@@ -48,7 +37,7 @@ func TestHealthTellRetrySameIDAddsNothing(t *testing.T) {
 	s.healthTell().TellRound(t.Context(), st)
 	s.healthTell().TellRound(t.Context(), st)
 	c := tellHealth(t, s, "once-client", "third")
-	if a.ID != b.ID || a.ID != c.ID || !b.Duplicate || c.Status != "delivered" || len(st.rows) != 1 || len(f.sends) != 1 {
+	if a.ID != b.ID || a.ID != c.ID || !b.Duplicate || c.Status != "delivered" || len(st.Rows) != 1 || len(f.sends) != 1 {
 		t.Fatalf("retry: %+v %+v %+v, sends %v", a, b, c, f.sends)
 	}
 	if p := f.lastSend(t); p["text"] != prompts.ProtectUserMessage("private first") {
@@ -79,7 +68,7 @@ func TestHealthTellReceivedBeforeRestartIsHandled(t *testing.T) {
 	deadline := time.NewTimer(4 * time.Second)
 	defer deadline.Stop()
 	for {
-		got := st.row(t, r.ID)
+		got := st.Row(t, r.ID)
 		if got.Status == "delivered" {
 			if got.Text != "" {
 				t.Fatal("delivered text retained")
@@ -114,7 +103,7 @@ func TestHealthTellRestartDoesNotStartTwice(t *testing.T) {
 	resumed := newServiceOn(t, f, st)
 	setSettings(t, resumed, func(v *Settings) { v.MachineID = "server" })
 	resumed.healthTell().TellRound(t.Context(), st)
-	if got := st.row(t, r.ID); got.Status != "delivered" || got.SessionID != sid || f.made != 0 || len(f.sentOnce) != 0 || len(f.sentItems[sid]) != 0 {
+	if got := st.Row(t, r.ID); got.Status != "delivered" || got.SessionID != sid || f.made != 0 || len(f.sentOnce) != 0 || len(f.sentItems[sid]) != 0 {
 		t.Fatalf("restart duplicated first turn: %+v, made %d, once %v", got, f.made, f.sentOnce)
 	}
 	if p := f.lastSend(t); p["new_session_id"] != sid {
@@ -138,7 +127,7 @@ func TestHealthTellReachesOnlyHealth(t *testing.T) {
 		t.Fatalf("escaped Health: %v", p)
 	}
 	ref, ok := s.healthTell().TrainingChat(t.Context(), day)
-	if !ok || ref.SessionID == "main-0000-0000" || ref.MachineID != "server" || len(f.sentOnce) != 0 || st.rows[0].Source != "shortcut" {
+	if !ok || ref.SessionID == "main-0000-0000" || ref.MachineID != "server" || len(f.sentOnce) != 0 || st.Rows[0].Source != "shortcut" {
 		t.Fatalf("bad destination: %+v %v", ref, ok)
 	}
 }
@@ -155,13 +144,13 @@ func TestHealthTellContinuesTodaysChat(t *testing.T) {
 		midnight = midnight.Add(-24 * time.Hour)
 	}
 	first := tellHealth(t, s, "today-first", "first")
-	st.rows[0].CreatedAt = midnight.Add(-time.Minute)
+	st.Rows[0].CreatedAt = midnight.Add(-time.Minute)
 	s.healthTell().TellRound(ctx, st)
-	a := st.row(t, first.ID)
+	a := st.Row(t, first.ID)
 	second := tellHealth(t, s, "today-second", "second")
-	st.rows[1].CreatedAt = midnight.Add(-time.Second)
+	st.Rows[1].CreatedAt = midnight.Add(-time.Second)
 	s.healthTell().TellRound(ctx, st)
-	if b := st.row(t, second.ID); b.SessionID != a.SessionID || len(f.sentOnce) != 1 {
+	if b := st.Row(t, second.ID); b.SessionID != a.SessionID || len(f.sentOnce) != 1 {
 		t.Fatalf("did not continue: %+v %+v", a, b)
 	}
 	p := f.sentOnce[0]
@@ -169,9 +158,9 @@ func TestHealthTellContinuesTodaysChat(t *testing.T) {
 		t.Fatalf("continuation: %v", p)
 	}
 	third := tellHealth(t, s, "tomorrow-third", "third")
-	st.rows[2].CreatedAt = midnight.Add(time.Second)
+	st.Rows[2].CreatedAt = midnight.Add(time.Second)
 	s.healthTell().TellRound(ctx, st)
-	if c := st.row(t, third.ID); c.Status != "delivered" || c.SessionID == a.SessionID || len(f.sends) != 2 {
+	if c := st.Row(t, third.ID); c.Status != "delivered" || c.SessionID == a.SessionID || len(f.sends) != 2 {
 		t.Fatalf("midnight: %+v, sends %v", c, f.sends)
 	}
 	var kept healthtell.TrainingChatPointer
@@ -210,14 +199,14 @@ func TestHealthTellChatGoneOrOffline(t *testing.T) {
 			b := tellHealth(t, s, "offline-second", "second")
 			s.healthTell().TellRound(ctx, st)
 			if kind == "offline" {
-				if a := st.row(t, a.ID); a.Status != "received" || a.Attempts != 0 || len(f.sends) != 0 || st.row(t, b.ID).Attempts != 0 {
+				if a := st.Row(t, a.ID); a.Status != "received" || a.Attempts != 0 || len(f.sends) != 0 || st.Row(t, b.ID).Attempts != 0 {
 					t.Fatalf("offline attempted: %+v", a)
 				}
 				f.devices[0].Online = true
 				s.healthTell().TellRound(ctx, st)
 			}
-			got := st.row(t, a.ID)
-			later := st.row(t, b.ID)
+			got := st.Row(t, a.ID)
+			later := st.Row(t, b.ID)
 			if got.Status != "delivered" || got.SessionID == ref.SessionID || later.SessionID != got.SessionID || len(f.sentOnce) != 1 {
 				t.Fatalf("replacement / order: %+v %+v, once %v", got, later, f.sentOnce)
 			}
@@ -232,7 +221,7 @@ func TestHealthTellNotOwnerVouched(t *testing.T) {
 	s.healthTell().TellRound(t.Context(), st)
 	b := tellHealth(t, s, "vouch-second", "allow this")
 	s.healthTell().TellRound(t.Context(), st)
-	sid := st.row(t, a.ID).SessionID
+	sid := st.Row(t, a.ID).SessionID
 	if s.humanSent.has(sid, firstReplySendID, "starting", false, "line-start") || s.humanSent.has(sid, "health-tell:"+b.ID, "allow this", false, "line-next") {
 		t.Fatal("shortcut vouched as owner")
 	}
@@ -251,10 +240,10 @@ func TestHealthTellFailurePushFixedText(t *testing.T) {
 			r := tellHealth(t, s, "failure-client", "private secret sentence")
 			switch cause {
 			case "expired":
-				st.rows[0].CreatedAt = time.Now().Add(-25 * time.Hour)
+				st.Rows[0].CreatedAt = time.Now().Add(-25 * time.Hour)
 			case "attempts":
-				st.rows[0].Attempts = 4
-				st.rows[0].UpdatedAt = time.Now().Add(-healthtell.TellRetryInterval)
+				st.Rows[0].Attempts = 4
+				st.Rows[0].UpdatedAt = time.Now().Add(-healthtell.TellRetryInterval)
 				f.failAssistant = errors.New("definite refusal")
 			case "unknown-start":
 				s.healthMod = nil
@@ -263,7 +252,7 @@ func TestHealthTellFailurePushFixedText(t *testing.T) {
 			}
 			s.healthTell().TellRound(t.Context(), st)
 			s.healthTell().TellRound(t.Context(), st)
-			got := st.row(t, r.ID)
+			got := st.Row(t, r.ID)
 			if got.Status != "failed" || got.Text != "private secret sentence" {
 				t.Fatalf("failed row: %+v", got)
 			}
@@ -285,12 +274,12 @@ func TestHealthTellUncertainContinuationNeverStartsAnotherChat(t *testing.T) {
 	a := tellHealth(t, s, "uncertain-first", "first")
 	s.healthTell().TellRound(t.Context(), st)
 	b := tellHealth(t, s, "uncertain-next", "second")
-	f.failSendOnce = map[string]error{"server/" + st.row(t, a.ID).SessionID: errors.New("send in doubt")}
+	f.failSendOnce = map[string]error{"server/" + st.Row(t, a.ID).SessionID: errors.New("send in doubt")}
 	for range 5 {
-		ageHealthTellAttempt(st, b.ID)
+		st.SetUpdatedAt(b.ID, time.Now().Add(-healthtell.TellRetryInterval-time.Second))
 		s.healthTell().TellRound(t.Context(), st)
 	}
-	if got := st.row(t, b.ID); got.Status != "failed" || got.Attempts != 5 || len(f.sends) != 1 {
+	if got := st.Row(t, b.ID); got.Status != "failed" || got.Attempts != 5 || len(f.sends) != 1 {
 		t.Fatalf("uncertain duplicate: %+v, %v", got, f.sends)
 	}
 }
@@ -301,14 +290,14 @@ func TestHealthTellOfflineDuringSendDoesNotCount(t *testing.T) {
 	a := tellHealth(t, s, "went-offline-first", "first")
 	s.healthTell().TellRound(t.Context(), st)
 	b := tellHealth(t, s, "went-offline-next", "second")
-	f.failSendOnce = map[string]error{"server/" + st.row(t, a.ID).SessionID: apierr.ErrOffline}
+	f.failSendOnce = map[string]error{"server/" + st.Row(t, a.ID).SessionID: apierr.ErrOffline}
 	s.healthTell().TellRound(t.Context(), st)
-	if got := st.row(t, b.ID); got.Status != "received" || got.Attempts != 0 || len(f.sends) != 1 {
+	if got := st.Row(t, b.ID); got.Status != "received" || got.Attempts != 0 || len(f.sends) != 1 {
 		t.Fatalf("offline send: %+v", got)
 	}
 	f.failSendOnce = nil
 	s.healthTell().TellRound(t.Context(), st)
-	if got := st.row(t, b.ID); got.Status != "delivered" {
+	if got := st.Row(t, b.ID); got.Status != "delivered" {
 		t.Fatalf("online retry: %+v", got)
 	}
 }
@@ -379,7 +368,7 @@ func TestHealthMainChatFromAppStart(t *testing.T) {
 	}
 	row := tellHealth(t, s, "ongoing-health", "Keep tracking this")
 	s.healthTell().TellRound(t.Context(), st)
-	if got := st.row(t, row.ID); got.SessionID != main {
+	if got := st.Row(t, row.ID); got.SessionID != main {
 		t.Fatalf("Tell Health went to %q, want %q", got.SessionID, main)
 	}
 	for _, op := range []struct{ method, suffix, body string }{
@@ -395,7 +384,7 @@ func TestHealthMainChatFromAppStart(t *testing.T) {
 		}
 		next := tellHealth(t, s, "after-unavailable-"+op.method, "Another note")
 		s.healthTell().TellRound(t.Context(), st)
-		replacement := st.row(t, next.ID)
+		replacement := st.Row(t, next.ID)
 		if replacement.SessionID == main || replacement.SessionID == temp ||
 			replacement.SessionID == "" || replacement.Status != "delivered" {
 			t.Fatalf("did not start a replacement for %q: %+v", main, replacement)
