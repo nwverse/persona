@@ -109,7 +109,7 @@ func TestCompactRecoveryTodoNotes(t *testing.T) {
 func TestGoldenCompactRecoveryConfiguredSummaryLanguage(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
-	for _, tc := range []struct{ locale, want string }{{"zh-Hans", "Simplified Chinese"}, {"en", "English"}, {"ja", "Japanese"}} {
+	for _, tc := range []struct{ locale, want string }{{"zh-Hans", "简体中文"}, {"en", "English"}, {"ja", "日本語"}} {
 		f.hello.Locale = tc.locale
 		got := s.Context(context.Background(), ContextParams{SessionID: "ordinary", MachineID: "server"})
 		if got.CompactInstructions == nil || !strings.Contains(*got.CompactInstructions, tc.want) || got.Recovery != "" {

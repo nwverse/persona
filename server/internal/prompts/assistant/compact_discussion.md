@@ -1,1 +1,0 @@
-open_discussion: write in {{.}} within 10240 UTF-8 bytes. Keep six sections. 1 Original question and boundaries. 2 Verified scales and constraints with numbers and sources. 3 Rejected hypotheses and reasoning with reasons. 4 Evidence table with path, section/line and finding. 5 Verbatim user positions and corrections. 6 Open branches and checks.

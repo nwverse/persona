@@ -155,12 +155,23 @@ func TestCompactRenderDefaultClause(t *testing.T) {
 }
 
 func TestCompactProfiles(t *testing.T) {
-	for _, cap := range []int{0, 4096, 65536} {
+	for cap, want := range map[int]string{0: "no cap", 2048: "2 KB", 4096: "4096 B", 65536: "64 KB"} {
 		st := &compactStore{values: map[string]any{CompactSummaryMaxBytesKey: cap}}
 		delivery := *ForProfile(t.Context(), st, "en", compaction.Delivery())
 		discussion := *ForProfile(t.Context(), st, "en", compaction.Discussion())
-		if !strings.Contains(delivery, "4096 B") || !strings.Contains(delivery, "UTF-8") || !strings.Contains(discussion, "10240") || strings.Contains(discussion, "4096 B") {
+		if !strings.Contains(delivery, want) || !strings.Contains(delivery, "UTF-8") || !strings.Contains(discussion, "10240") || strings.Contains(discussion, "4096 B") {
 			t.Fatal(delivery, discussion)
+		}
+	}
+}
+
+func TestCompactProfileOverrides(t *testing.T) {
+	for mode, want := range map[string]string{"none": "", "custom": "owner text"} {
+		st := &compactStore{values: map[string]any{CompactInstructionsModeKey: mode, CompactInstructionsCustomKey: "owner text"}}
+		for _, p := range []compaction.CompactionProfile{compaction.Delivery(), compaction.Discussion()} {
+			if got := *ForProfile(t.Context(), st, "en", p); got != want {
+				t.Fatalf("%s: %q", mode, got)
+			}
 		}
 	}
 }

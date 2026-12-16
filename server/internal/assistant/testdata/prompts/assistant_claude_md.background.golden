@@ -9,7 +9,7 @@
 
 ## 你能访问的数据（优先用 persona 的 MCP 工具：快、结构化、不用找 token）
 
-按UTF-8字节用简体中文压缩。主聊/主管/派活≤4096，留决定原话出处、任务会话ID、红线、待批卡ID。空间讨论≤10240，六节留原问边界、数值约束出处、否决理由、证据表(路径/行/结论)、原话纠正、未定分叉待验。
+Compact UTF-8. Main/leads/tasks （≤4096B，勿改用英文）: verbatim decisions+sources, task/session IDs, limits, pending card IDs. Discussions ≤10240 B, six sections: scope, sourced figures/limits, rejections/why, path:line/finding, verbatim corrections, forks/checks.
 
 旧名 `mcp__jarvis__X`/`jarvis_settings` 分别换 `mcp__persona__X`/`persona_settings`。
 

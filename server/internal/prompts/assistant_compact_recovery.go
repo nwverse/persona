@@ -47,7 +47,7 @@ func RenderConfiguredCompactInstructions(c CompactInstructionsConfig) string {
 		return c.Custom
 	default:
 		return render("assistant/compact_instructions", compactInstructionsData{
-			Language:          c.Language,
+			Language:          compactLanguage(c.Language),
 			CompactSizeClause: CompactSizeClause(c.Language, c.MaxBytes),
 		})
 	}
@@ -66,17 +66,15 @@ func NormalizeCompactMode(mode string) string {
 }
 
 type compactInstructionsData struct {
+	Discussion        bool
 	Language          string
 	CompactSizeClause string
 }
 
 // CompactSizeClause renders the language-specific size phrase for the template. MaxBytes <= 0 means no ceiling.
 func CompactSizeClause(language string, maxBytes int) string {
-	// answerLanguage maps zh-Hans to "" (the template's Chinese branch also matches an empty Language), so the
-	// empty language must be treated as Chinese, matching compact_instructions.md's own if/else chain.
-	lang := strings.ToLower(strings.TrimSpace(language))
-	isJA := strings.HasPrefix(lang, "ja") || languageIs(language, "Japanese", "日本語")
-	isZH := lang == "" || strings.HasPrefix(lang, "zh") || languageIs(language, "Chinese", "中文")
+	lang := compactLanguage(language)
+	isJA, isZH := lang == "ja", lang == "zh-Hans"
 	if maxBytes <= 0 {
 		switch {
 		case isJA:
@@ -97,15 +95,6 @@ func CompactSizeClause(language string, maxBytes int) string {
 	}
 }
 
-func languageIs(language string, names ...string) bool {
-	for _, n := range names {
-		if language == n {
-			return true
-		}
-	}
-	return false
-}
-
 // Spell the delivery ceiling in bytes to avoid ambiguity between decimal and binary units.
 func compactSizeText(maxBytes int, english bool) string {
 	sep := ""
@@ -121,6 +110,8 @@ func compactSizeText(maxBytes int, english bool) string {
 // RecoveryEntry keeps a source reference and its exact text together under one byte budget.
 type RecoveryEntry struct{ Source, Text string }
 type CompactRecovery struct {
+	Evidence                               string
+	TimedOut                               bool
 	WaitCount                              int // Before fitting entries, so truncation never implies an empty ledger.
 	Language, ID, About, Unknown, Promises string
 	Waits, Active, Legacy                  []RecoveryEntry
@@ -130,14 +121,26 @@ type CompactRecovery struct {
 
 func RenderCompactRecovery(d CompactRecovery) string { return render("assistant/compact_recovery", d) }
 
-func RenderDiscussion(language string) string {
-	switch language {
-	case "", "zh-Hans", "中文", "Chinese":
-		language = "Simplified Chinese"
-	case "ja", "日本語":
-		language = "Japanese"
-	case "en":
-		language = "English"
+func compactLanguage(language string) string {
+	lang := strings.ToLower(strings.TrimSpace(language))
+	switch {
+	case strings.HasPrefix(lang, "ja"), language == "日本語":
+		return "ja"
+	case lang == "", strings.HasPrefix(lang, "zh"), lang == "chinese", language == "中文":
+		return "zh-Hans"
+	default:
+		return "en"
 	}
-	return render("assistant/compact_discussion", language)
+}
+
+func RenderDiscussion(language string) string {
+	return render("assistant/compact_instructions", compactInstructionsData{Language: compactLanguage(language), Discussion: true})
+}
+
+type AutoCompact struct{ CompactMode, CompactCustom, CompactSizeClause string }
+
+func (c *AutoCompact) defaults(lang string) {
+	if c.CompactSizeClause == "" {
+		c.CompactSizeClause = CompactSizeClause(lang, DefaultCompactMaxBytes)
+	}
 }

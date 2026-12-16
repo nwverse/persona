@@ -10,7 +10,7 @@
 
 ## 你能访问的数据（优先用 persona 的 MCP 工具：快、结构化、不用找 token）
 
-{{if eq .CompactMode "none"}}{{else if eq .CompactMode "custom"}}{{.CompactCustom}}{{else}}{{if eq .Language "日本語"}}日本語で圧縮（UTF-8バイト）。主会話・監督・作業≤4096、決定原文と出典、実行中タスク・会話ID、制約、承認待ちID。スペース・議論≤10240、問いと範囲、数値制約と出典、棄却理由、証拠表（パス・節行・結論）、訂正原文、未決と検証の6節。{{else if .Language}}Compact in English (UTF-8 bytes). Main/lead/tasks ≤4096: sourced verbatim decisions, running tasks/session IDs, limits, pending card IDs. Spaces/discussions ≤10240: question/scope, sourced figures/limits, rejections/why, evidence table (path/line/finding), verbatim corrections, open forks/checks.{{else}}按UTF-8字节用简体中文压缩。主聊/主管/派活≤4096，留决定原话出处、任务会话ID、红线、待批卡ID。空间讨论≤10240，六节留原问边界、数值约束出处、否决理由、证据表(路径/行/结论)、原话纠正、未定分叉待验。{{end}}{{end}}
+{{template "assistant/compact_auto" .}}
 
 {{if not .PromptRuntimeSlim}}旧名 `mcp__jarvis__X`/`jarvis_settings` 分别换 `mcp__persona__X`/`persona_settings`。
 
