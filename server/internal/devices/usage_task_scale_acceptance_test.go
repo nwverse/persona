@@ -3,6 +3,8 @@ package devices
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -202,6 +204,42 @@ func TestUsageTaskDetailAndCoverageReadBound(t *testing.T) {
 		t.Fatalf("coverage reads=%d > 6: %+v", covReads, cs.calls)
 	}
 	t.Logf("detail_reads=%d coverage_reads=%d coverage_calls=%+v", detailReads, covReads, cs.calls)
+}
+
+// TestUsageTaskThreeRouteLatency records end-to-end handler projection time
+// for all three routes at org scale via httptest. It never touches Postgres.
+func TestUsageTaskThreeRouteLatency(t *testing.T) {
+	base := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	st := buildScaleFixture(2000, 10, base)
+	st.enabled = true
+	d := &Devices{opts: Options{Store: st}}
+	mux := http.NewServeMux()
+	d.usageTaskOutcomeRoutes(mux)
+	cases := []struct{ name, target string }{
+		{"list", "/api/v1/usage/task-outcomes?days=7"},
+		{"detail", "/api/v1/usage/task-outcomes/detail?todo_id=todo_scale_01999&days=7"},
+		{"coverage", "/api/v1/usage/coverage-gaps?days=7"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", tc.target, nil)
+			rec := httptest.NewRecorder()
+			start := time.Now()
+			mux.ServeHTTP(rec, req)
+			elapsed := time.Since(start)
+			if rec.Code != http.StatusOK {
+				body := rec.Body.String()
+				if len(body) > 200 {
+					body = body[:200]
+				}
+				t.Fatalf("%s status=%d body=%s", tc.name, rec.Code, body)
+			}
+			t.Logf("route=%s status=200 latency=%s bytes=%d", tc.name, elapsed, rec.Body.Len())
+			if elapsed > 2*time.Second {
+				t.Fatalf("%s latency %s above 2s guard", tc.name, elapsed)
+			}
+		})
+	}
 }
 
 func sumCalls(m map[string]int) int {
