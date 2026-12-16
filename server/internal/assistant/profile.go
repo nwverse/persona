@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
+	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -328,7 +329,8 @@ type Settings struct {
 	// HealthStrengthAtlas enables the experimental exercise reference and muscle maps. Nil is off.
 	HealthStrengthAtlas *bool `json:"health_strength_atlas,omitempty"`
 	// SidebarDerivedNav enables the 3-tab Assistant sidebar and derived work navigation across clients (#25221). nil is off (the default).
-	SidebarDerivedNav *bool `json:"sidebar_derived_nav,omitempty"`
+	SidebarDerivedNav     *bool `json:"sidebar_derived_nav,omitempty"`
+	VisualEvidenceAnyPath *bool `json:"visual_evidence_any_path,omitempty"` // owner-gated arbitrary host image paths; default off
 	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
 	// standing channel carries when the extension states no budget, and the most it may state above 8192
 	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
@@ -1976,11 +1978,9 @@ func (s *Service) warm(launcher string) {
 	// started in the main chat's, on a carried pick too (startMain, startOn).
 	profiled := s.models().WithNewConversationProfile(ctx, machine, params)
 	ctx = context.WithValue(ctx, supervisionStartup{}, supervisionrole.RoleMain())
-	err = s.call(ctx, machine, DeviceAssistantWarm, params, nil)
-	if profiled && (nodeOutdated(err) || profileRefused(err)) { // as startOn: an old node, or another agent than Claude Code
-		delete(params, "config_dir")
-		err = s.call(ctx, machine, DeviceAssistantWarm, params, nil)
-	}
+	err = startops.Dispatch(ctx, params, profiled, func() error {
+		return s.call(ctx, machine, DeviceAssistantWarm, params, nil)
+	})
 	if err != nil {
 		s.logf("warm assistant: %v", err)
 	}

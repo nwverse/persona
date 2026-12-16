@@ -646,10 +646,16 @@ func TestDistBudget(t *testing.T) {
 	// probing, cross-platform PID liveness, and ACP/server process lifecycle boundaries
 	// (`integrations/opencode/{index.js,lib/{acp,companion,db,map,opencode}.js}`, #33603) adds 3,820 B packed
 	// (503,718 B -> 507,538 B, exact measured size).
+	// Re-checking head() after expiring an incompatible queue head in `integrations/antigravity/src/prompt-session.ts`
+	// (`lib/prompt-session.js`, #33670) adds 2 B packed (507,718 B -> 507,720 B, exact measured size with Go 1.27.4).
+	// Bounding foreground latency: waiting a bounded native-error window in Antigravity prepareTranscript and
+	// preempting lower-priority huge transcript reads for foreground reads (`integrations/antigravity/lib/{runtime,map}.js`)
+	// add 394 B packed (503,718 B -> 504,112 B, exact measured size with Go 1.27.4).
 	// Flag a warm Antigravity worker whose reconnect receipt never confirms the Persona tools so the existing idle
 	// worker replacement path recycles it once busy work is clear (#33248): acp.js stale marker/hook plus the
-	// runtime.js staleReason branch add 161 B packed (507,718 B -> 507,879 B, exact measured size).
-	const budget = 507_879
+	// runtime.js staleReason branch add 165 B packed on top of the post-#33670/foreground-latency tree
+	// (508,114 B -> 508,279 B, exact measured size).
+	const budget = 508_279
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
