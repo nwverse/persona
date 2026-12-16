@@ -18,6 +18,7 @@ import (
 // live model catalogs from application state into a launch.LaunchFacts snapshot. Entries that do not parse are skipped.
 // The zero Facts holds nothing.
 type Facts struct {
+	signedInStandIn     *assistantwire.LaunchMachineFlagInput
 	runtimes            []launch.RuntimeDecl
 	channels            []launch.ChannelDecl
 	launchers           []launch.LauncherBinding
@@ -370,6 +371,11 @@ func (f *Facts) Build() outcome.Of[launch.LaunchFacts, launch.Fail] {
 		}
 		if offers := f.pairOffers[mr.Machine]; len(offers) > 0 {
 			b = b.WithPairOffers(launch.NewMachinePairOfferList(offers))
+		}
+		if pref := f.signedInStandIn; pref != nil && pref.Machine == mr.Machine {
+			if ch, err := outcome.Unpack(launch.ParseChannelName(pref.Channel)); err == nil {
+				b = b.WithSignedInStandIn(ch)
+			}
 		}
 		if unhealthy := f.unhealthy[mr.Machine]; len(unhealthy) > 0 {
 			b = b.WithUnhealthyPairs(launch.NewUnhealthyPairList(unhealthy))

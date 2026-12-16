@@ -341,8 +341,11 @@ func submitTierPlan(t *testing.T, svc *assistant.Service, task map[string]any) (
 func requireTierRefusal(t *testing.T, svc *assistant.Service, hub *tierFailClosedHub, task map[string]any) {
 	t.Helper()
 	text, refused := submitTierPlan(t, svc, task)
-	if !refused || !strings.Contains(text, "shell:strict-a") || planIDPattern.MatchString(text) {
+	if !refused || !strings.Contains(text, "launch.channel.unhealthy") || strings.Count(text, "shell:strict-a") != 1 || planIDPattern.MatchString(text) {
 		t.Fatalf("expected a channel refusal before plan creation, got %q", text)
+	}
+	if !strings.Contains(text, "claude / native:claude") || strings.Contains(text, "shell:strict-b") != (task["tier"] == "strict-only") {
+		t.Fatalf("alternatives must include healthy launchers and exclude every failed pair: %q", text)
 	}
 	if starts := hub.started(); len(starts) != 0 {
 		t.Fatalf("unexpected fallback outside tier: %+v", starts)

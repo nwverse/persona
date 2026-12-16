@@ -718,6 +718,7 @@ func (w *noticeKindWord) VisitNoticeDefaultSpeedDowngraded() { w.s = "default_sp
 func (w *noticeKindWord) VisitNoticeCapabilityClamped()      { w.s = "capability_clamped" }
 func (w *noticeKindWord) VisitNoticeBridgedExperimental()    { w.s = "bridged_experimental" }
 func (w *noticeKindWord) VisitNoticePairSwitchedReadonly()   { w.s = "pair_switched_readonly" }
+func (w *noticeKindWord) VisitNoticePairSwitchedSignedOut()  { w.s = "pair_switched_signed_out" }
 func (w *noticeKindWord) VisitNoticePairSwitchedUnhealthy()  { w.s = "pair_switched_unhealthy" }
 
 func readNoticeKind(k launch.NoticeKind) string {

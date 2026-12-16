@@ -1394,6 +1394,18 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 		req.DraftFn, req.Caller, req.IgnorePresetPermission = launchadapt.DraftFromTaskSpawn, spawn, true
 	}
 	resolved, pick, err := s.models().ResolveLaunch(ctx, req)
+	if failed := models.HealthBlockedLauncher(err); failed != "" && t.canReroute() {
+		candidate := *t
+		candidate.Launcher = failed
+		if s.previewHealthPlacement(ctx, &candidate) {
+			req.Target = nil
+			req.Draft.Machine, req.Draft.Workdir = candidate.Machine, candidate.Cwd
+			resolved, pick, err = s.models().ResolveLaunch(ctx, req)
+			if err == nil {
+				t.Machine, t.Cwd, t.Why, t.Reroute, t.Placement, t.WorkspaceResolved = candidate.Machine, candidate.Cwd, candidate.Why, candidate.Reroute, candidate.Placement, candidate.WorkspaceResolved
+			}
+		}
+	}
 	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, err
 	}
