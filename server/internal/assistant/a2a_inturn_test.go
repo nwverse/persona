@@ -640,3 +640,47 @@ func TestA2AWakeInFlightAndOutcomesForPiggybackedReport(t *testing.T) {
 		}
 	})
 }
+
+func TestInTurnHookSharesRelayClaim(t *testing.T) {
+	d := newFleetDevs()
+	d.add("server", "Computer")
+	row := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}
+	d.setSessions("server", []proto.Session{row})
+	s, _ := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: d})
+	stopHolds(t, s)
+	ctx := t.Context()
+	msg := relayMsg{From: "sender", Tool: "conversation_send", Text: "check the route", At: time.Now().UTC()}
+	s.queueRelay("conv1", msg)
+	req := assistantwire.InTurnQuery{SessionID: "conv1"}
+	if _, err := s.pullInTurn(ctx, "other", req); err == nil {
+		t.Fatal("wrong machine claimed relay")
+	}
+	raw, _ := json.Marshal(req)
+	out, handled, err := s.NodeRequest(ctx, "server", assistantwire.NodeInTurn, raw)
+	if !handled || err != nil {
+		t.Fatal(handled, err)
+	}
+	result := out.(assistantwire.InTurnReply)
+	if !strings.Contains(result.Block, msg.Text) || result.Receipt == "" || result.More {
+		t.Fatal(result)
+	}
+	// The hook has not acknowledged. Both competing paths must yield.
+	row.Status = proto.StatusDone
+	s.ownerRoundsSeen([]proto.Session{row})
+	var wg sync.WaitGroup
+	wg.Go(func() { s.drainRelays("server", []proto.Session{row}) })
+	if v := s.a2aAttachInTurn(ctx, "conv1", proto.TextResult("ok", false)); len(v.Content) != 1 {
+		t.Error("MCP duplicated the hook")
+	}
+	wg.Wait()
+	if s.queuedFor("conv1") != 1 || drainingNow(s, "conv1") {
+		t.Fatal("claim lost before ack")
+	}
+	req.Receipt = result.Receipt
+	if _, err = s.pullInTurn(ctx, "server", req); err != nil || s.queuedFor("conv1") != 0 {
+		t.Fatal("ack did not settle", err)
+	}
+	if v := s.inTurnBlock(ctx, "conv1", true, inturn.MaxInlineToolResultBytes); v != "" {
+		t.Fatalf("second delivery: %q", v)
+	}
+}

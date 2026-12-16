@@ -123,7 +123,19 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	var wait *pendingMCPWait
 	switch req.Kind {
 	case "hook":
+		call := hookCallOf(ctx)
+		call.owns = func(session string) bool {
+			id, ok := n.assistantCaller(c)
+			if !ok || id != session {
+				return false
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			p := n.procs[id]
+			return p != nil && p.agent == "claude" && !p.guest && p.origin != originInbox && p.attributable()
+		}
 		out, err := n.handleHook(ctx, req)
+		postWrite = call.delivered
 		recoveryDelivered, _ = out.(*compactRecoveryHookOutput)
 		if errors.Is(err, errNodeGone) {
 			// This node is going away under a pending question: the hook asks the next one (runHook).
@@ -729,7 +741,12 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 				n.rememberTranscript(in)
 				n.notifyHookEvent(ctx, req, in, stopSig)
 			}
-			return n.receipts.Result(in.HookEventName, permissionScope(in), in.ToolUseID, permissionKey(in)), nil
+			out := n.receipts.Result(in.HookEventName, permissionScope(in), in.ToolUseID, permissionKey(in))
+			if in.HookEventName == "PostToolUse" && in.AgentID == "" && !req.Resume && n.peer != nil {
+				call := hookCallOf(ctx)
+				out, call.delivered = n.receipts.Attach(ctx, in.SessionID, in.ToolName, out, call.owns, n.peer.Call)
+			}
+			return out, nil
 		}
 	}
 	if n.peer == nil {

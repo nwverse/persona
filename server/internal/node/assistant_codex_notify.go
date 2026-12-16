@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -80,6 +81,9 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 	var ev struct {
 		ThreadID string `json:"threadId"`
 		Settings struct {
+			Approval    json.RawMessage `json:"approvalPolicy"`
+			Sandbox     json.RawMessage `json:"sandboxPolicy"`
+			Permissions json.RawMessage `json:"permissions"`
 			Model       string          `json:"model"`
 			ServiceTier json.RawMessage `json:"serviceTier"`
 		} `json:"threadSettings"`
@@ -128,6 +132,10 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 	switch method {
 	case "thread/settings/updated":
 		c.mu.Lock()
+		// An out-of-band policy change invalidates the thread acknowledgement.
+		if ev.Settings.Approval != nil || ev.Settings.Sandbox != nil || ev.Settings.Permissions != nil {
+			c.policy = nodekit.CodexPolicy{}
+		}
 		c.speedModel = firstNonEmpty(ev.Settings.Model, c.speedModel)
 		if tier := codexServiceTier(ev.Settings.ServiceTier); tier != "" {
 			c.serviceTier = tier

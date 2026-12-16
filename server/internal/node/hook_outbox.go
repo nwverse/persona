@@ -97,8 +97,10 @@ func (n *Node) keepHookEvent(e *hookOut) {
 // session and pane (what the spool keeps of its event; the replay resolves it again), and its event once queued, which a
 // card the same hook asks for waits behind (afterHookEvent).
 type hookCall struct {
-	sent  sockRequest
-	event atomic.Pointer[hookOut]
+	owns      func(string) bool
+	delivered func()
+	sent      sockRequest
+	event     atomic.Pointer[hookOut]
 }
 
 type hookCallKey struct{}

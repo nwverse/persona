@@ -240,6 +240,10 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	}
 	c.mu.Lock()
 	c.threadID = res.Thread.ID
+	if !resume || rawID == res.Thread.ID {
+		spec := codexPolicySpec(mode)
+		c.policy = nodekit.ConfirmThread(sessionID, c.threadID, mode, spec.approval, spec.turnType, res.ApprovalPolicy, res.Sandbox.Type)
+	}
 	c.speedModel = res.Model
 	c.serviceTier = codexServiceTier(res.ServiceTier)
 	c.mu.Unlock()
@@ -444,6 +448,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	c.mu.Lock()
 	if res.Turn.ID != "" && c.endedTurnID != res.Turn.ID {
 		c.turnID = res.Turn.ID
+		c.policy.StartTurn(thread, res.Turn.ID, mode, params)
 	}
 	c.mu.Unlock()
 	return nil

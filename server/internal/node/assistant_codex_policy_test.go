@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -35,7 +36,10 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 				p.model.IsMain = true
 				f.results["config/read"] = map[string]any{"config": map[string]any{}}
 				c.memDir = filepath.Join(cwd, "memory")
-				f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}}
+				f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}, "approvalPolicy": tc.approval, "sandbox": map[string]any{"type": tc.turnSandbox}}
+				f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "active"}}
+				p.cmd = &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
+				p.pidStart = assistantPIDStart(p.cmd)
 				if err := c.start(context.Background(), testThread, cwd, method == "thread/resume"); err != nil {
 					t.Fatal(err)
 				}
@@ -51,6 +55,15 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 				}
 				if err := c.deliver(context.Background(), "", "policy check", nil); err != nil {
 					t.Fatal(err)
+				}
+				if p.pidStart != "" {
+					n.mu.Lock()
+					n.procs = map[string]*assistantProc{p.id: p}
+					n.mu.Unlock()
+					proof := n.sourcePermissionIn([]int{os.Getpid()}, p.id, "task_spawn", json.RawMessage(`{}`))
+					if proof.Class != permissionClass(tc.mode) {
+						t.Fatalf("thread and turn proof: %+v", proof)
+					}
 				}
 				var turn struct {
 					ApprovalPolicy string
