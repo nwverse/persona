@@ -90,7 +90,7 @@ const maxBodylessIDs = 50
 func (c *searchCoverage) full() bool { return c != nil && c.total >= c.maxCount }
 
 func (c *searchCoverage) match(rel, raw string) {
-	if c == nil {
+	if c == nil || c.full() {
 		return
 	}
 	c.total++
@@ -120,12 +120,6 @@ func (c *searchCoverage) match(rel, raw string) {
 
 func (e *Engine) SearchCoverageText(query, kind string, messages bool, limit int, skipPath func(string) bool, skip ...func(string) bool) (string, int, []string, bool) {
 	c := &searchCoverage{maxCount: max(10*limit, 500), ids: []string{}, seen: map[string]bool{}}
-	if kind != "" {
-		hits := e.searchKindCovered(c, query, kind, messages, limit, skipPath, skip...)
-		if len(hits) > 0 {
-			return FormatSearchHits(hits), c.total, c.ids, c.full() || c.total > len(hits)
-		}
-	}
 	report := e.searchTieredCovered(c, query, kind, messages, limit, skipPath, skip...)
-	return FormatSearchReport(report), c.total, c.ids, c.full() || c.total > len(report.Hits)
+	return formatScopedSearch(report, kind), c.total, c.ids, c.full() || c.total > len(report.Hits)
 }
