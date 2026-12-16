@@ -3,6 +3,7 @@ package hub
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -235,18 +236,23 @@ type realTunnelHubOpts struct {
 	sharingOrigin string
 	unreachable   bool // primary in private network: advertise unreachable endpoint so entry cannot dial it
 	tapL4Bytes    bool
+	// dir, listen and tlsListen bring a stopped hub back where it was (restartRealTunnelHub); empty: new ones.
+	dir, listen, tlsListen string
 }
 
 func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 	t.Helper()
-	dir := t.TempDir()
+	dir := opts.dir
+	if dir == "" {
+		dir = t.TempDir()
+	}
 	cfg := defaultConfig()
 	cfg.dir = dir
 	cfg.Name = opts.name
 	cfg.Machines = []MachineConfig{}
 	cfg.Token = "tok-" + randomHex(12)
 	cfg.Listen = "127.0.0.1:0"
-	cfg.Public.TLSListen = "127.0.0.1:0"
+	cfg.Public.TLSListen = cmp.Or(opts.tlsListen, "127.0.0.1:0")
 	off := false
 	cfg.Mesh.Discovery = &off
 	cfg.Mesh.PathSwitchSeconds = 1
@@ -282,7 +288,7 @@ func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 		t.Fatal(err)
 	}
 
-	plainLn, err := net.Listen("tcp", "127.0.0.1:0")
+	plainLn, err := net.Listen("tcp", cmp.Or(opts.listen, "127.0.0.1:0"))
 	if err != nil {
 		t.Fatal(err)
 	}

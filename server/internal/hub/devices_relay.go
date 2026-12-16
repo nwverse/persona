@@ -615,9 +615,10 @@ func (h *Hub) stopLinks() []*relayLink {
 }
 
 // linkEndpoints is where the hub can be found, and what it is called and how many hubs its mesh has (the Mac menu
-// bar shows both, docs/operations/link.md); the manager tells Persona Link.
+// bar shows both, docs/operations/link.md); the manager tells Persona Link. Via is always set: the entry hubs that
+// lead to the hub's tunnel address now, as a computer's pairing code names them, empty when there are none.
 func (h *Hub) linkEndpoints() link.Message {
-	msg := link.Message{Type: "endpoints", HubName: h.hubName(), MeshHubs: h.meshHubCount()}
+	msg := link.Message{Type: "endpoints", HubName: h.hubName(), MeshHubs: h.meshHubCount(), Via: new([]link.Entry{})}
 	for _, e := range h.linkEndpointList() {
 		if e.Scheme == "https" {
 			msg.Endpoints = append(msg.Endpoints, link.Endpoint{URL: e.URL, Kind: e.Kind})
@@ -634,6 +635,14 @@ func (h *Hub) linkEndpoints() link.Message {
 			}
 			if !has {
 				msg.Endpoints = append(msg.Endpoints, link.Endpoint{URL: tunnelURL, Kind: "name"})
+			}
+			via, pins := h.pairViaCandidates()
+			for i, u := range via {
+				e := link.Entry{URL: u}
+				if i < len(pins) {
+					e.FP = pins[i]
+				}
+				*msg.Via = append(*msg.Via, e)
 			}
 		}
 	}
