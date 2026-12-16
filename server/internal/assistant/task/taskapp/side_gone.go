@@ -40,6 +40,22 @@ func ConfirmMissingSamples(listReady, probeMissing bool) bool {
 	return listReady && probeMissing
 }
 
+// AwayFromList reports whether an id present in a listed inventory is out of turn: it is an
+// assistant row that is neither working nor starting. A scan-gap/degraded row is unknown, so it
+// is never "away" and must not trigger the review-timeout handover (#33509).
+func AwayFromList(list []proto.Session, id string) (found, away bool) {
+	for _, c := range list {
+		if c.SessionID != id {
+			continue
+		}
+		if UnconfirmedSideRow(c) {
+			return true, false
+		}
+		return true, !(c.Assistant && (c.Status == proto.StatusWorking || c.Starting))
+	}
+	return false, false
+}
+
 // Restore verdict codes for returning a falsely handed-over task to its original ordinary side.
 // Untyped constants keep the application-layer domain ratchet unchanged.
 const (
@@ -53,9 +69,10 @@ const (
 	RestoreReassigned
 )
 
-// PlanRestore decides whether one task may be returned. The manager supplies established
-// facts; the decision stays independent of the database and locks so it is unit-testable.
-func PlanRestore(callerMain, hasTarget, open, ordinarySide, targetLive, currentMain bool) int {
+// PlanRestore decides whether one task may be returned to an ordinary side after a false gone
+// handover. The manager supplies established facts; the decision stays independent of the
+// database and locks so it is unit-testable.
+func PlanRestore(callerMain, hasTarget, open, ordinarySide, targetLive, stillMain bool) int {
 	switch {
 	case !callerMain:
 		return RestoreNotMainCaller
@@ -67,7 +84,7 @@ func PlanRestore(callerMain, hasTarget, open, ordinarySide, targetLive, currentM
 		return RestoreNotOrdinarySide
 	case !targetLive:
 		return RestoreTargetOffline
-	case !currentMain:
+	case !stillMain:
 		return RestoreReassigned
 	default:
 		return RestoreAllowed

@@ -199,13 +199,8 @@ func (s *Service) conversationAway(ctx context.Context, cfg Settings, id string)
 	if err != nil {
 		return false
 	}
-	for _, c := range list {
-		if c.SessionID == id {
-			if taskapp.UnconfirmedSideRow(c) {
-				return false
-			}
-			return !inTurn(c)
-		}
+	if found, away := taskapp.AwayFromList(list, id); found {
+		return away
 	}
 	if _, deleted, err := s.deletedConversation(ctx, machine, id); err == nil && deleted {
 		return true

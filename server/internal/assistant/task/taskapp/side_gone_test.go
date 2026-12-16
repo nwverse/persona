@@ -57,6 +57,24 @@ func TestConfirmMissingSamples(t *testing.T) {
 	}
 }
 
+func TestAwayFromList(t *testing.T) {
+	working := proto.Session{SessionID: "s", Assistant: true, Status: proto.StatusWorking}
+	idle := proto.Session{SessionID: "s", Assistant: true, Status: proto.StatusIdle}
+	degraded := proto.Session{SessionID: "s", Agent: "codex", PaneID: "p", Status: proto.StatusUnknown}
+	if found, away := AwayFromList([]proto.Session{working}, "s"); !found || away {
+		t.Fatalf("working row found=%v away=%v, want found not away", found, away)
+	}
+	if found, away := AwayFromList([]proto.Session{idle}, "s"); !found || !away {
+		t.Fatalf("idle row found=%v away=%v, want away", found, away)
+	}
+	if found, away := AwayFromList([]proto.Session{degraded}, "s"); !found || away {
+		t.Fatalf("degraded row found=%v away=%v, want found but not away", found, away)
+	}
+	if found, _ := AwayFromList([]proto.Session{idle}, "other"); found {
+		t.Fatal("missing id must report not found")
+	}
+}
+
 func TestPlanRestore(t *testing.T) {
 	type facts struct {
 		callerMain, hasTarget, open, ordinarySide, targetLive, currentMain bool
