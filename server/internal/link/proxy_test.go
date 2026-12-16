@@ -160,7 +160,7 @@ const proxyableTestHost = "hub.localhost"
 
 // proxyableLocalhost is a host name for this computer that a proxy is used for: Go's NO_PROXY rules never send
 // "localhost" or a loopback address through one, so the tests that also dial directly use a name under .localhost
-// (RFC 6761). TestMain maps it to 127.0.0.1 in directDialAddr so tests never depend on external DNS.
+// (RFC 6761). TestMain maps it to 127.0.0.1 via UseDialerForTesting so tests never depend on external DNS.
 func proxyableLocalhost(t *testing.T) string {
 	t.Helper()
 	return proxyableTestHost
