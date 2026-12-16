@@ -36,7 +36,9 @@ func (s *Component) CountedClient(purpose, operation, provider string, c ai.Conf
 		PurposeHealthKey{Purpose: purpose, Provider: provider, Model: c.Model}, false, 0, false, false, 0)
 }
 
-func (s *Component) countedClientWithHealth(purpose, operation, provider string, c ai.Config, healthKey PurposeHealthKey, isProbe bool, probeToken uint64, degradedPassthrough bool, terminalProbe bool, terminalToken uint64) *ai.Client {
+// countedClientWithHealth is CountedClient on circuit healthKey; shared are circuits the call counts in as well
+// (recordShared: Sorting's, for one of its operations).
+func (s *Component) countedClientWithHealth(purpose, operation, provider string, c ai.Config, healthKey PurposeHealthKey, isProbe bool, probeToken uint64, degradedPassthrough bool, terminalProbe bool, terminalToken uint64, shared ...PurposeHealthKey) *ai.Client {
 	route := "api"
 	if c.RunLauncher != "" {
 		route = "cli"
@@ -86,6 +88,9 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 			}
 		} else {
 			s.purposeHealth.Record(healthKey, err, isProbe, probeToken, degradedPassthrough, s.host.Logf)
+			for _, k := range shared { // Sorting's window, for one of its operations' calls (triage_circuit.go)
+				s.purposeHealth.recordShared(k, err, s.host.Logf)
+			}
 			s.recordTerminalOutcome(terminalKey, terminalProbe, terminalToken, err)
 		}
 		result := "ok"

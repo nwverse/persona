@@ -570,7 +570,11 @@ func (b *PurposeHealthBook) Record(key PurposeHealthKey, err error, isProbe bool
 		}
 	}
 	b.Mu.Unlock()
+	b.announce(key, recovered, alert, hook, logf)
+}
 
+// announce logs a recovery or an alert Record (or reopenExpired) decided on, and hands the alert to the hook.
+func (b *PurposeHealthBook) announce(key PurposeHealthKey, recovered bool, alert *assistantwire.PurposeHealthAlert, hook func(assistantwire.PurposeHealthAlert), logf func(string, ...any)) {
 	if recovered && logf != nil {
 		logf("purpose_health recovered purpose=%q provider=%q model=%q", key.Purpose, key.Provider, key.Model)
 	}
@@ -888,7 +892,12 @@ func (s *Component) resolvePurposeClientMode(ctx context.Context, id, operation 
 			return nil, ai.Config{}, cdErr
 		}
 	}
-	decision, probeToken := s.purposeHealth.Acquire(primaryKey)
+	// One of Sorting's operations on Sorting's own provider and model follows Sorting's open circuit (triage_circuit.go).
+	sortingKey, shares := s.sortingCircuitKey(ctx, id, b, primaryKey)
+	decision, probeToken := purposeRouteFallback, uint64(0)
+	if !shares || !s.purposeHealth.isCoolingDown(sortingKey) {
+		decision, probeToken = s.purposeHealth.Acquire(primaryKey)
+	}
 	if decision == PurposeRouteProbe {
 		if pause := ai.Held(c); pause != nil {
 			s.purposeHealth.deferProbeUntil(primaryKey, probeToken, pause.Until)
@@ -920,6 +929,9 @@ func (s *Component) resolvePurposeClientMode(ctx context.Context, id, operation 
 		}
 		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, true, false, 0), c, nil
 	default:
+		if shares {
+			return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, false, false, 0, sortingKey), c, nil
+		}
 		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, false, false, 0), c, nil
 	}
 }
