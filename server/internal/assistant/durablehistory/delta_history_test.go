@@ -74,9 +74,10 @@ type deltaNodeCall struct {
 
 // deltaNode answers session.items calls for a fixture with a per-test handler and records every call.
 type deltaNode struct {
-	mu    sync.Mutex
-	calls []deltaNodeCall
-	fn    func(context.Context, Params) (any, error)
+	mu     sync.Mutex
+	calls  []deltaNodeCall
+	fn     func(context.Context, Params) (any, error)
+	itemFn func(context.Context, Params) (any, error)
 }
 
 func (n *deltaNode) answer(ctx context.Context, _, method string, params any) (any, error) {
@@ -89,8 +90,14 @@ func (n *deltaNode) answer(ctx context.Context, _, method string, params any) (a
 	_ = json.Unmarshal(rawBytes, &raw)
 	n.mu.Lock()
 	n.calls = append(n.calls, deltaNodeCall{method: method, params: p, raw: raw})
-	fn := n.fn
+	fn, itemFn := n.fn, n.itemFn
 	n.mu.Unlock()
+	if method == "session.item" {
+		if itemFn == nil {
+			return nil, errors.New("no item handler")
+		}
+		return itemFn(ctx, p)
+	}
 	if method != assistantwire.DeviceSessionItems {
 		return nil, fmt.Errorf("unexpected method %s", method)
 	}
@@ -98,6 +105,12 @@ func (n *deltaNode) answer(ctx context.Context, _, method string, params any) (a
 		return nil, errors.New("no node handler")
 	}
 	return fn(ctx, p)
+}
+
+func (n *deltaNode) setItemAnswer(fn func(context.Context, Params) (any, error)) {
+	n.mu.Lock()
+	n.itemFn = fn
+	n.mu.Unlock()
 }
 
 func (n *deltaNode) setAnswer(fn func(context.Context, Params) (any, error)) {
@@ -803,5 +816,119 @@ func TestHistoryBackgroundDeltaSyncFailureRecordsRetryBackoff(t *testing.T) {
 	stored := deltaStored(t, st)
 	if stored.TailSeq == nil || *stored.TailSeq != 6 || stored.Revision != 100 {
 		t.Fatalf("failed background delta changed history: %+v", stored)
+	}
+}
+
+func TestHistoryDeltaTruncatedItemUpgradesBehindAnswer(t *testing.T) {
+	c, host, node, st := newDeltaFixture(t)
+	seedDeltaHistory(t, st, deltaItems(6), 100)
+	host.setSession(proto.Session{SessionID: "s1", Assistant: true, Rev: 101})
+	const fullText = "the whole answer, recovered after the delta"
+	gate := make(chan struct{})
+	var upgrades atomic.Int32
+	node.setItemAnswer(func(ctx context.Context, p Params) (any, error) {
+		if p.ItemID != "i7" {
+			return nil, fmt.Errorf("unexpected item %q", p.ItemID)
+		}
+		upgrades.Add(1)
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return proto.Item{ID: "i7", Seq: 7, Role: "assistant", Kind: proto.KindText, Text: fullText}, nil
+	})
+	node.setAnswer(func(_ context.Context, p Params) (any, error) {
+		if p.After == nil {
+			return nil, fmt.Errorf("full unfolded read requested: %+v", p)
+		}
+		if *p.After == 6 && p.Limit > 1 {
+			return map[string]any{
+				"items":      []proto.Item{{ID: "i7", Seq: 7, Role: "assistant", Kind: proto.KindText, Text: "cut", FullSize: len(fullText)}},
+				"history":    "h1",
+				"from_seq":   6,
+				"to_seq":     7,
+				"has_more":   false,
+				"more_after": false,
+			}, nil
+		}
+		// Generation probe after the background payload upgrade.
+		return map[string]any{
+			"items":      []proto.Item{},
+			"history":    "h1",
+			"from_seq":   *p.After,
+			"to_seq":     *p.After,
+			"has_more":   false,
+			"more_after": false,
+		}, nil
+	})
+	stored := make(chan error, 1)
+	OnStored(c, func(err error) { stored <- err })
+	type answer struct {
+		page Page
+		err  error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		page, err := deltaAnswer(t.Context(), c, map[string]any{"session_id": "s1", "turns": 2, "lazy_images": true})
+		answered <- answer{page: page, err: err}
+	}()
+	var got answer
+	select {
+	case got = <-answered:
+	case <-time.After(2 * time.Second):
+		close(gate)
+		t.Fatal("delta read waited for its full-text item upgrade")
+	}
+	if got.err != nil {
+		close(gate)
+		t.Fatal(got.err)
+	}
+	if len(got.page.Items) == 0 || got.page.Items[len(got.page.Items)-1].ID != "i7" {
+		close(gate)
+		t.Fatalf("truncated delta page = %+v", got.page)
+	}
+	waitDelta(t, "the background item upgrade", func() bool { return upgrades.Load() == 1 })
+	callsBefore := len(node.deltaCalls())
+	second := deltaAnswerT(t, c, map[string]any{"session_id": "s1", "turns": 2, "lazy_images": true})
+	if len(second.Items) == 0 || second.Items[len(second.Items)-1].ID != "i7" {
+		close(gate)
+		t.Fatalf("second read page = %+v", second)
+	}
+	if after := len(node.deltaCalls()); after != callsBefore {
+		close(gate)
+		t.Fatalf("second read contacted node: %d -> %d delta calls", callsBefore, after)
+	}
+	if upgrades.Load() != 1 {
+		close(gate)
+		t.Fatalf("second read started another store: %d upgrades", upgrades.Load())
+	}
+	close(gate)
+	select {
+	case err := <-stored:
+		if err != nil {
+			t.Fatalf("background upgrade store: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("background upgrade never stored")
+	}
+	if persisting := Storing(c); persisting != 0 {
+		t.Fatalf("%d stores still marked running", persisting)
+	}
+	st.mu.Lock()
+	complete := false
+	for _, row := range st.items[searchKey{"pc", "s1"}] {
+		if row.Item.ID == "i7" && row.Complete && row.Item.Text == fullText {
+			complete = true
+			break
+		}
+	}
+	st.mu.Unlock()
+	if !complete {
+		t.Fatal("upgraded complete item was not stored")
+	}
+	h := deltaStored(t, st)
+	if h.TailSeq == nil || *h.TailSeq != 7 || h.Revision != 101 {
+		t.Fatalf("upgrade moved the stored tail or revision: %+v", h)
 	}
 }

@@ -239,7 +239,11 @@ func (c *Component) startDeltaUpgrade(ctx context.Context, st PageStore, machine
 	if updated == nil || !deltaNeedsUpgrade(res.page.Items) {
 		return
 	}
-	_ = c.historyRememberLater(ctx, st, machine, sid, updated, Params{SessionID: sid, LazyImages: true}, res.page, res.revision)
+	// The delta was already stored with the new tail. Mark this payload-only store as not proving the end, so a
+	// concurrent newer delta's tail can never be moved backwards by an older upgrade.
+	page := res.page
+	page.MoreAfter = true
+	_ = c.historyRememberLater(ctx, st, machine, sid, updated, Params{SessionID: sid, LazyImages: true}, page, res.revision)
 }
 
 // promptDeltaSync schedules one coalesced background delta pass for the conversations named by a node hint. The pass
