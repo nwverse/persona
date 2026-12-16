@@ -13,6 +13,7 @@ func MergeNodeSession(newer *NodeSession, older NodeSession) {
 	if len(newer.CodexGoalPause) == 0 {
 		newer.CodexGoalPause = older.CodexGoalPause
 	}
+	newer.DiscussionLedger = lastNonEmpty(newer.DiscussionLedger, older.DiscussionLedger)
 	if newer.CompactProfile == "" {
 		newer.CompactProfile, newer.CompactInstructions = older.CompactProfile, older.CompactInstructions
 	}

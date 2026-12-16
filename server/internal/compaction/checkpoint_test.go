@@ -49,7 +49,7 @@ func TestCompactEscapesAndAttachments(t *testing.T) {
 		if block == "" || len(block) > p.Budget() || strings.Contains(block, "<pasted_content>") || !utf8.ValidString(block) {
 			t.Fatal(len(block))
 		}
-		var l ledger
+		var l struct{ Question, Constraints, Rejected, Evidence, Corrections, Open []string }
 		if err := json.Unmarshal([]byte(raw), &l); err != nil {
 			t.Fatal(err)
 		}

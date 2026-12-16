@@ -839,3 +839,26 @@ func TestNodeSessionCompactProfileRestart(t *testing.T) {
 		t.Fatal("explicit disable did not clear compact instructions", err)
 	}
 }
+
+func TestNodeSessionDiscussionLedgerRestart(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	row := NodeSession{Launcher: "claude", Cwd: "/example", StartedAt: time.Now().UTC(), CompactProfile: "open_discussion"}
+	var coalesced NodeSession
+	for _, ledger := range []string{"", `{"version":1,"data":{"Question":["scope"]}}`, "", `{"version":1,"data":{"Question":["scope"],"Corrections":["updated"]}}`, ""} {
+		row.DiscussionLedger = ledger
+		if err := d.PutNodeSession(ctx, "discussion", "room", row); err != nil {
+			t.Fatal(err)
+		}
+		next := row
+		MergeNodeSession(&next, coalesced)
+		want := ledger
+		if want == "" {
+			want = coalesced.DiscussionLedger
+		}
+		rows, err := d.NodeSessions(ctx, "discussion")
+		if err != nil || rows["room"].DiscussionLedger != want || next.DiscussionLedger != want {
+			t.Fatalf("state lost after update: %v", err)
+		}
+		coalesced = next
+	}
+}
