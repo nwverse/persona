@@ -7,7 +7,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellread"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -93,7 +92,7 @@ func (g *permissionTierGateway) proveReadOnlySegment(call *syntax.CallExpr, isPi
 			}
 			return nil
 		}
-		if proveGateReadOnlyArgs(gate, gateIdx, args, req, func(int) bool { return allLiteral }) {
+		if proveGateReadOnlyArgs(req.config, gateIdx, args, req.cwd, func(int) bool { return allLiteral }) {
 			return nil
 		}
 		return &gatewayFinding{
@@ -107,7 +106,11 @@ func (g *permissionTierGateway) proveReadOnlySegment(call *syntax.CallExpr, isPi
 
 	// 2. lark-cli read-only commands.
 	if cmd == "lark-cli" {
-		if proveLarkCLIReadOnlyArgs(args, req, false) == "" {
+		risk := req.readonlyRisk
+		if risk == nil {
+			risk = req.risk
+		}
+		if proveLarkCLIReadOnlyArgs(req.config, args, risk, req.remote, false) == "" {
 			return nil
 		}
 		return &gatewayFinding{
@@ -164,12 +167,12 @@ func (g *permissionTierGateway) proveReadOnlySegment(call *syntax.CallExpr, isPi
 		}
 		return failArgProof(cmd, "ps arguments are outside the strict read-only allowlist (environment dump flags such as `e` are forbidden).")
 	case "head":
-		if isPipedStage && proveStdinHeadTailArgs(args, false) {
+		if isPipedStage && shellread.StdinHeadTailArgs(args) {
 			return nil
 		}
 		return failArgProof(cmd, "head is allowed in Tier 0 only as a piped stdin filter with no file operands.")
 	case "tail":
-		if isPipedStage && proveStdinHeadTailArgs(args, true) {
+		if isPipedStage && shellread.StdinHeadTailArgs(args) {
 			return nil
 		}
 		return failArgProof(cmd, "tail is allowed in Tier 0 only as a piped stdin filter with no file operands and no -f/-F follow flags.")
@@ -208,78 +211,6 @@ func failArgProof(cmd, reason string) *gatewayFinding {
 	}
 }
 
-func proveGateReadOnlyArgs(gate proto.CommandGate, gateIdx int, args []string, req gatewayRequest, literal func(int) bool) bool {
-	if !larkgateport.LocalQuery(gate.Command, args, nil, literal) && !staticGateRequest(args) {
-		return false
-	}
-	c, deny, ok := parseGateCall(gate, args, nil, nil, req.cwd, literal)
-	if !ok || deny != "" || c.fileBody || c.queryUnknown || c.dataInQuery {
-		return false
-	}
-	c.Gate = gateIdx
-	return larkCallRead(req.config.Gates, c) && larkDecision(req.config, c) == "allow" && larkCallCanBypass(req.config.Gates, c)
-}
-
-func staticGateRequest(args []string) bool {
-	if len(args) < 2 {
-		return false
-	}
-	method := strings.ToUpper(args[0])
-	if method != "GET" && method != "HEAD" {
-		return false
-	}
-	if !strings.HasPrefix(args[1], "/") {
-		return false
-	}
-	for i := 2; i < len(args); i++ {
-		arg := args[i]
-		if _, bad := forbiddenCurlFlag(arg); bad {
-			return false
-		}
-		key, val, inline := strings.Cut(arg, "=")
-		switch key {
-		case "-s", "--silent", "-S", "--show-error", "-i", "--include":
-			if inline {
-				return false
-			}
-		case "-m", "--max-time", "--url-query", "-H", "--header":
-			if !inline {
-				if i+1 >= len(args) {
-					return false
-				}
-				i++
-				val = args[i]
-			}
-			if strings.HasPrefix(val, "@") {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func proveLarkCLIReadOnlyArgs(args []string, req gatewayRequest, actual bool) string {
-	if !larkgateport.ReadonlyArgs(args, larkCLIKnownBoolFlags, larkCLIKnownValueFlags, larkCLIRead) {
-		return "node-larkgate.readonly_required"
-	}
-	risk := req.readonlyRisk
-	if risk == nil {
-		risk = req.risk
-	}
-	c, deny, ok := parseLarkCLIArgs(args, risk, req.remote, actual)
-	if !ok || deny != "" || c.Risk == larkCLIMissing || larkInvalidClientIDReason(c) != "" ||
-		!c.cliRead() || !larkCallRead(req.config.Gates, c) || c.isCLIResourceDownload() || larkDeletionCall(c) ||
-		c.Method == "CLI" && larkCLIKnownWrites[strings.Trim(c.Path, "/")] {
-		return "node-larkgate.readonly_required"
-	}
-	if larkDecision(req.config, c) != "allow" {
-		return "node-larkgate.runtime_denied"
-	}
-	return ""
-}
-
 func proveWhichArgs(a []string) bool { return shellread.CommandLookup(append([]string{"which"}, a...)) }
 func proveCommandVArgs(a []string) bool {
 	return shellread.CommandLookup(append([]string{"command"}, a...))
@@ -309,7 +240,7 @@ func proveLSArgs(args []string) bool {
 			}
 			continue
 		}
-		if !isSafeReadOnlyPath(a) {
+		if !larkgateport.SafeReadOnlyPath(a) {
 			return false
 		}
 	}
@@ -324,7 +255,7 @@ func proveFindArgs(args []string) bool {
 		if strings.HasPrefix(a, "-") || a == "(" || a == ")" || a == "!" || a == "," {
 			break
 		}
-		if !isSafeReadOnlyPath(a) {
+		if !larkgateport.SafeReadOnlyPath(a) {
 			return false
 		}
 		i++
@@ -352,7 +283,7 @@ func proveFindArgs(args []string) bool {
 			if i+1 >= len(args) || args[i+1] == "" {
 				return false
 			}
-			if pred == "-path" && !isSafeReadOnlyPath(args[i+1]) {
+			if pred == "-path" && !larkgateport.SafeReadOnlyPath(args[i+1]) {
 				return false
 			}
 			i += 2
@@ -366,45 +297,6 @@ func proveFindArgs(args []string) bool {
 }
 
 func provePsArgs(a []string) bool { return shellread.ProcessQuery(append([]string{"ps"}, a...)) }
-
-// proveStdinHeadTailArgs permits head/tail ONLY with line/byte count options and zero file operands.
-func proveStdinHeadTailArgs(args []string, isTail bool) bool {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if !strings.HasPrefix(a, "-") || len(a) <= 1 || a == "--" {
-			return false // file operand rejected
-		}
-		if isTail && (a == "-f" || a == "-F" || a == "--follow" || strings.HasPrefix(a, "--follow=") || a == "--retry") {
-			return false
-		}
-		switch a {
-		case "-n", "-c", "--lines", "--bytes":
-			if i+1 >= len(args) || !isCountSpec(args[i+1]) {
-				return false
-			}
-			i++
-		case "-q", "--quiet", "--silent":
-		default:
-			if val, ok := strings.CutPrefix(a, "-n"); ok && isCountSpec(val) {
-				continue
-			}
-			if val, ok := strings.CutPrefix(a, "-c"); ok && isCountSpec(val) {
-				continue
-			}
-			if val, ok := strings.CutPrefix(a, "--lines="); ok && isCountSpec(val) {
-				continue
-			}
-			if val, ok := strings.CutPrefix(a, "--bytes="); ok && isCountSpec(val) {
-				continue
-			}
-			if gwDigitsRe.MatchString(a[1:]) {
-				continue
-			}
-			return false
-		}
-	}
-	return true
-}
 
 func proveStdinJqArgs(a []string) bool { return shellread.StreamFilter(append([]string{"jq"}, a...)) }
 
@@ -581,53 +473,4 @@ func gatewayReadOnlyRedirAllowed(r *syntax.Redirect) bool {
 	default:
 		return false
 	}
-}
-
-// isSafeReadOnlyPath rejects credential files, secret directories, parent
-// traversal, and sensitive system paths for directory-listing tools (ls/find).
-func isSafeReadOnlyPath(p string) bool {
-	if p == "" || strings.ContainsAny(p, "\x00$`*?[]{}") {
-		return false
-	}
-	if strings.HasPrefix(p, "~") && p != "~" && !strings.HasPrefix(p, "~/") {
-		return false // reject ~otheruser
-	}
-	slash := filepath.ToSlash(p)
-	lower := strings.ToLower(slash)
-	if larkMentionsConfigPath(p) || (strings.Contains(lower, "/proc/") && strings.Contains(lower, "environ")) {
-		return false
-	}
-	// Reject parent-directory traversal segments.
-	for _, seg := range strings.Split(lower, "/") {
-		if seg == ".." {
-			return false
-		}
-		if seg == ".env" || strings.HasPrefix(seg, ".env.") || strings.HasSuffix(seg, ".env") {
-			return false
-		}
-		switch seg {
-		case ".config", ".ssh", ".aws", ".kube", ".docker", ".gnupg",
-			".netrc", ".npmrc", ".pypirc", "hub.json",
-			"credentials", "secrets", "id_rsa", "id_ed25519":
-			return false
-		}
-		if strings.Contains(seg, "secret") || strings.Contains(seg, "credential") ||
-			strings.Contains(seg, "token") || strings.HasSuffix(seg, ".pem") || strings.HasSuffix(seg, ".key") {
-			return false
-		}
-	}
-	if strings.HasPrefix(lower, "/etc/shadow") || strings.HasPrefix(lower, "/etc/gshadow") {
-		return false
-	}
-	return true
-}
-
-func isCountSpec(s string) bool {
-	if s == "" {
-		return false
-	}
-	if s[0] == '+' {
-		s = s[1:]
-	}
-	return gwDigitsRe.MatchString(s)
 }

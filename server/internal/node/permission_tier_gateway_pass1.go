@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -79,7 +80,7 @@ func (g *permissionTierGateway) scanRawHardDenies(req gatewayRequest, enforceOp 
 
 	// Hard Redline 1c: ~/.lark-cli credential/config directory or LARKSUITE_CLI_PROFILE tampering.
 	for _, text := range candidates {
-		if larkMentionsConfigPath(text) {
+		if larkgateport.MentionsConfigPath(text) {
 			buckets.hardDenies = append(buckets.hardDenies, gatewayFinding{
 				reasonCode:     reasonCodeHardDenyCLIConfig,
 				humanReason:    "Accessing or modifying ~/.lark-cli configuration or credentials is strictly denied.",
@@ -478,7 +479,7 @@ func (g *permissionTierGateway) inspectRedirectPass1(r *syntax.Redirect, stmtRun
 	redactedTrigger := redactNodeTrigger(r, req.config.Gates)
 	if r.Word != nil {
 		val, _ := executionWord(r.Word)
-		if larkMentionsConfigPath(val) {
+		if larkgateport.MentionsConfigPath(val) {
 			buckets.hardDenies = append(buckets.hardDenies, gatewayFinding{
 				reasonCode:     reasonCodeHardDenyCLIConfig,
 				humanReason:    "Redirection targeting ~/.lark-cli is strictly denied.",
@@ -546,7 +547,7 @@ func (g *permissionTierGateway) inspectCallPass1(
 
 	// Inspect decoded words for Hard Denies (handles quote-obfuscated paths and flags).
 	for _, w := range words {
-		if larkMentionsConfigPath(w) {
+		if larkgateport.MentionsConfigPath(w) {
 			buckets.hardDenies = append(buckets.hardDenies, gatewayFinding{
 				reasonCode:     reasonCodeHardDenyCLIConfig,
 				humanReason:    "Accessing ~/.lark-cli credentials or config is strictly denied.",
@@ -1419,7 +1420,7 @@ func rawVarConcatMentionsCLIConfig(cmd string) bool {
 		return false
 	}
 	expanded := larkExpandForConfigCheck(cmd, vars, !strings.Contains(cmd, "HOME="))
-	return larkMentionsConfigPath(expanded)
+	return larkgateport.MentionsConfigPath(expanded)
 }
 
 // rawPrintNode is used ONLY for internal Pass 1 heredoc inspection, never for user-visible output.
