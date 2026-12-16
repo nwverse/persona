@@ -528,13 +528,19 @@ and report the reconciliation. They are owner-only and are off by default behind
   in-window delivery stays in `open_tasks` and out of outcome denominators, while token/cache/cost consumption
   still covers every attributed window record. Quality hand-offs are counted per executed
   `rework_escalated` event (emitted only after a successful continuation, with `todo`/`round`); each hand-off is
-  matched to the first ordered ledger review in its exclusive interval up to the next escalation/reopen, so a
-  first rework verdict fails that hand-off even if a later review accepts, and a hand-off without a unique
-  first re-verification is unresolved/ambiguous and stays out of the resolution denominator. `handoff_taken`
-  is message-delivery latency with no todo correlation and is not a quality hand-off; `todo_reopened` is a
-  lifecycle reopen, not a proven same-route retry, so `retries` serializes as null (unknown) until a dedicated
-  retry source exists. Review-derived `first_pass`/`quality_reworks`/`acceptance_count` are likewise null when
-  the supervision ledger row is absent and concrete zero/false when a ledger exists without that verdict.
+  anchored to the triggering in-cycle rework and matched to the first ordered ledger review in its exclusive
+  interval up to the next escalation/reopen/window end, so a first rework verdict fails that hand-off even if a
+  later review accepts, and a hand-off without a unique first re-verification is unresolved/ambiguous and stays
+  out of the resolution denominator. The cycle start uses the FULL append-only ledger (a pre-window accepted
+  review) plus durable `todos.reopened_at`, so a pre-window acceptance/reopen closes the prior cycle and an
+  in-window escalation without a new trigger stays unknown; provable cross-window pairs still conclude.
+  `detail.round` is the ladder failure count after the last acceptance with configurable kind exclusions, so it
+  is only a falsifiable bound, never an equality/unique key. Same-timestamp opposite verdicts are ambiguous.
+  `handoff_taken` is message-delivery latency with no todo correlation and is not a quality hand-off;
+  `todo_reopened` is a lifecycle reopen, not a proven same-route retry, so `retries` serializes as null
+  (unknown) until a dedicated retry source exists. Review-derived `first_pass`/`quality_reworks`/
+  `acceptance_count` are null when the supervision ledger row is absent; with a present but empty review list
+  the counters are zero while `first_pass` stays null.
   Dispatch duration starts from the batched window-independent earliest active `model_routing` row
   (`FirstActiveDispatches`); without it dispatch/duration are null rather than using `created_at`.
   Review/rework counts come from the supervision ledger and the other counters from `session_work_events`;
