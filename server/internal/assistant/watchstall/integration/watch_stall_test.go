@@ -53,13 +53,20 @@ func TestMaxWaitWakesThenEscalatesOnce(t *testing.T) {
 	}
 }
 
-// An unchanged reading past stall_after fires before max_wait and names the frozen hash.
+// An unchanged reading past stall_after fires before max_wait and names the frozen hash. The
+// seeded observation has a confirming repeat poll (CheckedAt after LastChangeAt); a single first
+// reading must not fire (covered by the pure unit gate).
 func TestUnchangedReadingWakesBeforeMaxWait(t *testing.T) {
 	now := time.Now().UTC()
 	changeAt := now.Add(-2 * time.Hour)
+	repeatAt := changeAt.Add(30 * time.Minute) // a later successful poll returning the same hash
 	st := newStallStore()
 	seedSettings(t, st, nil)
-	seedParkedWatch(t, st, "todo1", parkedSpec(now, changeAt, changeAt, 24*3600, 3600, "bbbb"), "conv_lead")
+	seedParkedWatch(t, st, "todo1", parkSpec{
+		parkAt: changeAt, until: now.Add(12 * time.Hour),
+		checkedAt: repeatAt, changeAt: changeAt,
+		maxWaitS: 24 * 3600, stallAfterS: 3600, hash: "bbbb",
+	}, "conv_lead")
 
 	sweepUntil(t, st, func(l map[string]ledgerIncident) bool { return l["todo1"].Cause != "" })
 	inc := ledger(t, st)["todo1"]
@@ -118,13 +125,39 @@ func TestHandledBySupervisorDoesNotEscalate(t *testing.T) {
 	}
 }
 
+// A single first reading with no confirming repeat poll must not raise unchanged even when the
+// wall-clock stretch is past stall_after; max_wait is kept far away so only the unchanged rule is
+// in play.
+func TestSingleReadingDoesNotRaiseUnchanged(t *testing.T) {
+	now := time.Now().UTC()
+	changeAt := now.Add(-2 * time.Hour)
+	st := newStallStore()
+	seedSettings(t, st, nil)
+	// checkedAt == changeAt: exactly one successful observation.
+	seedParkedWatch(t, st, "todo1", parkSpec{
+		parkAt: changeAt, until: now.Add(12 * time.Hour),
+		checkedAt: changeAt, changeAt: changeAt,
+		maxWaitS: 24 * 3600, stallAfterS: 3600, hash: "cccc",
+	}, "conv_lead")
+
+	sweepOnce(t, st)
+	if l := ledger(t, st); len(l) != 0 {
+		t.Fatalf("single reading raised a stall incident: %s", mustJSON(t, l))
+	}
+}
+
 // The reading moves after the first stall: the old stretch clears and a fresh one is not due yet.
 func TestChangedReadingStartsNewStretch(t *testing.T) {
 	now := time.Now().UTC()
 	first := now.Add(-3 * time.Hour)
+	confirmed := first.Add(30 * time.Minute) // repeat poll confirming the first frozen hash
 	st := newStallStore()
 	seedSettings(t, st, nil)
-	seedParkedWatch(t, st, "todo1", parkedSpec(now, first, first, 24*3600, 3600, "1111"), "conv_lead")
+	seedParkedWatch(t, st, "todo1", parkSpec{
+		parkAt: first, until: now.Add(12 * time.Hour),
+		checkedAt: confirmed, changeAt: first,
+		maxWaitS: 24 * 3600, stallAfterS: 3600, hash: "1111",
+	}, "conv_lead")
 	sweepUntil(t, st, func(l map[string]ledgerIncident) bool { return l["todo1"].Cause == "watch_unchanged" })
 
 	// New hash and a recent observation clock: the moved reading is fresh.

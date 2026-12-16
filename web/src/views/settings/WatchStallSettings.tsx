@@ -44,7 +44,7 @@ export function WatchStallSettings({ manager, profile, onSaved }: {
   const readOnly = current?.manager !== manager;
   const label = t("settings-watch-stall.title");
 
-  const savePatch = async (patch: Partial<WatchStallProfile>) => {
+  const savePatch = async (patch: Partial<WatchStallProfile>, onError?: () => void) => {
     if (busy || readOnly) return;
     setBusy(true);
     try {
@@ -56,14 +56,26 @@ export function WatchStallSettings({ manager, profile, onSaved }: {
       if (saved.manager !== manager) throw new Error(t("settings-watch-stall.unconfirmed"));
       onSaved?.(saved);
     } catch (e) {
+      onError?.();
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
       setBusy(false);
     }
   };
 
-  const saveNumber = (raw: string, key: keyof WatchStallProfile, min: number, max: number) => {
-    const value = Number(raw);
+  const saveNumber = (field: keyof Draft, raw: string, key: keyof WatchStallProfile, min: number, max: number) => {
+    // A cleared field must not become 0 (Number("") === 0), which the server treats as
+    // "disable this detector". Reject blanks before numeric conversion and restore the saved
+    // (or built-in default) value, matching the initial draft.
+    const trimmed = raw.trim();
+    if (trimmed === "") {
+      const fallback = key === "watch_max_wait_minutes" ? 240
+        : key === "watch_stall_after_minutes" ? 90
+          : 30;
+      setDraft((d) => ({ ...d, [field]: String(stored?.[key] ?? fallback) }));
+      return;
+    }
+    const value = Number(trimmed);
     if (!Number.isInteger(value) || value < min || value > max) return;
     void savePatch({ [key]: value } as Partial<WatchStallProfile>);
   };
@@ -76,7 +88,7 @@ export function WatchStallSettings({ manager, profile, onSaved }: {
         value={draft[field]} disabled={busy || readOnly || !on}
         aria-label={t(labelKey)}
         onChange={(e) => setDraft((d) => ({ ...d, [field]: e.target.value }))}
-        onBlur={(e) => saveNumber(e.target.value, key, min, max)}
+        onBlur={(e) => saveNumber(field, e.target.value, key, min, max)}
       />
     </Row>
   );
@@ -88,7 +100,13 @@ export function WatchStallSettings({ manager, profile, onSaved }: {
           on={on === true}
           disabled={busy || readOnly}
           label={t("settings-watch-stall.enable")}
-          onChange={(next) => { setOn(next); void savePatch({ watch_stall_guard: next }); }}
+          onChange={(next) => {
+            const before = on === true;
+            setOn(next);
+            // Roll the optimistic switch back if the hub rejects the write, so the control keeps
+            // showing the effective setting instead of an unsaved state.
+            void savePatch({ watch_stall_guard: next }, () => setOn(before));
+          }}
         />
       </Row>
       {numberRow("maxWait", "watch_max_wait_minutes", "settings-watch-stall.max_wait", 0, 1440)}

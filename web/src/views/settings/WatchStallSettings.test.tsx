@@ -9,6 +9,7 @@ import { WatchStallSettings } from "./WatchStallSettings";
 let root: Root;
 let host: HTMLDivElement;
 let writes: Record<string, unknown>[];
+let fail: boolean;
 let stored: Record<string, unknown>;
 const flush = async () => { for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); }); };
 
@@ -18,6 +19,7 @@ beforeEach(async () => {
   document.body.append(host);
   root = createRoot(host);
   writes = [];
+  fail = false;
   stored = {
     manager: "assistant",
     watch_stall_guard: true,
@@ -29,6 +31,7 @@ beforeEach(async () => {
     if (init?.method === "PUT") {
       const body = JSON.parse(String(init.body));
       writes.push(body);
+      if (fail) return new Response(JSON.stringify({ error: "refused" }), { status: 400 });
       stored = { ...stored, ...body };
     }
     return new Response(JSON.stringify(stored), { status: 200 });
@@ -74,6 +77,34 @@ describe("WatchStallSettings", () => {
     await act(async () => { setValue(first, "99999"); first.focus(); first.blur(); });
     await flush();
     expect(writes).toEqual([]);
+  });
+
+  it("does not persist a cleared number field as zero and restores the saved value", async () => {
+    await render();
+    const first = host.querySelectorAll<HTMLInputElement>('input[type="number"]')[0];
+    const setValue = (el: HTMLInputElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    await act(async () => { setValue(first, ""); first.focus(); first.blur(); });
+    await flush();
+    // Number("") === 0 must not turn into a disable-the-detector write.
+    expect(writes).toEqual([]);
+    expect(first.value).toBe("240");
+  });
+
+  it("rolls the guard switch back when the save is refused", async () => {
+    await render();
+    const toggle = host.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+
+    fail = true;
+    await act(async () => { toggle.click(); });
+    await flush();
+    expect(writes).toEqual([{ watch_stall_guard: false }]);
+    // The optimistic off state must be restored to the effective on value.
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
   });
 
   it("is absent on an older hub without the effective field", async () => {

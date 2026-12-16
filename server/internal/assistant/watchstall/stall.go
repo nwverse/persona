@@ -39,8 +39,16 @@ func watchStall(parkAt time.Time, next db.ParkWatchObservation, maxWait, stallAf
 		return stallDecision{}, false
 	}
 	if stallAfter > 0 && !next.LastChangeAt.IsZero() {
+		// Require a later successful poll than the one that stamped LastChangeAt. ObserveWatch
+		// stamps LastChangeAt on the first/changed reading and leaves it fixed while repeated polls
+		// return the same hash, advancing CheckedAt each time; a changed hash refreshes
+		// LastChangeAt to the same instant as CheckedAt. Thus CheckedAt after LastChangeAt means a
+		// subsequent matching observation exists. Without it a long interval (interval >
+		// stallAfter) or a skipped execution that replays the old observation could fire on a
+		// single reading before the next check was due.
+		repeated := next.CheckedAt.After(next.LastChangeAt)
 		since := next.LastChangeAt
-		if elapsed := now.Sub(since); elapsed >= stallAfter {
+		if elapsed := now.Sub(since); repeated && elapsed >= stallAfter {
 			hash := next.Result.OutputHash
 			return stallDecision{
 				Kind: stallUnchanged, Since: since, Elapsed: elapsed, Expected: stallAfter,
