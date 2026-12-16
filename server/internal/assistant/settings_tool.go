@@ -391,6 +391,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry(maxReworkRoundsKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
 			set: s.setMaxReworkRounds},
+		{Setting: settings.ManagerEntry(settings.DispatchSamplesKey, []string{"get"}), get: func(ctx context.Context) (string, error) { return dc.Samples(ctx, s.store()) }},
 		{Setting: settings.ManagerEntry(settings.DispatchModeKey, getSet), get: s.getDispatchMode, set: s.setDispatchMode},
 		{Setting: settings.ManagerEntry(settings.ReworkEscalationKey, getSet),
 			get: s.getReworkEscalation,

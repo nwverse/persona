@@ -1,0 +1,120 @@
+package dispatchcontrol
+
+import (
+	"context"
+	"encoding/json"
+	"github.com/nwverse/persona/server/internal/db"
+	"strings"
+	"testing"
+	"time"
+)
+
+var _ sampleStore = (*db.DB)(nil)
+
+type sampleMemory struct {
+	revisionDB
+	mode string
+}
+
+func (m *sampleMemory) Setting(_ context.Context, _ string, out any) (bool, error) {
+	return true, json.Unmarshal([]byte(m.mode), out)
+}
+func (m *sampleMemory) PutSetting(context.Context, string, any) error {
+	panic("unexpected setting mutation")
+}
+func (m *sampleMemory) ReadTodoRun(context.Context, string) (db.TodoRun, error) {
+	return db.TodoRun{RunEpoch: 1}, nil
+}
+
+func TestDispatchObservedReportPublication(t *testing.T) {
+	st := &sampleMemory{mode: `{"mode":"off"}`}
+	ctx := t.Context()
+	start := time.Now()
+	report := func(line string) (bool, error) {
+		return ReportPair(ctx, st, "private-task", "p", "private-box", "private-agent", 1, 2, "private conclusion", line, start, start.Add(time.Second))
+	}
+	if ok, err := report("private conclusion"); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	st.mode = `{"mode":"shadow","provider":"dispatch-policy","projects":["p"]}`
+	if ok, err := report("different"); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	results := make(chan bool, 16)
+	for range cap(results) {
+		go func() {
+			ok, err := report("private conclusion")
+			if err != nil {
+				t.Error(err)
+			}
+			results <- ok
+		}()
+	}
+	wins := 0
+	for range cap(results) {
+		if <-results {
+			wins++
+		}
+	}
+	if wins != 1 {
+		t.Fatal(wins)
+	}
+	first, err := Samples(ctx, st)
+	if err != nil || strings.Contains(first, "private") || strings.Contains(first, `"first_stall_at":null`) || !strings.Contains(first, `"stall_samples":1`) {
+		t.Fatal(first, err)
+	}
+	st.mode = `{"mode":"off"}`
+	if ok, err := report("private conclusion"); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	again, err := Samples(ctx, st)
+	if err != nil || again != first {
+		t.Fatal(again, err)
+	}
+}
+func TestDispatchReviewCyclePublication(t *testing.T) {
+	for _, n := range []int{1, 2, 3} {
+		st := &sampleMemory{mode: `{"mode":"shadow","provider":"dispatch-policy"}`}
+		read := func(i int) (string, string, int, time.Time) {
+			at := time.Unix(int64(i+1), 0)
+			if i == 1 {
+				return "accepted", "", 0, at
+			}
+			if i == 2 {
+				return "rework", "external_input", 1, at
+			}
+			if i == 3 {
+				return "rework", "substantive_new", 2, at
+			}
+			if i == 0 {
+				return "rework", "quality_defect", 1, at
+			}
+			return "rework", "quality_defect", 3 + (i-4)/2, at
+		}
+		for _, want := range []bool{true, false} {
+			if ok, err := Quality(t.Context(), st, "id", "p", 4+n*2, read); ok != want || err != nil {
+				t.Fatal(ok, err)
+			}
+		}
+		var row sample
+		if err := json.Unmarshal(st.raw, &row); err != nil || row.Count == nil || *row.Count != n || row.Proposal != []string{"", "retry", "handoff", "keep"}[n] || row.Action != "keep" {
+			t.Fatal(row, err)
+		}
+		got, err := Samples(t.Context(), st)
+		if err != nil || !strings.Contains(got, `"first_stall_at":null`) {
+			t.Fatal(got, err)
+		}
+	}
+}
+
+func TestDispatchReportMetricsAreNotConclusions(t *testing.T) {
+	st := &sampleMemory{mode: `{"mode":"shadow","provider":"dispatch-policy"}`}
+	for _, line := range []string{"耗时 45 分钟", "Token 消耗 120000", "工具调用 230 次", "改动量 900 行", "duration: 600s", "tokens: 2391", "tool calls: 42", "diff: 300 lines"} {
+		if ok, err := ReportPair(t.Context(), st, "t", "p", "box", "s", 1, 1, line, line, time.Unix(1, 0), time.Unix(2, 0)); ok || err != nil {
+			t.Fatal(line, ok, err)
+		}
+	}
+	if st.rev != 0 {
+		t.Fatal("counter generated an observation")
+	}
+}

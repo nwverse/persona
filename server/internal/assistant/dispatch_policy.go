@@ -74,50 +74,10 @@ func (p *DispatchPolicy) validate(allowNoExpiry bool, now time.Time) error {
 	if p == nil {
 		return nil
 	}
-	if len(p.Rules) == 0 {
-		return errors.New("dispatch_policy.rules must name at least one rule")
-	}
-	if len(p.Rules) > dispatchPolicyMaxRules {
-		return fmt.Errorf("dispatch_policy.rules has %d entries; at most %d", len(p.Rules), dispatchPolicyMaxRules)
-	}
-	seen := map[string]bool{}
-	for i, rule := range p.Rules {
-		if !slices.Contains(dispatchClasses, rule.ConversationClass) {
-			return fmt.Errorf("dispatch_policy.rules[%d].conversation_class must be one of %v", i, dispatchClasses)
-		}
-		if seen[rule.ConversationClass] {
-			return fmt.Errorf("dispatch_policy.rules[%d] repeats conversation_class %q", i, rule.ConversationClass)
-		}
-		seen[rule.ConversationClass] = true
-		if len(rule.Deny) == 0 {
-			return fmt.Errorf("dispatch_policy.rules[%d].deny must name at least one action", i)
-		}
-		for _, action := range rule.Deny {
-			if !slices.Contains(dispatchActions, action) {
-				return fmt.Errorf("dispatch_policy.rules[%d].deny has an unknown action %q; allowed: %v", i, action, dispatchActions)
-			}
-		}
-		if n := len([]rune(rule.Message)); n > dispatchPolicyMaxMessageRunes {
-			return fmt.Errorf("dispatch_policy.rules[%d].message is %d runes; at most %d", i, n, dispatchPolicyMaxMessageRunes)
-		}
-	}
-	if p.ExpiresAt == nil {
-		if !allowNoExpiry {
-			return errors.New("dispatch_policy.expires_at is required on this route")
-		}
-		return nil
-	}
-	if !p.ExpiresAt.After(now) {
-		return errors.New("dispatch_policy.expires_at must be in the future")
-	}
-	// Only an extension's policy is bounded: it proves it is still installed by refreshing it. The owner's own
-	// settings write may keep an expiry as far ahead as they choose.
-	if !allowNoExpiry {
-		if max := now.Add(dispatchPolicyMaxExpiry); p.ExpiresAt.After(max) {
-			return fmt.Errorf("dispatch_policy.expires_at must be at most %s ahead", dispatchPolicyMaxExpiry)
-		}
-	}
-	return nil
+	return dc.ValidateRules(len(p.Rules), func(i int) (string, []string, string) {
+		r := p.Rules[i]
+		return r.ConversationClass, r.Deny, r.Message
+	}, p.ExpiresAt, allowNoExpiry, now, dispatchClasses, dispatchActions, dispatchPolicyMaxRules, dispatchPolicyMaxMessageRunes, dispatchPolicyMaxExpiry)
 }
 
 // activeDispatchPolicy returns the stored policy while it is in force. An absent or expired policy is no policy.

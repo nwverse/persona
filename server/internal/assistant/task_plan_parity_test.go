@@ -3,10 +3,14 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcontrol/plancheck"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -71,5 +75,45 @@ func TestDispatchOutcomesSwitchIndependent(t *testing.T) {
 	}
 	if _, err := s.setDispatchMode(t.Context(), json.RawMessage(`{"mode":"live","projects":["p"],"provider":"dispatch-policy"}`)); err == nil {
 		t.Fatal("production accepted live")
+	}
+}
+
+type dispatchReportStore struct{ *memStore }
+
+func (s dispatchReportStore) ReadTodoRun(context.Context, string) (db.TodoRun, error) {
+	return db.TodoRun{RunEpoch: 1}, nil
+}
+func (s dispatchReportStore) SettingWithRevision(ctx context.Context, k string, v any) (int64, bool, error) {
+	ok, err := s.Setting(ctx, k, v)
+	return 0, ok, err
+}
+func (s dispatchReportStore) CompareSettingRevision(ctx context.Context, k string, rev int64, v any) (int64, bool, error) {
+	if !strings.HasPrefix(k, "assistant.dispatch_sample.") {
+		return 0, false, nil
+	}
+	if ok, err := s.Setting(ctx, k, new(json.RawMessage)); ok || err != nil {
+		return 1, false, err
+	}
+	return 1, true, s.PutSetting(ctx, k, v)
+}
+func TestDispatchRealSupervisionReports(t *testing.T) {
+	s, _, todo := newSupervisedService(t)
+	st := dispatchReportStore{memStoreOf(map[string][]byte{"assistant.dispatch_mode": []byte(`{"mode":"shadow","provider":"dispatch-policy"}`)})}
+	s.setStore(func() Store { return st })
+	a := todo.Agents[0]
+	start := time.Now().UTC()
+	for i := 0; i < 3; i++ {
+		current, _ := s.todoNow(todo.ID)
+		if _, err := s.reportNow(t.Context(), current, a.MachineID, a.SessionID, upReportProgress, "same private finding", nil, 1, 3, start.Add(time.Duration(i)*time.Second), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := dispatchcontrol.Samples(t.Context(), st)
+	if err != nil || !strings.Contains(result, `"stall_samples":1`) || strings.Contains(result, "private") {
+		t.Fatal(result, err)
+	}
+	current, _ := s.todoNow(todo.ID)
+	if current.Supervision.Round != 0 || len(current.Agents) != 1 || current.Agents[0].SessionID != a.SessionID || current.WaitState != nil {
+		t.Fatal("observation changed execution")
 	}
 }

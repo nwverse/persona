@@ -541,6 +541,7 @@
   "change_cross_space_borrow": "“Let the main conversation borrow from private spaces”: {before} → {after}",
   "title_usage_task_outcomes": "Show task outcomes in usage details",
   "change_usage_task_outcomes": "Show task outcomes in usage details {before} → {after}",
+  "title_dispatch_samples": "Dispatch observation samples",
   "title_dispatch_mode": "Task routing policy",
   "change_dispatch_mode": "Change task routing from {before} to {after}.",
   "title_rework_escalation": "Escalate the model on rework",

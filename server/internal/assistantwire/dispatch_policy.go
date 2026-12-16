@@ -54,3 +54,19 @@ type DispatchPolicyConfig struct {
 	Roles    map[string]string   `json:"roles,omitempty"`
 	Routes   map[string][]string `json:"routes,omitempty"`
 }
+
+// DispatchSample is a redacted supervisor observation, never an execution receipt.
+type DispatchSample struct {
+	Version  int      `json:"version"`
+	Observed string   `json:"observed_at"`
+	Task     string   `json:"task_ref"`
+	Attempt  string   `json:"attempt_ref"`
+	Trigger  string   `json:"trigger_id"`
+	Failure  string   `json:"failure_id"`
+	Signal   string   `json:"signal"`
+	Pattern  string   `json:"pattern"`
+	Evidence []string `json:"event_refs"`
+	Count    *int     `json:"quality_failures,omitempty"`
+	Proposal string   `json:"proposal"`
+	Action   string   `json:"action"`
+}
