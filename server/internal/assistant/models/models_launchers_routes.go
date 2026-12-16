@@ -252,21 +252,35 @@ func (c *Component) LauncherRoutes() {
 		if old != nil && in.Agent == "" && in.Kind != "api" && in.Kind != proto.KindFallback {
 			in.Agent = old.Agent
 		}
-		if old == nil && in.DefaultPermissionMode != nil && c.isCursorLauncher(r.Context(), in.Name) {
-			mode, err := c.SetCursorDefaultPermissionMode(r.Context(), *in.DefaultPermissionMode)
-			if err != nil {
-				apierr.Write(w, http.StatusBadRequest, err)
-				return
+		if old == nil && (in.DefaultPermissionMode != nil || in.AssistantEnabled != nil) && c.isCursorLauncher(r.Context(), in.Name) {
+			mode := c.CursorDefaultPermissionMode(r.Context())
+			if in.DefaultPermissionMode != nil {
+				var err error
+				mode, err = c.SetCursorDefaultPermissionMode(r.Context(), *in.DefaultPermissionMode)
+				if err != nil {
+					apierr.Write(w, http.StatusBadRequest, err)
+					return
+				}
+			}
+			asstOn := c.CursorAssistantEnabled(r.Context())
+			if in.AssistantEnabled != nil {
+				var err error
+				asstOn, err = c.SetCursorAssistantEnabled(r.Context(), *in.AssistantEnabled)
+				if err != nil {
+					apierr.Write(w, http.StatusInternalServerError, err)
+					return
+				}
 			}
 			views := c.LauncherViewsFrom(r.Context(), c.ZshrcLaunchers(r.Context(), false), stored)
 			for _, v := range views {
 				if v.Name == in.Name {
 					v.DefaultPermissionMode = mode
+					v.AssistantEnabled = &asstOn
 					apierr.WriteJSON(w, map[string]any{"launcher": v})
 					return
 				}
 			}
-			apierr.WriteJSON(w, map[string]any{"launcher": LauncherView{Name: in.Name, Agent: "cursor", DefaultPermissionMode: mode}})
+			apierr.WriteJSON(w, map[string]any{"launcher": LauncherView{Name: in.Name, Agent: "cursor", DefaultPermissionMode: mode, AssistantEnabled: &asstOn}})
 			return
 		}
 		if err := in.Check(); err != nil {

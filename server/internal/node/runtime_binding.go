@@ -35,7 +35,8 @@ type runtimeEndpoint interface {
 	cursorDefaultPermissionMode() string
 	registerCursorAssistantRoot(pid int, sessionID, cwd string, alive func() bool) error
 	unregisterCursorAssistantRoot(pid int)
-	cursorAssistantPoCActive() bool
+	cursorAssistantEnabled() bool
+	promoteCursorAssistantRoot(pid int, fromSessionID, toSessionID string) error
 	runtimeAsk(context.Context, *runtimeConn, json.RawMessage) (any, error)
 	runtimeTools(context.Context, *runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	callRuntimeTool(context.Context, *runtimeRegistry, *runtimeConn, runtimeToolCall) (any, error)

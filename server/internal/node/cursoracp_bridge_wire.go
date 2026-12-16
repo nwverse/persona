@@ -107,18 +107,26 @@ func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
 		}
 		return "", ""
 	})
-	b.SetAssistantPoCEnabled(func() bool {
+	b.SetAssistantEnabled(func() bool {
 		if n := rh.current(); n != nil {
-			return n.cursorAssistantPoCActive()
+			return n.cursorAssistantEnabled()
 		}
-		return cursorAssistantPoCEnvEnabled()
+		on, set := cursorAssistantEnvOverride()
+		return set && on
 	})
 	b.SetBindAssistantRoot(func(pid int, assistantSessionID, cwd string, alive func() bool) error {
 		n := rh.current()
 		if n == nil {
-			return errCursorAssistantPoCDisabled
+			return errCursorAssistantDisabled
 		}
 		return n.registerCursorAssistantRoot(pid, assistantSessionID, cwd, alive)
+	})
+	b.SetPromoteAssistantRoot(func(pid int, fromSessionID, toSessionID string) error {
+		n := rh.current()
+		if n == nil {
+			return errCursorAssistantDisabled
+		}
+		return n.promoteCursorAssistantRoot(pid, fromSessionID, toSessionID)
 	})
 	b.SetUnbindAssistantRoot(func(pid int) {
 		if n := rh.current(); n != nil {

@@ -110,6 +110,8 @@ type LauncherView struct {
 	Hidden                 bool                    `json:"hidden,omitempty"`
 	PermissionModes        proto.PermissionModeSet `json:"permission_modes,omitempty"`
 	DefaultPermissionMode  string                  `json:"default_permission_mode,omitempty"`
+	// AssistantEnabled (Cursor launcher): whether Cursor is allowed to serve Persona Main Chat on capable nodes.
+	AssistantEnabled *bool `json:"assistant_enabled,omitempty"`
 	// RCFiles (source zshrc only): the files it was found in (~/.zshrc, ~/.bashrc: each machine's login shell's), for the group title.
 	RCFiles []string `json:"rc_files,omitempty"`
 	// Stale (zshrc, builtin): the machines of Machines that did not answer this time (offline, timed out, failed):

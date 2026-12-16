@@ -1007,6 +1007,33 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			return "", err
 		}
 	}
+	// Cursor ACP main-assistant route (cursoracp_assistant.go): keeps Caps.Assistant=false and authorizes
+	// MCP strictly via Node.cursorAssistantRoots root-PID lineage binding.
+	if cursorH, cursorRuns := n.cursorAssistantRoute(id, rl); cursorH != nil || cursorRuns || n.cursorAssistantLauncher(rl) {
+		infoGuest := false
+		if id != "" {
+			infoGuest, _, _, _, _ = n.guestSessionInfo(id, cwd)
+		}
+		if guest != nil || infoGuest {
+			return "", errGuestAgent
+		}
+		if startTier != "" {
+			return "", serviceTierRefusal(ctx, "assistant_service_tier_unsupported")
+		}
+		if id != "" && !cursorRuns {
+			return "", errors.New("换到另一种 Agent 需要新建对话")
+		}
+		if err := n.checkSessionFileCwd(ctx, id, cwd, text, st); err != nil {
+			return "", err
+		}
+		skillCwd := n.runtimeAssistantCwd(id, cwd, st)
+		selected, err := n.selectedSkills(ctx, id, skillCwd, rl, text, execution)
+		if err != nil {
+			return "", err
+		}
+		superviseRoundFrom(ctx).set(roundKept, roundWhyUnsupported)
+		return n.assistantSendCursorACP(ctx, cursorH, id, cwd, rl, text, images, mode, effort, execution, isMain, callerModeExplicit, origin, originKnown, selected)
+	}
 	onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime)
 	if strings.HasPrefix(rl, agyProfilePrefix) && onRuntime == nil && !runs {
 		return "", errors.New("agy-profile: a local Antigravity companion is required")

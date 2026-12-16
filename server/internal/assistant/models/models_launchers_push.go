@@ -42,6 +42,9 @@ func (c *Component) NodeConnectCalls(ctx context.Context, machine string) []devi
 	if cursorModeCall, ok := c.CursorDefaultPermissionModeNodeCall(ctx, machine); ok {
 		calls = append(calls, cursorModeCall)
 	}
+	if cursorAsstCall, ok := c.CursorAssistantNodeCall(ctx, machine); ok {
+		calls = append(calls, cursorAsstCall)
+	}
 	return append(calls, providers...)
 }
 

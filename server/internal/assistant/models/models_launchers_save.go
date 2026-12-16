@@ -51,6 +51,8 @@ type LauncherInput struct {
 	DisplayName *string `json:"display_name"`
 	// DefaultPermissionMode (PUT on a Cursor launcher): the default permission mode for new Cursor sessions.
 	DefaultPermissionMode *string `json:"default_permission_mode,omitempty"`
+	// AssistantEnabled (PUT on a Cursor launcher): allow Cursor to serve Persona Main Chat on capable nodes.
+	AssistantEnabled *bool `json:"assistant_enabled,omitempty"`
 	// Assign (POST only): the categories (assistant, agent.new) to put on the new provider, each only while it is
 	// still at its default (docs/assistant/onboarding.md 5.4).
 	Assign []string `json:"assign,omitempty"`

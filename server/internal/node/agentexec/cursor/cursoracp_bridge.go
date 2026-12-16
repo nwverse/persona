@@ -41,16 +41,17 @@ var cursorACPPermissionModes = proto.PermissionModeSetOf(
 )
 
 type cursorACPBridge struct {
-	home                string
-	conn                io.ReadWriteCloser
-	peer                *rpc.Peer
-	logf                func(format string, args ...any)
-	nodeInfo            func() (bin, dir string)
-	poCEnabled          func() bool
-	bindAssistantRoot   func(pid int, assistantSessionID, cwd string, alive func() bool) error
-	unbindAssistantRoot func(pid int)
-	instance            string
-	version             string
+	home                 string
+	conn                 io.ReadWriteCloser
+	peer                 *rpc.Peer
+	logf                 func(format string, args ...any)
+	nodeInfo             func() (bin, dir string)
+	asstEnabled          func() bool
+	bindAssistantRoot    func(pid int, assistantSessionID, cwd string, alive func() bool) error
+	promoteAssistantRoot func(pid int, fromSessionID, toSessionID string) error
+	unbindAssistantRoot  func(pid int)
+	instance             string
+	version              string
 
 	nextCardSeq atomic.Int64
 	wake        chan struct{}
@@ -66,8 +67,9 @@ type cursorACPBridge struct {
 }
 
 type cursorACPQueuedPrompt struct {
-	text   string
-	images []proto.Image
+	text    string
+	context string
+	images  []proto.Image
 }
 
 type cursorACPPendingPerm struct {
@@ -87,7 +89,7 @@ type cursorACPSession struct {
 	opMu sync.Mutex
 
 	mu                 sync.Mutex
-	assistantSessionID string // in-memory PoC assistant session binding; never restored from disk
+	assistantSessionID string // in-memory assistant session binding; never restored from disk
 	assistantRootPID   int    // live worker PID registered in Node.cursorAssistantRoots
 	cwd                string
 	title              string
@@ -275,18 +277,26 @@ func (b *cursorACPBridge) stopAllWorkers() {
 	}
 }
 
-func (b *cursorACPBridge) assistantPoCEnabled() bool {
-	if b != nil && b.poCEnabled != nil {
-		return b.poCEnabled()
+func (b *cursorACPBridge) assistantEnabled() bool {
+	if b != nil && b.asstEnabled != nil {
+		return b.asstEnabled()
 	}
-	return cursorAssistantPoCEnvEnabled()
+	on, set := cursorAssistantEnvOverride()
+	return set && on
 }
 
 func (b *cursorACPBridge) bindSessionAssistantRoot(pid int, assistantSessionID, cwd string, alive func() bool) error {
-	if b == nil || !b.assistantPoCEnabled() || b.bindAssistantRoot == nil {
-		return errCursorAssistantPoCDisabled
+	if b == nil || !b.assistantEnabled() || b.bindAssistantRoot == nil {
+		return errCursorAssistantDisabled
 	}
 	return b.bindAssistantRoot(pid, assistantSessionID, cwd, alive)
+}
+
+func (b *cursorACPBridge) promoteSessionAssistantRoot(pid int, fromSessionID, toSessionID string) error {
+	if b == nil || !b.assistantEnabled() || b.promoteAssistantRoot == nil {
+		return errCursorAssistantDisabled
+	}
+	return b.promoteAssistantRoot(pid, fromSessionID, toSessionID)
 }
 
 func (b *cursorACPBridge) unbindSessionAssistantRoot(pid int) {
@@ -621,22 +631,25 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	var p struct {
 		Cwd                string        `json:"cwd"`
 		Prompt             string        `json:"prompt"`
+		Context            string        `json:"context"`
 		Images             []proto.Image `json:"images"`
 		Resume             string        `json:"resume"`
 		Model              string        `json:"model"`
 		Effort             string        `json:"effort"`
 		PermissionMode     string        `json:"permission_mode"`
 		AssistantSessionID string        `json:"assistant_session_id"`
+		AssistantBindSelf  bool          `json:"assistant_bind_self"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
 	}
 	asstSID := strings.TrimSpace(p.AssistantSessionID)
-	if asstSID == "" && b.assistantPoCEnabled() {
-		asstSID = strings.TrimSpace(os.Getenv(cursorAssistantPoCSessionEnv))
+	bindSelf := p.AssistantBindSelf && asstSID == ""
+	if (asstSID != "" || bindSelf) && (!b.assistantEnabled() || b.bindAssistantRoot == nil) {
+		return nil, &rpc.Error{Code: "unsupported", Message: errCursorAssistantDisabled.Error()}
 	}
-	if asstSID != "" && (!b.assistantPoCEnabled() || b.bindAssistantRoot == nil) {
-		return nil, &rpc.Error{Code: "unsupported", Message: errCursorAssistantPoCDisabled.Error()}
+	if bindSelf && b.promoteAssistantRoot == nil {
+		return nil, &rpc.Error{Code: "unsupported", Message: errCursorAssistantDisabled.Error()}
 	}
 	if p.Resume != "" {
 		s, err := b.getOrDiscoverSession(p.Resume)
@@ -703,7 +716,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 			s.mu.Unlock()
 		}
 		if strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0 {
-			if _, err := b.enqueuePrompt(s, p.Prompt, p.Images); err != nil {
+			if _, err := b.enqueuePrompt(s, p.Prompt, p.Context, p.Images); err != nil {
 				return nil, err
 			}
 		}
@@ -732,11 +745,16 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	model := normalizeCursorACPModelParam(p.Model)
 	effort := strings.TrimSpace(p.Effort)
 
+	effectiveAsstSID := asstSID
+	if bindSelf {
+		effectiveAsstSID = cursorAssistantPendingPrefix + randHex(8)
+	}
+
 	// Spawn a dedicated cursor-agent acp subprocess with cmd.Dir = cwd and --model <concrete>.
 	// Leave s.model / s.effort empty until session/new reports ACP's authoritative configOptions
 	// and applySessionModelAndEffort verifies any explicitly requested model/effort.
 	s := &cursorACPSession{
-		assistantSessionID: asstSID,
+		assistantSessionID: effectiveAsstSID,
 		cwd:                cwd,
 		mode:               mode,
 		status:             proto.StatusIdle,
@@ -749,7 +767,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 		cwd,
 		model,
 		b.version,
-		b.extraProcEnv("", asstSID),
+		b.extraProcEnv("", effectiveAsstSID),
 		func(method string, raw json.RawMessage) { b.handleACPNotify(s, method, raw) },
 		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
 			return b.handleACPRequest(rctx, s, method, raw)
@@ -759,8 +777,8 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	if err != nil {
 		return nil, mapCursorACPError(err)
 	}
-	if asstSID != "" {
-		if err := b.bindSessionAssistantRoot(proc.pid, asstSID, cwd, proc.Alive); err != nil {
+	if effectiveAsstSID != "" {
+		if err := b.bindSessionAssistantRoot(proc.pid, effectiveAsstSID, cwd, proc.Alive); err != nil {
 			proc.Close()
 			return nil, &rpc.Error{Code: "unsupported", Message: err.Error()}
 		}
@@ -770,11 +788,11 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	err = proc.Call(callCtx, "session/new", agentjson.Object{
 		"cwd":        cwd,
-		"mcpServers": b.buildMCPServers("", asstSID),
+		"mcpServers": b.buildMCPServers("", effectiveAsstSID),
 	}, &newRes)
 	cancel()
 	if err != nil {
-		if asstSID != "" {
+		if effectiveAsstSID != "" {
 			b.unbindSessionAssistantRoot(proc.pid)
 		}
 		proc.Close()
@@ -782,13 +800,21 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	}
 	uuid := strings.ToLower(strings.TrimSpace(newRes.SessionID))
 	if uuid == "" {
-		if asstSID != "" {
+		if effectiveAsstSID != "" {
 			b.unbindSessionAssistantRoot(proc.pid)
 		}
 		proc.Close()
 		return nil, &rpc.Error{Code: codeCursorACPHandshakeFailed, Message: "cursor-agent acp session/new returned empty sessionId"}
 	}
 	sid := cursorIDPrefix + uuid
+	if bindSelf {
+		if err := b.promoteSessionAssistantRoot(proc.pid, effectiveAsstSID, sid); err != nil {
+			b.unbindSessionAssistantRoot(proc.pid)
+			proc.Close()
+			return nil, &rpc.Error{Code: "unsupported", Message: err.Error()}
+		}
+		effectiveAsstSID = sid
+	}
 	sessionDir := filepath.Join(cursorACPSessionsRoot(b.home), uuid)
 	lock, lockErr := acquireCursorACPSessionLock(sessionDir)
 	if lockErr != nil {
@@ -802,7 +828,8 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	s.dir = sessionDir
 	s.storeDB = filepath.Join(sessionDir, "store.db")
 	s.proc = proc
-	if asstSID != "" {
+	s.assistantSessionID = effectiveAsstSID
+	if effectiveAsstSID != "" {
 		s.assistantRootPID = proc.pid
 	}
 	s.lock = lock
@@ -830,7 +857,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 			s.assistantRootPID = 0
 			s.lock = nil
 			s.mu.Unlock()
-			if asstSID != "" {
+			if effectiveAsstSID != "" {
 				b.unbindSessionAssistantRoot(proc.pid)
 			}
 			proc.Close()
@@ -855,7 +882,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	b.publishSessionPIDs()
 
 	if strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0 {
-		if _, err := b.enqueuePrompt(s, p.Prompt, p.Images); err != nil {
+		if _, err := b.enqueuePrompt(s, p.Prompt, p.Context, p.Images); err != nil {
 			return nil, err
 		}
 	} else {
@@ -867,11 +894,16 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 
 func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
-		SessionID      string        `json:"session_id"`
-		Text           string        `json:"text"`
-		Images         []proto.Image `json:"images"`
-		FallbackModel  string        `json:"fallback_model"`
-		FallbackEffort string        `json:"fallback_effort"`
+		SessionID          string        `json:"session_id"`
+		Text               string        `json:"text"`
+		Context            string        `json:"context"`
+		Images             []proto.Image `json:"images"`
+		FallbackModel      string        `json:"fallback_model"`
+		FallbackEffort     string        `json:"fallback_effort"`
+		PermissionMode     string        `json:"permission_mode"`
+		Model              string        `json:"model"`
+		Effort             string        `json:"effort"`
+		AssistantSessionID string        `json:"assistant_session_id"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
@@ -882,6 +914,30 @@ func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage
 	s, err := b.getOrDiscoverSession(p.SessionID)
 	if err != nil {
 		return nil, err
+	}
+	if reqAsst := strings.TrimSpace(p.AssistantSessionID); reqAsst != "" {
+		if !b.assistantEnabled() || b.bindAssistantRoot == nil {
+			return nil, &rpc.Error{Code: "unsupported", Message: errCursorAssistantDisabled.Error()}
+		}
+		s.mu.Lock()
+		existingAsst := s.assistantSessionID
+		hadWorker := s.proc != nil && s.proc.Alive()
+		if existingAsst != "" && existingAsst != reqAsst {
+			s.mu.Unlock()
+			return nil, &rpc.Error{Code: "invalid_params", Message: fmt.Sprintf("session %s is already bound to assistant session %s", s.id, existingAsst)}
+		}
+		if existingAsst == "" {
+			if hadWorker {
+				s.mu.Unlock()
+				return nil, &rpc.Error{Code: "invalid_params", Message: fmt.Sprintf("session %s is already running as an ordinary Cursor session", s.id)}
+			}
+			if reqAsst != s.id {
+				s.mu.Unlock()
+				return nil, &rpc.Error{Code: "invalid_params", Message: fmt.Sprintf("session %s cannot cold-bind to mismatched assistant session %s", s.id, reqAsst)}
+			}
+			s.assistantSessionID = reqAsst
+		}
+		s.mu.Unlock()
 	}
 	if fbModel := normalizeCursorACPModelParam(p.FallbackModel); fbModel != "" {
 		// Recover a legacy session's recorded model (e.g. from node state when
@@ -899,7 +955,26 @@ func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage
 	if err := b.ensureLoaded(ctx, s); err != nil {
 		return nil, mapCursorACPError(err)
 	}
-	queued, err := b.enqueuePrompt(s, p.Text, p.Images)
+	if strings.TrimSpace(p.PermissionMode) != "" {
+		mode := normalizeCursorACPMode(p.PermissionMode)
+		if !cursorACPPermissionModes.Has(mode) {
+			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported permission mode: " + p.PermissionMode}
+		}
+		if err := b.applySessionMode(ctx, s, mode); err != nil {
+			return nil, mapCursorACPError(err)
+		}
+	}
+	reqModel := normalizeCursorACPModelParam(p.Model)
+	reqEffort := strings.TrimSpace(p.Effort)
+	if reqModel != "" || reqEffort != "" {
+		if err := b.applySessionModelAndEffort(ctx, s, reqModel, reqEffort); err != nil {
+			return nil, mapCursorACPError(err)
+		}
+		s.mu.Lock()
+		s.persistStateLocked()
+		s.mu.Unlock()
+	}
+	queued, err := b.enqueuePrompt(s, p.Text, p.Context, p.Images)
 	if err != nil {
 		return nil, err
 	}
@@ -1507,8 +1582,8 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	modeGen := s.modeGen
 	s.mu.Unlock()
 
-	if asstSID != "" && (!b.assistantPoCEnabled() || b.bindAssistantRoot == nil) {
-		return &rpc.Error{Code: "unsupported", Message: errCursorAssistantPoCDisabled.Error()}
+	if asstSID != "" && (!b.assistantEnabled() || b.bindAssistantRoot == nil) {
+		return &rpc.Error{Code: "unsupported", Message: errCursorAssistantDisabled.Error()}
 	}
 
 	// Cross-process guard 1: check whether an external process already has store.db open.
@@ -2187,10 +2262,10 @@ func (b *cursorACPBridge) applySessionEffort(ctx context.Context, s *cursorACPSe
 	return b.setConfigOption(ctx, s, proc, uuid, configID, val)
 }
 
-func (b *cursorACPBridge) enqueuePrompt(s *cursorACPSession, text string, images []proto.Image) (queued bool, err error) {
+func (b *cursorACPBridge) enqueuePrompt(s *cursorACPSession, text, turnContext string, images []proto.Image) (queued bool, err error) {
 	s.mu.Lock()
 	if s.busy {
-		s.queued = append(s.queued, cursorACPQueuedPrompt{text: text, images: slices.Clone(images)})
+		s.queued = append(s.queued, cursorACPQueuedPrompt{text: text, context: turnContext, images: slices.Clone(images)})
 		s.rev++
 		s.updatedAt = time.Now().UTC()
 		s.mu.Unlock()
@@ -2210,7 +2285,7 @@ func (b *cursorACPBridge) enqueuePrompt(s *cursorACPSession, text string, images
 		baseCtx = context.Background()
 	}
 
-	go b.runTurnLoop(baseCtx, s, cursorACPQueuedPrompt{text: text, images: slices.Clone(images)})
+	go b.runTurnLoop(baseCtx, s, cursorACPQueuedPrompt{text: text, context: turnContext, images: slices.Clone(images)})
 	return false, nil
 }
 
@@ -2397,10 +2472,18 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 	}
 
 	blocks := make([]agentjson.Object, 0, 1+len(msg.images))
-	if strings.TrimSpace(msg.text) != "" {
+	promptText := msg.text
+	if turnCtx := strings.TrimSpace(msg.context); turnCtx != "" {
+		if strings.TrimSpace(promptText) != "" {
+			promptText = turnCtx + "\n\n" + promptText
+		} else {
+			promptText = turnCtx
+		}
+	}
+	if strings.TrimSpace(promptText) != "" {
 		blocks = append(blocks, agentjson.Object{
 			"type": "text",
-			"text": msg.text,
+			"text": promptText,
 		})
 	}
 	for _, img := range msg.images {
@@ -3042,7 +3125,7 @@ func (b *cursorACPBridge) extraProcEnv(sessionID, assistantSessionID string) map
 	if dir != "" {
 		out["PERSONA_HOME"] = dir
 	}
-	if asstSID := strings.TrimSpace(assistantSessionID); asstSID != "" && b.assistantPoCEnabled() {
+	if asstSID := strings.TrimSpace(assistantSessionID); asstSID != "" && b.assistantEnabled() {
 		out["PERSONA_SESSION_ID"] = asstSID
 		out["PERSONA_ASSISTANT"] = "1"
 	} else if sid := strings.TrimSpace(sessionID); sid != "" {
@@ -3065,7 +3148,7 @@ func (b *cursorACPBridge) buildMCPServers(sessionID, assistantSessionID string) 
 	if dir != "" {
 		env = append(env, map[string]string{"name": "PERSONA_HOME", "value": dir})
 	}
-	if asstSID := strings.TrimSpace(assistantSessionID); asstSID != "" && b.assistantPoCEnabled() {
+	if asstSID := strings.TrimSpace(assistantSessionID); asstSID != "" && b.assistantEnabled() {
 		env = append(env,
 			map[string]string{"name": "PERSONA_SESSION_ID", "value": asstSID},
 			map[string]string{"name": "PERSONA_ASSISTANT", "value": "1"},

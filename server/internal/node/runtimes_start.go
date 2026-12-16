@@ -174,8 +174,8 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		params["defer_mcp"] = true
 	}
 	if p.assistantSessionID != "" {
-		if !n.cursorAssistantPoCActive() || h.id() != cursor.ECursorACPRuntimeID {
-			return nil, nil, errCursorAssistantPoCDisabled
+		if !n.cursorAssistantEnabled() || h.id() != cursor.ECursorACPRuntimeID {
+			return nil, nil, errCursorAssistantDisabled
 		}
 		params["assistant_session_id"] = p.assistantSessionID
 	}

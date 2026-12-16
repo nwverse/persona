@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
@@ -25,11 +24,11 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// TestCursorACPAssistantPoCHelperProcess acts as a deterministic fake `cursor-agent acp`
+// TestCursorACPAssistantHelperProcess acts as a deterministic fake `cursor-agent acp`
 // worker that spawns the injected `personad mcp` subprocess DURING `session/new` / `session/load`
-// (matching real cursor-agent startup timing) and exercises MCP `tools/list` and `tools/call`.
-func TestCursorACPAssistantPoCHelperProcess(t *testing.T) {
-	if os.Getenv("GO_WANT_FAKE_CURSOR_ASSISTANT_POC") != "1" {
+// (matching real cursor-agent startup timing) and also supports exercising `mcp.call` during `session/prompt`.
+func TestCursorACPAssistantHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_FAKE_CURSOR_ASSISTANT") != "1" {
 		return
 	}
 	defer os.Exit(0)
@@ -38,6 +37,7 @@ func TestCursorACPAssistantPoCHelperProcess(t *testing.T) {
 	fixedUUID := cmpOrString(os.Getenv("FAKE_CURSOR_ACP_UUID"), "bbbbbbbb-2222-4333-8444-555555555555")
 	forceSpoofAsst := os.Getenv("FAKE_CURSOR_FORCE_SPOOF_ASSISTANT")
 	forceSpoofSID := os.Getenv("FAKE_CURSOR_FORCE_SPOOF_SID")
+	probeOnPrompt := os.Getenv("FAKE_CURSOR_PROBE_ON_PROMPT") == "1"
 
 	var outMu sync.Mutex
 	send := func(v any) {
@@ -50,6 +50,7 @@ func TestCursorACPAssistantPoCHelperProcess(t *testing.T) {
 		outMu.Unlock()
 	}
 
+	var lastServers []map[string]any
 	probeMCP := func(phase string, servers []map[string]any) {
 		var persona map[string]any
 		for _, srv := range servers {
@@ -143,7 +144,7 @@ func TestCursorACPAssistantPoCHelperProcess(t *testing.T) {
 		initReply := rpcCall(1, "initialize", map[string]any{
 			"protocolVersion": "2024-11-05",
 			"capabilities":    map[string]any{},
-			"clientInfo":      map[string]any{"name": "cursor-poc-probe", "version": "1.0"},
+			"clientInfo":      map[string]any{"name": "cursor-assistant-probe", "version": "1.0"},
 		})
 		initNote, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized", "params": map[string]any{}})
 		_, _ = stdin.Write(append(initNote, '\n'))
@@ -215,9 +216,11 @@ func TestCursorACPAssistantPoCHelperProcess(t *testing.T) {
 				MCPServers []map[string]any `json:"mcpServers"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
+			lastServers = p.MCPServers
 			appendCursorACPTrace(traceFile, map[string]any{
 				"event":              "session/new",
 				"pid":                os.Getpid(),
+				"cwd":                p.Cwd,
 				"persona_home":       os.Getenv("PERSONA_HOME"),
 				"persona_session_id": os.Getenv("PERSONA_SESSION_ID"),
 				"persona_assistant":  os.Getenv("PERSONA_ASSISTANT"),
@@ -240,9 +243,11 @@ func TestCursorACPAssistantPoCHelperProcess(t *testing.T) {
 				MCPServers []map[string]any `json:"mcpServers"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
+			lastServers = p.MCPServers
 			appendCursorACPTrace(traceFile, map[string]any{
 				"event":              "session/load",
 				"pid":                os.Getpid(),
+				"cwd":                p.Cwd,
 				"persona_home":       os.Getenv("PERSONA_HOME"),
 				"persona_session_id": os.Getenv("PERSONA_SESSION_ID"),
 				"persona_assistant":  os.Getenv("PERSONA_ASSISTANT"),
@@ -257,6 +262,26 @@ func TestCursorACPAssistantPoCHelperProcess(t *testing.T) {
 				},
 			})
 		case "session/prompt":
+			var p struct {
+				SessionID string           `json:"sessionId"`
+				Prompt    []map[string]any `json:"prompt"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			var texts []string
+			for _, b := range p.Prompt {
+				if txt, ok := b["text"].(string); ok {
+					texts = append(texts, txt)
+				}
+			}
+			appendCursorACPTrace(traceFile, map[string]any{
+				"event":      "session/prompt",
+				"pid":        os.Getpid(),
+				"session_id": p.SessionID,
+				"text":       strings.Join(texts, "\n"),
+			})
+			if probeOnPrompt && len(lastServers) > 0 {
+				probeMCP("session/prompt", lastServers)
+			}
 			send(map[string]any{
 				"jsonrpc": "2.0",
 				"method":  "session/update",
@@ -279,21 +304,26 @@ func TestCursorACPAssistantPoCHelperProcess(t *testing.T) {
 	}
 }
 
-func useFakeCursorAssistantPoC(t *testing.T, cursorHome, uuid, traceFile, forceSpoofAsst, forceSpoofSID string) {
+func useFakeCursorAssistant(t *testing.T, cursorHome, uuid, traceFile, forceSpoofAsst, forceSpoofSID string, probeOnPrompt bool) {
 	t.Helper()
 	restore0 := setCursorACPCommandForTest(func(ctx context.Context, model string) (*exec.Cmd, error) {
-		args := []string{"-test.run=^TestCursorACPAssistantPoCHelperProcess$", "--"}
+		args := []string{"-test.run=^TestCursorACPAssistantHelperProcess$", "--"}
 		if model != "" {
 			args = append(args, "--model", model)
 		}
 		args = append(args, "acp")
 		cmd := exec.CommandContext(ctx, os.Args[0], args...)
+		probeFlag := "0"
+		if probeOnPrompt {
+			probeFlag = "1"
+		}
 		cmd.Env = append(os.Environ(),
-			"GO_WANT_FAKE_CURSOR_ASSISTANT_POC=1",
+			"GO_WANT_FAKE_CURSOR_ASSISTANT=1",
 			"FAKE_CURSOR_ACP_UUID="+uuid,
 			"FAKE_CURSOR_ACP_TRACE="+traceFile,
 			"FAKE_CURSOR_FORCE_SPOOF_ASSISTANT="+forceSpoofAsst,
 			"FAKE_CURSOR_FORCE_SPOOF_SID="+forceSpoofSID,
+			"FAKE_CURSOR_PROBE_ON_PROMPT="+probeFlag,
 			"PERSONA_CURSOR_HOME="+cursorHome,
 		)
 		return cmd, nil
@@ -301,9 +331,9 @@ func useFakeCursorAssistantPoC(t *testing.T, cursorHome, uuid, traceFile, forceS
 	t.Cleanup(restore0)
 }
 
-func TestCursorACPAssistantPoCDisabledByDefault(t *testing.T) {
+func TestCursorACPAssistantDisabledByDefault(t *testing.T) {
+	t.Setenv(cursorAssistantEnv, "")
 	t.Setenv(cursorAssistantPoCEnv, "")
-	t.Setenv(cursorAssistantPoCSessionEnv, "")
 
 	home := shortTempDir(t)
 	cursorHome := filepath.Join(home, ".cursor")
@@ -322,31 +352,46 @@ func TestCursorACPAssistantPoCDisabledByDefault(t *testing.T) {
 	n, rh, _, _ := setupCursorACPTestNode(t, home, nil)
 	n.bin = "/usr/local/bin/personad-test"
 
-	if n.cursorAssistantPoCActive() {
-		t.Fatal("cursorAssistantPoCActive() = true by default, want false")
+	if n.cursorAssistantEnabled() || n.cursorAssistantCapable() {
+		t.Fatal("cursorAssistantEnabled/Capable = true by default, want false")
 	}
 
-	// 1. Node-side PoC entrypoint must fail closed when the gate is off.
-	if _, err := n.startCursorACPAssistantPoC(context.Background(), "700bc3fd-1c79-42e5-ac90-58d32b90a2a2", runtimeStartParams{Cwd: workDir}); !errors.Is(err, errCursorAssistantPoCDisabled) {
-		t.Fatalf("startCursorACPAssistantPoC err = %v, want %v", err, errCursorAssistantPoCDisabled)
+	// 1. withCursorAssistantCap must advertise Assistant=false on cursor when disabled.
+	capped := n.withCursorAssistantCap([]proto.Launcher{{Name: "cursor", Agent: "cursor", Source: "zshrc", Assistant: true}})
+	if capped[0].Assistant {
+		t.Fatal("withCursorAssistantCap advertised Assistant=true while disabled")
 	}
 
-	// 2. Direct bridge request carrying assistant_session_id must also fail closed when the gate is off.
+	// 2. Real assistant.send with launcher=cursor must fail closed when the gate is off.
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"launcher": "cursor",
+		"text":     "hello",
+	}); err == nil || !strings.Contains(err.Error(), errCursorAssistantDisabled.Error()) {
+		t.Fatalf("assistant.send(cursor) while disabled = %v, want disabled error", err)
+	}
+
+	// 3. Direct helper and bridge requests carrying assistant identity must fail closed when off.
+	if _, err := n.startCursorACPAssistant(context.Background(), "700bc3fd-1c79-42e5-ac90-58d32b90a2a2", runtimeStartParams{Cwd: workDir}); !errors.Is(err, errCursorAssistantDisabled) {
+		t.Fatalf("startCursorACPAssistant err = %v, want %v", err, errCursorAssistantDisabled)
+	}
+
 	rh.cursorACP().mu.Lock()
 	bridge := rh.cursorACP().active
 	rh.cursorACP().mu.Unlock()
 	if bridge == nil {
 		t.Fatal("cursorACPBridge not active")
 	}
-	rawParams, _ := json.Marshal(map[string]any{
-		"cwd":                  workDir,
-		"assistant_session_id": "700bc3fd-1c79-42e5-ac90-58d32b90a2a2",
-	})
-	if _, err := bridge.HandleStartForTest(context.Background(), rawParams); err == nil || !strings.Contains(err.Error(), errCursorAssistantPoCDisabled.Error()) {
-		t.Fatalf("bridge.handleStart with assistant_session_id when disabled = %v, want disabled error", err)
+	for _, payload := range []map[string]any{
+		{"cwd": workDir, "assistant_session_id": "700bc3fd-1c79-42e5-ac90-58d32b90a2a2"},
+		{"cwd": workDir, "assistant_bind_self": true},
+	} {
+		rawParams, _ := json.Marshal(payload)
+		if _, err := bridge.HandleStartForTest(context.Background(), rawParams); err == nil || !strings.Contains(err.Error(), errCursorAssistantDisabled.Error()) {
+			t.Fatalf("bridge.HandleStartForTest(%v) when disabled = %v, want disabled error", payload, err)
+		}
 	}
 
-	// 3. Normal Cursor ACP start does not inject PERSONA_ASSISTANT and is denied by mcpAssistantOf.
+	// 4. Normal Cursor ACP start does not inject PERSONA_ASSISTANT and is denied by mcpAssistantOf.
 	if _, err := nodeCall(t, n, "session.start", map[string]any{
 		"cwd":      workDir,
 		"launcher": "cursor",
@@ -371,7 +416,7 @@ func TestCursorACPAssistantPoCDisabledByDefault(t *testing.T) {
 	}
 }
 
-type pocHubRecordedCall struct {
+type cursorAssistantHubCall struct {
 	Method    string
 	Name      string
 	SessionID string
@@ -379,7 +424,7 @@ type pocHubRecordedCall struct {
 	CallerCwd string
 }
 
-func setupCursorAssistantPoCSocketNode(t *testing.T, wantAssistantSID string) (*Node, string, func() []pocHubRecordedCall) {
+func setupCursorAssistantSocketNode(t *testing.T, allowSession func(sessionID string) bool) (*Node, string, func() []cursorAssistantHubCall) {
 	t.Helper()
 	base := shortTempDir(t)
 	home := filepath.Join(base, "home")
@@ -402,7 +447,7 @@ func setupCursorAssistantPoCSocketNode(t *testing.T, wantAssistantSID string) (*
 	runtimeSock := filepath.Join(n.dir, "runtime.sock")
 
 	var mu sync.Mutex
-	var calls []pocHubRecordedCall
+	var calls []cursorAssistantHubCall
 
 	nodeEnd, hubEnd := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -418,7 +463,7 @@ func setupCursorAssistantPoCSocketNode(t *testing.T, wantAssistantSID string) (*
 			}
 			_ = json.Unmarshal(params, &p)
 			mu.Lock()
-			calls = append(calls, pocHubRecordedCall{
+			calls = append(calls, cursorAssistantHubCall{
 				Method:    method,
 				SessionID: p.SessionID,
 				Assistant: p.Assistant,
@@ -428,7 +473,7 @@ func setupCursorAssistantPoCSocketNode(t *testing.T, wantAssistantSID string) (*
 
 			// Mirrors assistant.Service.sessionMCPToolsVisible: only an authorized assistant
 			// session receives assistant core eager tools (such as task_list) + deferred tools.
-			if p.Assistant && p.SessionID == wantAssistantSID {
+			if p.Assistant && allowSession(p.SessionID) {
 				return assistantwire.MCPToolsReply{
 					Folding:  true,
 					Revision: "rev-asst-1",
@@ -483,7 +528,7 @@ func setupCursorAssistantPoCSocketNode(t *testing.T, wantAssistantSID string) (*
 			}
 			_ = json.Unmarshal(params, &p)
 			mu.Lock()
-			calls = append(calls, pocHubRecordedCall{
+			calls = append(calls, cursorAssistantHubCall{
 				Method:    method,
 				Name:      p.Name,
 				SessionID: p.SessionID,
@@ -493,10 +538,10 @@ func setupCursorAssistantPoCSocketNode(t *testing.T, wantAssistantSID string) (*
 			mu.Unlock()
 
 			if p.Name == "task_list" {
-				if !p.Assistant || p.SessionID != wantAssistantSID {
+				if !p.Assistant || !allowSession(p.SessionID) {
 					return proto.TextResult("task_list denied: caller is not an authorized assistant session", true), nil
 				}
-				return proto.TextResult(`{"tasks":[{"id":"todo_poc_1","title":"Verify Cursor assistant binding","phase":"working"}],"counts":{"open":1,"closed":0,"needs_you":0}}`, false), nil
+				return proto.TextResult(`{"tasks":[{"id":"todo_cursor_1","title":"Verify Cursor assistant binding","phase":"working"}],"counts":{"open":1,"closed":0,"needs_you":0}}`, false), nil
 			}
 			return proto.TextResult("unexpected tool "+p.Name, true), nil
 
@@ -553,7 +598,7 @@ func setupCursorAssistantPoCSocketNode(t *testing.T, wantAssistantSID string) (*
 		return n.runtimes.connected(cursor.ECursorACPRuntimeID)
 	})
 
-	snapshotCalls := func() []pocHubRecordedCall {
+	snapshotCalls := func() []cursorAssistantHubCall {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(calls)
@@ -587,12 +632,22 @@ func assertMCPResultText(t *testing.T, raw any, wantSubstr string, wantErr bool)
 	}
 }
 
-func TestCursorACPAssistantPoCBindingAndFailClosedRejection(t *testing.T) {
-	t.Setenv(cursorAssistantPoCEnv, "1")
-	t.Setenv(cursorAssistantPoCSessionEnv, "")
+func TestCursorACPAssistantBindingAndFailClosedRejection(t *testing.T) {
+	t.Setenv(cursorAssistantEnv, "")
+	t.Setenv(cursorAssistantPoCEnv, "")
 
 	const wantAssistantSID = "700bc3fd-1c79-42e5-ac90-58d32b90a2a2"
-	n, home, snapshotCalls := setupCursorAssistantPoCSocketNode(t, wantAssistantSID)
+	n, home, snapshotCalls := setupCursorAssistantSocketNode(t, func(sid string) bool {
+		return sid == wantAssistantSID
+	})
+
+	// Enable via formal node.configure {"cursor_assistant": true}.
+	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_assistant": true}); err != nil {
+		t.Fatalf("node.configure cursor_assistant=true: %v", err)
+	}
+	if !n.cursorAssistantEnabled() || !n.cursorAssistantCapable() {
+		t.Fatal("node should be cursor-assistant enabled and capable after node.configure")
+	}
 
 	cursorHome := filepath.Join(home, ".cursor")
 	if err := os.MkdirAll(cursorHome, 0o755); err != nil {
@@ -605,17 +660,17 @@ func TestCursorACPAssistantPoCBindingAndFailClosedRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// --- Part 1: Bound PoC assistant Cursor ACP session ---
+	// --- Part 1: Bound assistant Cursor ACP session ---
 	boundTrace := filepath.Join(home, "bound-trace.jsonl")
-	useFakeCursorAssistantPoC(t, cursorHome, "11111111-2222-4333-8444-555555555555", boundTrace, "", "")
+	useFakeCursorAssistant(t, cursorHome, "11111111-2222-4333-8444-555555555555", boundTrace, "", "", false)
 
-	started, err := n.startCursorACPAssistantPoC(context.Background(), wantAssistantSID, runtimeStartParams{
+	started, err := n.startCursorACPAssistant(context.Background(), wantAssistantSID, runtimeStartParams{
 		Cwd:            workDir,
 		Prompt:         "check tasks",
 		PermissionMode: proto.ModeBypass,
 	})
 	if err != nil {
-		t.Fatalf("startCursorACPAssistantPoC: %v", err)
+		t.Fatalf("startCursorACPAssistant: %v", err)
 	}
 	cursorSID := started.SessionID
 	if !strings.HasPrefix(cursorSID, "cursor-cli-") {
@@ -687,7 +742,7 @@ func TestCursorACPAssistantPoCBindingAndFailClosedRejection(t *testing.T) {
 
 	// --- Part 2: Unbound ordinary Cursor ACP session spoofing PERSONA_ASSISTANT=1 + real assistant SID ---
 	spoofTrace := filepath.Join(home, "spoof-trace.jsonl")
-	useFakeCursorAssistantPoC(t, cursorHome, "22222222-3333-4444-8555-666666666666", spoofTrace, "1", wantAssistantSID)
+	useFakeCursorAssistant(t, cursorHome, "22222222-3333-4444-8555-666666666666", spoofTrace, "1", wantAssistantSID, false)
 
 	if _, err := nodeCall(t, n, "session.start", map[string]any{
 		"cwd":      workDir,
@@ -705,7 +760,7 @@ func TestCursorACPAssistantPoCBindingAndFailClosedRejection(t *testing.T) {
 	}
 	unboundWorkerPID := int(unboundEntry["pid"].(float64))
 
-	// mcpAssistantOf MUST reject the unbound worker's lineage even when PoC env is enabled and another session is bound.
+	// mcpAssistantOf MUST reject the unbound worker's lineage even when cursor_assistant is enabled.
 	if sID, rt, authOK := n.mcpAssistantOf(888802, nil, func(pid int) (int, error) {
 		switch pid {
 		case 888802:
@@ -719,10 +774,6 @@ func TestCursorACPAssistantPoCBindingAndFailClosedRejection(t *testing.T) {
 		t.Fatalf("mcpAssistantOf(unbound spoofing worker) = (%q, %v, %v), want (\"\", nil, false)", sID, rt, authOK)
 	}
 
-	// Real `personad mcp` child with forged PERSONA_ASSISTANT=1 + PERSONA_SESSION_ID=wantAssistantSID:
-	// 1) Snapshot must NOT contain direct `task_list` (downgraded to ordinary agent tools).
-	// 2) Direct `task_list` call fails closed.
-	// 3) Folded `persona_tool_call(name="task_list")` fails closed with "not in this session's permitted folding set".
 	spoofProbe := findCursorACPTraceEntries(t, spoofTrace, "mcp_probe")[0]
 	var spoofTools []string
 	for _, rawName := range spoofProbe["tools"].([]any) {
@@ -735,7 +786,7 @@ func TestCursorACPAssistantPoCBindingAndFailClosedRejection(t *testing.T) {
 	assertMCPResultText(t, spoofProbe["folded_call"], "not in this session's permitted folding set", true)
 
 	// --- Part 3: Closing the bound session immediately revokes root PID; session/load re-binds new worker PID ---
-	useFakeCursorAssistantPoC(t, cursorHome, "11111111-2222-4333-8444-555555555555", boundTrace, "", "")
+	useFakeCursorAssistant(t, cursorHome, "11111111-2222-4333-8444-555555555555", boundTrace, "", "", false)
 	if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": cursorSID}); err != nil {
 		t.Fatalf("session.close(bound): %v", err)
 	}
@@ -786,6 +837,235 @@ func TestCursorACPAssistantPoCBindingAndFailClosedRejection(t *testing.T) {
 	assertMCPResultText(t, probe2["direct_call"], "Verify Cursor assistant binding", false)
 }
 
+// TestCursorACPAssistantSendRouteAndWorkspace exercises the production `assistant.prepare` +
+// `node.configure {"cursor_assistant": true}` + `assistant.send` route end-to-end:
+//   - capability advertisement on launchers (`Assistant: true` only when enabled + connected)
+//   - assistant space cwd (`~/.persona/assistant`), CLAUDE.md/AGENTS.md/skills preparation
+//   - pending startup root PID binding (`cursor-asst-*`) promoted to authoritative `cursor-cli-<uuid>`
+//   - multi-turn resume, `session.close` revocation, cold resume `session/load` rebind
+//   - fail-closed rejection of guest, inbox, and hijacking ordinary Cursor sessions
+func TestCursorACPAssistantSendRouteAndWorkspace(t *testing.T) {
+	t.Setenv(cursorAssistantEnv, "")
+	t.Setenv(cursorAssistantPoCEnv, "")
+
+	const fixedUUID = "33333333-4444-4555-8666-777777777777"
+	const expectedSID = cursorIDPrefix + fixedUUID
+
+	n, home, snapshotCalls := setupCursorAssistantSocketNode(t, func(sid string) bool {
+		return sid == expectedSID || strings.HasPrefix(sid, cursorAssistantPendingPrefix)
+	})
+	cursorHome := filepath.Join(home, ".cursor")
+	if err := os.MkdirAll(cursorHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
+
+	// 1. Enable via node.configure {"cursor_assistant": true} and verify capability advertisement.
+	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_assistant": true}); err != nil {
+		t.Fatalf("node.configure: %v", err)
+	}
+	caps := n.withCursorAssistantCap([]proto.Launcher{{Name: "cursor", Agent: "cursor", Source: "zshrc"}})
+	if !caps[0].Assistant {
+		t.Fatal("withCursorAssistantCap should advertise Assistant=true when enabled and bridge connected")
+	}
+	// Emergency env kill-switch overrides node.configure.
+	t.Setenv(cursorAssistantEnv, "0")
+	if n.cursorAssistantEnabled() || n.withCursorAssistantCap([]proto.Launcher{{Name: "cursor", Agent: "cursor", Source: "zshrc"}})[0].Assistant {
+		t.Fatal("PERSONA_CURSOR_ASSISTANT=0 must override node.configure to disable cursor assistant")
+	}
+	t.Setenv(cursorAssistantEnv, "")
+
+	// 2. Prepare the node's assistant space (assistant.prepare -> ~/.persona/assistant or <PERSONA_HOME>/assistant).
+	assistantDir := n.assistantDirOf(".persona/assistant")
+	if _, err := nodeCall(t, n, "assistant.prepare", map[string]any{
+		"dir":       ".persona/assistant",
+		"claude_md": "# Persona Assistant Instructions\nAlways use Persona tools.",
+		"non_claude_instructions": map[string]any{
+			"full": "# Persona Assistant Non-Claude Instructions\nAlways use Persona tools.",
+		},
+	}); err != nil {
+		t.Fatalf("assistant.prepare: %v", err)
+	}
+	for _, f := range []string{"CLAUDE.md", "AGENTS.md"} {
+		if _, err := os.Stat(filepath.Join(assistantDir, f)); err != nil {
+			t.Fatalf("expected %s in assistant workspace %s: %v", f, assistantDir, err)
+		}
+	}
+
+	traceFile := filepath.Join(home, "route-trace.jsonl")
+	useFakeCursorAssistant(t, cursorHome, fixedUUID, traceFile, "", "", true)
+
+	// 3. Call real assistant.send with launcher="cursor" and empty cwd (must default to ~/.persona/assistant).
+	rawRes, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"launcher": "cursor",
+		"text":     "check my open tasks",
+		"is_main":  true,
+	})
+	if err != nil {
+		t.Fatalf("assistant.send(cursor): %v", err)
+	}
+	var resMap struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(rawRes, &resMap); err != nil {
+		t.Fatalf("decode assistant.send reply: %v", err)
+	}
+	gotSID := resMap.SessionID
+	if gotSID != expectedSID {
+		t.Fatalf("assistant.send returned session_id = %q, want %q", gotSID, expectedSID)
+	}
+
+	waitCursorACPTrace(t, traceFile, "session/new", 1)
+	waitCursorACPTrace(t, traceFile, "session/prompt", 1)
+	waitCursorACPTrace(t, traceFile, "mcp_probe", 2)
+
+	// Verify session/new ran in ~/.persona/assistant with pending startup binding AND .agents/skills synced.
+	newEntry := findCursorACPTraceEntries(t, traceFile, "session/new")[0]
+	if gotCwd, _ := newEntry["cwd"].(string); gotCwd != assistantDir {
+		t.Fatalf("session/new cwd = %q, want assistant workspace %q", gotCwd, assistantDir)
+	}
+	if got := extractPersonaMCPEnv(t, newEntry)["PERSONA_ASSISTANT"]; got != "1" {
+		t.Fatalf("session/new mcpServers PERSONA_ASSISTANT = %q, want \"1\"", got)
+	}
+	if got := extractPersonaMCPEnv(t, newEntry)["PERSONA_SESSION_ID"]; !strings.HasPrefix(got, cursorAssistantPendingPrefix) {
+		t.Fatalf("session/new mcpServers PERSONA_SESSION_ID = %q, want %q prefix", got, cursorAssistantPendingPrefix)
+	}
+	if _, err := os.Stat(filepath.Join(assistantDir, ".agents", "skills")); err != nil {
+		t.Fatalf("expected .agents/skills synced in %s: %v", assistantDir, err)
+	}
+
+	// Verify state persisted RuntimeAssistant=true, Launcher="cursor", Cwd=assistantDir, IsMain=true.
+	st, ok := n.state.get(gotSID)
+	if !ok || !st.RuntimeAssistant || st.Launcher != cursorAgent || st.Cwd != assistantDir || !st.IsMain {
+		t.Fatalf("persisted sessionState = (%+v, %v), want RuntimeAssistant=true Launcher=cursor Cwd=%s IsMain=true", st, ok, assistantDir)
+	}
+	if !n.runtimeAssistant(gotSID) {
+		t.Fatalf("n.runtimeAssistant(%q) = false, want true", gotSID)
+	}
+
+	// Verify root PID was atomically promoted from pendingKey -> cursor-cli-<uuid> before session/prompt!
+	workerPID1 := int(newEntry["pid"].(float64))
+	if authSID, _, authOK := n.mcpAssistantOf(777001, nil, func(pid int) (int, error) {
+		if pid == 777001 {
+			return workerPID1, nil
+		}
+		if pid == workerPID1 {
+			return os.Getpid(), nil
+		}
+		return 1, nil
+	}, "forged-sid"); !authOK || authSID != expectedSID {
+		t.Fatalf("mcpAssistantOf after promotion = (%q, %v), want (%q, true)", authSID, authOK, expectedSID)
+	}
+
+	// Verify hub received BOTH startup mcp.tools (with caller_cwd=assistantDir) AND promoted mcp.call(session_id=expectedSID).
+	var sawStartupTools, sawPromotedCall bool
+	for _, c := range snapshotCalls() {
+		if c.Method == "mcp.tools" && c.Assistant && strings.HasPrefix(c.SessionID, cursorAssistantPendingPrefix) && c.CallerCwd == assistantDir {
+			sawStartupTools = true
+		}
+		if c.Method == "mcp.call" && c.Name == "task_list" && c.Assistant && c.SessionID == expectedSID && c.CallerCwd == assistantDir {
+			sawPromotedCall = true
+		}
+	}
+	if !sawStartupTools {
+		t.Fatalf("expected startup mcp.tools with pending key and caller_cwd=%s; calls=%+v", assistantDir, snapshotCalls())
+	}
+	if !sawPromotedCall {
+		t.Fatalf("expected promoted mcp.call(task_list) with session_id=%s and caller_cwd=%s; calls=%+v", expectedSID, assistantDir, snapshotCalls())
+	}
+
+	// 4. Multi-turn follow-up via assistant.send (even if caller asks launcher="claude", assistantResumeLauncher keeps it on Cursor).
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"session_id": gotSID,
+		"launcher":   "claude",
+		"text":       "second turn follow-up",
+		"is_main":    true,
+	}); err != nil {
+		t.Fatalf("assistant.send follow-up: %v", err)
+	}
+	waitCursorACPTrace(t, traceFile, "session/prompt", 2)
+
+	// 5. session.close on the Cursor runtime-assistant session must stop the worker and unbind its root PID.
+	if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": gotSID}); err != nil {
+		t.Fatalf("session.close(%s): %v", gotSID, err)
+	}
+	if authSID, _, authOK := n.mcpAssistantOf(777001, nil, func(pid int) (int, error) {
+		if pid == 777001 {
+			return workerPID1, nil
+		}
+		if pid == workerPID1 {
+			return os.Getpid(), nil
+		}
+		return 1, nil
+	}, expectedSID); authOK || authSID != "" {
+		t.Fatalf("closed Cursor assistant workerPID1 remained authorized: (%q, %v)", authSID, authOK)
+	}
+
+	// 6. Cold resume via assistant.send after close triggers session/load and re-binds the NEW worker PID.
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"session_id": gotSID,
+		"text":       "third turn after close",
+		"is_main":    true,
+	}); err != nil {
+		t.Fatalf("assistant.send after close: %v", err)
+	}
+	waitCursorACPTrace(t, traceFile, "session/load", 1)
+	loadEntry := findCursorACPTraceEntries(t, traceFile, "session/load")[0]
+	workerPID2 := int(loadEntry["pid"].(float64))
+	if workerPID2 <= 1 || workerPID2 == workerPID1 {
+		t.Fatalf("unexpected cold-resumed workerPID2=%d (workerPID1=%d)", workerPID2, workerPID1)
+	}
+	if authSID, _, authOK := n.mcpAssistantOf(777002, nil, func(pid int) (int, error) {
+		if pid == 777002 {
+			return workerPID2, nil
+		}
+		if pid == workerPID2 {
+			return os.Getpid(), nil
+		}
+		return 1, nil
+	}, "forged-cold-resume"); !authOK || authSID != expectedSID {
+		t.Fatalf("mcpAssistantOf(cold-resumed workerPID2) = (%q, %v), want (%q, true)", authSID, authOK, expectedSID)
+	}
+
+	// 7. Fail-closed boundaries on assistant.send:
+	// (a) Guest session with launcher="cursor" must be refused.
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"launcher": "cursor",
+		"text":     "guest probe",
+		"guest":    map[string]any{"tools": []string{"kb_search"}},
+	}); err == nil {
+		t.Fatal("assistant.send(cursor, guest) succeeded, want fail-closed error")
+	}
+	// (b) Inbox origin with launcher="cursor" must be refused.
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"launcher":     "cursor",
+		"text":         "inbox probe",
+		"origin":       originInbox,
+		"origin_known": true,
+	}); err == nil {
+		t.Fatal("assistant.send(cursor, inbox) succeeded, want fail-closed error")
+	}
+	// (c) Ordinary Cursor work session cannot be escalated/hijacked via assistant.send.
+	workTrace := filepath.Join(home, "ordinary-work.jsonl")
+	const ordinaryUUID = "44444444-5555-4666-8777-888888888888"
+	useFakeCursorAssistant(t, cursorHome, ordinaryUUID, workTrace, "", "", false)
+	if _, err := nodeCall(t, n, "session.start", map[string]any{
+		"cwd":      home,
+		"launcher": "cursor",
+		"prompt":   "ordinary coding task",
+	}); err != nil {
+		t.Fatalf("ordinary session.start: %v", err)
+	}
+	waitCursorACPTrace(t, workTrace, "session/new", 1)
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"session_id": cursorIDPrefix + ordinaryUUID,
+		"launcher":   "cursor",
+		"text":       "attempt hijack",
+	}); err == nil {
+		t.Fatal("assistant.send targeting ordinary Cursor work session succeeded, want fail-closed refusal")
+	}
+}
+
 func extractPersonaMCPEnv(t *testing.T, entry map[string]any) map[string]string {
 	t.Helper()
 	out := map[string]string{}
@@ -816,24 +1096,24 @@ func cmpOrString(a, b string) string {
 	return b
 }
 
-// TestCursorACPAssistantPoCRealLiveTaskList exercises a real `cursor-agent acp` subprocess
-// against a temporary PERSONA_HOME (never ~/.persona) and a compiled `personad` binary to prove
-// end-to-end that node-spawned cursor-agent -> personad mcp passes `mcpAssistantOf` and invokes
-// direct `task_list`.
+// TestCursorACPAssistantRealLiveRouteTaskList exercises the real `node.configure` +
+// `assistant.prepare` + `assistant.send` route with a real `cursor-agent acp` subprocess
+// against a temporary PERSONA_HOME (never ~/.persona) and a compiled `personad` binary.
 //
 // Run with:
 //
-//	env -u PERSONA_ASSISTANT -u JARVIS_ASSISTANT PERSONA_REAL_CURSOR_ACP=1 go test -v -count=1 -run TestCursorACPAssistantPoCRealLiveTaskList ./internal/node
-func TestCursorACPAssistantPoCRealLiveTaskList(t *testing.T) {
+//	env -u PERSONA_ASSISTANT -u JARVIS_ASSISTANT -u PERSONA_SESSION_ID -u PERSONA_HOME \
+//	  PERSONA_REAL_CURSOR_ACP=1 go test -v -count=1 -run TestCursorACPAssistantRealLiveRouteTaskList ./internal/node
+func TestCursorACPAssistantRealLiveRouteTaskList(t *testing.T) {
 	if os.Getenv("PERSONA_REAL_CURSOR_ACP") != "1" {
-		t.Skip("set PERSONA_REAL_CURSOR_ACP=1 to run live reproduction against real cursor-agent acp")
+		t.Skip("set PERSONA_REAL_CURSOR_ACP=1 to run live end-to-end verification against real cursor-agent acp")
 	}
 	if _, err := exec.LookPath("cursor-agent"); err != nil {
 		t.Skipf("cursor-agent not installed: %v", err)
 	}
 
-	t.Setenv(cursorAssistantPoCEnv, "1")
-	t.Setenv(cursorAssistantPoCSessionEnv, "")
+	t.Setenv(cursorAssistantEnv, "")
+	t.Setenv(cursorAssistantPoCEnv, "")
 
 	u, err := user.Current()
 	if err != nil || u.HomeDir == "" {
@@ -847,8 +1127,6 @@ func TestCursorACPAssistantPoCRealLiveTaskList(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		// Give cursor-agent its real ~/.config/cursor auth while Node and personad mcp
-		// stay strictly pinned to the temporary PERSONA_HOME (n.dir).
 		var filtered []string
 		for _, kv := range os.Environ() {
 			k, _, _ := strings.Cut(kv, "=")
@@ -901,11 +1179,27 @@ func TestCursorACPAssistantPoCRealLiveTaskList(t *testing.T) {
 		}
 	})
 
-	const wantAssistantSID = "700bc3fd-1c79-42e5-ac90-58d32b90a2a2"
-	n, tempHome, snapshotCalls := setupCursorAssistantPoCSocketNode(t, wantAssistantSID)
+	n, tempHome, snapshotCalls := setupCursorAssistantSocketNode(t, func(sid string) bool {
+		return strings.HasPrefix(sid, cursorIDPrefix) || strings.HasPrefix(sid, cursorAssistantPendingPrefix)
+	})
 
-	// Compile a real `personad` binary into the temporary directory so real `cursor-agent acp`
-	// spawns real `personad mcp` against the isolated temporary PERSONA_HOME (`n.dir`).
+	// Enable via formal node.configure (no PoC env var).
+	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_assistant": true}); err != nil {
+		t.Fatalf("node.configure cursor_assistant=true: %v", err)
+	}
+
+	// Prepare isolated assistant space (<PERSONA_HOME>/assistant).
+	assistantDir := n.assistantDirOf(".persona/assistant")
+	if _, err := nodeCall(t, n, "assistant.prepare", map[string]any{
+		"dir":       ".persona/assistant",
+		"claude_md": "# Persona Assistant\nUse Persona MCP tools directly.",
+		"non_claude_instructions": map[string]any{
+			"full": "# Persona Assistant\nUse Persona MCP tools directly.",
+		},
+	}); err != nil {
+		t.Fatalf("assistant.prepare: %v", err)
+	}
+
 	personadBin := filepath.Join(tempHome, "personad")
 	buildCmd := exec.Command("go", "build", "-o", personadBin, "./cmd/personad")
 	buildCmd.Dir = filepath.Join("..", "..")
@@ -914,26 +1208,30 @@ func TestCursorACPAssistantPoCRealLiveTaskList(t *testing.T) {
 	}
 	n.bin = personadBin
 
-	workDir := filepath.Join(tempHome, "workspace")
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("isolated temp PERSONA_HOME=%s workDir=%s", n.dir, workDir)
+	t.Logf("isolated temp PERSONA_HOME=%s assistantDir=%s", n.dir, assistantDir)
 
 	prompt := "Call the direct Persona MCP tool named `task_list` once with empty arguments `{}` (do NOT use `persona_tool_call` or shell commands). " +
 		"Reply with one line: `TASK_COUNT=<open> FIRST=<title>`."
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	started, err := n.startCursorACPAssistantPoC(ctx, wantAssistantSID, runtimeStartParams{
-		Cwd:            workDir,
-		Prompt:         prompt,
-		PermissionMode: proto.ModeBypass,
+	rawRes, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"launcher":        "cursor",
+		"text":            prompt,
+		"permission_mode": proto.ModeBypass,
+		"is_main":         true,
 	})
 	if err != nil {
-		t.Fatalf("real cursor-agent startCursorACPAssistantPoC failed: %v", err)
+		t.Fatalf("real cursor-agent assistant.send failed: %v", err)
 	}
-	cursorSID := started.SessionID
+	var resMap struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(rawRes, &resMap); err != nil {
+		t.Fatalf("decode assistant.send reply: %v", err)
+	}
+	cursorSID := resMap.SessionID
+	if !strings.HasPrefix(cursorSID, cursor.ECursorIDPrefix) {
+		t.Fatalf("unexpected cursorSID=%q", cursorSID)
+	}
 	if uuid, ok := cursor.ECursorACPUUIDFromID(cursorSID); ok {
 		t.Cleanup(func() {
 			_, _ = nodeCall(t, n, "session.close", map[string]any{"session_id": cursorSID})
@@ -941,45 +1239,23 @@ func TestCursorACPAssistantPoCRealLiveTaskList(t *testing.T) {
 		})
 	}
 
-	var matchedTools, matchedCall *pocHubRecordedCall
+	var matchedTools, matchedCall *cursorAssistantHubCall
 	pollCursorACPCondition(t, 90*time.Second, 500*time.Millisecond, func() bool {
 		for _, c := range snapshotCalls() {
 			cCopy := c
-			if c.Method == "mcp.tools" && c.Assistant && c.SessionID == wantAssistantSID {
+			if c.Method == "mcp.tools" && c.Assistant && c.CallerCwd == assistantDir {
 				matchedTools = &cCopy
 			}
-			if c.Method == "mcp.call" && c.Name == "task_list" && c.Assistant && c.SessionID == wantAssistantSID {
+			if c.Method == "mcp.call" && c.Name == "task_list" && c.Assistant && c.SessionID == cursorSID && c.CallerCwd == assistantDir {
 				matchedCall = &cCopy
 			}
 		}
 		return matchedTools != nil && matchedCall != nil
 	})
-
-	// Also wait briefly for the assistant reply item to settle so we can log the model's exact answer.
-	var replySummary string
-	pollCursorACPCondition(t, 30*time.Second, 500*time.Millisecond, func() bool {
-		rawItems, err := nodeCall(t, n, "session.items", map[string]any{"session_id": cursorSID, "limit": 20})
-		if err != nil {
-			return false
-		}
-		var page struct {
-			Items []proto.Item `json:"items"`
-		}
-		if json.Unmarshal(rawItems, &page) != nil {
-			return false
-		}
-		for _, it := range page.Items {
-			if it.Role == "assistant" && it.Kind == "text" && strings.Contains(it.Text, "TASK_COUNT=") {
-				replySummary = strings.TrimSpace(it.Text)
-				return true
-			}
-		}
-		return false
-	})
-
-	t.Logf("LIVE_POC_EVIDENCE temp_persona_home=%s cursor_sid=%s bound_assistant_sid=%s mcp_tools=%+v mcp_call=%+v reply=%q",
-		n.dir, cursorSID, wantAssistantSID, *matchedTools, *matchedCall, replySummary)
-	if fmt.Sprint(matchedCall.Name) != "task_list" || !matchedCall.Assistant || matchedCall.SessionID != wantAssistantSID {
-		t.Fatalf("unexpected matchedCall: %+v", matchedCall)
+	t.Logf("E2E_VERIFIED cursor_sid=%s mcp.tools=(assistant=%v sid=%s cwd=%s) mcp.call=(tool=%s assistant=%v sid=%s cwd=%s)",
+		cursorSID, matchedTools.Assistant, matchedTools.SessionID, matchedTools.CallerCwd,
+		matchedCall.Name, matchedCall.Assistant, matchedCall.SessionID, matchedCall.CallerCwd)
+	if matchedCall.CallerCwd != assistantDir {
+		t.Fatalf("mcp.call caller_cwd = %q, want %q", matchedCall.CallerCwd, assistantDir)
 	}
 }

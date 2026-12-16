@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox"
+	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -452,8 +453,9 @@ type Node struct {
 	// cursorACPOff disables the default Cursor ACP start path so new Cursor starts fall back to terminal mode
 	// (node.configure cursor_acp, cursoracp_route.go); off (ACP enabled) by default.
 	cursorACPOff atomic.Bool
-	// cursorAssistantPoC gates experimental Cursor ACP assistant root binding in tests (off by default).
-	cursorAssistantPoC atomic.Bool
+	// cursorAssistantOn enables Cursor ACP main-assistant sessions (node.configure cursor_assistant,
+	// cursoracp_assistant.go); off by default.
+	cursorAssistantOn atomic.Bool
 	// cursorDefaultMode is the configured default permission mode for new Cursor sessions when no explicit
 	// permission_mode is passed (node.configure cursor_default_permission_mode); defaults to bypassPermissions.
 	cursorDefaultMode atomic.Pointer[string]
@@ -461,7 +463,7 @@ type Node struct {
 	cursorPanes cursorPanes
 	// cursorAsk: when each open Cursor approval card was first seen (cursorask.go)
 	cursorAsk cursorAsks
-	// cursorAssistantRoots: experimental Cursor ACP assistant worker roots (cursoracp_assistant_poc.go); guarded by mu.
+	// cursorAssistantRoots: live Cursor ACP assistant worker roots (cursoracp_assistant.go); guarded by mu.
 	cursorAssistantRoots map[int]cursorAssistantRoot
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
@@ -2250,6 +2252,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// CursorDefaultPermissionMode: default permission mode for new Cursor sessions when no explicit
 			// permission_mode is passed (cursoracp_route.go, cursoracp_bridge.go). Defaults to bypassPermissions.
 			CursorDefaultPermissionMode *string `json:"cursor_default_permission_mode"`
+			// CursorAssistant: allow Cursor ACP to serve Persona Main Chat assistant conversations
+			// (cursoracp_assistant.go). Off by default until opted in.
+			CursorAssistant *bool `json:"cursor_assistant"`
 		}
 		if err := json.Unmarshal(params, &c); err != nil {
 			return nil, err
@@ -2299,10 +2304,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.ClaudeDirsBlocked != nil {
 			n.setBlockedClaudeDirs(*c.ClaudeDirsBlocked)
 		}
+		if c.CursorAssistant != nil {
+			n.setCursorAssistant(*c.CursorAssistant)
+		}
 		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
 			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
 			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil &&
-			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil) { // partial updates leave the directories
+			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil && c.CursorAssistant == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.CodexDirsBlocked != nil {
@@ -2472,7 +2480,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		shell, rcFile := launcherShell()
-		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(n.withManagedCodexReadonly(ls))), "shell": shell, "rc_file": rcFile}
+		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(n.withCursorAssistantCap(n.withManagedCodexReadonly(ls)))), "shell": shell, "rc_file": rcFile}
 		if p.Host != "" {
 			out["host"] = p.Host // answered for that host: a terminal's (or an engine away), whose launchers these are
 		}
@@ -4447,6 +4455,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if n.runtimeAssistant(p.SessionID) { // the runtime keeps the conversation; a running turn stops, as a process would
 			n.runtimes.revokeOriginStartsForSession(nil, p.SessionID)
 			n.runtimes.revokeGuestStartsForSession(nil, p.SessionID)
+			if h, _, _ := n.runtimes.belongs(p.SessionID); h != nil && h.id() == cursor.ECursorACPRuntimeID {
+				return ok(n.closeCursorACPAssistantSession(ctx, h, p.SessionID))
+			}
 			if s, _, listed := n.runtimes.rowOf(p.SessionID); listed && s.Status == proto.StatusWorking {
 				_ = n.assistantInterruptRuntime(ctx, p.SessionID)
 			}

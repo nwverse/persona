@@ -237,5 +237,8 @@
   "cursor_default_permission_mode_title": "权限设置",
   "cursor_default_permission_mode_label": "默认权限模式",
   "cursor_default_permission_mode_hint": "新建 Cursor 会话且未单独指定权限模式时生效；已存在的会话恢复时会保留原模式。",
-  "cursor_default_permission_mode_saved": "已保存 Cursor 默认权限模式"
+  "cursor_default_permission_mode_saved": "已保存 Cursor 默认权限模式",
+  "cursor_assistant_label": "允许用于主对话",
+  "cursor_assistant_hint": "允许支持的电脑使用 Cursor 运行 Persona 主对话。开启后可在「设置 › 模型配置 › 主对话」中选择 Cursor。",
+  "cursor_assistant_saved": "已保存 Cursor 主对话设置"
 }

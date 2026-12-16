@@ -272,13 +272,19 @@ func (c *Component) launcherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 	}
 	sort.Strings(names)
 	cursorMode := ""
+	var cursorAssistant *bool
 	for _, n := range names {
 		v := *byName[n]
 		if v.Agent == "cursor" {
 			if cursorMode == "" {
 				cursorMode = c.CursorDefaultPermissionMode(ctx)
 			}
+			if cursorAssistant == nil {
+				on := c.CursorAssistantEnabled(ctx)
+				cursorAssistant = &on
+			}
 			v.DefaultPermissionMode = cursorMode
+			v.AssistantEnabled = cursorAssistant
 		}
 		out = append(out, v)
 	}
