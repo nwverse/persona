@@ -229,8 +229,9 @@ func (s *Service) holdDraft(ctx context.Context, k, draft, reason string) proto.
 	b.mu.Unlock()
 
 	// Only after the owner card exists do we tell the visitor the request is being checked. The placeholder has its
-	// own channel ref and the durable HoldNoticeSent flag, so repeated tool calls or a later retry send it at most
-	// once; the approved draft keeps its own ref and is never collapsed with the placeholder.
+	// own channel ref and the durable HoldNoticeSent flag, so a repeated hold for the same request sends it at most
+	// once; the approved draft keeps its own ref and is never collapsed with the placeholder. A transport failure is
+	// audited and does not block the card or the later approved draft.
 	if !noticeAlready {
 		notice := holdNoticeText(h, ctx, noticeQuestion, noticeCustom)
 		if err := h.SendAnswer(ctx, chatID, requestID, notice, SendClassHoldNotice); err != nil {
