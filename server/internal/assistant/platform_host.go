@@ -224,9 +224,7 @@ func (h settingsHost) TierPermissionModes(ctx context.Context, launcher string) 
 	return h.s.models().PermissionModesForLauncher(ctx, "", launcher, nil)
 }
 
-// turnResumeHost narrows the Service edges the turnresume component needs.
-// platform.Base is satisfied by *Service directly; store params are narrowed
-// back to the root logicalConversationStore.
+// turnResumeHost narrows the Service edges turnresume needs (platform.Base is *Service).
 type turnResumeHost struct {
 	platform.Base
 	s *Service
@@ -261,12 +259,12 @@ func (h turnResumeHost) AdoptOrdinary(ctx context.Context, st turnresume.Logical
 }
 func (h turnResumeHost) LogicalChanged() { h.s.logicalChanged() }
 func (h turnResumeHost) MainRoute(ctx context.Context) (string, string) {
-	cfg := h.s.settings(ctx)
-	return cfg.Main, cfg.mainRouteMachine()
+	c := h.s.settings(ctx)
+	return c.Main, c.mainRouteMachine()
 }
 func (h turnResumeHost) DefaultLauncher(ctx context.Context) string {
 	return h.s.assistantDefaultLauncher(ctx)
 }
-func (h turnResumeHost) LauncherAgent(ctx context.Context, m, launcher string) string {
-	return h.s.models().LauncherAgent(ctx, m, launcher)
+func (h turnResumeHost) LauncherAgent(ctx context.Context, m, l string) string {
+	return h.s.models().LauncherAgent(ctx, m, l)
 }
