@@ -51,7 +51,6 @@ type q2A2AStore struct {
 	*setupTestStore
 	mu             sync.Mutex
 	claimCalls     int
-	listCalls      int
 	updates        int
 	urgent         db.A2ARow
 	workingSibling db.A2ARow
@@ -73,19 +72,10 @@ func (s *q2A2AStore) A2AGet(_ context.Context, id string) (*db.A2ARow, error) {
 	return nil, nil
 }
 func (s *q2A2AStore) A2AList(_ context.Context, _, _, _, _, state string, _ string, _ bool, _ *time.Time, _ int) ([]db.A2ARow, error) {
-	s.mu.Lock()
-	s.listCalls++
-	s.mu.Unlock()
 	if state == "working" {
 		return []db.A2ARow{s.workingSibling}, nil
 	}
 	return nil, nil
-}
-
-func (s *q2A2AStore) listCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.listCalls
 }
 func (s *q2A2AStore) A2ACount(context.Context, string, string, string, string, string, *time.Time) (int, error) {
 	return 1, nil
@@ -197,11 +187,11 @@ func TestA2AProcessQueuedGuardBlocksPreemptMark(t *testing.T) {
 	defer func() { cancel(); <-stopped }()
 
 	waitUntil(t, "a2a loop claimed the urgent task", func() bool { return st.claimCount() >= 1 })
-	// The final same-turn gate runs after the working-sibling A2AList scan in
-	// the same claim worker. Wait for that scan, then give a short negative
-	// window for any interrupt/mark write a wrong ordering would perform.
-	waitUntil(t, "preempt scan reached the final gate", func() bool { return st.listCount() >= 1 })
-	time.Sleep(150 * time.Millisecond)
+	// A2AClaim is called again only after the first claim's worker group has
+	// fully joined (a2aLoop's workers.Wait), so the second claim is a
+	// happens-before proof that the final same-turn gate and every write after
+	// it have settled for the first processing pass. No fixed sleep is used.
+	waitUntil(t, "first claim worker group settled", func() bool { return st.claimCount() >= 2 })
 
 	if n := hub.interruptCount(); n != 0 {
 		t.Fatalf("guard blocked but session.interrupt called %d times", n)
